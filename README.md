@@ -148,3 +148,29 @@ cybermonklabs/legion:
   d7d6 a55359e316, 756d 73f350763b, 9aa5 900079cf94, e23d f7434c9d1b (new branch -v6-ctl-e23d9142).
 - Outside R3 (spec v13): rows of 3, 12, 14 in model-route-rows-round7-outside-r3.test.ts; 3 and 14 it.failing; 12 passes with S5.
 - Running: r9sq-rows, r9sq-list-00..03, r9ctl-<base> x6. Then whole-suite rest (h8/rest-00..13).
+
+## State at 23:05Z (before pod replacement at 23:30Z)
+### Branch heads (cybermonklabs/oh-my-pi)
+- legion/LINUX-2309-v6 = e4d04bbab0d0ddfe91913eddfd168b6a70130037: squash (12 commits on ba438879) of v7-int b36dd12e88, tree 7e798a35a6.
+- legion/LINUX-2309-v6-wip = legion/LINUX-2309-v7-int = 3ef6c196515a: b36dd12e88 + one test fix
+  (agent-session-message-pipeline.test.ts:767-768 reads convertToLlm's first argument; the conversion now also gets the route).
+- Controls (row files of the head on each base, Verification v14 c-member-tests, six bases): see notes/r9/ctls8.txt.
+  -v6-ctl-ba438879 bdfe8df252, -7f9a840a 7957119ca4, -d7d62f1e a55359e316, -756d44ac 73f350763b, -9aa51ddd 900079cf94, -e23d9142 f7434c9d1b.
+- Round-7 slice branches (all pushed, agents finished): legion/LINUX-2309-v7-fix-{startup,boundary,runs,side,stops,sola,solb}, -v7-outside, -v7-rows.
+### Results so far (notes/r9/results.txt; control Job logs in Cloud Logging under the Job names there)
+- rows at e4d04bba (20 row files): 154 pass, 0 fail (linux-2309-omp-test-6l5n6).
+- list-00..03 (261 files, list-03 --check): 1022/0, 1060/1 (pipeline test, fixed in 3ef6c196), 588/0, 1039/0 + check:types 0 errors.
+- controls: ba43 36p/118f, 7f9a 45/109, d7d6 47/107, 756d 59/95, 9aa5 96/58, e23d 114/40; row (i) passes at each base.
+- rest (notes/r9/h8/rest-NN at e4d04bba): 00,01,03,04,07,10 0 fail; 05 4 fail (pipe-daemon backoff 30 s timeouts), 12 1 (chromium probe),
+  13 2 (sqlite WAL, write-read-projection): the same failures as at ba438879 in round 6 (Jobs r6int-ba43-cand1, r6ba43-cand2).
+### Running Jobs (builds-linux, at e4d04bba; read their logs from Cloud Logging as above)
+- r9rest-02 linux-2309-omp-test-zb5mw, r9rest-06 4mwbt, r9rest-08 txcq8, r9rest-09 k9ntn, r9rest-11 krvsg (files: notes/r9/h8/rest-NN).
+### Next steps, in order
+1. Read the five running Jobs' results; for any failing file, run it at ba438879 (run-omp-tests.sh); it must fail there too.
+2. Squash 3ef6c196515a with jobrunner/squash.sh, check the tree equals 3ef6c196's, push to legion/LINUX-2309-v6 with
+   --force-with-lease=legion/LINUX-2309-v6:e4d04bbab0d0ddfe91913eddfd168b6a70130037.
+3. At the new head run list-01 again (notes/r9/h8/list-01) and the rows; the controls keep their trees (row files unchanged).
+4. Post the round-7 fix reply on LINUX-2309 to Astra's f447384e and Sol's 2fb0c639: head, per-finding table
+   (notes/round7-results.md triage + notes/round7-fix-results.md fixes), writers list, counts above, controls; findings 3 and 14
+   are outside R3 (spec v13), rows it.failing in model-route-rows-round7-outside-r3.test.ts; finding 12's two rows pass at the head
+   (verdict S5's fix removed the cause) and run as ordinary rows, failing at e23d9142.

@@ -1,0 +1,560 @@
+r9sq-rows: linux-2309-omp-test-6l5n6  154 pass  0 fail  
+r9sq-list-00: linux-2309-omp-test-qvd4g  1022 pass  6 skip  0 fail  
+r9sq-list-01: linux-2309-omp-test-x9xtl  1060 pass  1 fail  
+    (fail) AgentSession message pipeline > applies transformContext before convertToLlm [8.26ms]
+r9sq-list-02: linux-2309-omp-test-w89x4  588 pass  7 skip  0 fail  
+r9sq-list-03: linux-2309-omp-test-pslnz  1039 pass  83 skip  0 fail  ✓ No type errors in 5,590 files [7.21s]
+r9ctl-ba438879: linux-2309-omp-test-8vwpr  36 pass  118 fail  
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 1 (an extension's setModel loses the return target and saves the fallback
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 2 (recordFallback compares no route): an extension's record of one @upstr
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 3 (a model skipped at startup for a missing credential is never returned 
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 4 (an explicit list remembers only its first skipped model, and the trans
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 4 (an explicit list remembers only its first skipped model, and the trans
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > the advisor > round 3, finding 5 (an advisor retries between two failing routes without en
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > the advisor > round 3, finding 7 (the advisor's check before a batch ignores registry cool
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 6 (the return ignores the abort and overrides a person's choice) > a mode
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 6 (the return ignores the abort and overrides a person's choice) > an abo
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 8 (a fail-closed quota denial loses an extension's message): an idle exte
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 8 (a fail-closed quota denial loses an extension's message): an idle exte
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 9 (rollback restores a note twice): a note written before a switch whose 
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 10 (Fast loses the turn while Standard cools): a Fireworks Fast failure w
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 11 (a recorded fallback shortens a longer cooldown): an extension's recor
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 1 (task preflight answers a later list entry and hides the failed primary
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 2 (a model whose key fails at startup is replaced without being recorded)
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 2 (a model whose key fails at startup is replaced without being recorded)
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 3 (a configured chain's startup replacement is saved as the default): the
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 4 (a saved @upstream route is lost) > a session on an @upstream route sav
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 4 (a saved @upstream route is lost) > an explicit list saves its first mo
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 5 (an advisor on its chain's last model searches only after
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 5 (an advisor on its chain's last model sends at once thoug
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 6 (a fallback key read that throws loses the review): the a
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 10 (a failed request that switches routes is not counted): 
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 7 (a `!command` key read ignores the turn's abort): an abort ends a turn 
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 8 (earlier list entries are tried only while the primary's timer runs): a
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 11 (a rolled-back switch knows messages by role, time and custom type): t
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 12 (a Fast degrade waits for Standard's first deadline and overrides a pe
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 12 (a Fast degrade waits for Standard's first deadline and overrides a pe
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 13 (a startup credential skip writes five minutes over a longer cooldown)
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 1 (keep the later deadline on the owning thread): of two record
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 2 (do not send on the cooling model when no alternative can ser
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 3 (recheck availability after an asynchronous key lookup): a co
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 4 (preserve a manual upstream change during a lookup): a person
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 5 (do not clear shared quota deadlines on a switch): choosing a
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 6 (keep idle deliveries when a cooldown prevents a turn): a bac
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 7 (do not let a late extension record undo a human choice): a p
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 8 (surface a blocked turn to its extension caller): a triggered
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 9 (exclude models that exceed the effort cap before computing a
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 11 (use the selection result at startup and resume): a list who
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 12 (keep wait and blocked results in credential preflight) > a 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 12 (keep wait and blocked results in credential preflight) > pa
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 13 (cancel the Fast-to-Standard key lookup): a Stop while Stand
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 14 (stop an advisor batch when all quota deadlines exceed the b
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 15 (keep a working listed model reachable during task startup):
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 16 (resume a session whose preferred model still lacks a key): 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 17 (restore the advisor's effort when it is already back on its
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 18 (do not leave a successful same-model retry inconsistent wit
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 19 (return an unsent prompt to the editor): a typed prompt that
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 20 (stop prompt setup as soon as routing is cancelled): a Stop 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 21 (keep an operator switch made during recovery compaction): t
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, writers (the advisor's context promotion writes its live model directly): a promotion w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 1 (keep a running turn on the route it chose)
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 2 (do not install an obsolete result after a 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 4 (keep each sdk session's candidate li
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, note on writers (worker handles expose the requ
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 9 (preserve a parked task's candidates 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a default role A without 
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a task on [A, B] on two p
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 8 (re-resolve a saved list primary after discovery): a session saved on [A, B] whose keyl
+    (fail) c-member-tests rows: review round 6, startup > round 6, review note on child inheritance (a child inherits the requested model with its @upstream pin): a
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 12 (deliver the stop to the extensio
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 13 (keep the first blocked prompt on
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 15 (make print mode report the outco
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 9 (do not let a refit replace an admitted sdk
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 13 (do not count an unavailable summary model as another usable r
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: owned-dialect history, same-mod
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S1 (preserve the parent's candidates when a child inherits its model) > round
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S2 (report the stop for steering que
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S6 (keep fallback attribution when t
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 4 (read the destination branch, not the
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 5 (distinguish effort suffixes from mod
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 19 (report the stop for the extensio
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (a): a context OpenAI compacted remotely, too large f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (a): a context OpenAI compacted remotely, too large f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (b): a cyber_policy refusal while Claude is cooling f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (b): a cyber_policy refusal while Claude is cooling f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (c): a reply that streams a tool call and is then ref
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (d): the session's model fails with an error that is 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (e): the session's model fails with an error that is 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (f): a prompt, a message, a daemon prompt and a compa
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (g): every model of the chain cooling > the turn afte
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (g): every model of the chain cooling > a turn whose 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (j): a session OpenAI compacted remotely, resumed wit
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 5 (a resumed tail after a rebuild): a run that 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 6 (cooldowns survive a restart): a session resu
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 4 (no route can serve): the run ends with the r
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 3 (the advisor and a side request take the same
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 3b (automatic compaction takes the same route c
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 2 (the run settings follow the route): a run on
+r9ctl-7f9a840a: linux-2309-omp-test-5l8lf  45 pass  109 fail  
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 1 (an extension's setModel loses the return target and saves the fallback
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 2 (recordFallback compares no route): an extension's record of one @upstr
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 3 (a model skipped at startup for a missing credential is never returned 
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 4 (an explicit list remembers only its first skipped model, and the trans
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 4 (an explicit list remembers only its first skipped model, and the trans
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > the advisor > round 3, finding 5 (an advisor retries between two failing routes without en
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > the advisor > round 3, finding 7 (the advisor's check before a batch ignores registry cool
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 6 (the return ignores the abort and overrides a person's choice) > a mode
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 6 (the return ignores the abort and overrides a person's choice) > an abo
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 8 (a fail-closed quota denial loses an extension's message): an idle exte
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 8 (a fail-closed quota denial loses an extension's message): an idle exte
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 9 (rollback restores a note twice): a note written before a switch whose 
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 10 (Fast loses the turn while Standard cools): a Fireworks Fast failure w
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 11 (a recorded fallback shortens a longer cooldown): an extension's recor
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 1 (task preflight answers a later list entry and hides the failed primary
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 2 (a model whose key fails at startup is replaced without being recorded)
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 2 (a model whose key fails at startup is replaced without being recorded)
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 3 (a configured chain's startup replacement is saved as the default): the
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 4 (a saved @upstream route is lost) > a session on an @upstream route sav
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 4 (a saved @upstream route is lost) > an explicit list saves its first mo
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 5 (an advisor on its chain's last model searches only after
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 5 (an advisor on its chain's last model sends at once thoug
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 6 (a fallback key read that throws loses the review): the a
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 10 (a failed request that switches routes is not counted): 
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 7 (a `!command` key read ignores the turn's abort): an abort ends a turn 
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 11 (a rolled-back switch knows messages by role, time and custom type): t
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 12 (a Fast degrade waits for Standard's first deadline and overrides a pe
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 1 (keep the later deadline on the owning thread): of two record
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 2 (do not send on the cooling model when no alternative can ser
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 3 (recheck availability after an asynchronous key lookup): a co
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 4 (preserve a manual upstream change during a lookup): a person
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 5 (do not clear shared quota deadlines on a switch): choosing a
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 6 (keep idle deliveries when a cooldown prevents a turn): a bac
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 7 (do not let a late extension record undo a human choice): a p
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 8 (surface a blocked turn to its extension caller): a triggered
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 9 (exclude models that exceed the effort cap before computing a
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 11 (use the selection result at startup and resume): a list who
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 12 (keep wait and blocked results in credential preflight) > a 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 12 (keep wait and blocked results in credential preflight) > pa
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 13 (cancel the Fast-to-Standard key lookup): a Stop while Stand
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 14 (stop an advisor batch when all quota deadlines exceed the b
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 15 (keep a working listed model reachable during task startup):
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 16 (resume a session whose preferred model still lacks a key): 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 17 (restore the advisor's effort when it is already back on its
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 18 (do not leave a successful same-model retry inconsistent wit
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 19 (return an unsent prompt to the editor): a typed prompt that
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 20 (stop prompt setup as soon as routing is cancelled): a Stop 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 21 (keep an operator switch made during recovery compaction): t
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, writers (the advisor's context promotion writes its live model directly): a promotion w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 1 (keep a running turn on the route it chose)
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 2 (do not install an obsolete result after a 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 4 (keep each sdk session's candidate li
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, note on writers (worker handles expose the requ
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 9 (preserve a parked task's candidates 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a default role A without 
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a task on [A, B] on two p
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 8 (re-resolve a saved list primary after discovery): a session saved on [A, B] whose keyl
+    (fail) c-member-tests rows: review round 6, startup > round 6, review note on child inheritance (a child inherits the requested model with its @upstream pin): a
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 12 (deliver the stop to the extensio
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 13 (keep the first blocked prompt on
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 15 (make print mode report the outco
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 9 (do not let a refit replace an admitted sdk
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 13 (do not count an unavailable summary model as another usable r
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: owned-dialect history, same-mod
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S1 (preserve the parent's candidates when a child inherits its model) > round
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S2 (report the stop for steering que
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S6 (keep fallback attribution when t
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 2 (keep the startup model scope at run 
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 4 (read the destination branch, not the
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 5 (distinguish effort suffixes from mod
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 19 (report the stop for the extensio
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 20 (do not publish a terminal end wh
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (a): a context OpenAI compacted remotely, too large f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (a): a context OpenAI compacted remotely, too large f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (b): a cyber_policy refusal while Claude is cooling f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (d): the session's model fails with an error that is 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (e): the session's model fails with an error that is 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (j): a session OpenAI compacted remotely, resumed wit
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 5 (a resumed tail after a rebuild): a run that 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 6 (cooldowns survive a restart): a session resu
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 4 (no route can serve): the run ends with the r
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 3 (the advisor and a side request take the same
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 3b (automatic compaction takes the same route c
+r9ctl-d7d62f1e: linux-2309-omp-test-89s8h  47 pass  107 fail  
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 1 (an extension's setModel loses the return target and saves the fallback
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 2 (recordFallback compares no route): an extension's record of one @upstr
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 3 (a model skipped at startup for a missing credential is never returned 
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 4 (an explicit list remembers only its first skipped model, and the trans
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 4 (an explicit list remembers only its first skipped model, and the trans
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > the advisor > round 3, finding 5 (an advisor retries between two failing routes without en
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 6 (the return ignores the abort and overrides a person's choice) > a mode
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 11 (a recorded fallback shortens a longer cooldown): an extension's recor
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 1 (task preflight answers a later list entry and hides the failed primary
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 2 (a model whose key fails at startup is replaced without being recorded)
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 2 (a model whose key fails at startup is replaced without being recorded)
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 3 (a configured chain's startup replacement is saved as the default): the
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 4 (a saved @upstream route is lost) > a session on an @upstream route sav
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 4 (a saved @upstream route is lost) > an explicit list saves its first mo
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 5 (an advisor on its chain's last model searches only after
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 5 (an advisor on its chain's last model sends at once thoug
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 6 (a fallback key read that throws loses the review): the a
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > the advisor > round 4, finding 10 (a failed request that switches routes is not counted): 
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 7 (a `!command` key read ignores the turn's abort): an abort ends a turn 
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 8 (earlier list entries are tried only while the primary's timer runs): a
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 9 (the step back along the list skips the effort cap): a capped session n
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 11 (a rolled-back switch knows messages by role, time and custom type): t
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 12 (a Fast degrade waits for Standard's first deadline and overrides a pe
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 12 (a Fast degrade waits for Standard's first deadline and overrides a pe
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 13 (a startup credential skip writes five minutes over a longer cooldown)
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 1 (keep the later deadline on the owning thread): of two record
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 2 (do not send on the cooling model when no alternative can ser
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 3 (recheck availability after an asynchronous key lookup): a co
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 4 (preserve a manual upstream change during a lookup): a person
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 5 (do not clear shared quota deadlines on a switch): choosing a
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 6 (keep idle deliveries when a cooldown prevents a turn): a bac
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 7 (do not let a late extension record undo a human choice): a p
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 8 (surface a blocked turn to its extension caller): a triggered
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 9 (exclude models that exceed the effort cap before computing a
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 11 (use the selection result at startup and resume): a list who
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 12 (keep wait and blocked results in credential preflight) > a 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 12 (keep wait and blocked results in credential preflight) > pa
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 13 (cancel the Fast-to-Standard key lookup): a Stop while Stand
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 14 (stop an advisor batch when all quota deadlines exceed the b
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 15 (keep a working listed model reachable during task startup):
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 16 (resume a session whose preferred model still lacks a key): 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 18 (do not leave a successful same-model retry inconsistent wit
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 19 (return an unsent prompt to the editor): a typed prompt that
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 20 (stop prompt setup as soon as routing is cancelled): a Stop 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 21 (keep an operator switch made during recovery compaction): t
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, writers (the advisor's context promotion writes its live model directly): a promotion w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 1 (keep a running turn on the route it chose)
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 2 (do not install an obsolete result after a 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 4 (keep each sdk session's candidate li
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, note on writers (worker handles expose the requ
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 9 (preserve a parked task's candidates 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a default role A without 
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a task on [A, B] on two p
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 8 (re-resolve a saved list primary after discovery): a session saved on [A, B] whose keyl
+    (fail) c-member-tests rows: review round 6, startup > round 6, review note on child inheritance (a child inherits the requested model with its @upstream pin): a
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 12 (deliver the stop to the extensio
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 13 (keep the first blocked prompt on
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 15 (make print mode report the outco
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 9 (do not let a refit replace an admitted sdk
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 13 (do not count an unavailable summary model as another usable r
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: owned-dialect history, same-mod
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S1 (preserve the parent's candidates when a child inherits its model) > round
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S2 (report the stop for steering que
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S4 (fit advisor context to the route
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S6 (keep fallback attribution when t
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 2 (keep the startup model scope at run 
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 4 (read the destination branch, not the
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 5 (distinguish effort suffixes from mod
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 19 (report the stop for the extensio
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 20 (do not publish a terminal end wh
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (a): a context OpenAI compacted remotely, too large f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (a): a context OpenAI compacted remotely, too large f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (b): a cyber_policy refusal while Claude is cooling f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (d): the session's model fails with an error that is 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (e): the session's model fails with an error that is 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (j): a session OpenAI compacted remotely, resumed wit
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 5 (a resumed tail after a rebuild): a run that 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 6 (cooldowns survive a restart): a session resu
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 4 (no route can serve): the run ends with the r
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 3 (the advisor and a side request take the same
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 3b (automatic compaction takes the same route c
+r9ctl-756d44ac: linux-2309-omp-test-8k8qn  59 pass  95 fail  
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 1 (an extension's setModel loses the return target and saves the fallback
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 2 (recordFallback compares no route): an extension's record of one @upstr
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 3 (a model skipped at startup for a missing credential is never returned 
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 4 (an explicit list remembers only its first skipped model, and the trans
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 4 (an explicit list remembers only its first skipped model, and the trans
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 6 (the return ignores the abort and overrides a person's choice) > a mode
+    (fail) c-member-tests rows: review round 3 of the member (7f9a840a) > round 3, finding 11 (a recorded fallback shortens a longer cooldown): an extension's recor
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 2 (a model whose key fails at startup is replaced without being recorded)
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 2 (a model whose key fails at startup is replaced without being recorded)
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 3 (a configured chain's startup replacement is saved as the default): the
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 4 (a saved @upstream route is lost) > a session on an @upstream route sav
+    (fail) c-member-tests rows: review round 4 of the member (d7d62f1e) > round 4, finding 4 (a saved @upstream route is lost) > an explicit list saves its first mo
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 1 (keep the later deadline on the owning thread): of two record
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 2 (do not send on the cooling model when no alternative can ser
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 3 (recheck availability after an asynchronous key lookup): a co
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 4 (preserve a manual upstream change during a lookup): a person
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 5 (do not clear shared quota deadlines on a switch): choosing a
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 6 (keep idle deliveries when a cooldown prevents a turn): a bac
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 7 (do not let a late extension record undo a human choice): a p
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 8 (surface a blocked turn to its extension caller): a triggered
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 9 (exclude models that exceed the effort cap before computing a
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 11 (use the selection result at startup and resume): a list who
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 12 (keep wait and blocked results in credential preflight) > a 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 12 (keep wait and blocked results in credential preflight) > pa
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 13 (cancel the Fast-to-Standard key lookup): a Stop while Stand
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 14 (stop an advisor batch when all quota deadlines exceed the b
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 15 (keep a working listed model reachable during task startup):
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 16 (resume a session whose preferred model still lacks a key): 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 18 (do not leave a successful same-model retry inconsistent wit
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 19 (return an unsent prompt to the editor): a typed prompt that
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 20 (stop prompt setup as soon as routing is cancelled): a Stop 
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 21 (keep an operator switch made during recovery compaction): t
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, writers (the advisor's context promotion writes its live model directly): a promotion w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 1 (keep a running turn on the route it chose)
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 2 (do not install an obsolete result after a 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 4 (keep each sdk session's candidate li
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, note on writers (worker handles expose the requ
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 9 (preserve a parked task's candidates 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a default role A without 
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a task on [A, B] on two p
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 8 (re-resolve a saved list primary after discovery): a session saved on [A, B] whose keyl
+    (fail) c-member-tests rows: review round 6, startup > round 6, review note on child inheritance (a child inherits the requested model with its @upstream pin): a
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 12 (deliver the stop to the extensio
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 13 (keep the first blocked prompt on
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 15 (make print mode report the outco
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 9 (do not let a refit replace an admitted sdk
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 13 (do not count an unavailable summary model as another usable r
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: owned-dialect history, same-mod
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S1 (preserve the parent's candidates when a child inherits its model) > round
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S2 (report the stop for steering que
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S4 (fit advisor context to the route
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S6 (keep fallback attribution when t
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 2 (keep the startup model scope at run 
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 6 (reopen a keyless default without req
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 4 (read the destination branch, not the
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 5 (distinguish effort suffixes from mod
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 19 (report the stop for the extensio
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 20 (do not publish a terminal end wh
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (a): a context OpenAI compacted remotely, too large f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (a): a context OpenAI compacted remotely, too large f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (b): a cyber_policy refusal while Claude is cooling f
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (d): the session's model fails with an error that is 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (e): the session's model fails with an error that is 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > row (j): a session OpenAI compacted remotely, resumed wit
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 5 (a resumed tail after a rebuild): a run that 
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 6 (cooldowns survive a restart): a session resu
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 4 (no route can serve): the run ends with the r
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 3 (the advisor and a side request take the same
+    (fail) c-member-tests rows: a failed turn goes on on the next model of its chain that is not cooling > open item 3b (automatic compaction takes the same route c
+r9ctl-9aa51ddd: linux-2309-omp-test-gdzd7  96 pass  58 fail  
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 1 (keep the later deadline on the owning thread): of two record
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 4 (preserve a manual upstream change during a lookup): a person
+    (fail) c-member-tests rows: review round 5 of the member (756d44ac, f540e584) > round 5, finding 21 (keep an operator switch made during recovery compaction): t
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, finding 11 (end a blocked advisor batch without treating the stop as a provider failure
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, writers (the advisor's context promotion writes its live model directly): a promotion w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 1 (keep a running turn on the route it chose)
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 2 (do not install an obsolete result after a 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 3 (do not turn a temporary fallback into the 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the run boundary > round 6, finding 16 (apply and report the serving route's actu
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 4 (keep each sdk session's candidate li
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 7 (restore the destination transcript w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, note on writers (worker handles expose the requ
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), a session's candidates > round 6, finding 9 (preserve a parked task's candidates 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the writers note > round 6, writers note (route the private auto-learn capture): 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 6 (check the model whose credential 
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), cooldowns and credentials > round 6, finding 10 (keep worker deadlines visible an
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 17 (start independent side work from the request
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), side requests > round 6, finding 18 (compare all eligible summary routes before w
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a default role A without 
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 5 (keep the declared primary at default-role and task startup): a task on [A, B] on two p
+    (fail) c-member-tests rows: review round 6, startup > round 6, finding 8 (re-resolve a saved list primary after discovery): a session saved on [A, B] whose keyl
+    (fail) c-member-tests rows: review round 6, startup > round 6, review note on child inheritance (a child inherits the requested model with its @upstream pin): a
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 12 (deliver the stop to the extensio
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 13 (keep the first blocked prompt on
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 14 (let a recovered idle session rec
+    (fail) c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588), the blocked turn's ending > round 6, finding 15 (make print mode report the outco
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 9 (do not let a refit replace an admitted sdk
+    (fail) c-member-tests rows outside R3: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 3 (preserve upstream restrictions 
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: owned-dialect history): a side 
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: owned-dialect history, same-mod
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S3 (use the serving model for edit and file-display formats) > round 7, verdi
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S3 (use the serving model for edit and file-display formats) > round 7, verdi
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S5 (apply the effort cap to the requested route too): a held list [DeepSeek V
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S2 (report the stop for steering que
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S2 (report the stop for steering que
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S4 (fit advisor context to the route
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S6 (keep fallback attribution when t
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S6 (keep fallback attribution when t
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 4 (read the destination branch, not the
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 5 (distinguish effort suffixes from mod
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 19 (report the stop for the extensio
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, earlier finding 15 (make print mode report t
+r9ctl-e23d9142: linux-2309-omp-test-79946  114 pass  40 fail  
+    (fail) LINUX-2309 c-member-tests: review round 6, the advisor > round 6, writers (the advisor's context promotion writes its live model directly): a promotion w
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 9 (do not let a refit replace an admitted sdk
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 15 (notify acp when only the requested model 
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 15 (notify acp when only the requested model 
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary > round 7, finding 17 (do not send a new attachment to an unneed
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests > round 7, finding 12 (exclude over-cap summary routes before comparing d
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142), a choice made inside a run > round 7, finding 7 (end the planner run when plan-yolo hands o
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142), a choice made inside a run > round 7, finding 8 (do not count a deferred context promotion 
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 10 (reject a superseded side choice before sending): selecting Mi
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 11 (honor a no-route decision on a side request): with Sol at its
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 13 (do not count an unavailable summary model as another usable r
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 13 (do not count an unavailable summary model as another usable r
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, finding 16 (apply the cache-spend check to the route receiving the probe)
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: image conversion): a vision sid
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: description pruning): a non-Gem
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: owned-dialect history): a side 
+    (fail) c-member-tests rows: review round 7 triage (e23d9142), side requests > round 7, earlier finding 17 (side-request content: owned-dialect history, same-mod
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S1 (preserve the parent's candidates when a child inherits its model) > round
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S1 (preserve the parent's candidates when a child inherits its model) > round
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S1 (preserve the parent's candidates when a child inherits its model) > round
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S3 (use the serving model for edit and file-display formats) > round 7, verdi
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S3 (use the serving model for edit and file-display formats) > round 7, verdi
+    (fail) round 7 triage: GPT-6.1 Sol verdict (S1, S3, S5) > round 7, verdict finding S5 (apply the effort cap to the requested route too): a held list [DeepSeek V
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S2 (report the stop for steering que
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S2 (report the stop for steering que
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S4 (fit advisor context to the route
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S6 (keep fallback attribution when t
+    (fail) c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2fb0c639), slice solb > round 7, verdict finding S6 (keep fallback attribution when t
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 2 (keep the startup model scope at run 
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 6 (reopen a keyless default without req
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 4 (read the destination branch, not the
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 4 (read the destination branch, not the
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 5 (distinguish effort suffixes from mod
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), startup and candidates > round 7, finding 1 (keep a consult inside its own model 
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 18 (break the startup-handler delive
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 19 (report the stop for the extensio
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 19 (report the stop for the extensio
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, finding 20 (do not publish a terminal end wh
+    (fail) c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the blocked turn's ending > round 7, earlier finding 15 (make print mode report t
+r9rest-00: linux-2309-omp-test-jnnln  1839 pass  5 skip  0 fail  
+r9rest-01: linux-2309-omp-test-948tn  682 pass  10 skip  0 fail  
+r9rest-02: linux-2309-omp-test-zb5mw  
+r9rest-03: linux-2309-omp-test-p82wt  1524 pass  78 skip  0 fail  
+r9rest-04: linux-2309-omp-test-r5trq  1810 pass  12 skip  0 fail  
+r9rest-05: linux-2309-omp-test-x57zf  1313 pass  7 skip  4 fail  
+    (fail) backs off a write that keeps failing, warns once, and writes once the disk takes writes [30001.77ms]
+    (fail) times the backoff on the monotonic clock: a backward step of the wall clock does not hold a poll's retry [45000.96ms]
+    (fail) writes the exit of a pipe daemon again after its write failed [30001.65ms]
+    (fail) writes the exit of a detached daemon again after its write failed [30000.88ms]
+r9rest-06: linux-2309-omp-test-4mwbt  
+r9rest-07: linux-2309-omp-test-l99jw  1410 pass  42 skip  0 fail  
+r9rest-08: linux-2309-omp-test-txcq8  
+r9rest-09: linux-2309-omp-test-k9ntn  
+r9rest-10: linux-2309-omp-test-2pq2m  1811 pass  305 skip  0 fail  
+r9rest-11: linux-2309-omp-test-krvsg  
+r9rest-12: linux-2309-omp-test-dtgz6  1949 pass  254 skip  1 fail  
+    (fail) chromium probe > counts this host's Chromium as available [155.47ms]
+r9rest-13: linux-2309-omp-test-6jh7s  1936 pass  266 skip  2 fail  
+    (fail) write tool read projection guard > writes a bounded projection to a new ssh:// file and still guards existing ones [120.87ms]
+    (fail) SQLite tool support > keeps a held WAL database's locks through raw reads and refuses overwriting it [13.85ms]
