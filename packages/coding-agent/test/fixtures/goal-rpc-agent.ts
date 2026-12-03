@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGoalContinuationModes } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -18,6 +19,8 @@ import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 // GOAL_RPC_SCRIPT="idle": every turn replies with text only (no progress).
 // GOAL_RPC_SCRIPT="slow": the first model call stalls until the host aborts it or runs /goaltest-release.
 // GOAL_RPC_PLAN="1": the session starts in plan mode.
+// GOAL_RPC_INTERLOPE="1": the first goal continuation finds a turn the agent started by itself (as an extension starts
+// one) holding the agent, begun between the controller's idle check and the continuation's dispatch.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -86,8 +89,17 @@ const turns: MockResponse[] =
 			]
 		: [];
 let slowTurnPending = Bun.env.GOAL_RPC_SCRIPT === "slow";
+const WAKE_TEXT = "A wake the agent handles by itself.";
+const wakeStarted = Promise.withResolvers<void>();
+let wakeAnswered = false;
 const mock = createMockModel({
-	handler: async (_context, options) => {
+	handler: async (context, options) => {
+		// The wake's turn outlasts the continuation's dispatch, so the continuation meets it on the agent.
+		if (!wakeAnswered && JSON.stringify(context.messages).includes(WAKE_TEXT)) {
+			wakeAnswered = true;
+			wakeStarted.resolve();
+			return { content: ["Handled the wake."], delayMs: 200 };
+		}
 		if (!slowTurnPending) return turns.shift() ?? { content: ["Nothing left to do."] };
 		slowTurnPending = false;
 		const signal = options?.signal;
@@ -106,5 +118,20 @@ const mock = createMockModel({
 session.agent.streamFn = mock.stream;
 if (Bun.env.GOAL_RPC_PLAN === "1") {
 	session.setPlanModeState({ enabled: true, planFilePath: path.join(cwd, "plan.md") });
+}
+if (Bun.env.GOAL_RPC_INTERLOPE === "1") {
+	const dispatch: AgentSession["promptCustomMessage"] = session.promptCustomMessage.bind(session);
+	let interloped = false;
+	session.promptCustomMessage = (async (message, options) => {
+		if (!interloped && message.customType === "goal-continuation") {
+			interloped = true;
+			void session.sendCustomMessage(
+				{ customType: "test-wake", content: WAKE_TEXT, display: false },
+				{ triggerTurn: true },
+			);
+			await wakeStarted.promise;
+		}
+		return dispatch(message, options);
+	}) as AgentSession["promptCustomMessage"];
 }
 await runRpcMode(session);
