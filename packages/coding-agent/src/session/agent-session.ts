@@ -3326,7 +3326,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			sessionManager: this.sessionManager,
 			providerSessionState: this.#providerSessionState,
-			model: () => this.model,
+			// A person's model and effort controls act on the requested model: a route's effort is fitted per run.
+			model: () => this.#requestedModel ?? this.model,
 			sessionId: () => this.sessionId,
 			promptGeneration: () => this.#promptGeneration,
 			resolveActiveEditMode: () => this.#tools.resolveActiveEditMode(),
@@ -3354,7 +3355,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
 		// `ctx.models.recordFailure` records a failure the extension classified with this session's router; it makes
-		// no switch, the next run's route hook chooses. `ctx.models.cooldownUntil` reads the same cooldowns.
+		// no switch, the next run's route hook chooses. `ctx.models.cooldownUntil` reads the same cooldowns, and
+		// `ctx.models.current()` the route serving the session.
 		this.#extensionRunner?.setModelCooldowns?.({
 			recordFailure: (model, failure) =>
 				this.#router.recordFailure(model, {
@@ -3363,6 +3365,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					errorMessage: failure.reason,
 				}),
 			cooldownUntil: model => this.#router.cooldownUntil(model),
+			current: () => this.agent.state.model,
 		});
 		this.#cacheWarmer = config.cacheWarmer;
 		this.#dateCwdReminder = config.dateCwdReminder;
@@ -5027,14 +5030,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousTools = [...this.agent.state.tools];
 		await this.#followModelSwitch(from, to);
 		await this.#tools.syncAfterModelChange(previousEditMode, { retryFallback: !toRequested });
-		// A refusal credit replays the refused request's frozen `system` and `tools`: it holds only while the switch
-		// kept both.
-		const { systemPrompt, tools } = this.agent.state;
-		const surfaceKept =
-			this.#tools.resolveActiveEditMode() === previousEditMode &&
-			Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
-			tools.length === previousTools.length &&
-			tools.every((tool, index) => tool === previousTools[index]);
+		// A refusal credit replays the refused request's frozen `system` and `tools`: it holds only while the switch,
+		// and the listeners of its `retry_fallback_applied`, kept both.
+		const surfaceKept = (): boolean => {
+			const { systemPrompt, tools } = this.agent.state;
+			return (
+				this.#tools.resolveActiveEditMode() === previousEditMode &&
+				Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
+				tools.length === previousTools.length &&
+				tools.every((tool, index) => tool === previousTools[index])
+			);
+		};
 		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver);
 		if (await this.#maintenance.fitContextToRoute(to)) return undefined;
 		const stop: AgentRouteStop = {
