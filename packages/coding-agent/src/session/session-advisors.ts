@@ -358,6 +358,8 @@ interface ActiveAdvisor {
 	heldRoutes: Set<string>;
 	/** Why the hook passed over the routes before the one it chose: the route change's reason. */
 	routePassReason: string | undefined;
+	/** The effort the route a hook switched away from ran at: the route change names it (`from`). */
+	routeFromLevel: ThinkingLevel | undefined;
 	/** Set while a route other than the requested one serves; `served` gates `retry_fallback_succeeded`. */
 	routedFallback: { role: string; served: boolean } | undefined;
 	/**
@@ -1716,6 +1718,7 @@ export class SessionAdvisors {
 				refusedRoutes: new Set(),
 				heldRoutes: new Set(),
 				routePassReason: undefined,
+				routeFromLevel: undefined,
 				routedFallback: undefined,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
@@ -2153,6 +2156,7 @@ export class SessionAdvisors {
 				: (candidate.thinkingLevel ?? advisor.requested.thinkingLevel);
 			const level = resolveThinkingLevelForModel(model, named) ?? ThinkingLevel.Inherit;
 			if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(request.model)) {
+				advisor.routeFromLevel = advisor.thinkingLevel;
 				advisor.thinkingLevel = level;
 				return { model, thinkingLevel: toReasoningEffort(level) };
 			}
@@ -2196,7 +2200,8 @@ export class SessionAdvisors {
 			advisor.routedFallback = undefined;
 			return;
 		}
-		const from = formatRetryFallbackSelector(change.from, advisor.thinkingLevel);
+		const from = formatRetryFallbackSelector(change.from, advisor.routeFromLevel ?? advisor.thinkingLevel);
+		advisor.routeFromLevel = undefined;
 		const role = this.#host.resolveRetryFallbackRole(from, change.from, "advisor") ?? "advisor";
 		advisor.routedFallback = { role, served: false };
 		const reason = advisor.routePassReason;
