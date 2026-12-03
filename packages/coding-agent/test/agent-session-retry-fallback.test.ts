@@ -984,7 +984,8 @@ describe("AgentSession retry fallback", () => {
 	it("keeps the rendered system prompt across a retry-fallback hop that leaves the edit mode alone", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!primaryModel || !fallbackModel) {
+		const otherModel = getBundledModel("openai", "gpt-4o");
+		if (!primaryModel || !fallbackModel || !otherModel) {
 			throw new Error("Expected bundled test models to exist");
 		}
 
@@ -1035,11 +1036,14 @@ describe("AgentSession retry fallback", () => {
 		const primaryPrompt = [`model:${primaryModel.provider}/${primaryModel.id}`];
 		expect(sentPrompts).toEqual([primaryPrompt, primaryPrompt]);
 
-		// A deliberate switch after the hop compares against the model the prompt describes, so it
-		// still renders the fallback's policy.
+		// A deliberate switch to the model the hop already sends to leaves the requests' model as it is, so it keeps
+		// the prompt the hop kept; a switch that moves the requests to another model renders that model's policy.
 		await session.setModel(fallbackModel);
+		expect(rebuilds).toBe(0);
+		expect(session.agent.state.systemPrompt).toEqual(primaryPrompt);
+		await session.setModel(otherModel);
 		expect(rebuilds).toBe(1);
-		expect(session.agent.state.systemPrompt).toEqual([`model:${fallbackModel.provider}/${fallbackModel.id}`]);
+		expect(session.agent.state.systemPrompt).toEqual([`model:${otherModel.provider}/${otherModel.id}`]);
 	});
 
 	// The hop kept the primary's prompt, but a rebuild while on the fallback (memory recall, a tool

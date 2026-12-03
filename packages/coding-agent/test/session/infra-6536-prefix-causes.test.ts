@@ -9,7 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
-import type { Message } from "@oh-my-pi/pi-ai";
+import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -780,4 +780,87 @@ it("Row G: a tool change after an empty 429 keeps the failed request's tool decl
 		},
 		{ toolNames: [PROBE, "read"] },
 	);
+}, 60_000);
+
+/** The gateway's second model, the primary's retry fallback. */
+const FALLBACK = "claude-opus-5";
+
+/** The gateway's `models.yml` with {@link FALLBACK} served beside claude-opus-5-5. */
+function gatewayModelsWithFallbackYml(): string {
+	return `${gatewayModelsYml()}      - {id: ${FALLBACK}, name: Claude Opus 5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25}}\n`;
+}
+
+function overloaded(): Response {
+	return Response.json(
+		{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+		{ status: 529, headers: { "x-should-retry": "false" } },
+	);
+}
+
+/**
+ * Runs a session on claude-opus-5-5 whose first request the gateway refuses as overloaded, so the turn hops to
+ * {@link FALLBACK}; then `duringHop`, while the requests go to the fallback, and a prompt. Expects the two requests
+ * after the first on the fallback, and the prompt's request to continue the hop's.
+ */
+async function expectHopKeepsPrompt(
+	duringHop: (session: AgentSession, fallback: Model) => Promise<void>,
+): Promise<void> {
+	using dir = TempDir.createSync("@pi-prefix-causes-hop-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsWithFallbackYml());
+	const { requests, restore } = mockGatewayFetch(turn =>
+		turn === 1 ? overloaded() : answer(turn, { cacheWriteTokens: 100 }),
+	);
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const primary = modelRegistry.find("anthropic", "claude-opus-5-5");
+		const fallback = modelRegistry.find("anthropic", FALLBACK);
+		if (!primary || !fallback) throw new Error("Expected the gateway's claude-opus-5-5 and its fallback");
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({
+				"providers.cacheRetention": "long",
+				"retry.baseDelayMs": 1,
+				"retry.usageAwareFallback": false,
+				"retry.fallbackChains": { "anthropic/claude-opus-5-5": [`anthropic/${FALLBACK}`] },
+			}),
+			model: primary,
+			toolNames: ["read", "bash"],
+			contextFiles: [],
+			skills: [],
+		});
+		try {
+			// The primary is overloaded: the turn hops to the fallback, whose request keeps the primary's prompt.
+			await session.prompt("task");
+			expect(session.model?.id).toBe(FALLBACK);
+			await duringHop(session, fallback);
+			await session.prompt("next");
+		} finally {
+			await session.dispose();
+		}
+
+		expect(requests).toMatchObject([{ model: "claude-opus-5-5" }, { model: FALLBACK }, { model: FALLBACK }]);
+		const [, hopped, next] = requests;
+		expectContinues(hopped, next);
+	} finally {
+		restore();
+		authStorage.close();
+	}
+}
+
+it("O5: a switch to the model the session already runs on after a retry-fallback hop keeps the system prompt", async () => {
+	// A deliberate switch to the model the requests already go to, as a plugin's fallback logic or `/model` makes.
+	await expectHopKeepsPrompt(async (session, fallback) => {
+		await session.setModel(fallback);
+	});
+}, 60_000);
+
+it("O5: a rebuild during a retry-fallback hop keeps the Model line", async () => {
+	// A forced skills refresh rebuilds the base prompt while the requests stay on the fallback.
+	await expectHopKeepsPrompt(async session => {
+		await session.refreshSkills();
+	});
 }, 60_000);

@@ -9,6 +9,7 @@ import {
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
+import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	isRecord,
 	isStringList,
@@ -1582,15 +1583,24 @@ interface RestoredTranscript {
 }
 
 /**
+ * The Model line a retry-fallback hop keeps ({@link SessionTools.syncAfterModelChange}): `line` names the model the
+ * prompt was rendered for while the requests go to `requests`, the model the hop moved them to.
+ */
+interface KeptModelLine {
+	readonly line: string;
+	readonly requests: Model;
+}
+
+/**
  * The committed base prompt with what a commit records beside it ({@link SessionTools.basePromptState}): what it
  * lists, the roster it rendered and whether a roster change is held out of it, the surface the tool definitions render
  * from, the tool signature it was applied for, the model key and inline-descriptor decision it was rendered with, the
- * settings its build read, and the ones it did not read that changed since; what the base keeps in place of a
- * rebuild: the restored transcript's stored prompt with the build it stands in for (a move to another transcript ends
- * it), the build a release kept the stored bytes in place of, the held settings rebuild and the skill list the prompt
- * renders (a rebuild that renders the live state ends the hold and takes the registry's skills), and a spent hold not
- * yet ended; and what the transcript's last request declared for each tool, which a move to another transcript leaves
- * behind.
+ * Model line a retry-fallback hop keeps in it (a move to another transcript ends it), the settings its build read, and
+ * the ones it did not read that changed since; what the base keeps in place of a rebuild: the restored transcript's
+ * stored prompt with the build it stands in for (a move to another transcript ends it), the build a release kept the
+ * stored bytes in place of, the held settings rebuild and the skill list the prompt renders (a rebuild that renders
+ * the live state ends the hold and takes the registry's skills), and a spent hold not yet ended; and what the
+ * transcript's last request declared for each tool, which a move to another transcript leaves behind.
  */
 export interface SessionToolsSnapshot {
 	readonly systemPrompt: string[];
@@ -1600,6 +1610,7 @@ export interface SessionToolsSnapshot {
 	readonly surface: PromptSurface;
 	readonly appliedToolSignature: string | undefined;
 	readonly modelKey: string | undefined;
+	readonly modelLine: KeptModelLine | undefined;
 	readonly inlineDescriptors: boolean | undefined;
 	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
 	readonly unreadChanges: ReadonlyMap<AnySetting, unknown>;
@@ -1809,6 +1820,11 @@ export class SessionTools {
 	#promptSurfaceScope = new AsyncLocalStorage<PromptSurface>();
 	#toolRegistryMutationTail: Promise<void> = Promise.resolve();
 	#promptModelKey: string | undefined;
+	/**
+	 * The Model line the base prompt keeps while a retry-fallback hop sends the requests to another model than it
+	 * names ({@link promptModelString}); undefined while the line names the model the requests go to.
+	 */
+	#keptModelLine: KeptModelLine | undefined;
 	/** The model switch in progress, settled; see {@link settleModelSwitch}. */
 	#modelSwitch: Promise<void> | undefined;
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
@@ -1977,6 +1993,7 @@ export class SessionTools {
 			surface: this.#promptSurface,
 			appliedToolSignature: this.#lastAppliedToolSignature,
 			modelKey: this.#promptModelKey,
+			modelLine: this.#keptModelLine,
 			inlineDescriptors: this.#promptInlineDescriptors,
 			settingsRead: this.#promptSettingsRead,
 			unreadChanges: this.#promptUnreadChanges,
@@ -2014,6 +2031,7 @@ export class SessionTools {
 		this.#promptSurface = state.surface;
 		this.#lastAppliedToolSignature = state.appliedToolSignature;
 		this.#promptModelKey = state.modelKey;
+		this.#keptModelLine = state.modelLine;
 		this.#promptInlineDescriptors = state.inlineDescriptors;
 		this.#promptSettingsRead = state.settingsRead;
 		this.#promptUnreadChanges = state.unreadChanges;
@@ -2667,26 +2685,57 @@ export class SessionTools {
 	}
 
 	/**
-	 * Rebuilds model-dependent tool prompts after a model change.
+	 * The model the system prompt's Model line names: the model the requests go to, unless a retry-fallback hop moved
+	 * them while keeping the line ({@link syncAfterModelChange}). A rebuild while they stay on the hop's model renders
+	 * the line the prompt already has, so the provider reads the cached conversation on; once they move to another
+	 * model, the line names that model.
+	 */
+	get promptModelString(): string | undefined {
+		return this.#modelLineFor(this.#host.model());
+	}
+
+	/** The model the Model line names while the requests go to `model` ({@link promptModelString}). */
+	#modelLineFor(model: Model | undefined): string | undefined {
+		const kept = this.#keptModelLine;
+		if (kept && modelsAreEqual(model, kept.requests)) return kept.line;
+		return model && formatModelString(model);
+	}
+
+	/**
+	 * Rebuilds model-dependent tool prompts after a model change from `previousModel`, the model the requests went to.
 	 *
 	 * `retryFallback` marks a hop down the retry fallback chain. It keeps the Model line and the
 	 * Delegation wording the prompt was rendered with: re-rendering them changed the prompt's bytes,
-	 * and the provider then wrote the whole cached conversation again on every hop. It still rebuilds
-	 * when the hop changes what the request must carry for the new model: the edit-mode policy
-	 * (#11983), or the inline-descriptor decision, which also turns provider-side description pruning
-	 * on or off (#14200). The kept key makes a later switch back to the rendered model a no-op, and a
-	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes.
+	 * and the provider then wrote the whole cached conversation again on every hop. The line stays
+	 * through any rebuild while the requests stay on the hop's model ({@link promptModelString}). It
+	 * still rebuilds when the hop changes what the request must carry for the new model: the edit-mode
+	 * policy (#11983), or the inline-descriptor decision, which also turns provider-side description
+	 * pruning on or off (#14200). The kept key makes a later switch back to the rendered model a no-op.
+	 * A deliberate switch (`/model`, `setModel`, a context promotion) that moves the requests to another
+	 * model ends the kept line, and re-renders when the prompt describes another model. A switch to the
+	 * model a hop already sends to moves nothing: it keeps the prompt and its line, since re-rendering
+	 * them would change the Model line while the requests' model stays the same, and the provider would
+	 * write the whole cached conversation again.
 	 */
-	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
+	async syncAfterModelChange(
+		previousEditMode: EditModeSetting,
+		previousModel: Model | undefined,
+		options?: { retryFallback?: boolean },
+	): Promise<void> {
 		const currentEditMode = this.resolveActiveEditMode();
+		const currentModel = this.#host.model();
 		if (options?.retryFallback) {
+			const line = this.#modelLineFor(previousModel);
+			this.#keptModelLine = line !== undefined && currentModel ? { line, requests: currentModel } : undefined;
 			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
 			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) await this.refreshBaseSystemPrompt();
 			return;
 		}
 		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
+		const requestsMoved = !modelsAreEqual(previousModel, currentModel);
+		if (requestsMoved) this.#keptModelLine = undefined;
 		// The system prompt selects model-specific policy even when it does not display the model id.
-		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
+		const modelChanged = requestsMoved && this.#currentPromptModelKey() !== this.#promptModelKey;
 		if (editModeChanged || modelChanged) {
 			await this.refreshBaseSystemPrompt();
 		}
@@ -4343,12 +4392,15 @@ export class SessionTools {
 	 * The session moved to another transcript (`/new`, `/clear`, a switch to another session). A restored transcript
 	 * prompt was kept for the restored transcript's cache entry, which the next request does not read: it stops
 	 * standing in for this process's own build, so the rebuild that follows the move commits that build, and is due
-	 * at the next request should that rebuild fail. What the left transcript's last request declared stays with it:
-	 * the new transcript's record says what its own last request declared ({@link #transcriptDeclarations}).
+	 * at the next request should that rebuild fail. So does a Model line a retry-fallback hop kept for the left
+	 * transcript's cache entry ({@link promptModelString}): the rebuild names the model the requests go to. What the left
+	 * transcript's last request declared stays with it: the new transcript's record says what its own last request
+	 * declared ({@link #transcriptDeclarations}).
 	 */
 	leaveRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
 		this.#basePromptRestored = false;
+		this.#keptModelLine = undefined;
 		// The left transcript's hold records stay as they are in its session file.
 		this.#spentHold = undefined;
 		this.#sentDeclarations = undefined;
