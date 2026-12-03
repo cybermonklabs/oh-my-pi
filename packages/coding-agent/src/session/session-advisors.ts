@@ -360,6 +360,11 @@ interface ActiveAdvisor {
 	routePassReason: string | undefined;
 	/** The effort the route a hook switched away from ran at: the route change names it (`from`). */
 	routeFromLevel: ThinkingLevel | undefined;
+	/**
+	 * Whether the chain entry that named the route serving now is `:auto`: off its requested route, the advisor
+	 * then follows the primary's effort at each turn boundary, like an `auto` advisor on its requested route.
+	 */
+	routeAutoThinking: boolean;
 	/** Set while a route other than the requested one serves; `served` gates `retry_fallback_succeeded`. */
 	routedFallback: { role: string; served: boolean } | undefined;
 	/**
@@ -1719,6 +1724,7 @@ export class SessionAdvisors {
 				heldRoutes: new Set(),
 				routePassReason: undefined,
 				routeFromLevel: undefined,
+				routeAutoThinking: false,
 				routedFallback: undefined,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
@@ -2042,11 +2048,12 @@ export class SessionAdvisors {
 	#retuneAutoThinkingAdvisors(): void {
 		const requested = this.#autoAdvisorThinkingLevel();
 		for (const advisor of this.#advisors) {
-			// An `auto` advisor on its requested route follows the primary's effort; a fallback route keeps the
-			// effort its chain entry gave it.
+			// An `auto` advisor on its requested route, and an advisor on a route its chain named `:auto`, follow the
+			// primary's effort; a fallback route a concrete or bare entry named keeps the effort that entry gave it.
 			const onRequestedRoute =
 				formatModelStringWithRouting(advisor.model) === formatModelStringWithRouting(advisor.requested.model);
-			if (!advisor.requested.autoThinking || !onRequestedRoute || advisor.runtime.disposed) continue;
+			const followsPrimary = onRequestedRoute ? advisor.requested.autoThinking : advisor.routeAutoThinking;
+			if (!followsPrimary || advisor.runtime.disposed) continue;
 			const next =
 				resolveThinkingLevelForModel(advisor.model, automaticThinkingLevel(advisor.model, requested)) ??
 				ThinkingLevel.Inherit;
@@ -2150,6 +2157,7 @@ export class SessionAdvisors {
 		});
 		const serve = (candidate: RouteCandidate): AgentRouteChoice => {
 			const { model } = candidate;
+			advisor.routeAutoThinking = candidate.autoThinking === true;
 			// An `:auto` entry's level stands even when it is none (unverified thinking).
 			const named = candidate.autoThinking
 				? candidate.thinkingLevel
