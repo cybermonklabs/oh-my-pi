@@ -849,6 +849,104 @@ describe("queued message preparation", () => {
 		expect(userTexts(agent.state.messages)).toEqual(["ordinary", "first steer"]);
 		expect(ends[1]).toContain(first);
 	});
+
+	for (const row of [
+		{
+			name: "A1: a tag-filtered withdrawal of undelivered input takes only the matching messages and the run records the rest",
+			queue: "steering",
+		},
+		{
+			name: "A2: undelivered input withdrawn by tag is not requeued when its run ends",
+			queue: "followUp",
+		},
+	] as const) {
+		it(row.name, async () => {
+			const mock = createMockModel({ handler: { content: ["done"] } });
+			const agent = new Agent({
+				streamFn: mock.stream,
+				initialState: { model: mock.model },
+				steeringMode: "all",
+				followUpMode: "all",
+			});
+			const tag = "bridge-msg-1";
+			const first = { ...createUserMessage("first withdrawn"), tag };
+			const typed = createUserMessage("typed survivor");
+			const other = { ...createUserMessage("tagged survivor"), tag: "bridge-msg-2" };
+			const second = { ...createUserMessage("second withdrawn"), tag };
+			const batch = [first, typed, second, other];
+			const enqueue = (message: AgentMessage) =>
+				row.queue === "steering" ? agent.steer(message) : agent.followUp(message);
+			agent.setOnBeforeYield(() => {
+				agent.setOnBeforeYield(undefined);
+				for (const message of batch) enqueue(message);
+			});
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let calls = 0;
+			const removeGate = agent.addBeforeModelCallHook(async () => {
+				if (calls++ !== 1) return;
+				reached.resolve();
+				await release.promise;
+			});
+			const ends: AgentMessage[][] = [];
+			agent.subscribe(event => {
+				if (event.type === "agent_end") ends.push(event.messages);
+			});
+
+			const running = agent.prompt("ordinary");
+			try {
+				await reached.promise;
+				expect(agent.peekUndeliveredQueuedMessages()).toEqual(batch);
+				expect(queueView(agent)).toEqual({ steering: [], followUp: [], liveSteered: [] });
+
+				// The optional predicate operates on undelivered messages only. The no-arg form above
+				// still withdraws the whole undelivered batch for editor restoration.
+				const selective = agent as Agent & {
+					withdrawUndeliveredQueuedMessages(
+						matches: (message: AgentMessage) => boolean,
+					): { steering: AgentMessage[]; followUp: AgentMessage[] };
+				};
+				const result = selective.withdrawUndeliveredQueuedMessages(
+					message => message.role === "user" && message.tag === tag,
+				);
+				agent.abort();
+				expect(result).toEqual({
+					steering: row.queue === "steering" ? [first, second] : [],
+					followUp: row.queue === "followUp" ? [first, second] : [],
+				});
+				expect(agent.peekUndeliveredQueuedMessages()).toEqual([typed, other]);
+			} finally {
+				agent.abort();
+				release.resolve();
+				await running;
+				removeGate();
+			}
+
+			expect(mock.calls).toHaveLength(1);
+			expect(ends[0]).not.toContain(first);
+			expect(ends[0]).not.toContain(second);
+			expect(agent.peekUndeliveredQueuedMessages()).toEqual([]);
+			expect(queueView(agent)).toEqual({
+				steering: row.queue === "steering" ? [typed, other] : [],
+				followUp: row.queue === "followUp" ? [typed, other] : [],
+				liveSteered: [],
+			});
+			await agent.prompt("next prompt");
+			expect(agent.hasQueuedMessages()).toBe(false);
+			expect(agent.state.messages.filter(message => message.role === "user" && message.tag === tag)).toEqual([]);
+			expect(userTexts(agent.state.messages).filter(text => text.endsWith("survivor"))).toEqual([
+				"typed survivor",
+				"tagged survivor",
+			]);
+			expect(ends.flat()).toContain(typed);
+			expect(ends.flat()).toContain(other);
+			const laterRequests = mock.calls.slice(1).flatMap(call => userTexts(call.context.messages));
+			expect(laterRequests).not.toContain("first withdrawn");
+			expect(laterRequests).not.toContain("second withdrawn");
+			expect(laterRequests).toContain("typed survivor");
+			expect(laterRequests).toContain("tagged survivor");
+		});
+	}
 });
 
 describe("queued message gate", () => {

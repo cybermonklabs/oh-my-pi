@@ -1406,6 +1406,62 @@ describe("AgentSession aside delivery", () => {
 		expect(irc.drainDeferredWakes()).toEqual([wake]);
 		expect(irc.hasPending()).toBe(false);
 	});
+
+	it("I1: IrcBridge withdraws the asides with a named tag and the companions queued before each, from the aside queue and the deferred wakes, returns them in order and keeps every other record", () => {
+		const host: IrcBridgeHost = {
+			agent: {} as Agent,
+			sessionManager: {} as SessionManager,
+			isDisposed: () => false,
+			isStreaming: () => true,
+			planModeEnabled: () => false,
+			emitSessionEvent: async () => {},
+			wakeForIrc: () => {},
+		};
+		const irc = new IrcBridge(host);
+		const tag = "bridge-msg-1";
+		const user = (text: string, tag?: string): AgentMessage => ({
+			role: "user",
+			content: [{ type: "text", text }],
+			attribution: "user",
+			timestamp: Date.now(),
+			...(tag === undefined ? {} : { tag }),
+		});
+		const companion = (content: string): CustomMessage => ({
+			role: "custom",
+			customType: "ultrathink-notice",
+			content,
+			display: false,
+			attribution: "user",
+			timestamp: Date.now(),
+		});
+		const typed = user("typed aside");
+		const asideNotice = companion("aside notice");
+		const aside = user("matching aside", tag);
+		const keepNotice = companion("unrelated aside notice");
+		const otherAside = user("other aside", "bridge-msg-2");
+		const typedWake = user("typed wake");
+		const firstWakeNotice = companion("first wake notice");
+		const secondWakeNotice = companion("second wake notice");
+		const wake = user("matching wake", tag);
+		const otherWake = user("other wake", "bridge-msg-2");
+		irc.queueAside([typed, asideNotice, aside, keepNotice, otherAside]);
+		irc.queueDeferredWake([typedWake, firstWakeNotice, secondWakeNotice, wake, otherWake]);
+
+		const selective = irc as IrcBridge & {
+			withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[];
+		};
+		const matches = (record: AgentMessage) =>
+			(record.role === "user" || record.role === "custom") && record.tag === tag;
+		expect(selective.withdrawAsides(matches)).toEqual([asideNotice, aside, firstWakeNotice, secondWakeNotice, wake]);
+		const remaining = irc.clearPending();
+		expect(remaining.asides).toEqual([typed, keepNotice, otherAside]);
+		expect(remaining.deferredWakes).toEqual([typedWake, otherWake]);
+		expect([...remaining.asides, ...remaining.deferredWakes].some(matches)).toBe(false);
+		irc.restorePending(remaining);
+		expect(irc.drainPending()).toEqual([typed, keepNotice, otherAside]);
+		expect(irc.drainDeferredWakes()).toEqual([typedWake, otherWake]);
+	});
+
 	it("IrcBridge parks deferred wakes where turn injection cannot flush them", () => {
 		// A wake deferred while pooled must survive the next pooled turn's
 		// pre-dispatch flush and loop aside poll: with no observer attached,

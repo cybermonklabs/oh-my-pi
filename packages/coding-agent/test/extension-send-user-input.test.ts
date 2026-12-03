@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -23,20 +23,42 @@ import type {
 	InputEventResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, readJsonl, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
+import {
+	assertDelivery,
+	assertTagGone,
+	type Delivery,
+	OTHER,
+	OTHER_TAG,
+	pendingInput,
+	queueInput,
+	queueTarget,
+	TAG,
+	tagOf,
+	TARGET,
+	TYPED,
+	type WithdrawQueued,
+} from "./fixtures/queued-withdrawal";
+
+type Host = "runtime-init" | "interactive" | "interactive-reinit" | "acp" | "no-runner" | "unwired";
 
 interface Harness {
 	api: ExtensionAPI;
 	session: AgentSession;
 	manager: SessionManager;
+	mock: MockModel;
+	withdrawAction: () => Promise<unknown>;
+	prompt: (text: string) => Promise<unknown>;
 	/** Every message whose `message_start` reached the extension, in order. */
 	started: AgentMessage[];
 	/** Arguments each `/deploy` extension-command run received. */
@@ -62,6 +84,7 @@ describe("pi.sendUserInput", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let session: AgentSession | undefined;
+	let acpAgent: AcpAgent | undefined;
 	let tempDir: string | undefined;
 
 	beforeEach(async () => {
@@ -71,6 +94,8 @@ describe("pi.sendUserInput", () => {
 	});
 
 	afterEach(async () => {
+		await acpAgent?.dispose();
+		acpAgent = undefined;
 		await session?.dispose();
 		session = undefined;
 		authStorage.close();
@@ -85,19 +110,21 @@ describe("pi.sendUserInput", () => {
 		 * Which host wires the actions: `initializeExtensions`, as print, RPC and subagent sessions use (default),
 		 * the interactive TUI's controller, or a host that leaves `sendUserInput` out.
 		 */
-		host?: "runtime-init" | "interactive" | "unwired";
+		host?: Host;
+		inspectWithdrawal?: boolean;
 		/** An `input` handler the bridge extension registers. */
 		onInput?: (event: InputEvent) => InputEventResult | undefined;
 		/** The model's scripted replies, one per turn. */
-		responses?: MockResponse[];
+		responses?: MockHandler[];
 	}): Promise<Harness> {
-		const manager = SessionManager.inMemory();
+		const manager = SessionManager.inMemory(options?.inspectWithdrawal ? tempDir : undefined);
 		const runtime = new ExtensionRuntime();
 		const started: AgentMessage[] = [];
 		const deployRuns: string[] = [];
 		const statuses: string[] = [];
 		const invoking: Promise<unknown>[] = [];
 		let api: ExtensionAPI | undefined;
+		const contextActions: unknown[] = [];
 		const extension = await loadExtensionFromFactory(
 			pi => {
 				api = pi;
@@ -106,6 +133,13 @@ describe("pi.sendUserInput", () => {
 						deployRuns.push(args);
 					},
 				});
+				if (options?.inspectWithdrawal) {
+					pi.registerCommand("inspect-withdrawal", {
+						handler: async (_args, ctx) => {
+							contextActions.push(Reflect.get(ctx, "withdrawQueued"));
+						},
+					});
+				}
 				pi.on("message_start", event => {
 					started.push(event.message);
 				});
@@ -121,12 +155,15 @@ describe("pi.sendUserInput", () => {
 
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const mock = createMockModel({
+			responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
+			handler: options?.inspectWithdrawal ? { content: ["Done"] } : undefined,
+		});
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: createMockModel({
-				responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
-			}).stream,
+			convertToLlm: options?.inspectWithdrawal ? convertToLlm : undefined,
+			streamFn: mock.stream,
 		});
 		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, modelRegistry);
 		const created = new AgentSession({
@@ -135,12 +172,30 @@ describe("pi.sendUserInput", () => {
 			// No automatic retry, so a failed turn stays failed for `/retry`.
 			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
 			modelRegistry,
-			extensionRunner: runner,
+			extensionRunner: options?.host === "no-runner" ? undefined : runner,
 			skills: options?.skills,
 			skillsSettings: { enableSkillCommands: true },
 			promptTemplates: options?.promptTemplates,
+			customCommands:
+				options?.host === "no-runner"
+					? [
+							{
+								path: "inspect-withdrawal.ts",
+								resolvedPath: path.resolve("inspect-withdrawal.ts"),
+								source: "user",
+								command: {
+									name: "inspect-withdrawal",
+									description: "Read the command's withdrawal action",
+									execute: async (_args, ctx) => {
+										contextActions.push(Reflect.get(ctx, "withdrawQueued"));
+									},
+								},
+							},
+						]
+					: undefined,
 		});
 		session = created;
+		let prompt: Harness["prompt"] = text => created.prompt(text);
 
 		if (options?.host === "unwired") {
 			runner.initialize(
@@ -170,7 +225,7 @@ describe("pi.sendUserInput", () => {
 					getSystemPrompt: () => [],
 				},
 			);
-		} else if (options?.host === "interactive") {
+		} else if (options?.host === "interactive" || options?.host === "interactive-reinit") {
 			const ctx = {
 				session: created,
 				sessionManager: manager,
@@ -184,8 +239,21 @@ describe("pi.sendUserInput", () => {
 				// re-sync links next to the composer shapes; this host paints neither.
 				syncExtensionLinks: () => {},
 			} as unknown as InteractiveModeContext;
-			await new ExtensionUiController(ctx).initHooksAndCustomTools();
-		} else {
+			const controller = new ExtensionUiController(ctx);
+			await controller.initHooksAndCustomTools();
+			if (options.host === "interactive-reinit") controller.initializeHookRunner(runner.getUIContext(), true);
+		} else if (options?.host === "acp") {
+			const connection = {
+				sessionUpdate: async () => {},
+				extNotification: async () => {},
+				signal: new AbortController().signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const acp = (acpAgent = new AcpAgent(connection, async () => created, undefined, { persistSessions: false }));
+			await acp.initialize({ protocolVersion: 1, clientCapabilities: {} });
+			const { sessionId } = await acp.newSession({ cwd: manager.getCwd(), mcpServers: [] });
+			prompt = text => acp.prompt({ sessionId, prompt: [{ type: "text", text }] });
+		} else if (options?.host !== "no-runner") {
 			await initializeExtensions(created, {
 				reportSendError: (_action, error) => {
 					throw error;
@@ -198,7 +266,22 @@ describe("pi.sendUserInput", () => {
 				},
 			});
 		}
-		return { api, session: created, manager, started, deployRuns, statuses, invoking };
+		return {
+			api,
+			session: created,
+			manager,
+			mock,
+			started,
+			deployRuns,
+			statuses,
+			invoking,
+			prompt,
+			withdrawAction: async () => {
+				await created.prompt("/inspect-withdrawal");
+				expect(contextActions).toHaveLength(1);
+				return contextActions[0];
+			},
+		};
 	}
 
 	it("submits plain text as a user turn whose message carries the caller's tag", async () => {
@@ -377,10 +460,98 @@ describe("pi.sendUserInput", () => {
 		expect(await api.sendUserInput("hello there")).toEqual({ handled: "unavailable" });
 		expect(userTurns(started)).toHaveLength(0);
 	});
+
+	it("M0: a runner initialized without the action gives ctx.withdrawQueued === undefined", async () => {
+		const { withdrawAction } = await start({ host: "unwired", inspectWithdrawal: true });
+		expect(await withdrawAction()).toBeUndefined();
+	});
+
+	const kinds = [
+		{ name: "tagged steer", delivery: "steer" },
+		{ name: "tagged follow-up", delivery: "followUp" },
+		{ name: "tagged skill prompt", delivery: "steer", skill: true },
+		{ name: "tagged aside", delivery: "aside" },
+	] satisfies readonly { name: string; delivery: Delivery; skill?: boolean }[];
+	for (const row of [
+		{ name: "M1: runtime-init", host: "runtime-init", kinds },
+		{ name: "M2: initHooksAndCustomTools", host: "interactive", kinds },
+		{ name: "M3: initializeHookRunner", host: "interactive-reinit", kinds: [kinds[3]!] },
+		{ name: "M4: ACP", host: "acp", kinds: [kinds[0]!] },
+		{ name: "M5: no runner", host: "no-runner", kinds: [kinds[2]!] },
+	] as const) {
+		for (const kind of row.kinds) {
+			it(`${row.name} withdraws a ${kind.name}`, async () => {
+				const streaming = Promise.withResolvers<void>();
+				tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-mode-"));
+				const { session, manager, mock, prompt, withdrawAction } = await start({
+					host: row.host,
+					inspectWithdrawal: true,
+					responses: [
+						() => {
+							streaming.resolve();
+							return { content: ["working"], delayMs: 60_000 };
+						},
+					],
+				});
+				const running = prompt("first task");
+				try {
+					await streaming.promise;
+					const { delivery, skill } = kind;
+					const target = await queueTarget(session, delivery, { skill, companion: !skill });
+					await queueInput(session, delivery, TYPED, undefined, skill);
+					await queueInput(session, delivery, OTHER, OTHER_TAG, skill);
+					const queued = pendingInput(session);
+					if (delivery === "aside") {
+						expect(session.agent.hasQueuedAsides?.()).toBe(true);
+					} else {
+						expect(queued.map(tagOf)).toEqual([...(skill ? [] : [undefined]), TAG, undefined, OTHER_TAG]);
+					}
+
+					const observed = await withdrawAction();
+					expect(typeof observed).toBe("function");
+					const action = observed as WithdrawQueued;
+					const before = mock.calls.length;
+					expect(action([TAG])).toEqual({
+						withdrawn: [
+							{ tag: TAG, queue: delivery === "steer" ? "steering" : delivery, state: "queued", ...target },
+						],
+						taken: [],
+					});
+					assertTagGone(session, target.companions);
+					if (delivery === "aside") {
+						expect(session.agent.hasQueuedAsides?.()).toBe(true);
+					} else {
+						const queue = delivery === "steer" ? session.agent.peekSteeringQueue() : session.agent.peekFollowUpQueue();
+						expect(queue).toEqual(queued.slice(-2));
+						expect(pendingInput(session)).toEqual(queue);
+					}
+
+					await session.abort({ reason: USER_INTERRUPT_LABEL });
+					await running;
+					await session.waitForIdle();
+					await prompt("one more prompt");
+					await session.waitForIdle();
+					assertTagGone(session);
+					assertDelivery(session, manager, mock, before);
+				} finally {
+					if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+					await running;
+				}
+			});
+		}
+	}
 });
 
+interface RpcBridgeClient {
+	send: (command: { id: string; type: string; message?: string }) => Promise<void>;
+	next: (match: (frame: Record<string, unknown>) => boolean) => Promise<Record<string, unknown>>;
+	directory: string;
+}
+
 /** Frames a real RPC-mode process writes while a bridge extension forwards each input through `sendUserInput`. */
-async function runRpcBridge(inputs: string[]): Promise<{ frames: Record<string, unknown>[]; results: unknown[] }> {
+async function runRpcBridge(
+	inputs: string[] | ((client: RpcBridgeClient) => Promise<void>),
+): Promise<{ frames: Record<string, unknown>[]; results: unknown[] }> {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-rpc-${Snowflake.next()}-`));
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "send-user-input-rpc-agent.ts")], {
 		cwd: directory,
@@ -393,28 +564,42 @@ async function runRpcBridge(inputs: string[]): Promise<{ frames: Record<string, 
 	const stderr = new Response(child.stderr).text();
 	const frames: Record<string, unknown>[] = [];
 	const results: unknown[] = [];
-	const send = async (index: number): Promise<void> => {
-		child.stdin.write(
-			`${JSON.stringify({ type: "prompt", id: `p${index}`, message: `/bridge ${inputs[index]}` })}\n`,
-		);
+	const reader = readJsonl<unknown>(child.stdout)[Symbol.asyncIterator]();
+	const send: RpcBridgeClient["send"] = async command => {
+		child.stdin.write(`${JSON.stringify(command)}\n`);
 		await child.stdin.flush();
 	};
-	try {
-		await send(0);
-		for await (const frame of readJsonl<unknown>(child.stdout)) {
+	const next: RpcBridgeClient["next"] = async match => {
+		for (;;) {
+			const { value: frame, done } = await reader.next();
+			if (done) throw new Error(`RPC bridge ended early: ${await stderr}`);
 			if (!isRecord(frame)) continue;
 			frames.push(frame);
-			if (frame.type !== "extension_ui_request" || frame.method !== "notify") continue;
-			results.push(JSON.parse(String(frame.message)));
-			if (results.length === inputs.length) break;
-			await send(results.length);
+			if (frame.type === "extension_ui_request" && frame.method === "notify") {
+				results.push(JSON.parse(String(frame.message)));
+			}
+			if (match(frame)) return frame;
 		}
+	};
+	try {
+		if (typeof inputs === "function") {
+			await inputs({ send, next, directory });
+		} else {
+			for (const [index, input] of inputs.entries()) {
+				await send({ type: "prompt", id: `p${index}`, message: `/bridge ${input}` });
+				await next(frame => frame.type === "extension_ui_request" && frame.method === "notify");
+			}
+		}
+	} catch (error) {
+		child.kill();
+		throw error;
 	} finally {
 		child.stdin.end();
 		await child.exited;
+		await reader.return?.();
 		await removeWithRetries(directory);
 	}
-	if (results.length !== inputs.length) throw new Error(`RPC bridge ended early: ${await stderr}`);
+	await stderr;
 	return { frames, results };
 }
 
@@ -427,5 +612,64 @@ describe("pi.sendUserInput in RPC mode", () => {
 			expect.objectContaining({ type: "command_output", text: "Session renamed to Bridge title." }),
 		);
 		expect(frames).toContainEqual(expect.objectContaining({ type: "session_info_update", title: "Bridge title" }));
+	}, 30_000);
+
+	it("RPC1: withdraws a tagged steer and aside through a real RPC extension command", async () => {
+		await runRpcBridge(async ({ send, next, directory }) => {
+			const reply = async (id: string) => {
+				const frame = await next(frame => frame.type === "response" && frame.id === id);
+				expect(frame.success).toBe(true);
+				return frame.data;
+			};
+			const notify = async (): Promise<unknown> => {
+				const frame = await next(frame => frame.type === "extension_ui_request" && frame.method === "notify");
+				return JSON.parse(String(frame.message));
+			};
+
+			await next(frame => frame.type === "ready");
+			await send({ id: "start", type: "prompt", message: "park the RPC turn" });
+			await next(frame => frame.type === "agent_start");
+
+			const aside = "withdraw this RPC aside";
+			for (const [tag, deliverAs, text] of [[TAG, "steer", TARGET], [OTHER_TAG, "aside", aside]]) {
+				// The command's notification is published only after sendUserInput queues the actual message.
+				await send({ id: tag, type: "prompt", message: `/bridge ${JSON.stringify({ tag, deliverAs, text })}` });
+				expect(await notify()).toEqual({ handled: "prompt" });
+			}
+			await send({ id: "before", type: "get_state" });
+			expect(await reply("before")).toMatchObject({ queuedMessages: { steering: [TARGET] } });
+
+			await send({ id: "withdraw", type: "prompt", message: `/withdraw ${TAG} ${OTHER_TAG}` });
+			expect(await notify()).toEqual({
+				withdrawn: [
+					expect.objectContaining({
+						tag: TAG,
+						queue: "steering",
+						state: "queued",
+						message: expect.objectContaining({ tag: TAG }),
+						companions: [],
+					}),
+					expect.objectContaining({
+						tag: OTHER_TAG,
+						queue: "aside",
+						state: "queued",
+						message: expect.objectContaining({ tag: OTHER_TAG }),
+						companions: [],
+					}),
+				],
+				taken: [],
+			});
+			await send({ id: "after", type: "get_state" });
+			expect(await reply("after")).toMatchObject({ queuedMessages: { steering: [] } });
+			await send({ id: "stop", type: "abort" });
+			await reply("stop");
+			await send({ id: "next", type: "prompt", message: "one more RPC prompt" });
+			const completed = await next(frame => frame.type === "prompt_result" && frame.id === "next");
+			expect(completed.status).toBe("completed");
+
+			const request = await Bun.file(path.join(directory, "model-requests.json")).text();
+			expect(request).toContain("one more RPC prompt");
+			for (const marker of [TAG, TARGET, OTHER_TAG, aside]) expect(request).not.toContain(marker);
+		});
 	}, 30_000);
 });

@@ -9,8 +9,11 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { WithdrawQueued } from "./queued-withdrawal";
 
 // Real RPC mode; only the model response is scripted. A bridge extension: `/bridge <text>` forwards
 // `<text>` through `pi.sendUserInput` and reports the result as a `notify` UI request.
@@ -23,8 +26,27 @@ const extension = await loadExtensionFromFactory(
 	pi => {
 		pi.registerCommand("bridge", {
 			handler: async (args, ctx) => {
-				const result = await pi.sendUserInput(args);
-				ctx.ui.notify(JSON.stringify(result));
+				if (args.startsWith("{")) {
+					const input: unknown = JSON.parse(args);
+					if (
+						!isRecord(input) ||
+						typeof input.text !== "string" ||
+						typeof input.tag !== "string" ||
+						(input.deliverAs !== "steer" && input.deliverAs !== "aside")
+					) {
+						throw new Error("Expected tagged steering or aside input");
+					}
+					const result = await pi.sendUserInput(input.text, { tag: input.tag, deliverAs: input.deliverAs });
+					ctx.ui.notify(JSON.stringify(result));
+				} else {
+					ctx.ui.notify(JSON.stringify(await pi.sendUserInput(args)));
+				}
+			},
+		});
+		pi.registerCommand("withdraw", {
+			handler: async (args, ctx) => {
+				const host = ctx as { withdrawQueued?: WithdrawQueued };
+				ctx.ui.notify(JSON.stringify(host.withdrawQueued?.(args.split(/\s+/)) ?? null));
 			},
 		});
 	},
@@ -34,10 +56,23 @@ const extension = await loadExtensionFromFactory(
 	"bridge",
 );
 const extensionRunner = new ExtensionRunner([extension], runtime, process.cwd(), sessionManager, modelRegistry);
-const mock = createMockModel({ handler: { content: ["ok"] } });
+const requests: string[] = [];
+const mock = createMockModel({
+	handler: async context => {
+		const first = requests.length === 0;
+		const request = JSON.stringify(context.messages);
+		requests.push(request);
+		await Bun.write(path.join(process.cwd(), "model-requests.json"), `[${requests.join(",")}]`);
+		if (first && request.includes("park the RPC turn")) {
+			return { content: ["working"], delayMs: 60_000 };
+		}
+		return { content: ["ok"] };
+	},
+});
 const agent = new Agent({
 	getApiKey: () => "test-key",
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
+	convertToLlm,
 	streamFn: mock.stream,
 });
 const session = new AgentSession({
