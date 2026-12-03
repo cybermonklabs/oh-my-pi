@@ -3399,8 +3399,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
-			usageReadForNextCall: model =>
-				this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === model,
+			hasUsageFallbackConfirmer: () => this.#usageFallbackConfirmer !== undefined,
 			cyberPolicyClosure: () => this.#cyberPolicyClosure,
 			requestedModel: () => this.#requestedModel,
 			modelRouter: () => this.#router,
@@ -3446,6 +3445,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery = new TurnRecovery(recoveryHost, {
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
 			exclusiveRetryFallbackRole: config.exclusiveRetryFallbackRole,
+			routeTail: config.routeTail,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {

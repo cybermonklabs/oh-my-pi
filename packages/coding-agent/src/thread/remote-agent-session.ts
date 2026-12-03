@@ -542,6 +542,11 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#state.model;
 	}
 
+	/** The model the session asked for: the remote's snapshot names only the route serving it, so that route. */
+	get requestedModel(): Model | undefined {
+		return this.#state.model;
+	}
+
 	get thinkingLevel(): ThinkingLevel | undefined {
 		return this.#state.thinkingLevel;
 	}

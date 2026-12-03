@@ -1641,27 +1641,34 @@ const SESSION_LIST_ROLE = "session:list";
 /** Transcript entry with the candidates a list gave the session's requested model, read again on resume. */
 const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
 
-/** The data of a {@link MODEL_CANDIDATES_ENTRY_TYPE} entry: the role, the requested model and its candidates. */
+/**
+ * The data of a {@link MODEL_CANDIDATES_ENTRY_TYPE} entry: the role, the requested model, the list's later models
+ * (`chain`, the role's chain) and the candidates after the requested model's own chain (`tail`: a spawn's default
+ * chain, the parent's model).
+ */
 interface ModelCandidatesEntryData {
 	role: string;
 	primary: string;
 	chain: string[];
+	tail: string[];
 }
 
 /** The latest list candidates the session's transcript records, if any. */
 function readModelCandidatesEntry(sessionManager: SessionManager): ModelCandidatesEntryData | undefined {
 	const entries = sessionManager.getEntries();
+	const selectors = (value: unknown): value is string[] =>
+		Array.isArray(value) && value.every(selector => typeof selector === "string");
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
 		if (entry.type !== "custom" || entry.customType !== MODEL_CANDIDATES_ENTRY_TYPE) continue;
 		const data = entry.data as Partial<ModelCandidatesEntryData> | undefined;
-		if (
-			typeof data?.role === "string" &&
-			typeof data.primary === "string" &&
-			Array.isArray(data.chain) &&
-			data.chain.every(selector => typeof selector === "string")
-		) {
-			return { role: data.role, primary: data.primary, chain: data.chain };
+		if (typeof data?.role === "string" && typeof data.primary === "string" && selectors(data.chain)) {
+			return {
+				role: data.role,
+				primary: data.primary,
+				chain: data.chain,
+				tail: selectors(data.tail) ? data.tail : [],
+			};
 		}
 		return undefined;
 	}
@@ -3673,32 +3680,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					seenSelectors.add(fallbackSelector);
 					fallbackSelectors.push(fallbackSelector);
 				}
+				// After the requested model's own chain: the spawn's default chain (when the list names no later
+				// model), then the parent's model, which a task spawn or a cold revive names for a requested model
+				// without working credentials (the router passes over a keyless model). A subagent held to its named
+				// models takes no parent's model.
+				const tailSelectors: string[] = [];
 				if (fallbackSelectors.length === 0) {
 					for (const selector of options.modelPatternDefaultFallbackChain ?? []) {
 						if (typeof selector !== "string" || seenSelectors.has(selector)) continue;
 						seenSelectors.add(selector);
-						fallbackSelectors.push(selector);
+						tailSelectors.push(selector);
 					}
 				}
-				// The parent's model, which a task spawn or a cold revive names for a requested model without
-				// working credentials, is the last candidate: the router passes over a keyless model. A
-				// subagent held to its named models takes none.
 				if (
 					options.modelPatternAuthFallback &&
 					!heldToNamedModels &&
 					!seenSelectors.has(options.modelPatternAuthFallback)
 				) {
-					fallbackSelectors.push(options.modelPatternAuthFallback);
+					tailSelectors.push(options.modelPatternAuthFallback);
 				}
 				// A list makes its first model the requested one and the rest its candidates, under the spawn's
 				// role or, for a list given to a session, `session:list`; the transcript keeps them, so a resume
 				// without the list has the same candidates (`MODEL_CANDIDATES_ENTRY_TYPE`).
-				const role =
-					options.modelPatternFallbackRole ?? (fallbackSelectors.length > 0 ? SESSION_LIST_ROLE : undefined);
-				if (role && (fallbackSelectors.length > 0 || options.modelPatternDefaultFallbackChain?.length === 0)) {
+				const hasCandidates = fallbackSelectors.length > 0 || tailSelectors.length > 0;
+				const role = options.modelPatternFallbackRole ?? (hasCandidates ? SESSION_LIST_ROLE : undefined);
+				if (role && (hasCandidates || options.modelPatternDefaultFallbackChain?.length === 0)) {
 					installRetryFallbackRole(settings, role, { primary: primarySelector, chain: fallbackSelectors });
 					modelPatternRetryFallbackRole = role;
-					listCandidates = { role, primary: primarySelector, chain: fallbackSelectors };
+					listCandidates = { role, primary: primarySelector, chain: fallbackSelectors, tail: tailSelectors };
 				}
 				model = primary.model;
 				if (selectedExplicitThinkingLevel) {
@@ -5565,6 +5574,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			disableModelFallback: options.disableModelFallback,
 			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
+			routeTail: listCandidates?.tail,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
 			suppressAutoPrewalk: options.suppressAutoPrewalk,

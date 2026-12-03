@@ -4722,13 +4722,25 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// spawn) and marks whatever replaces it as a fallback. That holds whether
 			// or not the parent's model could stand in for it.
 			const { primaryAuthFailed, warning: modelResolutionWarning } = resolution;
-			const model = primaryAuthFailed ? undefined : resolution.model;
-			const resolvedThinkingLevel = primaryAuthFailed ? undefined : resolution.thinkingLevel;
-			const explicitThinkingLevel = !primaryAuthFailed && resolution.explicitThinkingLevel;
+			// A list makes its first model the requested one, with or without a key: a later entry (or the
+			// parent's model) the preflight found working is a candidate of that request, which session creation
+			// installs, not the request itself.
+			const firstListed =
+				modelPatterns.length > 1 && !options.perCallModelGrants
+					? resolveModelOverride([modelPatterns[0]], modelRegistry, settings).model
+					: undefined;
+			const servedByLaterEntry =
+				firstListed !== undefined &&
+				resolution.model !== undefined &&
+				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
+			const deferToList = primaryAuthFailed || servedByLaterEntry;
+			const model = deferToList ? undefined : resolution.model;
+			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
+			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
 			// Session creation resolves what dispatch could not: an explicit request
-			// it found no model for, a named model held to its own list, or any
-			// requested model without credentials.
-			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || primaryAuthFailed);
+			// it found no model for, a named model held to its own list, any
+			// requested model without credentials, or a list.
+			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || deferToList);
 			if (options.perCallModelGrants && !model) {
 				throw new PerCallModelError(
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
