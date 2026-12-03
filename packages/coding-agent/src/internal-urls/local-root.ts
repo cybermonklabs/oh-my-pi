@@ -10,6 +10,9 @@ export interface LocalProtocolOptions {
 	getSessionId?: () => string | null;
 }
 
+/** Name of the session's `local://` root folder inside its artifacts dir. */
+export const LOCAL_ROOT_DIR = "local";
+
 const WINDOWS_LOCAL_ROOT_MAX_CHARS = 180;
 
 function safeSessionId(options: LocalProtocolOptions): string {
@@ -29,7 +32,7 @@ function shortLocalRoot(options: LocalProtocolOptions): string {
 export function resolveLocalRoot(options: LocalProtocolOptions, platform: NodeJS.Platform = process.platform): string {
 	const artifactsDir = options.getArtifactsDir?.();
 	if (artifactsDir) {
-		const candidate = path.resolve(artifactsDir, "local");
+		const candidate = path.resolve(artifactsDir, LOCAL_ROOT_DIR);
 		if (platform === "win32" && candidate.length >= WINDOWS_LOCAL_ROOT_MAX_CHARS) {
 			return shortLocalRoot(options);
 		}
