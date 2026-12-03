@@ -590,8 +590,14 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		});
 		const mini = rows.model("openai", "gpt-4o-mini");
 
-		const prompted = live.prompt("Fail on Sol; Opus needs a compaction");
-		await withTimeout(compacting.promise, 10_000, "No compaction for Opus");
+		const prompted = live.prompt("Fail on Sol; Opus needs a compaction").then(
+			() => "ended",
+			() => "ended",
+		);
+		const reached = await Promise.race([compacting.promise.then(() => "compacting"), prompted]);
+		expect({ reached, routes: routesOf(requests), stop: lastRouteStopOf(live) }).toMatchObject({
+			reached: "compacting",
+		});
 		await live.setModel(mini);
 		release.resolve();
 		await prompted;
