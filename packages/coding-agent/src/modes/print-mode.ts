@@ -348,7 +348,6 @@ async function runPrintModeCore(
 		if (result.agentInvoked) {
 			admittedAgentTurn = true;
 			costCapRefusalBeforeTurn = refusalBeforeCommand;
-			lastRunRouteStop = undefined;
 		}
 		// A recovery command may have repaired a server the strict gate
 		// failed on, so the gate re-evaluates before the next model turn.
@@ -359,10 +358,8 @@ async function runPrintModeCore(
 	// Subscribed before initializeExtensions so events from a turn a
 	// session_start/resources_discover handler triggers are not lost.
 	session.subscribe(event => {
-		if (admittedAgentTurn) {
-			if (event.type === "agent_start") lastRunRouteStop = undefined;
-			else if (event.type === "agent_end") lastRunRouteStop = event.stop;
-		}
+		if (event.type === "agent_start") lastRunRouteStop = undefined;
+		else if (event.type === "agent_end") lastRunRouteStop = event.stop;
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyDeepJson(printableEvent(event), EVENT_JSON)}\n`);
