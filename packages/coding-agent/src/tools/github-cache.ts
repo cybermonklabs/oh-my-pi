@@ -8,10 +8,10 @@
  *   helpers swallow open/IO failures and degrade to "no cache" so a corrupt or
  *   unreadable DB never blocks a `gh` call.
  *
- *   Concurrent lookups of one row share one fetch, which no caller's
- *   AbortSignal reaches (an abort ends only that caller's wait). Warm reads
- *   of an unchanged stored row share one decoded copy while a caller holds
- *   its payload, so lookup results are read-only.
+ *   Concurrent lookups of one row share one fetch. A caller's abort ends its
+ *   own wait; the fetch aborts when its last waiter leaves. Warm reads of an
+ *   unchanged stored row share one decoded copy while a caller holds its
+ *   payload, so lookup results are read-only.
  *
  *   Soft TTL → return cached row directly.
  *   Stateful issue/PR rows past soft TTL but within hard TTL → refresh
@@ -31,6 +31,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getGithubCacheDbPath, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { WeakValueMap } from "@oh-my-pi/pi-utils/weak-value-map";
 import type { Settings } from "../config/settings";
 import { defaultGhHost, parseRepoRef } from "./gh-common";
 import { cfgGithubCacheEnabled, cfgGithubCacheHardTtlSec, cfgGithubCacheSoftTtlSec } from "./settings";
@@ -44,6 +45,9 @@ export type CacheKind = "issue" | "pr" | "pr-diff" | "mr-diff";
 
 const DEFAULT_CACHE_AUTH_KEY = "default";
 
+// A mapped type over `unknown` produces `{}`; untyped payloads must stay `unknown`.
+type ReadonlyPayload<T> = Readonly<T> | (unknown extends T ? T : never);
+
 export interface CachedView<T = unknown> {
 	authKey: string;
 	repo: string;
@@ -51,7 +55,7 @@ export interface CachedView<T = unknown> {
 	number: number;
 	includeComments: boolean;
 	fetchedAt: number;
-	payload: T;
+	readonly payload: ReadonlyPayload<T>;
 	rendered: string;
 	sourceUrl: string | undefined;
 }
@@ -351,38 +355,24 @@ function rowKey(
 }
 
 /**
- * The shared decoded copy of a live row: a weak reference to its payload, the
- * object every caller keeps while it uses the copy, and the `rowid` and
- * `fetched_at` of the row it was decoded from.
+ * The payload of each live row that {@link getCached} last returned, by row
+ * key. Warm reads share its decoded copy while a caller holds the payload
+ * and the row's `rowid` and `fetched_at` still match. Writes from this
+ * process drop the entry, and multi-row invalidations drop every entry.
  */
-interface DecodedRow {
-	payload: WeakRef<object>;
-	stamp: { rowid: number; fetchedAt: number };
-}
+const decodedRows = new WeakValueMap<string, object>();
+
+/** The decoded view and row stamp stay reachable only while the payload does. */
+const decodedViews = new WeakMap<object, { view: CachedView; stamp: { rowid: number; fetchedAt: number } }>();
+
+const SHARED_COPY = Symbol("sharedCopy");
 
 /**
- * The decoded copy of each live row that {@link getCached} last returned, by
- * row key. Warm reads of an unchanged row share it while a caller holds its
- * payload: the entry refers to the payload weakly, and {@link decodedViews}
- * keeps the rest of the copy exactly as long as the payload. A read takes it
- * only while the row's `rowid` and `fetched_at` still match, so another
- * process's write is seen; this process's writes and invalidations drop the
- * entry outright (a multi-row invalidation drops every entry).
+ * Keeps the shared decoded copy alive while `holder` is reachable. An enumerable
+ * symbol property survives object spreads but is omitted from JSON and structured clones.
  */
-const decodedRows = new Map<string, DecodedRow>();
-const decodedRowsCleanup = new FinalizationRegistry<{ key: string; ref: WeakRef<object> }>(({ key, ref }) => {
-	if (decodedRows.get(key)?.payload === ref) decodedRows.delete(key);
-});
-
-/** The whole decoded view of each shared payload; a `WeakMap` keeps it only while the payload is reachable. */
-const decodedViews = new WeakMap<object, CachedView<unknown>>();
-
-/** The shared payload each {@link keepSharedCopy} holder was built from. */
-const sharedCopyHolders = new WeakMap<object, unknown>();
-
-/** Keeps a lookup's shared decoded copy alive for as long as `holder`, an object built from it, is reachable. */
 export function keepSharedCopy<T extends object>(holder: T, shared: unknown): T {
-	sharedCopyHolders.set(holder, shared);
+	Reflect.set(holder, SHARED_COPY, shared);
 	return holder;
 }
 
@@ -410,11 +400,10 @@ export function getCached<T = unknown>(
 			.get(authKey, normalizedRepo, kind, number, includeFlag) as { rowid: number; fetched_at: number } | undefined;
 		if (!stamp) return null;
 		const key = rowKey(authKey, normalizedRepo, kind, number, includeComments);
-		const decoded = decodedRows.get(key);
+		const payloadHeld = decodedRows.get(key);
+		const decoded = payloadHeld && decodedViews.get(payloadHeld);
 		if (decoded && decoded.stamp.rowid === stamp.rowid && decoded.stamp.fetchedAt === stamp.fetched_at) {
-			const shared = decoded.payload.deref();
-			const held = shared && decodedViews.get(shared);
-			if (held) return held as CachedView<T>;
+			return decoded.view as CachedView<T>;
 		}
 		const row = db
 			.query(
@@ -422,9 +411,9 @@ export function getCached<T = unknown>(
 			)
 			.get(authKey, normalizedRepo, kind, number, includeFlag) as (Row & { rowid: number }) | undefined;
 		if (!row) return null;
-		let payload: T;
+		let payload: ReadonlyPayload<T>;
 		try {
-			payload = JSON.parse(row.payload) as T;
+			payload = JSON.parse(row.payload) as ReadonlyPayload<T>;
 		} catch (err) {
 			logger.debug("github cache: corrupt payload row, ignoring", { err: String(err), repo, kind, number });
 			return null;
@@ -441,10 +430,8 @@ export function getCached<T = unknown>(
 			sourceUrl: row.source_url ?? undefined,
 		};
 		if (typeof payload === "object" && payload !== null) {
-			const ref = new WeakRef<object>(payload);
-			decodedRows.set(key, { payload: ref, stamp: { rowid: row.rowid, fetchedAt: row.fetched_at } });
-			decodedViews.set(payload, view);
-			decodedRowsCleanup.register(payload, { key, ref });
+			decodedRows.set(key, payload);
+			decodedViews.set(payload, { view, stamp: { rowid: row.rowid, fetchedAt: row.fetched_at } });
 		}
 		return view;
 	} catch (err) {
@@ -577,9 +564,9 @@ export function getCachedGeneration<T = unknown>(
 			| (Row & { retained_at: number })
 			| undefined;
 		if (!row) return null;
-		let payload: T;
+		let payload: ReadonlyPayload<T>;
 		try {
-			payload = JSON.parse(row.payload) as T;
+			payload = JSON.parse(row.payload) as ReadonlyPayload<T>;
 		} catch (err) {
 			logger.debug("github cache: corrupt generation row, ignoring", { err: String(err), repo, kind, number });
 			return null;
@@ -811,11 +798,7 @@ export function resetForTests(): void {
 // Cache-aware lookup wrapper
 // ────────────────────────────────────────────────────────────────────────────
 
-export interface FreshResult<T> {
-	rendered: string;
-	sourceUrl: string | undefined;
-	payload: T;
-}
+export type FreshResult<T> = Pick<CachedView<T>, "rendered" | "sourceUrl" | "payload">;
 
 export interface CacheLookupOptions<T> {
 	repo: string;
@@ -828,12 +811,9 @@ export interface CacheLookupOptions<T> {
 	 * must bypass persistent cache reads/writes.
 	 */
 	authKey?: string | null;
-	/**
-	 * Fetches the live view. A lookup that concurrent calls share runs with no
-	 * signal; only an unshared fetch (cache disabled or no auth key) gets `signal`.
-	 */
+	/** Fetches the live view using only the signal supplied by the lookup. */
 	fetchFresh: (signal?: AbortSignal) => Promise<FreshResult<T>>;
-	/** The caller's signal. An abort ends this call's wait, never a shared fetch. */
+	/** The caller's signal ends its own wait. A shared fetch aborts when its last waiter leaves. */
 	signal?: AbortSignal;
 	settings?: Settings | undefined;
 	now?: number;
@@ -841,10 +821,7 @@ export interface CacheLookupOptions<T> {
 
 export type CacheStatus = "miss" | "fresh" | "refreshed" | "stale" | "disabled";
 
-export interface CacheLookupResult<T> {
-	rendered: string;
-	sourceUrl: string | undefined;
-	payload: T;
+export interface CacheLookupResult<T> extends FreshResult<T> {
 	status: CacheStatus;
 	fetchedAt: number;
 }
@@ -879,7 +856,7 @@ function storeResult<T>(
 	result: FreshResult<T>,
 	fetchedAt: number,
 ): void {
-	putCached<T>({
+	putCached({
 		authKey,
 		repo,
 		kind,
@@ -892,46 +869,53 @@ function storeResult<T>(
 	});
 }
 
+/** An aborted shared fetch stores nothing, even if the fetcher ignored its signal. */
 async function fetchAndStore<T>(
+	options: CacheLookupOptions<T>,
 	authKey: string,
-	repo: string,
-	kind: CacheKind,
-	number: number,
-	includeComments: boolean,
-	fetchFresh: () => Promise<FreshResult<T>>,
 	status: "miss" | "refreshed",
+	signal: AbortSignal,
 ): Promise<CacheLookupResult<T>> {
 	const epoch = invalidationEpoch;
-	const fresh = await fetchFresh();
+	const fresh = await options.fetchFresh(signal);
+	throwIfAborted(signal);
 	const fetchedAt = Date.now();
-	if (epoch === invalidationEpoch) storeResult(authKey, repo, kind, number, includeComments, fresh, fetchedAt);
+	if (epoch === invalidationEpoch) {
+		storeResult(authKey, options.repo, options.kind, options.number, options.includeComments, fresh, fetchedAt);
+	}
 	return { ...fresh, status, fetchedAt };
+}
+
+interface InflightLookup {
+	promise: Promise<CacheLookupResult<unknown>>;
+	controller: AbortController;
+	waiters: number;
 }
 
 /**
  * Lookups in flight, by row identity plus the invalidation epoch they started
  * in, so concurrent misses and refreshes of one row run one fetch and a call
- * that starts after an invalidation never joins a fetch from before it. A
- * lookup leaves the map once it settles, so a failure is never kept.
+ * that starts after an invalidation never joins a fetch from before it.
+ * A lookup leaves the map when it settles or its last waiter aborts.
  */
-const inflightLookups = new Map<string, Promise<CacheLookupResult<unknown>>>();
+const inflightLookups = new Map<string, InflightLookup>();
 
 function inflightKey<T>(options: CacheLookupOptions<T>, authKey: string): string {
 	const row = rowKey(authKey, normalizeRepo(options.repo), options.kind, options.number, options.includeComments);
 	return `${row}|${invalidationEpoch}`;
 }
 
-function trackInflight<T>(key: string, lookup: Promise<CacheLookupResult<T>>): void {
+function trackInflight(key: string, lookup: InflightLookup): void {
 	inflightLookups.set(key, lookup);
 	const settled = () => {
 		if (inflightLookups.get(key) === lookup) inflightLookups.delete(key);
 	};
-	void lookup.then(settled, settled);
+	void lookup.promise.then(settled, settled);
 }
 
 /**
- * Join the row's lookup in flight, or start it with no caller's signal, and
- * wait for it under the caller's signal: an abort ends only this call.
+ * Join or start the row's lookup. Each caller waits under its own signal;
+ * the fetch uses a separate signal so it can continue for the other waiters.
  */
 async function sharedFetchAndStore<T>(
 	options: CacheLookupOptions<T>,
@@ -940,22 +924,20 @@ async function sharedFetchAndStore<T>(
 ): Promise<CacheLookupResult<T>> {
 	throwIfAborted(options.signal);
 	const key = inflightKey(options, authKey);
-	let lookup = inflightLookups.get(key) as Promise<CacheLookupResult<T>> | undefined;
+	let lookup = inflightLookups.get(key);
 	if (!lookup) {
-		lookup = fetchAndStore(
-			authKey,
-			options.repo,
-			options.kind,
-			options.number,
-			options.includeComments,
-			options.fetchFresh,
-			status,
-		);
+		const controller = new AbortController();
+		lookup = { promise: fetchAndStore(options, authKey, status, controller.signal), controller, waiters: 0 };
 		trackInflight(key, lookup);
 	}
+	lookup.waiters += 1;
 	try {
-		return await untilAborted(options.signal, lookup);
+		return await untilAborted(options.signal, lookup.promise as Promise<CacheLookupResult<T>>);
 	} catch (err) {
+		if (options.signal?.aborted && inflightLookups.get(key) === lookup && --lookup.waiters === 0) {
+			inflightLookups.delete(key);
+			lookup.controller.abort();
+		}
 		throwIfAborted(options.signal);
 		throw err;
 	}
@@ -965,18 +947,10 @@ async function sharedFetchAndStore<T>(
 function scheduleBackgroundRefresh<T>(options: CacheLookupOptions<T>, authKey: string): void {
 	const key = inflightKey(options, authKey);
 	if (inflightLookups.has(key)) return;
-	const lookup = Promise.resolve().then(() =>
-		fetchAndStore(
-			authKey,
-			options.repo,
-			options.kind,
-			options.number,
-			options.includeComments,
-			options.fetchFresh,
-			"refreshed",
-		),
-	);
-	trackInflight(key, lookup);
+	const controller = new AbortController();
+	const lookup = Promise.resolve().then(() => fetchAndStore(options, authKey, "refreshed", controller.signal));
+	// A background refresh counts as a waiter until it settles.
+	trackInflight(key, { promise: lookup, controller, waiters: 1 });
 	lookup.catch(err => {
 		logger.debug("github cache: background refresh failed", {
 			err: String(err),
