@@ -1389,6 +1389,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastRouteStop: AgentRouteStop | undefined;
 	/** Counts those stops, so a caller that started a run tells its own stop from an older one. */
 	#routeStopCount = 0;
+	/**
+	 * Whether the last run ended on a route stop. Queued steers, follow-ups and IRC records then wait for
+	 * a later run (the next prompt) instead of restarting at once a run the same stop would end.
+	 */
+	#routeStopped = false;
 	/** The edit mode the agent's model had when the run's hook chose another route; its switch then compares with it. */
 	#routeFromEditMode: EditModeSetting | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
@@ -2316,6 +2321,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// non-streaming session, so without this guard it would wake/fold into the still-old context
 			// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 			if (this.#unsubscribeAgent === undefined) return;
+			// The last run ended on a route stop: a wake now would end on it again (see #routeStopped).
+			if (this.#routeStopped) return;
 			// An ACP client that defers agent-initiated turns owns the turn lifecycle: with no client
 			// prompt in flight it can neither show nor cancel a turn started here, and ACP v1 cannot
 			// represent one after its client turn ended. Leave the records queued, as the aside branches
@@ -5537,9 +5544,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
 		// Taken as the run emits it, before the queued handlers: the call that awaited the run reads it at once.
-		if (event.type === "agent_end" && event.stop) {
-			this.#lastRouteStop = event.stop;
-			this.#routeStopCount++;
+		if (event.type === "agent_end") {
+			this.#routeStopped = event.stop !== undefined;
+			if (event.stop) {
+				this.#lastRouteStop = event.stop;
+				this.#routeStopCount++;
+			}
 		}
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
@@ -13089,7 +13099,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
 	#canAutoContinueForFollowUp(): boolean {
-		if (this.isRetrying) return false;
+		if (this.isRetrying || this.#routeStopped) return false;
 		// Inside a client bracket the ordinary gates below still apply (not streaming,
 		// user-interrupt suppression, provider-valid tail for follow-up-only resumes).
 		if (this.#acpDefersAgentInitiatedTurns()) return false;
