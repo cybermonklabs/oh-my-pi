@@ -3857,6 +3857,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.agent.prepareInputMessages = this.#prepareInputMessages;
 		this.agent.settleInputMessages = this.#settleInputMessages;
+		this.agent.prepareInputSettlement = this.#prepareInputSettlement;
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
 		this.agent.hasPendingDrainedAside = this.#hasPendingDrainedAside;
 		this.agent.commitInputThinking = this.#commitInputThinking;
@@ -8996,6 +8997,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (this.agent.settleInputMessages === this.#settleInputMessages) {
 			this.agent.settleInputMessages = undefined;
+		}
+		if (this.agent.prepareInputSettlement === this.#prepareInputSettlement) {
+			this.agent.prepareInputSettlement = undefined;
 		}
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
 			this.agent.onInputMessagesEmitted = undefined;
@@ -15484,6 +15488,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#settleInputMessages = (messages: readonly AgentMessage[]): InputMessageReplacements | undefined =>
 		this.#unsubscribeAgent ? this.#providerBoundary.settleImageDescriptionFiles(messages) : undefined;
+
+	#prepareInputSettlement = (messages: readonly AgentMessage[]) =>
+		this.#unsubscribeAgent ? this.#providerBoundary.prepareImageDescriptionSettlement(messages) : undefined;
 
 	#onInputMessagesEmitted = (
 		messages: readonly AgentMessage[],

@@ -275,6 +275,44 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(await fs.readdir(testDir)).toEqual(["artifacts"]);
 	});
 
+	it("rolls back only new attachment links after a late collision", async () => {
+		const stub = makeCompleteStub("should not be used");
+		const artifactsDir = path.join(testDir, "artifacts");
+		const deps = makeDeps(artifactsDir, [textModel], stub.fn);
+		let staged: StagedImageDescriptionFiles | undefined;
+		deps.deferSave = files => {
+			staged = files;
+		};
+		const resized = await new Bun.Image(Buffer.from(TINY_PNG_BASE64, "base64"))
+			.resize(2, 2, { fit: "fill", filter: "nearest" })
+			.png()
+			.toBase64();
+		const blocks = await describeAttachedImagesForTextModel(
+			[TINY_PNG_BASE64, RED_1X1_PNG_BASE64, resized].map(data => ({ type: "image", data, mimeType: "image/png" })),
+			deps,
+		);
+		if (!staged) throw new Error("No deferred image publication");
+		const localDir = path.join(artifactsDir, "local");
+		const [reused, fresh, blocked] = blocks.map(block =>
+			path.join(localDir, block.text.match(/path="local:\/\/([^"]+)"/)![1]!),
+		);
+		await fs.mkdir(localDir, { recursive: true });
+		const existingBytes = Buffer.from(TINY_PNG_BASE64, "base64");
+		await fs.writeFile(reused!, existingBytes);
+		expect(staged.screen()).toEqual(blocks);
+		expect(await fs.readdir(localDir)).toEqual([path.basename(reused!)]);
+		await fs.mkdir(blocked!);
+		const rollback: Array<() => void> = [];
+		expect(staged.publish(rollback)).toEqual(blocks.slice(0, 2));
+		expect(rollback).toHaveLength(1);
+		for (const unlink of rollback) unlink();
+		expect(await Bun.file(fresh!).exists()).toBe(false);
+		expect(await fs.readFile(reused!)).toEqual(existingBytes);
+		expect((await fs.stat(blocked!)).isDirectory()).toBe(true);
+		expect(staged.publish()).toEqual(blocks.slice(0, 2));
+		expect((await fs.readFile(fresh!)).toString("base64")).toBe(RED_1X1_PNG_BASE64);
+	});
+
 	it("removes closed staging without exposing any local attachment", async () => {
 		const stub = makeCompleteStub("should not be used");
 		const deps = makeDeps(path.join(testDir, "artifacts"), [textModel], stub.fn);

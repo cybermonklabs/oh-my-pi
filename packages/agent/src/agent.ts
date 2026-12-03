@@ -652,6 +652,7 @@ export class Agent {
 	streamFn: StreamFn;
 	prepareInputMessages?: AgentLoopConfig["prepareInputMessages"];
 	settleInputMessages?: AgentLoopConfig["settleInputMessages"];
+	prepareInputSettlement?: AgentLoopConfig["prepareInputSettlement"];
 	/** Synchronous boundary where the loop commits input events. */
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
 	hasPendingDrainedAside?: AgentLoopConfig["hasPendingDrainedAside"];
@@ -2830,6 +2831,14 @@ export class Agent {
 						const withdrawn = this.#withdrawnMessages.get(loopAbortController);
 						const accepted = withdrawn ? messages.filter(message => !withdrawn.has(message)) : messages;
 						return this.settleInputMessages?.(accepted);
+					}
+				: undefined,
+			prepareInputSettlement: this.prepareInputSettlement
+				? messages => {
+						if (this.#abortController !== loopAbortController) return;
+						const withdrawn = this.#withdrawnMessages.get(loopAbortController);
+						const owned = withdrawn ? messages.filter(message => !withdrawn.has(message)) : messages;
+						return this.prepareInputSettlement?.(owned);
 					}
 				: undefined,
 			onInputMessagesEmitted: (messages, replacements, forProvider) => {

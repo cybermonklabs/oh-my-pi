@@ -266,6 +266,16 @@ export interface ProviderContextRequest {
  */
 export type InputMessageReplacements = ReadonlyMap<AgentMessage, readonly AgentMessage[]>;
 
+/** Input effects staged for the provider boundary. No effect may remain published across a correction wait. */
+export interface PreparedInputSettlement {
+	/** Edits needed before the first publication attempt. */
+	replacements?: InputMessageReplacements;
+	/** Return cumulative edits on a new failure, with no newly published effects left behind. */
+	publish(): InputMessageReplacements | undefined;
+	/** Accept publication or roll back only the newly published effects. The host owns private staging. */
+	finish(result: "accept" | "rollback"): void;
+}
+
 /** Configuration for the agent loop. */
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model;
@@ -397,8 +407,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		acceptedReplacements?: InputMessageReplacements,
 	) => InputMessageReplacements | undefined;
 
-	/** Settle input effects at acceptance. Return corrections to the prepared request, if any. */
+	/** Settle record-only input effects and return any companion edits. */
 	settleInputMessages?: (messages: readonly AgentMessage[]) => InputMessageReplacements | undefined;
+
+	/** Screen provider input effects while the input can still be withdrawn. */
+	prepareInputSettlement?: (messages: readonly AgentMessage[]) => PreparedInputSettlement | undefined;
 
 	/** Original input records committed to the event stream. `forProvider` distinguishes a request from record-only input. */
 	onInputMessagesEmitted?: (

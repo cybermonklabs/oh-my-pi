@@ -543,29 +543,31 @@ describe("queued message preparation", () => {
 		},
 	);
 
-	it.each([false, true])("stamps the accepted provider draft once (corrected: %s)", async corrected => {
+	it.each(["none", "screened", "late"] as const)("stamps the provider draft once (%s)", async correction => {
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const notice = createUserMessage("provisional attachment notice");
 		const input = { ...createUserMessage("queued input"), tag: "bridge-msg-1" };
 		const parameters = type({});
+		const order: string[] = [];
 		const agent = new Agent({
 			streamFn: mock.stream,
 			initialState: { model: mock.model },
 			followUpMode: "all",
-			transformProviderContext: context => ({
-				...context,
-				tools: [
-					{
-						name: userTexts(context.messages).includes("provisional attachment notice")
-							? "with_notice"
-							: "no_notice",
-						description: "Tool selected by the provider context",
-						parameters,
-					},
-				],
-			}),
+			transformProviderContext: context => {
+				const hasNotice = userTexts(context.messages).includes("provisional attachment notice");
+				order.push(hasNotice ? "prepare" : "correct");
+				return {
+					...context,
+					tools: [
+						{
+							name: hasNotice ? "with_notice" : "no_notice",
+							description: "Tool selected by the provider context",
+							parameters,
+						},
+					],
+				};
+			},
 		});
-		const order: string[] = [];
 		const receipts: string[][] = [];
 		agent.setCapturePreparedModelCall(draft => () => {
 			order.push("receipt");
@@ -574,9 +576,24 @@ describe("queued message preparation", () => {
 		agent.onInputMessagesEmitted = () => {
 			order.push("input");
 		};
-		agent.settleInputMessages = messages => {
-			order.push("settle");
-			if (corrected && messages.includes(notice)) return new Map([[notice, []]]);
+		agent.prepareInputSettlement = messages => {
+			order.push("screen");
+			const edits = messages.includes(notice) ? new Map([[notice, []]]) : undefined;
+			let first = true;
+			return {
+				replacements: correction === "screened" ? edits : undefined,
+				publish: () => {
+					order.push("publish");
+					if (first && correction === "late") {
+						first = false;
+						return edits;
+					}
+					return undefined;
+				},
+				finish: result => {
+					expect(result).toBe("accept");
+				},
+			};
 		};
 		const preview = {
 			systemPrompt: ["Prepared"],
@@ -584,7 +601,10 @@ describe("queued message preparation", () => {
 			claimsRecall: false,
 			messages: [],
 			isCurrent: () => true,
-			commit: () => true,
+			commit: () => {
+				order.push("commit");
+				return true;
+			},
 			delivery: {
 				commit: () => {
 					order.push("delivery");
@@ -599,14 +619,22 @@ describe("queued message preparation", () => {
 
 		await agent.continue();
 
-		expect(order).toEqual(
-			corrected ? ["settle", "input", "delivery", "receipt"] : ["settle", "receipt", "input", "delivery"],
-		);
-		const tool = corrected ? "no_notice" : "with_notice";
+		expect(order).toEqual([
+			"prepare",
+			"screen",
+			...(correction === "screened" ? ["correct"] : []),
+			"publish",
+			...(correction === "late" ? ["correct", "publish"] : []),
+			"commit",
+			"receipt",
+			"input",
+			"delivery",
+		]);
+		const tool = correction === "none" ? "with_notice" : "no_notice";
 		expect(receipts).toEqual([[tool]]);
 		expect(mock.calls).toHaveLength(1);
 		expect(mock.calls[0]?.context.tools?.map(tool => tool.name)).toEqual([tool]);
-		const expected = corrected ? ["queued input"] : ["provisional attachment notice", "queued input"];
+		const expected = correction === "none" ? ["provisional attachment notice", "queued input"] : ["queued input"];
 		expect(userTexts(mock.calls[0]!.context.messages)).toEqual(expected);
 		expect(userTexts(agent.state.messages)).toEqual(expected);
 	});

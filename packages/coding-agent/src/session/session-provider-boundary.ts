@@ -1,6 +1,6 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
-import type { Agent, AgentMessage, InputMessageReplacements } from "@oh-my-pi/pi-agent-core";
+import type { Agent, AgentMessage, InputMessageReplacements, PreparedInputSettlement } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -382,7 +382,7 @@ export class SessionProviderBoundary {
 		return content.length === notice.content.length ? notice : { ...notice, content };
 	}
 
-	/** Publish only at input acceptance. Return edits for the failed attachment blocks. */
+	/** Publish attachments that will be recorded without a provider request. */
 	settleImageDescriptionFiles(messages: readonly AgentMessage[]): InputMessageReplacements | undefined {
 		if (!this.#pendingImageSaves?.size) return undefined;
 		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
@@ -392,6 +392,60 @@ export class SessionProviderBoundary {
 			if (notice !== message) (replacements ??= new Map()).set(message, notice ? [notice] : []);
 		}
 		return replacements;
+	}
+
+	prepareImageDescriptionSettlement(messages: readonly AgentMessage[]): PreparedInputSettlement | undefined {
+		const pending = this.#pendingImageSaves;
+		if (!pending?.size) return undefined;
+		const saves: { message: CustomMessage; staged: StagedImageDescriptionFiles; blockCount: number }[] = [];
+		for (const message of messages) {
+			const staged = pending.get(message);
+			if (staged && message.role === "custom") saves.push({ message, staged, blockCount: message.content.length });
+		}
+		if (saves.length === 0) return undefined;
+
+		const newlyLinked: Array<() => void> = [];
+		const rollback = () => {
+			for (const unlink of newlyLinked) unlink();
+			newlyLinked.length = 0;
+		};
+		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
+		const collectEdits = (publish: boolean): InputMessageReplacements | undefined => {
+			let changed = false;
+			for (const save of saves) {
+				const { message, staged } = save;
+				const content = publish ? staged.publish(newlyLinked) : staged.screen();
+				if (content.length === save.blockCount) continue;
+				save.blockCount = content.length;
+				(replacements ??= new Map()).set(message, content.length > 0 ? [{ ...message, content }] : []);
+				changed = true;
+			}
+			return changed ? replacements : undefined;
+		};
+		return {
+			replacements: collectEdits(false),
+			publish: () => {
+				let canAccept = false;
+				try {
+					const edits = collectEdits(true);
+					canAccept = !edits;
+					return edits;
+				} finally {
+					// A late collision can invalidate earlier links in this attempt.
+					if (!canAccept) rollback();
+				}
+			},
+			finish: result => {
+				if (result === "rollback") {
+					rollback();
+					return;
+				}
+				for (const { message, staged } of saves) {
+					pending.delete(message);
+					staged.discard();
+				}
+			},
+		};
 	}
 
 	discardImageDescriptionFiles(notice: AgentMessage | undefined): void {

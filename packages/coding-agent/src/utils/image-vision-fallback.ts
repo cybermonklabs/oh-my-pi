@@ -83,7 +83,10 @@ export interface DescribeAttachedImagesDeps {
 }
 
 export interface StagedImageDescriptionFiles {
-	publish(): TextContent[];
+	/** Check destinations without publishing any files. */
+	screen(): TextContent[];
+	/** With a rollback list, keep staging and register only newly linked paths. */
+	publish(rollback?: Array<() => void>): TextContent[];
 	discard(): void;
 }
 
@@ -141,13 +144,14 @@ function matchesPublishedImage(staged: string, target: string): boolean {
 }
 
 /** Publish complete bytes without yielding to withdrawal or replacing an existing path. */
-function publishImage(staging: string, localRoot: string, fileName: string): boolean {
+function publishImage(staging: string, localRoot: string, fileName: string, rollback?: Array<() => void>): boolean {
 	const staged = path.join(staging, fileName);
 	const target = path.join(localRoot, fileName);
 	try {
 		fs.mkdirSync(localRoot, { recursive: true });
 		try {
 			fs.linkSync(staged, target);
+			rollback?.push(() => unlinkPublishedImage(staged, target));
 		} catch (error) {
 			if (!isEexist(error) || !matchesPublishedImage(staged, target)) throw error;
 		}
@@ -155,6 +159,24 @@ function publishImage(staging: string, localRoot: string, fileName: string): boo
 	} catch (error) {
 		logger.warn("failed to publish image attachment file", { fileName, error: toError(error).message });
 		return false;
+	}
+}
+
+function canPublishImage(staged: string, target: string): boolean {
+	try {
+		return matchesPublishedImage(staged, target);
+	} catch (error) {
+		return isEnoent(error);
+	}
+}
+
+function unlinkPublishedImage(staged: string, target: string): void {
+	try {
+		const source = fs.statSync(staged, { bigint: true });
+		const destination = fs.lstatSync(target, { bigint: true });
+		if (source.dev === destination.dev && source.ino === destination.ino) fs.unlinkSync(target);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
 	}
 }
 
@@ -377,13 +399,35 @@ export async function describeAttachedImagesForTextModel(
 		if (discardSignal?.aborted) return [];
 		const prepared = descriptions.filter(item => item !== undefined);
 		if (deps.deferSave && prepared.length > 0) {
+			let remaining = prepared;
+			const retain = (check: (localRoot: string, fileName: string) => boolean): TextContent[] => {
+				if (discarded) return [];
+				if (localOptions.getSessionId?.() !== sessionId) {
+					remaining = [];
+					return [];
+				}
+				const localRoot = resolveLocalRoot(localOptions);
+				const checked = new Map<string, boolean>();
+				remaining = remaining.filter(({ fileName }) => {
+					let kept = checked.get(fileName);
+					if (kept === undefined) {
+						kept = check(localRoot, fileName);
+						checked.set(fileName, kept);
+					}
+					return kept;
+				});
+				return remaining.map(item => item.block);
+			};
 			deps.deferSave({
-				publish: () => {
-					if (discarded) return [];
+				screen: () =>
+					retain((localRoot, fileName) =>
+						canPublishImage(path.join(staging, fileName), path.join(localRoot, fileName)),
+					),
+				publish: rollback => {
 					try {
-						return prepared.filter(item => publish(item.fileName)).map(item => item.block);
+						return retain((localRoot, fileName) => publishImage(staging, localRoot, fileName, rollback));
 					} finally {
-						discard();
+						if (!rollback) discard();
 					}
 				},
 				discard,

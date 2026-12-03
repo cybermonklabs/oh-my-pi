@@ -180,7 +180,7 @@ describe("pi.sendUserInput", () => {
 		/** The model's scripted replies, one per turn. */
 		responses?: MockHandler[];
 		transformContext?: (messages: AgentMessage[]) => Promise<AgentMessage[]>;
-		transformProviderContext?: (context: Context) => Context;
+		transformProviderContext?: (context: Context) => Context | Promise<Context>;
 		model?: Model;
 	}): Promise<Harness> {
 		const manager =
@@ -1099,6 +1099,143 @@ describe("pi.sendUserInput", () => {
 		} finally {
 			release.resolve();
 			await running;
+			models.mockRestore();
+		}
+	});
+
+	it.each([
+		{ label: "withdraws queued input while corrected attachment context is still preparing", withdraw: true },
+		{ label: "retains queued attachments after ordinary abort during correction", withdraw: false },
+	])("$label", async ({ withdraw }) => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-attachment-correction-"));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the bundled model");
+		const manager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const localProtocolOptions = {
+			getArtifactsDir: () => manager.getArtifactsDir(),
+			getSessionId: () => manager.getSessionId(),
+		};
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const correcting = Promise.withResolvers<void>();
+		const releaseCorrection = Promise.withResolvers<void>();
+		const models = spyOn(modelRegistry, "getAvailable").mockReturnValue([]);
+		const otherImage = await new Bun.Image(Buffer.from(ONE_PIXEL_PNG, "base64"))
+			.resize(8, 4, { fit: "fill", filter: "nearest" })
+			.png()
+			.toBase64();
+		let pathToKeep: string | undefined;
+		let pathToBlock: string | undefined;
+		let heldCorrection = false;
+		const { api, session, mock } = await start({
+			inspectWithdrawal: true,
+			model: { ...model, input: ["text"] },
+			sessionManager: manager,
+			onInput: event =>
+				event.text === TARGET
+					? { images: [ONE_PIXEL_PNG, otherImage].map(data => ({ type: "image", mimeType: "image/png", data })) }
+					: undefined,
+			transformProviderContext: async context => {
+				const text = context.messages.map(messageText).join("\n");
+				if (!text.includes(TARGET)) return context;
+				const names = [...text.matchAll(/path="local:\/\/([^"]+)"/g)].map(match => match[1]!);
+				if (!pathToKeep) {
+					expect(names).toHaveLength(2);
+					const localRoot = resolveLocalRoot(localProtocolOptions);
+					pathToKeep = path.join(localRoot, names[0]!);
+					pathToBlock = path.join(localRoot, names[1]!);
+					await fs.mkdir(pathToBlock, { recursive: true });
+				} else if (!heldCorrection) {
+					heldCorrection = true;
+					expect(names).toEqual([path.basename(pathToKeep)]);
+					correcting.resolve();
+					await releaseCorrection.promise;
+				}
+				return context;
+			},
+			responses: [
+				async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["opening answer"] };
+				},
+				{ content: ["next answer"] },
+			],
+		});
+		const running = session.prompt("hold the opening request");
+		let aborting: Promise<void> | undefined;
+		try {
+			await waitForPhase(started.promise, running, "the opening request");
+			expect(await api.sendUserInput(TARGET, { tag: TAG })).toEqual({ handled: "prompt" });
+			release.resolve();
+			await withTimeout(
+				waitForPhase(correcting.promise, running, "the corrected provider transform"),
+				2_000,
+				"the corrected provider transform did not start",
+			);
+			const publishedBeforeStop = await Bun.file(pathToKeep!).exists();
+			const result = withdraw ? session.withdrawQueued([TAG], { forInterrupt: true }) : undefined;
+			aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+			releaseCorrection.resolve();
+			if (result) {
+				expect({
+					withdrawn: result.withdrawn.map(({ tag, state }) => ({ tag, state })),
+					taken: result.taken,
+					publishedBeforeStop,
+				}).toEqual({ withdrawn: [{ tag: TAG, state: "dequeued" }], taken: [], publishedBeforeStop: false });
+			} else {
+				expect(publishedBeforeStop).toBe(false);
+			}
+			await aborting;
+			await running;
+			await session.waitForIdle();
+			if (!withdraw) {
+				expect(mock.calls).toHaveLength(2);
+				const keptUrl = `local://${path.basename(pathToKeep!)}`;
+				const blockedUrl = `local://${path.basename(pathToBlock!)}`;
+				const sent = mock.calls[1]!.context.messages.map(messageText).join("\n");
+				expect(sent).toContain(TARGET);
+				expect(sent).toContain(keptUrl);
+				expect(sent).not.toContain(blockedUrl);
+				expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
+					{ text: TARGET, tag: TAG },
+				]);
+				const notices = manager
+					.getBranch()
+					.filter(
+						entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
+					);
+				expect(notices).toHaveLength(1);
+				expect(notices[0]).toMatchObject({
+					content: [{ type: "text", text: expect.stringContaining(keptUrl) }],
+				});
+				const bytes = await fs.readFile(pathToKeep!);
+				expect(path.parse(pathToKeep!).name).toBe(`image-${Bun.hash(bytes.toString("base64")).toString(16)}`);
+				expect((await fs.stat(pathToBlock!)).isDirectory()).toBe(true);
+				return;
+			}
+			expect(mock.calls).toHaveLength(1);
+			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			expect(
+				manager
+					.getBranch()
+					.some(
+						entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
+					),
+			).toBe(false);
+			expect(await Bun.file(pathToKeep!).exists()).toBe(false);
+			expect((await fs.stat(pathToBlock!)).isDirectory()).toBe(true);
+			await session.prompt("a later independent request");
+			expect(mock.calls.map(call => call.context.messages.map(messageText).join("\n"))).toHaveLength(2);
+			const next = mock.calls[1]!.context.messages.map(messageText).join("\n");
+			expect(next).not.toContain(TARGET);
+			expect(next).not.toContain("local://image-");
+		} finally {
+			release.resolve();
+			releaseCorrection.resolve();
+			await Promise.allSettled([running, aborting]);
 			models.mockRestore();
 		}
 	});
