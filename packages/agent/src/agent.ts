@@ -440,9 +440,25 @@ interface CursorToolResultEntry {
 	additionalContext?: string;
 }
 
+interface QueuedMessageDelivery {
+	queue: QueuedMessageQueue;
+	controller: AbortController | undefined;
+	messages: AgentMessage[];
+	next: number;
+	additional: readonly AgentMessage[];
+}
+
+interface UndeliveredQueuedBatch {
+	queue: QueuedMessageQueue;
+	state: "dequeued" | "liveSteered";
+	messages: readonly AgentMessage[];
+	start: number;
+}
+
 interface LiveSteeredEntry {
 	message: AgentMessage;
 	controller: AbortController | undefined;
+	delivery: QueuedMessageDelivery;
 	/** Context preparation committed for the batch, carried by its last adopted entry. Never requeued. */
 	additional?: readonly AgentMessage[];
 }
@@ -513,6 +529,7 @@ export class Agent {
 	#steeringQueue: AgentMessage[] = [];
 	#followUpQueue: AgentMessage[] = [];
 	#queuedMessageClaims: Partial<Record<QueuedMessageQueue, QueuedMessageClaim>> = {};
+	#retryQueuedMessageClaims?: Partial<Record<QueuedMessageQueue, QueuedMessageClaim>>;
 	/**
 	 * Steering live steering took for the in-flight response (`onLiveSteeringTaken`) that the
 	 * transcript has not recorded yet, whether or not the provider accepted it. Kept apart from
@@ -523,19 +540,15 @@ export class Agent {
 	#liveSteered: LiveSteeredEntry[] = [];
 	/** Dequeued originals remain recoverable until their transcript events arrive. `additional` is
 	 *  the context preparation appended after them, which the transcript records with them. */
-	#queuedMessageDeliveries = new Set<{
-		queue: QueuedMessageQueue;
-		controller: AbortController | undefined;
-		messages: AgentMessage[];
-		next: number;
-		additional: readonly AgentMessage[];
-	}>();
+	#queuedMessageDeliveries = new Set<QueuedMessageDelivery>();
 	/**
 	 * Per run, the messages {@link withdrawUndeliveredQueuedMessages} took back that it must not record. Keyed
 	 * by the run, not the message: a withdrawn message an interrupt records later can live on as a session
 	 * entry, behind a compaction's cut too, and must not keep the aborted run's controller with it.
 	 */
 	#withdrawnMessages = new WeakMap<AbortController, WeakSet<AgentMessage>>();
+	/** Pending queue-delivery records, with whether the loop has emitted them to the event reader. */
+	#queuedInputEmissions?: { controller: AbortController; emitted: Map<AgentMessage, boolean> };
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
@@ -615,6 +628,8 @@ export class Agent {
 	#cursorToolResultDrain: CursorToolResultEntry[] | undefined;
 
 	streamFn: StreamFn;
+	/** Synchronous input-emission boundary for asides owned by the host. */
+	onAsideInputsEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
@@ -1324,57 +1339,73 @@ export class Agent {
 	}
 
 	async #prepareQueuedMessageBatch(queue: QueuedMessageQueue, signal: AbortSignal): Promise<AgentMessage[]> {
-		if (this.#queuedMessageClaims[queue]) return [];
-		const messages = queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages();
-		const prepare = this.prepareQueuedMessages;
-		if (messages.length === 0) return messages;
-		const runController = this.#abortController;
-		if (!prepare) {
-			this.#queuedMessageDeliveries.add({ queue, controller: runController, messages, next: 0, additional: [] });
-			this.#emitQueueChanged();
-			return messages;
-		}
-
-		const claim: QueuedMessageClaim = { messages, controller: new AbortController() };
-		this.#queuedMessageClaims[queue] = claim;
-		const preparationSignal = AbortSignal.any([signal, claim.controller.signal]);
-		this.#emitQueueChanged();
-		try {
-			const preparation = await prepare(messages, preparationSignal, queue);
-			signal.throwIfAborted();
-			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
-			const additional = preparation?.commit();
-			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
-			if (preparation && additional === undefined) {
-				// Stop this attempt before the loop can immediately reclaim the restored batch.
-				runController?.abort();
-				throw new DOMException("Queued message preparation cancelled", "AbortError");
+		for (;;) {
+			if (this.#queuedMessageClaims[queue]) return [];
+			const messages = queue === "steering" ? this.#dequeueSteeringMessages() : this.#dequeueFollowUpMessages();
+			const prepare = this.prepareQueuedMessages;
+			if (messages.length === 0) return messages;
+			const runController = this.#abortController;
+			if (!prepare) {
+				this.#trackQueuedMessageDelivery({ queue, controller: runController, messages, next: 0, additional: [] });
+				this.#emitQueueChanged();
+				return messages;
 			}
-			delete this.#queuedMessageClaims[queue];
-			this.#queuedMessageDeliveries.add({
-				queue,
-				controller: runController,
-				messages,
-				next: 0,
-				additional: additional ?? [],
-			});
+
+			const claim: QueuedMessageClaim = { messages, controller: new AbortController() };
+			this.#queuedMessageClaims[queue] = claim;
+			const preparationSignal = AbortSignal.any([signal, claim.controller.signal]);
 			this.#emitQueueChanged();
-			return additional?.length ? [...messages, ...additional] : messages;
-		} catch (error) {
-			if (signal.aborted) throw error;
-			if (preparationSignal.aborted || this.#queuedMessageClaims[queue] !== claim) return [];
-			throw error;
-		} finally {
-			if (this.#queuedMessageClaims[queue] === claim) this.#cancelQueuedMessagePreparation(queue, true);
+			let retry = false;
+			try {
+				const preparation = await prepare(messages, preparationSignal, queue);
+				signal.throwIfAborted();
+				if (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim) {
+					const additional = preparation?.commit();
+					if (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim) {
+						if (preparation && additional === undefined) {
+							// Stop this attempt before the loop can immediately reclaim the restored batch.
+							runController?.abort();
+							throw new DOMException("Queued message preparation cancelled", "AbortError");
+						}
+						delete this.#queuedMessageClaims[queue];
+						this.#trackQueuedMessageDelivery({
+							queue,
+							controller: runController,
+							messages,
+							next: 0,
+							additional: additional ?? [],
+						});
+						this.#emitQueueChanged();
+						return additional?.length ? [...messages, ...additional] : messages;
+					}
+				}
+			} catch (error) {
+				if (signal.aborted || (!preparationSignal.aborted && this.#queuedMessageClaims[queue] === claim))
+					throw error;
+			} finally {
+				if (this.#queuedMessageClaims[queue] === claim) this.#cancelQueuedMessagePreparation(queue, true);
+				const retries = this.#retryQueuedMessageClaims;
+				if (retries?.[queue] === claim) {
+					delete retries[queue];
+					retry = true;
+				}
+			}
+			// Selective withdrawal can leave this queue as the only way to open a continuation.
+			if (!retry || signal.aborted) return [];
 		}
 	}
 
 	#cancelQueuedMessagePreparation(queue: QueuedMessageQueue, restore = false): void {
 		if (!restore) {
+			if (this.#retryQueuedMessageClaims) delete this.#retryQueuedMessageClaims[queue];
 			for (const delivery of this.#queuedMessageDeliveries) {
 				if (delivery.queue === queue) this.#queuedMessageDeliveries.delete(delivery);
 			}
 		}
+		this.#cancelQueuedMessageClaim(queue, restore);
+	}
+
+	#cancelQueuedMessageClaim(queue: QueuedMessageQueue, restore = false): void {
 		const claim = this.#queuedMessageClaims[queue];
 		if (!claim) return;
 		delete this.#queuedMessageClaims[queue];
@@ -1391,7 +1422,21 @@ export class Agent {
 		claim.controller.abort();
 	}
 
+	#trackQueuedMessageDelivery(delivery: QueuedMessageDelivery): void {
+		this.#queuedMessageDeliveries.add(delivery);
+		const { controller, messages } = delivery;
+		if (!controller) return;
+		let inputs = this.#queuedInputEmissions;
+		if (inputs?.controller !== controller) {
+			inputs = this.#queuedInputEmissions = { controller, emitted: new Map() };
+		}
+		for (const message of messages) {
+			if (!inputs.emitted.has(message)) inputs.emitted.set(message, false);
+		}
+	}
+
 	#restoreUndeliveredQueuedMessages(controller: AbortController): void {
+		if (this.#queuedInputEmissions?.controller === controller) this.#queuedInputEmissions = undefined;
 		if (this.#queuedMessageDeliveries.size === 0 && this.#liveSteered.length === 0) return;
 		const restored: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
 		// Live steering was taken before anything the run still holds undelivered.
@@ -1429,7 +1474,7 @@ export class Agent {
 			adopted = true;
 			for (const message of pending) {
 				if (!taken.includes(message)) continue;
-				last = { message, controller: delivery.controller };
+				last = { message, controller: delivery.controller, delivery };
 				this.#liveSteered.push(last);
 			}
 			if (kept.length === 0) {
@@ -1453,37 +1498,79 @@ export class Agent {
 	 * dequeued for the next model call, oldest first. The aborted run then neither records it (or
 	 * the context prepared for it) nor requeues it.
 	 */
-	withdrawUndeliveredQueuedMessages(): { steering: AgentMessage[]; followUp: AgentMessage[] } {
+	withdrawUndeliveredQueuedMessages(matches?: (message: AgentMessage) => boolean): {
+		steering: AgentMessage[];
+		followUp: AgentMessage[];
+	} {
 		const withdrawn: Record<QueuedMessageQueue, AgentMessage[]> = { steering: [], followUp: [] };
-		const suppress = (message: AgentMessage, controller: AbortController | undefined) => {
-			if (!controller) return;
-			let withdrawnFromRun = this.#withdrawnMessages.get(controller);
-			if (!withdrawnFromRun) {
-				withdrawnFromRun = new WeakSet();
-				this.#withdrawnMessages.set(controller, withdrawnFromRun);
+		const shouldWithdraw = (message: AgentMessage): boolean =>
+			!matches || (!this.hasEmittedRunInput(message) && matches(message));
+		let keptLive: LiveSteeredEntry[] | undefined;
+		for (let i = 0; i < this.#liveSteered.length; i++) {
+			const entry = this.#liveSteered[i];
+			const { message, controller, additional, delivery } = entry;
+			if (!shouldWithdraw(message)) {
+				keptLive?.push(entry);
+				continue;
 			}
-			withdrawnFromRun.add(message);
-		};
-		for (const { message, controller, additional } of this.#liveSteered) {
+			keptLive ??= this.#liveSteered.slice(0, i);
 			withdrawn.steering.push(message);
-			suppress(message, controller);
-			for (const context of additional ?? []) suppress(context, controller);
+			this.#suppressRunMessages(controller, [message]);
+			if (additional?.length) {
+				// The extra context is attached to the last adopted entry of its delivery.
+				const survivor = keptLive.findLast(other => other.delivery === delivery);
+				if (survivor) survivor.additional = additional;
+				else this.#suppressRunMessages(controller, additional);
+			}
 		}
-		// Every snapshot counts live-steered messages as pending, so clearing
-		// them is a queue change even when the caller re-queues them right after.
-		const hadLiveSteered = this.#liveSteered.length > 0;
-		this.#liveSteered = [];
+		if (keptLive) this.#liveSteered = keptLive;
 		for (const delivery of this.#queuedMessageDeliveries) {
-			const pending = delivery.messages.slice(delivery.next);
-			withdrawn[delivery.queue].push(...pending);
-			for (const message of [...pending, ...delivery.additional]) suppress(message, delivery.controller);
+			const messages = withdrawn[delivery.queue];
+			const start = messages.length;
+			let kept: AgentMessage[] | undefined;
+			for (let i = delivery.next; i < delivery.messages.length; i++) {
+				const message = delivery.messages[i];
+				if (shouldWithdraw(message)) {
+					kept ??= delivery.messages.slice(delivery.next, i);
+					messages.push(message);
+				} else kept?.push(message);
+			}
+			if (!kept) continue;
+			this.#suppressRunMessages(delivery.controller, messages, start);
+			if (kept.length > 0) {
+				delivery.messages = kept;
+				delivery.next = 0;
+			} else {
+				if (!matches || delivery.next === 0) this.#suppressRunMessages(delivery.controller, delivery.additional);
+				this.#queuedMessageDeliveries.delete(delivery);
+			}
 		}
-		this.#queuedMessageDeliveries.clear();
 		if (withdrawn.steering.length > 0 || withdrawn.followUp.length > 0) {
 			this.queuedMessageGate?.release([...withdrawn.steering, ...withdrawn.followUp]);
 		}
-		if (hadLiveSteered) this.#emitQueueChanged();
+		// Only live-steered input still appears in the queue display.
+		if (keptLive) this.#emitQueueChanged();
 		return withdrawn;
+	}
+
+	/** Omit records the host has withdrawn from this run's transcript events. */
+	suppressCurrentRunMessages(messages: readonly AgentMessage[]): void {
+		this.#suppressRunMessages(this.#abortController, messages);
+	}
+
+	/** Whether a queued delivery record has been emitted but not yet appended. */
+	hasEmittedRunInput(message: AgentMessage): boolean {
+		return this.#queuedInputEmissions?.emitted.get(message) === true;
+	}
+
+	#suppressRunMessages(controller: AbortController | undefined, messages: readonly AgentMessage[], start = 0): void {
+		if (!controller || start === messages.length) return;
+		let withdrawn = this.#withdrawnMessages.get(controller);
+		if (!withdrawn) {
+			withdrawn = new WeakSet();
+			this.#withdrawnMessages.set(controller, withdrawn);
+		}
+		for (let i = start; i < messages.length; i++) withdrawn.add(messages[i]);
 	}
 
 	/** Steering live steering took for the streaming response; the transcript records it once
@@ -1723,6 +1810,28 @@ export class Agent {
 		this.#emitQueueChanged();
 	}
 
+	/** Remove pending records by identity, without disturbing deliveries a run already owns. */
+	removePendingQueuedMessages(removed: ReadonlySet<AgentMessage>): void {
+		let changed = false;
+		for (const queue of ["steering", "followUp"] as const) {
+			const pending = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+			const claim = this.#queuedMessageClaims[queue];
+			const cancelClaim = claim?.messages.some(message => removed.has(message)) ?? false;
+			if (!cancelClaim && !pending.some(message => removed.has(message))) continue;
+			const remaining = pending.filter(message => !removed.has(message));
+			if (cancelClaim && claim) {
+				remaining.unshift(...claim.messages.filter(message => !removed.has(message)));
+				if (remaining.length > 0) (this.#retryQueuedMessageClaims ??= {})[queue] = claim;
+			}
+			if (queue === "steering") this.#steeringQueue = remaining;
+			else this.#followUpQueue = remaining;
+			if (cancelClaim) this.#cancelQueuedMessageClaim(queue);
+			if (queue === "steering") this.#notifySteeringWaiters();
+			changed = true;
+		}
+		if (changed) this.#emitQueueChanged();
+	}
+
 	/**
 	 * Install `followUp` as the pending follow-up queue (same claim handling as
 	 * {@link replaceQueue}) and append `promoted` to the steering queue, then notify
@@ -1870,6 +1979,30 @@ export class Agent {
 			for (let i = delivery.next; i < delivery.messages.length; i++) messages.push(delivery.messages[i]);
 		}
 		return messages;
+	}
+
+	/** Read-only batch views for a synchronous scan. Check each record against the emission boundary. */
+	peekUndeliveredQueuedBatches(): UndeliveredQueuedBatch[] {
+		const batches: UndeliveredQueuedBatch[] = [];
+		let previous: QueuedMessageDelivery | undefined;
+		let live: AgentMessage[] | undefined;
+		for (const { message, delivery } of this.#liveSteered) {
+			if (!live || delivery !== previous) {
+				live = [];
+				batches.push({ queue: "steering", state: "liveSteered", messages: live, start: 0 });
+				previous = delivery;
+			}
+			live.push(message);
+		}
+		for (const delivery of this.#queuedMessageDeliveries) {
+			batches.push({
+				queue: delivery.queue,
+				state: "dequeued",
+				messages: delivery.messages,
+				start: delivery.next,
+			});
+		}
+		return batches;
 	}
 
 	/** Non-consuming view of the pending follow-up queue. See
@@ -2431,7 +2564,18 @@ export class Agent {
 				const steering = await this.#dequeueSteeringMessagesAfterHooks(signal ?? loopSignal);
 				return opening ? [...opening.messages, ...steering] : steering;
 			},
-			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
+			isUndeliveredQueuedMessage: message =>
+				this.#withdrawnMessages.get(loopAbortController)?.has(message) === true ||
+				this.#isUndeliveredQueuedMessage(message),
+			onInputMessagesEmitted: messages => {
+				if (this.#abortController !== loopAbortController) return;
+				this.onAsideInputsEmitted?.(messages);
+				const inputs = this.#queuedInputEmissions;
+				if (inputs?.controller !== loopAbortController) return;
+				for (const message of messages) {
+					if (inputs.emitted.get(message) === false) inputs.emitted.set(message, true);
+				}
+			},
 			hasSteeringMessages: () =>
 				steeringQueueState(
 					this.#steeringQueue,
@@ -2503,6 +2647,14 @@ export class Agent {
 						}
 						this.#state.streamMessage = null;
 						this.appendMessage(event.message);
+						const inputs = this.#queuedInputEmissions;
+						if (
+							inputs?.controller === loopAbortController &&
+							inputs.emitted.delete(event.message) &&
+							inputs.emitted.size === 0
+						) {
+							this.#queuedInputEmissions = undefined;
+						}
 						break;
 
 					case "tool_execution_start":

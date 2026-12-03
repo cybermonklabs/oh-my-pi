@@ -544,6 +544,15 @@ export interface AgentSessionConfig {
  */
 export type InputOrigin = "outside" | "inside";
 
+/** Lifetime of a tagged extension submission, until it is queued, starts, or is dropped. */
+export interface QueuedInputAdmission {
+	readonly withdrawn: boolean;
+	readonly signal: AbortSignal;
+	finish(): void;
+	/** Resume tracking only if a local command returned prompt text. */
+	resumePrompt(): void;
+}
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
 	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
@@ -589,6 +598,8 @@ export interface PromptOptions {
 	attribution?: MessageAttribution;
 	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
 	tag?: string;
+	/** Internal admission shared with the extension input handler. */
+	inputAdmission?: QueuedInputAdmission;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */

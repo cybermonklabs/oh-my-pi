@@ -24,6 +24,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import { resolveRpcSkillInvocation, runRpcSkillCommand } from "../../modes/rpc/rpc-skill-invocation";
 import type { AgentSession } from "../../session/agent-session";
+import type { QueuedInputAdmission } from "../../session/agent-session-types";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import type { SlashCommandHost } from "../../slash-commands/types";
@@ -84,6 +85,27 @@ export async function sendSessionUserInput(
 	options?: SendUserInputOptions,
 	host?: SlashCommandHost,
 ): Promise<SendUserInputResult> {
+	const tag = options?.tag;
+	const streamingBehavior = options?.deliverAs ?? "steer";
+	const admission = tag === undefined ? undefined : session.admitQueuedInput(tag, streamingBehavior);
+	try {
+		const result = await submitUserInput(session, text, options, host, admission);
+		return admission?.withdrawn ? { handled: "withdrawn" } : result;
+	} catch (error) {
+		if (admission?.withdrawn) return { handled: "withdrawn" };
+		throw error;
+	} finally {
+		admission?.finish();
+	}
+}
+
+async function submitUserInput(
+	session: AgentSession,
+	text: string,
+	options: SendUserInputOptions | undefined,
+	host: SlashCommandHost | undefined,
+	admission: QueuedInputAdmission | undefined,
+): Promise<SendUserInputResult> {
 	const streamingBehavior = options?.deliverAs ?? "steer";
 	const tag = options?.tag;
 	// A person's input the extension relays (`origin: "outside"`) ends the cyber-policy hold, as typed input does.
@@ -94,7 +116,8 @@ export async function sendSessionUserInput(
 	// forwards input through `sendUserInput` tells its own calls apart by `source`.
 	const runner = session.extensionRunner;
 	if (runner?.hasHandlers("input")) {
-		const input = await runner.emitInput(text, undefined, "extension");
+		const input = await runner.emitInput(text, undefined, "extension", admission && (() => admission.withdrawn));
+		if (admission?.withdrawn) return { handled: "withdrawn" };
 		if (input.handled) return { handled: "command" };
 		if (input.text !== undefined) text = input.text;
 		images = input.images;
@@ -103,7 +126,7 @@ export async function sendSessionUserInput(
 
 	const skill = resolveRpcSkillInvocation(session, text);
 	if (skill) {
-		await runRpcSkillCommand(session, skill, { streamingBehavior, images, tag, origin });
+		await runRpcSkillCommand(session, skill, { streamingBehavior, images, tag, origin, inputAdmission: admission });
 		return { handled: "skill" };
 	}
 
@@ -115,6 +138,8 @@ export async function sendSessionUserInput(
 		if (!builtin.handle) return { handled: "terminal-only" };
 		const commandHost = host ?? headlessSlashCommandHost(session);
 		const printed: string[] = [];
+		// A local command can have side effects as soon as its handler begins.
+		admission?.finish();
 		const result = await builtin.handle(parsed, {
 			session,
 			sessionManager: session.sessionManager,
@@ -131,7 +156,8 @@ export async function sendSessionUserInput(
 		});
 		const output = printed.length > 0 ? { output: printed.join("\n") } : undefined;
 		if (result && "prompt" in result) {
-			await session.prompt(result.prompt, { streamingBehavior, images, tag, origin });
+			admission?.resumePrompt();
+			await session.prompt(result.prompt, { streamingBehavior, images, tag, origin, inputAdmission: admission });
 			return { handled: "prompt", ...output };
 		}
 		// `/retry` and the like start a turn without submitting a message; hosts must not treat it as local.
@@ -139,7 +165,7 @@ export async function sendSessionUserInput(
 		return { handled: "command", ...agentInvoked, ...output };
 	}
 
-	const submitted = await session.prompt(text, { streamingBehavior, images, tag, origin });
-	// `prompt()` answers false only when an extension or custom command handled the text locally.
+	const submitted = await session.prompt(text, { streamingBehavior, images, tag, origin, inputAdmission: admission });
+	// The outer admission converts a withdrawn prompt separately from locally handled commands.
 	return { handled: submitted ? "prompt" : "command" };
 }

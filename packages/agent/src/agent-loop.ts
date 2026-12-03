@@ -1293,6 +1293,10 @@ async function runLoopBody(
 		for (const message of messages) unrecordedQueueInput.add(message);
 		return messages;
 	};
+	const emitInputs = (messages: readonly AgentMessage[]): void => {
+		if (messages.length > 0) config.onInputMessagesEmitted?.(messages);
+		emitInputMessages(stream, messages);
+	};
 	// The input the turn about to open records. Dequeued input an aborted run
 	// leaves to its host also leaves the context and the run's messages, which it
 	// joined while the call was prepared.
@@ -1329,7 +1333,7 @@ async function runLoopBody(
 		// the boundary park below. A turn already open still closes aborted.
 		if (turnOpen || modelCallOwed || recorded.length > 0) {
 			if (!turnOpen) stream.push({ type: "turn_start" });
-			emitInputMessages(stream, recorded);
+			emitInputs(recorded);
 			const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 			newMessages.push(aborted);
 			await emitTurnEnd(stream, currentContext, aborted, [], config, signal, { willContinue: false });
@@ -1340,7 +1344,7 @@ async function runLoopBody(
 	try {
 		let messagesToEmit = [...initialMessages];
 		if (isDeadlineExceeded(config.deadline)) {
-			emitInputMessages(stream, messagesToEmit);
+			emitInputs(messagesToEmit);
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 			return;
 		}
@@ -1352,7 +1356,7 @@ async function runLoopBody(
 		} catch (error) {
 			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
 			stream.push({ type: "turn_start" });
-			emitInputMessages(stream, messagesToEmit);
+			emitInputs(messagesToEmit);
 			throw error;
 		}
 		let harmonyRetryAttempt = 0;
@@ -1379,7 +1383,7 @@ async function runLoopBody(
 		// provider's pairing invariant.
 		if (resumeTail) {
 			stream.push({ type: "turn_start" });
-			emitInputMessages(stream, messagesToEmit);
+			emitInputs(messagesToEmit);
 			messagesToEmit = [];
 			turnOpen = true;
 			const executionResult = await executeToolCalls(
@@ -1422,7 +1426,7 @@ async function runLoopBody(
 			// Inner loop: process tool calls and steering messages
 			while (hasMoreToolCalls || pendingMessages.length > 0) {
 				if (isDeadlineExceeded(config.deadline)) {
-					emitInputMessages(stream, messagesToEmit);
+					emitInputs(messagesToEmit);
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 					return;
 				}
@@ -1434,8 +1438,20 @@ async function runLoopBody(
 				// input, leaves the run as an abort before that dequeue would have:
 				// the input goes back to its host, and only owed work still gets the
 				// model call that ends aborted.
-				if (signal?.aborted && pendingMessages.some(message => unrecordedQueueInput.has(message))) {
-					pendingMessages = pendingMessages.filter(message => !unrecordedQueueInput.has(message));
+				if (
+					signal?.aborted &&
+					pendingMessages.some(
+						message => unrecordedQueueInput.has(message) || config.isUndeliveredQueuedMessage?.(message),
+					)
+				) {
+					let discardedAsides: AgentMessage[] | undefined;
+					pendingMessages = pendingMessages.filter(message => {
+						if (unrecordedQueueInput.has(message)) return false;
+						if (!config.isUndeliveredQueuedMessage?.(message)) return true;
+						(discardedAsides ??= []).push(message);
+						return false;
+					});
+					if (discardedAsides) discardAsides(discardedAsides, new Error("Aside was withdrawn"));
 					if (!modelCallOwed && pendingMessages.length === 0) break;
 				}
 
@@ -1457,8 +1473,7 @@ async function runLoopBody(
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
 				const emitTurnInputs = () => {
-					emitInputMessages(
-						stream,
+					emitInputs(
 						recordedInput(
 							signal?.aborted
 								? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
@@ -1534,7 +1549,7 @@ async function runLoopBody(
 							config.onToolChoiceRejected?.();
 						} catch (error) {
 							stream.push({ type: "turn_start" });
-							emitInputMessages(stream, turnMessages);
+							emitInputs(turnMessages);
 							turnOpen = true;
 							throw error;
 						}

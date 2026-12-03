@@ -13,7 +13,7 @@ import {
 	type SkillRediscoverySource,
 } from "../../extensibility/skills";
 import type { AgentSession } from "../../session/agent-session";
-import type { InputOrigin } from "../../session/agent-session-types";
+import type { InputOrigin, QueuedInputAdmission } from "../../session/agent-session-types";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../session/messages";
 
 export type RpcSkillCommandSession = Pick<
@@ -53,6 +53,7 @@ export interface RpcSkillCommandOptions {
 	images?: ImageContent[];
 	/** Caller correlation id recorded as `tag` on the skill prompt message. */
 	tag?: string;
+	inputAdmission?: QueuedInputAdmission;
 	/** `"outside"` when a person or a client sent the invocation: it ends the session's cyber-policy hold. */
 	origin?: InputOrigin;
 }
@@ -69,8 +70,9 @@ export async function runRpcSkillCommand(
 	invocation: RpcSkillInvocation,
 	options: RpcSkillCommandOptions = {},
 ): Promise<boolean> {
-	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin } = options;
+	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin, inputAdmission } = options;
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
+	if (inputAdmission?.withdrawn) return false;
 	return session.promptCustomMessage(
 		{
 			customType: SKILL_PROMPT_MESSAGE_TYPE,
@@ -80,6 +82,6 @@ export async function runRpcSkillCommand(
 			attribution: "user",
 			...(tag !== undefined && { tag }),
 		},
-		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted, origin },
+		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted, origin, inputAdmission },
 	);
 }

@@ -1,6 +1,8 @@
 import { expect, spyOn } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { ExtensionContext, WithdrawnQueuedInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { contentText as extractContentText } from "@oh-my-pi/pi-coding-agent/extensibility/legacy-pi-transcript";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -14,32 +16,16 @@ export const OTHER = "keep this tagged input";
 export const NOTICE = "hidden notice for the withdrawn input";
 
 export type Delivery = "steer" | "followUp" | "aside";
-export type Queue = "steering" | "followUp" | "aside";
-
-interface WithdrawalResult {
-	withdrawn: readonly {
-		tag: string;
-		queue: Queue;
-		state: "admitting" | "queued" | "held" | "dequeued" | "drained" | "liveSteered";
-		message?: AgentMessage;
-		companions: readonly AgentMessage[];
-	}[];
-	taken: readonly string[];
-}
-
 // Keep the red tests loadable before the new API exists, without replacing any host action.
-export type WithdrawQueued = (tags: readonly string[], options?: { forInterrupt?: boolean }) => WithdrawalResult;
+export type WithdrawQueued = NonNullable<ExtensionContext["withdrawQueued"]>;
+export type Queue = WithdrawnQueuedInput["queue"];
 
 export function tagOf(message: AgentMessage): string | undefined {
 	return message.role === "user" || message.role === "custom" ? message.tag : undefined;
 }
 
 export function contentText(message: AgentMessage | { content: unknown }): string {
-	if (!("content" in message)) return "";
-	const { content } = message;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	return content.map(part => (part.type === "text" ? part.text : "")).join("");
+	return "content" in message ? extractContentText(message.content, "") : "";
 }
 
 export function pendingInput(session: AgentSession): AgentMessage[] {
@@ -110,7 +96,8 @@ export async function queueTarget(
 		expect(message).toMatchObject({ role: skill ? "custom" : "user", tag: TAG });
 		expect(contentText(message)).toContain(TARGET);
 		const companions = notice ? contents.slice(index - 1, index) : [];
-		if (notice) expect(companions).toEqual([expect.objectContaining({ customType: notice.customType, content: NOTICE })]);
+		if (notice)
+			expect(companions).toEqual([expect.objectContaining({ customType: notice.customType, content: NOTICE })]);
 		return { message, companions };
 	} finally {
 		asideInserts?.mockRestore();
@@ -147,5 +134,7 @@ export function assertDelivery(
 		expect(request).not.toContain(TARGET);
 		expect(request).not.toContain(NOTICE);
 	}
-	expect(laterRequests.some(request => request.includes(TYPED) && request.indexOf(TYPED) < request.indexOf(OTHER))).toBe(true);
+	expect(
+		laterRequests.some(request => request.includes(TYPED) && request.indexOf(TYPED) < request.indexOf(OTHER)),
+	).toBe(true);
 }

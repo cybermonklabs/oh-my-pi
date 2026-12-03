@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { Agent, type AgentMessage, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
+import { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -12,14 +14,19 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { PrewalkCoordinator } from "@oh-my-pi/pi-coding-agent/session/prewalk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
+import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assertDelivery,
 	assertTagGone,
 	contentText,
 	type Delivery,
+	hiddenCompanion,
 	OTHER,
 	OTHER_TAG,
 	pendingInput,
@@ -207,7 +214,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 					await queueSurvivors(session, survivors);
 					if (row.delivery === "aside") expect(session.agent.hasQueuedAsides?.()).toBe(true);
 					const discarded: AgentMessage[] = [];
-					const receipted = row.delivery === "aside" && row.companion ? [...target.companions, target.message] : [];
+					const receipted =
+						row.delivery === "aside" && row.companion ? [...target.companions, target.message] : [];
 					for (const record of receipted) {
 						Object.defineProperty(record, ASIDE_MESSAGE_DISCARD, {
 							value: () => discarded.push(record),
@@ -222,7 +230,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 					expect(discarded).toEqual(receipted);
 					if (survivors === "aside") expect(session.agent.hasQueuedAsides?.()).toBe(true);
 					else expectQueuedSurvivors(session, survivors);
-					if (row.delivery === "aside" && survivors === "steer") expect(session.agent.hasQueuedAsides?.()).toBe(false);
+					if (row.delivery === "aside" && survivors === "steer")
+						expect(session.agent.hasQueuedAsides?.()).toBe(false);
 					await finish(harness, running, before);
 					expect(discarded).toEqual(receipted);
 
@@ -241,15 +250,41 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	}
 
+	it("preserves the separately tagged hidden custom record immediately before a withdrawn input", async () => {
+		const harness = await createParkedSession();
+		const { session, mock, streamStarted } = harness;
+		const running = session.prompt("first task");
+		try {
+			await streamStarted;
+			await queueInput(session, "followUp", TYPED);
+			const independent = { ...hiddenCompanion(), content: OTHER, tag: OTHER_TAG };
+			session.agent.followUp(independent);
+			const target = await queueTarget(session, "followUp");
+			expect(session.agent.peekFollowUpQueue().slice(-2)).toEqual([independent, target.message]);
+			expect(withdraw(session, [TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "followUp", state: "queued", ...target }],
+				taken: [],
+			});
+			expect(session.agent.peekFollowUpQueue()[1]).toBe(independent);
+			expectQueuedSurvivors(session, "followUp");
+			await finish(harness, running, mock.calls.length);
+		} finally {
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
 	for (const survivors of ["steer", "aside"] as const) {
 		it(`W7: withdraws a tagged aside a deferred wake holds (survivors: ${survivors})`, async () => {
 			const poolStreamStarted = Promise.withResolvers<void>();
 			const harness = await createParkedSession(
 				survivors === "steer"
-					? [() => {
-							poolStreamStarted.resolve();
-							return { content: ["working in the pool"], delayMs: 60_000 };
-						}]
+					? [
+							() => {
+								poolStreamStarted.resolve();
+								return { content: ["working in the pool"], delayMs: 60_000 };
+							},
+						]
 					: [],
 			);
 			const { session, mock, streamStarted } = harness;
@@ -313,11 +348,13 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const releaseFirst = Promise.withResolvers<void>();
 		const claimed = Promise.withResolvers<AbortSignal>();
 		const releaseClaim = Promise.withResolvers<void>();
-		const harness = await createSession([async () => {
-			firstStarted.resolve();
-			await releaseFirst.promise;
-			return { content: ["first response"] };
-		}]);
+		const harness = await createSession([
+			async () => {
+				firstStarted.resolve();
+				await releaseFirst.promise;
+				return { content: ["first response"] };
+			},
+		]);
 		const { session, mock } = harness;
 		const preparations: AgentMessage[][] = [];
 		const prepare = session.agent.prepareQueuedMessages!;
@@ -366,11 +403,13 @@ describe("AgentSession tagged queue withdrawal", () => {
 	it("W9: withdraws a held tagged follow-up so its holder never puts it back", async () => {
 		const wakeStarted = Promise.withResolvers<void>();
 		const releaseWake = Promise.withResolvers<void>();
-		const harness = await createParkedSession([async () => {
-			wakeStarted.resolve();
-			await releaseWake.promise;
-			return { content: ["wake response"] };
-		}]);
+		const harness = await createParkedSession([
+			async () => {
+				wakeStarted.resolve();
+				await releaseWake.promise;
+				return { content: ["wake response"] };
+			},
+		]);
 		const { session, mock, streamStarted } = harness;
 		const running = session.prompt("first task");
 		try {
@@ -443,7 +482,9 @@ describe("AgentSession tagged queue withdrawal", () => {
 			const resent = "new submission with the same tag";
 			expect(await sendSessionUserInput(session, resent, { tag: TAG })).toEqual({ handled: "prompt" });
 			await session.waitForIdle();
-			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([{ text: resent, tag: TAG }]);
+			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
+				{ text: resent, tag: TAG },
+			]);
 			expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain(resent);
 		} finally {
 			released.resolve();
@@ -453,21 +494,153 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	});
 
+	it("does not start auto-prewalk classification after withdrawing during task setup", async () => {
+		const { session, mock } = await createSession([]);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const beginTask = spyOn(PrewalkCoordinator.prototype, "beginAutoTask").mockImplementation(() => {
+			entered.resolve();
+			return release.promise;
+		});
+		const classify = spyOn(PrewalkCoordinator.prototype, "classifyAuto").mockReturnValue(undefined);
+		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
+		try {
+			await entered.promise;
+			expect(withdraw(session, [TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+				taken: [],
+			});
+			release.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(classify).not.toHaveBeenCalled();
+			expect(mock.calls).toEqual([]);
+			assertTagGone(session);
+		} finally {
+			release.resolve();
+			await sending.catch(() => {});
+			beginTask.mockRestore();
+			classify.mockRestore();
+		}
+	});
+
+	it.each(["file mention generation", "image normalization"] as const)(
+		"does not request a vision description after withdrawing during %s",
+		async stage => {
+			const { session, mock } = await createSession([]);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const generate = spyOn(fileMentions, "generateFileMentionMessages").mockImplementation(async () => {
+				if (stage === "file mention generation") {
+					entered.resolve();
+					await release.promise;
+				}
+				return [
+					{
+						role: "fileMention",
+						files: [{ path: "shot.png", content: "", image: { type: "image", data: "", mimeType: "image/png" } }],
+						timestamp: Date.now(),
+					},
+				];
+			});
+			const normalize = spyOn(SessionProviderBoundary.prototype, "normalizeAgentMessageImages").mockImplementation(
+				async <T extends AgentMessage>(message: T) => {
+					if (stage === "image normalization" && message.role === "fileMention") {
+						entered.resolve();
+						await release.promise;
+					}
+					return message;
+				},
+			);
+			const describeImage = spyOn(
+				SessionProviderBoundary.prototype,
+				"buildImageDescriptionNotice",
+			).mockResolvedValue(undefined);
+			const sending = sendSessionUserInput(session, "@shot.png what is in the picture?", { tag: TAG });
+			try {
+				await entered.promise;
+				expect(withdraw(session, [TAG])).toEqual({
+					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+					taken: [],
+				});
+				release.resolve();
+				expect(await sending).toEqual({ handled: "withdrawn" });
+				expect(describeImage).not.toHaveBeenCalled();
+				expect(mock.calls).toEqual([]);
+				assertTagGone(session);
+			} finally {
+				release.resolve();
+				await sending.catch(() => {});
+				generate.mockRestore();
+				normalize.mockRestore();
+				describeImage.mockRestore();
+			}
+		},
+	);
+
+	it("cancels automatic thinking before its request and does not apply its result", async () => {
+		const { session, mock } = await createSession([]);
+		session.setThinkingLevel(AUTO_THINKING);
+		const originalEffort = session.thinkingLevel;
+		const entered = Promise.withResolvers<AbortSignal | undefined>();
+		const release = Promise.withResolvers<void>();
+		const requests: string[] = [];
+		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockImplementation(
+			async (input, options) => {
+				entered.resolve(options.signal);
+				await release.promise;
+				if (!options.signal?.aborted) requests.push(input.request);
+				return Effort.Medium;
+			},
+		);
+		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
+		try {
+			const signal = await entered.promise;
+			expect(withdraw(session, [TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+				taken: [],
+			});
+			expect(signal?.aborted).toBe(true);
+			release.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(requests).toEqual([]);
+			expect(session.thinkingLevel).toBe(originalEffort);
+			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+			expect(mock.calls).toEqual([]);
+			assertTagGone(session);
+		} finally {
+			release.resolve();
+			await sending.catch(() => {});
+			classify.mockRestore();
+		}
+	});
+
 	for (const row of [
-		{ name: "W11: leaves a tagged input the run dequeued for its next model call in the run and lists it as taken", interrupt: false },
-		{ name: "W12: with forInterrupt and an abort, a dequeued tagged input is never sent, recorded or requeued", interrupt: true },
-		{ name: "W14: with forInterrupt and an abort, a tagged aside the run drained is not recorded or folded", interrupt: true, aside: true },
+		{
+			name: "W11: leaves a tagged input the run dequeued for its next model call in the run and lists it as taken",
+			interrupt: false,
+		},
+		{
+			name: "W12: with forInterrupt and an abort, a dequeued tagged input is never sent, recorded or requeued",
+			interrupt: true,
+		},
+		{
+			name: "W14: with forInterrupt and an abort, a tagged aside the run drained is not recorded or folded",
+			interrupt: true,
+			aside: true,
+		},
 	]) {
 		it(row.name, async () => {
 			const firstStarted = Promise.withResolvers<void>();
 			const releaseFirst = Promise.withResolvers<void>();
 			const reached = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const harness = await createSession([async () => {
-				firstStarted.resolve();
-				await releaseFirst.promise;
-				return { content: ["first response"] };
-			}]);
+			const harness = await createSession([
+				async () => {
+					firstStarted.resolve();
+					await releaseFirst.promise;
+					return { content: ["first response"] };
+				},
+			]);
 			const { session, manager, mock } = harness;
 			let calls = 0;
 			let preparedRequest = "";
@@ -500,7 +673,14 @@ describe("AgentSession tagged queue withdrawal", () => {
 					const result = withdraw(session, [TAG], { forInterrupt: true });
 					aborting = session.abort(interrupt);
 					expect(result).toEqual({
-						withdrawn: [{ tag: TAG, queue: row.aside ? "aside" : "steering", state: row.aside ? "drained" : "dequeued", ...target }],
+						withdrawn: [
+							{
+								tag: TAG,
+								queue: row.aside ? "aside" : "steering",
+								state: row.aside ? "drained" : "dequeued",
+								...target,
+							},
+						],
 						taken: [],
 					});
 					assertTagGone(session);
@@ -518,7 +698,9 @@ describe("AgentSession tagged queue withdrawal", () => {
 					const inputs = [TARGET, TYPED, OTHER];
 					for (const text of inputs) expect(JSON.stringify(mock.calls[before]?.context.messages)).toContain(text);
 					expect(persistedTranscript(manager).filter(message => inputs.includes(message.text))).toEqual([
-						{ text: TARGET, tag: TAG }, { text: TYPED, tag: undefined }, { text: OTHER, tag: OTHER_TAG },
+						{ text: TARGET, tag: TAG },
+						{ text: TYPED, tag: undefined },
+						{ text: OTHER, tag: OTHER_TAG },
 					]);
 					expect(session.agent.state.messages.map(tagOf)).toContain(TAG);
 				}
@@ -533,25 +715,68 @@ describe("AgentSession tagged queue withdrawal", () => {
 		});
 	}
 
+	it.each(["steer", "aside"] as const)(
+		"does not withdraw an emitted %s before its transcript append",
+		async delivery => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { session, manager, mock } = await createSession([
+				async () => {
+					entered.resolve();
+					await release.promise;
+					return { content: ["first response"] };
+				},
+			]);
+			const observed: { recorded: boolean; result: unknown }[] = [];
+			const unsubscribe = session.agent.subscribe(event => {
+				if (event.type !== "message_start" || tagOf(event.message) !== TAG) return;
+				observed.push({
+					recorded: session.agent.state.messages.includes(event.message),
+					result: withdraw(session, [TAG]),
+				});
+			});
+			const running = session.prompt("first task");
+			try {
+				await entered.promise;
+				const target = await queueTarget(session, delivery, { companion: true });
+				release.resolve();
+				await running;
+				expect(observed).toEqual([{ recorded: false, result: { withdrawn: [], taken: [] } }]);
+				expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
+					{ text: TARGET, tag: TAG },
+				]);
+				expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain(TARGET);
+				expect(session.agent.state.messages).toContain(target.message);
+			} finally {
+				release.resolve();
+				unsubscribe();
+				if (session.isStreaming) await session.abort(interrupt);
+				await running;
+			}
+		},
+	);
+
 	it("W13: with forInterrupt and an abort, a live-steered tagged input is not recorded or requeued", async () => {
 		const streamStarted = Promise.withResolvers<void>();
 		const accepted = Promise.withResolvers<string>();
-		const harness = await createSession([async (_context, options) => {
-			const { liveSteering, signal } = options ?? {};
-			streamStarted.resolve();
-			try {
-				if (!liveSteering || !signal) throw new Error("Expected a live steering channel");
-				await liveSteering.wait(signal);
-				const claim = await liveSteering.claim(signal);
-				if (!claim) throw new Error("Provider did not take the tagged steer");
-				claim.accept();
-				accepted.resolve(JSON.stringify(claim.messages));
-				return { content: ["working"], delayMs: 60_000 };
-			} catch (error) {
-				accepted.reject(error);
-				throw error;
-			}
-		}]);
+		const harness = await createSession([
+			async (_context, options) => {
+				const { liveSteering, signal } = options ?? {};
+				streamStarted.resolve();
+				try {
+					if (!liveSteering || !signal) throw new Error("Expected a live steering channel");
+					await liveSteering.wait(signal);
+					const claim = await liveSteering.claim(signal);
+					if (!claim) throw new Error("Provider did not take the tagged steer");
+					claim.accept();
+					accepted.resolve(JSON.stringify(claim.messages));
+					return { content: ["working"], delayMs: 60_000 };
+				} catch (error) {
+					accepted.reject(error);
+					throw error;
+				}
+			},
+		]);
 		const { session, mock } = harness;
 		const running = session.prompt("first task");
 		let aborting: Promise<void> | undefined;
@@ -643,7 +868,9 @@ describe("AgentSession tagged queue withdrawal", () => {
 			await session.waitForIdle();
 			const texts = [TARGET, TYPED, OTHER];
 			expect(persistedTranscript(manager).filter(message => texts.includes(message.text))).toEqual([
-				{ text: TARGET, tag: TAG }, { text: TYPED, tag: undefined }, { text: OTHER, tag: OTHER_TAG },
+				{ text: TARGET, tag: TAG },
+				{ text: TYPED, tag: undefined },
+				{ text: OTHER, tag: OTHER_TAG },
 			]);
 			for (const text of texts) expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain(text);
 		} finally {
@@ -688,6 +915,62 @@ describe("AgentSession tagged queue withdrawal", () => {
 		} finally {
 			release.resolve();
 			await switching?.catch(() => {});
+			setSessionFile.mockRestore();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it("does not report a drained aside after a session switch joins its disconnected run", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const finishFirst = Promise.withResolvers<void>();
+		const asideReached = Promise.withResolvers<AgentMessage[]>();
+		const releaseCall = Promise.withResolvers<void>();
+		const switchReached = Promise.withResolvers<void>();
+		const releaseSwitch = Promise.withResolvers<void>();
+		const { session, manager, mock, temp } = await createSession([
+			async () => {
+				firstStarted.resolve();
+				await finishFirst.promise;
+				return { content: ["first response"] };
+			},
+		]);
+		let calls = 0;
+		const removeGate = session.agent.addBeforeModelCallHook(async (_signal, context) => {
+			if (calls++ !== 1) return;
+			asideReached.resolve(context.messages.slice());
+			await releaseCall.promise;
+		});
+		const setSessionFile = spyOn(manager, "setSessionFile").mockImplementation(async () => {
+			switchReached.resolve();
+			await releaseSwitch.promise;
+			throw new Error("forced switch failure");
+		});
+		const running = session.prompt("first task");
+		let switching: Promise<boolean> | undefined;
+		try {
+			await firstStarted.promise;
+			await queueTarget(session, "aside", { companion: true });
+			finishFirst.resolve();
+			expect((await asideReached.promise).map(tagOf)).toContain(TAG);
+			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [TAG] });
+			switching = session.switchSession(temp.join("target.jsonl"));
+			releaseCall.resolve();
+			await switchReached.promise;
+			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
+			expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [] });
+			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			expect(mock.calls).toHaveLength(1);
+			releaseSwitch.resolve();
+			await expect(switching).rejects.toThrow("forced switch failure");
+			await running;
+			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
+		} finally {
+			finishFirst.resolve();
+			releaseCall.resolve();
+			releaseSwitch.resolve();
+			await switching?.catch(() => {});
+			removeGate();
 			setSessionFile.mockRestore();
 			if (session.isStreaming) await session.abort(interrupt);
 			await running;

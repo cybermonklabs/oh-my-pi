@@ -78,6 +78,56 @@ describe("queued message preparation", () => {
 		expect(agent.hasQueuedMessages()).toBe(false);
 	});
 
+	it("retries opening steering after selective removal with an assistant tail and no follow-up", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model }, steeringMode: "all" });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		const target = { ...createUserMessage("withdraw this steer"), tag: "bridge-msg-1" };
+		const survivor = { ...createUserMessage("keep this steer"), tag: "bridge-msg-2" };
+		const late = createUserMessage("late steer");
+		const entered = Promise.withResolvers<AbortSignal>();
+		const release = Promise.withResolvers<void>();
+		const attempts: (readonly AgentMessage[])[] = [];
+		const commits: (readonly AgentMessage[])[] = [];
+		agent.prepareQueuedMessages = async (messages, signal) => {
+			attempts.push(messages);
+			if (messages.includes(target)) {
+				entered.resolve(signal);
+				await release.promise;
+			}
+			return {
+				commit: () => {
+					commits.push(messages);
+					return [];
+				},
+			};
+		};
+		agent.steer(target);
+		agent.steer(survivor);
+
+		const running = agent.continue();
+		try {
+			const signal = await entered.promise;
+			agent.removePendingQueuedMessages(new Set([target]));
+			expect(signal.aborted).toBe(true);
+			expect(agent.peekSteeringQueue()).toEqual([survivor]);
+			agent.steer(late);
+		} finally {
+			release.resolve();
+			await running;
+		}
+
+		expect(attempts).toEqual([
+			[target, survivor],
+			[survivor, late],
+		]);
+		expect(commits).toEqual([[survivor, late]]);
+		expect(mock.calls).toHaveLength(1);
+		expect(userTexts(mock.calls[0]!.context.messages)).toEqual(["keep this steer", "late steer"]);
+		expect(userTexts(agent.state.messages)).toEqual(["keep this steer", "late steer"]);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
 	it("prepares idle follow-up batches separately in one-at-a-time mode", async () => {
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
@@ -902,9 +952,10 @@ describe("queued message preparation", () => {
 				// The optional predicate operates on undelivered messages only. The no-arg form above
 				// still withdraws the whole undelivered batch for editor restoration.
 				const selective = agent as Agent & {
-					withdrawUndeliveredQueuedMessages(
-						matches: (message: AgentMessage) => boolean,
-					): { steering: AgentMessage[]; followUp: AgentMessage[] };
+					withdrawUndeliveredQueuedMessages(matches: (message: AgentMessage) => boolean): {
+						steering: AgentMessage[];
+						followUp: AgentMessage[];
+					};
 				};
 				const result = selective.withdrawUndeliveredQueuedMessages(
 					message => message.role === "user" && message.tag === tag,

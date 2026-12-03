@@ -5,7 +5,7 @@
  * which inputs start a turn, which run locally, which it must refuse, and how
  * to find the message its input became (`tag` on `message_start`).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,6 +15,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { LoadedCustomCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
@@ -29,18 +30,25 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { convertToLlm, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	convertToLlm,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, readJsonl, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import {
 	assertDelivery,
 	assertTagGone,
+	contentText as messageText,
 	type Delivery,
 	OTHER,
 	OTHER_TAG,
 	pendingInput,
+	persistedTranscript,
 	queueInput,
 	queueTarget,
 	TAG,
@@ -67,13 +75,6 @@ interface Harness {
 	statuses: string[];
 	/** Each turn-ownership task `initializeExtensions` reported for a `sendUserInput` call, in order. */
 	invoking: Promise<unknown>[];
-}
-
-function messageText(message: AgentMessage): string {
-	if (!("content" in message)) return "";
-	const { content } = message;
-	if (typeof content === "string") return content;
-	return content.map(part => (part.type === "text" ? part.text : "")).join("");
 }
 
 function userTurns(started: AgentMessage[]): AgentMessage[] {
@@ -113,7 +114,10 @@ describe("pi.sendUserInput", () => {
 		host?: Host;
 		inspectWithdrawal?: boolean;
 		/** An `input` handler the bridge extension registers. */
-		onInput?: (event: InputEvent) => InputEventResult | undefined;
+		onInput?: (event: InputEvent) => InputEventResult | undefined | Promise<InputEventResult | undefined>;
+		secondInput?: (event: InputEvent) => InputEventResult | undefined;
+		beforeAgentStart?: (text: string) => Promise<void>;
+		customCommands?: LoadedCustomCommand[];
 		/** The model's scripted replies, one per turn. */
 		responses?: MockHandler[];
 	}): Promise<Harness> {
@@ -145,6 +149,15 @@ describe("pi.sendUserInput", () => {
 				});
 				const onInput = options?.onInput;
 				if (onInput) pi.on("input", event => onInput(event));
+				const secondInput = options?.secondInput;
+				if (secondInput) pi.on("input", event => secondInput(event));
+				const beforeAgentStart = options?.beforeAgentStart;
+				if (beforeAgentStart) {
+					pi.on("before_agent_start", async event => {
+						await beforeAgentStart(event.prompt);
+						return undefined;
+					});
+				}
 			},
 			manager.getCwd(),
 			new EventBus(),
@@ -192,7 +205,7 @@ describe("pi.sendUserInput", () => {
 								},
 							},
 						]
-					: undefined,
+					: options?.customCommands,
 		});
 		session = created;
 		let prompt: Harness["prompt"] = text => created.prompt(text);
@@ -331,6 +344,41 @@ describe("pi.sendUserInput", () => {
 		expect(session.messages.some(message => message.role === "assistant")).toBe(false);
 	});
 
+	it("withdraws while the first input hook is paused and does not call the second hook", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const later: string[] = [];
+		const { api, session, started, mock } = await start({
+			onInput: async event => {
+				expect(event.text).toBe(TARGET);
+				entered.resolve();
+				await release.promise;
+				return { text: "transformed input" };
+			},
+			secondInput: event => {
+				later.push(event.text);
+				return { handled: true };
+			},
+		});
+		const sending = api.sendUserInput(TARGET, { tag: TAG });
+		try {
+			await entered.promise;
+			expect(session.withdrawQueued([TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+				taken: [],
+			});
+			release.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(later).toEqual([]);
+			expect(userTurns(started)).toEqual([]);
+			expect(mock.calls).toEqual([]);
+			assertTagGone(session);
+		} finally {
+			release.resolve();
+			await sending;
+		}
+	});
+
 	it("dispatches the text an input handler rewrites it to", async () => {
 		const { api, session, started, deployRuns } = await start({
 			onInput: event => (event.text.startsWith("ship ") ? { text: `/deploy ${event.text.slice(5)}` } : undefined),
@@ -392,6 +440,69 @@ describe("pi.sendUserInput", () => {
 		expect(result).toEqual({ handled: "command", output: expect.stringContaining("No background jobs running.") });
 		expect(userTurns(started)).toHaveLength(0);
 	});
+
+	it.each(["built-in", "custom"] as const)(
+		"withdraws the prompt returned by a %s command without withdrawing the command itself",
+		async kind => {
+			const enteredCommand = Promise.withResolvers<void>();
+			const releaseCommand = Promise.withResolvers<void>();
+			const enteredSetup = Promise.withResolvers<void>();
+			const releaseSetup = Promise.withResolvers<void>();
+			const runCommand = async () => {
+				enteredCommand.resolve();
+				await releaseCommand.promise;
+				return TARGET;
+			};
+			const { api, session, manager, mock, started } = await start({
+				beforeAgentStart: async text => {
+					if (text !== TARGET) return;
+					enteredSetup.resolve();
+					await releaseSetup.promise;
+				},
+				customCommands: [
+					{
+						path: "return-prompt.ts",
+						resolvedPath: path.resolve("return-prompt.ts"),
+						source: "user",
+						command: { name: "return-prompt", description: "Return prompt text", execute: runCommand },
+					},
+				],
+			});
+			const builtin = lookupBuiltinSlashCommand("ratchet");
+			if (!builtin?.handle) throw new Error("Expected a text-mode ratchet command");
+			const handle =
+				kind === "built-in"
+					? spyOn(builtin, "handle").mockImplementation(async () => ({ prompt: await runCommand() }))
+					: undefined;
+			const sending = api.sendUserInput(kind === "built-in" ? "/ratchet" : "/return-prompt", { tag: TAG });
+			try {
+				await enteredCommand.promise;
+				expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [] });
+				releaseCommand.resolve();
+				await enteredSetup.promise;
+				expect(session.withdrawQueued([TAG])).toEqual({
+					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+					taken: [],
+				});
+				releaseSetup.resolve();
+				expect(await sending).toEqual({ handled: "withdrawn" });
+				expect(mock.calls).toEqual([]);
+				expect(userTurns(started)).toEqual([]);
+				expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+				assertTagGone(session);
+
+				expect(await api.sendUserInput("fresh input", { tag: TAG })).toEqual({ handled: "prompt" });
+				expect(userTurns(started).map(message => [tagOf(message), messageText(message)])).toEqual([
+					[TAG, "fresh input"],
+				]);
+			} finally {
+				releaseCommand.resolve();
+				releaseSetup.resolve();
+				await sending.catch(() => {});
+				handle?.mockRestore();
+			}
+		},
+	);
 
 	it("reports a built-in that starts a turn, as /retry does, so the host counts the input as invoking the agent", async () => {
 		const { api, session, invoking } = await start({
@@ -521,9 +632,10 @@ describe("pi.sendUserInput", () => {
 					if (delivery === "aside") {
 						expect(session.agent.hasQueuedAsides?.()).toBe(true);
 					} else {
-						const queue = delivery === "steer" ? session.agent.peekSteeringQueue() : session.agent.peekFollowUpQueue();
+						const queue =
+							delivery === "steer" ? session.agent.peekSteeringQueue() : session.agent.peekFollowUpQueue();
 						expect(queue).toEqual(queued.slice(-2));
-						expect(pendingInput(session)).toEqual(queue);
+						expect(pendingInput(session)).toEqual([...queue]);
 					}
 
 					await session.abort({ reason: USER_INTERRUPT_LABEL });
@@ -596,7 +708,7 @@ async function runRpcBridge(
 	} finally {
 		child.stdin.end();
 		await child.exited;
-		await reader.return?.();
+		await reader.return?.(undefined);
 		await removeWithRetries(directory);
 	}
 	await stderr;
@@ -631,7 +743,10 @@ describe("pi.sendUserInput in RPC mode", () => {
 			await next(frame => frame.type === "agent_start");
 
 			const aside = "withdraw this RPC aside";
-			for (const [tag, deliverAs, text] of [[TAG, "steer", TARGET], [OTHER_TAG, "aside", aside]]) {
+			for (const [tag, deliverAs, text] of [
+				[TAG, "steer", TARGET],
+				[OTHER_TAG, "aside", aside],
+			]) {
 				// The command's notification is published only after sendUserInput queues the actual message.
 				await send({ id: tag, type: "prompt", message: `/bridge ${JSON.stringify({ tag, deliverAs, text })}` });
 				expect(await notify()).toEqual({ handled: "prompt" });

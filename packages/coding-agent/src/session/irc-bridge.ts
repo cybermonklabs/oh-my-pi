@@ -13,6 +13,7 @@ import { AgentRegistry, agentHasAncestor, MAIN_AGENT_ID } from "../registry/agen
 import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
+import { takeQueuedGroups } from "./queued-messages";
 import type { SessionManager } from "./session-manager";
 
 /** Capabilities the IRC bridge borrows from its owning session. */
@@ -181,6 +182,13 @@ export class IrcBridge {
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
+	}
+
+	/** Take matching asides and their hidden companions, leaving unrelated IRC records queued. */
+	withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+		const removed = takeQueuedGroups(this.#asides, matches);
+		removed.push(...takeQueuedGroups(this.#deferredWakes, matches));
+		return removed;
 	}
 
 	/** Queues records for the next step-boundary aside injection: IRC wakes deferred by a
