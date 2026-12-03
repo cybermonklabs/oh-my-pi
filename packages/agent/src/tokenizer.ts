@@ -629,8 +629,11 @@ export class Tokenizer {
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
-		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(this.#withoutForeignThinking(message), plan);
-		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
+		// `transformMessages` drops another model's thinking before the encoder reads the turn's
+		// opaque reasoning state, so only the thinking that survives the drop can replay it.
+		const kept = this.#withoutForeignThinking(message);
+		if (!hasOpaqueThinkingSignature(kept)) return this.#counter.count(kept, plan);
+		return this.#countAssistantWithOpaqueReplay(kept, plan, excludeEncryptedReasoning, latestTurn);
 	}
 
 	/**
