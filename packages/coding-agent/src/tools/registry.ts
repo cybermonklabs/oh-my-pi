@@ -342,7 +342,6 @@ export interface ToolSession {
 				| "getLeafId"
 				| "appendModelUsage"
 				| "getArtifactsDir"
-				| "getSessionStorageDirs"
 				| "branchNavigationRevision"
 				| "getRecapJournalPath"
 			>
