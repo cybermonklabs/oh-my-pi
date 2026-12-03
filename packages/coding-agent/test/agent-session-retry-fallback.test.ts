@@ -32,6 +32,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -42,6 +43,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -527,7 +529,7 @@ describe("AgentSession retry fallback", () => {
 		primaryModel: Model,
 		settings: Settings,
 		tools: AgentTool<any, any>[] = [],
-	): void {
+	): AgentSession {
 		const mock = createMockModel();
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
@@ -541,6 +543,7 @@ describe("AgentSession retry fallback", () => {
 			},
 		});
 		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		return session;
 	}
 
 	const fallbackNotices = (context: string): string[] => context.match(/Fallback: [^"\\]*/g) ?? [];
@@ -828,6 +831,116 @@ describe("AgentSession retry fallback", () => {
 		expect(requestContexts[2]).toContain("An aside for the end of the run");
 		expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${primarySelector} → ${fallbackSelector}`]);
 	});
+
+	it.each(["steer", "followUp", "aside"] as const)(
+		"keeps the fallback notice pending when its sole %s is withdrawn before the request (retry.fallbackNotice)",
+		async kind => {
+			const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+			if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
+			const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
+			const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+			const notice = `Fallback: ${primarySelector} → ${fallbackSelector}`;
+			const requestContexts: string[] = [];
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackNotice": true,
+				"retry.fallbackChains": { default: [fallbackSelector] },
+			});
+			settings.setModelRole("default", primarySelector);
+			const current = recordRequests(
+				requestContexts,
+				model =>
+					model.provider === primaryModel.provider
+						? { throw: "overloaded_error: provider returned error 503" }
+						: { content: ["served by the fallback"] },
+				primaryModel,
+				settings,
+			);
+			const fallbackReady = Promise.withResolvers<void>();
+			const releaseFallback = Promise.withResolvers<void>();
+			const carrierReady = Promise.withResolvers<string>();
+			const releaseCarrier = Promise.withResolvers<void>();
+			const tag = "bridge-msg-1";
+			const carrierText = "question withdrawn before the request";
+			let holdFallback = true;
+			const removeGate = current.agent.addBeforeModelCall(async context => {
+				const request = JSON.stringify(context.messages);
+				if (request.includes(carrierText)) {
+					carrierReady.resolve(request);
+					await releaseCarrier.promise;
+				} else if (holdFallback && current.model?.id === fallbackModel.id) {
+					holdFallback = false;
+					fallbackReady.resolve();
+					await releaseFallback.promise;
+				}
+			});
+			const notices = () =>
+				current.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE);
+			const running = current.prompt("Work on the first task");
+			try {
+				await withTimeout(fallbackReady.promise, 2_000, "fallback request did not reach the gate");
+				expect(await sendSessionUserInput(current, carrierText, { deliverAs: kind, tag })).toEqual({
+					handled: "prompt",
+				});
+				releaseFallback.resolve();
+				const prepared = await withTimeout(carrierReady.promise, 2_000, "queued input did not reach the request");
+				expect(fallbackNotices(prepared)).toEqual([notice]);
+				expect(requestContexts).toHaveLength(2);
+				expect(requestContexts.every(request => fallbackNotices(request).length === 0)).toBe(true);
+				expect(notices()).toEqual([]);
+				const before = current.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "message" && entry.message.role === "assistant");
+				const result = current.withdrawQueued([tag], { forInterrupt: true });
+				const aborting = current.abort({ reason: USER_INTERRUPT_LABEL });
+				releaseCarrier.resolve();
+				await aborting;
+				await running;
+				await current.waitForIdle();
+				expect(result).toEqual({
+					withdrawn: [
+						expect.objectContaining({
+							tag,
+							queue: kind === "steer" ? "steering" : kind,
+							state: kind === "aside" ? "drained" : "dequeued",
+						}),
+					],
+					taken: [],
+				});
+				expect(requestContexts).toHaveLength(2);
+				expect(
+					current.sessionManager
+						.getBranch()
+						.filter(entry => entry.type === "message" && entry.message.role === "assistant"),
+				).toEqual(before);
+				expect(notices()).toEqual([]);
+				expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(carrierText);
+
+				await current.prompt("Work on an independent task");
+				await current.waitForIdle();
+				expect(requestContexts).toHaveLength(3);
+				expect(requestContexts[2]).toContain("Work on an independent task");
+				expect(requestContexts[2]).not.toContain(carrierText);
+				expect(fallbackNotices(requestContexts[2])).toEqual([notice]);
+				expect(notices()).toHaveLength(1);
+				await current.prompt("Continue the independent task");
+				await current.waitForIdle();
+				expect(requestContexts).toHaveLength(4);
+				expect(fallbackNotices(requestContexts[3])).toEqual([notice]);
+				expect(notices()).toHaveLength(1);
+			} finally {
+				releaseFallback.resolve();
+				releaseCarrier.resolve();
+				removeGate();
+				if (current.isStreaming) await current.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		},
+	);
 
 	it("adds no notice for a fallback move no turn was served on once the model is switched by hand (retry.fallbackNotice)", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");

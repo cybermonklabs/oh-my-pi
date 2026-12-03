@@ -12,10 +12,8 @@
  * nothing delivered, and the retry short-circuited to `null`, silently dropping
  * the approved plan for the rest of the session.
  *
- * Contract: `#planReferenceSent` tracks *delivery*, not construction. A prompt
- * that never reaches `agent.prompt` leaves the flag clear, so the next prompt
- * re-injects the plan. A prompt that DOES reach `agent.prompt` sets it, so the
- * plan is delivered exactly once.
+ * Contract: `#planReferenceSent` tracks recording, not construction or a
+ * claim attempt. The next request gets the plan if no earlier run recorded it.
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
@@ -25,9 +23,10 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import { sendSessionUserInput } from "../src/extensibility/extensions/send-user-input-handler";
 import { resolveLocalUrlToPath } from "../src/internal-urls";
 import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
@@ -216,6 +215,83 @@ describe("AgentSession plan-reference delivery tracking (issue #4094)", () => {
 		expect(hasPlanReference(observedCalls[0], planUrl)).toBe(true);
 	});
 
+	it.each([
+		{
+			name: "a tagged prompt withdrawn in the busy idle retry leaves the approved plan for another request",
+			withdraw: true,
+		},
+		{
+			name: "a tagged prompt that wins the idle retry does not resend the competing run's plan reference",
+			withdraw: false,
+		},
+	])("$name", async ({ withdraw }) => {
+		const { session, sessionManager, observedCalls } = await createHarness();
+		const { agent } = session;
+		const planUrl = "local://approved-busy-plan.md";
+		writePlanFile(sessionManager, planUrl, "# Approved Plan\n\nBUSY-PLAN-MARKER\n");
+		session.setPlanReferencePath(planUrl);
+		fs.writeFileSync(tempDir.join("notes.md"), "Background notes");
+		const tag = "bridge-msg-1";
+		const retryWaiting = Promise.withResolvers<void>();
+		const releaseCompeting = Promise.withResolvers<void>();
+		const waitForIdle = agent.waitForIdle.bind(agent);
+		const claimSpy = vi.spyOn(agent, "prompt");
+		const idleSpy = vi.spyOn(agent, "waitForIdle").mockImplementation(() => {
+			if (agent.state.isStreaming) retryWaiting.resolve();
+			return waitForIdle();
+		});
+		const removeGate = agent.addBeforeModelCallHook(async (_signal, context) => {
+			const last = context.messages.at(-1);
+			if (last && getMessageText(last) === "competing work") await releaseCompeting.promise;
+		});
+		const readMentions = fileMentions.generateFileMentionMessages;
+		let competing: Promise<void> | undefined;
+		// The tagged prompt has read the plan, but its @-mention is still being prepared when this run claims the Agent.
+		const readSpy = vi.spyOn(fileMentions, "generateFileMentionMessages").mockImplementation((...args) => {
+			competing = agent.prompt("competing work");
+			return readMentions(...args);
+		});
+
+		const sending = sendSessionUserInput(session, "tagged work with @notes.md", { tag });
+		try {
+			await withTimeout(retryWaiting.promise, 2_000, "tagged prompt did not wait for the competing run");
+			expect(claimSpy).toHaveBeenCalledTimes(2);
+			expect(competing).toBeDefined();
+			expect(observedCalls).toHaveLength(0);
+			if (withdraw) {
+				expect(session.withdrawQueued([tag])).toEqual({
+					withdrawn: [expect.objectContaining({ tag, state: "admitting" })],
+					taken: [],
+				});
+			}
+			releaseCompeting.resolve();
+			await competing;
+			expect(await sending).toEqual({ handled: withdraw ? "withdrawn" : "prompt" });
+			expect(observedCalls).toHaveLength(withdraw ? 1 : 2);
+			expect(countPlanReferences(observedCalls[0], planUrl)).toBe(1);
+			expect(observedCalls[0]?.messageTexts.join("\n")).not.toContain("tagged work");
+			if (withdraw) await session.prompt("independent next work");
+			expect(observedCalls).toHaveLength(2);
+			expect(countPlanReferences(observedCalls[1], planUrl)).toBe(1);
+			expect(observedCalls[1]?.messageTexts.join("\n")).toContain(
+				withdraw ? "independent next work" : "tagged work",
+			);
+			if (withdraw) expect(observedCalls[1]?.messageTexts.join("\n")).not.toContain("tagged work");
+			expect(
+				sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "custom_message" && entry.customType === "plan-mode-reference"),
+			).toHaveLength(1);
+		} finally {
+			releaseCompeting.resolve();
+			removeGate();
+			claimSpy.mockRestore();
+			idleSpy.mockRestore();
+			readSpy.mockRestore();
+			await Promise.all([competing, sending]);
+		}
+	});
+
 	it("delivers the approved plan exactly once when setup succeeds", async () => {
 		const { session, sessionManager, observedCalls } = await createHarness();
 		const planUrl = "local://approved-plan-once.md";
@@ -234,5 +310,23 @@ describe("AgentSession plan-reference delivery tracking (issue #4094)", () => {
 		await session.prompt("keep going");
 		expect(observedCalls).toHaveLength(2);
 		expect(countPlanReferences(observedCalls[1], planUrl)).toBe(1);
+	});
+
+	it("does not let a reference in history hide a newly approved plan from a continuation", async () => {
+		const { session, sessionManager, observedCalls } = await createHarness();
+		const oldUrl = "local://first-approved-plan.md";
+		const newUrl = "local://second-approved-plan.md";
+		writePlanFile(sessionManager, oldUrl, "# First plan\n\nFIRST-PLAN\n");
+		writePlanFile(sessionManager, newUrl, "# Second plan\n\nSECOND-PLAN\n");
+		session.setPlanReferencePath(oldUrl);
+		await session.prompt("work on the first plan");
+		session.setPlanModeState({ enabled: true, planFilePath: newUrl });
+		session.setPlanModeState(undefined);
+		session.setPlanReferencePath(newUrl);
+		sessionManager.appendModeChange("none", { approvedPlanFilePath: newUrl });
+
+		await session.agent.prompt("continue on the second plan");
+		expect(countPlanReferences(observedCalls[1], oldUrl)).toBe(1);
+		expect(countPlanReferences(observedCalls[1], newUrl)).toBe(1);
 	});
 });

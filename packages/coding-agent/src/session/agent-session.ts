@@ -1534,7 +1534,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#sessionChangeCallbacks = new Set<() => void>();
 	#observedSessionId: string | undefined;
 
-	/** Messages queued to be included with the next user prompt as context ("asides"). */
+	/** Hidden next-prompt context. Served-model notices instead wait for any model request the session already owes. */
 	#pendingNextTurnMessages: CustomMessage[] = [];
 	#scheduledHiddenNextTurnGeneration: number | undefined = undefined;
 	/** Queued messages a session path took out of the agent queues to put back later (follow-ups
@@ -1581,6 +1581,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planReferenceSent = false;
 	#planReferencePath = "local://PLAN.md";
 	#planReferenceApproved = false;
+	/** References already built for direct input, not references from an earlier approval in history. */
+	#unrecordedPlanReferences = new WeakSet<AgentMessage>();
 	#clientBridge: ClientBridge | undefined;
 	#allowAcpAgentInitiatedTurns = false;
 	/** Session file created by this session's `/move`; removed on dispose if it stayed empty. */
@@ -2434,7 +2436,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
 			return;
 		}
-		const replacements = this.#prepareModelMentionNotices(records);
+		const replacements = this.#prepareInputMessages(records);
 		this.#onInputMessagesEmitted(records, replacements);
 		const emit = (record: AgentMessage): void => {
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
@@ -3738,16 +3740,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one: that turn's text is its result.
 			const keepPeerMessages =
 				boundary === "stop" && (this.#ircWakeHolds > 0 || this.#ircWakeTurnObserver !== undefined);
-			let hasDelivery = false;
 			const records = this.#irc.drainPending({ keepPeerMessages });
 			this.#trackDrainedAsides(records);
-			const queued: AsideMessage[] = records.map(record => () => record);
-			queued.push(...this.yieldQueue.drainLazy());
-			const thunks: AsideMessage[] = queued.map(entry => () => {
-				const message = typeof entry === "function" ? entry() : entry;
-				if (message) hasDelivery = true;
-				return message;
-			});
+			const thunks: AsideMessage[] = records.map(record => () => record);
+			thunks.push(...this.yieldQueue.drainLazy());
 			// Mid-run todo reconciliation — evaluated at injection time so a turn
 			// that flips a todo just before this poll suppresses the nudge.
 			thunks.push(() => this.#todo.takeMidRunNudge());
@@ -3764,24 +3760,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}));
 				}
 			}
-			// A fallback notice rides a request the run makes anyway: its next step of work, or the turn an aside
-			// delivered here buys; a queued steer or follow-up takes it on delivery (#takeModelFallbackNotices).
-			// Alone at a stop boundary it stays queued: an aside there would start one more model turn.
-			for (const notice of this.#pendingNextTurnMessages) {
-				if (notice.customType !== MODEL_FALLBACK_NOTICE_TYPE) continue;
-				thunks.push(() => {
-					if (boundary !== "work" && !hasDelivery) return null;
-					if (!this.#pendingNextTurnMessages.includes(notice)) return null;
-					this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => message !== notice);
-					return notice;
-				});
-			}
 			return thunks;
 		});
 		this.agent.setMissingContextMessageProvider((context, owner) =>
 			this.#missingContextMessages(context, owner && this.#preparedMemoryRecalls.get(owner)),
 		);
-		this.agent.prepareInputMessages = this.#prepareModelMentionNotices;
+		this.agent.prepareInputMessages = this.#prepareInputMessages;
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.getXdevToolEntries = config.getXdevToolEntries ?? (() => []);
@@ -8796,7 +8780,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.
 		this.#disconnectFromAgent();
-		if (this.agent.prepareInputMessages === this.#prepareModelMentionNotices) {
+		if (this.agent.prepareInputMessages === this.#prepareInputMessages) {
 			this.agent.prepareInputMessages = undefined;
 		}
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
@@ -9797,6 +9781,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * The hidden messages a model call must carry that its context lacks, decided from the call's own context:
+	 * - served-model switch notices ready for the next request. They never enter the queues that start a turn;
 	 * - the conversation's hidden recall ({@link memoryRecall}) where neither the system prompt nor a
 	 *   `memory-recall` message holds it: a branch the delivered message is not on (`/tree` to before it), a
 	 *   compaction that summarized it (before the turn or between its tool calls) and an older recall the context
@@ -9818,6 +9803,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The request rebuilds provisional notices from their surviving owners.
 		// The queued previews are not history and must not trigger a removal.
 		const byType = customMessagesByType(context.messages);
+		const carriedFallbackNotices = byType.get(MODEL_FALLBACK_NOTICE_TYPE);
+		for (const notice of this.#pendingNextTurnMessages) {
+			if (notice.customType === MODEL_FALLBACK_NOTICE_TYPE && !carriedFallbackNotices?.includes(notice)) {
+				missing.push(notice);
+			}
+		}
 		const agentNotices = byType.get(SESSION_AGENT_NOTICE_TYPE);
 		if (agentNotices?.some(message => this.#previewModelNotices.has(message))) {
 			byType.set(
@@ -9860,8 +9851,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		}
-		const planReference = await this.#buildPlanReferenceMessage();
-		if (planReference) missing.push(planReference);
+		if (!byType.get(PLAN_MODE_REFERENCE_MESSAGE_TYPE)?.some(message => this.#unrecordedPlanReferences.has(message))) {
+			const planReference = await this.#buildPlanReferenceMessage();
+			if (planReference) missing.push(planReference);
+		}
 		const enabledToolNames = this.getEnabledToolNames();
 		if (!byType.has(PLAN_MODE_CONTEXT_MESSAGE_TYPE)) {
 			const planMode = await this.#buildPlanModeMessage(enabledToolNames);
@@ -11673,11 +11666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					"",
 				);
 			}
-			// Nothing to prepare, but the batch buys a request: a fallback notice parked at a stop boundary rides it.
-			const parked = this.#pendingNextTurnMessages.some(
-				message => message.customType === MODEL_FALLBACK_NOTICE_TYPE,
-			);
-			return parked ? Promise.resolve({ commit: () => this.#takeModelFallbackNotices() }) : undefined;
+			return undefined;
 		}
 		const text: string[] = [];
 		const images: ImageContent[] = [];
@@ -11716,10 +11705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#relaxOnDelivery(preparation, promptText);
 	};
 
-	/**
-	 * Apply `chillax` when the batch is delivered, so a steer relaxes the running turn from its next request.
-	 * The batch buys a request, so a fallback notice parked at a stop boundary rides it.
-	 */
+	/** Apply `chillax` when the batch is delivered, so a steer relaxes the running turn from its next request. */
 	async #relaxOnDelivery(
 		pending: Promise<QueuedMessagePreparation>,
 		promptText: string,
@@ -11731,23 +11717,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const prepared = preparation.commit();
 				if (prepared === undefined) return undefined;
 				this.#models.applyChillax(promptText);
-				const notices = this.#takeModelFallbackNotices();
-				return notices.length > 0 ? [...prepared, ...notices] : prepared;
+				return prepared;
 			},
 		};
-	}
-
-	/** Takes the `retry.fallbackNotice` notices queued for the next prompt, for a request already committed. */
-	#takeModelFallbackNotices(): CustomMessage[] {
-		const notices = this.#pendingNextTurnMessages.filter(
-			message => message.customType === MODEL_FALLBACK_NOTICE_TYPE,
-		);
-		if (notices.length > 0) {
-			this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
-				message => message.customType !== MODEL_FALLBACK_NOTICE_TYPE,
-			);
-		}
-		return notices;
 	}
 
 	/**
@@ -12094,8 +12066,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Build messages array (session context, eager todo prelude, then active prompt message)
 			const messages: AgentMessage[] = [];
-			const planReferenceMessage = await this.#buildPlanReferenceMessage?.();
+			const planReferenceMessage = await this.#buildPlanReferenceMessage();
 			if (planReferenceMessage) {
+				this.#unrecordedPlanReferences.add(planReferenceMessage);
 				messages.push(planReferenceMessage);
 			}
 			const planModeMessage = await this.#buildPlanModeMessage();
@@ -12124,14 +12097,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// notices built after pre-prompt maintenance (see below).
 			const hiddenNoticeIndex = messages.length;
 			messages.push(message);
-			// Inject pending "nextTurn" messages as context alongside the user message.
-			if (admission) reservedNextTurnMessages = this.#pendingNextTurnMessages;
-			for (const msg of this.#pendingNextTurnMessages) {
+			// Fallback notices stay pending until a request actually records them.
+			const nextTurnMessages = this.#takePromptNextTurnMessages();
+			if (admission) reservedNextTurnMessages = nextTurnMessages;
+			for (const msg of nextTurnMessages) {
 				if (msg.customType === "session-persistence-error" && !this.sessionManager.getPersistenceFailure())
 					continue;
 				messages.push(msg);
 			}
-			this.#pendingNextTurnMessages = [];
 
 			// Auto-read @filepath mentions
 			const fileMentions = extractFileMentions(expandedText);
@@ -12282,17 +12255,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				nonMessageTokens,
 				cutoffCount: this.messages.length + pendingMessages.length,
 			});
-			// Commit the plan-reference delivery flag only now that the message is
-			// actually handed to agent.prompt. Every pre-send setup step above can
-			// return (generation-bail) or throw (@-mention reads, before_agent_start
-			// hooks, pre-prompt compaction) before this point; setting the flag at
-			// construction time (#buildPlanReferenceMessage) stranded it `true` with
-			// nothing delivered, so the retry skipped re-injection and the executor
-			// lost the approved plan (issue #4094). The compaction-success resets
-			// (issue #1246) still clear it for re-injection on the next turn.
-			if (planReferenceMessage) {
-				this.#planReferenceSent = true;
-			}
 			try {
 				const dispatched = await this.#recovery.promptAgentWithIdleRetry(
 					messages,
@@ -13278,11 +13240,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
-	async #promptQueuedHiddenNextTurnMessages(): Promise<boolean> {
-		if (this.#pendingNextTurnMessages.length === 0) return false;
+	/** Take the messages a prompt can own, leaving served-model notices for per-request context. */
+	#takePromptNextTurnMessages(): CustomMessage[] {
+		const pending = this.#pendingNextTurnMessages;
+		if (!pending.some(message => message.customType === MODEL_FALLBACK_NOTICE_TYPE)) {
+			this.#pendingNextTurnMessages = [];
+			return pending;
+		}
+		const messages: CustomMessage[] = [];
+		let retained = 0;
+		for (const message of pending) {
+			if (message.customType === MODEL_FALLBACK_NOTICE_TYPE) pending[retained++] = message;
+			else messages.push(message);
+		}
+		pending.length = retained;
+		return messages;
+	}
 
-		const queuedMessages = this.#pendingNextTurnMessages;
-		this.#pendingNextTurnMessages = [];
+	async #promptQueuedHiddenNextTurnMessages(): Promise<boolean> {
+		const queuedMessages = this.#takePromptNextTurnMessages();
 		const message = queuedMessages[queuedMessages.length - 1];
 		if (!message) return false;
 
@@ -14625,11 +14601,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const record of records) this.#dropInputModelMentions(record);
 	}
 
-	#prepareModelMentionNotices = (inputs: readonly AgentMessage[], accepted?: InputMessageReplacements) => {
+	#prepareInputMessages = (inputs: readonly AgentMessage[], accepted?: InputMessageReplacements) => {
 		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
 		let announced: Set<string> | undefined;
 		for (const input of inputs) {
-			if (input.role === "custom" && this.#previewModelNotices.has(input)) {
+			// A competing run may have recorded the reference while this direct prompt waited to claim the Agent.
+			if (
+				input.role === "custom" &&
+				(this.#previewModelNotices.has(input) ||
+					(input.customType === PLAN_MODE_REFERENCE_MESSAGE_TYPE && this.#planReferenceSent))
+			) {
 				(replacements ??= new Map()).set(input, []);
 			}
 			const pending = this.#pendingModelMentions.get(input);
@@ -14680,7 +14661,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const message of messages) {
 			asides?.delete(message);
 			if (message.role === "custom" && message.customType === PLAN_MODE_REFERENCE_MESSAGE_TYPE) {
-				this.#planReferenceSent = true;
+				this.#unrecordedPlanReferences.delete(message);
+				if (replacements?.get(message)?.length !== 0) this.#planReferenceSent = true;
+			}
+			if (message.role === "custom" && message.customType === MODEL_FALLBACK_NOTICE_TYPE) {
+				const index = this.#pendingNextTurnMessages.indexOf(message);
+				if (index >= 0) this.#pendingNextTurnMessages.splice(index, 1);
 			}
 			this.#acceptInputModelMentions(message);
 		}
