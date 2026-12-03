@@ -789,12 +789,62 @@ describe("getOrFetchView (concurrent lookups)", () => {
 		const [aborted, ...rest] = await Promise.allSettled(calls);
 
 		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(false);
 		expect(aborted?.status).toBe("rejected");
 		expect((aborted as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
 		expect(rest).toHaveLength(49);
 		for (const outcome of rest) {
 			expect(outcome.status === "fulfilled" && outcome.value.rendered).toBe("shared diff");
 		}
+	});
+
+	it("an already aborted call starts no fetch", async () => {
+		const fetchFresh = vi.fn(async () => diffResult("live-diff"));
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 112,
+			includeComments: false,
+			fetchFresh,
+		};
+
+		await expect(getOrFetchView({ ...options, signal: AbortSignal.abort() })).rejects.toThrow(ToolAbortError);
+		expect(fetchFresh).not.toHaveBeenCalled();
+
+		expect(await getOrFetchView(options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+	});
+
+	it("two aborted waiters abort the shared fetch, store nothing, and the next call fetches again", async () => {
+		const gate = Promise.withResolvers<FreshResult<unknown>>();
+		// This fetcher ignores its signal and answers when the gate opens.
+		const fetchFresh = vi.fn((_signal?: AbortSignal) => gate.promise);
+		const options = {
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff" as const,
+			number: 111,
+			includeComments: false,
+			fetchFresh,
+		};
+		const controllers = [new AbortController(), new AbortController()];
+		const calls = controllers.map(controller => getOrFetchView({ ...options, signal: controller.signal }));
+		for (const controller of controllers) controller.abort();
+		for (const result of await Promise.allSettled(calls)) {
+			expect(result.status).toBe("rejected");
+			expect((result as PromiseRejectedResult).reason).toBeInstanceOf(ToolAbortError);
+		}
+		expect(fetchFresh).toHaveBeenCalledTimes(1);
+		expect(fetchFresh.mock.calls[0]?.[0]?.aborted).toBe(true);
+
+		// The cache is already awaiting this promise, so its continuation runs before this test resumes.
+		gate.resolve(diffResult("live-diff"));
+		await gate.promise;
+		expect(getCached(TEST_REPO, "pr-diff", 111, false, TEST_AUTH_KEY)).toBeNull();
+
+		expect(await getOrFetchView(options)).toMatchObject({ status: "miss", rendered: "live-diff" });
+		expect(fetchFresh).toHaveBeenCalledTimes(2);
 	});
 
 	it("a failed shared fetch fails every waiter, and the next call fetches again", async () => {
