@@ -560,6 +560,125 @@ it("(e1) refuses a retry after a nested /clear and switch rollback", async () =>
 	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
+async function createOtherSessionFile(session: AgentSession): Promise<string> {
+	const manager = session.sessionManager;
+	const other = SessionManager.create(manager.getCwd(), manager.getSessionDir());
+	await other.ensureOnDisk();
+	const file = other.getSessionFile()!;
+	await other.close();
+	return file;
+}
+
+it("(e1) refuses a retry after nested switches and a before-switch veto", async () => {
+	const runtime = new ExtensionRuntime();
+	const veto = vi.fn(async (): Promise<{ cancel: boolean }> => {
+		expect(await harness.session.switchSession(other)).toBe(true);
+		expect(harness.session.sessionFile).toBe(other);
+		expect(await harness.session.switchSession(source)).toBe(true);
+		return { cancel: true };
+	});
+	const extension = await loadExtensionFromFactory(
+		api => {
+			api.on("session_before_switch", event => (event.targetSessionFile === target ? veto() : undefined));
+		},
+		process.cwd(),
+		new EventBus(),
+		runtime,
+		"veto-switch",
+	);
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persistent: true,
+		extensionRunner: (manager, registry) =>
+			new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry),
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	await session.sessionManager.flush();
+	const source = session.sessionFile!;
+	const other = await createOtherSessionFile(session);
+	const target = path.join(path.dirname(source), "vetoed.jsonl");
+	expect(provider.calls).toHaveLength(1);
+
+	expect(await session.switchSession(target)).toBe(false);
+	expect(veto).toHaveBeenCalledTimes(1);
+	expect(session.sessionFile).toBe(source);
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("(e1) refuses a retry after nested switches in the rollback reconciler", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	await session.sessionManager.flush();
+	const source = session.sessionFile!;
+	const other = await createOtherSessionFile(session);
+	const target = path.join(path.dirname(source), "malformed.jsonl");
+	await Bun.write(target, "{broken header\n");
+	expect(provider.calls).toHaveLength(1);
+
+	const reconcile = vi.fn(async () => {
+		session.setSessionSwitchReconciler(null);
+		expect(await session.switchSession(other)).toBe(true);
+		expect(session.sessionFile).toBe(other);
+		expect(await session.switchSession(source)).toBe(true);
+	});
+	session.setSessionSwitchReconciler(reconcile);
+	await expect(session.switchSession(target)).rejects.toThrow("session header is missing or malformed");
+	expect(reconcile).toHaveBeenCalledTimes(1);
+	await expect(reconcile.mock.results[0].value).resolves.toBeUndefined();
+	expect(session.sessionFile).toBe(source);
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("(e1) refuses a retry after a new prompt claims the agent in the rollback reconciler", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	await session.sessionManager.flush();
+	const source = session.sessionFile!;
+	const failedTurn = session.sessionManager.getLeafId()!;
+	const target = path.join(path.dirname(source), "malformed.jsonl");
+	await Bun.write(target, "{broken header\n");
+	expect(provider.calls).toHaveLength(1);
+
+	// The new prompt resets the count when it claims the agent. Stop it before
+	// the model call cap's gate so it does not spend a call of its own.
+	const stopBeforeModelCall = vi.fn(() => ({ stop: true as const, reason: "Stop before counting a call" }));
+	const reconcile = vi.fn(async () => {
+		session.agent.setBeforeModelCall(stopBeforeModelCall);
+		try {
+			expect(await session.prompt("Handle a separate request.")).toBe(true);
+			await session.waitForIdle();
+		} finally {
+			session.agent.setBeforeModelCall(undefined);
+		}
+	});
+	session.setSessionSwitchReconciler(reconcile);
+	await expect(session.switchSession(target)).rejects.toThrow("session header is missing or malformed");
+	expect(reconcile).toHaveBeenCalledTimes(1);
+	await expect(reconcile.mock.results[0].value).resolves.toBeUndefined();
+	expect(stopBeforeModelCall).toHaveBeenCalledTimes(1);
+	expect(provider.calls).toHaveLength(1);
+
+	expect(session.sessionFile).toBe(source);
+	expect((await session.navigateTree(failedTurn)).cancelled).toBe(false);
+	expect(session.sessionManager.getLeafId()).toBe(failedTurn);
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
 it("(e2) keeps a source-file call spent while a malformed switch target is waiting to be read", async () => {
 	await using harness = createSession([transient, answer, answer], makeSettings(2, { "retry.enabled": false }), {
 		persistent: true,

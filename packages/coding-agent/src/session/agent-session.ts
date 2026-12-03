@@ -14076,6 +14076,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const previousModelCallsUsed = this.#modelCallsUsed;
+		let committed = false;
+		using _modelCallCountOnAbort = {
+			[Symbol.dispose]: () => {
+				if (!committed) this.#modelCallsUsed = Math.max(this.#modelCallsUsed, previousModelCallsUsed);
+			},
+		};
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
@@ -14390,6 +14396,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else this.emitNotice("warning", modelFallbackWarning);
 			}
 			if (switchingToDifferentSession) this.#resetModelCallCount();
+			committed = true;
 			return true;
 		} catch (error) {
 			this.sessionManager.restoreState(previousSessionState);
@@ -14401,7 +14408,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
-			this.#modelCallsUsed = Math.max(this.#modelCallsUsed, previousModelCallsUsed);
 			this.agent.replaceQueues(
 				this.#releaseHeldQueuedMessages(previousSteeringMessages),
 				this.#releaseHeldQueuedMessages(previousFollowUpMessages),
