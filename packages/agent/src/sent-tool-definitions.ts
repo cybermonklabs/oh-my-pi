@@ -41,6 +41,11 @@ export class SentToolDefinitions {
 		this.#revision++;
 	}
 
+	/** The definition last sent for the tool `name`; undefined when none was. */
+	get(name: string): Tool | undefined {
+		return this.#byName.get(name);
+	}
+
 	/**
 	 * A detached copy: an Agent that replays another's request history declares the same withdrawn tools. `keep`
 	 * leaves out a definition the copy must never declare.

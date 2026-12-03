@@ -864,3 +864,38 @@ it("O5: a rebuild during a retry-fallback hop keeps the Model line", async () =>
 		await session.refreshSkills();
 	});
 }, 60_000);
+
+// A resumed process withdraws the tool again before its first request, as an extension that withdrew it does at its
+// start: the request must still declare it in the bytes the last request before the restart sent.
+it("O4: a resume keeps the declaration of a withdrawn tool", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => answer(turn, { cacheWriteTokens: 100 }),
+		async (session, requests) => {
+			await session.prompt("Answer with read");
+			await session.setActiveToolsByName([PROBE]);
+			await session.prompt("Answer without read");
+
+			expect(requests).toHaveLength(2);
+			const [first, withdrawn] = requests;
+			expect(first.tools?.map(tool => tool.name).sort()).toEqual([PROBE, "read"]);
+			expect(withdrawn.tools).toEqual(first.tools);
+		},
+		{
+			toolNames: [PROBE, "read"],
+			resume: async (session, requests) => {
+				await session.setActiveToolsByName([PROBE]);
+				await session.prompt("Continue in the resumed process");
+
+				expect(requests).toHaveLength(3);
+				expectContinues(requests[1], requests[2]);
+				// The definitions are stored once, at the request that first sent them, not again at each request.
+				const stored = session.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "custom" && entry.customType === "tool-definitions");
+				expect(stored).toHaveLength(1);
+			},
+		},
+	);
+}, 60_000);

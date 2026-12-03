@@ -107,7 +107,7 @@ import {
 } from "../tools/xdev";
 import type { EditModeSetting } from "../edit/settings";
 import { resolveEditMode } from "../utils/edit-mode";
-import { TOOL_DECLARATION_KEYS } from "../utils/tool-declarations";
+import { declaredTools, TOOL_DECLARATION_KEYS } from "../utils/tool-declarations";
 import {
 	extractPermissionLocations,
 	getPermissionIntent,
@@ -489,6 +489,14 @@ const INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE = "instruction-section-notice";
  */
 const TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE = "tool-definitions-digest";
 
+/**
+ * Custom entry holding wire definitions ({@link Tool} fields only) of tools the branch's primary model calls declared,
+ * each stored once per change: where the branch stores none for its name, or another one. A resumed process
+ * re-declares a tool the conversation's declaration keeps that it does not have active in the bytes the transcript's
+ * requests sent it in.
+ */
+const TOOL_DEFINITIONS_CUSTOM_TYPE = "tool-definitions";
+
 /** What a primary model call was sent with, as the branch records it before the call's reply. */
 interface ModelCallDigests {
 	/** Digest of its base prompt ({@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE}). */
@@ -803,6 +811,24 @@ export function promptDigestOfEntry(entry: SessionEntry): string | undefined | n
 export function toolsDigestOfEntry(entry: SessionEntry): string | undefined | null {
 	if (entry.type !== "custom" || entry.customType !== TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE) return null;
 	return typeof entry.data === "string" ? entry.data : undefined;
+}
+
+/** Whether `value` is a tool definition as a {@link TOOL_DEFINITIONS_CUSTOM_TYPE} entry stores one. */
+function isStoredToolDefinition(value: unknown): value is Tool {
+	return (
+		isRecord(value) &&
+		typeof value.name === "string" &&
+		typeof value.description === "string" &&
+		isRecord(value.parameters)
+	);
+}
+
+/** The tool definitions a branch entry stores, or `undefined` when it is no such record or a malformed one. */
+function toolDefinitionsOfEntry(entry: SessionEntry): readonly Tool[] | undefined {
+	if (entry.type !== "custom" || entry.customType !== TOOL_DEFINITIONS_CUSTOM_TYPE || !Array.isArray(entry.data)) {
+		return undefined;
+	}
+	return entry.data.every(isStoredToolDefinition) ? entry.data : undefined;
 }
 
 /** The newest record of one kind a branch view holds, and how much of the view was scanned for it. */
@@ -1732,6 +1758,13 @@ export class SessionTools {
 		| { branch: readonly SessionEntry[]; scanned: number; prompts: Map<string, StoredSystemPrompt> }
 		| undefined;
 	/**
+	 * Newest definition a branch view stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}), and how much of
+	 * it was scanned (as {@link #storedPromptScan}).
+	 */
+	#storedToolDefinitionsScan:
+		| { branch: readonly SessionEntry[]; scanned: number; tools: Map<string, Tool> }
+		| undefined;
+	/**
 	 * What the session's startup prompt listed: the top-level tools and `xd://` devices it was constructed with. A
 	 * per-turn `before_agent_start` override stands in for that prompt ({@link #promptListing}).
 	 */
@@ -1960,6 +1993,7 @@ export class SessionTools {
 		for (const name of this.#xdev?.mountedNames ?? []) this.#enabledToolNames.add(name);
 		this.#mergeDiscoveredSkillPaths = options.mergeDiscoveredSkillPaths === true;
 		this.#promptSurface = this.#derivePromptSurface();
+		this.#restoreSentToolDefinitions();
 		// After the surface: a restored transcript prompt puts the eval tool names its record lists in it.
 		const restoredReply = this.#latestReply();
 		this.#restoredTranscript = restoredReply && { reply: restoredReply, promptDigest: this.recordedPromptDigest() };
@@ -3684,7 +3718,9 @@ export class SessionTools {
 	 * Called just before a primary reply is appended to the branch: records the
 	 * digests of the prompt and the tool definitions it was produced under where
 	 * they differ from the branch's, ahead of the reply so every path to the
-	 * reply carries them. A reply under a prompt that withholds a change (a kept
+	 * reply carries them, with the definitions of the tools it declared where
+	 * the branch stores none or other ones ({@link #storeSentToolDefinitions}).
+	 * A reply under a prompt that withholds a change (a kept
 	 * restored transcript prompt, a held settings rebuild) also records when the
 	 * change was made, unless the branch records it already: a branch `/tree`
 	 * moved to, or one copied into another session file, then carries it as the
@@ -3695,7 +3731,9 @@ export class SessionTools {
 		const call = this.#replyCalls.get(reply);
 		if (call === undefined) return;
 		this.recordPromptDigest(call.prompt);
+		const toolsChanged = call.tools !== this.recordedToolsDigest();
 		this.recordToolsDigest(call.tools);
+		this.#storeSentToolDefinitions(reply, toolsChanged);
 		this.#settleRestoredPrompt();
 		this.#endSpentHold(call.prompt);
 		// A reply under another prompt records it, which ends the spent hold's record on this branch.
@@ -3745,6 +3783,53 @@ export class SessionTools {
 	recordToolsDigest(digest: string | undefined): void {
 		if (digest === undefined || digest === this.recordedToolsDigest()) return;
 		this.#host.sessionManager.appendCustomEntry(TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE, digest);
+	}
+
+	/**
+	 * Stores on the current branch, ahead of `reply`, the definition its call sent for each tool its request declared
+	 * (`requestControls.tools`) where the branch stores none for the name, or, when the call's tool definitions differ
+	 * from those of the branch's newest record (`toolsChanged`), another one. Each definition is stored once per change,
+	 * so the entries grow with the changes, not with the requests.
+	 */
+	#storeSentToolDefinitions(reply: AgentMessage, toolsChanged: boolean): void {
+		const declared = reply.role === "assistant" ? reply.requestControls?.tools?.declared : undefined;
+		if (!declared?.length) return;
+		const stored = this.#storedToolDefinitions();
+		if (!toolsChanged && declared.every(name => stored.has(name))) return;
+		const sent: Tool[] = [];
+		for (const name of declared) {
+			const tool = this.#host.agent.sentToolDefinition(name);
+			if (tool) sent.push(tool);
+		}
+		const changed = structuredCloneJSON(declaredTools(sent) ?? []).filter(tool => {
+			const previous = stored.get(tool.name);
+			return previous === undefined || JSON.stringify(previous) !== JSON.stringify(tool);
+		});
+		if (changed.length > 0) this.#host.sessionManager.appendCustomEntry(TOOL_DEFINITIONS_CUSTOM_TYPE, changed);
+	}
+
+	/** The newest definition the current branch stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}). */
+	#storedToolDefinitions(): ReadonlyMap<string, Tool> {
+		const branch = this.#host.sessionManager.getBranchView();
+		let scan = this.#storedToolDefinitionsScan;
+		if (scan?.branch !== branch) {
+			scan = { branch, scanned: 0, tools: new Map() };
+			this.#storedToolDefinitionsScan = scan;
+		}
+		for (; scan.scanned < branch.length; scan.scanned++) {
+			for (const tool of toolDefinitionsOfEntry(branch[scan.scanned]) ?? []) scan.tools.set(tool.name, tool);
+		}
+		return scan.tools;
+	}
+
+	/**
+	 * Gives the agent the definitions the current branch stores as ones it sent: a tool the transcript's newest
+	 * declaration keeps that this process does not have active (withdrawn before a restart, or an MCP server's not
+	 * registered yet) goes out in the bytes the transcript's requests sent it in, not dropped from the declaration.
+	 */
+	#restoreSentToolDefinitions(): void {
+		const stored = this.#storedToolDefinitions();
+		if (stored.size > 0) this.#host.agent.restoreSentToolDefinitions([...stored.values()]);
 	}
 
 	/**
@@ -4395,7 +4480,8 @@ export class SessionTools {
 	 * at the next request should that rebuild fail. So does a Model line a retry-fallback hop kept for the left
 	 * transcript's cache entry ({@link promptModelString}): the rebuild names the model the requests go to. What the left
 	 * transcript's last request declared stays with it: the new transcript's record says what its own last request
-	 * declared ({@link #transcriptDeclarations}).
+	 * declared ({@link #transcriptDeclarations}), and a withdrawn tool that declaration keeps goes out as the new
+	 * transcript stores it ({@link #restoreSentToolDefinitions}).
 	 */
 	leaveRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
@@ -4404,6 +4490,7 @@ export class SessionTools {
 		// The left transcript's hold records stay as they are in its session file.
 		this.#spentHold = undefined;
 		this.#sentDeclarations = undefined;
+		this.#restoreSentToolDefinitions();
 		const restored = this.#restoredPrompt;
 		if (!restored) return;
 		restored.due = true;
@@ -4450,6 +4537,7 @@ export class SessionTools {
 		this.#recordedDigestScan = undefined;
 		this.#recordedToolsDigestScan = undefined;
 		this.#storedPromptScan = undefined;
+		this.#storedToolDefinitionsScan = undefined;
 		this.appendOnlyPrompt.clear();
 	}
 

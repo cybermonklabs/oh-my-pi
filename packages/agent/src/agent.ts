@@ -758,6 +758,20 @@ export class Agent {
 		return this.#sentToolDefinitions.copy(keep);
 	}
 
+	/** The definition this agent last sent for the tool `name` ({@link SentToolDefinitions}); undefined for none. */
+	sentToolDefinition(name: string): Tool | undefined {
+		return this.#sentToolDefinitions.get(name);
+	}
+
+	/**
+	 * Takes `tools` as definitions this agent sent, as a resumed transcript stores what its requests sent: a withdrawn
+	 * tool the conversation's declaration holds is re-declared in those bytes ({@link SentToolDefinitions}) until this
+	 * agent sends the tool itself.
+	 */
+	restoreSentToolDefinitions(tools: readonly Tool[]): void {
+		this.#sentToolDefinitions.record(tools);
+	}
+
 	/**
 	 * Fingerprint of the tool definitions the next main request on `model` declares, as the wire carries them: the
 	 * active tools, normalized as that request sends them, and on a provider that keeps its tool declaration
