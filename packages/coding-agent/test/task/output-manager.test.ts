@@ -65,6 +65,22 @@ describe("AgentOutputManager", () => {
 		});
 	});
 
+	it("matches its parent prefix on disk without regard to letter case", async () => {
+		// `anna.Bob.jsonl` and `Anna.Bob.jsonl` name one transcript on a case-insensitive volume.
+		await withFiles(["anna.Bob.jsonl", "Other.Carol.md"], async dir => {
+			const mgr = new AgentOutputManager(() => dir, { parentPrefix: "Anna" });
+			expect(await mgr.allocate("bob")).toBe("Anna.bob-2");
+			expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
+		});
+	});
+
+	it("matches its parent prefix in reserved ids without regard to letter case", async () => {
+		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
+		await mgr.reserve(["ANNA.Dave", "Other.Eve"]);
+		expect(await mgr.allocate("dave")).toBe("Anna.dave-2");
+		expect(await mgr.allocate("Eve")).toBe("Anna.Eve");
+	});
+
 	it("reserves lifecycle-known ids that no longer have files on disk", async () => {
 		const mgr = new AgentOutputManager(() => null);
 		await mgr.reserve(["Gone", "Other"]);
