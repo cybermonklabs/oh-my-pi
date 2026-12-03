@@ -367,11 +367,10 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	const shutdown = onShutdown ?? (() => {});
 
 	// resources_discover and session_start handlers share this action context, so
-	// a handler calling sendMessage/sendUserMessage starts an async session send
-	// that the action itself does not expose a promise for (callers only see
-	// trackAgentInvokingMessage/markAgentInvokingMessage side effects). Every
-	// such send dispatches through the runner, which holds it until startup
-	// discovery below has rebuilt the prompt and tracks it for draining.
+	// a handler calling sendMessage/sendUserMessage starts an async session send.
+	// Every such send dispatches through the runner, which holds it until startup
+	// discovery below has rebuilt the prompt and tracks it for draining; a held
+	// sendMessage resolves for its handler once accepted (`ExtensionSendQueue.holding`).
 	runner.initialize(
 		// ExtensionActions
 		{

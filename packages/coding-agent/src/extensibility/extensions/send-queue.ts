@@ -1,6 +1,6 @@
 /**
  * Extension-originated `sendMessage`/`sendUserMessage` calls start an async
- * session send the action itself never exposes a promise for. The action
+ * session send. The action
  * wiring in runtime-init.ts (`initializeExtensions`, which print mode, RPC mode
  * and task subagents use), acp-agent.ts and extension-ui-controller.ts
  * dispatches through {@link ExtensionSendQueue.dispatch}, so
