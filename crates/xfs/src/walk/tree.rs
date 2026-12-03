@@ -1341,7 +1341,7 @@ impl Cx {
 				.filter(|_| self.opts.follow != Follow::Always);
 			let open = match (&parent.dir, beneath, followed) {
 				(Some(dir), _, false) => Open::Child(dir, name),
-				(None, Some(root), false) => Open::Beneath(root, &self.rel),
+				(None, Some(_), false) => Open::Path(as_path(&self.abs)),
 				_ => Open::Path(as_path(&self.abs)),
 			};
 			list(&mut self.session, open, as_path(&self.abs), &spec, listing).await?
