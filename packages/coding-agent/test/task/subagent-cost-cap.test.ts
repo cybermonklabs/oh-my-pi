@@ -64,9 +64,15 @@ it.each([
 	{ label: "its first request", spentBefore: 3, structured: true },
 	{ label: "a request after a tool call", spentBefore: 0, structured: true },
 	{ label: "a message-result run's request after a tool call", spentBefore: 0, structured: false },
+	{
+		label: "its automatic yield reminder at the model call limit",
+		spentBefore: 0,
+		structured: true,
+		limitCalls: true,
+	},
 ])(
-	"reports the cost cap when the gate refuses $label",
-	async ({ spentBefore, structured }) => {
+	"reports the cap when the gate refuses $label",
+	async ({ spentBefore, structured, limitCalls }) => {
 		const cwd = path.join(root, "home", "work");
 		await fs.mkdir(cwd, { recursive: true });
 		await Bun.write(path.join(cwd, "notes.txt"), "notes\n");
@@ -79,7 +85,8 @@ it.each([
 			"todo.enabled": false,
 			"todo.reminders": false,
 			"advisor.enabled": false,
-			"session.maxCost": 2.5,
+			"session.maxCost": limitCalls ? undefined : 2.5,
+			"session.maxModelCalls": limitCalls ? 1 : undefined,
 			modelRoles: { default: "mock/mock-model" },
 		});
 		const gate = new CostGate(settings, spentBefore, () => {});
@@ -90,6 +97,7 @@ it.each([
 		const mock = createMockModel({
 			handler: () => {
 				requests++;
+				if (limitCalls) return { content: ["The assignment is in progress."] };
 				// The first wave's cost lands while this subagent's tool runs.
 				gate.record(3);
 				return { content: [{ type: "toolCall", name: "read", arguments: { path: "notes.txt" } }] };
@@ -118,7 +126,7 @@ it.each([
 			});
 			expect(requests).toBe(spentBefore > 0 ? 0 : 1);
 			expect(result.exitCode).toBe(1);
-			expect(result.error).toContain("Cost cap reached");
+			expect(result.error).toContain(limitCalls ? "Model call limit reached" : "Cost cap reached");
 		} finally {
 			authStorage.close();
 		}

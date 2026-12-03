@@ -16,6 +16,28 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { createAssistantMessage, createUserMessage } from "./helpers";
 
 describe("Agent", () => {
+	it("checks a gate registered during a run before the next call", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const mock = createMockModel({
+			responses: [
+				async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["Still working."], stopDetails: { type: "pause_turn" } };
+				},
+				{ content: ["Finished."] },
+			],
+		});
+		const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+		const running = agent.prompt("Start");
+		await started.promise;
+		agent.addBeforeModelCall(() => ({ stop: true, reason: "Host stopped" }));
+		release.resolve();
+		await running;
+		expect(mock.calls).toHaveLength(1);
+	});
+
 	it("classifies agent-authored steering as a parent steering message", async () => {
 		const toolSchema = type({ value: type("string") });
 		const executed: string[] = [];

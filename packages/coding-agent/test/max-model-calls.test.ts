@@ -17,9 +17,13 @@ import { PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-
 import { encodeRpcFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	AgentSession,
+	type AgentSessionEvent,
+	PromptDroppedError,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { MODEL_CALL_CAP_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgSessionMaxModelCalls } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
@@ -36,7 +40,11 @@ const answer: MockResponse = { content: ["Task complete."] };
 const transient: MockResponse = { throw: "503 service unavailable: overloaded_error" };
 const pause: MockResponse = { content: ["Checking the result."], stopDetails: { type: "pause_turn" } };
 
-function createSession(responses: MockHandler[], settings: Settings, options: { model?: Model; judge?: Model } = {}) {
+function createSession(
+	responses: MockHandler[],
+	settings: Settings,
+	options: { model?: Model; judge?: Model; getApiKey?: Agent["getApiKey"]; persisted?: boolean } = {},
+) {
 	const temp = TempDir.createSync("@omp-model-call-limit-");
 	const auth = createInMemoryAuthStorage();
 	const model = options.model ?? claude;
@@ -62,7 +70,7 @@ function createSession(responses: MockHandler[], settings: Settings, options: { 
 	};
 	const agent = new Agent({
 		initialState: { model, systemPrompt: ["Test"], tools: [tool] },
-		getApiKey: () => "test-key",
+		getApiKey: options.getApiKey ?? (() => "test-key"),
 		convertToLlm,
 		streamFn: provider.stream,
 	});
@@ -70,7 +78,9 @@ function createSession(responses: MockHandler[], settings: Settings, options: { 
 		agent,
 		settings,
 		modelRegistry: registry,
-		sessionManager: SessionManager.inMemory(temp.path()),
+		sessionManager: options.persisted
+			? SessionManager.create(temp.path(), temp.path())
+			: SessionManager.inMemory(temp.path()),
 	});
 	const events: AgentSessionEvent[] = [];
 	const frames: RpcPromptResultFrame[] = [];
@@ -86,6 +96,8 @@ function createSession(responses: MockHandler[], settings: Settings, options: { 
 		provider,
 		events,
 		toolExecutions,
+		rpc,
+		frames,
 		async prompt(id = "request") {
 			const begin = frames.length;
 			const ticket = rpc.begin(id);
@@ -193,15 +205,188 @@ for (const scenario of paths) {
 	}
 }
 
+const goalContinuation = {
+	customType: "goal-continuation",
+	content: "Continue working toward the goal.",
+	display: false,
+};
+
 it("starts a fresh count for a new caller prompt after a refusal", async () => {
 	await using harness = createSession([pause, answer], makeSettings(1));
 	const limited = await harness.prompt("limited");
+	expect(await harness.session.promptCustomMessage(goalContinuation)).toBe(false);
+	expect(harness.provider.calls).toHaveLength(1);
 	expectRefusal(limited, harness.events, 1);
 	const fresh = await harness.prompt("fresh");
 	expect(harness.provider.calls).toHaveLength(2);
 	expect(fresh).toMatchObject({ id: "fresh", status: "completed" });
 	expect(fresh.error).toBeUndefined();
 });
+
+it("does not grant another call to a goal continuation when the caller used its only call", async () => {
+	await using harness = createSession([answer], makeSettings(1));
+	expect((await harness.prompt()).status).toBe("completed");
+	await harness.session.promptCustomMessage(goalContinuation);
+	await harness.session.waitForIdle();
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(harness.session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("closes a refused retry and starts the next prompt with a full retry budget", async () => {
+	const settings = makeSettings(1);
+	await using harness = createSession([transient, transient, answer], settings);
+	const capped = await harness.prompt("capped");
+	expect(harness.events.filter(event => event.type === "auto_retry_end")).toEqual([
+		expect.objectContaining({ success: false, attempt: 1, finalError: capped.error?.message }),
+	]);
+
+	cfgSessionMaxModelCalls.override(settings, 2);
+	const fresh = await harness.prompt("fresh");
+	expect(fresh.status).toBe("completed");
+	expect(harness.provider.calls).toHaveLength(3);
+	expect(harness.events.filter(event => event.type === "auto_retry_end")).toEqual([
+		expect.objectContaining({ success: false, attempt: 1 }),
+		expect.objectContaining({ success: true, attempt: 1 }),
+	]);
+});
+
+it("returns an undelivered RPC follow-up before settling and never replays it", async () => {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	await using harness = createSession(
+		[
+			async () => {
+				started.resolve();
+				await release.promise;
+				return callTool("allowed");
+			},
+			answer,
+		],
+		makeSettings(1),
+	);
+	const drops: string[] = [];
+	harness.session.setPromptDropped(dropped => drops.push(dropped.text));
+	const first = harness.rpc.begin("first");
+	const running = harness.session.prompt("Start the task.");
+	await started.promise;
+	const followUp = harness.rpc.begin("follow-up");
+	try {
+		await harness.session.prompt("Never replay this follow-up.", { streamingBehavior: "followUp" });
+		harness.rpc.settle(followUp);
+	} finally {
+		release.resolve();
+	}
+	await running;
+	harness.rpc.settle(first);
+	await harness.session.waitForIdle();
+	const flushed = Promise.withResolvers<void>();
+	setImmediate(flushed.resolve);
+	await flushed.promise;
+
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(drops).toEqual(["Never replay this follow-up."]);
+	expect(harness.session.queuedMessageCount).toBe(0);
+	expect(harness.frames).toEqual([
+		expect.objectContaining({
+			id: "follow-up",
+			status: "error",
+			sessionSettled: true,
+			error: expect.objectContaining({ code: "model_call_cap" }),
+		}),
+		expect.objectContaining({
+			id: "first",
+			status: "error",
+			sessionSettled: true,
+			error: expect.objectContaining({ code: "model_call_cap" }),
+		}),
+	]);
+	expect((await harness.prompt("fresh")).status).toBe("completed");
+	expect(harness.provider.calls).toHaveLength(2);
+	expect(JSON.stringify(harness.provider.calls[1]?.context.messages)).not.toContain("Never replay this follow-up.");
+});
+
+it("counts requests already dispatched when the limit is enabled during a run", async () => {
+	const settings = makeSettings();
+	await using harness = createSession(
+		[
+			() => {
+				cfgSessionMaxModelCalls.override(settings, 1);
+				return callTool("allowed");
+			},
+			answer,
+		],
+		settings,
+	);
+	const frame = await harness.prompt();
+	expect(harness.provider.calls).toHaveLength(1);
+	expectRefusal(frame, harness.events, 1);
+});
+
+it("does not charge a request aborted while obtaining the stream credential", async () => {
+	const credentialRequested = Promise.withResolvers<void>();
+	const credential = Promise.withResolvers<string>();
+	let resolvingFirst = true;
+	await using harness = createSession([answer], makeSettings(1), {
+		getApiKey: () => {
+			if (!resolvingFirst) return "test-key";
+			resolvingFirst = false;
+			credentialRequested.resolve();
+			return credential.promise;
+		},
+	});
+	const running = harness.prompt();
+	await credentialRequested.promise;
+	harness.session.agent.abort(USER_INTERRUPT_LABEL);
+	credential.resolve("test-key");
+	expect((await running).status).toBe("aborted");
+	expect(harness.provider.calls).toHaveLength(0);
+	expect(await harness.session.retry()).toBe(true);
+	await harness.session.waitForIdle();
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(harness.session.requestCapRefusal).toBeUndefined();
+});
+
+it("preserves the previous count when a replacement prompt drops in setup", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }));
+	expect((await harness.prompt("previous")).error?.message).toContain("overloaded_error");
+	let aborting: Promise<void> | undefined;
+	await expect(
+		harness.session.prompt("Dropped replacement", {
+			throwOnDrop: true,
+			onPromptAdmitted: () => {
+				aborting = harness.session.abort({ reason: USER_INTERRUPT_LABEL });
+			},
+		}),
+	).rejects.toBeInstanceOf(PromptDroppedError);
+	await aborting;
+	expect(await harness.session.retry()).toBe(true);
+	await harness.session.waitForIdle();
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(harness.session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+for (const transition of ["new session", "switching sessions"] as const) {
+	it(`does not carry the previous call limit into ${transition}`, async () => {
+		await using harness = createSession([pause, answer], makeSettings(1), { persisted: true });
+		expectRefusal(await harness.prompt("capped"), harness.events, 1);
+		if (transition === "new session") {
+			expect(await harness.session.newSession()).toBe(true);
+		} else {
+			const cwd = harness.session.sessionManager.getCwd();
+			const target = SessionManager.create(cwd, cwd);
+			target.appendMessage({ role: "user", content: "Earlier assignment", timestamp: Date.now() });
+			target.appendMessage({ ...createAssistantMessage("Earlier answer"), model: claude.id });
+			await target.flush();
+			const targetFile = target.getSessionFile();
+			await target.close();
+			if (!targetFile) throw new Error("Expected the target session to persist");
+			expect(await harness.session.switchSession(targetFile)).toBe(true);
+		}
+		expect(await harness.session.promptCustomMessage(goalContinuation)).toBe(true);
+		await harness.session.waitForIdle();
+		expect(harness.provider.calls).toHaveLength(2);
+	});
+}
 
 it("preserves the count for a manual retry of the same prompt", async () => {
 	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }));

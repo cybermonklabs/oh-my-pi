@@ -50,7 +50,8 @@ export type RpcGoalSession = Pick<
 	| "isSessionTransitioning"
 	| "hasAdmittedSubmission"
 	| "queuedMessageCount"
->;
+> &
+	Partial<Pick<AgentSession, "modelCallCapReached">>;
 
 export class RpcGoalController {
 	readonly #session: RpcGoalSession;
@@ -405,7 +406,8 @@ export class RpcGoalController {
 	#continuationWanted(): boolean {
 		const session = this.#session;
 		if (!cfgGoalContinuationModes.get(session.settings).includes(RPC_GOAL_CONTINUATION_MODE)) return false;
-		if (this.#hostStopped || this.#suppressContinuation || session.isDisposed) return false;
+		if (this.#hostStopped || this.#suppressContinuation || session.isDisposed || session.modelCallCapReached)
+			return false;
 		if (session.getPlanModeState()?.enabled) return false;
 		const state = session.getGoalModeState();
 		if (!state?.enabled || state.goal.status !== "active") return false;

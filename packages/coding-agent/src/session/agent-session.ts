@@ -1742,6 +1742,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(wakeRecords: AgentMessage[]): void {
+		if (this.#modelCallRefusedInRun) {
+			this.#recordWithoutTurn(wakeRecords);
+			return;
+		}
 		if (this.#modeExitDrainSuppressionDepth > 0) {
 			this.#irc.queueAside(wakeRecords);
 			return;
@@ -1865,6 +1869,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.agent.state.isStreaming) {
 					this.#irc.queueAside(records);
 					logger.debug("IRC wake turn deferred behind the running turn");
+					return;
+				}
+				if (this.#modelCallRefusedInRun) {
+					this.#recordWithoutTurn(records);
 					return;
 				}
 				observation = this.#startTurnObservation(records);
@@ -2533,7 +2541,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			injectIdle: async messages => {
 				const first = messages[0];
 				if (!first) return;
-				if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns) {
+				if (
+					this.#modelCallRefusedInRun ||
+					(this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns)
+				) {
 					this.#recordWithoutTurn(messages);
 					return;
 				}
@@ -3062,6 +3073,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		syncCostCapGate();
 		this.addDisposer(this.#costGate.onCapChange(syncCostCapGate));
 		this.addDisposer(() => removeCostCapGate?.());
+		this.agent.setOnModelDispatch(() => {
+			this.#modelCallsUsed++;
+		});
+		this.addDisposer(() => this.agent.setOnModelDispatch(undefined));
 		let removeModelCallCapGate: (() => void) | undefined;
 		const syncModelCallCapGate = () => {
 			if (cfgSessionMaxModelCalls.get(this.settings) !== undefined) {
@@ -3654,6 +3669,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * so they don't count.
 	 */
 	#hasPendingAsyncWake(): boolean {
+		if (this.#modelCallRefusedInRun) return false;
 		const manager = this.#asyncJobManager;
 		if (!manager) return false;
 		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
@@ -3701,6 +3717,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#requestCapRefusal;
 	}
 
+	/** Whether this prompt stopped at its model-call limit. */
+	get modelCallCapReached(): boolean {
+		return this.#modelCallRefusedInRun;
+	}
+
 	/** Records and announces a spend cap refusal of this session's own requests. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
@@ -3719,15 +3740,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#admitModelCall(): AgentPreModelCallStop | undefined {
 		const cap = cfgSessionMaxModelCalls.get(this.settings);
-		if (cap === undefined) return undefined;
-		if (this.#modelCallsUsed < cap) {
-			this.#modelCallsUsed++;
-			return undefined;
-		}
+		if (cap === undefined || this.#modelCallsUsed < cap) return undefined;
 		const reason = `Model call limit reached: this prompt used ${this.#modelCallsUsed} of its ${cap} model calls (--max-model-calls / session.maxModelCalls), so the next model call was not sent.`;
 		this.#modelCallRefusedInRun = true;
+		const { steering, followUp } = this.clearQueue({ forInterrupt: true });
+		this.#extractInterruptedQueuedMessages(false);
+		this.#scheduledHiddenNextTurnGeneration = undefined;
+		for (const { text, images } of [...steering, ...followUp]) {
+			this.#reportDroppedPrompt(text, { images }, undefined, reason);
+		}
 		this.#reportRequestCapRefusal({ code: "model_call_cap", message: reason });
 		return { stop: true, reason };
+	}
+
+	#resetModelCallLimit(): void {
+		this.#modelCallsUsed = 0;
+		this.#modelCallRefusedInRun = false;
 	}
 
 	/** Records and announces a cost-cap refusal of the next model request; `undefined` lets it through. */
@@ -4657,6 +4685,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
+		const modelCallRefusal =
+			event.type === "agent_end" && this.#modelCallRefusedInRun ? this.#requestCapRefusal : undefined;
 		if (event.type === "agent_end" && this.#activeAgentContinue) {
 			this.#activeAgentContinue.turnEnded = true;
 		}
@@ -5086,12 +5116,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			const msg = this.#lastAssistantMessage ?? fallbackAssistant;
 			this.#lastAssistantMessage = undefined;
-			if (this.#modelCallRefusedInRun) {
+			if (modelCallRefusal?.code === "model_call_cap") {
 				// The gate can stop with no new assistant message. Do not recover
 				// from the previous turn's stop reason.
 				this.#turnSettledSinceUserInterrupt = true;
 				this.#lastSuccessfulYieldToolCallId = undefined;
-				this.#recovery.resolveRetry();
+				await this.#recovery.failRetry(modelCallRefusal.message);
 				this.#resetSessionStopContinuationState();
 				await emitAgentEndNotification();
 				return;
@@ -5559,6 +5589,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
+				if (
+					this.#modelCallRefusedInRun &&
+					request.options.source !== "manual-retry" &&
+					request.options.source !== "manual-continue"
+				) {
+					return { status: "skipped", reason: "session-unavailable" };
+				}
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
 					await this.agent.continue(signal);
@@ -9039,7 +9076,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			dispatched = await this.#promptWithMessage(message, expandedText, {
 				...options,
-				callerPrompt: true,
+				callerPrompt: !options?.continuation,
 				followUpBatch: followUps,
 				images: normalizedImages,
 				prependMessages:
@@ -9162,6 +9199,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
+		// Goal continuations belong to the current prompt's budget.
+		const callerPrompt = message.customType !== "goal-continuation";
+		if (!callerPrompt && this.#modelCallRefusedInRun) {
+			this.#reportDroppedCustomPrompt(message, options, followUps);
+			return false;
+		}
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
@@ -9266,7 +9309,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
-			callerPrompt: true,
+			callerPrompt,
 			followUpBatch: followUps,
 			prependMessages:
 				keywordNotices.length > 0 || descriptionNotice
@@ -9489,7 +9532,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			PromptOptions,
 			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
 		> & {
-			callerPrompt?: true;
+			callerPrompt?: boolean;
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
@@ -9501,6 +9544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// every pre-dispatch bail (generation bump from abort, disposal, usage
 		// preflight denial) exits silently, and prompt() uses the outcome to hand
 		// the typed text back to the host instead of losing it.
+		if (!options?.callerPrompt && this.#modelCallRefusedInRun) return false;
 		const inFlightEpoch = this.#beginInFlight();
 		// Client ownership is reserved by #prompt before dispatch preprocessing
 		// and released when its bracket settles; callers that reach this
@@ -9508,10 +9552,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// deliberately do not claim it.
 		const generation = this.#promptGeneration;
 		this.#promptSequence++;
-		if (options?.callerPrompt) {
-			this.#modelCallsUsed = 0;
-			this.#modelCallRefusedInRun = false;
-		}
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
 		try {
@@ -9760,6 +9800,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// client-owned run goes live (never on a busy-retry that
 					// waits behind an autonomous run) — wake steers parked on
 					// the dispatch so they admit into the run they targeted.
+					if (options?.callerPrompt) this.#resetModelCallLimit();
 					this.#wakeDispatchLiveWaiters();
 					options?.followUpBatch?.release();
 				});
@@ -10543,7 +10584,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
 	#canAutoContinueForFollowUp(): boolean {
-		if (this.isRetrying) return false;
+		if (this.isRetrying || this.#modelCallRefusedInRun) return false;
 		// An ACP client that defers agent-initiated turns owns turn
 		// lifecycle, and a queued steer/follow-up may only resume while a
 		// CLIENT prompt owns the turn: `#clientPromptInFlightCount` covers
@@ -10633,7 +10674,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #promptQueuedHiddenNextTurnMessages(): Promise<void> {
-		if (this.#pendingNextTurnMessages.length === 0) {
+		if (this.#pendingNextTurnMessages.length === 0 || this.#modelCallRefusedInRun) {
 			return;
 		}
 
@@ -10692,6 +10733,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<boolean> {
+		if (this.#modelCallRefusedInRun) {
+			this.#recordWithoutTurn([message]);
+			return false;
+		}
 		const inFlightEpoch = this.#beginInFlight();
 		const sessionGeneration = this.#sessionGeneration;
 		const setupAbort = new AbortController();
@@ -10705,6 +10750,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
+			if (this.#modelCallRefusedInRun) {
+				this.#recordWithoutTurn(prepared);
+				return false;
+			}
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
@@ -11220,9 +11269,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get queuedMessageCount(): number {
 		// A scheduled hidden turn runs every pending message; otherwise only advisor cards count.
 		let pendingNextTurnCount = this.#pendingNextTurnMessages.length;
-		if (this.#scheduledHiddenNextTurnGeneration === undefined) {
+		if (this.#scheduledHiddenNextTurnGeneration === undefined || this.#modelCallRefusedInRun) {
 			pendingNextTurnCount = 0;
-			for (const message of this.#pendingNextTurnMessages) if (isAdvisorCard(message)) pendingNextTurnCount++;
+			if (!this.#modelCallRefusedInRun) {
+				for (const message of this.#pendingNextTurnMessages) if (isAdvisorCard(message)) pendingNextTurnCount++;
+			}
 		}
 		return (
 			this.agent.peekSteeringQueue().filter(isDisplayableQueuedMessage).length +
@@ -12401,6 +12452,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
+			this.#resetModelCallLimit();
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -14229,6 +14281,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
 
 			this.#reseedCostGate();
+			this.#resetModelCallLimit();
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({

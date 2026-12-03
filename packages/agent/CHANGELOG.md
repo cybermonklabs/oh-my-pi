@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Model-call gates added or removed during a run now take effect at the next model call.
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

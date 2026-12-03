@@ -514,6 +514,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#onModelDispatch?: () => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -1251,20 +1252,20 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
-	/**
-	 * Install or replace the host pre-model-call gate; pass `undefined` to
-	 * remove it. Gates are sampled when a run starts: installing the first
-	 * gate while a run is in flight takes effect on the next run.
-	 */
+	/** Observe a request when the main loop invokes its stream function. */
+	setOnModelDispatch(fn: (() => void) | undefined): void {
+		this.#onModelDispatch = fn;
+	}
+
+	/** Install, replace, or remove the host gate at the next model-call boundary. */
 	setBeforeModelCall(fn: AgentBeforeModelCall | undefined): void {
 		this.#beforeModelCall = fn;
 	}
 
 	/**
 	 * Add a pre-model callback without replacing callbacks owned by the host.
-	 * Returns a disposer that removes only this callback. Like
-	 * {@link setBeforeModelCall}, the first gate installed while a run is in
-	 * flight takes effect on the next run.
+	 * Returns a disposer that removes only this callback. Changes take effect
+	 * at the next model-call boundary, even while a run is in flight.
 	 */
 	addBeforeModelCall(fn: AgentBeforeModelCall): () => void {
 		this.#additionalBeforeModelCalls.add(fn);
@@ -1272,6 +1273,16 @@ export class Agent {
 			this.#additionalBeforeModelCalls.delete(fn);
 		};
 	}
+
+	#runModelCallGates: AgentBeforeModelCall = async (context, signal) => {
+		const result = (await this.#beforeModelCall?.(context, signal)) || undefined;
+		if (result?.stop) return result;
+		for (const callback of this.#additionalBeforeModelCalls) {
+			const callbackResult = (await callback(context, signal)) || undefined;
+			if (callbackResult?.stop) return callbackResult;
+		}
+		return undefined;
+	};
 
 	/**
 	 * Provide a source of non-interrupting "aside" messages (e.g. background-job
@@ -2020,6 +2031,7 @@ export class Agent {
 			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
 		};
 
+		const agent = this;
 		const config: AgentLoopConfig = {
 			model,
 			reasoning,
@@ -2061,18 +2073,11 @@ export class Agent {
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				context.tools = this.#toolsForModel(this.#state.model ?? model);
 			},
-			beforeModelCall:
-				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
-					? async (context, signal) => {
-							const result = (await this.#beforeModelCall?.(context, signal)) || undefined;
-							if (result?.stop) return result;
-							for (const callback of this.#additionalBeforeModelCalls) {
-								const callbackResult = (await callback(context, signal)) || undefined;
-								if (callbackResult?.stop) return callbackResult;
-							}
-							return undefined;
-						}
-					: undefined,
+			get beforeModelCall() {
+				return agent.#beforeModelCall || agent.#additionalBeforeModelCalls.size > 0
+					? agent.#runModelCallGates
+					: undefined;
+			},
 			cursorExecHandlers: this.#cursorExecHandlers,
 			cursorOnToolResult,
 			cwd: this.#cwd,
@@ -2143,9 +2148,16 @@ export class Agent {
 		let turnOpen = false;
 
 		try {
+			const streamFn = this.streamFn;
+			const dispatch: StreamFn = this.#onModelDispatch
+				? (model, context, options) => {
+						this.#onModelDispatch?.();
+						return streamFn(model, context, options);
+					}
+				: streamFn;
 			const stream = messages
-				? agentLoop(messages, context, config, loopSignal, this.streamFn)
-				: agentLoopContinue(context, config, loopSignal, this.streamFn);
+				? agentLoop(messages, context, config, loopSignal, dispatch)
+				: agentLoopContinue(context, config, loopSignal, dispatch);
 
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;
