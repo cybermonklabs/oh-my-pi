@@ -65,7 +65,9 @@ function filterRecorder(): { extension: ExtensionFactory; handled: () => Promise
 	let handled = Promise.withResolvers<FilterRecord>();
 	const extension: ExtensionFactory = pi => {
 		pi.on("agent_end", (event, ctx) => {
-			if (!JSON.stringify(event.messages).includes(FILTERED)) return;
+			// The run's last reply: the event carries the whole context, earlier filtered replies included.
+			const lastReply = event.messages.findLast(message => message.role === "assistant");
+			if (!JSON.stringify(lastReply ?? null).includes(FILTERED)) return;
 			const record: FilterRecord = {};
 			try {
 				const current = ctx.models.current();
