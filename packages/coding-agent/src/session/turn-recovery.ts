@@ -2563,7 +2563,7 @@ export class TurnRecovery {
 					registry.find(entry.provider, entry.id);
 				if (!model || !registry.hasConfiguredAuth(model)) continue;
 				const autoThinking = entry.thinkingLevel === AUTO_THINKING;
-				const thinkingLevel = autoThinking ? undefined : entry.thinkingLevel;
+				const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
 				if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
 					walked.push({ selector: entry.raw, model });
 			}

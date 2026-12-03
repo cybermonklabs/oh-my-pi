@@ -1810,6 +1810,12 @@ function parseSessionModelSelector(modelRegistry: ModelRegistry, selector: strin
 	});
 }
 
+/** A saved session model selector, resolved: the model and the effort its suffix names. */
+export interface RestoredSessionModel {
+	model: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+}
+
 /**
  * Resolve a saved session model selector (`provider/id`, optionally with a
  * thinking suffix) to a registered model whose provider is enabled and has
@@ -1822,11 +1828,18 @@ function parseSessionModelSelector(modelRegistry: ModelRegistry, selector: strin
 export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
+	options?: {
+		/**
+		 * False for a saved model whose list gave it candidates (`model-candidates`): a requested model without a
+		 * key is still the requested one, and the route hook serves the next candidate.
+		 */
+		requireAuth?: boolean;
+	},
+): RestoredSessionModel | undefined {
 	const parsed = parseSessionModelSelector(modelRegistry, selector);
 	if (!parsed) return undefined;
 	const model = modelRegistry.find(parsed.provider, parsed.id);
-	if (!model || !modelRegistry.hasConfiguredAuth(model)) return undefined;
+	if (!model || (options?.requireAuth !== false && !modelRegistry.hasConfiguredAuth(model))) return undefined;
 	return { model, thinkingLevel: parsed.thinkingLevel };
 }
 
