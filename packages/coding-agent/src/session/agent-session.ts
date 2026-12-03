@@ -12109,20 +12109,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one (a `!command` apiKey that produced nothing, stored credentials that
 			// cannot serve now, including an OAuth account pool none of whose accounts
 			// can) is left to the turn, whose resolver fails retryably so auto-retry
-			// covers it. For any other provider without a key the run's route hook
-			// serves the turn on the next model of the chain that has one (or waits for
-			// one that cools); only when none can is the missing key reported. A pool
-			// that refuses then names itself, not the provider.
+			// covers it. For any other provider without a key, or whose key lookup
+			// refuses (an OAuth account pool the session is restricted to), the run's
+			// route hook serves the turn on the next model of the chain that has one
+			// (or waits for one that cools); only when none can is the missing key
+			// reported. A lookup that refused then reports its own refusal.
 			let apiKey: string | undefined;
-			let poolRefusal: AIError.AccountPoolUnavailableError | undefined;
+			let keyRefusal: AIError.MissingApiKeyError | undefined;
 			try {
 				apiKey = await logger.time("prompt:apiKey", () =>
 					this.#modelRegistry.getApiKey(model, this.sessionId, { signal: setupAbort.signal }),
 				);
 			} catch (error) {
 				if (setupAbort.signal.aborted) return false;
-				if (!(error instanceof AIError.AccountPoolUnavailableError)) throw error;
-				poolRefusal = error;
+				if (!(error instanceof AIError.MissingApiKeyError)) throw error;
+				keyRefusal = error;
 			}
 			if (setupAbort.signal.aborted) return false;
 			if (
@@ -12131,7 +12132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				!(await this.#recovery.hasRouteWithoutRequestedKey(setupAbort.signal))
 			) {
 				if (setupAbort.signal.aborted) return false;
-				if (poolRefusal) throw poolRefusal;
+				if (keyRefusal) throw keyRefusal;
 				throw new PromptPreflightError(
 					`No API key found for ${model.provider}.\n\n` +
 						`Use /login, set an API key environment variable, or create ${getAgentDbPath()}`,
