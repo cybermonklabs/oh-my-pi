@@ -71,3 +71,20 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
   prompt no longer rejects No API key (aside)).
 - Remaining usage-walk failures (22) mostly old walk specifics (check before a model call, credit targets, long usage
   limit provider exclusion); need SrcV6's 5/8 first, then per-test reading.
+- c0130650 part C (extras + agent, --check): 3607 pass / 3 fail / 14 skip, check:types clean.
+- 9ed62dfa: spawn spec test expects no startupFallback part. 6ec0a34e: recording-session registry fake gets
+  selectorSuppression (the 22 persisted-revive failures were this). testsv6-h2-fix at fece1512: 266/24 (22 of them the fake).
+- Finding 21 sent (cold revive requests the chain model). Head 6ec0a34e not green; nothing run at 6ec0a34e yet.
+- 3b7e8f30 = 6ec0a34e + v6 ce791f67 (5,6,7,9,11,12,13 fixed; 8,14-21 pending). Detached Jobs testsv6-h3-{a,b,c} running -> h3-*.out (a=l1.txt, b=l2.txt, c=extras+agent --check).
+
+## Round 3 (after 3b7e8f30)
+- h3 at 3b7e8f30: a 753/52, b 790/8, c 3610/0/14 (check:types: source error turn-recovery.ts:2567, sent to SrcV6).
+- Commits: 7b8c2f34 (refusal walks restart on requested model [SrcV6 q22]; refresh keeps cooldown; OpenCode Go from role
+  primary [q23]; model_change only requested; attribution test maxDelayMs 1000), 931d7c95 (usage-walk: removed
+  "keeps the walk's chain after a switch…" and "makes no switch, and pins the fallback in use…" — pin/recorded chain
+  deleted), 8589fd2f (advisor-auto-thinking: revert-policy rows -> 2 rows with return; afterEach clears cooldowns;
+  advisor-fallback-alias-cooldown maxRetries 0), 38fce31b merge v6 3193f8df.
+- Findings 24-33 sent (new-session notice; return effort after no-reasoning route; advisor reason; context fit q27;
+  credit/listener order q28; hard error wait q29; reserve policy in admits 30; spent credit target hold 31;
+  long usage limit provider 32; advisor :auto follows primary 33).
+- Jobs h5-{a,b,c} at 38fce31b running.

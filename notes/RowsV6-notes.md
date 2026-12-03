@@ -59,3 +59,12 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
   rowsv6-ctl-ba43-2: 1 pass (row i) 16 fail; ctl 7f9a840a 34c2e435 rowsv6-ctl-7f9a-2: all 14 round-3 tests fail, row (i) passes.
 - 73e1b97b: + round4 + round5 files. Controls d7d62f1e = 3b610a6f, 756d44ac = 95bb82e1 (pushed). Jobs rowsv6-head-4 (--check),
   rowsv6-ctl-d7d6-1 (old natives), rowsv6-ctl-756d-1.
+- b37a31dc (v6 ce791f67 merged): head-4 findings fixed in rows (typed stops/efforts; R4.8/4.9/4.13 use configured-but-unusable
+  keys so d7d62f1e gives the 5-min startup timer; R4.1 asserts servedOnAnother; R5.15 chain fallback on; R5.17 B's chain names
+  A bare). Controls rebuilt: ba438879 33620d22, 7f9a840a 971b46d9, d7d62f1e a44f0d25, 756d44ac 5ccd228c.
+  Jobs: rowsv6-head-5 (--check), rowsv6-ctl-d7d6-2, rowsv6-ctl-756d-2. Sent SrcV6: ctx.models.current() undefined in agent_end;
+  R4.2b keyless modelPattern+authFallback throws; R4.4 @cerebras route lost at startup; open item 3 side stream choice.
+- head-5 (b37a31dc): 56 pass 16 fail, row files type-clean. ctl-d7d6-2: R4.8/R4.9 passed at control -> 04c3baac switches them to
+  usage-spent entries (retry.usageAwareFallback, health spy) like the old round-3 rows; advisor rows R3.5/R4.10 timed out at 5 s
+  -> 30 s. ctl-756d-2: R5.15 and R5.17 pass at 756d44ac (do not reproduce in this harness; listed in report).
+  New ctl d7d62f1e 6ba7ea48; Jobs rowsv6-ctl-d7d6-3, rowsv6-head-6 (--check).
