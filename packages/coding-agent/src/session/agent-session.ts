@@ -1141,6 +1141,20 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	scan.scanned = branch.length;
 }
 
+type QueuedUsagePreflight = {
+	signal: AbortSignal;
+	runSignal?: AbortSignal;
+	recheck: () => void;
+	detach: () => void;
+	transferred?: boolean;
+	rollback?: Promise<void>;
+};
+
+type QueuedUsageFallback = {
+	recheck: () => void;
+	settle: (adopt: boolean) => Promise<void>;
+};
+
 type AgentContinueSkipReason =
 	| PostPromptSkipReason
 	| "session-unavailable"
@@ -1167,6 +1181,7 @@ type ScheduledAgentContinueRequest = {
 
 type AgentContinueOutcome =
 	| { status: "completed" }
+	| { status: "no-queued-input" }
 	| { status: "skipped"; reason: AgentContinueSkipReason }
 	| { status: "failed"; error: unknown };
 
@@ -1479,6 +1494,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #queuedPrewalkSwitches = new WeakMap<AgentMessage, TaggedPrewalkSwitch>();
 	readonly #prewalkRollbacks = new Set<Promise<void>>();
 	#modelSelectionRevision = 0;
+	#explicitThinkingSelectionRevision = 0;
 
 	readonly #providerBoundary: SessionProviderBoundary;
 	#promptTemplates: PromptTemplate[];
@@ -1811,6 +1827,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#modeExitDrainSuppressionDepth = 0;
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
+	#queuedUsageFallback: QueuedUsageFallback | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 	/**
@@ -3525,7 +3542,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				return;
 			}
-			if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
+			const preflight = await this.#runQueuedUsageAwarePreflight(signal, () => this.agent.hasQueuedMessages());
+			if (preflight === false) {
 				signal?.throwIfAborted();
 				throw new DOMException("Usage preflight cancelled", "AbortError");
 			}
@@ -3536,6 +3554,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the wait.
 		this.addDisposer(this.agent.addBeforeModelCallHook(signal => this.sessionManager.waitForAppendAdmission(signal)));
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
+			if (this.#queuedUsageFallback) await this.#queuedUsageFallback.settle(true);
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
 				const checkedModel = this.#usagePreflightReadyModel;
@@ -6133,6 +6152,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// What the run's preparation committed ends with it: a batch of agent messages that starts a later run is
 			// prepared for that run, with the handlers' answer of that moment.
 			this.#preparedRun = undefined;
+			if (this.#queuedUsageFallback) this.#trackPostPromptTask(this.#queuedUsageFallback.settle(false));
 		}
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
@@ -7042,6 +7062,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#handleAgentContinueOutcome(outcome: AgentContinueOutcome, request: ScheduledAgentContinueRequest): void {
 		if (outcome.status === "skipped") {
 			this.#skipAgentContinue(outcome.reason, request);
+		} else if (outcome.status === "no-queued-input") {
+			this.#skipAgentContinue("should-continue-false", request);
 		} else if (outcome.status === "failed") {
 			this.#recordDroppedContinuation(request);
 			request.options.onError?.(outcome.error);
@@ -7069,10 +7091,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		coalescedSources: Set<string>,
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
-		const taggedFollowUpWake =
-			request.options.source === "queued-message-drain" &&
-			this.#advisors.autoResumeSuppressed &&
-			!this.#hasDrainableSteer();
+		const queueDrain = request.options.source === "queued-message-drain";
+		const queueOwnsContinue = () => coalescedSources.size === 1 && queueDrain;
+		const hasContinueInput = () => !queueOwnsContinue() || this.#hasEligibleQueueDrainInput();
+		let queuedFallback: QueuedUsageFallback | undefined;
 		try {
 			// During an automatic-retry saga the primary model's selector cooldown
 			// can expire while a chain-tail fallback is still mid-backoff. Restoring
@@ -7097,18 +7119,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
-				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
-					return { status: "skipped", reason: "session-unavailable" };
-				}
+				const preflight = await this.#runQueuedUsageAwarePreflight(
+					signal,
+					queueDrain ? hasContinueInput : undefined,
+				);
+				if (queueDrain) queuedFallback = this.#queuedUsageFallback;
+				if (preflight === "no-queued-input") return { status: preflight };
+				if (!preflight) return { status: "skipped", reason: "session-unavailable" };
 			}
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
 				try {
-					if (taggedFollowUpWake && !this.#canWakeForTaggedFollowUp(this.agent.peekNextFollowUpBatch())) {
-						return { status: "skipped", reason: "should-continue-false" };
-					}
+					if (!hasContinueInput()) return { status: "no-queued-input" };
+					const taggedFollowUpWake =
+						queueOwnsContinue() && this.#advisors.autoResumeSuppressed && !this.#hasDrainableSteer();
 					if (!taggedFollowUpWake && !this.agent.state.isStreaming) onStart?.();
 					// An Esc can abort an automatic retry after it passed scheduling checks but before
 					// `continue()` claims the agent. Recheck that retry's controller at this final boundary.
@@ -7159,6 +7185,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				stack: error instanceof Error ? error.stack : undefined,
 			});
 			return { status: "failed", error };
+		} finally {
+			if (queuedFallback && this.#queuedUsageFallback === queuedFallback) {
+				await queuedFallback.settle(false);
+			}
 		}
 	}
 
@@ -7200,14 +7230,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							activeSource: active.source,
 							activeSchedulerToken: active.schedulerToken,
 						});
-						this.#handleAgentContinueOutcome(await active.promise, request);
-						return;
+						const outcome = await active.promise;
+						if (options.source === "queued-message-drain" || outcome.status !== "no-queued-input") {
+							this.#handleAgentContinueOutcome(outcome, request);
+							return;
+						}
+						// This independent request joined after the queue disappeared.
+					} else {
+						// A request made by the active turn's agent_end is its next step, not a duplicate.
+						await active.promise;
 					}
 
-					// A request made by the active turn's agent_end is its next step,
-					// not a duplicate of that turn. Wait until it settles before starting.
-					await active.promise;
-					if (signal.aborted || this.#isDisposed || this.#maintenance.isRewritingHistory) {
+					// Revalidate before letting this request start its own continuation.
+					if (
+						signal.aborted ||
+						this.#isDisposed ||
+						this.#abortInProgress ||
+						this.#maintenance.isRewritingHistory
+					) {
 						this.#skipAgentContinue("session-unavailable", request);
 						return;
 					}
@@ -9305,22 +9345,48 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #runQueuedUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
+	async #runQueuedUsageAwarePreflight(
+		signal?: AbortSignal,
+		hasInput?: () => boolean,
+	): Promise<boolean | "no-queued-input"> {
 		const generation = this.#promptGeneration;
+		let queue: QueuedUsagePreflight | undefined;
+		if (hasInput) {
+			const controller = new AbortController();
+			const recheck = () => {
+				// Pending views include preparation claims. A successful preparation
+				// moves its input to delivery custody before notifying listeners.
+				if (!hasInput() && this.agent.peekUndeliveredQueuedBatches().length === 0) controller.abort();
+			};
+			queue = {
+				signal: controller.signal,
+				runSignal: signal,
+				recheck,
+				detach: this.agent.onQueueChange(recheck),
+			};
+		}
 		try {
-			const allowed = await this.#runUsageAwarePreflight(signal);
+			if (hasInput?.() === false) return "no-queued-input";
+			const allowed = await this.#runUsageAwarePreflight(signal, queue);
 			// An interrupted preflight is not a usage denial. Its queue is still
 			// owned by the next turn, so it must not block the post-abort drain.
 			if (signal?.aborted || this.#promptGeneration !== generation) return false;
+			if (queue?.signal.aborted) return "no-queued-input";
 			this.#usagePreflightReadyForNextModelCall = allowed;
 			this.#usagePreflightReadyModel = allowed ? this.model : undefined;
 			this.#queuedMessageDrainBlocked = !allowed && this.agent.hasQueuedMessages();
 			return allowed;
 		} catch (error) {
+			if (queue?.signal.aborted && !signal?.aborted && this.#promptGeneration === generation) {
+				return "no-queued-input";
+			}
 			if (!signal?.aborted && this.#promptGeneration === generation) {
 				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
 			}
 			throw error;
+		} finally {
+			if (!queue?.transferred) queue?.detach();
+			if (queue?.rollback) await queue.rollback;
 		}
 	}
 
@@ -9331,7 +9397,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return allowed;
 	}
 
-	async #runUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {
+	async #runUsageAwarePreflight(signal?: AbortSignal, queue?: QueuedUsagePreflight): Promise<boolean> {
 		if (signal?.aborted) return false;
 		const generation = this.#promptGeneration;
 
@@ -9339,19 +9405,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const onAbort = () => controller.abort(signal?.reason);
 		signal?.addEventListener("abort", onAbort, { once: true });
 		this.#usagePreflightAbortControllers.add(controller);
+		const preflightSignal = queue ? AbortSignal.any([controller.signal, queue.signal]) : controller.signal;
 		try {
 			while (true) {
 				const model = this.model;
+				const revision = this.#modelSelectionRevision;
+				const sessionGeneration = this.#sessionGeneration;
 				try {
-					const fallbackCommitted = await this.#recovery.maybeApplyUsageAwareFallback(
-						controller.signal,
+					const fallbackSelected = await this.#recovery.maybeApplyUsageAwareFallback(
+						preflightSignal,
 						this.#usageFallbackConfirmer,
+						queue
+							? (candidate, commit) => {
+									if (
+										preflightSignal.aborted ||
+										revision !== this.#modelSelectionRevision ||
+										sessionGeneration !== this.#sessionGeneration
+									) {
+										return Promise.resolve(false);
+									}
+									return this.#applyQueuedUsageFallback(candidate, controller.signal, queue, commit);
+								}
+							: undefined,
 					);
-					if (fallbackCommitted) return true;
-					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
+					if (fallbackSelected) return true;
+					if (preflightSignal.aborted || this.#promptGeneration !== generation) return false;
+					if (queue && revision !== this.#modelSelectionRevision) continue;
 					if (this.model === model || modelsAreEqual(this.model, model)) return true;
 				} catch (error) {
-					if (controller.signal.aborted || this.#promptGeneration !== generation) return false;
+					if (preflightSignal.aborted || this.#promptGeneration !== generation) return false;
 					if (this.model !== model && !modelsAreEqual(this.model, model)) continue;
 					throw error;
 				}
@@ -9360,6 +9442,98 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal?.removeEventListener("abort", onAbort);
 			this.#usagePreflightAbortControllers.delete(controller);
 		}
+	}
+
+	/** Selects the live model for its rebuild, but waits for an owner before recording the switch. */
+	#applyQueuedUsageFallback(
+		candidate: Model,
+		signal: AbortSignal,
+		queue: QueuedUsagePreflight,
+		commit: (preserveThinking: boolean) => Promise<void>,
+	): Promise<boolean> {
+		const previous = this.model;
+		if (!previous) return Promise.resolve(false);
+		const generation = this.#sessionGeneration;
+		const previousEditMode = this.#tools.resolveActiveEditMode();
+		const previousPrompt = this.#tools.baseSystemPrompt;
+		const previousThinking = this.configuredThinkingLevel();
+		const thinkingRevision = this.#explicitThinkingSelectionRevision;
+		const inheritedKey =
+			this.agent.promptCacheKey === this.#inheritedProviderPromptCacheKey
+				? this.#inheritedProviderPromptCacheKey
+				: undefined;
+		return this.#tools.trackModelSwitch(async () => {
+			const revision = this.#selectModelWithProviderSessionReset(candidate);
+			const ownsSelection = () =>
+				this.#modelSelectionRevision === revision &&
+				this.#sessionGeneration === generation &&
+				this.model === candidate;
+			const isCurrent = () => ownsSelection() && !queue.signal.aborted;
+			const restore = async () => {
+				if (!ownsSelection()) return;
+				if (this.#usagePreflightReadyModel === candidate) this.#usagePreflightReadyForNextModelCall = false;
+				const abandonedEditMode = this.#tools.resolveActiveEditMode();
+				const restoredRevision = this.#selectModelWithProviderSessionReset(previous);
+				const stillRestoring = () =>
+					this.#modelSelectionRevision === restoredRevision && this.#sessionGeneration === generation;
+				if (stillRestoring()) await this.#reconcileModelDependentState(previous, stillRestoring);
+				if (stillRestoring() && this.#tools.baseSystemPrompt !== previousPrompt) {
+					await this.#tools.syncAfterModelChange(abandonedEditMode, {
+						retryFallback: true,
+						isCurrent: stillRestoring,
+					});
+				}
+				if (
+					stillRestoring() &&
+					thinkingRevision === this.#explicitThinkingSelectionRevision &&
+					inheritedKey !== undefined &&
+					this.agent.promptCacheKey === undefined
+				) {
+					this.agent.promptCacheKey = this.#inheritedProviderPromptCacheKey = inheritedKey;
+				}
+			};
+			try {
+				if (!isCurrent()) return false;
+				await this.#reconcileModelDependentState(candidate, isCurrent);
+				if (signal.aborted || !isCurrent()) return false;
+				await this.#tools.syncAfterModelChange(previousEditMode, { retryFallback: true, isCurrent });
+				if (!isCurrent()) return false;
+
+				const settle = async (adopt: boolean) => {
+					if (this.#queuedUsageFallback?.settle !== settle) return;
+					this.#queuedUsageFallback = undefined;
+					queue.signal.removeEventListener("abort", onQueueLost);
+					queue.runSignal?.removeEventListener("abort", onRunAbort);
+					queue.detach();
+					if (!adopt || queue.signal.aborted) {
+						await this.#tools.trackModelSwitch(restore);
+					} else if (ownsSelection()) {
+						await commit(
+							thinkingRevision !== this.#explicitThinkingSelectionRevision ||
+								previousThinking !== this.configuredThinkingLevel(),
+						);
+					}
+				};
+				const onQueueLost = () => {
+					queue.rollback = settle(false).catch(error =>
+						logger.warn("Could not restore the model after queue withdrawal", { error: String(error) }),
+					);
+					this.#trackPostPromptTask(queue.rollback);
+				};
+				const onRunAbort = () => {
+					// A real abort after the rebuild leaves the selection for the next run.
+					this.#trackPostPromptTask(settle(true));
+				};
+				queue.transferred = true;
+				this.#queuedUsageFallback = { settle, recheck: queue.recheck };
+				queue.signal.addEventListener("abort", onQueueLost, { once: true });
+				if (signal.aborted) await settle(true);
+				else queue.runSignal?.addEventListener("abort", onRunAbort, { once: true });
+				return true;
+			} finally {
+				if (!queue.transferred) await restore();
+			}
+		});
 	}
 
 	/** Effective thinking level applied to the agent (the resolved level when `auto`). */
@@ -13550,6 +13724,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// user-interrupt suppression, provider-valid tail for follow-up-only resumes).
 		if (this.#acpDefersAgentInitiatedTurns()) return false;
 		if (this.isStreaming) return false;
+		return this.#hasEligibleQueueDrainInput();
+	}
+
+	#hasEligibleQueueDrainInput(): boolean {
 		// A queued steer resumes from ANY tail: Agent.continue() runs #runLoop(undefined),
 		// whose initial steering poll injects the steer before the first provider call, so the
 		// request tail becomes the steer (valid) regardless of any injected custom / bashExecution
@@ -13562,6 +13740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#advisors.autoResumeSuppressed) {
 			return this.#canWakeForTaggedFollowUp(this.agent.peekNextFollowUpBatch());
 		}
+		if (this.agent.peekFollowUpQueue().length === 0) return false;
 		// Follow-up-only resume has no steer to inject, so Agent.continue() continues from the
 		// existing context tail — which must itself be a valid provider tail. An injected
 		// non-conversational tail (advisor card → `developer`, bash/python execution) would make
@@ -14542,6 +14721,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.agent.removePendingQueuedMessages(pending);
 					this.#reconcileQueuedMessageDrain();
 				}
+				// Ordinary dequeued deliveries do not emit a queue notification
+				// when withdrawn for an interrupt.
+				if (undelivered.size > 0) this.#queuedUsageFallback?.recheck();
 			} finally {
 				this.#queueUpdateDeferDepth--;
 				this.#emitQueueUpdateIfChanged();
@@ -16486,12 +16668,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Selects the session thinking level and optionally persists it as the default. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
 		this.#prewalk.releaseHandoff();
+		this.#explicitThinkingSelectionRevision++;
 		this.#models.setThinkingLevel(level, persist);
 	}
 
 	/** Advances through the thinking selectors supported by the active model. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		this.#prewalk.releaseHandoff();
+		this.#explicitThinkingSelectionRevision++;
 		return this.#models.cycleThinkingLevel();
 	}
 
@@ -17142,8 +17326,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		if (isCurrent?.() === false) return;
 		try {
-			await this.#tools.reconcileThinkTool();
+			await this.#tools.reconcileThinkTool(isCurrent);
 		} catch (error) {
+			if (isCurrent?.() === false) return;
 			logger.warn("think tool reconcile after model change failed", { error: String(error) });
 		}
 	}

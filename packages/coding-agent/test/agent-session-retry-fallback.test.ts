@@ -2484,6 +2484,220 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
+	it.each([
+		"steer",
+		"followUp",
+		"idle drain",
+		"surviving steer",
+		"newer selection",
+		"later dequeue hook",
+		"claimed preparation",
+	] as const)("settles a held queued usage fallback after withdrawal (%s)", async scenario => {
+		const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallback = getBundledModel("anthropic", "claude-sonnet-4-6");
+		if (!primary || !fallback) throw new Error("Expected bundled test models");
+		const fallbackSelector = `${fallback.provider}/${fallback.id}`;
+		const tag = "bridge-msg-withdrawn";
+		const text = "Withdraw me before the queue claim";
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			includeModelInPrompt: false,
+			inlineToolDescriptors: "off",
+			"retry.usageAwareFallback": true,
+			"retry.usageReservePolicy": "auto",
+			"retry.fallbackChains": { default: [`${fallbackSelector}:low`] },
+			"edit.modelVariants": { [fallback.id]: "replace" },
+		});
+		settings.setModelRole("default", `${primary.provider}/${primary.id}`);
+		let depleted = false;
+		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+			depleted && options.modelId === primary.id
+				? { state: "depleted", accounts: [] }
+				: { state: "healthy", accounts: [] },
+		);
+		const streamStarted = Promise.withResolvers<void>();
+		const firstResponse = Promise.withResolvers<{ content: string[] }>();
+		const requestedModels: string[] = [];
+		const mock = createMockModel({
+			responses: [
+				() => {
+					streamStarted.resolve();
+					return firstResponse.promise;
+				},
+				{ content: ["surviving input answered"] },
+			],
+		});
+		const edit: AgentTool = {
+			name: "edit",
+			label: "Edit",
+			description: "Edit a file",
+			parameters: type({}),
+			execute: async () => {
+				throw new Error("Unexpected tool call");
+			},
+		};
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primary, systemPrompt: ["Test"], tools: [edit], messages: [] },
+			streamFn: (model, context, options) => {
+				requestedModels.push(`${model.provider}/${model.id}`);
+				return mock.stream(model, context, options);
+			},
+		});
+		const rebuilding = Promise.withResolvers<void>();
+		const releaseRebuild = Promise.withResolvers<void>();
+		const laterHookStarted = Promise.withResolvers<void>();
+		const releaseLaterHook = Promise.withResolvers<void>();
+		const newerSelected = Promise.withResolvers<void>();
+		const fallbackEvents: AgentSessionEvent[] = [];
+		let fallbackRenders = 0;
+		const current: AgentSession = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			toolRegistry: new Map([[edit.name, edit]]),
+			thinkingLevel: Effort.High,
+			rebuildSystemPrompt: async () => {
+				const active = current.model;
+				const variant = active && editVariantForModel(settings, `${active.provider}/${active.id}`);
+				if (variant === "replace") {
+					const render = ++fallbackRenders;
+					rebuilding.resolve();
+					await releaseRebuild.promise;
+					return { systemPrompt: [`edit:replace:${render}`] };
+				}
+				return { systemPrompt: [`edit:${variant ?? "hashline"}`] };
+			},
+		});
+		session = current;
+		current.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+		await current.refreshBaseSystemPrompt();
+		if (scenario === "later dequeue hook") {
+			agent.addBeforeQueuedMessageDequeueHook(async () => {
+				laterHookStarted.resolve();
+				await releaseLaterHook.promise;
+			});
+		} else if (scenario === "claimed preparation") {
+			const prepare = agent.prepareQueuedMessages!;
+			agent.prepareQueuedMessages = async (messages, signal, queue) => {
+				const preparation = await prepare(messages, signal, queue);
+				laterHookStarted.resolve();
+				await releaseLaterHook.promise;
+				return preparation;
+			};
+		}
+		const setSystemPrompt = vi.spyOn(agent, "setSystemPrompt");
+		const selectionEntries = () =>
+			current.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+		const before = selectionEntries();
+		const running = current.prompt("Start on the primary");
+		let selecting: Promise<{ switched: boolean }> | undefined;
+		try {
+			await withTimeout(streamStarted.promise, 2_000, "primary stream did not start");
+			depleted = true;
+			if (scenario === "idle drain") {
+				firstResponse.resolve({ content: ["primary done"] });
+				await running;
+				await current.waitForIdle();
+				await current.runModeExitTeardown(async () => {
+					agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now(), tag });
+				});
+			} else {
+				expect(
+					await sendSessionUserInput(current, text, {
+						deliverAs: scenario === "followUp" ? "followUp" : "steer",
+						tag,
+					}),
+				).toEqual({ handled: "prompt" });
+				if (scenario === "surviving steer") await current.steer("Keep this queued input");
+				firstResponse.resolve({ content: ["primary done"] });
+			}
+			await withTimeout(rebuilding.promise, 2_000, "fallback did not reach the model-dependent prompt rebuild");
+			expect(current.model?.id).toBe(fallback.id);
+			expect(agent.state.systemPrompt).toEqual(["edit:hashline"]);
+			if (scenario === "newer selection") {
+				// Deliberately choose the same candidate. Model identity does not grant
+				// the withdrawn input ownership of this newer selection.
+				const setModel = agent.setModel.bind(agent);
+				vi.spyOn(agent, "setModel").mockImplementation(model => {
+					setModel(model);
+					newerSelected.resolve();
+				});
+				selecting = current.setModel(fallback);
+				await withTimeout(newerSelected.promise, 2_000, "newer model was not selected");
+			}
+			if (scenario === "surviving steer") current.setThinkingLevel(Effort.Medium);
+			if (scenario === "later dequeue hook" || scenario === "claimed preparation") {
+				releaseRebuild.resolve();
+				await withTimeout(laterHookStarted.promise, 2_000, "the queue preparation gate did not start");
+				expect(agent.state.systemPrompt).toEqual(["edit:replace:1"]);
+				if (scenario === "later dequeue hook") expect(selectionEntries()).toEqual(before);
+			}
+
+			const result = current.withdrawQueued([tag]);
+			expect(result.withdrawn).toEqual([
+				expect.objectContaining({
+					tag,
+					state: "queued",
+					queue: scenario === "followUp" ? "followUp" : "steering",
+				}),
+			]);
+			expect(result.taken).toEqual([]);
+			releaseRebuild.resolve();
+			releaseLaterHook.resolve();
+			await selecting;
+			await running;
+			await withTimeout(current.waitForIdle(), 2_000, "session did not settle after withdrawal");
+
+			const kept = scenario === "surviving steer";
+			const explicit = scenario === "newer selection";
+			expect(current.model?.id).toBe(kept || explicit ? fallback.id : primary.id);
+			expect(agent.state.systemPrompt).toEqual([
+				kept ? "edit:replace:1" : explicit ? "edit:replace:2" : "edit:hashline",
+			]);
+			const primarySelector = `${primary.provider}/${primary.id}`;
+			expect(requestedModels).toEqual(kept ? [primarySelector, fallbackSelector] : [primarySelector]);
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(text);
+			expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(text);
+			if (kept) {
+				expect(current.thinkingLevel).toBe(Effort.Medium);
+				expect(JSON.stringify(mock.calls[1].context.messages)).toContain("Keep this queued input");
+				expect(selectionEntries()).toContainEqual(
+					expect.objectContaining({
+						type: "model_change",
+						model: fallbackSelector,
+						resolvedModelIsFallback: true,
+					}),
+				);
+				expect(fallbackEvents).toHaveLength(1);
+			} else {
+				if (scenario !== "later dequeue hook" && scenario !== "claimed preparation") {
+					expect(setSystemPrompt.mock.calls).not.toContainEqual([["edit:replace:1"]]);
+				}
+				const fallbackEntries = selectionEntries().filter(
+					entry => entry.type === "model_change" && entry.role === "fallback",
+				);
+				expect(fallbackEntries).toEqual([]);
+				expect(fallbackEvents).toEqual([]);
+				if (!explicit) {
+					expect(current.thinkingLevel).toBe(Effort.High);
+					expect(selectionEntries()).toEqual(before);
+				}
+			}
+		} finally {
+			firstResponse.resolve({ content: ["primary done"] });
+			releaseRebuild.resolve();
+			releaseLaterHook.resolve();
+			await selecting?.catch(() => {});
+			await running.catch(() => {});
+		}
+	});
+
 	it("answers queued steering after its usage preflight is interrupted", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");

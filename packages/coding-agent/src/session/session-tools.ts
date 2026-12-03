@@ -2654,10 +2654,14 @@ export class SessionTools {
 	#currentPromptModelKey(): string | undefined {
 		const activeModel = this.#host.model();
 		if (!activeModel) return undefined;
-		if (cfgIncludeModelInPrompt.get(this.#host.settings)) return formatModelString(activeModel);
-		// The inline-descriptor decision is per model and selects both the prompt's
-		// tool catalog and provider-side description pruning (see `sdk.ts`).
-		return `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
+		// Track what was rendered, not just the outgoing model's policy: an
+		// explicit selection can replace a provisional fallback of the same model.
+		const modelKey = cfgIncludeModelInPrompt.get(this.#host.settings)
+			? formatModelString(activeModel)
+			: `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
+		return this.#host.agent.state.tools.some(tool => tool.name === "edit")
+			? `${modelKey}|edit-mode:${this.resolveActiveEditMode()}`
+			: modelKey;
 	}
 
 	/**
@@ -2678,7 +2682,9 @@ export class SessionTools {
 		const currentEditMode = this.resolveActiveEditMode();
 		if (options?.retryFallback) {
 			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) await this.refreshBaseSystemPrompt();
+			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) {
+				await this.refreshBaseSystemPrompt(options.isCurrent);
+			}
 			return;
 		}
 		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
@@ -3219,7 +3225,12 @@ export class SessionTools {
 		);
 	}
 
-	async #applyToolSet(toolNames: string[], forcePromptRefresh: boolean, signal?: AbortSignal): Promise<void> {
+	async #applyToolSet(
+		toolNames: string[],
+		forcePromptRefresh: boolean,
+		signal?: AbortSignal,
+		isCurrent?: () => boolean,
+	): Promise<void> {
 		signal?.throwIfAborted();
 		toolNames = normalizeToolNames(toolNames);
 		let builtInWriteAvailable = this.#builtInToolNames.has("write");
@@ -3381,7 +3392,7 @@ export class SessionTools {
 			throw error;
 		}
 
-		if (this.#host.isDisposed()) {
+		if (this.#host.isDisposed() || isCurrent?.() === false) {
 			if (restrictDeviceOnlyWrite) this.#setDeviceOnlyWrite?.(false);
 			if (upgradeDeviceOnlyWrite) this.#setPendingFullWriteDescription?.(false);
 			this.#setMountedNames(previousMounted);
@@ -5778,30 +5789,38 @@ export class SessionTools {
 	 *
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
-	reconcileThinkTool(): Promise<boolean> {
+	reconcileThinkTool(isCurrent?: () => boolean): Promise<boolean> {
 		return this.#setThinkToolActive(
 			cfgExternalThinking.get(this.#host.settings) && supportsExternalThinking(this.#host.model()),
+			isCurrent,
 		);
 	}
 
-	#setThinkToolActive(enabled: boolean): Promise<boolean> {
+	#setThinkToolActive(enabled: boolean, isCurrent?: () => boolean): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
+			if (isCurrent?.() === false) return true;
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
 				if (active.includes("think")) {
-					await this.#applyActiveToolsByName(active.filter(name => name !== "think"));
+					await this.#applyToolSet(
+						active.filter(name => name !== "think"),
+						false,
+						undefined,
+						isCurrent,
+					);
 				}
 				return true;
 			}
 			if (!this.#toolRegistry.has("think")) {
 				const tool = await this.#createThinkTool?.();
+				if (isCurrent?.() === false) return true;
 				if (tool?.name !== "think") return false;
 				const wrapped = this.#wrapRuntimeTool(tool);
 				this.#toolRegistry.set(wrapped.name, wrapped);
 				this.#builtInToolNames.add(wrapped.name);
 			}
 			if (!active.includes("think")) {
-				await this.#applyActiveToolsByName([...active, "think"]);
+				await this.#applyToolSet([...active, "think"], false, undefined, isCurrent);
 			}
 			return true;
 		});
@@ -5891,6 +5910,7 @@ export class SessionTools {
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			if (commitIf?.() === false) return;
 			const settingsChange = options?.settingsChange;
 			if (settingsChange && this.#holdsSettings && !this.#heldSettingsRebuild && this.#keptRestoredPrompt()) {
 				if (this.#settleKeptRestoredPrompt(await this.#prepareBaseSystemPrompt(commitIf))) return;
@@ -5906,10 +5926,11 @@ export class SessionTools {
 				return;
 			}
 			const base = this.#baseSystemPrompt;
-			let prepared = await this.#prepareBaseSystemPrompt(undefined, { keepsToldSections: true });
+			let prepared = await this.#prepareBaseSystemPrompt(commitIf, { keepsToldSections: true });
+			if (commitIf?.() === false) return;
 			if (this.#heldSettingsRebuild && prepared && !sameItems(prepared.systemPrompt, base)) {
-				await this.#absorbHeldSettingsRebuild();
-				prepared = await this.#prepareBaseSystemPrompt();
+				await this.#absorbHeldSettingsRebuild(commitIf);
+				prepared = await this.#prepareBaseSystemPrompt(commitIf);
 			}
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
@@ -6435,21 +6456,28 @@ export class SessionTools {
 	}
 
 	/** Runs a held settings rebuild: the live settings, tool set and skills go into the prompt. */
-	async #absorbHeldSettingsRebuild(): Promise<void> {
+	async #absorbHeldSettingsRebuild(isCurrent?: () => boolean): Promise<void> {
 		const held = this.#heldSettingsRebuild;
-		if (!held) return;
+		if (!held || isCurrent?.() === false) return;
+		const toolNames = held.reconcile ? [...this.#enabledAfterHold(held)] : undefined;
 		// The rebuild commits the live state, whatever the base stood in for.
+		const standIn = this.#baseStandIn;
 		this.#baseStandIn = undefined;
-		if (held.reconcile) {
-			// The forced apply ends the hold and activates the tools it enables.
-			const toolNames = [...this.#enabledAfterHold(held)];
-			await this.#runReleasingHold(held, () => this.#applyToolSet(toolNames, true));
-			return;
+		try {
+			await this.#runReleasingHold(held, async () => {
+				if (toolNames) {
+					// The forced apply ends the hold and activates the tools it enables.
+					await this.#applyToolSet(toolNames, true, undefined, isCurrent);
+				} else {
+					const prepared = await this.#prepareBaseSystemPrompt(isCurrent);
+					prepared?.commit?.();
+				}
+				if (isCurrent?.() === false) throw new DOMException("Model selection superseded", "AbortError");
+			});
+		} catch (error) {
+			if (isCurrent?.() !== false) throw error;
+			this.#baseStandIn ??= standIn;
 		}
-		await this.#runReleasingHold(held, async () => {
-			const prepared = await this.#prepareBaseSystemPrompt();
-			prepared?.commit?.();
-		});
 	}
 
 	/**

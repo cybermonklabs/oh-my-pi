@@ -380,6 +380,11 @@ export interface RecoveryCompactionResult {
 
 type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "handled-terminal";
 
+type QueuedUsageFallbackSelection = (
+	model: Model,
+	commit: (preserveThinking: boolean) => Promise<void>,
+) => Promise<boolean>;
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
@@ -1283,8 +1288,12 @@ export class TurnRecovery {
 	}
 
 	/** Applies model fallback policy from live usage health before a turn starts. */
-	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
-		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
+	maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer?: UsageFallbackConfirmer,
+		selectQueuedFallback?: QueuedUsageFallbackSelection,
+	): Promise<boolean> {
+		return this.#maybeApplyUsageAwareFallback(signal, confirmer, selectQueuedFallback);
 	}
 
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
@@ -2733,7 +2742,11 @@ export class TurnRecovery {
 		);
 	}
 
-	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
+	async #maybeApplyUsageAwareFallback(
+		signal: AbortSignal,
+		confirmer?: UsageFallbackConfirmer,
+		selectQueuedFallback?: QueuedUsageFallbackSelection,
+	): Promise<boolean> {
 		// The walk's exclusion binds this one check, so it is read and cleared first.
 		const excludeProvider = this.#walkExcludedProvider;
 		this.#walkExcludedProvider = undefined;
@@ -2832,6 +2845,7 @@ export class TurnRecovery {
 			pinFallback: true,
 			apiKey: fallback.apiKey,
 			signal,
+			selectQueuedFallback,
 			reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
 		});
 	}
@@ -3088,6 +3102,7 @@ export class TurnRecovery {
 			apiKey?: string;
 			signal?: AbortSignal;
 			reason?: string;
+			selectQueuedFallback?: QueuedUsageFallbackSelection;
 			/** The level to request when `selector` names none, in place of the session's. */
 			inheritedThinkingLevel?: InheritedThinkingLevel;
 		},
@@ -3126,17 +3141,50 @@ export class TurnRecovery {
 		// model-dependent prompt policy would otherwise stay pinned to the
 		// chain-head model after an auto-fallback (issue #11983).
 		const previousEditMode = this.#host.resolveActiveEditMode();
-		// Mark routing BEFORE the swap: `setModelWithProviderSessionReset` moves the
-		// model and fans `model_changed` out to subscribers synchronously, and a
-		// listener reading attribution in that window must already see the incoming
-		// candidate as fallback-routed. Attribution itself is safe regardless — it
-		// names the last model that served, which this swap has not changed.
+		const commit = (preserveThinking: boolean) => {
+			this.#usageLimitFailedCredentialIds.clear();
+			this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
+			this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
+			if (!preserveThinking) this.#host.setThinkingLevel(nextThinkingLevel);
+			if (!this.#activeRetryFallback) {
+				this.#activeRetryFallback = {
+					role,
+					originalSelector: currentSelector,
+					originalThinkingLevel: currentThinkingLevel,
+					lastAppliedFallbackThinkingLevel: nextThinkingLevel,
+					pinned: options?.pinFallback === true,
+				};
+			} else {
+				this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
+				this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options?.pinFallback === true;
+			}
+			this.#noteServingChange(currentSelector, previousModel, options?.reason);
+		};
+		const emitApplied = () =>
+			this.#host.emitSessionEvent({
+				type: "retry_fallback_applied",
+				from: currentSelector,
+				to: selector.raw,
+				role,
+				reason: options?.reason,
+			});
+		if (options?.selectQueuedFallback) {
+			// The live selection is provisional until the queue hands off input
+			// or another model call adopts it.
+			return options.selectQueuedFallback(candidate, preserveThinking => {
+				this.#markFallbackRouted();
+				if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
+				commit(preserveThinking);
+				return emitApplied();
+			});
+		}
+		// A normal swap reports fallback routing to synchronous model_changed listeners.
 		const routedBeforeSwap = this.#fallbackRoutedFor;
 		const servedBeforeSwap = this.#activeRetryFallback?.served;
 		this.#markFallbackRouted();
 		if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
 		await this.#host.setModelWithProviderSessionReset(candidate);
-		if (options?.signal?.aborted) {
+		if (options?.signal?.aborted || this.#host.model() !== candidate) {
 			this.#fallbackRoutedFor = routedBeforeSwap;
 			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
 			if (previousModel && this.#host.model() === candidate) {
@@ -3144,36 +3192,9 @@ export class TurnRecovery {
 			}
 			return false;
 		}
-		if (this.#host.model() !== candidate) {
-			this.#fallbackRoutedFor = routedBeforeSwap;
-			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
-			return false;
-		}
-		this.#usageLimitFailedCredentialIds.clear();
-		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
-		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
-		this.#host.setThinkingLevel(nextThinkingLevel);
-		if (!this.#activeRetryFallback) {
-			this.#activeRetryFallback = {
-				role,
-				originalSelector: currentSelector,
-				originalThinkingLevel: currentThinkingLevel,
-				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
-				pinned: options?.pinFallback === true,
-			};
-		} else {
-			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
-			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options?.pinFallback === true;
-		}
-		this.#noteServingChange(currentSelector, previousModel, options?.reason);
+		commit(false);
 		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
-		await this.#host.emitSessionEvent({
-			type: "retry_fallback_applied",
-			from: currentSelector,
-			to: selector.raw,
-			role,
-			reason: options?.reason,
-		});
+		await emitApplied();
 		return true;
 	}
 
