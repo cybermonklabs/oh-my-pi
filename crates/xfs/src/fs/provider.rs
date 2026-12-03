@@ -185,6 +185,29 @@ pub(super) async fn open_file_unlinked(
 	Ok((fs.open(path).await?, info))
 }
 
+/// Replaces the contents of the regular file at `path`, creating it when
+/// missing, refusing a final symlink or special file: the type is checked
+/// without following it before the write.
+pub(super) async fn write_file_unlinked(fs: &Fs, path: &Path, contents: &[u8]) -> io::Result<()> {
+	match fs.symlink_metadata(path).await {
+		Ok(meta) => {
+			unlinked_file_info(&meta)?;
+		},
+		Err(err) if err.kind() == io::ErrorKind::NotFound => {},
+		Err(err) => return Err(err),
+	}
+	fs.write(path, contents).await
+}
+
+/// Removes the entry at `path` (an empty directory when `dir`).
+pub(super) async fn remove(fs: &Fs, path: &Path, dir: bool) -> io::Result<()> {
+	if dir {
+		fs.remove_dir(path).await
+	} else {
+		fs.remove_file(path).await
+	}
+}
+
 pub(super) async fn stat(fs: &Fs, path: &Path, follow: bool) -> io::Result<FileInfo> {
 	let meta = if follow {
 		fs.metadata(path).await?

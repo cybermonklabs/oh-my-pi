@@ -708,6 +708,11 @@ impl<K: Sink> Started<K> {
 }
 
 impl<K: Sink> Started<K> {
+	/// The open root of a walk that does not follow symlinks.
+	pub(super) fn root_dir(&self) -> Option<Arc<Dir>> {
+		self.ctx.root_dir.clone()
+	}
+
 	/// Resolves once every worker has ended.
 	pub(super) async fn finished(&self) {
 		let _ = self.done.recv_async().await;

@@ -13,6 +13,7 @@
 - Windows native addons for x64 and ARM64, including the addon embedded in standalone `omp.exe`, now carry timestamped Authenticode signatures from Stencil Labs, Inc.
 - Hosts can pass a `ShellDeadline` as the `deadline` option to `Shell.run` and pause or resume it without counting paused time against the run.
 - `ShellFilesystem.onFileChange` now reports file changes made by programs launched from the shell: the entire process tree on Linux when seccomp tracking is available, and Python, Node.js, and Bun processes on other platforms via `PI_TOUCH_SOCK`. Hosts can use `TouchSession` to receive reports and `hasSeccompTracking()` to check availability.
+- Added `readFileBeneath` and `GlobMatch.symlink` so readers of `glob()` results can read listed files below the walked root without following symlinks the walk did not list.
 
 ### Changed
 
@@ -28,6 +29,8 @@
 - For background jobs launched as `env VAR=… program &`, `$!` now returns the program’s OS process ID so it can be passed to tools such as `o2ctl services add`. Other `env` forms and `xargs` or `find -exec` jobs still return virtual process IDs ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria)).
 - On Windows, `press()` no longer incorrectly returns `BackgroundUnavailable` for items in open WPF context menus or submenus when the app is already in the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz)).
 - `grep()` over a host directory without following symlinks no longer reads a file through a symlink swapped in after the walk listed it: the file opens below the walk's own open root, and a swapped directory makes that file's read fail instead of reaching outside the tree ([#21249](https://github.com/can1357/oh-my-pi/pull/21249) by [@sjawhar](https://github.com/sjawhar)).
+- `find -delete`, `grep -r`, `rg`, and `ast-grep` over a host directory without following symlinks no longer read, write, or remove files through a symlink swapped in after the walk listed them; `find -P` also refuses a starting point swapped for a symlink after its `lstat` check, including under gVisor before release-20261109.0 (google/gvisor#14786).
+- `find -delete` now skips only the operand spelled `.` and reports failed removals in GNU find's format.
 
 ## [19.4.1] - 2026-12-01
 
