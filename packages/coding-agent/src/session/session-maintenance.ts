@@ -3553,7 +3553,7 @@ export class SessionMaintenance {
 				});
 				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 			}
-			this.#host.retainTerminalFailure(assistantMessage);
+			// MUTANT 2 (control of row (i)): the overflow was removed from active context after message_end and not retained for the caller.
 			return COMPACTION_CHECK_NONE;
 		}
 		// A context promotion can land while the failing call is already in
