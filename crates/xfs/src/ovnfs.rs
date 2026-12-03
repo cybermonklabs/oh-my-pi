@@ -86,11 +86,15 @@ async fn glob_at(
 			.matches
 			.unwrap_or_default()
 			.into_iter()
-			.map(|m| GlobMatch {
-				path:      m.path,
-				file_type: m.kind.into(),
-				size:      u64::try_from(m.size).ok(),
-				mtime:     (m.mtime != 0).then_some(m.mtime),
+			.map(|m| {
+				let file_type: FileType = m.kind.into();
+				GlobMatch {
+					path: m.path,
+					file_type,
+					size: u64::try_from(m.size).ok(),
+					mtime: (m.mtime != 0).then_some(m.mtime),
+					symlink: file_type == FileType::Symlink,
+				}
 			})
 			.collect(),
 	)
@@ -687,12 +691,14 @@ mod tests {
 					file_type: FileType::File,
 					size:      Some(3),
 					mtime:     Some(1_500_000_000),
+					symlink:   false,
 				},
 				GlobMatch {
 					path:      "src/link.rs".to_owned(),
 					file_type: FileType::Symlink,
 					size:      None,
 					mtime:     None,
+					symlink:   true,
 				},
 			])
 		);

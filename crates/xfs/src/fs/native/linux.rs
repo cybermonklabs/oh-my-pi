@@ -295,9 +295,10 @@ pub(super) fn open_dir_unlinked(s: &mut Scratch, dir: RawFd, name: &[u8]) -> io:
 /// ([`crate::fs::seam::Bend`]), once the test's hook for the open has run.
 #[cfg(test)]
 fn checked_open_bent(name: &[u8], flags: c_int) -> c_int {
-	use crate::fs::seam::{Bend, Open, bent, fire};
-	let follow = bent(name, Bend::Follow);
-	fire(name, Open::Checked);
+	use crate::fs::seam::{Bend, Open, bent, fire, last_of};
+	let key = last_of(name);
+	let follow = bent(key, Bend::Follow);
+	fire(key, Open::Checked);
 	if follow {
 		flags & !libc::O_NOFOLLOW
 	} else {

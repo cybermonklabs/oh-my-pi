@@ -11,6 +11,7 @@ import {
 	type GrepResult,
 	grep,
 	notebookToEditableText,
+	readFileBeneath,
 } from "@oh-my-pi/pi-natives";
 import { prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -821,6 +822,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// Native sets `limitReached` for the per-file cap too; only the total cap
 				// stops the walk before every file has been surfaced.
 				let totalCapReached = false;
+				// Where each match a host directory walk listed lies, keyed by its path in
+				// `result`: that directory and the walk-relative path, so the notebook
+				// re-read below opens the file below the directory the walk opened.
+				const walkedBelow = new Map<string, { root: string; path: string }>();
 				// Only a glob spelled without a directory prefix matches at any depth.
 				// The parsed base alone cannot distinguish `*.ts` from `./*.ts`.
 				try {
@@ -835,6 +840,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 									basePath: filePath,
 									glob: undefined as string | undefined,
 									bareGlob: false,
+									isDirectory: false,
 								}))
 							: (multiTargets ?? []);
 						for (const target of targets) {
@@ -883,7 +889,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 									continue;
 								}
 								seenMatchKeys.add(matchKey);
-								matches.push({ ...match, path: relativeSearchResultPath(searchPath, absolute) });
+								const resultPath = relativeSearchResultPath(searchPath, absolute);
+								// `skill://` targets walk following links and are no host paths.
+								if (target.isDirectory && path.isAbsolute(target.basePath)) {
+									walkedBelow.set(resultPath, { root: target.basePath, path: match.path });
+								}
+								matches.push({ ...match, path: resultPath });
 							}
 						}
 						result = {
@@ -947,9 +958,23 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						for (const notebookPath of notebookPaths) {
 							const absolute = resolveSearchResultPath(searchPath, notebookPath);
 							if (!path.isAbsolute(absolute)) continue;
+							// A notebook a directory walk listed is read below that directory,
+							// following no symlink, as the walk followed none: a directory on
+							// the way, or the file, swapped for a symlink since the listing is
+							// refused, and the notebook keeps its JSON matches, unprojected.
+							const below =
+								exactFilePaths || multiTargets
+									? walkedBelow.get(notebookPath)
+									: isDirectory && path.isAbsolute(searchPath)
+										? { root: searchPath, path: notebookPath }
+										: undefined;
 							let text: string;
 							try {
-								text = normalizeToLF(notebookToEditableText(await Bun.file(absolute).text(), notebookPath));
+								const json =
+									below === undefined
+										? await Bun.file(absolute).text()
+										: await new Blob([(await readFileBeneath(below)).content ?? new Uint8Array()]).text();
+								text = normalizeToLF(notebookToEditableText(json, notebookPath));
 							} catch {
 								continue;
 							}

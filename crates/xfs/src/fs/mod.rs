@@ -20,8 +20,13 @@
 //! [`Session::open_file_at`] without `follow`), and an entry whose listing
 //! carries no handle opens below the walk root's handle with no symlink
 //! followed on the way ([`Session::open_file_beneath`],
-//! [`Session::open_dir_beneath`]). Only the root itself, and files named
-//! outside it (git's global excludes, ancestors' ignore files), open by path.
+//! [`Session::open_dir_beneath`]). Consumers write back and remove listed
+//! entries below the root the same way ([`Session::write_file_beneath`],
+//! [`Session::remove_file_beneath`], [`Session::remove_dir_beneath`]). Only
+//! the root itself, and files named outside it (git's global excludes,
+//! ancestors' ignore files), open by path; a root that a walk which does not
+//! follow symlinks checked with `lstat` opens without following a symlink
+//! that is its final component ([`Session::open_dir_unlinked`]).
 //!
 //! ```ignore
 //! let fs = Fs::native();
@@ -371,14 +376,25 @@ impl File {
 	/// aborting the process; a size it grants is read as `std::fs::read`
 	/// reads it.
 	pub async fn read_into(&mut self, buf: &mut Vec<u8>, limit: u64) -> io::Result<()> {
+		buf.clear();
+		self.read_more(buf, limit).await
+	}
+
+	/// Continues [`Self::read_into`]: appends the file's bytes from offset
+	/// `buf.len()`, taking the bytes `buf` holds as the file's first ones (as
+	/// an earlier `read_into` or `read_more` left them), so no byte is read
+	/// twice. Stops where `read_into` stops: at `limit` bytes in all, at the
+	/// size reported at open time, or at end of file.
+	pub async fn read_more(&mut self, buf: &mut Vec<u8>, limit: u64) -> io::Result<()> {
 		match &mut self.repr {
 			FileRepr::Native(handle) => {
 				fill(buf, self.size, limit, |buf, end| native::read_append(handle, buf, end))
 			},
 			FileRepr::Provider(file) => {
-				if self.pos != 0 {
-					file.seek_async(io::SeekFrom::Start(0)).await?;
-					self.pos = 0;
+				let start = buf.len() as u64;
+				if self.pos != start {
+					file.seek_async(io::SeekFrom::Start(start)).await?;
+					self.pos = start;
 				}
 				let window = Fill::new(buf, self.size, limit)?;
 				while let Some(end) = window.next(buf)? {
@@ -397,25 +413,25 @@ impl File {
 	}
 }
 
-/// The read loop of [`File::read_into`], shared by its sync (native) and
+/// The read loop of [`File::read_more`], shared by its sync (native) and
 /// async (provider) arms.
 struct Fill {
 	bound: usize,
 }
 
 impl Fill {
-	/// Clears `buf` and reserves for up to `limit` bytes of a file whose size
-	/// at open time was `size` (0: empty or a pseudo file, read to end of
-	/// file).
+	/// Reserves `buf` for reading on to `limit` bytes in all of a file whose
+	/// size at open time was `size` (0: empty or a pseudo file, read to end
+	/// of file); the bytes `buf` already holds are the file's first ones.
 	fn new(buf: &mut Vec<u8>, size: u64, limit: u64) -> io::Result<Self> {
-		buf.clear();
 		let limit = usize::try_from(limit).unwrap_or(usize::MAX);
 		let bound = if size > 0 {
 			usize::try_from(size).unwrap_or(usize::MAX).min(limit)
 		} else {
 			limit
 		};
-		try_reserve(buf, if size > 0 { bound } else { bound.min(4096) })?;
+		let want = bound.saturating_sub(buf.len());
+		try_reserve(buf, if size > 0 { want } else { want.min(4096) })?;
 		Ok(Self { bound })
 	}
 
@@ -524,6 +540,16 @@ impl File {
 			FileRepr::Provider(file) => file.metadata(),
 		}
 	}
+
+	/// The open file as an [`omp_vfs::File`], for readers built on `omp_vfs`:
+	/// the same open file (no reopen by path). A native file reads from its
+	/// start, a provider file from where this file's reads left it.
+	pub fn into_vfs(self) -> omp_vfs::File {
+		match self.repr {
+			FileRepr::Native(handle) => omp_vfs::File::from(std::fs::File::from(handle)),
+			FileRepr::Provider(file) => file,
+		}
+	}
 }
 
 /// Marker error behind [`is_not_regular`].
@@ -564,6 +590,22 @@ pub(crate) fn symlink_refused() -> io::Error {
 	io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_STOPPED_ON_SYMLINK as i32)
 }
 
+/// Whether `err` is an open's refusal of a symlink it did not follow.
+///
+/// That is `ELOOP` on Unix or `ERROR_STOPPED_ON_SYMLINK` on Windows (which
+/// providers report too). From [`Session::open_file_beneath`] the symlink
+/// may be the file or a directory on the way; opening the file's directory
+/// below the same root tells the two apart.
+pub fn is_symlink_refusal(err: &io::Error) -> bool {
+	#[cfg(unix)]
+	let code = Some(libc::ELOOP);
+	#[cfg(windows)]
+	let code = Some(windows_sys::Win32::Foundation::ERROR_STOPPED_ON_SYMLINK as i32);
+	#[cfg(not(any(unix, windows)))]
+	let code = None;
+	code.is_some() && err.raw_os_error() == code
+}
+
 /// Per-thread filesystem operations. Slices returned by a method stay valid
 /// until the next call of the same method.
 pub struct Session {
@@ -600,7 +642,7 @@ fn check_relative(rel: &[u8]) -> io::Result<()> {
 /// and which the NT namespace would otherwise resolve inside one component.
 /// A caller that splits a walk-relative path before passing its parts to a
 /// `beneath` open splits it here, so both agree on its components.
-pub(crate) const fn is_rel_separator(byte: u8) -> bool {
+pub const fn is_rel_separator(byte: u8) -> bool {
 	byte == b'/' || (cfg!(windows) && byte == b'\\')
 }
 
@@ -612,6 +654,23 @@ impl Session {
 		let repr = match &mut self.imp {
 			Imp::Native(s) => DirRepr::Native(native::open_dir(s, path)?),
 			Imp::Provider(fs) => DirRepr::Provider(provider::open_dir(fs, path).await?),
+		};
+		Ok(Dir { repr })
+	}
+
+	/// Opens the directory at an absolute path without following a symlink
+	/// that is its final component, as [`Self::open_child`] opens a listed
+	/// one: a symlink there is refused (`ENOTDIR` or `ELOOP` on Unix,
+	/// `ERROR_STOPPED_ON_SYMLINK` on Windows), also on a Linux sandbox that
+	/// follows it despite `O_NOFOLLOW`. Earlier components are followed.
+	pub async fn open_dir_unlinked(&mut self, path: &Path) -> io::Result<Dir> {
+		#[cfg(test)]
+		seam::fire(seam::last(path), seam::Open::Path);
+		let repr = match &mut self.imp {
+			Imp::Native(s) => DirRepr::Native(native::open_dir_unlinked(s, path)?),
+			Imp::Provider(fs) => {
+				DirRepr::Provider(provider::open_dir_unlinked(fs, path.to_path_buf()).await?)
+			},
 		};
 		Ok(Dir { repr })
 	}
@@ -768,6 +827,104 @@ impl Session {
 			_ => return Err(foreign_dir()),
 		};
 		Ok(Dir { repr })
+	}
+
+	/// Replaces the contents of the regular file at the walk-relative `rel`
+	/// below the open directory `root` with `contents`, creating the file
+	/// when it is missing, and follows no symlink on the way or at the file:
+	/// the write lands on a file below `root` or nowhere, also when a
+	/// directory on the way or the file itself was replaced by a symlink
+	/// since the listing. This is how a walk that does not follow symlinks
+	/// writes back a file it listed.
+	///
+	/// The file is rewritten in place, as [`std::fs::write`] and
+	/// [`omp_vfs::Fs::write`] rewrite it: one open, truncated, then written,
+	/// so its identity, permissions, owner, and hard links stay, and a new
+	/// file gets mode `0o666` less the umask. Native writes open the file's
+	/// directory as [`Self::open_dir_beneath`] does, then the file relative
+	/// to that directory without following a symlink there (`O_NOFOLLOW`;
+	/// on Windows `FILE_OPEN_REPARSE_POINT`, refusing the reparse point it
+	/// reached), and truncate only once the open file is known to be a
+	/// regular one, so a special file is left as it was (FIFOs never block
+	/// the open).
+	///
+	/// Providers check the final component with `symlink_metadata` and
+	/// refuse a symlink or a special file there, then write by path, with
+	/// the limits [`Self::open_file_beneath`] describes.
+	///
+	/// # Errors
+	///
+	/// [`io::ErrorKind::InvalidInput`] for a `rel` that is not walk-relative,
+	/// the refusal of a symlink, [`is_not_regular`] for special files (a
+	/// directory fails the open itself), and the open's and the write's own
+	/// errors.
+	pub async fn write_file_beneath(
+		&mut self,
+		root: &Dir,
+		rel: &[u8],
+		contents: &[u8],
+	) -> io::Result<()> {
+		check_relative(rel)?;
+		match (&mut self.imp, &root.repr) {
+			(Imp::Native(s), DirRepr::Native(h)) => native::write_file_beneath(s, h, rel, contents),
+			(Imp::Provider(fs), DirRepr::Provider(path)) => {
+				provider::write_file_unlinked(fs, &provider::beneath(path, rel), contents).await
+			},
+			_ => Err(foreign_dir()),
+		}
+	}
+
+	/// Removes the file, symlink, or special file at the walk-relative `rel`
+	/// below the open directory `root`, following no symlink on the way: the
+	/// entry removed is below `root` or nothing is, also when a directory on
+	/// the way was replaced by a symlink since the listing. A symlink at
+	/// `rel` is removed itself, as `unlink` removes it; on Windows a
+	/// directory symlink or junction is a directory, which this call refuses
+	/// as [`std::fs::remove_file`] refuses it there, and
+	/// [`Self::remove_dir_beneath`] removes. This is how a walk that does not
+	/// follow symlinks removes an entry it listed.
+	///
+	/// Native removals open the entry's directory as
+	/// [`Self::open_dir_beneath`] does, then remove the entry relative to it
+	/// (`unlinkat`; on Windows a delete disposition on the entry opened with
+	/// `FILE_OPEN_REPARSE_POINT`). Providers remove by path, resolving the
+	/// directories on the way themselves (see [`Self::open_file_beneath`]).
+	///
+	/// # Errors
+	///
+	/// [`io::ErrorKind::InvalidInput`] for a `rel` that is not walk-relative,
+	/// the refusal of a symlink on the way, and the removal's own errors (a
+	/// directory at `rel` fails, as [`std::fs::remove_file`] fails).
+	pub async fn remove_file_beneath(&mut self, root: &Dir, rel: &[u8]) -> io::Result<()> {
+		self.remove_beneath(root, rel, false).await
+	}
+
+	/// Removes the empty directory at the walk-relative `rel` below the open
+	/// directory `root`, following no symlink on the way, as
+	/// [`Self::remove_file_beneath`] removes a file (`unlinkat` with
+	/// `AT_REMOVEDIR`).
+	///
+	/// # Errors
+	///
+	/// As for [`Self::remove_file_beneath`]; a `rel` that is not an empty
+	/// directory fails, as [`std::fs::remove_dir`] fails. On Windows a
+	/// directory symlink or junction at `rel` is removed itself (not its
+	/// target), as [`std::fs::remove_dir`] removes it there, and an empty
+	/// directory with the read-only attribute is removed too, as `rmdir`
+	/// removes one on Unix, where [`std::fs::remove_dir`] refuses it.
+	pub async fn remove_dir_beneath(&mut self, root: &Dir, rel: &[u8]) -> io::Result<()> {
+		self.remove_beneath(root, rel, true).await
+	}
+
+	async fn remove_beneath(&mut self, root: &Dir, rel: &[u8], dir: bool) -> io::Result<()> {
+		check_relative(rel)?;
+		match (&mut self.imp, &root.repr) {
+			(Imp::Native(s), DirRepr::Native(h)) => native::remove_beneath(s, h, rel, dir),
+			(Imp::Provider(fs), DirRepr::Provider(path)) => {
+				provider::remove(fs, &provider::beneath(path, rel), dir).await
+			},
+			_ => Err(foreign_dir()),
+		}
 	}
 
 	/// Opens the regular file at an absolute path, following symlinks, and
