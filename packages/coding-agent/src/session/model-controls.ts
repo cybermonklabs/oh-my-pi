@@ -157,7 +157,8 @@ export interface ModelControlsHost {
 	sessionId(): string;
 	promptGeneration(): number;
 	resolveActiveEditMode(): EditModeSetting;
-	syncAfterModelChange(previousEditMode: EditModeSetting): Promise<void>;
+	/** Rebuilds the model-dependent system prompt after a switch from `previousModel`, the model the requests went to. */
+	syncAfterModelChange(previousEditMode: EditModeSetting, previousModel: Model | undefined): Promise<void>;
 	/**
 	 * Runs a model switch, from the agent's switch to the new model through its {@link syncAfterModelChange}, as one
 	 * step that main requests wait for: one sent between the two would go out on the new model with the old prompt.
@@ -327,6 +328,7 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
+			const previousModel = this.#model;
 			await this.#host.setModelWithProviderSessionReset(targetModel);
 			this.#host.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role);
 			if (options?.persist) {
@@ -347,7 +349,7 @@ export class ModelControls {
 			// Re-apply thinking for the newly selected model. Prefer the model's
 			// configured defaultLevel; otherwise preserve the current level (or auto).
 			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
-			await this.#host.syncAfterModelChange(previousEditMode);
+			await this.#host.syncAfterModelChange(previousEditMode, previousModel);
 		});
 		return { switched: true };
 	}
@@ -375,6 +377,7 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
+			const previousModel = this.#model;
 			await this.#host.setModelWithProviderSessionReset(targetModel, selection);
 			this.#host.sessionManager.appendModelChange(
 				`${targetModel.provider}/${targetModel.id}`,
@@ -393,7 +396,7 @@ export class ModelControls {
 			} else {
 				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
 			}
-			await this.#host.syncAfterModelChange(previousEditMode);
+			await this.#host.syncAfterModelChange(previousEditMode, previousModel);
 		});
 	}
 
@@ -503,13 +506,14 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(next.model));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
+			const previousModel = this.#model;
 			await this.#host.setModelWithProviderSessionReset(next.model);
 			this.#host.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`);
 			this.#host.settings.getStorage()?.recordModelUsage(`${next.model.provider}/${next.model.id}`);
 
 			// Apply the scoped model's configured thinking level, preserving auto.
 			this.setThinkingLevel(this.#autoThinking ? AUTO_THINKING : next.thinkingLevel);
-			await this.#host.syncAfterModelChange(previousEditMode);
+			await this.#host.syncAfterModelChange(previousEditMode, previousModel);
 		});
 
 		return { model: next.model, thinkingLevel: this.thinkingLevel, isScoped: true };
@@ -536,12 +540,13 @@ export class ModelControls {
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(nextModel));
 		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
+			const previousModel = this.#model;
 			await this.#host.setModelWithProviderSessionReset(nextModel);
 			this.#host.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`);
 			this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
 			// Re-apply the current thinking level (or auto) for the newly selected model
 			this.#reapplyThinkingLevel();
-			await this.#host.syncAfterModelChange(previousEditMode);
+			await this.#host.syncAfterModelChange(previousEditMode, previousModel);
 		});
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };

@@ -4954,7 +4954,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settingsApproval: toolSession.settingsApproval === true,
 				outReplies: outRepliesActive(settings, tuiTranscript),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
-				model: getActiveModelString(),
+				// The line a retry-fallback hop kept while the requests stay on the hop's model, not the live model.
+				model: session?.promptModelString ?? getActiveModelString(),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(renderSettings),
 				personality: agentKind === "sub" ? "none" : cfgPersonality.get(renderSettings),
 				subagent: agentKind === "sub",
