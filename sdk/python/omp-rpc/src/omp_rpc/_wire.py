@@ -1286,7 +1286,7 @@ class PromptError:
     model: str | None = None
     http_status: int | None = None
     code: Literal["cost_cap", "model_call_cap"] | None = None
-    """The session spend cap or the prompt's model request limit stopped the next request."""
+    """`cost_cap`: the session reached `session.maxCost` (`--max-cost`); `model_call_cap`: the prompt reached `session.maxModelCalls` (`--max-model-calls`). Either way omp did not send the next request."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)

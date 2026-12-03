@@ -18,6 +18,7 @@ import { encodeRpcFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { MODEL_CALL_CAP_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgSessionMaxModelCalls } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -74,7 +75,7 @@ function createSession(responses: MockHandler[], settings: Settings, options: { 
 	const events: AgentSessionEvent[] = [];
 	const frames: RpcPromptResultFrame[] = [];
 	const rpc = new RpcPromptResults(session, frame => frames.push(JSON.parse(encodeRpcFrame(frame))), undefined, {
-		costCapRefusal: () => session.requestCapRefusal,
+		requestCapRefusal: () => session.requestCapRefusal,
 	});
 	session.subscribe(event => {
 		events.push(event);
@@ -128,31 +129,31 @@ function expectRefusal(frame: RpcPromptResultFrame, events: AgentSessionEvent[],
 		status: "error",
 		error: { code: "model_call_cap", retryable: false, message: expect.stringContaining(`${cap} of its ${cap}`) },
 	});
-	const notices = events.filter(event => event.type === "notice" && event.source === "model-call-cap");
+	const notices = events.filter(event => event.type === "notice" && event.source === MODEL_CALL_CAP_NOTICE_SOURCE);
 	expect(notices).toEqual([expect.objectContaining({ level: "error", message: frame.error?.message })]);
 }
 
 const paths: { name: string; response: MockResponse; model?: Model; continued?: boolean; toolError?: string }[] = [
-	{ name: "P1 session retry after a transient provider failure", response: transient, continued: true },
+	{ name: "session retry after a transient provider failure", response: transient, continued: true },
 	{
-		name: "P2 unexpected-stop continuation",
+		name: "unexpected-stop continuation",
 		response: { content: [{ type: "thinking", thinking: "Still working." }], stopReason: "stop" },
 		continued: true,
 	},
-	{ name: "P3 tool call cut short by the output limit", response: { ...callTool("truncated"), stopReason: "length" } },
-	{ name: "P4 refused unknown tool call", response: callTool("unknown", "not_a_tool") },
+	{ name: "tool call cut short by the output limit", response: { ...callTool("truncated"), stopReason: "length" } },
+	{ name: "refused unknown tool call", response: callTool("unknown", "not_a_tool") },
 	{
-		name: "P4 tool arguments that fail schema validation",
+		name: "tool arguments that fail schema validation",
 		response: callTool("missing-value", "record", {}),
 		toolError: "Validation failed for tool",
 	},
 	{
-		name: "P4 tool arguments that are not JSON",
+		name: "tool arguments that are not JSON",
 		response: callTool("bad-json", "record", parseToolCallArguments('{"value":"ok" nope}')),
 		toolError: "Tool call arguments are not valid JSON",
 	},
 	{
-		name: "P5 malformed function-call continuation",
+		name: "malformed function-call continuation",
 		response: {
 			content: ["```call:default_api:record{value: unfinished}```"],
 			stopReason: "error",
@@ -161,7 +162,7 @@ const paths: { name: string; response: MockResponse; model?: Model; continued?: 
 		model: gemini,
 		continued: true,
 	},
-	{ name: "P6 pause_turn resample", response: pause },
+	{ name: "pause_turn resample", response: pause },
 ];
 
 for (const scenario of paths) {

@@ -2546,6 +2546,7 @@ async function driveSessionToResult(
 		const refusal = session.requestCapRefusal;
 		return refusal !== refusalBefore ? refusal : undefined;
 	};
+	const modelCallCapReached = (): boolean => requestCapRefusal()?.code === "model_call_cap";
 	const checkAbort = () => {
 		if (abortSignal.aborted) {
 			aborted = monitor.isAbortedRun();
@@ -2595,10 +2596,9 @@ async function driveSessionToResult(
 				if (!(err instanceof PromptDroppedError)) throw err;
 			}
 			const refusal = requestCapRefusal();
-			if (refusal) {
-				if (refusal.code === "model_call_cap") throw new PromptDispatchError(refusal.message);
-				throw new CostCapError(refusal);
-			}
+			// Stop this dispatch without retrying; the run outcome below reports the refusal.
+			if (refusal?.code === "model_call_cap") return;
+			if (refusal) throw new CostCapError(refusal);
 			if (forceFinalYield) monitor.markFinalYieldForced(false);
 			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
 				throw new PromptDispatchError(`${label} dropped before provider dispatch after ${attempt} attempts`);
@@ -2654,7 +2654,7 @@ async function driveSessionToResult(
 			let retryCount = 0;
 			let retriesForced = false;
 			while (!monitor.yieldCalled() && retryCount < MAX_YIELD_RETRIES && !abortSignal.aborted) {
-				if (requestCapRefusal()?.code === "model_call_cap") break;
+				if (modelCallCapReached()) break;
 				// A budget stop collapses the reminder ladder to a single forced
 				// final yield: wait for the stop's session abort to settle, then
 				// prompt once with the wrap-up reminder + named tool choice.
@@ -2748,9 +2748,10 @@ async function driveSessionToResult(
 		// model error, skip the barrier; teardown reaps their jobs.
 		let asyncPendingNoticeSent = false;
 		while (!abortSignal.aborted) {
-			if (requestCapRefusal()?.code === "model_call_cap") break;
+			if (modelCallCapReached()) break;
 			if (!monitor.yieldCalled()) {
 				await runYieldLadder();
+				if (modelCallCapReached()) break;
 				if (
 					!monitor.yieldCalled() &&
 					(monitor.budgetStopRequested() ||
@@ -2837,15 +2838,17 @@ async function driveSessionToResult(
 			exitCode = 1;
 		}
 
-		// The cap refused a request mid-run (the loop stops before the model call
-		// without throwing): its message is why the run produced no result.
+		// The model call limit fails the run even after a yield. The spend cap
+		// explains why a run stopped without a result.
 		const refusal = requestCapRefusal();
-		if (refusal?.code === "model_call_cap" && !aborted) {
-			exitCode = 1;
-			error = refusal.message;
-		} else if (!delivered && refusal && !aborted) {
-			exitCode = 1;
-			error ??= refusal.message;
+		if (refusal && !aborted) {
+			if (refusal.code === "model_call_cap") {
+				exitCode = 1;
+				error = refusal.message;
+			} else if (!delivered) {
+				exitCode = 1;
+				error ??= refusal.message;
+			}
 		}
 
 		// A recorded yield that async-result deliveries superseded and the

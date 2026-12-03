@@ -4178,7 +4178,7 @@ pub struct PromptError {
 	pub model: Option<String>,
 	#[serde(rename = "httpStatus", default, skip_serializing_if = "Option::is_none")]
 	pub http_status: Option<i64>,
-	/// The session spend cap or the prompt's model request limit stopped the next request.
+	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`); `model_call_cap`: the prompt reached `session.maxModelCalls` (`--max-model-calls`). Either way omp did not send the next request.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub code: Option<PromptErrorCode>,
 }

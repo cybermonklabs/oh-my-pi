@@ -247,7 +247,11 @@ export interface RpcPromptError {
 	httpStatus?: number;
 	/** The failure is classified transient: resubmitting later may succeed. OMP's own retries are already exhausted. */
 	retryable: boolean;
-	/** The session spend cap or the prompt's model request limit stopped the next request. */
+	/**
+	 * `cost_cap`: the session reached `session.maxCost` (`--max-cost`);
+	 * `model_call_cap`: the prompt reached `session.maxModelCalls` (`--max-model-calls`).
+	 * Either way omp did not send the next request.
+	 */
 	code?: "cost_cap" | "model_call_cap";
 }
 

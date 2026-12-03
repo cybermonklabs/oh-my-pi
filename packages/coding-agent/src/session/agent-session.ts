@@ -3074,7 +3074,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		};
 		syncModelCallCapGate();
-		this.addDisposer(cfgSessionMaxModelCalls.listen(this.settings, syncModelCallCapGate));
+		cfgSessionMaxModelCalls.listen(this, syncModelCallCapGate);
 		this.addDisposer(() => removeModelCallCapGate?.());
 
 		const handoffHost: SessionHandoffHost = {
@@ -3701,7 +3701,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#requestCapRefusal;
 	}
 
-	/** Records a spend cap refusal discovered at provider dispatch. */
+	/** Records and announces a spend cap refusal of this session's own requests. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
 		this.#reportRequestCapRefusal(refusal);
