@@ -6225,9 +6225,23 @@ export class SessionMaintenance {
 						(reason === "threshold" ? "pre_turn" : reason === "idle" ? "standalone_turn" : "mid_turn"),
 				});
 
+				const triedRoutes = new Set<string>();
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
-					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
+					// Each candidate goes to the route the router chooses for it, as on the manual path
+					// (#compactWithFallbackModel): a cooling candidate's chain serves, and one with no route that can
+					// serve is passed over.
+					let candidate: Model;
+					try {
+						candidate = await this.#host.chooseSideRoute(candidates[candidateIndex], autoCompactionSignal);
+					} catch (error) {
+						if (autoCompactionSignal.aborted) throw error;
+						lastError ??= error;
+						continue;
+					}
+					const route = `${candidate.provider}/${candidate.id}`;
+					if (triedRoutes.has(route)) continue;
+					triedRoutes.add(route);
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					if (
