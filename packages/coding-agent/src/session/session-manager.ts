@@ -4963,7 +4963,10 @@ export class SessionManager {
 		// launch cwd, which would make the `moveTo` below a no-op whenever the move
 		// target equals it. moveTo never chdirs, so the stale cwd is only the
 		// relocation source, not a directory we enter.
-		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, { initialCwd: recordedCwd });
+		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, {
+			initialCwd: recordedCwd,
+			throwIfMissing: true,
+		});
 		try {
 			await manager.moveTo(cwd, sessionDir);
 		} catch (error) {

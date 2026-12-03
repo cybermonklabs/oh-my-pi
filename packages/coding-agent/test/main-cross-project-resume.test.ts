@@ -285,7 +285,7 @@ describe("createSessionManager — cross-project --resume relocation (moved work
 		await fsp.mkdir(currentProject, { recursive: true });
 		const moved = SessionManager.create(missingProject, explicitSessionDir);
 		moved.appendMessage({ role: "user", content: "before local move", timestamp: 1 });
-		await moved.flush();
+		await moved.rewriteEntries();
 		const oldFile = moved.getSessionFile()!;
 		const session: SessionInfo = {
 			path: oldFile,

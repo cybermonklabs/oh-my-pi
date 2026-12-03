@@ -9,6 +9,7 @@
 ### Fixed
 
 - Tool approvals answered in an ACP client are now saved in the session file like terminal approvals, so `omp stats` and session observers can see them and tell when a session is waiting on the client's permission dialog
+- `--resume` and `--session-id` now fail with a session-not-found error instead of writing a new random-ID session into the old path when the target session file is removed just before opening
 
 ## [19.4.2] - 2026-12-03
 

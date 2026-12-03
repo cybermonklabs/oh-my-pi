@@ -1032,6 +1032,20 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 	}
 }
 
+/** Opens an existing session file, turning a vanished path into {@link sessionNotFound}. */
+async function openExistingSession(
+	sessionArg: string,
+	sessionPath: string,
+	sessionDir: string | undefined,
+): Promise<SessionManager> {
+	try {
+		return await SessionManager.open(sessionPath, sessionDir, undefined, { throwIfMissing: true });
+	} catch (err) {
+		if (isEnoent(err) || isEnotdir(err)) throw sessionNotFound(sessionArg);
+		throw err;
+	}
+}
+
 /**
  * Opens a resume target, first moving it into `cwd` when its recorded directory is gone.
  * Returns `undefined` when the user declines the move.
@@ -1044,11 +1058,13 @@ async function openResumeTarget(
 	askToMoveSession: SessionPrompt,
 ): Promise<SessionManager | undefined> {
 	const sourceCwd = session.cwd;
-	if (!sourceCwd || fsSync.existsSync(sourceCwd)) return SessionManager.open(session.path, sessionDir);
+	if (!sourceCwd || fsSync.existsSync(sourceCwd)) {
+		return openExistingSession(sessionArg, session.path, sessionDir);
+	}
 	// Filed under this folder (or a removed worktree of it): the session belongs here, no question to ask.
 	if (!(await SessionManager.isStrandedIn(session, cwd, sessionDir))) {
 		const answer = await askToMoveSession(session);
-		if (answer === "keep") return SessionManager.open(session.path, sessionDir);
+		if (answer === "keep") return openExistingSession(sessionArg, session.path, sessionDir);
 		if (answer === "unavailable") {
 			throw new SessionResolutionError(
 				`Session "${sessionArg}" belongs to a directory that no longer exists (${sourceCwd}); run interactively to move it into the current project.`,
@@ -1056,18 +1072,20 @@ async function openResumeTarget(
 		}
 		if (answer === "declined") return undefined;
 	}
-	return openRelocatedSession(session, cwd, sessionDir);
+	return openRelocatedSession(session, cwd, sessionDir, sessionArg);
 }
 
-/** {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal as a CLI error. */
+/** {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal or vanished file as a CLI error. */
 async function openRelocatedSession(
 	session: SessionInfo,
 	cwd: string,
 	sessionDir: string | undefined,
+	sessionArg: string = session.id,
 ): Promise<SessionManager> {
 	try {
 		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir);
 	} catch (err) {
+		if (isEnoent(err) || isEnotdir(err)) throw sessionNotFound(sessionArg);
 		if (!(err instanceof SessionMoveRefusedError)) throw err;
 		// Its directory is gone, so it cannot be resumed in place either.
 		throw new SessionResolutionError(
@@ -1341,15 +1359,7 @@ export async function createSessionManager(
 			// The conversation may have gone on in a sibling file while another process held this one.
 			const continuation = await findSessionContinuation(sessionArg);
 			if (continuation) options.onSessionContinuation?.(continuation);
-			let manager: SessionManager;
-			try {
-				manager = await SessionManager.open(continuation?.session.path ?? sessionArg, sessionDir, undefined, {
-					throwIfMissing: true,
-				});
-			} catch (err) {
-				if (isEnoent(err) || isEnotdir(err)) throw sessionNotFound(sessionArg);
-				throw err;
-			}
+			const manager = await openExistingSession(sessionArg, continuation?.session.path ?? sessionArg, sessionDir);
 			// A copy whose conversation moved to another machine continues as a fork.
 			return await forkIfMovedAway(manager, sessionDir);
 		}
@@ -2117,7 +2127,7 @@ export async function runRootCommand(
 				forkIfMovedAway(
 					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
 						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
+						: await openExistingSession(chosen.id, chosen.path, undefined),
 					parsedArgs.sessionDir,
 				),
 			);
