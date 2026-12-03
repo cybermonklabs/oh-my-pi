@@ -538,7 +538,13 @@ import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { type AgentClaimGate, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import {
+	type AgentClaimGate,
+	PromptIdleWaitBudget,
+	PromptIdleWaitTimeoutError,
+	TurnRecovery,
+	type TurnRecoveryHost,
+} from "./turn-recovery";
 import { YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1335,6 +1341,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * or a rewind), and set when this process sends it.
 	 */
 	#planReferenceSent = false;
+	/**
+	 * Counts every mark of {@link #planReferenceSent}, by any turn, route or branch read, so a turn that set the mark
+	 * can tell whether it still owns it when it takes it back (see {@link #notePlanReferenceSent}).
+	 */
+	#planReferenceMarks = 0;
 	/** Counts claims that delivered a plan reference. */
 	#planReferenceDeliveries = 0;
 	/** The text and delivery count of the last plan reference a claim carried. */
@@ -1568,6 +1579,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Resolvers woken when the in-flight bracket drains or is reset (see {@link #waitOutAgentStartedRuns}). */
 	readonly #inFlightDrainWaiters = new Set<() => void>();
 	/**
+	 * Resolvers woken when a branch raises its cutoff, the point where the drop checks can tell a replaced transcript
+	 * (see {@link #waitOutAgentStartedRuns}); a bare move of the generation before that does not wake them.
+	 */
+	readonly #branchCutoffWaiters = new Set<() => void>();
+	/**
 	 * Brackets owned by a client-submitted prompt (`#prompt`) only: claimed
 	 * synchronously at submission, before any dispatch preprocessing await, and
 	 * released when the dispatched turn settles. Autonomous in-flight runs —
@@ -1580,6 +1596,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * dropped by the ACP host).
 	 */
 	#clientPromptInFlightCount = 0;
+	/**
+	 * Direct custom client turns for busy routing, separate from plain prompts' ACP ownership: a user-attributed one
+	 * (a skill, a collab peer prompt), or one sent from outside the session (`origin: "outside"`, a client on a
+	 * person's behalf) whatever attribution it records. A direct custom turn the agent sends itself (a goal
+	 * continuation) is one of its own runs.
+	 */
+	#directCustomPromptInFlightCount = 0;
 	/** Dialogs open and waiting for the user's answer; while any is, the computer turn is ended. */
 	#userWaitCount = 0;
 	/** Whether the open dialogs ended a prompt's computer turn, which goes on once they settle. */
@@ -1799,18 +1822,78 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Parks a prompt that asked for a turn of its own while only agent-started work streams (an
 	 * IRC wake, a background delivery, a continuation), so it takes the next turn instead of
 	 * failing busy. Returns at once while another client prompt is in flight: that stays busy.
+	 * The caller re-checks {@link #streamsOnlyAgentStartedRun} in its own frame when this hands
+	 * back and comes here again, so a run the agent starts in the tick after it returns is waited
+	 * out too; between that last check and the caller's claim nothing is awaited. A run outside any in-flight bracket
+	 * (one started directly on the agent, the next one included) is waited out on the agent's own `waitForIdle()`. A
+	 * branch that replaces the transcript `branch` stamps ends the wait at once, so the caller's drop check hands the
+	 * prompt back without waiting for the unrelated run to end.
+	 *
+	 * @param ownClientClaims the caller's own share of client claims: one for a `prompt()` dispatch, none for
+	 * a custom prompt before it routes to a direct turn.
+	 * @param branch the stamp the prompt took at submission.
+	 * @param budget the prompt's idle-wait budget, for a wait that draws on it: checked before each wait starts, and so
+	 * after the one before it returned, as the busy retry checks its deadline between waits.
+	 * @returns false when the agent reports streaming with no run pending, so a wait would resolve at once and never end
+	 * it, when a branch replaced the prompt's transcript, or once `budget` is spent while an agent-started run still
+	 * holds the agent. Either way the caller stops coming back: its drop checks run first, then its busy check answers,
+	 * with {@link PromptIdleWaitTimeoutError} for a spent budget (see {@link #idleWaitSpent}).
 	 */
-	async #waitOutAgentStartedRuns(): Promise<void> {
-		while (this.isStreaming && this.#clientPromptInFlightCount <= 1 && !this.#isDisposed) {
-			// Agent activity outside any in-flight bracket has no drain to wake on.
+	async #waitOutAgentStartedRuns(
+		ownClientClaims: number,
+		branch: BranchStamp,
+		budget?: PromptIdleWaitBudget,
+	): Promise<boolean> {
+		while (this.#streamsOnlyAgentStartedRun(ownClientClaims)) {
+			if (budget?.spent) return false;
+			if (branch.generation < this.#currentBranchCutoff()) return false;
+			const waitStarted = Date.now();
+			let run: Promise<void>;
+			let drained: (() => void) | undefined;
+			// Agent activity outside any in-flight bracket has no drain to wake on: wait on the agent's run itself.
 			if (this.#promptInFlightCount === 0) {
-				await this.agent.waitForIdle();
-				continue;
+				run = this.agent.waitForIdle();
+				// Pending exactly while a run is live. Settled, the agent reports streaming that no run holds, and no
+				// wait here would ever end it: give up rather than spin, and let the caller's busy check answer.
+				if (Bun.peek.status(run) !== "pending") return false;
+			} else {
+				const drain = Promise.withResolvers<void>();
+				drained = drain.resolve;
+				this.#inFlightDrainWaiters.add(drained);
+				run = drain.promise;
 			}
-			const { promise, resolve } = Promise.withResolvers<void>();
-			this.#inFlightDrainWaiters.add(resolve);
-			await promise;
+			// A branch that replaces the transcript wakes the wait too; the check above then decides for this prompt.
+			const replaced = Promise.withResolvers<void>();
+			this.#branchCutoffWaiters.add(replaced.resolve);
+			try {
+				await Promise.race([run, replaced.promise]);
+			} finally {
+				this.#branchCutoffWaiters.delete(replaced.resolve);
+				if (drained) this.#inFlightDrainWaiters.delete(drained);
+			}
+			budget?.draw(waitStarted);
 		}
+		return true;
+	}
+
+	/**
+	 * Whether the only work streaming is a run the agent started by itself, which a prompt that asked
+	 * for a turn of its own waits out instead of failing busy. A client-prompt count above the
+	 * caller's own share means another client prompt is in flight, and that keeps the session busy; a
+	 * disposed session waits for nothing.
+	 */
+	#streamsOnlyAgentStartedRun(ownClientClaims: number, streaming = this.isStreaming): boolean {
+		const clientClaims = this.#clientPromptInFlightCount + this.#directCustomPromptInFlightCount;
+		return streaming && clientClaims <= ownClientClaims && !this.#isDisposed;
+	}
+
+	/**
+	 * Whether a prompt's idle-wait budget ran out while only runs the agent started hold the agent. The prompt's busy
+	 * check then fails it with {@link PromptIdleWaitTimeoutError}, the busy retry's own timeout, once its drop checks
+	 * passed: a drop (an abort, a branch) wins over the timeout.
+	 */
+	#idleWaitSpent(budget: PromptIdleWaitBudget, ownClientClaims: number): boolean {
+		return budget.spent && this.#streamsOnlyAgentStartedRun(ownClientClaims);
 	}
 
 	/**
@@ -2306,6 +2389,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#inFlightEpoch++;
 		this.#promptInFlightCount = 0;
 		this.#clientPromptInFlightCount = 0;
+		this.#directCustomPromptInFlightCount = 0;
 		this.yieldQueue.requestIdleFlush();
 		this.#releasePowerAssertion();
 		this.#endComputerTurn();
@@ -6896,6 +6980,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#branchCutoff = generation;
 		// The queue's getter is read-only: the stale messages leave its backing array, and a removal wakes its waiters.
 		if (this.#takeStaleNextTurn(this.#pendingNextTurnMessagesValue)) this.#wakeQueueDrainWaiters();
+		// Prompts parked behind an unrelated run see the replacement now, each checking whether it was theirs.
+		for (const wake of this.#branchCutoffWaiters) wake();
+		this.#branchCutoffWaiters.clear();
 	}
 
 	/**
@@ -8448,7 +8535,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const planReference = await this.#buildPlanReferenceMessage();
 		if (planReference) {
-			this.#planReferenceSent = true;
+			this.#notePlanReferenceSent();
 			missing.push(planReference);
 		}
 		const enabledToolNames = this.getEnabledToolNames();
@@ -9000,7 +9087,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	markPlanReferenceSent(): void {
 		this.sessionManager.appendCustomEntry(PLAN_REFERENCE_PROMPT_ENTRY_TYPE);
-		this.#planReferenceSent = true;
+		this.#notePlanReferenceSent();
 	}
 
 	/** Marks a reviewed plan as approved so later prompts may reference it. */
@@ -9293,6 +9380,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#syncPlanReferenceToBranch(): void {
 		this.#adoptPlanApprovalFromBranch();
 		this.#planReferenceSent = this.#branchCarriesPlanReference();
+		// The branch decides the mark now: a turn that marked it before must not take it back.
+		this.#planReferenceMarks++;
+	}
+
+	/**
+	 * Marks the plan reference sent, and returns the mark's number when this call turned the mark on: only then may
+	 * the caller take the mark back if its own delivery fails, and only while no later mark replaced it. A mark that
+	 * was already on belongs to whoever set it first, such as a run that sent the plan while this turn was in setup.
+	 */
+	#notePlanReferenceSent(): number | undefined {
+		const owned = !this.#planReferenceSent;
+		this.#planReferenceSent = true;
+		this.#planReferenceMarks++;
+		return owned ? this.#planReferenceMarks : undefined;
 	}
 
 	#isScoutAvailable(): boolean {
@@ -9741,14 +9842,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// fresh submission — see the drop check after them.
 		const preflightGeneration = this.#promptGeneration;
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
-		// does not make a prompt that asked for a turn of its own busy: it takes the next turn.
-		if (!options?.streamingBehavior) await this.#waitOutAgentStartedRuns();
+		// does not make a prompt that asked for a turn of its own busy: it takes the next turn. The
+		// wait hands back a tick later, so a run that begins in that tick is found by the check below
+		// and waited out as well; nothing is awaited between it and the busy check that follows. The
+		// one client-prompt claim the wait tolerates is this prompt's own. That first wait has no
+		// limit; every later wait for a run the agent started draws on `idleWait`, which the busy
+		// retry at the claim draws on too.
+		const idleWait = new PromptIdleWaitBudget();
+		let drawn: PromptIdleWaitBudget | undefined;
+		while (!options?.streamingBehavior && (await this.#waitOutAgentStartedRuns(1, branch, drawn))) {
+			if (!this.#streamsOnlyAgentStartedRun(1)) break;
+			drawn = idleWait;
+		}
 		// A prompt bound to a transcript a branch replaced goes back here, in the same synchronous step as the busy
 		// and queue routing below, so it is never refused busy or queued into a run on the transcript that replaced it.
-		// An aside keeps its route until routing is decided, here or after image preparation.
-		if (options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff()) {
+		// An aside keeps its route until routing is decided, here or after image preparation. A prompt whose idle-wait
+		// budget the waits above spent is dropped here too when an abort or a branch moved its generation while it
+		// waited: a drop wins over the timeout the busy check below gives it.
+		const idleWaitSpent = this.#idleWaitSpent(idleWait, 1);
+		if (
+			(options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff()) ||
+			(idleWaitSpent && this.#promptGeneration !== preflightGeneration)
+		) {
 			this.#reportDroppedPrompt(typedText, options, followUps);
-			options?.onPromptDropped?.();
+			// Any branch since submission moved the generation this drop read, whether or not it set its cutoff yet.
+			if (branch.generation < this.#branchGeneration) options?.onPromptDropped?.();
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -9769,6 +9887,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
+				// Spent behind runs the agent started: the busy retry's timeout, as at the claim.
+				if (idleWaitSpent) throw new PromptIdleWaitTimeoutError();
 				// Busy because another client prompt is in flight (agent-started runs were waited
 				// out above). Its live turn holds the session; its setup claims nothing yet.
 				outcome.sessionClaimed = this.agent.state.isStreaming;
@@ -9827,8 +9947,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? await this.#buildImageDescriptionNotice(normalizedImages)
 			: undefined;
 
-		// An agent-started run may have begun during the awaits above.
-		if (!options?.streamingBehavior) await this.#waitOutAgentStartedRuns();
+		// An agent-started run may have begun during the awaits above, or may begin in the tick this
+		// wait hands back through: either way the check sends it back to the wait, and nothing is
+		// awaited between the last check and the claim below.
+		while (!options?.streamingBehavior && (await this.#waitOutAgentStartedRuns(1, branch, idleWait))) {
+			if (!this.#streamsOnlyAgentStartedRun(1)) break;
+		}
 		// abort() bumps #promptGeneration and can land while waiting or while normalization and
 		// the vision-description call above are still in flight. #promptWithMessage below
 		// captures its own generation fresh at entry, so it cannot see this race and
@@ -9860,6 +9984,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
+				// The drop checks above passed: a budget spent behind runs the agent started ends it with the timeout.
+				if (this.#idleWaitSpent(idleWait, 1)) throw new PromptIdleWaitTimeoutError();
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
@@ -9932,6 +10058,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			dispatchResult = await this.#promptWithMessage(message, expandedText, branch, {
 				...options,
+				agentRunWait: options?.streamingBehavior ? undefined : idleWait,
 				followUpBatch: followUps,
 				images: normalizedImages,
 				prependMessages:
@@ -9991,6 +10118,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
 			onPromptDropped?: PromptOptions["onPromptDropped"];
+			onPromptClaimed?: PromptOptions["onPromptClaimed"];
 		},
 	): Promise<boolean> {
 		this.#endCyberPolicyClosureFrom(options?.origin);
@@ -10004,12 +10132,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options:
 			| (Pick<
 					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "origin" | "throwOnDrop"
 			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
 					onPromptDropped?: PromptOptions["onPromptDropped"];
+					onPromptClaimed?: PromptOptions["onPromptClaimed"];
 			  })
 			| undefined,
 		branch: BranchStamp,
@@ -10061,12 +10190,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options:
 			| (Pick<
 					PromptOptions,
-					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "throwOnDrop"
+					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "origin" | "throwOnDrop"
 			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
 					onPromptDropped?: PromptOptions["onPromptDropped"];
+					onPromptClaimed?: PromptOptions["onPromptClaimed"];
 			  })
 			| undefined,
 		outcome: PromptDispatchOutcome,
@@ -10074,14 +10204,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		/** Taken when the prompt was submitted; see `#branchClaimGate`. */
 		branch: BranchStamp,
 	): Promise<boolean> {
-		// As in #dispatchPrompt, before any busy or queue routing: a prompt bound to a transcript a branch replaced.
-		// An aside keeps its route until routing is decided, here or after its skill images are prepared.
-		if (options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff()) {
-			this.#reportDroppedCustomPrompt(message, options, followUps);
-			options?.onPromptDropped?.();
-			if (options?.throwOnDrop) throw new PromptDroppedError();
-			return false;
-		}
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
@@ -10096,6 +10218,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						.filter((content): content is TextContent => content.type === "text")
 						.map(content => content.text)
 						.join("");
+
+		// Captured before the waits below: abort() bumps the generation, so a prompt an abort landed on
+		// while it waited is told apart from one submitted after it, as #dispatchPrompt's preflight
+		// generation is.
+		const preflightGeneration = this.#promptGeneration;
+		// A client's custom prompt (a user's, such as a skill or a collab peer prompt, or one sent from outside the
+		// session) is a client prompt: a run the agent started on its own does not make it busy either, it takes the
+		// next turn, as a typed prompt does. One the agent sends itself (a goal continuation) does not wait: it gets the
+		// busy answer, so its sender can drop it rather than have the run before it stand in for it. The recorded
+		// attribution stays as sent. Waited out before the notice choice below, so a session left idle by it hands
+		// over the session-agent notice the dispatch path carries. A queue-only submission asks for no turn of its
+		// own and skips this. promptCustomMessage() takes no client-prompt claim, so any claim in flight belongs to
+		// another prompt and keeps this one busy. As for a typed prompt, only the first wait has no limit.
+		const clientPrompt = message.attribution === "user" || options?.origin === "outside";
+		const idleWait = new PromptIdleWaitBudget();
+		let drawn: PromptIdleWaitBudget | undefined;
+		while (
+			clientPrompt &&
+			!options?.streamingBehavior &&
+			!options?.queueOnly &&
+			branch.generation >= this.#currentBranchCutoff() &&
+			(await this.#waitOutAgentStartedRuns(0, branch, drawn))
+		) {
+			if (!this.#streamsOnlyAgentStartedRun(0)) break;
+			drawn = idleWait;
+		}
+		// The abort stopped the run this prompt was waiting out, and this prompt with it: drop it
+		// rather than queue it or start a turn of its own. Check the cutoff here too: a branch can switch while
+		// we wait or a tick after the wait returns. An aside keeps its route until that route is decided.
+		if (
+			this.#promptGeneration !== preflightGeneration ||
+			(options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff())
+		) {
+			outcome.sessionClaimed = false;
+			this.#reportDroppedCustomPrompt(message, options, followUps);
+			if (branch.generation < this.#branchGeneration) {
+				options?.onPromptDropped?.();
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return false;
+			}
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		}
 
 		let keywordNotices: CustomMessage[] = [];
 		// Queued deliveries bypass the idle-turn notice injection, so a queued user
@@ -10116,6 +10281,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.queueOnly || this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
+				// The drop checks above passed: a budget spent behind runs the agent started ends it with the timeout.
+				if (this.#idleWaitSpent(idleWait, 0)) throw new PromptIdleWaitTimeoutError();
 				// Mirrors #dispatchPrompt: busy because the agent owns a turn claims the
 				// session; busy only from queueOnly or another prompt's setup claims
 				// nothing.
@@ -10163,14 +10330,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? await this.#buildSkillImageDescriptionNotice(preparedMessage)
 			: undefined;
 		// Same drop as #dispatchPrompt: abort() during normalization or the vision
-		// description must not publish the skill or start a turn afterwards. A prompt
-		// bound to a transcript a branch replaced goes back here too, with or without
-		// images, unless it routes as an aside below, as in #dispatchPrompt.
-		const asideNow = options?.streamingBehavior === "aside" && this.isStreaming;
-		if (
-			(hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) ||
-			(!asideNow && branch.generation < this.#currentBranchCutoff())
-		) {
+		// description must not publish the skill or start a turn afterwards.
+		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
 			outcome.sessionClaimed = false;
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			// A branch's drop answers false, or rejects under `throwOnDrop`, as its other drops of a custom prompt do;
@@ -10185,14 +10346,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
-		// Image normalization and the vision-description call suspend after the
-		// isStreaming check above, so a concurrent submission can start a turn in
-		// between. Re-check before dispatch and queue with the already-prepared
-		// content, mirroring #dispatchPrompt; no await sits between this check and
-		// #promptWithMessage's in-flight increment.
+		// Image normalization and the vision-description call suspend after the check above, so a turn
+		// can start in between: an agent-started run is waited out as it was there, and a concurrent
+		// submission's turn is queued by the re-check below with the already-prepared content, mirroring
+		// #dispatchPrompt. No await sits between the last check and #promptWithMessage's in-flight
+		// increment.
+		while (
+			clientPrompt &&
+			!options?.streamingBehavior &&
+			(await this.#waitOutAgentStartedRuns(0, branch, idleWait))
+		) {
+			if (!this.#streamsOnlyAgentStartedRun(0)) break;
+		}
+		// A branch can switch during the image preparation or the wait, but a prompt that routes as an aside
+		// keeps that route. The ordinary abort and disposal checks still apply.
+		const asideNow = options?.streamingBehavior === "aside" && this.isStreaming;
+		if (
+			this.#promptGeneration !== preflightGeneration ||
+			(!asideNow && branch.generation < this.#currentBranchCutoff())
+		) {
+			outcome.sessionClaimed = false;
+			this.#reportDroppedCustomPrompt(message, options, followUps);
+			if (branch.generation < this.#branchGeneration) {
+				options?.onPromptDropped?.();
+				if (options?.throwOnDrop) throw new PromptDroppedError();
+				return false;
+			}
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		}
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
 			if (!streamingBehavior) {
+				if (this.#idleWaitSpent(idleWait, 0)) throw new PromptIdleWaitTimeoutError();
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
@@ -10214,6 +10400,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, branch, {
 			...options,
+			// A client's turn is a client claim; one the agent sends itself is a run it started, which a client prompt
+			// waits out.
+			directCustomClient: clientPrompt,
+			agentRunWait: clientPrompt && !options?.streamingBehavior ? idleWait : undefined,
 			followUpBatch: followUps,
 			prependMessages:
 				keywordNotices.length > 0 || descriptionNotice
@@ -10454,11 +10644,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		branch: BranchStamp,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" | "onPromptDropped"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "onPromptDropped"
+			| "onPromptClaimed"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
+			/** A direct custom submission from a user or from outside the session owns its turn for busy routing. */
+			directCustomClient?: boolean;
+			/**
+			 * A client asking for its own turn waits out agent-started runs even at the final claim, drawing those
+			 * waits on this budget, which its busy retry shares.
+			 */
+			agentRunWait?: PromptIdleWaitBudget;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 			/** The post-prompt task signal of a turn the session started itself; it ends a wait at the claim. */
@@ -10477,10 +10680,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A turn whose setup or claim meets a barrier must not clear another turn's system prompt.
 		let fenced = barrierAtEntry;
 		let ownSystemPrompt: string[] | undefined;
-		// Client ownership is reserved by #prompt before dispatch preprocessing
-		// and released when its bracket settles; callers that reach this
-		// directly (auto-continue, queued-hidden drain) are autonomous and
-		// deliberately do not claim it.
+		// Plain client ownership starts at submission. Custom ownership starts only after direct routing.
+		const directCustomClient = options?.directCustomClient === true;
+		if (directCustomClient) this.#directCustomPromptInFlightCount++;
 		const generation = this.#promptGeneration;
 		// True once a move of the prompt generation ended this setup. When a branch made the move, the host hears
 		// that here, where the drop is decided (see PromptOptions.onPromptDropped), even before it sets its cutoff.
@@ -10725,8 +10927,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// lost the approved plan (issue #4094). The compaction-success resets
 			// (issue #1246) still clear it for re-injection on the next turn.
 			// A turn whose setup met the barrier marks the plan sent at its claim, when it publishes its policy.
+			let planMark: number | undefined;
 			if (planReferenceMessage && !publishAtClaim) {
-				this.#planReferenceSent = true;
+				planMark = this.#notePlanReferenceSent();
 			}
 			// The claim keeps the in-flight bracket and the client reservation while it waits at a branch's commit
 			// barrier, and is dropped when a branch replaced the transcript this work was bound to.
@@ -10737,10 +10940,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			const planText = planReferenceMessage ? this.#getCustomMessageTextContent(planReferenceMessage) : undefined;
 			let deliversPlan = planText;
+			let waitsForAgentRun = false;
+			let waitedForAgentRun = false;
 			const claimGate: AgentClaimGate = {
 				check: () => {
 					const state = gate.check();
-					if (state !== "claim") return state;
+					waitsForAgentRun = false;
+					if (state === "drop") return state;
+					if (waitedForAgentRun && (setupAbort.signal.aborted || this.#isDisposed)) return "drop";
+					if (state === "wait") return state;
+					// Wait on the Agent's actual run, not the session's in-flight count, which includes this setup.
+					if (options?.agentRunWait && this.#streamsOnlyAgentStartedRun(1, this.agent.state.isStreaming)) {
+						waitsForAgentRun = true;
+						return "wait-for-agent-run";
+					}
 					const takenStale = this.#takeStaleNextTurn(messages);
 					if (takenStale) {
 						for (const stale of takenStale) options?.takenStale?.push(stale);
@@ -10762,33 +10975,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (staged !== -1 && delivered && this.#planReferenceSent) {
 							messages.splice(staged, 1);
 							deliversPlan = undefined;
-						} else if (planReferenceMessage) this.#planReferenceSent = true;
+						} else if (planReferenceMessage) planMark = this.#notePlanReferenceSent();
 					}
 					return state;
 				},
 				wait: () => {
+					// Taken only in the wait, so a claim whose budget ends it before the wait starts none.
+					if (waitsForAgentRun) {
+						waitedForAgentRun = true;
+						return this.agent.waitForIdle();
+					}
 					fenced = true;
 					return gate.wait();
 				},
 			};
 			try {
-				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, claimGate, () => {
-					// `agent.prompt` claims streaming synchronously before its
-					// first await: this callback fires exactly when THIS
-					// client-owned run goes live (never on a busy-retry that
-					// waits behind an autonomous run) — wake steers parked on
-					// the dispatch so they admit into the run they targeted.
-					this.#wakeDispatchLiveWaiters();
-					options?.followUpBatch?.release();
-					this.#promptSentWithheldChanges = true;
-					if (deliversPlan !== undefined) {
-						this.#planReferenceDelivered = { text: deliversPlan, count: ++this.#planReferenceDeliveries };
-					}
-				});
+				const run = this.#recovery.promptAgentWithIdleRetry(
+					messages,
+					agentPromptOptions,
+					claimGate,
+					() => {
+						// `agent.prompt` claims streaming synchronously before its
+						// first await: this callback fires exactly when THIS
+						// client-owned run goes live (never on a busy-retry that
+						// waits behind an autonomous run) — wake steers parked on
+						// the dispatch so they admit into the run they targeted.
+						this.#wakeDispatchLiveWaiters();
+						options?.followUpBatch?.release();
+						this.#promptSentWithheldChanges = true;
+						if (deliversPlan !== undefined) {
+							this.#planReferenceDelivered = { text: deliversPlan, count: ++this.#planReferenceDeliveries };
+						}
+						// This prompt's own run holds the agent from here: a host that reports its outcome binds to it.
+						options?.onPromptClaimed?.();
+					},
+					options?.agentRunWait,
+				);
 				if (!(await run)) {
 					fenced = true;
-					// Nothing reached the agent. Only undo a mark this turn set (issue #4094).
-					if (planReferenceMessage && !publishAtClaim) this.#planReferenceSent = false;
+					// Nothing reached the agent. Only undo a mark this turn set and still owns (issue #4094): another
+					// turn, a route of a running model call or a branch read may have marked the plan since.
+					if (planMark !== undefined && planMark === this.#planReferenceMarks) this.#planReferenceSent = false;
 					// The run this claim would have started takes the user follow-ups queued behind it. As steers they
 					// open the continuation the drain starts when this bracket ends, from any tail; as follow-ups a
 					// tail that is not an answer would hold them for the next explicit prompt.
@@ -10808,9 +11035,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (clearSystemPromptOverride) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#promptSentWithheldChanges = false;
-			// Client ownership is released by #prompt's bracket, which settles
-			// after this frame returns; its wake re-checks parked steers
-			// against zero.
+			if (directCustomClient && inFlightEpoch === this.#inFlightEpoch) {
+				this.#directCustomPromptInFlightCount--;
+			}
+			// The plain prompt's reservation settles after this frame returns, then wakes parked steers.
 			this.#endInFlight(inFlightEpoch);
 			if (this.#promptSetupAbortController === setupAbort) this.#promptSetupAbortController = undefined;
 		}
