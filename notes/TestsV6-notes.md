@@ -120,3 +120,16 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
 - diag-ow: over-window hang = compaction summary via real streamSimple (no sideStreamFn in test). Fixed at 30d7b933 (+ fail-closed row rewrite).
 - IntegratorV6 owns source now; it will push requestRemoteCompaction opts.model: then add model to packages/agent/test compaction-pause-hold.test.ts :108 :182 :210, dispatch-site-probe.test.ts :351.
 - Job testsv6-h14-fix (3 files) at 30d7b933; h13-b, h13-c running at 69b1bdcb.
+- diag-rv (bffb7505): finding 21 was a test race — the warm wake records its 503 after its first request; the clear ran before it. No model-cooldown entry in RetryCold's transcript. afd200bb: wait warm idle, then clear (clock move removed).
+- h14-fix at 30d7b933: fail-closed row has no retry saga (retryEnds []); over-window: follow-up gets no primary request (context_overflow or compacted) -> assert ruling outcomes only. b2c06216: agent tests pass model to requestRemoteCompaction.
+- Bug 46 sent (advisor :auto level change without a move not applied to the run: agent.ts #chooseRunRoute :1588).
+- Jobs h15-{a,b,c} at afd200bb (v6 a2045e0f).
+- h15-a at afd200bb (v6 a2045e0f): 797/4 (1066 bug45, auto-thinking bug46, aside Esc: fixed in 2b6aec7c?; over-window lastRouteStop undefined -> dropped the conditional at 9ebbf5dc).
+- 47fdb320 merge v6 2b6aec7c (14x2, 45, 46, remote compaction model). 723df86e replay-unsafe fixture drops setModelWithProviderSessionReset. 9ebbf5dc over-window.
+- Jobs: h15-b/c at afd200bb, h16-c at 723df86e, h16-a at 9ebbf5dc. Still need h16-b.
+- h15-b at afd200bb: 1010/4/7 (revive passes now; 18, 14x2, 41 = source/IntegratorV6). h16-c at 723df86e: 3610/0/14, types fail only on the line removed at 9ebbf5dc.
+- h16-a at 9ebbf5dc (v6 2b6aec7c): 797/4 — 1063 primary cooling (fixed 23179052: clock +1h), auto-thinking (IntegratorV6 next push), aside Esc (IntegratorV6), over-window TIMEOUT again at 2b6aec7c (diag testsv6-diag-ow3).
+- 8787be75: sdk afterEach clears fixtureModelRegistry cooldowns (18 is test-side per IntegratorV6 diag).
+- diag-adv: main session's level returns to high after a prompt following setThinkingLevel(medium) -> bug 47 sent to IntegratorV6 (advisor :auto follows it correctly).
+- diag-ow3: at 2b6aec7c the threshold compaction's side route waits on the primary's 200 ms cooldown under a frozen Date.now -> d4857aa4 clock with offset.
+- Jobs h17-{a,b,c} at d4857aa4 (v6 2b6aec7c + all my fixes).
