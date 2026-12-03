@@ -2660,17 +2660,21 @@ export class SessionTools {
 	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes. A prompt
 	 * no request has carried yet (rendered since the last one: a held settings change that came due
 	 * between the failed run and the hop) keeps no cached prefix, so it is rendered for the new model.
+	 * The hop decides after the registry mutations in flight (such a rebuild) commit, on the prompt the
+	 * next request sends.
 	 */
 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
 		const currentEditMode = this.resolveActiveEditMode();
 		if (options?.retryFallback) {
-			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			const unsentForOtherModel =
-				this.currentPromptDigest() !== this.#lastSentPromptDigest &&
-				this.#currentPromptModelKey() !== this.#promptModelKey;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || unsentForOtherModel) {
-				await this.refreshBaseSystemPrompt();
-			}
+			await this.runToolRegistryMutation(async () => {
+				const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
+				const unsentForOtherModel =
+					this.currentPromptDigest() !== this.#lastSentPromptDigest &&
+					this.#currentPromptModelKey() !== this.#promptModelKey;
+				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || unsentForOtherModel) {
+					await this.refreshBaseSystemPrompt();
+				}
+			});
 			return;
 		}
 		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
