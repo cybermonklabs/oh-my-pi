@@ -3530,7 +3530,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// for its held requests on resume. The request's own hold runs after the
 		// wait, and again after any pause engaged while it ran, so a caller's
 		// check of what changed under the pause sees the state after it.
+		// Each side request names the route its caller chose (`#chooseSideRoute`) before it built the request; one
+		// that names a cooling route is refused here, before anything is sent.
 		this.#sideStreamFn = (model, context, options) => {
+			const cooling = this.#router.cooldown(model);
+			if (cooling) {
+				throw new ModelCooldownError({
+					code: "model_cooldown",
+					reason: `${cooling.route} cools until ${new Date(cooling.untilMs).toISOString()}${cooling.cause ? ` (${cooling.cause})` : ""}, so no side request goes to it.`,
+					retryable: true,
+					route: cooling.route,
+					retryAtMs: cooling.untilMs,
+				});
+			}
 			const disposed = this.#disposeAbortController.signal;
 			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed]) : disposed;
 			return sideStreamFn(model, context, {
@@ -4085,6 +4097,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			chooseSideRoute: (model, signal) => this.#chooseSideRoute(model, signal),
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
@@ -4297,6 +4310,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
+			chooseSideRoute: (model, signal) => this.#chooseSideRoute(model, signal),
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
 			thinkingLevel: () => this.thinkingLevel,
@@ -4956,6 +4970,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The stop the session's last blocked run ended with: its route hook let no request go out. */
 	get lastRouteStop(): AgentRouteStop | undefined {
 		return this.#lastRouteStop;
+	}
+
+	/**
+	 * The route a side request (a compaction summary, a handoff, a branch summary, a side turn) meant for
+	 * `model` goes to: the router's choice over `model`'s chain with the same request a run's hook makes,
+	 * so the caller builds the request for that route. It waits for the soonest cooldown within
+	 * `retry.maxDelayMs` under `signal`; past it, it throws {@link ModelCooldownError} with the stop. With
+	 * no route that can serve and none cooling, `model` itself (its own key resolution then fails).
+	 */
+	async #chooseSideRoute(model: Model, signal?: AbortSignal): Promise<Model> {
+		for (;;) {
+			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(model), signal });
+			switch (answer.kind) {
+				case "model":
+					return answer.candidate.model;
+				case "none":
+					return model;
+				case "blocked":
+					throw new ModelCooldownError(this.#router.stopFor(answer.cooling));
+				case "aborted":
+					throw signal?.reason instanceof Error ? signal.reason : new Error("Side request aborted");
+				case "wait":
+					await scheduler.wait(Math.max(0, answer.cooling.untilMs - Date.now()), { signal });
+			}
+		}
 	}
 
 	/**
@@ -16690,10 +16729,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Each site tests the gate before awaiting, so a running session pays no
 		// microtask for a pause nobody engaged.
 		if (agentPauseGate.paused) await agentPauseGate.waitUntilResumed(holdSignal);
-		const model = this.model;
-		if (!model) {
+		const serving = this.model;
+		if (!serving) {
 			throw new Error("No active model on session");
 		}
+		// The side turn is built for the route that serves it, chosen before anything is built for it.
+		const model = await this.#chooseSideRoute(serving, holdSignal);
 		const modelDescription = `${model.provider}/${model.id} (${model.api})`;
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
@@ -16704,7 +16745,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// `modelsAreEqual` intentionally compares only provider/id, while a
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
-			if (this.model !== model) throw new Error("Active model changed during ephemeral turn; retry.");
+			if (this.model !== serving) throw new Error("Active model changed during ephemeral turn; retry.");
 			if (this.#sessionGeneration !== sessionGeneration) {
 				throw new Error("Active session changed during ephemeral turn; retry.");
 			}
@@ -18082,7 +18123,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let summaryText: string | undefined;
 		let summaryDetails: unknown;
 		if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
-			const model = this.model!;
+			// The summary is built for the route that serves it, chosen before anything is built for it.
+			const model = await this.#chooseSideRoute(this.model!, this.#branchSummaryAbortController.signal);
 			const apiKey = await this.#modelRegistry.getApiKey(model, this.sessionId);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);

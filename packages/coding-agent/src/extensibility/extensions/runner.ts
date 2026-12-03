@@ -923,10 +923,17 @@ export class ExtensionRunner {
 	/** The bound cooldowns; before a session binds them, a router over this runner's registry. */
 	#cooldowns(): ExtensionModelCooldowns {
 		if (!this.#modelCooldowns) {
-			const router = new ModelRouter({ registry: this.modelRegistry, settings: this.settings ?? Settings.isolated() });
+			const router = new ModelRouter({
+				registry: this.modelRegistry,
+				settings: this.settings ?? Settings.isolated(),
+			});
 			this.#modelCooldowns = {
 				recordFailure: (model, failure) =>
-					router.recordFailure(model, { cause: "extension", untilMs: failure.untilMs, errorMessage: failure.reason }),
+					router.recordFailure(model, {
+						cause: "extension",
+						untilMs: failure.untilMs,
+						errorMessage: failure.reason,
+					}),
 				cooldownUntil: model => router.cooldownUntil(model),
 			};
 		}
@@ -1876,7 +1883,8 @@ export class ExtensionRunner {
 		},
 		agent: ExtensionAgentIdentity = this.agent,
 	): ExtensionContext {
-		const getModel = model ? () => model : this.#getModel;
+		// A context made for no particular model reads the route serving the session the runner serves.
+		const getModel = model ? () => model : () => this.#cooldowns().current?.() ?? this.#getModel();
 		const runEphemeralTurn = this.#runEphemeralTurnFn;
 		const createAnnotations = this.#createAnnotations;
 		const sendUserMessage = (text: string, options?: SendUserMessageOptions): void => {
