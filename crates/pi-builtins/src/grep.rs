@@ -6624,6 +6624,163 @@ mod tests {
 		assert_eq!((code, out.as_str()), (2, ""), "{err}");
 	}
 
+	/// In an ERE's bracket expression a `\` is an ordinary character, as in a
+	/// BRE's, and a `]` first in it is a member: `-cE '[\d]'` counts `d` and
+	/// `\` and no `5`, `[\]]` is the bracket `[\]` and then a `]`, `[\x41]`
+	/// holds `\`, `x`, `4` and `1`, `[\-a]` runs from `\` to `a`, and `[\1]`
+	/// holds `\` and `1`, also beside a back-reference: `-oE '([a\1])\1'`
+	/// prints `11` and `aa` of `x11a\aa`. Each answer is GNU grep 3.11's in C
+	/// and C.UTF-8, plain, under `-i` and under `-w`; in C `-ciE '[\-~]'`
+	/// counts `a` and `A`. Failure mode: the engine was given the bracket as
+	/// written and read each `\` as an escape, so `[\d]` held the digits,
+	/// `[\]]` was the one `]` and `[\-a]` held `-` and `a`; and `[\1]` was
+	/// refused, exit 2.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_backslash_in_an_ere_bracket_is_a_member() {
+		let rows: &[(&[u8], &[u8], &[u8], (i32, &[u8]))] = &[
+			(b"-cE", br"[\d]", b"5\n", (1, b"0\n")),
+			(b"-ciE", br"[\d]", b"5\n", (1, b"0\n")),
+			(b"-cwE", br"[\d]", b"5\n", (1, b"0\n")),
+			(b"-cE", br"[\d]", b"d\n", (0, b"1\n")),
+			(b"-ciE", br"[\d]", b"d\n", (0, b"1\n")),
+			(b"-cwE", br"[\d]", b"d\n", (0, b"1\n")),
+			(b"-ciE", br"[\d]", b"D\n", (0, b"1\n")),
+			(b"-cE", br"[\d]", b"\\\n", (0, b"1\n")),
+			(b"-ciE", br"[\d]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[\d]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[\w]", b"a\n", (1, b"0\n")),
+			(b"-ciE", br"[\w]", b"a\n", (1, b"0\n")),
+			(b"-cwE", br"[\w]", b"a\n", (1, b"0\n")),
+			(b"-cE", br"[\w]", b"W\n", (1, b"0\n")),
+			(b"-cwE", br"[\w]", b"W\n", (1, b"0\n")),
+			(b"-cE", br"[\w]", b"\\\n", (0, b"1\n")),
+			(b"-ciE", br"[\w]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[\w]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[\s]", b" \n", (1, b"0\n")),
+			(b"-ciE", br"[\s]", b" \n", (1, b"0\n")),
+			(b"-cwE", br"[\s]", b" \n", (1, b"0\n")),
+			(b"-cE", br"[\s]", b"s\n", (0, b"1\n")),
+			(b"-ciE", br"[\s]", b"s\n", (0, b"1\n")),
+			(b"-cwE", br"[\s]", b"s\n", (0, b"1\n")),
+			(b"-ciE", br"[\s]", b"S\n", (0, b"1\n")),
+			(b"-cE", br"[\s]", b"\\\n", (0, b"1\n")),
+			(b"-ciE", br"[\s]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[\s]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[\W]", b"!\n", (1, b"0\n")),
+			(b"-ciE", br"[\W]", b"!\n", (1, b"0\n")),
+			(b"-cwE", br"[\W]", b"!\n", (1, b"0\n")),
+			(b"-cE", br"[\W]", b"W\n", (0, b"1\n")),
+			(b"-ciE", br"[\W]", b"W\n", (0, b"1\n")),
+			(b"-cwE", br"[\W]", b"W\n", (0, b"1\n")),
+			(b"-ciE", br"[\W]", b"w\n", (0, b"1\n")),
+			(b"-cE", br"[\]]", b"]\n", (1, b"0\n")),
+			(b"-ciE", br"[\]]", b"]\n", (1, b"0\n")),
+			(b"-cwE", br"[\]]", b"]\n", (1, b"0\n")),
+			(b"-cE", br"[a\]b]", b"a\n", (1, b"0\n")),
+			(b"-ciE", br"[a\]b]", b"a\n", (1, b"0\n")),
+			(b"-cwE", br"[a\]b]", b"a\n", (1, b"0\n")),
+			(b"-cE", br"[a\]b]", b"b\n", (1, b"0\n")),
+			(b"-ciE", br"[a\]b]", b"b\n", (1, b"0\n")),
+			(b"-cwE", br"[a\]b]", b"b\n", (1, b"0\n")),
+			(b"-cwE", br"[a\]b]", b"ab]\n", (0, b"1\n")),
+			(b"-cE", br"[a\]b]", b"Ab]\n", (1, b"0\n")),
+			(b"-cE", br"[\n]", b"n\n", (0, b"1\n")),
+			(b"-ciE", br"[\n]", b"n\n", (0, b"1\n")),
+			(b"-cwE", br"[\n]", b"n\n", (0, b"1\n")),
+			(b"-ciE", br"[\n]", b"N\n", (0, b"1\n")),
+			(b"-cE", br"[\n]", b"\\\n", (0, b"1\n")),
+			(b"-ciE", br"[\n]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[\n]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[\t]", b"t\n", (0, b"1\n")),
+			(b"-ciE", br"[\t]", b"t\n", (0, b"1\n")),
+			(b"-cwE", br"[\t]", b"t\n", (0, b"1\n")),
+			(b"-ciE", br"[\t]", b"T\n", (0, b"1\n")),
+			(b"-cE", br"[\t]", b"\t\n", (1, b"0\n")),
+			(b"-ciE", br"[\t]", b"\t\n", (1, b"0\n")),
+			(b"-cwE", br"[\t]", b"\t\n", (1, b"0\n")),
+			(b"-cE", br"[\t]", b"\\\n", (0, b"1\n")),
+			(b"-ciE", br"[\t]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[\t]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[\x41]", b"A\n", (1, b"0\n")),
+			(b"-ciE", br"[\x41]", b"A\n", (1, b"0\n")),
+			(b"-cwE", br"[\x41]", b"A\n", (1, b"0\n")),
+			(b"-ciE", br"[\x41]", b"a\n", (1, b"0\n")),
+			(b"-cE", br"[\x41]", b"x\n", (0, b"1\n")),
+			(b"-ciE", br"[\x41]", b"x\n", (0, b"1\n")),
+			(b"-cwE", br"[\x41]", b"x\n", (0, b"1\n")),
+			(b"-ciE", br"[\x41]", b"X\n", (0, b"1\n")),
+			(b"-cE", br"[\x41]", b"4\n", (0, b"1\n")),
+			(b"-ciE", br"[\x41]", b"4\n", (0, b"1\n")),
+			(b"-cwE", br"[\x41]", b"4\n", (0, b"1\n")),
+			(b"-cE", br"[\x41]", b"\\\n", (0, b"1\n")),
+			(b"-ciE", br"[\x41]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[\x41]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[\-a]", b"-\n", (1, b"0\n")),
+			(b"-cwE", br"[\-a]", b"-\n", (1, b"0\n")),
+			(b"-cE", br"[\-a]", b"_\n", (0, b"1\n")),
+			(b"-cwE", br"[\-a]", b"_\n", (0, b"1\n")),
+			(b"-cE", br"[\-a]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[\-a]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[!-\]", b"!\n", (0, b"1\n")),
+			(b"-ciE", br"[!-\]", b"!\n", (0, b"1\n")),
+			(b"-cwE", br"[!-\]", b"!\n", (0, b"1\n")),
+			(b"-cE", br"[!-\]", b"A\n", (0, b"1\n")),
+			(b"-ciE", br"[!-\]", b"A\n", (0, b"1\n")),
+			(b"-cwE", br"[!-\]", b"A\n", (0, b"1\n")),
+			(b"-cE", br"[!-\]", b"a\n", (1, b"0\n")),
+			(b"-ciE", br"[!-\]", b"a\n", (0, b"1\n")),
+			(b"-cwE", br"[!-\]", b"a\n", (1, b"0\n")),
+			(b"-cE", br"[!-\]", b"\\\n", (0, b"1\n")),
+			(b"-ciE", br"[!-\]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[!-\]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[!-\]", b"~\n", (1, b"0\n")),
+			(b"-ciE", br"[!-\]", b"~\n", (1, b"0\n")),
+			(b"-cwE", br"[!-\]", b"~\n", (1, b"0\n")),
+			(b"-cE", br"[\-~]", b"-\n", (1, b"0\n")),
+			(b"-ciE", br"[\-~]", b"-\n", (1, b"0\n")),
+			(b"-cwE", br"[\-~]", b"-\n", (1, b"0\n")),
+			(b"-cE", br"[\-~]", b"a\n", (0, b"1\n")),
+			(b"-cwE", br"[\-~]", b"a\n", (0, b"1\n")),
+			(b"-cE", br"[\-~]", b"\\\n", (0, b"1\n")),
+			(b"-ciE", br"[\-~]", b"\\\n", (0, b"1\n")),
+			(b"-cwE", br"[\-~]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[\1]", b"a\n", (1, b"0\n")),
+			(b"-cE", br"[\1]", b"\\\n", (0, b"1\n")),
+			(b"-cE", br"[\1]", b"1\n", (0, b"1\n")),
+			(b"-cE", br"[^\1]", b"a\n", (0, b"1\n")),
+			(b"-cE", br"[^\1]", b"\\\n", (1, b"0\n")),
+			(b"-cE", br"[^\1]", b"1\n", (1, b"0\n")),
+			(b"-cE", br"([a\1])\1", b"aa\n", (0, b"1\n")),
+			(b"-cE", br"([a\1])\1", b"\\\\\n", (0, b"1\n")),
+			(b"-cE", br"([a\1])\1", b"a\\\n", (1, b"0\n")),
+			(b"-oE", br"([a\1])\1", b"x11a\\aa\n", (0, b"11\naa\n")),
+			(b"-cE", br"[]\1]", b"]\n", (0, b"1\n")),
+			(b"-cE", br"[^]\1]", b"\\\n", (1, b"0\n")),
+		];
+		let c_only: &[(&[u8], &[u8], &[u8], (i32, &[u8]))] =
+			&[(b"-ciE", br"[\-~]", b"a\n", (0, b"1\n")), (b"-ciE", br"[\-~]", b"A\n", (0, b"1\n"))];
+		let runs = rows
+			.iter()
+			.flat_map(|row| [("C", row), ("C.UTF-8", row)])
+			.chain(c_only.iter().map(|row| ("C", row)));
+		let mut wrong = Vec::new();
+		for (locale, &(flags, pattern, line, expected)) in runs {
+			let (code, out, err) = run_bytes(&[flags, pattern], line, locale).await;
+			if (code, out.as_slice()) != expected {
+				wrong.push(format!(
+					"LC_ALL={locale} grep {} '{}' on {}: {:?}, not {:?} {err}",
+					flags.escape_ascii(),
+					pattern.escape_ascii(),
+					line.escape_ascii(),
+					(code, out.escape_ascii().to_string()),
+					(expected.0, expected.1.escape_ascii().to_string())
+				));
+			}
+		}
+		assert!(wrong.is_empty(), "{} of {} runs:\n{}", wrong.len(), 2 * rows.len() + c_only.len(), wrong.join("\n"));
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_brace_that_opens_no_interval_is_literal_in_an_ere() {
 		// Every expectation below is a measurement from /usr/bin/grep against
