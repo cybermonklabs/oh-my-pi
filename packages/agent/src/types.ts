@@ -123,27 +123,30 @@ export type AgentBeforeModelCall = (
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
 /**
- * Why a run's route hook let no request go out ({@link AgentRouteChoice} `blocked`). The run's `agent_end` carries
- * it (`stop`), so every caller that started the run reads one code: `model_cooldown`, every route the run may take
- * is cooling, and the soonest cooldown (`route`, until `retryAtMs`) ends past the host's wait bound. Retryable: the
- * same input can go once the cooldown ends.
+ * Why a run's route hook let no request go out ({@link AgentRouteChoice} `blocked`, or the stop an
+ * {@link AgentRouteChange} returns). The run's `agent_end` carries it (`stop`), so every caller that started the run
+ * reads one code:
+ * - `model_cooldown`: every route the run may take is cooling, and the soonest cooldown (`route`, until
+ *   `retryAtMs`) ends past the host's wait bound. Retryable: the same input can go once the cooldown ends.
+ * - `context_overflow`: the route the run chose (`route`) cannot hold the run's history, compacted or not.
  */
 export interface AgentRouteStop {
-	code: "model_cooldown";
-	/** Owner-facing text naming the route and its deadline. */
+	code: "model_cooldown" | "context_overflow";
+	/** Owner-facing text naming the route, and its deadline for a cooldown. */
 	reason: string;
 	/** Whether the same input may be sent again later and succeed (a cooldown ends by its time). */
 	retryable: boolean;
-	/** The route whose cooldown ends soonest (`provider/id` with its `@upstream`). */
+	/** The route the stop names (`provider/id` with its `@upstream`): the cooldown that ends soonest, or the route chosen. */
 	route: string;
-	/** When that cooldown ends (epoch ms). */
-	retryAtMs: number;
+	/** When that cooldown ends (epoch ms), for `model_cooldown`. */
+	retryAtMs?: number;
 }
 
 /**
  * The route that serves one run, as a host's route hook answers it ({@link AgentRouteHook}):
- * - `model`: every request of the run goes to `model`, at `thinkingLevel` when given. Answering the agent's own
- *   model object keeps the route; any other model object installs it for the run.
+ * - `model`: every request of the run goes to `model`, at `thinkingLevel` when the key is present (`undefined`
+ *   there: no effort, for a model without reasoning). Answering the agent's own model object keeps the route and
+ *   its effort; any other model object installs it for the run.
  * - `wait`: no route can serve yet; the run waits `wait` ms (the run's abort signal ends the wait) and asks again.
  * - `blocked`: no route can serve within the host's bound; the run ends before any request, as a gate stop does
  *   ({@link AgentPreModelCallStop}): its input is recorded, no turn opens and nothing is sent. Its `agent_end`
@@ -166,9 +169,14 @@ export type AgentRouteHook = (request: AgentRouteRequest) => Promise<AgentRouteC
 /**
  * Called once a run installed a route other than the agent's model (the agent already holds `to` and its effort).
  * The host makes its own state follow the switch (provider sessions, prompt cache key, system prompt), and leaves
- * the agent's messages as the history the run goes on from: the history rebuilt for `to`, compacted to fit it.
+ * the agent's messages as the history the run goes on from: the history rebuilt for `to`, compacted to fit it. A
+ * stop it returns (`to` cannot hold that history) ends the run as a `blocked` answer does, before any request.
  */
-export type AgentRouteChange = (change: { from: Model; to: Model; signal: AbortSignal }) => Promise<void>;
+export type AgentRouteChange = (change: {
+	from: Model;
+	to: Model;
+	signal: AbortSignal;
+}) => Promise<AgentRouteStop | undefined | void>;
 
 /**
  * The loop's view of a route answer ({@link AgentLoopConfig.chooseRoute}). `history`, set when the route changed,
