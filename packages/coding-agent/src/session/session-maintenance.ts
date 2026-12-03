@@ -503,14 +503,20 @@ export interface SessionMaintenanceHost {
 	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
 	 * model of `models` and its chain, in order, passing over the routes of `tried`. It waits for the soonest
 	 * cooldown only while every one of them cools, within `retry.maxDelayMs`; past it, a `ModelCooldownError` that
-	 * names the soonest. With none that can serve and none cooling, the first model not yet tried; undefined once
-	 * each was tried.
+	 * names the soonest. With none that can serve and none cooling, the first model the router passed over for its
+	 * key alone; undefined when there is none (a model the turn's own tests pass over is no permission to send).
 	 */
 	chooseSideRoute(
 		models: readonly Model[],
 		signal: AbortSignal,
 		tried: ReadonlySet<string>,
 	): Promise<Model | undefined>;
+	/**
+	 * Whether a route of `models` and their chains, passing over the routes of `tried`, can take a summary request
+	 * now (not cooling, admitted by the turn's own tests, with a key), the choice {@link chooseSideRoute} makes
+	 * without waiting for a cooldown.
+	 */
+	sideRouteServes(models: readonly Model[], signal: AbortSignal, tried: ReadonlySet<string>): Promise<boolean>;
 	/**
 	 * Every model a run of the session may be served by: the route candidates of its requested model
 	 * (`TurnRecovery.routeCandidates`). Compaction uses a method each of them reads and a window each of them
@@ -6255,9 +6261,6 @@ export class SessionMaintenance {
 					}
 					if (!candidate) break;
 					triedRoutes.add(formatModelStringWithRouting(candidate));
-					const hasMoreCandidates = candidates.some(
-						model => !triedRoutes.has(formatModelStringWithRouting(model)),
-					);
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					if (
@@ -6342,9 +6345,7 @@ export class SessionMaintenance {
 								logger.warn(
 									nativeFailure
 										? "Provider-native auto-compaction timed out, preserving native failure"
-										: hasMoreCandidates
-											? "Auto-compaction summarization timed out, trying next model"
-											: "Auto-compaction summarization timed out, not retrying same model",
+										: "Auto-compaction summarization timed out, not retrying the same model",
 									{
 										error: message,
 										model: `${candidate.provider}/${candidate.id}`,
@@ -6389,21 +6390,27 @@ export class SessionMaintenance {
 							const baseDelayMs = retrySettings.baseDelayMs * 2 ** attempt;
 							const delayMs = retryAfterMs !== undefined ? Math.max(baseDelayMs, retryAfterMs) : baseDelayMs;
 
-							// With another candidate available, a long wait is not worth it. The
-							// last candidate waits within the user's provider-wait cap
-							// (`retry.maxDelayMs`, 0 = uncapped); past it, the outer method
-							// cascade can still recover or report the failure (#15311).
+							// With another route that can take the request now (not cooling, admitted,
+							// keyed: a candidate that cools or has no key is no alternative), a long
+							// wait is not worth it. The last such route waits within the user's
+							// provider-wait cap (`retry.maxDelayMs`, 0 = uncapped); past it, the outer
+							// method cascade can still recover or report the failure (#15311).
 							// `retry.waitForUsageReset` opts into sleeping through a provider-
 							// stated usage-limit reset, as turn recovery does: only on the last
-							// candidate, only with the provider's own retry hint, and never
+							// route, only with the provider's own retry hint, and never
 							// longer than that hint.
+							const anotherRouteServes = await this.#host.sideRouteServes(
+								candidates,
+								autoCompactionSignal,
+								triedRoutes,
+							);
 							const waitForUsageReset =
-								!hasMoreCandidates &&
+								!anotherRouteServes &&
 								retrySettings.waitForUsageReset === true &&
 								AIError.is(id, AIError.Flag.UsageLimit) &&
 								retryAfterMs !== undefined &&
 								delayMs <= retryAfterMs;
-							const maxAcceptableDelayMs = hasMoreCandidates
+							const maxAcceptableDelayMs = anotherRouteServes
 								? 30_000
 								: retrySettings.maxDelayMs > 0 && !waitForUsageReset
 									? retrySettings.maxDelayMs

@@ -420,8 +420,11 @@ export interface AgentSessionConfig {
 	onSseEvent?: SimpleStreamOptions["onSseEvent"];
 	/** Per-session raw SSE diagnostic buffer. */
 	rawSseDebugBuffer?: RawSseDebugBuffer;
-	/** Current session message-to-LLM conversion pipeline. */
-	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	/**
+	 * Current session message-to-LLM conversion pipeline, for a request to `model` (a side request's route; by
+	 * default the agent's model): its images go out as that model reads them.
+	 */
+	convertToLlm?: (messages: AgentMessage[], model?: Model) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Each setting the startup system prompt's build read, with the value it read: a bound prompt holds their changes. */
@@ -848,6 +851,12 @@ export interface EphemeralTurnOptions {
 	onUsage?: (message: AssistantMessage) => void;
 	signal?: AbortSignal;
 	dedupeReply?: boolean;
+	/**
+	 * Send only on the route serving the session (`AgentSession.model`), whose prompt cache the caller judged
+	 * (`AgentSession.promptCacheExpiresAt`): when the router chooses another route for the turn, it rejects before
+	 * anything is built and sends nothing.
+	 */
+	servingRouteOnly?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
 }

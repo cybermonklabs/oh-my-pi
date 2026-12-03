@@ -171,6 +171,8 @@ describe("async speculative compaction", () => {
 			// No route cools here: a summary request's route is the first model it names that was not tried.
 			chooseSideRoute: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
 				models.find(model => !tried.has(formatModelStringWithRouting(model))),
+			sideRouteServes: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
+				models.some(model => !tried.has(formatModelStringWithRouting(model))),
 		} as unknown as SessionMaintenanceHost;
 		return new SessionMaintenance(host);
 	}

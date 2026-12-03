@@ -31,8 +31,9 @@
  * - `blocked`: the soonest cooldown ends past `retry.maxDelayMs`: the run ends with
  *   {@link ModelRouter.stopFor}'s retryable `model_cooldown` stop, which names that route and its end,
  *   and sends nothing;
- * - `none`: no candidate can serve and none is cooling (no key): the requested model serves, and its own
- *   key resolution fails the request, so the retry rule decides as for any request without a key;
+ * - `none`: no candidate can serve and none is cooling: each was passed over for its key (`keyless` lists
+ *   those) or by the host's own tests. A run's requested model then serves, and its own key
+ *   resolution fails the request, so the retry rule decides as for any request without a key;
  * - `aborted`: the run's signal fired.
  * A candidate over the effort cap, the requested model included, neither serves nor counts for the wait. Routes
  * compare as strings, `@upstream` included.
@@ -92,7 +93,7 @@ export type RouteAnswer<T extends RouteCandidate> =
 	| { kind: "model"; candidate: T; apiKey: string | undefined; passedOver?: string }
 	| { kind: "wait"; cooling: CoolingRoute }
 	| { kind: "blocked"; cooling: CoolingRoute }
-	| { kind: "none" }
+	| { kind: "none"; keyless?: readonly T[] }
 	| { kind: "aborted" };
 
 /** What a run asks the router: see the module's doc comment. */
@@ -259,9 +260,9 @@ export class ModelRouter {
 		return request.ceiling === undefined || modelSupportsEffortCeiling(candidate.model, request.ceiling);
 	}
 
-	/** The wait or block for `soonest`, by the wait bound; `none` without one. */
-	#waitOrBlock<T extends RouteCandidate>(soonest: CoolingRoute | undefined): RouteAnswer<T> {
-		if (!soonest) return NONE;
+	/** The wait or block for `soonest`, by the wait bound; `none` without one, naming the `keyless` candidates. */
+	#waitOrBlock<T extends RouteCandidate>(soonest: CoolingRoute | undefined, keyless?: readonly T[]): RouteAnswer<T> {
+		if (!soonest) return keyless?.length ? { kind: "none", keyless } : NONE;
 		return soonest.untilMs - Date.now() <= this.waitBoundMs()
 			? { kind: "wait", cooling: soonest }
 			: { kind: "blocked", cooling: soonest };
@@ -283,6 +284,8 @@ export class ModelRouter {
 			passOver(found.cause ? `${found.route} cools (${found.cause})` : `${found.route} cools`);
 			return true;
 		};
+		// The candidates passed over for their key alone (`none` names them).
+		const keyless: T[] = [];
 		// The candidate's key, read under the run's signal: its answer, `undefined` to pass it over, or aborted.
 		const serve = async (candidate: T): Promise<RouteAnswer<T> | undefined> => {
 			if (request.key === false) {
@@ -303,6 +306,7 @@ export class ModelRouter {
 			if (cooling(candidate)) return undefined;
 			if (!apiKey) {
 				passOver(`no credential for ${candidate.model.provider}`);
+				keyless.push(candidate);
 				return undefined;
 			}
 			return { kind: "model", candidate, apiKey, passedOver };
@@ -331,7 +335,7 @@ export class ModelRouter {
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
-		return this.#waitOrBlock(soonest);
+		return this.#waitOrBlock(soonest, keyless);
 	}
 
 	/**
