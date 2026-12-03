@@ -54,3 +54,8 @@ deepseek-v4-pro(10m), mini] ceiling low -> mini, after 11m still mini, never dee
 R4.12 Fast fails, Standard +200 extended to +400 by timer -> Standard at >= +400; person setModel(mini) during wait -> no
 Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another session), mini] -> opus cooldown unchanged.
 - Branch head at stop: 56128b9631831da179cd620df1398dbedbc89e61 (pushed).
+- Turn 2: head 6de32dbb (v6 84691513 merged): rowsv6-head-3 21 pass 10 fail (R3.1/3.2 extension record ineffective -> now
+  reports what it recorded; R3.3/3.4/3.5/3.8/3.9 + open item 3 side stream = source gaps); ctl ba438879 23776dc2
+  rowsv6-ctl-ba43-2: 1 pass (row i) 16 fail; ctl 7f9a840a 34c2e435 rowsv6-ctl-7f9a-2: all 14 round-3 tests fail, row (i) passes.
+- 73e1b97b: + round4 + round5 files. Controls d7d62f1e = 3b610a6f, 756d44ac = 95bb82e1 (pushed). Jobs rowsv6-head-4 (--check),
+  rowsv6-ctl-d7d6-1 (old natives), rowsv6-ctl-756d-1.

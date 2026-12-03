@@ -42,3 +42,32 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
 - alias-restore: rewritten without initialRetryFallback (requested PRIMARY, serves FALLBACK while cooling, returns).
 - sdk-model-selection: ~35 startup-walk tests rewritten to requestedModel + first run's route (promptOutcome helper);
   refresh-adds-absent-model x4 -> one "keeps a subagent on the chain entry it requested..."; revive x2 -> one (credentials row).
+
+## State at c0130650 (pushed legion/LINUX-2309-v6-tests; merged v6 84691513)
+- Jobs: testsv6-base-{s1,s2,x} (db78ab48 baseline), testsv6-base-cyber/cyber-2/r1 (hung in cyber file, deleted),
+  testsv6-r2 at 5d52b623 (--check): 510 pass / 107 fail, check:types 2 errors in subagent-revive-startup-fallback (fixed since),
+  testsv6-cyber-3 at 0728ef32: 36 pass / 3 fail (key error text, fixed in c0130650). Cyber file + infinite-retry pass there.
+- SrcV6 fixed: 1 (runner fake), 2 (keyless none), 3 (absent model = chain), 4 (saga holds walked routes), 10 (route stop
+  no queue drain: the hang). Pending at SrcV6: 5 (pass-over reason), 6 (notice after setModel), 7 (prompt re-render on return),
+  8 (usage read dedupe, counts kept), 9 (:auto entry), 11 (subagent error = route stop reason), 12 (advisor context promotion
+  writes requested).
+- Left: rerun full list at head; remaining failures in agent-session-retry-fallback (~25 unread: credit redemption,
+  refusal walks 6183/6322/6425, context-fit 7699/7962/8146, suppression 9053, saga write 9590, advisor hop 3700),
+  usage-walk (26; rewrite pins/model_change/levels), sdk-model-selection (13 at r2), persisted-revive (22 at r2, not the
+  runner fake; unread), aside-trigger-turn (3), advisor-auto-thinking (2, after 9), advisor-fallback-alias-cooldown (1),
+  retry-cap OpenCode Go (1), prewalk /new (1), wire-retry-requests (2), subagent-revive-behaviour (1), sdk-late-usage (1),
+  packages/agent tests (all passed at baseline).
+
+## Continuation (Router2309: go on)
+- c0130650 full list: h1-a 742/63 fail, h1-b 759/39 fail/7 skip, h1-c running. sdk-1 at a6041bc3: 164/29.
+- a6041bc3: sdk helper mocks the retry clock once per test; key text "No API key found for runtime-provider";
+  persisted-revive asserts carry result.error (found: fake registry lacks selectorSuppression).
+- fece1512: persisted-revive fakes add selectorSuppression; wire-retry + revive-behaviour reset cooldowns between cases;
+  closure script ends mine's hold by its clock; usage-walk first three tests rewritten (model_change records only
+  requested; returns to primary after cooldown; next fallback at requested effort); prewalk on-fallback effort = requested;
+  sdk-late-usage switches via session.setModel. Job testsv6-h2-fix running.
+- Findings 13-20 sent to SrcV6 (no-reasoning route keeps effort; pooled reject; auth fallback w/o role; held subagent served
+  on parent; absent+empty chain not refused; depleted fallback served; revived old-transcript level (question);
+  prompt no longer rejects No API key (aside)).
+- Remaining usage-walk failures (22) mostly old walk specifics (check before a model call, credit targets, long usage
+  limit provider exclusion); need SrcV6's 5/8 first, then per-test reading.
