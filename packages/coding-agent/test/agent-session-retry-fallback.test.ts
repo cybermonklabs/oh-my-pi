@@ -2760,7 +2760,7 @@ describe("AgentSession retry fallback", () => {
 
 		// The run's route hook reads the usage once more before the pre-call checks.
 		expect(usageHealth).toHaveBeenCalledTimes(3);
-		expect(usageChecks).toEqual([primaryModel.id, setupTarget.id]);
+		expect(usageChecks).toEqual([primaryModel.id, setupTarget.id, setupTarget.id]);
 		expect(requestedModels).toEqual([]);
 	});
 
@@ -8539,13 +8539,8 @@ describe("AgentSession retry fallback", () => {
 		await session.waitForIdle();
 
 		// The incompatible fallback is never read. The compatible one is read by the run's route hook and by the
-		// checks before its calls.
-		expect(usageChecks).toEqual([
-			primaryModel.id,
-			compatibleFallback.id,
-			compatibleFallback.id,
-			compatibleFallback.id,
-		]);
+		// check before its call.
+		expect(usageChecks).toEqual([primaryModel.id, compatibleFallback.id, compatibleFallback.id]);
 		expect(requestedModels).toEqual([`${compatibleFallback.provider}/${compatibleFallback.id}`]);
 		expect(session.model?.id).toBe(compatibleFallback.id);
 	});
