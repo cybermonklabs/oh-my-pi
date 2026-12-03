@@ -4781,7 +4781,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settingsApproval: toolSession.settingsApproval === true,
 				outReplies: outRepliesActive(settings, tuiTranscript),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
-				model: getActiveModelString(),
+				// The prompt names the model serving its requests (the route), not the requested model a child inherits.
+				model: agent?.state.model
+					? formatModelString(agent.state.model)
+					: model
+						? formatModelString(model)
+						: undefined,
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(renderSettings),
 				personality: agentKind === "sub" ? "none" : cfgPersonality.get(renderSettings),
 				subagent: agentKind === "sub",
