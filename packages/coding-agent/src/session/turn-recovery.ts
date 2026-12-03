@@ -399,6 +399,8 @@ export interface TurnRecoveryHost {
 	thinkingLevelCeiling(): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
+	/** Whether a person can be asked to confirm reserve spending before a model call (`retry.usageReservePolicy: confirm`). */
+	hasUsageFallbackConfirmer?(): boolean;
 	/** The session tree's cyber-policy closure: fallback searches pass over the routes it closes. */
 	cyberPolicyClosure?(): CyberPolicyClosureApi;
 	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
@@ -2638,6 +2640,9 @@ export class TurnRecovery {
 			candidates,
 			ceiling: this.#host.thinkingLevelCeiling(),
 			excludes: candidate => turnExcludes(candidate.model) || unfit(candidate.model),
+			// The usage check of a candidate: a spent plan passes over until its reset time; a plan at its reserve,
+			// or held by a short account-policy block, serves only when no candidate after it can (`"reserve"`),
+			// unless a person confirms reserve spending before the call.
 			admits: usageAware
 				? async (candidate, signal) => {
 						const health = await this.#readCandidateUsage(
@@ -2645,13 +2650,20 @@ export class TurnRecovery {
 							() => signal?.aborted === true,
 							signal,
 						);
-						if (health === "stale" || health === undefined || !isUsageSpent(health)) return true;
-						// A spent read whose every account has passed its reset time is spent no more.
-						const now = Date.now();
-						return health.accounts.every(
-							account =>
-								account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
-						);
+						if (health === "stale" || health === undefined) return true;
+						if (isUsageSpent(health)) {
+							const now = Date.now();
+							return health.accounts.every(
+								account =>
+									account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
+							);
+						}
+						if (health.state === "depleted") return "reserve";
+						if (health.state !== "reserve") return true;
+						const confirms =
+							cfgRetryUsageReservePolicy.get(this.#host.settings) === "confirm" &&
+							this.#host.hasUsageFallbackConfirmer?.() === true;
+						return confirms ? true : "reserve";
 					}
 				: undefined,
 		};
@@ -3210,7 +3222,7 @@ export class TurnRecovery {
 			model.provider === failed.provider &&
 			creditTargets.includes(model.id) &&
 			Date.now() < creditHandle.expiresAt;
-		const refusalKeepsCredit =
+		const refusalCreditLive =
 			options.refusalWalk &&
 			creditHandle !== undefined &&
 			creditTargets.length > 0 &&
@@ -3220,32 +3232,45 @@ export class TurnRecovery {
 			latestAssistant !== undefined &&
 			serving.provider === latestAssistant.provider &&
 			serving.id === latestAssistant.model;
-		// Anthropic signatures and redacted blocks are model-bound: while another attempt on the model that
-		// signed them follows, or a refusal credit keeps them, a same-provider model switch satisfies neither.
-		const held = (model: Model): boolean =>
-			(signerRetryRemains || refusalKeepsCredit) &&
-			!canRedeem(model) &&
-			model.api === "anthropic-messages" &&
-			latestAssistant?.api === "anthropic-messages" &&
-			latestAssistant.provider === model.provider &&
-			latestAssistant.model !== model.id &&
-			latestAssistant.content.some(
-				block =>
-					(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
-					block.type === "redactedThinking",
-			);
 		const controller = new AbortController();
 		this.#retryAbortController?.abort();
 		this.#retryAbortController = controller;
+		const otherwiseExcluded = (candidate: RouteCandidate): boolean =>
+			formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
+		let held: (model: Model) => boolean = () => false;
 		let answer: RouteAnswer<RouteCandidate>;
 		try {
+			// A refusal credit keeps the refused reply's signed thinking only while one of its targets can serve
+			// (not spent, keyed, within the cap, holding the context): with every target passed over, the credit
+			// counts as absent and holds no same-provider model back.
+			const refusalKeepsCredit =
+				refusalCreditLive &&
+				(
+					await this.#host.modelRouter().choose({
+						...request,
+						candidates,
+						excludes: candidate => !canRedeem(candidate.model) || otherwiseExcluded(candidate),
+						signal: controller.signal,
+					})
+				).kind === "model";
+			// Anthropic signatures and redacted blocks are model-bound: while another attempt on the model that
+			// signed them follows, or a refusal credit keeps them, a same-provider model switch satisfies neither.
+			held = model =>
+				(signerRetryRemains || refusalKeepsCredit) &&
+				!canRedeem(model) &&
+				model.api === "anthropic-messages" &&
+				latestAssistant?.api === "anthropic-messages" &&
+				latestAssistant.provider === model.provider &&
+				latestAssistant.model !== model.id &&
+				latestAssistant.content.some(
+					block =>
+						(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+						block.type === "redactedThinking",
+				);
 			answer = await this.#host.modelRouter().choose({
 				...request,
 				candidates,
-				excludes: candidate =>
-					formatModelStringWithRouting(candidate.model) === failedRoute ||
-					held(candidate.model) ||
-					request.excludes?.(candidate) === true,
+				excludes: candidate => otherwiseExcluded(candidate) || held(candidate.model),
 				signal: controller.signal,
 			});
 		} finally {
