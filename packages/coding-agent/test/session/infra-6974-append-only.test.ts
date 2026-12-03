@@ -405,6 +405,8 @@ function normalizeBody(body: WireRequest, { dir, session }: SessionFixture): str
 
 async function expectControlSnapshot(controls: RecordedRequest[], fixture: SessionFixture): Promise<void> {
 	const bodies = controls.map(request => normalizeBody(request.body, fixture));
+	for (const body of bodies)
+		console.log(`CONTROL-BODY ${new Bun.CryptoHasher("sha256").update(body).digest("hex")} ${body}`);
 	const digests = controls.map(({ body }, index) => {
 		const json = bodies[index]!;
 		return {
