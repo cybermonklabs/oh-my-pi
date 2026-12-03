@@ -10096,6 +10096,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * restored transcript prompt (see {@link SessionTools.refreshBaseSystemPrompt}).
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
+		if (process.env.OMP_DIAG) ((globalThis as any).__diag ??= []).push(`session.refresh ${new Error().stack?.split("\n").slice(2, 10).join(" | ")}`);
 		return this.#tools.refreshBaseSystemPrompt(commitIf, options);
 	}
 

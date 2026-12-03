@@ -5839,6 +5839,7 @@ export class SessionTools {
 	 * startup `resources_discover` adds, {@link #prepareBaseSystemPrompt}).
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
+		if (process.env.OMP_DIAG) ((globalThis as any).__diag ??= []).push(`refresh ${this.#host.model()?.id} ${JSON.stringify(Object.keys(options ?? {}))} ${new Error().stack?.split("\n").slice(2, 10).join(" | ")}`);
 		return this.runToolRegistryMutation(async () => {
 			const settingsChange = options?.settingsChange;
 			if (settingsChange && this.#holdsSettings && !this.#heldSettingsRebuild && this.#keptRestoredPrompt()) {
