@@ -32,7 +32,12 @@ packages/coding-agent/test/model-route-rows-round6-<slice>.test.ts)
   abort-race setup-window steers, queue shorthand hold), CHANGELOG lines.
 - Controls (final rows): -v6-ctl-ba438879 3fe157426f, -v6-ctl-7f9a840a 1c927bc01d (old natives), -v6-ctl-d7d62f1e 0fb280230a
   (old natives), -v6-ctl-756d44ac d584d28ebd, -v6-ctl-9aa51ddd da330e8a7e (new). Old ones were 24b92c1a, 3921fbb5, a2f3ffa4, f93e59e6.
-- Running: r6ctl-<base> (five controls, all row files), r6sq-rows, r6sq-list-00..03 (list-03 with --check) at c89c7e7b.
+- Done 20:05Z: controls r6ctl-ba438879 4/107 (rpjjw), -7f9a840a 15/96 (nqclc), -d7d62f1e 18/93 (m29g9), -756d44ac 32/79 (f824h),
+  -9aa51ddd 70/41 (bt7bn); full run at c89c7e7b: r6sq-rows 111/0 (rgb7d), list 242 files 3,330 pass 0 fail 96 skip, check:types 0
+  (wlg47, qx4zm, 2s78f, 2xhd6). Reply posted: dispatch://LINUX-2309/comment/6404bbc4-1d54-4532-b804-86f2c4b4216f (notes/round6-reply.md).
+- Open: security/coordinator.test.ts 'ends only the agents the scan spawned' fails at 9aa51ddd and head, passes at ba438879
+  (reviewer subagent spawned, never registered under the scan; diag branch -v6-wip-diag b738909f); rpc-client.start timing;
+  r6sq-rest-11 not reported at post time.
 - Evidence per finding: notes/round6-results.md; findings table: notes/round6-findings.md.
 
 ### Writers of a session's requested model and of a live agent's model (the serving route)
