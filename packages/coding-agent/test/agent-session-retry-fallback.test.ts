@@ -35,6 +35,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -52,6 +53,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { gatewaySessionOptions } from "./helpers/anthropic-gateway";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { servedByCredential } from "./helpers/served-by-credential";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -2938,6 +2940,123 @@ describe("AgentSession retry fallback", () => {
 			}
 		},
 	);
+
+	it("restores the previous model after withdrawing an SDK-fitted queue-only fallback", async () => {
+		const catalogSettings = Settings.isolated({ extendedContext: false });
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: catalogSettings });
+		const primary = modelRegistry.find("openai", "gpt-4o-mini");
+		const fallback = modelRegistry.find("openai", "gpt-5.6-terra");
+		if (!primary || !fallback) throw new Error("Expected bundled test models");
+		expect(fallback.contextWindow).toBe(272_000);
+		const settings = Settings.isolated({
+			extendedContext: true,
+			"compaction.enabled": false,
+			"retry.usageAwareFallback": true,
+			"retry.usageReservePolicy": "auto",
+			"retry.fallbackChains": { default: [`${formatModelString(fallback)}:high`] },
+		});
+		settings.setModelRole("default", formatModelString(primary));
+		let depleted = false;
+		vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) =>
+			depleted && options.modelId === primary.id
+				? { state: "depleted", accounts: [] }
+				: { state: "healthy", accounts: [] },
+		);
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<MockResponse>();
+		const resolvingCredential = Promise.withResolvers<AbortSignal | undefined>();
+		const releaseCredential = Promise.withResolvers<string>();
+		const mock = createMockModel({
+			responses: [
+				() => {
+					firstStarted.resolve();
+					return releaseFirst.promise;
+				},
+				{ content: ["next question answered"] },
+			],
+		});
+		const { session: current } = await createAgentSession({
+			...gatewaySessionOptions(tempDir),
+			modelRegistry,
+			settings,
+			model: primary,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			contextFiles: [],
+			skills: [],
+			toolNames: ["read"],
+			getApiKey: model =>
+				model.id === fallback.id
+					? ({ signal }) => {
+							resolvingCredential.resolve(signal);
+							return releaseCredential.promise;
+						}
+					: "test-key",
+		});
+		session = current;
+		const priorModel = current.model;
+		if (!priorModel) throw new Error("Expected an initial model");
+		const requests: Model[] = [];
+		current.agent.streamFn = (model, context, options) => {
+			requests.push(model);
+			return mock.stream(model, context, options);
+		};
+		const fallbackEvents: AgentSessionEvent[] = [];
+		current.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+		const selectionEntries = () =>
+			current.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+		const before = selectionEntries();
+		const tag = "bridge-msg-fitted-fallback";
+		const text = "Answer the queued question";
+		const running = current.prompt("Start on the primary");
+		try {
+			await withTimeout(firstStarted.promise, 2_000, "the primary request did not start");
+			depleted = true;
+			expect(await sendSessionUserInput(current, text, { tag, deliverAs: "followUp" })).toEqual({
+				handled: "prompt",
+			});
+			releaseFirst.resolve({ content: ["primary answered"] });
+			const credentialSignal = await withTimeout(
+				resolvingCredential.promise,
+				2_000,
+				"the fitted fallback request did not reach credentials",
+			);
+			expect(current.model).toMatchObject({ id: fallback.id, contextWindow: 1_050_000 });
+			expect(selectionEntries()).toEqual(before);
+			expect(fallbackEvents).toEqual([]);
+			expect(requests).toEqual([priorModel]);
+
+			expect(current.withdrawQueued([tag], { forInterrupt: true }).withdrawn).toEqual([
+				expect.objectContaining({ tag, state: "dequeued" }),
+			]);
+			const aborting = current.abort({ reason: USER_INTERRUPT_LABEL });
+			depleted = false;
+			releaseCredential.resolve("test-key");
+			await aborting;
+			await running;
+			await current.waitForIdle();
+
+			expect(credentialSignal?.aborted).toBe(true);
+			expect(current.model).toMatchObject({ id: primary.id, contextWindow: priorModel.contextWindow });
+			expect(current.model).toBe(priorModel);
+			expect(selectionEntries()).toEqual(before);
+			expect(fallbackEvents).toEqual([]);
+			expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(tag);
+			expect(requests).toEqual([priorModel]);
+
+			await current.prompt("Answer a new question on the restored model");
+			expect(requests).toEqual([priorModel, priorModel]);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).not.toContain(text);
+		} finally {
+			releaseFirst.resolve({ content: ["primary answered"] });
+			releaseCredential.resolve("test-key");
+			if (current.isStreaming) await current.abort({ reason: USER_INTERRUPT_LABEL });
+			await running;
+		}
+	});
 
 	it.each(["compaction-queued-message", "auto-continue-queued-message", "frame-rescue-queued-message"] as const)(
 		"cancels a usage fallback owned only by %s",

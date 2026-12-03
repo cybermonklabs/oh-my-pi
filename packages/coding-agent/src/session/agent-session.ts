@@ -9522,20 +9522,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#inheritedProviderPromptCacheKey
 				: undefined;
 		return this.#tools.trackModelSwitch(async () => {
-			const revision = this.#selectModelWithProviderSessionReset(candidate);
+			let selectedModel: Model | undefined;
+			const revision = this.#selectModelWithProviderSessionReset(candidate, model => {
+				selectedModel = model;
+			});
+			if (!selectedModel) return false;
 			const ownsSelection = () =>
 				this.#modelSelectionRevision === revision &&
 				this.#sessionGeneration === generation &&
-				this.model === candidate;
+				this.model === selectedModel;
 			const isCurrent = () => ownsSelection() && !queue.signal.aborted;
 			const restore = async () => {
 				if (!ownsSelection()) return;
-				if (this.#usagePreflightReadyModel === candidate) this.#usagePreflightReadyForNextModelCall = false;
+				if (this.#usagePreflightReadyModel === selectedModel) this.#usagePreflightReadyForNextModelCall = false;
 				const abandonedEditMode = this.#tools.resolveActiveEditMode();
-				const restoredRevision = this.#selectModelWithProviderSessionReset(previous);
+				let restoredModel: Model | undefined;
+				const restoredRevision = this.#selectModelWithProviderSessionReset(previous, model => {
+					restoredModel = model;
+				});
 				const stillRestoring = () =>
-					this.#modelSelectionRevision === restoredRevision && this.#sessionGeneration === generation;
-				if (stillRestoring()) await this.#reconcileModelDependentState(previous, stillRestoring, true);
+					this.#modelSelectionRevision === restoredRevision &&
+					this.#sessionGeneration === generation &&
+					this.model === restoredModel;
+				if (!restoredModel || !stillRestoring()) return;
+				await this.#reconcileModelDependentState(restoredModel, stillRestoring, true);
 				if (stillRestoring() && this.#tools.baseSystemPrompt !== previousPrompt) {
 					await this.#tools.syncAfterModelChange(abandonedEditMode, {
 						retryFallback: true,
@@ -9554,7 +9564,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			try {
 				if (!isCurrent()) return false;
-				await this.#reconcileModelDependentState(candidate, isCurrent, true);
+				await this.#reconcileModelDependentState(selectedModel, isCurrent, true);
 				if (signal.aborted || !isCurrent()) return false;
 				await this.#tools.syncAfterModelChange(previousEditMode, {
 					retryFallback: true,
@@ -17427,7 +17437,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Publish model identity synchronously; rebuild its view before the next request. */
-	#selectModelWithProviderSessionReset(model: Model, onModelSelected?: () => void): number {
+	#selectModelWithProviderSessionReset(model: Model, onModelSelected?: (model: Model | undefined) => void): number {
 		const currentModel = this.model;
 		const isChanging = !currentModel || !modelsAreEqual(currentModel, model);
 		if (currentModel) {
@@ -17440,7 +17450,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const revision = ++this.#modelSelectionRevision;
 		this.agent.setModel(model);
-		onModelSelected?.();
+		// Report the fitted model before synchronous subscribers can replace it.
+		onModelSelected?.(this.model);
 		// Model mutations driven through ModelControls (explicit /model, prewalk
 		// hand-offs, retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config
