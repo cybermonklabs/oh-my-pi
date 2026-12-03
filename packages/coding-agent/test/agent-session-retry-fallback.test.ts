@@ -7778,6 +7778,7 @@ describe("AgentSession retry fallback", () => {
 			"compaction.methodOrder": ["soft"],
 			"compaction.thresholdPercent": 80,
 			"compaction.thresholdTokens": -1,
+			"compaction.keepRecentTokens": 1,
 			"contextPromotion.enabled": true,
 			"retry.baseDelayMs": 5,
 			"retry.fallbackChains": {
@@ -7791,6 +7792,11 @@ describe("AgentSession retry fallback", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry,
+			// The compaction's summary request is a side request: it answers with a short summary.
+			sideStreamFn: (model, context, options) => {
+				mock.push({ content: ["Summary of the earlier conversation."] });
+				return mock.stream(model, context, options);
+			},
 		});
 		let now = Date.now();
 		vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -7816,6 +7822,8 @@ describe("AgentSession retry fallback", () => {
 		const primaryRequests = requestContexts.filter(
 			request => request.model === `${primaryModel.provider}/${primaryModel.id}`,
 		);
+		// The follow-up is answered on the requested model, after its context was compacted to fit.
+		expect(primaryRequests.length).toBeGreaterThan(1);
 		for (const request of primaryRequests.slice(1)) expect(request.size).toBeLessThan(bigText.length);
 	});
 

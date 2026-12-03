@@ -461,11 +461,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("switches to a fallback at the reserve after a spent fallback under the fail-closed reserve policy, whose check then refuses it", async () => {
-			// The step past the spent fallback takes the fallback at the reserve
-			// under every reserve policy. Under `fail-closed` the check before that
-			// model call refuses a reserve model, so no request reaches it: the
-			// retry ends on the check's error, and no assistant reply is kept.
+		it("ends the turn with no move onto a fallback at the reserve after a spent fallback under the fail-closed reserve policy", async () => {
+			// Under `fail-closed` the route choice after the primary's failure admits no candidate at its reserve:
+			// it passes over the spent fallback and the reserve one, so the retry ends with no move and no request
+			// reaches either.
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
 				[formatModelString(NEXT_FALLBACK)]: {
@@ -490,13 +489,10 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			await runTurn(run.session, "Fail on the primary");
 
 			expect(requestedModels).toEqual([formatModelString(PRIMARY)]);
-			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
+			expect(run.fallbacks).toEqual([]);
+			expect(modelOf(run.session)).toBe(formatModelString(PRIMARY));
 			expect(retryEnds).toHaveLength(1);
 			expect(retryEnds[0]?.success).toBe(false);
-			expect(retryEnds[0]?.finalError).toContain(
-				`Usage preflight blocked: reserve reached for ${formatModelString(NEXT_FALLBACK)}`,
-			);
-			expect(run.session.messages.at(-1)?.role).toBe("user");
 		});
 
 		it("switches to a fallback whose usage is unknown after a spent fallback", async () => {
