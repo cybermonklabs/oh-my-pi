@@ -710,6 +710,11 @@ export class TurnRecovery {
 	readonly #heldRoutes = new Set<string>();
 	/** Why the session last left a route: the failure the record site recorded, for the move's notice and event. */
 	#lastFailureReason: string | undefined;
+	/**
+	 * When the requested model last changed (epoch ms). A request sent before it went out on the route the run chose
+	 * for the model asked for then: its usage limit is the old provider's, not one the new requested model shares.
+	 */
+	#requestedChangedAt: number | undefined;
 	#activeFallbackCreditRedemption?: {
 		targetSelector: string;
 		handle: AnthropicFallbackCreditHandle;
@@ -2855,6 +2860,7 @@ export class TurnRecovery {
 		this.#routedFallback = undefined;
 		this.#servingChange = undefined;
 		this.#lastFailureReason = undefined;
+		this.#requestedChangedAt = Date.now();
 	}
 
 	/** Ends a retry saga whose continued run the route hook stopped before any request (`model_cooldown`). */
@@ -3611,11 +3617,18 @@ export class TurnRecovery {
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
-		const oldProviderLimitFor = (model: Model | undefined): boolean =>
+		// A usage limit belongs to the request's provider. It is stale for the session when the route now serving is
+		// another provider's, or when the requested model changed after the request went out (a person's choice during
+		// the run, which keeps the run's route) and names another provider: the next run goes there.
+		const requestedAfterRequest =
+			this.#requestedChangedAt !== undefined && this.#requestedChangedAt >= message.timestamp;
+		const limitOfOtherProvider = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
 			model !== undefined &&
 			AIError.is(id, AIError.Flag.UsageLimit) &&
 			requestProvider !== model.provider;
+		const oldProviderLimitFor = (model: Model | undefined): boolean =>
+			limitOfOtherProvider(model) || (requestedAfterRequest && limitOfOtherProvider(this.#host.requestedModel()));
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
 			options?.continueCommittedText === true ||
