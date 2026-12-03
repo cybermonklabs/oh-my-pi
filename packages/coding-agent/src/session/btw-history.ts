@@ -1,3 +1,4 @@
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -102,7 +103,7 @@ async function readTitle(filePath: string): Promise<string | undefined> {
 }
 
 function historyDirectory(artifactsDir: string, scope: string | undefined): string {
-	const root = path.join(artifactsDir, "btw-history");
+	const root = path.join(artifactsDir, BTW_HISTORY_DIR);
 	if (scope === undefined) return root;
 	// Session ids come from session headers; never let one escape the history root.
 	const segment = /^[\w-]+$/.test(scope) ? scope : new Bun.CryptoHasher("sha256").update(scope).digest("hex");

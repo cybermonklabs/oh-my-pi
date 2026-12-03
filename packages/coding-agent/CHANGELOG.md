@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- A subagent named `local`, in any letter case, now gets a numbered id such as `local-2`, so it no longer takes the session's `local://` folder
+- Subagent ids no longer take a folder the session keeps (`local`, `btw-history`, `annotation-drafts`, `url-search`, in any letter case) and no longer differ from another id only in letter case; such a request gets a numbered id such as `local-2`
 
 ## [18.18.6] - 2026-11-09
 
