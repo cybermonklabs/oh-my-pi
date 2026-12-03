@@ -1843,14 +1843,13 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(refusal?.stopDetails?.type).toBe("refusal");
 		});
 
-		it("leaves the fallback in use unpinned when the step past a spent target finds only Fable, which refused, so the primary is restored when its cooldown ends", async () => {
-			// An account-policy denial on the primary switches to Fable, unpinned.
-			// Fable then refuses with a live credit, and the walk reaches the spent
-			// target, whose own chain names only Fable. Fable refused in the turn, so
-			// the step past the target passes over it: the turn ends on the refusal
-			// with no switch and no pin. `cooldown-expiry` restores an unpinned
-			// fallback's primary once its cooldown ends; the primary fails again, and
-			// the walk goes back to Fable.
+		it("serves on Fable while the primary cools after a refusal finds no other route, and returns to the primary once its cooldown ends", async () => {
+			// An account-policy denial on the primary cools it for 5 minutes, and Fable serves. Fable then refuses
+			// with a live credit, and the route after the refusal finds the spent target, whose own chain names only
+			// Fable, which refused in the turn. The only other route is the cooling primary, whose cooldown runs past
+			// `retry.maxDelayMs`, so the turn ends without a wait and with no move (a run waits for a cooling route
+			// only within that bound, and this test's clock stands still). No route is pinned: once the primary's
+			// cooldown ends, the next run goes to the requested model again; it fails again, and Fable answers.
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 			stubUsageReads({ [formatModelString(CREDIT_TARGET)]: depletedRead("usage") });
@@ -1879,6 +1878,7 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			const run = startSession(
 				agent,
 				walkSettings(PRIMARY, {
+					"retry.maxDelayMs": 1_000,
 					"retry.fallbackChains": {
 						default: [formatModelString(FABLE), formatModelString(CREDIT_TARGET)],
 						[formatModelString(CREDIT_TARGET)]: [formatModelString(FABLE)],
