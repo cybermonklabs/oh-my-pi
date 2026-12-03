@@ -68,3 +68,16 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
   usage-spent entries (retry.usageAwareFallback, health spy) like the old round-3 rows; advisor rows R3.5/R4.10 timed out at 5 s
   -> 30 s. ctl-756d-2: R5.15 and R5.17 pass at 756d44ac (do not reproduce in this harness; listed in report).
   New ctl d7d62f1e 6ba7ea48; Jobs rowsv6-ctl-d7d6-3, rowsv6-head-6 (--check).
+- head-6 (04c3baac): 61 pass 11 fail, row files type-clean (check:types fails only on TestsV6's files). ctl-d7d6-3 (6ba7ea48):
+  every round-4 row fails, row (i) passes. Head fails (all source gaps, sent to SrcV6): open item 3 side stream; R3.1/R3.2
+  ctx.models.current() undefined in agent_end; R3.8 message not in agent messages; R4.1 resolvedModelIsFallback; R4.4 x2
+  @cerebras lost; R4.8 usage record outlives the account reset; R3.5/R4.10 advisor batch unbounded (13 / 25 requests).
+- Merged v6 3193f8df; pushed. Next: rerun head when SrcV6 lands the rest; then tell SrcV6 the green SHA.
+- Turn 3: 9c0ec5d4: R5.15 now sets task.namedModelFallback on + retry.fallbackChains {"mock/route-a": []} (review's path:
+  model-resolver 1949, executor 4725-4732, subagent-session-options 717, sdk 3645-3649); R5.17 advisor chain [B:low, A bare]
+  (bare A after B's failure inherits low at 2322-2329; restore excludes current at 2283-2287). Controls 7f9a840a 3bb21299,
+  756d44ac 4a54a5f2. Jobs rowsv6-ctl-756d-3, rowsv6-ctl-7f9a-3, rowsv6-head-7 (--check).
+- ctl-756d-3 (4a54a5f2): R5.15 now fails at 756d44ac with the review's error ("retry.fallbackChains["mock/route-a"] is empty,
+  so the subagent was not started"); R5.17 still passed (B's single failure was retried on B) -> a3a49086 fails B for the whole
+  batch. ctl-7f9a-3 (3bb21299): all 14 round-3 tests fail, row (i) passes. head-7 (9c0ec5d4): 61/11, row files type-clean.
+- a3a49086 = rows + v6 1279414f. Jobs rowsv6-head-8 (--check), rowsv6-ctl-756d-4 (ctl 9b716187).
