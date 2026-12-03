@@ -397,6 +397,8 @@ export interface TurnRecoveryHost {
 	/** Whether streamed text has already been committed to the active output sink. */
 	textOutputCommitted(): boolean;
 	thinkingLevel(): ThinkingLevel | undefined;
+	/** The effort the serving route runs at: the agent's, `off` when its reasoning is off. */
+	servingThinkingLevel?: () => ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
 	/** Hard per-session effort ceiling; fallback recovery must never raise thinking above it. */
@@ -818,6 +820,10 @@ export class TurnRecovery {
 		this.#fallbackRoutedFor = this.#host.sessionManager.getSessionId();
 	}
 
+	#servingThinkingLevel(): ThinkingLevel | undefined {
+		return this.#host.servingThinkingLevel ? this.#host.servingThinkingLevel() : this.#host.thinkingLevel();
+	}
+
 	/**
 	 * Model this session's produced work is attributed to.
 	 *
@@ -837,7 +843,7 @@ export class TurnRecovery {
 		if (!model) return undefined;
 		// Polled per streaming event and per render, so the pre-first-turn window
 		// must not format a selector on every call.
-		const level = this.#host.thinkingLevel();
+		const level = this.#servingThinkingLevel();
 		const cached = this.#bootstrapCache;
 		if (cached && cached.model === model && cached.level === level && cached.routed === this.#fallbackRouted) {
 			return cached.value;
@@ -933,7 +939,7 @@ export class TurnRecovery {
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
 		const model = this.#host.model();
 		if (model) {
-			const level = this.#host.thinkingLevel();
+			const level = this.#servingThinkingLevel();
 			this.#lastServed = {
 				attribution: {
 					selector: formatRetryFallbackSelector(model, level),
@@ -955,7 +961,8 @@ export class TurnRecovery {
 			await this.#host.emitSessionEvent({
 				type: "retry_fallback_succeeded",
 				model:
-					this.#lastServed?.attribution.selector ?? formatRetryFallbackSelector(model, this.#host.thinkingLevel()),
+					this.#lastServed?.attribution.selector ??
+					formatRetryFallbackSelector(model, this.#servingThinkingLevel()),
 				role: this.#routedFallback.role,
 			});
 		}
