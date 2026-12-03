@@ -82,4 +82,16 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("__advisor-notes")).toBe("__advisor-notes");
 		expect(await mgr.allocate("@omp:other")).toBe("@omp:other");
 	});
+
+	it("reserves the session's local:// root name in any case", async () => {
+		// The id would write `<id>.jsonl` beside the local:// root `local/` and claim that folder as its own;
+		// any case, because a case-insensitive volume folds it.
+		for (const name of ["local", "Local", "LOCAL"]) {
+			expect(await new AgentOutputManager(() => null).allocate(name)).toBe(`${name}-2`);
+		}
+		// Unrelated names sharing the prefix are unaffected.
+		const mgr = new AgentOutputManager(() => null);
+		expect(await mgr.allocate("localhost")).toBe("localhost");
+		expect(await mgr.allocate("local-notes")).toBe("local-notes");
+	});
 });
