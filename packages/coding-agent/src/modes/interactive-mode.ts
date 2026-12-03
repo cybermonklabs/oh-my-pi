@@ -5794,7 +5794,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			// (same as the spawn-path ToolSession), not the settings default. This is
 			// the primary fallback in resolveAgentModelPatterns, so the `good` worker's
 			// pi/task inheritance tracks the reopened session's model.
-			getActiveModelString: () => (this.session.model ? formatModelString(this.session.model) : undefined),
+			getActiveModelString: () => {
+				const requested = this.session.requestedModel ?? this.session.model;
+				return requested ? formatModelString(requested) : undefined;
+			},
 		};
 	}
 

@@ -732,8 +732,8 @@ interface ModelCooldownEntryData {
 	route?: string;
 	untilMs: number;
 	cause?: string;
-	/** The session tree's cyber_policy hold on every OpenAI route, until `untilMs`. */
-	cyberPolicy?: true;
+	/** The session tree's hold on every OpenAI route after OpenAI's refusal, until `untilMs` (the closure names its cause). */
+	openAiHold?: true;
 }
 
 /**
@@ -5044,7 +5044,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const endsAt = this.#ownedCyberPolicyClosure?.endsAt;
 		if (endsAt === undefined || endsAt === this.#recordedCyberPolicyEnd) return;
 		this.#recordedCyberPolicyEnd = endsAt;
-		const data: ModelCooldownEntryData = { untilMs: endsAt, cause: "cyber_policy", cyberPolicy: true };
+		const data: ModelCooldownEntryData = { untilMs: endsAt, openAiHold: true };
 		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
 	}
 
@@ -5060,7 +5060,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (entry.type !== "custom" || entry.customType !== MODEL_COOLDOWN_ENTRY_TYPE) continue;
 			const data = entry.data as ModelCooldownEntryData | undefined;
 			if (!data || typeof data.untilMs !== "number" || data.untilMs <= now) continue;
-			if (data.cyberPolicy) {
+			if (data.openAiHold) {
 				if (!this.#ownedCyberPolicyClosure) continue;
 				this.#recordedCyberPolicyEnd = data.untilMs;
 				this.#ownedCyberPolicyClosure.restore(data.untilMs);

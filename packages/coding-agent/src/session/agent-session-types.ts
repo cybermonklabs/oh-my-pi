@@ -275,8 +275,6 @@ export interface AgentSessionConfig {
 	 * and context promotion is off. A hinted role (the advisor's) keeps its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
-	/** Retry chain ownership when startup selected one of its fallback entries. */
-	initialRetryFallback?: InitialRetryFallbackState;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
 	/**

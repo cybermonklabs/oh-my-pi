@@ -20,7 +20,6 @@ import type {
 	Effort,
 	Message,
 	Model,
-	ModelUsageHealth,
 	ProviderSessionState,
 	ServiceTier,
 	ServiceTierByFamily,
@@ -67,13 +66,12 @@ import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldEnableAppendOnlyContext } from "./config/append-only-context-mode";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
-import { isAuthenticated, kNoAuth, ModelRegistry, probeModelApiKey } from "./config/model-registry";
+import { ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
 	enabledProviderModels,
 	formatModelString,
 	formatModelStringWithRouting,
-	formatUnauthenticatedNamedModelsError,
 	getModelMatchPreferences,
 	type ModelMatchPreferences,
 	modelNotFoundMessage,
@@ -252,14 +250,11 @@ import {
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
-	formatRetryFallbackSelector,
 	installRetryFallbackRole,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
-	resolveUnavailableModelReplacement,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
-import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { kRequestImagePlaceholder } from "./session/session-stats";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
@@ -305,7 +300,6 @@ import {
 	AUTO_THINKING,
 	type ConfiguredThinkingLevel,
 	concreteThinkingLevel,
-	modelSupportsEffortCeiling,
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	parseThinkingLevel,
@@ -412,9 +406,6 @@ import {
 	cfgProvidersCacheWarming,
 	cfgRetryFallbackChains,
 	cfgRetryModelFallback,
-	cfgRetryUsageAwareFallback,
-	cfgRetryUsageReservePct,
-	cfgRetryUsageReservePolicy,
 	cfgSampling,
 	cfgSkillful,
 	cfgThinkingBudgets,
@@ -2432,7 +2423,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
 	let startupModelFallback: { model: string; reason: string } | undefined;
-	let initialRetryFallback: InitialRetryFallbackState | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
 	// Identify session model strings to restore in fallback order. We do an
 	// initial pass here so model-dependent setup (thinking-level resolution,
@@ -2743,9 +2733,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
 	try {
+		// The model a child inherits is the one this session asks for, not the route that serves it while that
+		// model cools: the child's own first run chooses its route.
 		const getActiveModelString = (): string | undefined => {
-			const activeModel = agent?.state.model;
-			if (activeModel) return formatModelString(activeModel);
+			const requested = session?.requestedModel ?? agent?.state.model;
+			if (requested) return formatModelString(requested);
 			if (model) return formatModelString(model);
 			return undefined;
 		};
@@ -3555,241 +3547,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			)
 				? availableModels
 				: allEnabledModels;
-			let usageFallbackTriggered = false;
-			let usageFallbackReason: { from: string; reason: string } | undefined;
-			// A task spawn opts in (`modelPatternChainFallback`): when the model it
-			// requested cannot serve, that model's own retry.fallbackChains entry
-			// decides what replaces it, as it would for a runtime failure, and an
-			// empty or exhausted chain refuses the spawn instead of letting another
-			// model answer as the one requested.
+			// A task spawn's selection keeps the level it picked for the spawn (`modelPatternChainFallback`).
 			const chainFallback = options.modelPatternChainFallback === true;
-			// A subagent held to its named models (`exclusiveRetryFallbackRole`) takes no configured chain and
-			// no parent model here: only a later entry of its own list replaces one without working
-			// credentials, and when none can, the session is refused naming them.
-			const heldToNamedModels = options.exclusiveRetryFallbackRole !== undefined;
-			const unauthenticatedNamedModels: string[] = [];
-			const replaceUnavailableSubagentModel = async (
-				requestedSelector: string,
-				requestedModel: Model | undefined,
-				cause: string,
-			) => {
-				if (!cfgRetryModelFallback.get(settings) || heldToNamedModels) return undefined;
-				const replacement = await resolveUnavailableModelReplacement(
-					{
-						chains: cfgRetryFallbackChains.get(settings),
-						getModelRole: role => settings.getModelRole(role),
-						modelLookup: modelRegistry,
-					},
-					{ selector: requestedSelector, model: requestedModel },
-					// Resolved as runtime fallback recovery resolves an entry, so a
-					// routed (`@upstream`) or fuzzy entry names the same model here.
-					selector =>
-						resolveModelOverride([selector.raw], modelRegistry, settings).model ??
-						modelRegistry.find(selector.provider, selector.id),
-					// The checks runtime fallback recovery makes before it switches to
-					// an entry: a configured credential source, the effort ceiling, then
-					// a key that resolves for this session (a keyless provider passes).
-					// A source that resolves to nothing (an expired token, a failing
-					// `!command`) would fail the first request while a later entry can
-					// serve. Keys resolve in chain order, only up to the chosen entry.
-					async (candidate, selector) => {
-						if (
-							disabledProviders.has(candidate.provider) ||
-							modelRegistry.isSelectorSuppressed(selector.raw) ||
-							!hasModelAuth(candidate) ||
-							(options.thinkingLevelCeiling !== undefined &&
-								!modelSupportsEffortCeiling(candidate, options.thinkingLevelCeiling))
-						) {
-							return false;
-						}
-						try {
-							const key = await modelRegistry.getApiKey(candidate, providerSessionId);
-							return key === kNoAuth || isAuthenticated(key);
-						} catch {
-							return false;
-						}
-					},
-				);
-				if (replacement?.kind !== "refused") return replacement;
-				const chainState =
-					replacement.tried.length === 0 ? "is empty" : `has no usable model (${replacement.tried.join(", ")})`;
-				throw new Error(
-					`Agent "${options.agentName ?? "subagent"}" requested model "${requestedSelector}", which ${cause}, and retry.fallbackChains["${replacement.chainKey}"] ${chainState}, so the subagent was not started.`,
-				);
-			};
-			/**
-			 * Why a subagent's requested model was replaced at startup. A chain
-			 * replacement names the chain (`role`), which becomes the session's
-			 * initial retry fallback; the parent-model fallback names none and arms
-			 * no retry fallback, so a runtime hop away from it restores to it as
-			 * it would for any primary.
-			 */
-			let startupReplacement: { from: string; reason: string; role?: string } | undefined;
-			const describeStartupReplacement = (
-				requestedSelector: string,
-				chainKey: string,
-				cause: string,
-			): { from: string; reason: string; role: string } => ({
-				from: requestedSelector,
-				reason: `${requestedSelector} ${cause}; retry.fallbackChains["${chainKey}"] chose the replacement`,
-				role: chainKey,
-			});
 			// Every deferred selection ends the same way: the session adopts the
-			// model's thinking level, says why a fallback replaced the request,
-			// and warms the model's connection.
-			const settleDeferredModel = (
-				selected: Model,
-				fallback: { from: string; reason: string } | undefined,
-			): void => {
+			// model's thinking level and warms the model's connection.
+			const settleDeferredModel = (selected: Model): void => {
 				adoptThinkingForModel(selected);
-				const target = formatModelSelectorValue(formatModelStringWithRouting(selected), effectiveThinkingLevel);
-				modelFallbackMessage = fallback ? `Fallback: ${fallback.from} -> ${target}\n${fallback.reason}` : undefined;
-				startupModelFallback =
-					fallback && fallback === startupReplacement && modelFallbackMessage
-						? { model: formatModelStringWithRouting(selected), reason: modelFallbackMessage }
-						: undefined;
+				modelFallbackMessage = undefined;
+				startupModelFallback = undefined;
 				prewarmUnlessPaused(selected);
 			};
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
 				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
-				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
-				let hasUsageFallbackCandidate = false;
-				for (
-					let candidateIndex = patternIndex + 1;
-					candidateIndex < expandedModelPatterns.length;
-					candidateIndex += 1
-				) {
-					const candidate = parseModelPattern(
-						expandedModelPatterns[candidateIndex].pattern,
-						resolutionModels,
-						matchPreferences,
-					);
-					if (candidate.model && hasModelAuth(candidate.model)) {
-						hasUsageFallbackCandidate = true;
-						break;
-					}
-				}
-				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
-				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
-				if (
-					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
-						usageReservePolicy === "fail-closed") &&
-					cfgRetryUsageAwareFallback.get(settings)
-				) {
-					let usageHealth: ModelUsageHealth | undefined;
-					try {
-						usageHealth = await modelRegistry.authStorage.health.model(primary.model.provider, {
-							modelId: primary.model.id,
-							baseUrl: primary.model.baseUrl,
-							reserveFraction: cfgRetryUsageReservePct.get(settings) / 100,
-						});
-					} catch (error) {
-						logger.debug("Usage-aware model preflight failed open", {
-							provider: primary.model.provider,
-							model: primary.model.id,
-							error: String(error),
-						});
-					}
-					if (usageHealth?.state === "depleted") {
-						if (usageReservePolicy === "fail-closed") {
-							throw new Error(
-								`Usage depleted for ${primary.model.provider}/${primary.model.id}; reserve policy is fail-closed.`,
-							);
-						}
-						if (modelFallbackEnabled) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
-							continue;
-						}
-					}
-					if (usageHealth?.state === "reserve") {
-						if (usageReservePolicy === "fail-closed") {
-							throw new Error(
-								`Usage reserve reached for ${primary.model.provider}/${primary.model.id}; reserve policy is fail-closed.`,
-							);
-						}
-						if (
-							modelFallbackEnabled &&
-							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
-						) {
-							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
-							continue;
-						}
-					}
-				}
-				let selectedModel = primary.model;
+				// The first pattern that names a model is the requested model. Startup passes over none for
+				// its key, usage or cooldown: the patterns after it, its configured chain and the parent's
+				// model are its candidates (`TurnRecovery.routeCandidates`), and the first run's route hook
+				// chooses among them, so startup never fails for a candidate that cannot serve.
+				if (!primary.model) continue;
 				let selectedThinkingLevel = primary.thinkingLevel;
 				let selectedExplicitThinkingLevel = primary.explicitThinkingLevel;
 				// A chain entry without its own `:level` suffix inherits the
-				// unavailable primary's configured thinking level, matching
-				// runtime fallback-chain semantics.
+				// primary's configured thinking level, matching runtime
+				// fallback-chain semantics.
 				if (retryFallback && !selectedExplicitThinkingLevel && retryFallback.originalThinkingLevel !== undefined) {
 					selectedThinkingLevel = retryFallback.originalThinkingLevel;
 					selectedExplicitThinkingLevel = true;
 				}
-				let authFallbackUsed = false;
-				// A task spawn checks its requested model's key even without a parent
-				// model to fall back to (a seance passes none), so its own chain still
-				// decides. The session id lets session-sticky OAuth accounts resolve
-				// (#5325): a false "no credentials" here now walks or refuses the chain.
-				// A pool-restricted session rejects instead of resolving nothing, and
-				// that is this model's unavailability, not a startup failure.
-				if (options.modelPatternAuthFallback || chainFallback || heldToNamedModels) {
-					const primaryKey = await probeModelApiKey(modelRegistry, primary.model, providerSessionId);
-					if (primaryKey !== kNoAuth && !isAuthenticated(primaryKey)) {
-						const cause = "has no working credentials";
-						const replacement = chainFallback
-							? await replaceUnavailableSubagentModel(pattern, primary.model, cause)
-							: undefined;
-						if (replacement) {
-							selectedModel = replacement.model;
-							selectedThinkingLevel = replacement.thinkingLevel;
-							selectedExplicitThinkingLevel = replacement.thinkingLevel !== undefined;
-							authFallbackUsed = true;
-							startupReplacement = describeStartupReplacement(pattern, replacement.chainKey, cause);
-						} else if (heldToNamedModels) {
-							const named = formatModelStringWithRouting(primary.model);
-							if (!unauthenticatedNamedModels.includes(named)) unauthenticatedNamedModels.push(named);
-							continue;
-						} else if (options.modelPatternAuthFallback) {
-							const fallback = parseModelPattern(
-								options.modelPatternAuthFallback,
-								resolutionModels,
-								matchPreferences,
-							);
-							if (fallback.model) {
-								const fallbackKey = await probeModelApiKey(modelRegistry, fallback.model, providerSessionId);
-								if (isAuthenticated(fallbackKey)) {
-									selectedModel = fallback.model;
-									selectedThinkingLevel = fallback.thinkingLevel;
-									selectedExplicitThinkingLevel = fallback.explicitThinkingLevel;
-									authFallbackUsed = true;
-									if (chainFallback) {
-										startupReplacement = {
-											from: pattern,
-											reason: `${pattern} ${cause} and ${cfgRetryModelFallback.get(settings) ? "retry.fallbackChains has no key for it" : "retry.modelFallback is off"}, so the parent session's model serves instead`,
-										};
-									}
-								}
-							}
-						}
-					}
-				}
-				if (!authFallbackUsed && options.modelPatternFallbackRole) {
+				if (options.modelPatternFallbackRole) {
 					const primarySelector = formatModelSelectorValue(
 						formatModelStringWithRouting(primary.model),
 						primary.thinkingLevel,
@@ -3814,6 +3599,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							fallbackSelectors.push(selector);
 						}
 					}
+					// The parent's model, which a task spawn names for a requested model without working
+					// credentials, is the last candidate: the router passes over a keyless model.
+					if (options.modelPatternAuthFallback && !seenSelectors.has(options.modelPatternAuthFallback)) {
+						fallbackSelectors.push(options.modelPatternAuthFallback);
+					}
 					if (fallbackSelectors.length > 0 || options.modelPatternDefaultFallbackChain?.length === 0) {
 						installRetryFallbackRole(settings, options.modelPatternFallbackRole, {
 							primary: primarySelector,
@@ -3822,77 +3612,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						modelPatternRetryFallbackRole = options.modelPatternFallbackRole;
 					}
 				}
-				model = selectedModel;
-				// Restoring the requested model reapplies the level the spawn would
-				// have started it at, as restoring a runtime fallback's primary
-				// reapplies the level it ran at; a revived session's persisted level
-				// is the fallback's, so it does not count. A primary with nothing
-				// under the effort ceiling is never restored, and has no such level.
-				const primaryHonorsCeiling =
-					options.thinkingLevelCeiling === undefined ||
-					modelSupportsEffortCeiling(primary.model, options.thinkingLevelCeiling);
-				initialRetryFallback = startupReplacement?.role
-					? {
-							role: startupReplacement.role,
-							// The resolved model, as a runtime fallback records its primary:
-							// the requested spelling (a role value without its provider, or
-							// a fuzzy one) does not parse as a retry fallback selector.
-							originalSelector: formatRetryFallbackSelector(
-								primary.model,
-								primary.explicitThinkingLevel ? concreteThinkingLevel(primary.thinkingLevel) : undefined,
-							),
-							originalThinkingLevel: primaryHonorsCeiling
-								? pickInitialThinkingLevel(
-										primary.model,
-										primary.explicitThinkingLevel ? primary.thinkingLevel : undefined,
-										{ sessionHistory: false },
-									)
-								: primary.thinkingLevel,
-						}
-					: retryFallback && usageFallbackTriggered
-						? { ...retryFallback, pinned: true }
-						: retryFallback;
+				model = primary.model;
 				if (selectedExplicitThinkingLevel) {
 					if (chainFallback) deferredSelectionThinkingLevel = selectedThinkingLevel;
 					else restoredSessionThinkingLevel = selectedThinkingLevel;
 				}
-				settleDeferredModel(selectedModel, startupReplacement ?? usageFallbackReason);
+				settleDeferredModel(primary.model);
 				break;
-			}
-			if (!model && unauthenticatedNamedModels.length > 0) {
-				throw new Error(formatUnauthenticatedNamedModelsError(unauthenticatedNamedModels));
-			}
-			if (!model && chainFallback) {
-				const requestedSelector = expandedModelPatterns[0]?.pattern ?? deferredModelPatterns[0];
-				// Every pattern either matched no model or, under usage-aware
-				// fallback, had no usage left.
-				const cause = usageFallbackTriggered ? "has run out of usage" : "matches no available model";
-				const replacement = await replaceUnavailableSubagentModel(requestedSelector, undefined, cause);
-				if (replacement) {
-					const chainReplacement = describeStartupReplacement(requestedSelector, replacement.chainKey, cause);
-					startupReplacement = chainReplacement;
-					model = replacement.model;
-					// No model to pick the spawn's level on yet: restoration picks it
-					// on the model it finds, with a fresh spawn's startup precedence,
-					// as the known-primary branch above does at startup.
-					initialRetryFallback = {
-						role: chainReplacement.role,
-						originalSelector: requestedSelector,
-						originalThinkingLevel: replacement.requestedThinkingLevel,
-						resolveOriginalThinkingLevel: primary =>
-							pickInitialThinkingLevel(primary, replacement.requestedThinkingLevel, { sessionHistory: false }),
-					};
-					if (replacement.thinkingLevel !== undefined) {
-						deferredSelectionThinkingLevel = replacement.thinkingLevel;
-					}
-					settleDeferredModel(replacement.model, startupReplacement);
-				}
-			}
-			if (startupReplacement) {
-				logger.warn("Subagent requested model replaced at startup", {
-					agent: options.agentName,
-					reason: modelFallbackMessage,
-				});
 			}
 			if (!model) {
 				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels);
@@ -3998,7 +3724,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					if (!resolved.model || !hasModelAuth(resolved.model)) continue;
 					model = resolved.model;
-					initialRetryFallback = retryFallback;
 					modelFallbackMessage = undefined;
 					if (resolved.explicitThinkingLevel) {
 						restoredSessionThinkingLevel = resolved.thinkingLevel;
@@ -5616,12 +5341,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		} else {
 			// Save initial model, thinking level, and service tier for new sessions so they can be restored on resume.
 			if (model) {
-				// A model startup chose in place of the requested one is a fallback,
-				// recorded as such so transcript readers never take it for the request.
-				recordInitialModelChange(
-					`${model.provider}/${model.id}`,
-					initialRetryFallback !== undefined || startupModelFallback !== undefined,
-				);
+				// The model startup chose is the requested model: `model_change` entries record only the requested
+				// model (each reply records the route that answered it).
+				recordInitialModelChange(`${model.provider}/${model.id}`, false);
 			}
 			if (!autoThinking) {
 				// Do not write the `auto` selector before the first turn resolves; auto
@@ -5744,7 +5466,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			disableModelFallback: options.disableModelFallback,
 			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
-			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
 			suppressAutoPrewalk: options.suppressAutoPrewalk,
