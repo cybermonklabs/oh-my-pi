@@ -2647,6 +2647,10 @@ export class TurnRecovery {
 			anotherFits ??= candidates.some(
 				candidate =>
 					!turnExcludes(candidate.model) &&
+					// The route the failure came from serves no retry the record site walks away from.
+					(failed === undefined ||
+						candidate.model.provider !== failed.provider ||
+						candidate.model.id !== failed.model) &&
 					router.cooldown(candidate.model, candidate.spelling) === undefined &&
 					fits(candidate.model),
 			);
