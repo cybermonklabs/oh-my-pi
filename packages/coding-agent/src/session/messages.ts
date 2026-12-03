@@ -79,6 +79,25 @@ export {
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { titleTextFromSkillPrompt } from "@oh-my-pi/pi-tui/chat/skill-title-input";
 
+// Request transforms copy this opaque key with the message. It does not
+// identify another input with the same tag, and is not serialized.
+const inputThinkingKey = Symbol("inputThinkingKey");
+type InputThinkingOwner = { [inputThinkingKey]?: object };
+
+export function inputThinkingOwner(message: AgentMessage | Message): object | undefined {
+	return (message as InputThinkingOwner)[inputThinkingKey];
+}
+
+export function ensureInputThinkingOwner(message: AgentMessage): object {
+	const input = message as AgentMessage & InputThinkingOwner;
+	if (!input[inputThinkingKey]) {
+		input[inputThinkingKey] = {};
+		// An earlier context preview may have cached an unmarked conversion or steer wrapper.
+		if (convertCache.has(message) || steeringWrapperCache.has(message)) invalidateMessageCache(message);
+	}
+	return input[inputThinkingKey];
+}
+
 /**
  * Logs provider-error turns so their actual cause is available outside the
  * session transcript. No-op for non-error stop reasons.
@@ -1269,14 +1288,15 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 				return converted ? [converted] : [];
 			}
 			if (isUserInvokedSkillPrompt(m)) {
-				return [
-					{
-						role: "user",
-						content: customMessageContentToLlmContent(m.content),
-						attribution: "user",
-						timestamp: m.timestamp,
-					},
-				];
+				const converted: UserMessage & InputThinkingOwner = {
+					role: "user",
+					content: customMessageContentToLlmContent(m.content),
+					attribution: "user",
+					timestamp: m.timestamp,
+				};
+				const owner = inputThinkingOwner(m);
+				if (owner) converted[inputThinkingKey] = owner;
+				return [converted];
 			}
 			const split = convertImageBearingCustomMessage(m);
 			if (split) return split;

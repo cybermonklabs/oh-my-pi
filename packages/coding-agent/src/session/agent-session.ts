@@ -477,8 +477,10 @@ import {
 	dedupeEphemeralReply,
 	demoteInterruptedThinking,
 	didSessionMessagesChange,
+	ensureInputThinkingOwner,
 	type FileMentionMessage,
 	type HookMessage,
+	inputThinkingOwner,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
 	isEmptyErrorTurn,
@@ -499,7 +501,6 @@ import {
 } from "./messages";
 import {
 	type InputThinkingCandidate,
-	type InputThinkingChange,
 	ModelControls,
 	type ModelControlsHost,
 	takesPerMessageEffort,
@@ -1238,7 +1239,6 @@ type TaggedInputEffects = {
 	noteUserTurn?: boolean;
 	/** A later interrupt supersedes this input's permission to wake the session. */
 	resumeAtInterrupt?: number;
-	thinking?: InputThinkingCandidate;
 };
 
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
@@ -1622,6 +1622,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
 	readonly #taggedInputEffects = new WeakMap<AgentMessage, TaggedInputEffects>();
+	// Effort stays pending after the other tagged effects commit to the transcript.
+	#pendingInputThinking: WeakMap<object, InputThinkingCandidate> | undefined;
 	readonly #todo: TodoTracker;
 	readonly #modelMentions: ModelMentionRegistry;
 	readonly #pendingModelMentions = new WeakMap<QueuedInputAdmission | AgentMessage, Set<ModelMention>>();
@@ -3792,7 +3794,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.agent.prepareInputMessages = this.#prepareInputMessages;
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
-		this.agent.prepareInputThinking = this.#prepareInputThinking;
+		this.agent.commitInputThinking = this.#commitInputThinking;
 		this.agent.withInputToolChoice = this.#withTaggedInputToolChoice;
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.getXdevToolEntries = config.getXdevToolEntries ?? (() => []);
@@ -8861,8 +8863,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
 			this.agent.onInputMessagesEmitted = undefined;
 		}
-		if (this.agent.prepareInputThinking === this.#prepareInputThinking) {
-			this.agent.prepareInputThinking = undefined;
+		if (this.agent.commitInputThinking === this.#commitInputThinking) {
+			this.agent.commitInputThinking = undefined;
 		}
 		if (this.agent.withInputToolChoice === this.#withTaggedInputToolChoice) {
 			this.agent.withInputToolChoice = undefined;
@@ -11846,12 +11848,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const relaxed = this.#models.applyChillax(promptText);
 				if (taggedText && !relaxed) {
 					for (const [message, text] of taggedText) {
-						const effects = this.#taggedInputEffects.get(message);
-						if (effects?.thinking) continue;
-						this.#models.applyChillax(text, thinking => {
-							if (effects) effects.thinking = thinking;
-							else this.#taggedInputEffects.set(message, { thinking });
-						});
+						const owner = inputThinkingOwner(message);
+						const previous = owner && this.#pendingInputThinking?.get(owner);
+						if (owner && !previous) continue; // This exact input's candidate was already settled.
+						this.#models.applyChillax(text, thinking => this.#stageInputThinking(message, thinking), previous);
 					}
 				}
 				return prepared;
@@ -12354,9 +12354,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
 			// `chillax` settles the turn's effort itself, so classification is skipped.
 			const stageThinking = inputEffects
-				? (thinking: InputThinkingCandidate) => {
-						inputEffects.thinking = thinking;
-					}
+				? (thinking: InputThinkingCandidate) => this.#stageInputThinking(message, thinking)
 				: undefined;
 			const relaxed = isUserTurn && this.#models.applyChillax(expandedText, stageThinking);
 			if (this.isAutoThinking && isUserTurn && !relaxed) {
@@ -12547,7 +12545,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				this.#pendingNextTurnMessages = [...reservedNextTurnMessages, ...this.#pendingNextTurnMessages];
 			}
-			if (tagged && claimedSequence === undefined) this.#taggedInputEffects.delete(message);
+			if (tagged && claimedSequence === undefined) {
+				this.#taggedInputEffects.delete(message);
+				this.#discardInputThinking(message);
+			}
 			// A staged prompt that did not claim a run never installed an override.
 			if (!admission) this.#tools.clearTurnSystemPromptOverride();
 			// A prompt that committed its preparation and ended before its run went live (a bail after an abort, a
@@ -14275,6 +14276,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		): void => {
 			this.#dropInputModelMentions(message);
 			this.#taggedInputEffects.delete(message);
+			this.#discardInputThinking(message);
 			withdrawn.push({ tag: queuedInputTag(message)!, queue, state, message, companions });
 		};
 		const batches = this.agent.peekUndeliveredQueuedBatches();
@@ -14934,33 +14936,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return replacements;
 	};
 
-	#prepareInputThinking = (
-		inputs: readonly AgentMessage[],
-		model: Model,
-		replacements?: InputMessageReplacements,
-	): PreparedInputThinking | undefined => {
-		if (!this.#unsubscribeAgent || !modelsAreEqual(this.model, model)) return undefined;
-		let hasCandidate = false;
-		let selected: InputThinkingChange | undefined;
-		for (let i = inputs.length - 1; i >= 0; i--) {
-			const input = inputs[i]!;
-			const candidate = this.#taggedInputEffects.get(input)?.thinking;
+	#stageInputThinking(message: AgentMessage, candidate: InputThinkingCandidate): void {
+		(this.#pendingInputThinking ??= new WeakMap()).set(ensureInputThinkingOwner(message), candidate);
+	}
+
+	#discardInputThinking(message: AgentMessage): void {
+		const owner = inputThinkingOwner(message);
+		if (owner) this.#pendingInputThinking?.delete(owner);
+	}
+
+	#commitInputThinking = (messages: readonly Message[], model: Model): PreparedInputThinking | undefined => {
+		const pending = this.#pendingInputThinking;
+		if (!pending || !this.#unsubscribeAgent) return undefined;
+		let sameModel: boolean | undefined;
+		let applied = false;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const owner = inputThinkingOwner(messages[i]!);
+			if (!owner) continue;
+			const candidate = pending.get(owner);
 			if (!candidate) continue;
-			const replacement = replacements?.get(input);
-			if (replacement && !replacement.includes(input)) continue;
-			hasCandidate = true;
-			selected = this.#models.prepareInputThinking(candidate, model);
-			if (selected) break;
+			// Only this input's first request may apply it. The latest valid input wins the batch.
+			pending.delete(owner);
+			sameModel ??= modelsAreEqual(this.model, model);
+			applied ||= sameModel && this.#models.applyInputThinking(candidate, model);
 		}
-		if (!hasCandidate) return undefined;
+		if (!sameModel || (applied && !modelsAreEqual(this.model, model))) return undefined;
 		const { thinkingLevel, disableReasoning } = this.agent.state;
-		const key = this.agent.promptCacheKey;
 		return {
-			reasoning: selected ? toReasoningEffort(selected.level) : thinkingLevel,
-			disableReasoning: selected ? shouldDisableReasoning(selected.level) : (disableReasoning ?? false),
-			promptCacheKey:
-				selected?.clearInheritedCache && key === this.#inheritedProviderPromptCacheKey ? undefined : key,
-			commit: selected?.commit,
+			reasoning: thinkingLevel,
+			disableReasoning: disableReasoning ?? false,
+			promptCacheKey: this.agent.promptCacheKey,
 		};
 	};
 
@@ -14975,6 +14980,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const { message, companions } of staged) {
 				this.agent.suppressCurrentRunMessages([message, ...companions, ...(replacements?.get(message) ?? [])]);
 				this.#dropInputModelMentions(message);
+				this.#discardInputThinking(message);
 			}
 			return;
 		}

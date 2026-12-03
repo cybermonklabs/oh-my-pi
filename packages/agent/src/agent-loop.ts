@@ -1944,19 +1944,15 @@ async function runLoopBody(
 								const tools = preparedProviderCall.context.tools;
 								if (tools) config.sentToolDefinitions?.record(tools);
 							}
-							// Read the original owners before input emission consumes their staged effects.
-							const thinking = config.prepareInputThinking?.(
-								turnMessages,
-								preparedProviderCall.model,
-								replacements ?? undefined,
-							);
 							openTurn();
 							emitTurnInputs();
 							inputsEmitted = true;
-							if (thinking) {
-								promptCacheKey = thinking.promptCacheKey;
-								thinking.commit?.();
-							}
+							// Recording can synchronously change effort. Commit against the request's final messages afterward.
+							const thinking = config.commitInputThinking?.(
+								preparedProviderCall.context.messages,
+								preparedProviderCall.model,
+							);
+							if (thinking) promptCacheKey = thinking.promptCacheKey;
 							return thinking;
 						},
 						message => {

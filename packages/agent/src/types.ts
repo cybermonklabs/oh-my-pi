@@ -39,7 +39,6 @@ export interface PreparedInputThinking {
 	reasoning: Effort | undefined;
 	disableReasoning: boolean;
 	promptCacheKey: string | undefined;
-	commit?: () => void;
 }
 
 /** A policy and its companions rendered for one request, not yet published to the agent or transcript. */
@@ -379,12 +378,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	/** Original input records committed to the event stream, including any replaced companions. */
 	onInputMessagesEmitted?: (messages: readonly AgentMessage[], replacements?: InputMessageReplacements) => void;
 
-	/** Select request effort from the original inputs, at provider start rather than record-only emission. */
-	prepareInputThinking?: (
-		inputs: readonly AgentMessage[],
-		model: Model,
-		replacements?: InputMessageReplacements,
-	) => PreparedInputThinking | undefined;
+	/** Commit pending effort after input recording, using the messages this request will carry. */
+	commitInputThinking?: (messages: readonly Message[], model: Model) => PreparedInputThinking | undefined;
 
 	/**
 	 * Peeks whether steering messages are queued, without consuming them.

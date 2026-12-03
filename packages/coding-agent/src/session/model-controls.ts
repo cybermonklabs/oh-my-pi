@@ -176,13 +176,8 @@ export interface ModelControlsHost {
 export interface InputThinkingCandidate {
 	model: Model;
 	selection: number;
+	resolution: number;
 	effort: Effort;
-}
-
-export interface InputThinkingChange {
-	level: ThinkingLevel | undefined;
-	clearInheritedCache: boolean;
-	commit: () => void;
 }
 
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
@@ -196,6 +191,7 @@ export class ModelControls {
 	#autoResolvedLevel: Effort | undefined;
 	// Reapplying a selection supersedes a prepared input even when its effective level stays the same.
 	#thinkingSelection = 0;
+	#thinkingResolution = 0;
 	#serviceTierByFamily: ServiceTierByFamily;
 
 	constructor(
@@ -716,6 +712,7 @@ export class ModelControls {
 		const model = this.#model;
 		if (admissionSignal?.aborted || !model?.reasoning || model.thinking?.unverified) return;
 		const selection = this.#thinkingSelection;
+		const resolution = this.#thinkingResolution;
 		// Models with reasoning but no controllable effort surface (devin-agent
 		// Cascade routes effort via sibling model ids, not a wire param) have
 		// nothing to pick — skip classification rather than discard its result.
@@ -769,7 +766,7 @@ export class ModelControls {
 			this.#thinkingLevelCeiling,
 		);
 		if (effort === undefined) return;
-		if (stage) stage({ model, selection, effort });
+		if (stage) stage({ model, selection, resolution, effort });
 		else this.#resolveAutoThinkingLevel(effort);
 	}
 
@@ -783,14 +780,23 @@ export class ModelControls {
 	 * With `stage`, the caller keeps the floor until its request starts.
 	 * @returns Whether the keyword applied, so auto classification must not run for the turn.
 	 */
-	applyChillax(promptText: string, stage?: (candidate: InputThinkingCandidate) => void): boolean {
+	applyChillax(
+		promptText: string,
+		stage?: (candidate: InputThinkingCandidate) => void,
+		previous?: InputThinkingCandidate,
+	): boolean {
 		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
 		const model = this.#model;
 		if (!model?.reasoning || model.thinking?.unverified || !takesPerMessageEffort(model)) return false;
+		// A redelivery can refresh an automatic resolution, not a different selection or model.
+		if (previous && (previous.selection !== this.#thinkingSelection || !modelsAreEqual(model, previous.model))) {
+			return false;
+		}
 		const floor = getSupportedEfforts(model)[0];
 		if (floor === undefined) return false;
-		if (stage) stage({ model, selection: this.#thinkingSelection, effort: floor });
-		else if (this.#autoThinking) this.#resolveAutoThinkingLevel(floor);
+		if (stage) {
+			stage({ model, selection: this.#thinkingSelection, resolution: this.#thinkingResolution, effort: floor });
+		} else if (this.#autoThinking) this.#resolveAutoThinkingLevel(floor);
 		else if (this.#shouldLowerPinnedEffort(floor)) this.setThinkingLevel(floor);
 		return true;
 	}
@@ -800,34 +806,27 @@ export class ModelControls {
 		return current !== undefined && THINKING_EFFORTS.indexOf(floor) < THINKING_EFFORTS.indexOf(current);
 	}
 
-	/** Project the owning input's effort without publishing it or disturbing a newer selection. */
-	prepareInputThinking(candidate: InputThinkingCandidate, requestModel: Model): InputThinkingChange | undefined {
-		const model = this.#model;
+	/** Apply the owning input's effort only if its selection and model are still current. */
+	applyInputThinking(candidate: InputThinkingCandidate, requestModel: Model): boolean {
 		if (
-			!model ||
 			candidate.selection !== this.#thinkingSelection ||
-			!modelsAreEqual(model, candidate.model) ||
+			candidate.resolution !== this.#thinkingResolution ||
+			!modelsAreEqual(this.#model, candidate.model) ||
 			!modelsAreEqual(requestModel, candidate.model)
 		) {
-			return undefined;
+			return false;
 		}
 
 		const { effort } = candidate;
-		if (this.#autoThinking) {
-			return { level: effort, clearInheritedCache: false, commit: () => this.#resolveAutoThinkingLevel(effort) };
-		}
-		if (!this.#shouldLowerPinnedEffort(effort)) return undefined;
-		const level = this.#resolvePinnedThinkingLevel(effort);
-		return {
-			level,
-			clearInheritedCache: level !== this.#thinkingLevel,
-			commit: () => this.setThinkingLevel(effort),
-		};
+		if (this.#autoThinking) this.#resolveAutoThinkingLevel(effort);
+		else if (this.#shouldLowerPinnedEffort(effort)) this.setThinkingLevel(effort);
+		else return false;
+		return true;
 	}
 
 	/** Publish `effort` as the turn's auto resolution; the transcript records only a changed level. */
 	#resolveAutoThinkingLevel(effort: Effort): void {
-		this.#thinkingSelection++;
+		this.#thinkingResolution++;
 		const shouldPersistResolution = this.#thinkingLevel !== effort;
 		this.#autoResolvedLevel = effort;
 		this.#thinkingLevel = effort;
