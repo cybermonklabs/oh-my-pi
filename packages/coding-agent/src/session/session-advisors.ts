@@ -1593,6 +1593,9 @@ export class SessionAdvisors {
 					advisorAgent.state.error = undefined;
 				},
 				state: advisorAgent.state,
+				get lastRunStop() {
+					return advisorAgent.lastRunStop;
+				},
 			};
 
 			// Persist this advisor's turns to `<session>/__advisor[.<slug>].jsonl`

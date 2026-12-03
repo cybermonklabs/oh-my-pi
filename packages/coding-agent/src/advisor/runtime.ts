@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { AgentMessage, AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
@@ -37,6 +37,8 @@ export interface AdvisorAgent {
 	 */
 	rollbackTo?(count: number): void;
 	readonly state: { messages: AgentMessage[]; error?: string };
+	/** The stop the last run ended with when its route hook let no request go out (`Agent.lastRunStop`). */
+	readonly lastRunStop?: AgentRouteStop;
 }
 
 export interface AdvisorRuntimeHost {

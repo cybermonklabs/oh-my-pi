@@ -584,7 +584,7 @@ export interface CompactOptions {
 export interface ExtensionModelQuery {
 	/** Authenticated models available this session (the same set `--model` selection sees). */
 	list(): Model[];
-	/** The current session model, if one is set. */
+	/** The route serving the session now (it can differ from the requested model while that model cools). */
 	current(): Model | undefined;
 	/**
 	 * Resolve a model string (`provider/id`, bare id) or role alias (`@slow`, a
@@ -599,6 +599,31 @@ export interface ExtensionModelQuery {
 	 * identity. Compare it; do not persist it (the vocabulary tracks new releases).
 	 */
 	family(model: Model): string;
+	/**
+	 * Records a failure of `model` that Oh My Pi did not classify itself (for example a content filter
+	 * that ended a reply after it sent text), and makes no switch: the model's route (its
+	 * `provider/id` with its `@upstream`) cools until `options.untilMs`, else for the backoff
+	 * `options.reason` reads as (5 minutes when it names no known limit), and a longer cooldown the
+	 * route already has stands. The session's next run chooses its route by the one rule: the next
+	 * model of its chain that is not cooling, and its own model again once that cooldown ends. The
+	 * record is the session's (shared with its subagents and written to its transcript), so an
+	 * extension keeps no clock of its own. Returns the cooldown's end (epoch ms).
+	 */
+	recordFailure(model: Model, options: ExtensionModelFailure): number;
+	/**
+	 * When the cooldown of `model` ends (epoch ms), or undefined while none runs: the cooldown its
+	 * route has, and for an OpenAI model (or one whose family the catalog cannot tell) the session
+	 * tree's `cyber_policy` hold, whichever ends later. No run sends a request to `model` before then.
+	 */
+	cooldownUntil(model: Model): number | undefined;
+}
+
+/** What {@link ExtensionModelQuery.recordFailure} records beyond the model that failed. */
+export interface ExtensionModelFailure {
+	/** Why the model failed: its error text, or the extension's own classification of the reply. */
+	reason: string;
+	/** When the cooldown ends (epoch ms); without it, the backoff `reason` reads as. */
+	untilMs?: number;
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */

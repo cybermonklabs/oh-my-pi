@@ -3340,6 +3340,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
+		// `ctx.models.recordFailure` records a failure the extension classified with this session's router; it makes
+		// no switch, the next run's route hook chooses. `ctx.models.cooldownUntil` reads the same cooldowns.
+		this.#extensionRunner?.setModelCooldowns({
+			recordFailure: (model, failure) =>
+				this.#router.recordFailure(model, { cause: "extension", untilMs: failure.untilMs, errorMessage: failure.reason }),
+			cooldownUntil: model => this.#router.cooldownUntil(model),
+		});
 		this.#cacheWarmer = config.cacheWarmer;
 		this.#dateCwdReminder = config.dateCwdReminder;
 		if (config.cacheWarmer) {
@@ -7054,6 +7061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			// No restore here: the continued run's route hook chooses its route, the requested model's
 			// first once its cooldown ended, and fits the context to it before the run's first request.
+			const isAutomaticRetry = request.options.source === "automatic-retry";
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
 			}
@@ -12286,7 +12294,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			agent: TOP_LEVEL_AGENT,
 
 			model: this.model ?? undefined,
-			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined),
+			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined, {
+				recordFailure: (model, failure) =>
+					this.#router.recordFailure(model, {
+						cause: "extension",
+						untilMs: failure.untilMs,
+						errorMessage: failure.reason,
+					}),
+				cooldownUntil: model => this.#router.cooldownUntil(model),
+			}),
 			isIdle: () => !this.isStreaming,
 			abort: () => {
 				void this.abort();

@@ -3766,6 +3766,11 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"stop": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {}
 				}
 			},
 			"required": [

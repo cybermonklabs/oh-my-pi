@@ -839,6 +839,7 @@ export interface AgentEndEvent {
 	awaitingAsyncWork?: boolean;
 	telemetry?: Record<string, unknown>;
 	coverage?: Record<string, unknown>;
+	stop?: Record<string, unknown>;
 }
 
 export interface TurnStartEvent {
