@@ -133,3 +133,6 @@ cybermonklabs/legion:
   legion/LINUX-2309-v7-ctl-ba438879-<slice>; merged rows go to legion/LINUX-2309-v7-rows (based on e23d9142).
 - legion/LINUX-2309-v6 stays at e23d9142 (GPT-6.1 Sol reads it for the verdict).
 - 21:20Z: + verdict of GPT-6.1 Sol (2fb0c639, 6 findings S1-S6) in the same triage: slices sola (S1, S3, S5), solb (S2, S4, S6).
+- 22:20Z: triage done. legion/LINUX-2309-v7-rows = 31bb6260be; control legion/LINUX-2309-v7-ctl-ba438879 = 8b05949fe4;
+  r7all-head (qpfxs) 1/42, r7all-base (pkvt4) 29/14. REGRESSION 23, PRE-EXISTING 3, NEW-API 2, NOT REPRODUCED 0.
+  Reply: dispatch://LINUX-2309/comment/5e5046bd-dfe1-4d37-837d-4e8256f1f988. Running Jobs: none. legion/LINUX-2309-v6 untouched (e23d9142).
