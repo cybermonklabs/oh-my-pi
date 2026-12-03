@@ -3704,13 +3704,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settleDeferredModel(primary.model);
 				break;
 			}
-			if (!model && chainFallback) {
-				// A task spawn's model that names nothing in the catalog, and no entry of whose chain names
-				// a model, has no requested model at all: the spawn is refused.
-				throw new Error(
-					`Subagent ${options.agentName ?? "(unnamed)"} requested ${deferredModelPatterns.join(", ")}, which matches no model in the catalog, and no entry of its retry.fallbackChains entry names one.`,
-				);
-			}
 			if (!model) {
 				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels);
 			}
