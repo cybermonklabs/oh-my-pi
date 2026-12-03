@@ -105,8 +105,11 @@ export interface RouteRequest<T extends RouteCandidate> {
 	ceiling?: Effort;
 	/** Passes over a candidate before anything else is read: it neither serves nor counts for the wait. */
 	excludes?(candidate: T): boolean;
-	/** The host's own test of a candidate that is not cooling, before its key is read. */
-	admits?(candidate: T, signal: AbortSignal | undefined): boolean | Promise<boolean>;
+	/**
+	 * The host's own test of a candidate that is not cooling, before its key is read: `false` passes it over,
+	 * `"reserve"` keeps it for when no candidate after it can serve (a coding plan at its usage reserve).
+	 */
+	admits?(candidate: T, signal: AbortSignal | undefined): boolean | "reserve" | Promise<boolean | "reserve">;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
 	/** The provider session keys resolve for, when not the session's own (an advisor's). */
@@ -274,18 +277,11 @@ export class ModelRouter {
 			passOver(found.cause ? `${found.route} cools (${found.cause})` : `${found.route} cools`);
 			return true;
 		};
-		for (const candidate of request.candidates) {
-			if (signal?.aborted) return ABORTED;
-			if (!this.#eligible(request, candidate)) continue;
-			if (cooling(candidate)) continue;
-			if (request.admits && !(await request.admits(candidate, signal))) {
-				if (signal?.aborted) return ABORTED;
-				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
-				continue;
-			}
+		// The candidate's key, read under the run's signal: its answer, `undefined` to pass it over, or aborted.
+		const serve = async (candidate: T): Promise<RouteAnswer<T> | undefined> => {
 			if (request.key === false) {
 				// The host's test may have awaited: a cooldown recorded meanwhile passes the candidate over.
-				if (cooling(candidate)) continue;
+				if (cooling(candidate)) return undefined;
 				return { kind: "model", candidate, apiKey: undefined, passedOver };
 			}
 			// A key read that rejects or throws (a pooled key lookup refused) passes the candidate over like no key.
@@ -298,12 +294,36 @@ export class ModelRouter {
 			);
 			if (signal?.aborted) return ABORTED;
 			// A cooldown recorded while the key was read (a sibling's failure) passes the candidate over.
-			if (cooling(candidate)) continue;
+			if (cooling(candidate)) return undefined;
 			if (!apiKey) {
 				passOver(`no credential for ${candidate.model.provider}`);
-				continue;
+				return undefined;
 			}
 			return { kind: "model", candidate, apiKey, passedOver };
+		};
+		// Candidates at their usage reserve serve only when no candidate past them can (`admits` answers "reserve").
+		const reserved: T[] = [];
+		for (const candidate of request.candidates) {
+			if (signal?.aborted) return ABORTED;
+			if (!this.#eligible(request, candidate)) continue;
+			if (cooling(candidate)) continue;
+			const admitted = request.admits ? await request.admits(candidate, signal) : true;
+			if (signal?.aborted) return ABORTED;
+			if (admitted === false) {
+				passOver(`usage spent for ${formatModelStringWithRouting(candidate.model)}`);
+				continue;
+			}
+			if (admitted === "reserve") {
+				passOver(`usage at the reserve for ${formatModelStringWithRouting(candidate.model)}`);
+				reserved.push(candidate);
+				continue;
+			}
+			const answer = await serve(candidate);
+			if (answer) return answer;
+		}
+		for (const candidate of reserved) {
+			const answer = await serve(candidate);
+			if (answer) return answer;
 		}
 		return this.#waitOrBlock(soonest);
 	}
