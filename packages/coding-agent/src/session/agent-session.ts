@@ -14408,6 +14408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
+			this.#modelCallsUsed = Math.max(this.#modelCallsUsed, previousModelCallsUsed);
 			this.agent.replaceQueues(
 				this.#releaseHeldQueuedMessages(previousSteeringMessages),
 				this.#releaseHeldQueuedMessages(previousFollowUpMessages),

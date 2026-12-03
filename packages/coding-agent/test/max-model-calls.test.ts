@@ -560,6 +560,41 @@ it("(e1) refuses a retry after a nested /clear and switch rollback", async () =>
 	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
+it("(e1) refuses a retry in the rollback reconciler after a nested /clear", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	await session.sessionManager.flush();
+	const source = session.sessionFile!;
+	expect(provider.calls).toHaveLength(1);
+
+	using targetCwd = TempDir.createSync("@omp-model-call-clear-rollback-");
+	const target = SessionManager.create(targetCwd.path(), targetCwd.path());
+	await target.ensureOnDisk();
+	const targetFile = target.getSessionFile()!;
+	await target.close();
+	const onCwdChange = vi.fn(async () => {
+		expect(session.sessionFile).toBe(targetFile);
+		expect(await session.resetSessionContext()).toBeDefined();
+		return false;
+	});
+	const reconcile = vi.fn(async () => {
+		expect(session.sessionFile).toBe(source);
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+		expect(provider.calls).toHaveLength(1);
+		expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+	});
+
+	session.setSessionSwitchReconciler(reconcile);
+	expect(await session.switchSession(targetFile, { onCwdChange })).toBe(false);
+	expect(onCwdChange).toHaveBeenCalledTimes(1);
+	expect(reconcile).toHaveBeenCalledTimes(1);
+	await reconcile.mock.results[0].value;
+});
+
 async function createOtherSessionFile(session: AgentSession): Promise<string> {
 	const manager = session.sessionManager;
 	const other = SessionManager.create(manager.getCwd(), manager.getSessionDir());
