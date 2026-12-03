@@ -1650,6 +1650,11 @@ export class SessionTools {
 	 * model it went to.
 	 */
 	#capturedCall: { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined } | undefined;
+	/**
+	 * Digest of the base prompt the last primary model call went out with ({@link recordPrimaryModelCall}): a hop down
+	 * the fallback chain keeps the prompt only while a request has carried it ({@link syncAfterModelChange}).
+	 */
+	#lastSentPromptDigest: string | undefined;
 	/** Digests of the call each primary reply with provider output was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
@@ -2652,13 +2657,20 @@ export class SessionTools {
 	 * when the hop changes what the request must carry for the new model: the edit-mode policy
 	 * (#11983), or the inline-descriptor decision, which also turns provider-side description pruning
 	 * on or off (#14200). The kept key makes a later switch back to the rendered model a no-op, and a
-	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes.
+	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes. A prompt
+	 * no request has carried yet (rendered since the last one: a held settings change that came due
+	 * between the failed run and the hop) keeps no cached prefix, so it is rendered for the new model.
 	 */
 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
 		const currentEditMode = this.resolveActiveEditMode();
 		if (options?.retryFallback) {
 			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) await this.refreshBaseSystemPrompt();
+			const unsentForOtherModel =
+				this.currentPromptDigest() !== this.#lastSentPromptDigest &&
+				this.#currentPromptModelKey() !== this.#promptModelKey;
+			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || unsentForOtherModel) {
+				await this.refreshBaseSystemPrompt();
+			}
 			return;
 		}
 		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
@@ -3541,6 +3553,7 @@ export class SessionTools {
 		const continued = previous?.toolsDigest === this.#boundToolsDigest() ? previous : undefined;
 		const promptDigest = systemPromptDigest(this.baseOfSystemPrompt(prompt));
 		const toolsDigest = this.#host.toolDefinitionsDigest();
+		this.#lastSentPromptDigest = promptDigest;
 		this.#capturedCall = {
 			digests: { prompt: promptDigest, tools: toolsDigest },
 			activeTools: this.#host.agent.state.tools,
