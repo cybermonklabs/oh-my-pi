@@ -1126,12 +1126,9 @@ impl Cx {
 		children: u32,
 	) -> oneshot::Receiver<Finished> {
 		let (done, listed) = oneshot::channel();
-		let beneath = match (&parent, &self.root_dir) {
-			(None, Some(root)) if self.opts.follow != Follow::Always => {
-				Some((Arc::clone(root), self.scratch.clone()))
-			},
-			_ => None,
-		};
+		// RED: the read-ahead opens a directory without a parent handle by
+		// path, as `main` does, instead of below the root.
+		let beneath = None;
 		let job = Job {
 			target: Target {
 				parent,
