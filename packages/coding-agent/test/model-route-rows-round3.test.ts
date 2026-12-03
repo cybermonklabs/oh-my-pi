@@ -140,8 +140,10 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
 
 		const resumed = await rows.start({ sessionManager: await reopen(sessionManager) }, settings);
+		console.log("R3.1-DIAG at-resume", JSON.stringify({ requested: requestedOf(resumed.live) && routeOf(requestedOf(resumed.live)!), model: resumed.live.model && routeOf(resumed.live.model), now: Date.now(), sol: rows.coolingUntil(SOL_ROUTE), opus: rows.coolingUntil(OPUS_ROUTE), closure: resumed.live.cyberPolicyClosure.endsAt, cooldownEntries: resumed.live.sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "model-cooldown").map(entry => entry.type === "custom" ? entry.data : undefined) }));
 		expect(requestedOf(resumed.live) && routeOf(requestedOf(resumed.live)!)).toBe(SOL_ROUTE);
 		await turn(resumed.live, "After the restart");
+		console.log("R3.1-DIAG after", JSON.stringify({ requests: routesOf(resumed.requests), calls: resumed.calls, stops: resumed.stops, model: resumed.live.model && routeOf(resumed.live.model) }));
 		expect(routesOf(resumed.requests)).toEqual([SOL_ROUTE]);
 	});
 

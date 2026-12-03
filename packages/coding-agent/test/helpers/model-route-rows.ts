@@ -675,6 +675,7 @@ export async function runTaskSubagent(options: {
 		for (const file of transcripts) {
 			savedDefault ??= (await SessionManager.open(file)).buildSessionContext().models.default;
 		}
+		console.log("R4.1-DIAG", JSON.stringify({ exitCode: result.exitCode, error: result.error, resolvedModel: result.resolvedModel, resolvedModelIdentity: result.resolvedModelIdentity, resolvedModelIsFallback: result.resolvedModelIsFallback, resolvedModelRoute: result.resolvedModelRoute, modelOverride: result.modelOverride, transcripts, savedDefault, requests }));
 		return {
 			exitCode: result.exitCode,
 			error: result.error,
