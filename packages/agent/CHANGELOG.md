@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - Removed `PruneResult.undo()` from `pruneToolOutputs` and `pruneSupersededToolResults`; persist `PruneResult.pruned` instead of rolling the prune back when saving it fails.
+- Removed `HandoffFromContextOptions.thinkingLevel`: `generateHandoffFromContext` sends the thinking settings its `streamOptions` carry (`reasoning`, `disableReasoning`, `thinkingBudgets`), the live turn's, instead of an effort it resolved from that level; `generateHandoff` still resolves its `thinkingLevel`
 
 ### Added
 
@@ -34,6 +35,7 @@
 
 ### Fixed
 
+- `generateHandoffFromContext` and `generateHandoff` send no `tool_choice` to an Anthropic Messages model, as a live turn sends none, so the handoff reads the cached conversation instead of writing it again; the tools stay for the cache only, the handoff prompt says no tool runs, the reply's tool calls are dropped, and a reply that stops to call a tool is asked for once more with tool use off
 - Native Responses compaction resolves configured request headers, including command-backed headers.
 - OpenAI remote compaction omits `configuration_update` items. Append-only models keep tool results intact between compactions.
 - A resumed session holding a tool call whose arguments nest more than 40,000 levels deep no longer fails its next prompt, turn ends, compaction and context-usage readings with `Maximum call stack size exceeded`

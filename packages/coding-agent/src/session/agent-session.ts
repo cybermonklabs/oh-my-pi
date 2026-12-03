@@ -4230,10 +4230,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sideStreamFn: this.#sideStreamFn,
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
-			thinkingLevel: () => this.thinkingLevel,
 			sessionId: () => this.sessionId,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
-			baseSystemPrompt: () => this.#tools.baseSystemPrompt,
 			setSkipPostTurnMaintenance: timestamp => {
 				this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = timestamp;
 				if (timestamp === undefined) this.#postTurnHandoffSpeculation = undefined;

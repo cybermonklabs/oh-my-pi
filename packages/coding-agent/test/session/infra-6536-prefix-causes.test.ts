@@ -76,13 +76,14 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	/**
 	 * One process on the session file (a new session without one), with {@link appendsGuide} loaded. `nextRequest` resolves
 	 * once the gateway answered one more request than it had when it was called. The gateway answers with `reply` (a
-	 * text reply by default), and `settings` override the session's settings.
+	 * text reply by default), `settings` override the session's settings, and the session runs on the gateway's `model`
+	 * (claude-opus-5-5 unless given).
 	 */
 	async function runProcess(
 		dir: TempDir,
 		sessionFile: string | undefined,
 		steps: (session: AgentSession, nextRequest: () => Promise<void>) => Promise<void>,
-		options: { reply?: (turn: number) => Response; settings?: Record<string, unknown> } = {},
+		options: { reply?: (turn: number) => Response; settings?: Record<string, unknown>; model?: string } = {},
 	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
 		const waiting: (() => void)[] = [];
 		const { requests, restore } = mockGatewayFetch(turn => {
@@ -97,8 +98,9 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		};
 		const authStorage = createInMemoryAuthStorage();
 		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
-		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
-		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		const modelId = options.model ?? "claude-opus-5-5";
+		const model = modelRegistry.find("anthropic", modelId);
+		if (!model) throw new Error(`Expected the gateway's ${modelId}`);
 		const sessionManager = sessionFile
 			? await SessionManager.open(sessionFile)
 			: SessionManager.create(dir.path(), dir.join("sessions"));
@@ -232,6 +234,55 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(requests).toHaveLength(2);
 		const [failed, retried] = requests;
 		expectContinues(failed, retried);
+	}, 60_000);
+
+	/**
+	 * A prompt run on the gateway's `modelId`, at `thinkingLevel` where one is given, then a handoff: the handoff request
+	 * continues the run's request, and sends its tool_choice (none) and its thinking parameters.
+	 */
+	async function expectHandoffReadsRun(
+		modelsYml: string,
+		modelId: string,
+		thinkingLevel?: ThinkingLevel,
+	): Promise<void> {
+		using dir = TempDir.createSync("@pi-prefix-causes-handoff-");
+		await Bun.write(dir.join("models.yml"), modelsYml);
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				if (thinkingLevel !== undefined) session.setThinkingLevel(thinkingLevel);
+				await session.prompt("task");
+				await session.handoff();
+			},
+			{ settings: { "compaction.keepRecentTokens": 1 }, model: modelId },
+		);
+
+		expect(requests).toHaveLength(2);
+		const [prompted, handoff] = requests;
+		expectContinues(prompted, handoff);
+		// No request of the run sends a tool_choice, and Anthropic keys the messages cache on it.
+		expect(prompted).not.toHaveProperty("tool_choice");
+		expect(handoff).not.toHaveProperty("tool_choice");
+		// Anthropic keys the messages cache on the thinking parameters too.
+		expect(prompted?.thinking).toBeDefined();
+		expect({ thinking: handoff?.thinking, effort: handoff?.output_config?.effort }).toEqual({
+			thinking: prompted?.thinking,
+			effort: prompted?.output_config?.effort,
+		});
+	}
+
+	it("O13: a handoff right after a run reads the run's cached prompt", async () => {
+		await expectHandoffReadsRun(gatewayModelsYml(), "claude-opus-5-5");
+	}, 60_000);
+
+	it("O13: a handoff right after a run on a budget-thinking model sends the run's thinking budget", async () => {
+		// The run's budget for `low` is the `thinkingBudgets.low` setting, not the provider's own default.
+		await expectHandoffReadsRun(
+			`${gatewayModelsYml()}      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`,
+			"claude-sonnet-4-5",
+			ThinkingLevel.Low,
+		);
 	}, 60_000);
 });
 

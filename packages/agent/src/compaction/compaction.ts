@@ -38,7 +38,7 @@ import {
 	resolveOpenAICompatPolicy,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
-import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isAnthropicMessagesModel, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	stripOpenAIResponsesCreatedByForReplay,
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
@@ -1137,7 +1137,7 @@ async function summarizeConversationWindow(
 export interface HandoffOptions {
 	/** Live agent system prompt — passed verbatim so providers hit the cached prefix. */
 	systemPrompt: string[];
-	/** Live agent tool list — same purpose. Forced to `toolChoice: "none"`. */
+	/** Live agent tool list — same purpose. No tool runs: see {@link generateHandoffFromContext}. */
 	tools?: Tool[];
 	customInstructions?: string;
 	convertToLlm?: ConvertToLlm;
@@ -1151,8 +1151,8 @@ export interface HandoffOptions {
 	/**
 	 * Active session thinking level. Threaded from `agent-session.ts` so
 	 * handoff generation honors the user's `/model` thinking selection
-	 * instead of silently overriding it with `Effort.High`. See
-	 * `resolveCompactionEffort` for the conversion contract.
+	 * instead of silently overriding it with `Effort.High`. With no live turn
+	 * to mirror, the request sends it as `resolveCompactionEffort` converts it.
 	 */
 	thinkingLevel?: ThinkingLevel;
 }
@@ -1167,12 +1167,14 @@ export function renderHandoffPrompt(customInstructions?: string): string {
 export interface HandoffFromContextOptions {
 	/**
 	 * Stream options mirrored from the live agent turn: `apiKey`, `signal`, the
-	 * `sessionId`/`promptCacheKey` cache-routing pair, `serviceTier`, and the
-	 * session's payload/response hooks. Sending the same routing + payload shape
-	 * the main loop uses is what lets the handoff oneshot READ the provider
+	 * `sessionId`/`promptCacheKey` cache-routing pair, `serviceTier`, the
+	 * thinking settings (`reasoning`, `disableReasoning`, `thinkingBudgets`), and
+	 * the session's payload/response hooks. Sending the same routing + payload
+	 * shape the main loop uses is what lets the handoff oneshot READ the provider
 	 * prompt cache the live turn populated instead of cold-missing the whole
-	 * prefix. `reasoning` and `toolChoice` are set internally and override
-	 * anything provided here.
+	 * prefix: providers key the cached conversation on the thinking settings too
+	 * (Anthropic's thinking parameters, OpenAI's `reasoning.effort`). `toolChoice`
+	 * is set internally and overrides anything provided here.
 	 */
 	streamOptions: SimpleStreamOptions;
 	/** Optional completion transport override for host-level request wrappers. */
@@ -1183,8 +1185,6 @@ export interface HandoffFromContextOptions {
 	) => Promise<AssistantMessage>;
 	/** See {@link HandoffOptions.telemetry}. */
 	telemetry?: AgentTelemetry;
-	/** See {@link HandoffOptions.thinkingLevel}. */
-	thinkingLevel?: ThinkingLevel;
 }
 
 /**
@@ -1196,31 +1196,42 @@ export interface HandoffFromContextOptions {
  * `streamOptions` that mirror the live turn's cache routing. That keeps the
  * cache-preserving context construction in the host (which owns the transform
  * pipeline) while this function centralizes the handoff request contract:
- * cache-first `toolChoice: "none"`, clamped reasoning effort, one retry for
- * auto-only `tool_choice` providers, oneshot telemetry, text-only extraction,
- * and provider-error mapping.
+ * cache-first tool choice, one retry for auto-only `tool_choice` providers, one
+ * retry with tool use off for a reply that stopped to call a tool, oneshot
+ * telemetry, text-only extraction (which drops the reply's tool calls), and
+ * provider-error mapping.
  */
 export async function generateHandoffFromContext(
 	context: Context,
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
-	const requestOptions = {
-		...options.streamOptions,
-		reasoning: resolveCompactionEffort(model, options.thinkingLevel),
-		toolChoice: "none" as const,
-	};
+	// Anthropic Messages keys its messages cache on `tool_choice`, and a live turn sends none, so a `none` there
+	// would write the whole conversation to the cache again: that request sends none either and keeps the live
+	// tools only for the cache. Elsewhere `none` keeps the model from calling them.
+	const toolChoice = isAnthropicMessagesModel(model) ? undefined : ("none" as const);
+	const requestOptions = { ...options.streamOptions, toolChoice };
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
 		oneshotKind: "handoff",
 		completeImpl: options.completeImpl,
 		retry: {},
 	});
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
+	if (response.stopReason === "error" && toolChoice === "none" && shouldRetryHandoffWithAutoToolChoice(response)) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
 			{ ...requestOptions, toolChoice: "auto" },
+			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
+		);
+	}
+	// A reply that stopped to call a tool holds no finished document: ask once more with tool use off. That
+	// request writes the conversation to the cache again, but the handoff is not lost.
+	if (response.stopReason === "toolUse" && toolChoice === undefined) {
+		response = await instrumentedCompleteSimple(
+			model,
+			context,
+			{ ...requestOptions, toolChoice: "none" },
 			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
 		);
 	}
@@ -1265,9 +1276,9 @@ export async function generateHandoff(
 				signal,
 				initiatorOverride: options.initiatorOverride,
 				metadata: options.metadata,
+				reasoning: resolveCompactionEffort(model, options.thinkingLevel),
 			},
 			telemetry: options.telemetry,
-			thinkingLevel: options.thinkingLevel,
 		},
 	);
 }
