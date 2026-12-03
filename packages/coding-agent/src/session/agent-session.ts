@@ -3730,7 +3730,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#resetModelCallCount(): void {
 		this.#modelCallsUsed = 0;
-		this.#requestCapRefusalInRun = undefined;
 	}
 
 	#admitModelCall(): AgentPreModelCallStop | undefined {
@@ -7124,6 +7123,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
 		this.#resetModelCallCount();
+		this.#requestCapRefusalInRun = undefined;
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
@@ -12419,6 +12419,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.#reseedCostGate();
 			this.#resetModelCallCount();
+			this.#requestCapRefusalInRun = undefined;
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -12526,6 +12527,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#bash.finishSessionTransition(bashTransition, false);
 				return false;
 			}
+			this.#resetModelCallCount();
 			this.#bash.markSessionTransition(bashTransition);
 			this.#bash.finishSessionTransition(bashTransition, true);
 			// The fork clones the transcript and keeps this recovery state running
@@ -12551,8 +12553,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					previousSessionFile,
 				});
 			}
-
-			this.#resetModelCallCount();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
@@ -14113,6 +14113,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the existing message objects is sufficient and avoids structured-clone failures for
 		// extension/custom metadata that is valid to persist but not cloneable.
 		const previousAgentMessages = [...this.agent.state.messages];
+		const previousModelCallsUsed = this.#modelCallsUsed;
 		const previousSteeringMessages = [...this.agent.peekSteeringQueue()];
 		const previousFollowUpMessages = [...this.agent.peekFollowUpQueue()];
 		const previousPendingNextTurnMessages = [...this.#pendingNextTurnMessages];
@@ -14392,6 +14393,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		} catch (error) {
 			this.sessionManager.restoreState(previousSessionState);
+			this.#modelCallsUsed = previousModelCallsUsed;
 			this.#freshProviderSessionId = previousFreshProviderSessionId;
 			this.#syncAgentSessionId(previousSessionState.sessionId, false);
 			this.#memory.rekeyForCurrentSessionId();
@@ -14601,10 +14603,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
-					await this.sessionManager.newSession({ parentSession: previousSessionFile });
+					if (await this.sessionManager.newSession({ parentSession: previousSessionFile })) {
+						this.#resetModelCallCount();
+					}
 					if (title) await this.sessionManager.setSessionName(title, titleSource);
-				} else {
-					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts });
+				} else if (this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts })) {
+					this.#resetModelCallCount();
 				}
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
@@ -14643,8 +14647,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#reconcileModeAfterTransition();
-			const sessionFile = this.sessionFile;
-			if (sessionFile && sessionFile !== previousSessionFile) this.#resetModelCallCount();
 			return true;
 		} finally {
 			if (advisorRecordersDetached) {
@@ -14732,7 +14734,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
 				this.#promptGeneration++;
-				this.sessionManager.createBranchedSession(leafId);
+				if (this.sessionManager.createBranchedSession(leafId)) this.#resetModelCallCount();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -14774,9 +14776,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			await this.#reconcileModeAfterTransition();
 
-			const sessionFile = this.sessionFile;
-			if (sessionFile && sessionFile !== previousSessionFile) this.#resetModelCallCount();
-			return { cancelled: false, sessionFile };
+			return { cancelled: false, sessionFile: this.sessionFile };
 		} finally {
 			if (advisorRecordersDetached) {
 				if (sessionTransitioned) this.#advisors.resetSessionState();

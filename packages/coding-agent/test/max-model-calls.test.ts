@@ -484,6 +484,155 @@ it("(e) resets on new, committed switch, fork, branch, and clear, but not on rel
 	}
 });
 
+it("(e) keeps a call spent while the whole fork's session_switch hook is waiting", async () => {
+	const hookStarted = Promise.withResolvers<void>();
+	const finishHook = Promise.withResolvers<void>();
+	const toolStarted = Promise.withResolvers<void>();
+	const finishTool = Promise.withResolvers<void>();
+	const runtime = new ExtensionRuntime();
+	const extension = await loadExtensionFromFactory(
+		api => {
+			api.on("session_switch", async event => {
+				if (event.reason !== "fork") return;
+				hookStarted.resolve();
+				await finishHook.promise;
+			});
+		},
+		process.cwd(),
+		new EventBus(),
+		runtime,
+		"pause-fork-hook",
+	);
+	await using harness = createSession([callTool("during-fork"), answer], makeSettings(1), {
+		persistent: true,
+		waitForTool: () => {
+			toolStarted.resolve();
+			return finishTool.promise;
+		},
+		extensionRunner: (manager, registry) =>
+			new ExtensionRunner([extension], runtime, manager.getCwd(), manager, registry),
+	});
+	const { session, provider, events } = harness;
+	await session.sessionManager.ensureOnDisk();
+	const source = session.sessionFile;
+	const forking = session.fork();
+	const prompting = withTimeout(hookStarted.promise, 1000, "Fork did not reach session_switch").then(() =>
+		harness.prompt(),
+	);
+	try {
+		await withTimeout(toolStarted.promise, 1000, "Prompt did not start a tool during session_switch");
+		expect(session.sessionFile).toBeDefined();
+		expect(session.sessionFile).not.toBe(source);
+		expect(provider.calls).toHaveLength(1);
+		finishHook.resolve();
+		expect(await forking).toBe(true);
+	} finally {
+		finishHook.resolve();
+		finishTool.resolve();
+		await Promise.allSettled([forking, prompting]);
+	}
+
+	const frame = await prompting;
+	expect(provider.calls).toHaveLength(1);
+	expectRefusal(frame, events, 1);
+});
+
+it("(e) refuses a retry in the restored file after a nested fork and switch rollback", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	await session.sessionManager.flush();
+	const source = session.sessionFile;
+	expect(source).toBeDefined();
+	expect(provider.calls).toHaveLength(1);
+
+	using targetCwd = TempDir.createSync("@omp-model-call-rollback-");
+	const target = SessionManager.create(targetCwd.path(), targetCwd.path());
+	await target.ensureOnDisk();
+	const targetFile = target.getSessionFile()!;
+	await target.close();
+	const onCwdChange = vi.fn(async () => {
+		expect(session.sessionFile).toBe(targetFile);
+		expect(await session.fork()).toBe(true);
+		expect(session.sessionFile).toBeDefined();
+		expect(session.sessionFile).not.toBe(targetFile);
+		return false;
+	});
+
+	expect(await session.switchSession(targetFile, { onCwdChange })).toBe(false);
+	expect(onCwdChange).toHaveBeenCalledTimes(1);
+	expect(session.sessionFile).toBe(source);
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("(e) drains a queued follow-up once when a whole fork overlaps a cost-cap refusal", async () => {
+	const toolStarted = Promise.withResolvers<void>();
+	const finishTool = Promise.withResolvers<void>();
+	const finishFork = Promise.withResolvers<void>();
+	await using harness = createSession(
+		[{ ...callTool("before-cost-cap"), usage: { cost: { total: 1 } } }, answer],
+		makeSettings(undefined, { "session.maxCost": 1 }),
+		{
+			persistent: true,
+			waitForTool: () => {
+				toolStarted.resolve();
+				return finishTool.promise;
+			},
+		},
+	);
+	const { session, provider } = harness;
+	await session.sessionManager.ensureOnDisk();
+	const source = session.sessionFile;
+	const runSettled = Promise.withResolvers<void>();
+	const unsubscribe = session.subscribeRunState(state => {
+		if (state === "idle") runSettled.resolve();
+	});
+	// Keep the submission open after the core run ends so the session drains
+	// the follow-up only after the fork adopts its new file.
+	const promptAgent = session.agent.prompt;
+	vi.spyOn(session.agent, "prompt").mockImplementationOnce(async (...args) => {
+		await Reflect.apply(promptAgent, session.agent, args);
+		await finishFork.promise;
+	});
+	const repeatedDrain = Promise.withResolvers<void>();
+	let starts = 0;
+	session.subscribe(event => {
+		if (event.type === "agent_start" && ++starts === 3) repeatedDrain.resolve();
+	});
+
+	const followUpText = "Keep this follow-up after the fork";
+	const prompting = session.prompt("Run a tool");
+	try {
+		await withTimeout(toolStarted.promise, 1000, "Prompt did not start a tool");
+		expect(await session.prompt(followUpText, { streamingBehavior: "followUp" })).toBe(true);
+		finishTool.resolve();
+		await withTimeout(runSettled.promise, 1000, "Cost-cap run did not settle");
+		expect(session.costCapRefusal).toMatchObject({ cap: 1, spent: 1 });
+		expect(session.queuedMessageCount).toBe(1);
+		expect(await session.fork()).toBe(true);
+		expect(session.sessionFile).toBeDefined();
+		expect(session.sessionFile).not.toBe(source);
+	} finally {
+		finishTool.resolve();
+		unsubscribe();
+		finishFork.resolve();
+		await prompting;
+	}
+
+	await Promise.race([session.waitForIdle(), repeatedDrain.promise]);
+	expect(starts).toBe(2);
+	expect(session.queuedMessageCount).toBe(0);
+	expect(session.buildDisplaySessionContext().messages).toContainEqual(
+		expect.objectContaining({ role: "user", content: [{ type: "text", text: followUpText }] }),
+	);
+	expect(provider.calls).toHaveLength(1);
+});
+
 it("(f) starts a fresh count for a new prompt after a refusal", async () => {
 	await using harness = createSession([pause, answer], makeSettings(1));
 	const limited = await harness.prompt("limited");
@@ -543,6 +692,7 @@ it("(h) applies a limit set mid-run to the next run unless a gate is already act
 			// The first call after registration spends the allowance; the next one is refused.
 			expect(provider.calls).toHaveLength(2);
 			expectRefusal(frame, events, 1);
+			expect(events.filter(event => event.type === "agent_start")).toHaveLength(1);
 			continue;
 		}
 
