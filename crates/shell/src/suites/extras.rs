@@ -614,7 +614,8 @@ async fn timeout_and_nohup_derive_refusal_from_searched_path() {
 /// at a candidate whose search fails with an error other than a missing file
 /// or `EACCES`, and report that error (126): a `PATH` entry that is a symlink
 /// loop (`ELOOP`), also when a later entry holds the program, and a name
-/// longer than a file name can be (`ENAMETOOLONG`).
+/// longer than a file name can be (`ENAMETOOLONG`). A name with a slash is
+/// not searched: they report its own error, `ENOTDIR` for `/etc/passwd/x`.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_and_nohup_report_the_error_that_ends_the_path_search() {
@@ -649,6 +650,10 @@ async fn timeout_and_nohup_report_the_error_that_ends_the_path_search() {
 		let too_long = format!("{prefix}'{long}': File name too long\n");
 		assert_wrapper_as_coreutils(p, wrapper, &long, "C", &path_only_bin, (126, "", &too_long))
 			.await;
+
+		let not_dir = format!("{prefix}'/etc/passwd/x': Not a directory\n");
+		let expected = (126, "", not_dir.as_str());
+		assert_wrapper_as_coreutils(p, wrapper, "/etc/passwd/x", "C", &path_only_bin, expected).await;
 	}
 }
 
