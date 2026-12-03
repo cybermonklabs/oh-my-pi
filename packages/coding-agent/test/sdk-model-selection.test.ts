@@ -72,6 +72,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		schedulerClockMocked = false;
 		for (const authStorage of authStoragesToClose) {
 			authStorage.close();
 		}
@@ -901,6 +902,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		return model && `${model.provider}/${model.id}`;
 	}
 
+	/** Whether this test's retry waits already take no time (`mockSchedulerWaitWithClock`, once per test). */
+	let schedulerClockMocked = false;
+
 	/**
 	 * Sends one prompt and returns each request's model and effort, and the turn's failure when it fails: the
 	 * prompt's rejection, else the error its last reply ended on. The run's route choice (the router, over the
@@ -917,7 +921,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			requests.push({ model: `${model.provider}/${model.id}`, reasoning: streamOptions?.reasoning });
 			return mock.stream(model, context, streamOptions);
 		};
-		mockSchedulerWaitWithClock();
+		if (!schedulerClockMocked) {
+			mockSchedulerWaitWithClock();
+			schedulerClockMocked = true;
+		}
 		let failure: string | undefined;
 		try {
 			await session.prompt(text);
@@ -1133,7 +1140,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			const { requests, failure } = await promptOutcome(session);
 			expect(requests).toEqual([]);
-			expect(failure).toContain("No API key for provider: runtime-provider");
+			expect(failure).toContain("No API key found for runtime-provider");
 		} finally {
 			await session.dispose();
 		}
@@ -1163,7 +1170,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			const { requests, failure } = await promptOutcome(session);
 			expect(requests).toEqual([]);
-			expect(failure).toContain("No API key for provider: runtime-provider");
+			expect(failure).toContain("No API key found for runtime-provider");
 		} finally {
 			await session.dispose();
 		}
@@ -1234,7 +1241,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			const { requests, failure } = await promptOutcome(session);
 			expect(requests).toEqual([]);
-			expect(failure).toContain("No API key for provider: runtime-provider");
+			expect(failure).toContain("No API key found for runtime-provider");
 		} finally {
 			await session.dispose();
 		}
@@ -1634,7 +1641,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			const { requests, failure } = await promptOutcome(session);
 			expect(requests).toEqual([]);
-			expect(failure).toContain("No API key for provider: runtime-provider");
+			expect(failure).toContain("No API key found for runtime-provider");
 		} finally {
 			await session.dispose();
 		}

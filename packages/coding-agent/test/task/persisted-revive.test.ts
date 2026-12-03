@@ -2247,7 +2247,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			artifactsDir: cwd,
 			keepAlive,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, result.error).toBe(0);
 		if (!spawned) throw new Error("Expected the spawn to create a session");
 		return spawned;
 	}
@@ -2941,7 +2941,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			sessionFile: parentFile,
 			artifactsDir: childrenDir,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, result.error).toBe(0);
 
 		const restored = new AgentRegistry();
 		await registerPersistedSubagents(restored, parentFile);
