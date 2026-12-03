@@ -244,6 +244,10 @@ describe("advisor auto thinking level", () => {
 					},
 				],
 			});
+			// The advisor runs on a model the primary does not use: a cooldown is the whole tree's, so a failure on
+			// a shared model would move the primary off its own route too.
+			const advisorModel = getBundledModel("anthropic", "claude-haiku-4-5");
+			if (!advisorModel) throw new Error("Expected bundled anthropic/claude-haiku-4-5 to exist");
 			const primary = createMockModel({ handler: { content: ["primary complete"] } });
 			const advisorMock = createMockModel();
 			const wire: Array<{ id: string; reasoning: Effort | undefined }> = [];
@@ -257,7 +261,7 @@ describe("advisor auto thinking level", () => {
 				},
 				(m, context, options) => {
 					wire.push({ id: m.id, reasoning: options?.reasoning });
-					if (m.id === model.id && !failed) {
+					if (m.id === advisorModel.id && !failed) {
 						failed = true;
 						advisorMock.push({
 							throw: "Devin stream error failed_precondition: Your daily usage quota has been exhausted. Your quota will reset after 60s.",
@@ -269,7 +273,7 @@ describe("advisor auto thinking level", () => {
 				},
 			);
 			vi.spyOn(modelRegistry.authStorage.limits, "markReached").mockResolvedValue({ switched: false });
-			s.settings.setModelRole("advisor", `${model.provider}/${model.id}:low`);
+			s.settings.setModelRole("advisor", `${advisorModel.provider}/${advisorModel.id}:low`);
 			s.setThinkingLevel(Effort.High);
 			expect(s.setAdvisorEnabled(true)).toBe(true);
 			const advisor = s.getAdvisorAgent();
@@ -282,7 +286,7 @@ describe("advisor auto thinking level", () => {
 			await s.agent.prompt("fall back from fixed effort to auto");
 			await fellBack.promise;
 			expect(wire).toEqual([
-				{ id: model.id, reasoning: Effort.Low },
+				{ id: advisorModel.id, reasoning: Effort.Low },
 				{ id: "fallback", reasoning: unverified ? undefined : Effort.High },
 			]);
 
@@ -295,7 +299,7 @@ describe("advisor auto thinking level", () => {
 			vi.spyOn(Date, "now").mockReturnValue(Date.now() + 120_000);
 			await s.agent.prompt("restore the fixed-effort advisor");
 			expect(await s.waitForAdvisorCatchup(5000)).toBe(true);
-			expect(wire.at(-1)).toEqual({ id: model.id, reasoning: Effort.Low });
+			expect(wire.at(-1)).toEqual({ id: advisorModel.id, reasoning: Effort.Low });
 		});
 	}
 });
