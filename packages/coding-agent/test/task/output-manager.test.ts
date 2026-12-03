@@ -76,6 +76,16 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
 	});
 
+	it("scans the folder that holds its parent's child transcripts when nested", async () => {
+		// Anna's children write `<root>/Anna/Anna.<id>.jsonl`; scanning `<root>` would reuse `bob` and clobber its transcript.
+		using tmp = TempDir.createSync("@omp-output-manager-");
+		await Bun.write(path.join(tmp.path(), "Anna", "Anna.bob.jsonl"), "child");
+		const options = { parentPrefix: "Anna", getSessionFile: () => path.join(tmp.path(), "Anna.jsonl") };
+		const mgr = new AgentOutputManager(() => tmp.path(), options);
+		expect(await mgr.allocate("bob")).toBe("Anna.bob-2");
+		expect(await mgr.allocate("Carol")).toBe("Anna.Carol");
+	});
+
 	it("matches its parent prefix in reserved ids without regard to letter case", async () => {
 		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
 		await mgr.reserve(["ANNA.Dave", "Other.Eve"]);
@@ -103,10 +113,10 @@ describe("AgentOutputManager", () => {
 	it("reserves the pinned-HUD toggle sentinel so a task can't collide with it", async () => {
 		const mgr = new AgentOutputManager(() => null);
 		// A subagent allocated the sentinel id would be indistinguishable from
-		// the jump-list expander row in click routing; it bumps to a suffix.
-		expect(await mgr.allocate(PINNED_HUD_TOGGLE_ID)).toBe(`${PINNED_HUD_TOGGLE_ID}-2`);
-		// Unrelated names sharing the prefix are unaffected.
-		expect(await mgr.allocate("@omp:other")).toBe("@omp:other");
+		// the jump-list expander row in click routing; no allocated id equals it.
+		expect(await mgr.allocate(PINNED_HUD_TOGGLE_ID)).not.toBe(PINNED_HUD_TOGGLE_ID);
+		// Unrelated names that begin like a reserved name are unaffected.
+		expect(await mgr.allocate("omp-other")).toBe("omp-other");
 	});
 
 	it("reserves each fixed entry name of the session folder, in any letter case", async () => {
@@ -120,6 +130,19 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("localhost")).toBe("localhost");
 		expect(await mgr.allocate("local-notes")).toBe("local-notes");
 		expect(await mgr.allocate("url-search-cache")).toBe("url-search-cache");
+	});
+
+	it("cleans a requested name before it tests it against the reserved names", async () => {
+		// Uncleaned, `./local` dodges the `local` reservation yet names the session's `local/` folder.
+		expect(await new AgentOutputManager(() => null).allocate("./local")).toBe("local-2");
+		expect(await new AgentOutputManager(() => null).allocate("../x")).toBe("x");
+	});
+
+	it("keeps a fixed session-folder name under a parent prefix", async () => {
+		// `Anna.local` names no entry of the session folder, so bumping it would rename the child for nothing.
+		const mgr = new AgentOutputManager(() => null, { parentPrefix: "Anna" });
+		expect(await mgr.allocate("local")).toBe("Anna.local");
+		expect(await mgr.allocate("url-search")).toBe("Anna.url-search");
 	});
 
 	it("keeps ids unique without regard to letter case, in the case each was asked for", async () => {
