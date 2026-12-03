@@ -7,7 +7,6 @@ import {
 	generateHandoff,
 	generateHandoffFromContext,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AssistantMessage, Model, ToolCall } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
@@ -63,6 +62,15 @@ function getTestModel(): Model {
 	return model;
 }
 
+/** A model off Anthropic Messages, whose cache `tool_choice` does not key. */
+function getOpenAIModel(): Model {
+	const model = getBundledModel("openai", "gpt-5.4");
+	if (!model) {
+		throw new Error("Expected built-in openai model to exist");
+	}
+	return model;
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -99,7 +107,7 @@ describe("handoff summary injection", () => {
 });
 
 describe("handoff helpers", () => {
-	test("generates handoff with the live cache prefix and tool use disabled", async () => {
+	test("generates handoff with the live cache prefix and drops the reply's tool calls", async () => {
 		const strayToolCall: ToolCall = { type: "toolCall", id: "call_1", name: "read", arguments: {} };
 		const completeSimpleSpy = vi
 			.spyOn(ai, "completeSimple")
@@ -138,10 +146,11 @@ describe("handoff helpers", () => {
 		expect(options).toMatchObject({
 			apiKey: "test-key",
 			reasoning: Effort.High,
-			toolChoice: "none",
 			initiatorOverride: "agent",
 			metadata: { session: "handoff-test" },
 		});
+		// Anthropic Messages keys its messages cache on `tool_choice`, which the live turn does not send.
+		expect(options?.toolChoice).toBeUndefined();
 
 		const lastMessage = context.messages[context.messages.length - 1];
 		if (!lastMessage) throw new Error("Expected trailing handoff prompt message");
@@ -159,11 +168,11 @@ describe("handoff helpers", () => {
 		expect(promptBlock.text).toContain("preserve failing test name");
 	});
 
-	test("generateHandoffFromContext forwards cache routing and forces no-tools", async () => {
+	test("generateHandoffFromContext forwards cache routing and the live turn's thinking settings, and forces no-tools", async () => {
 		const completeSimpleSpy = vi
 			.spyOn(ai, "completeSimple")
 			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "## Goal\nGo" }]));
-		const model = getTestModel();
+		const model = getOpenAIModel();
 		const context = {
 			systemPrompt: ["Live system prompt"],
 			tools: [],
@@ -175,12 +184,12 @@ describe("handoff helpers", () => {
 				apiKey: "test-key",
 				sessionId: "sess-1:side:42",
 				promptCacheKey: "sess-1",
-				// Caller-provided reasoning/toolChoice must be overridden by the
-				// handoff contract below.
+				// The live turn's thinking settings, which the provider's cache keys on.
 				reasoning: Effort.Low,
+				thinkingBudgets: { low: 2048 },
+				// A caller-provided toolChoice is overridden by the handoff contract below.
 				toolChoice: "auto",
 			},
-			thinkingLevel: ThinkingLevel.Medium,
 		});
 
 		expect(document).toBe("## Goal\nGo");
@@ -195,7 +204,8 @@ describe("handoff helpers", () => {
 			sessionId: "sess-1:side:42",
 			promptCacheKey: "sess-1",
 			toolChoice: "none",
-			reasoning: Effort.Medium,
+			reasoning: Effort.Low,
+			thinkingBudgets: { low: 2048 },
 		});
 	});
 
@@ -209,7 +219,7 @@ describe("handoff helpers", () => {
 				),
 			)
 			.mockResolvedValueOnce(createAssistantMessage([{ type: "text", text: "## Goal\nRecovered on retry" }]));
-		const model = getTestModel();
+		const model = getOpenAIModel();
 		const tools = [createHandoffTool()];
 		const context = {
 			systemPrompt: ["Live system prompt"],
@@ -222,8 +232,8 @@ describe("handoff helpers", () => {
 				apiKey: "test-key",
 				sessionId: "sess-auto-only:side:42",
 				promptCacheKey: "sess-auto-only",
+				reasoning: Effort.Medium,
 			},
-			thinkingLevel: ThinkingLevel.Medium,
 		});
 
 		expect(document).toBe("## Goal\nRecovered on retry");
@@ -256,11 +266,34 @@ describe("handoff helpers", () => {
 		});
 	});
 
+	test("generateHandoffFromContext asks again with tool use off when an Anthropic reply stops to call a tool", async () => {
+		const toolCall: ToolCall = { type: "toolCall", id: "call_1", name: "handoff_probe", arguments: {} };
+		const completeSimpleSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValueOnce({
+				...createAssistantMessage([{ type: "text", text: "Let me check the probe first." }, toolCall]),
+				stopReason: "toolUse",
+			})
+			.mockResolvedValueOnce(createAssistantMessage([{ type: "text", text: "## Goal\nFinish the probe" }]));
+		const context = {
+			systemPrompt: ["Live system prompt"],
+			tools: [createHandoffTool()],
+			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
+		};
+
+		const document = await generateHandoffFromContext(context, getTestModel(), {
+			streamOptions: { apiKey: "test-key", reasoning: Effort.Medium },
+		});
+
+		expect(document).toBe("## Goal\nFinish the probe");
+		expect(completeSimpleSpy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual([undefined, "none"]);
+	});
+
 	test("generateHandoffFromContext surfaces unrelated provider 400 without retrying", async () => {
 		const completeSimpleSpy = vi
 			.spyOn(ai, "completeSimple")
 			.mockResolvedValueOnce(createAssistantError(400, "400 Bad Request: unsupported max_tokens; param=max_tokens"));
-		const model = getTestModel();
+		const model = getOpenAIModel();
 		const tools = [createHandoffTool()];
 		const context = {
 			systemPrompt: ["Live system prompt"],
@@ -273,8 +306,8 @@ describe("handoff helpers", () => {
 				apiKey: "test-key",
 				sessionId: "sess-unrelated-400:side:42",
 				promptCacheKey: "sess-unrelated-400",
+				reasoning: Effort.Medium,
 			},
-			thinkingLevel: ThinkingLevel.Medium,
 		}).catch((caught: unknown) => caught);
 
 		if (!(error instanceof Error)) throw new Error("Expected handoff generation to reject");

@@ -50,6 +50,9 @@ export interface MessagesRequest {
 	system?: unknown;
 	tools?: WireTool[];
 	messages: WireMessage[];
+	/** The thinking parameters, which Anthropic keys the messages cache on. */
+	thinking?: unknown;
+	output_config?: { effort?: unknown };
 }
 
 /** How many image blocks each of `request`'s messages sends. */

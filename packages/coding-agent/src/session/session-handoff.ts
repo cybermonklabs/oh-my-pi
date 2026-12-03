@@ -1,13 +1,7 @@
 /** Handoff document generation. Committing the document as a compaction entry is owned by SessionMaintenance. */
 
 import * as path from "node:path";
-import {
-	type Agent,
-	type AgentMessage,
-	resolveTelemetry,
-	type StreamFn,
-	type ThinkingLevel,
-} from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { generateHandoffFromContext, renderHandoffPrompt } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
@@ -19,6 +13,7 @@ import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types
 import type { SessionManager } from "./session-manager";
 
 import { cfgCompactionHandoffSaveToDisk } from "./context-settings";
+import { cfgThinkingBudgets } from "./settings";
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
@@ -45,10 +40,8 @@ export interface SessionHandoffHost {
 	sideStreamFn: StreamFn;
 	obfuscator(): SecretObfuscator | undefined;
 	model(): Model | undefined;
-	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
 	getPromptCacheKeyForModel(model: Model): string | undefined;
-	baseSystemPrompt(): string[];
 	setSkipPostTurnMaintenance(timestamp: number | undefined): void;
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	deobfuscateFromProvider(text: string): string;
@@ -151,13 +144,9 @@ export class SessionHandoff {
 				},
 			];
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
-			// Base system prompt, not a per-turn `before_agent_start` hook override —
-			// the document seeds the post-compaction context and must not carry
-			// prompt-specific hook state.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-			);
+			// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
+			// live turn sent, so the request reads the turn's cached system prompt and conversation.
+			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
@@ -166,6 +155,12 @@ export class SessionHandoff {
 					preferWebsockets: false,
 					serviceTier: this.#host.effectiveServiceTier(model),
 					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
+					// The live turn's thinking settings: providers key the cached conversation on them (Anthropic's
+					// thinking parameters, OpenAI's `reasoning.effort`). The budgets fall back to the settings as the
+					// session's primary stream does.
+					reasoning: this.#host.agent.state.thinkingLevel,
+					disableReasoning: this.#host.agent.state.disableReasoning,
+					thinkingBudgets: this.#host.agent.thinkingBudgets ?? cfgThinkingBudgets.get(this.#host.settings),
 					initiatorOverride: "agent",
 					signal: handoffSignal,
 				},
@@ -181,11 +176,6 @@ export class SessionHandoff {
 						return stream.result();
 					},
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId()),
-					// Honor the user's /model thinking selection on the handoff path.
-					// Clamped per-model inside generateHandoffFromContext via
-					// resolveCompactionEffort so unsupported-effort models don't trip
-					// requireSupportedEffort.
-					thinkingLevel: this.#host.thinkingLevel(),
 				},
 			);
 			const handoffText = this.#host.deobfuscateFromProvider(rawHandoffText);
