@@ -81,6 +81,7 @@
 
 ### Fixed
 
+- A prompt sent without `streamingBehavior` (ACP, RPC, SDK) while the agent works on its own (an IRC wake, a background result, a continuation) no longer fails with "Agent is already processing": it waits for that turn and runs next
 - The `bash` tool's `jq` builtin no longer copies input at every filter step, avoiding excessive agent memory use when `jq -s` reads large files.
 - A `/tan` clone revived from disk keeps the spawn policy it ran with before parking, so its first request retains the spawn guidance in `eval`'s description. Older records without a spawn policy still deny spawning.
 - When a resumed session rebuilds its prompt after the cache entry expires, its first request still tells the model about unmounted devices announced in the conversation, even if the rebuild removes other devices from the prompt itself.
