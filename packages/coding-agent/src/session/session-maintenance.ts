@@ -4006,6 +4006,7 @@ export class SessionMaintenance {
 
 		const triedRoutes = new Set<string>();
 		let cooling: unknown;
+		console.log(`OWDIAG compaction candidates ${candidates.map(c => `${c.provider}/${c.id}`).join(",")}`);
 		for (const configured of candidates) {
 			// Each candidate goes to the route the router chooses for it, before its request is built: a cooling
 			// candidate's chain serves, and one with no route that can serve is passed over.
@@ -4020,7 +4021,9 @@ export class SessionMaintenance {
 			const route = `${candidate.provider}/${candidate.id}`;
 			if (triedRoutes.has(route)) continue;
 			triedRoutes.add(route);
+			console.log(`OWDIAG compaction route ${route}`);
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+			console.log(`OWDIAG compaction key ${apiKey ? "yes" : "no"} native=${shouldUseProviderNativeCompaction(candidate, preparation.settings)}`);
 			if (!apiKey) continue;
 			if (
 				nativeCompactionFailure &&

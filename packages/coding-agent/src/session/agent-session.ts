@@ -4987,7 +4987,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #chooseSideRoute(model: Model, signal?: AbortSignal): Promise<Model> {
 		for (;;) {
+			console.log(`OWDIAG side choose for ${model.provider}/${model.id}`);
 			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(model), signal });
+			console.log(`OWDIAG side answer ${answer.kind} ${"candidate" in answer ? `${answer.candidate.model.provider}/${answer.candidate.model.id}` : ""} ${"cooling" in answer ? JSON.stringify(answer.cooling).slice(0, 200) : ""}`);
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
