@@ -77,6 +77,7 @@ import type {
 	AgentMessage,
 	AgentRouteChange,
 	AgentRouteHook,
+	AgentRouteStop,
 	AgentRunRoute,
 	AgentState,
 	AgentTool,
@@ -608,6 +609,8 @@ export class Agent {
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#routeHook?: AgentRouteHook;
 	#onRouteChange?: AgentRouteChange;
+	/** The stop the last run ended with when its route hook let no request go out (`agent_end.stop`). */
+	#lastRunStop?: AgentRouteStop;
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#missingContextMessageProvider?: AgentLoopConfig["getMissingContextMessages"];
 	#telemetry?: AgentLoopConfig["telemetry"];
@@ -1559,6 +1562,14 @@ export class Agent {
 	}
 
 	/**
+	 * The stop the last run ended with when its route hook let no request go out ({@link AgentRouteStop}), until
+	 * the next run starts; undefined after a run that sent its requests.
+	 */
+	get lastRunStop(): AgentRouteStop | undefined {
+		return this.#lastRunStop;
+	}
+
+	/**
 	 * The run's route ({@link AgentLoopConfig.chooseRoute}). A route other than the agent's model is installed here
 	 * for the run (its model, with the tokenizer and context window {@link setModel} fits, and its effort), the host
 	 * then follows it ({@link AgentRouteChange}), and the loop gets the agent's messages, which are then the history
@@ -2320,6 +2331,7 @@ export class Agent {
 		this.#state.isStreaming = true;
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
+		this.#lastRunStop = undefined;
 		this.#isPaused = false;
 
 		// Clear Cursor tool result buffer at start of each run
@@ -2569,6 +2581,7 @@ export class Agent {
 						const messages = event.messages.filter(m => !withdrawn.has(m));
 						if (messages.length < event.messages.length) event = { ...event, messages };
 					}
+					if (event.stop) this.#lastRunStop = event.stop;
 				}
 				if (event.type === "turn_start") turnOpen = true;
 				if (event.type === "turn_end") turnOpen = false;

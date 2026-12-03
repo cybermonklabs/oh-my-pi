@@ -3324,7 +3324,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Only a completed explicit selection, including same-model reselection, takes ownership.
 				if (selection === "explicit") this.#prewalk.releaseHandoff();
 			},
-			clearActiveRetryFallback: () => this.#recovery.clearActiveRetryFallback(),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
@@ -3416,7 +3415,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
-			initialRetryFallback: config.initialRetryFallback,
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
 			exclusiveRetryFallbackRole: config.exclusiveRetryFallbackRole,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
@@ -4024,10 +4022,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.retryFallbackChainKeys(selector, model, options),
 			findRetryFallbackCandidates: (role, selector, model) =>
 				this.#recovery.findRetryFallbackCandidates(role, selector, model),
-			isRetryFallbackEntrySuppressed: (selector, model) =>
-				this.#recovery.isRetryFallbackEntrySuppressed(selector, model),
-			noteRetryFallbackCooldown: (selector, retryAfterMs, errorMessage) =>
-				this.#recovery.noteRetryFallbackCooldown(selector, retryAfterMs, errorMessage),
+			modelRouter: () => this.#router,
 			recordCyberPolicyRefusal: failure => this.#recovery.recordCyberPolicyRefusal(failure),
 			cyberPolicyClosure: () => this.#cyberPolicyClosure,
 			createCodexCompactionContext: createMaintenanceCodexCompactionContext,
@@ -4266,16 +4261,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			change => this.#installRoute(change),
 		);
 		this.addDisposer(() => this.agent.setRouteHook(undefined));
-		this.addDisposer(
-			this.#cyberPolicyClosure.onChange(() => {
-				if (this.#cyberPolicyClosure.active) {
-					this.#recordCyberPolicyHoldEntry();
-					return;
-				}
-				// The end comes on a timer: an advisor's held batch resumes as this tree's own work, in its scope.
-				runInModelCallScope(this.#cyberPolicyClosure, () => this.#advisors.resumeAfterClosedRoute());
-			}),
-		);
+		this.addDisposer(this.#cyberPolicyClosure.onChange(() => this.#recordCyberPolicyHoldEntry()));
 		this.#restoreRecordedCooldowns();
 
 		const handoffHost: SessionHandoffHost = {
@@ -4995,9 +4981,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<void> {
 		const previousEditMode = this.#routeFromEditMode ?? this.#tools.resolveActiveEditMode();
 		this.#routeFromEditMode = undefined;
+		const previousSystemPrompt = [...this.agent.state.systemPrompt];
+		const previousTools = [...this.agent.state.tools];
 		await this.#followModelSwitch(from, to);
 		await this.#tools.syncAfterModelChange(previousEditMode, { retryFallback: true });
-		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel);
+		// A refusal credit replays the refused request's frozen `system` and `tools`: it holds only while the switch
+		// kept both.
+		const { systemPrompt, tools } = this.agent.state;
+		const surfaceKept =
+			this.#tools.resolveActiveEditMode() === previousEditMode &&
+			Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
+			tools.length === previousTools.length &&
+			tools.every((tool, index) => tool === previousTools[index]);
+		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept);
 		if (!(await this.#maintenance.fitContextToRoute(to))) {
 			logger.warn("The run's route cannot hold the context, compacted or not", {
 				route: formatModelStringWithRouting(to),
@@ -6744,7 +6740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// below can pick one; the turn then goes on in a new run, whose route hook serves it on the
 			// next model of the requested model's chain that is not cooling.
 			this.#recovery.recordCyberPolicyRefusal(msg);
-			if (await this.#recovery.continueAfterCyberPolicyRefusal(msg)) {
+			if (await this.#recovery.continueOnNextRoute(msg)) {
 				maintenanceRoute("cyber-policy-next-route");
 				await settleContinuing({ willContinue: true });
 				return;
@@ -7056,27 +7052,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
 		try {
-			// During an automatic-retry saga the primary model's selector cooldown
-			// can expire while a chain-tail fallback is still mid-backoff. Restoring
-			// the primary then would reset the retry budget and re-enter a model
-			// that just failed — an unbounded loop. Skip the cooldown-expiry revert
-			// for retries; the primary can still be restored on the next user
-			// prompt or after the saga terminates.
-			const isAutomaticRetry = request.options.source === "automatic-retry";
-			const reverted = isAutomaticRetry ? false : await this.#recovery.maybeRestoreRetryFallbackPrimary();
+			// No restore here: the continued run's route hook chooses its route, the requested model's
+			// first once its cooldown ended, and fits the context to it before the run's first request.
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "post-restore-unavailable" };
-			}
-			// A cooldown-expiry revert can drop the active window below the
-			// accumulated context. The user-prompt path re-checks context after
-			// the revert via runPrePromptCompactionIfNeeded; the auto-continue
-			// path must do the same so agent.continue() never sends a
-			// predictably oversized request to the reverted (smaller) model.
-			if (reverted) {
-				await this.#maintenance.runPrePromptCompactionIfNeeded([]);
-				if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
-					return { status: "skipped", reason: "post-restore-unavailable" };
-				}
 			}
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
@@ -11966,7 +11945,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let unstartedRun: { systemPrompt: string[] | undefined } | undefined;
 		try {
 			options?.onPromptAdmitted?.();
-			await this.#recovery.maybeRestoreRetryFallbackPrimary();
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			const autoPrewalkTask = this.#isAutoPrewalkTask(message);
@@ -12001,21 +11979,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// one (a `!command` apiKey that produced nothing, stored credentials that
 			// cannot serve now, including an OAuth account pool none of whose accounts
 			// can) is left to the turn, whose resolver fails retryably so auto-retry
-			// covers it. Any other provider without a key, a pool whose credentials the
-			// user removed included, walks the retry fallback chain first; a pool that
-			// refuses then names itself, not the provider.
+			// covers it. For any other provider without a key the run's route hook
+			// serves the turn on the next model of the chain that has one (or waits for
+			// one that cools); only when none can is the missing key reported. A pool
+			// that refuses then names itself, not the provider.
 			let apiKey: string | undefined;
 			let poolRefusal: AIError.AccountPoolUnavailableError | undefined;
 			try {
-				apiKey = await logger.time("prompt:apiKey", () => this.#modelRegistry.getApiKey(model, this.sessionId));
+				apiKey = await logger.time("prompt:apiKey", () =>
+					this.#modelRegistry.getApiKey(model, this.sessionId, { signal: setupAbort.signal }),
+				);
 			} catch (error) {
+				if (setupAbort.signal.aborted) return false;
 				if (!(error instanceof AIError.AccountPoolUnavailableError)) throw error;
 				poolRefusal = error;
 			}
+			if (setupAbort.signal.aborted) return false;
 			if (
 				!apiKey &&
 				!(await this.#modelRegistry.missingKeyMayRecover(model.provider, this.sessionId, setupAbort.signal)) &&
-				!(await this.#recovery.applyMissingCredentialFallback(setupAbort.signal))
+				!(await this.#recovery.hasRouteWithoutRequestedKey(setupAbort.signal))
 			) {
 				if (setupAbort.signal.aborted) return false;
 				if (poolRefusal) throw poolRefusal;

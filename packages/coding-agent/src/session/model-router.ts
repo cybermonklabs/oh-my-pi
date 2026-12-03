@@ -105,6 +105,8 @@ export interface RouteRequest<T extends RouteCandidate> {
 	admits?(candidate: T, signal: AbortSignal | undefined): boolean | Promise<boolean>;
 	/** `false` reads no key: the answer then only says which candidate is open. */
 	key?: false;
+	/** The provider session keys resolve for, when not the session's own (an advisor's). */
+	keySessionId?: string;
 }
 
 /** A recorded cooldown, as {@link ModelRouter} hands it to its `onRecord` listener. */
@@ -275,7 +277,7 @@ export class ModelRouter {
 				return { kind: "model", candidate, apiKey: undefined };
 			}
 			const apiKey = await abortable(
-				probeModelApiKey(this.#registry, candidate.model, this.#sessionId(), { signal }),
+				probeModelApiKey(this.#registry, candidate.model, request.keySessionId ?? this.#sessionId(), { signal }),
 				signal,
 			);
 			if (signal?.aborted) return ABORTED;
