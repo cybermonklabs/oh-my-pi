@@ -11485,7 +11485,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedCustomPrompt(
 		message: Pick<CustomMessage, "content">,
-		options: { queueChipText?: string } | undefined,
+		options: Pick<CustomPromptOptions, "inputAdmission" | "queueChipText"> | undefined,
 		followUps: PromptFollowUps | undefined,
 	): void {
 		if (!followUps?.held) return;
@@ -11495,7 +11495,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: message.content.filter((part): part is ImageContent => part.type === "image");
 		this.#reportDroppedPrompt(
 			options?.queueChipText ?? this.#getCustomMessageTextContent(message),
-			{ images: images.length > 0 ? images : undefined },
+			{ images: images.length > 0 ? images : undefined, inputAdmission: options?.inputAdmission },
 			followUps,
 		);
 	}
@@ -12838,16 +12838,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Hand a prompt that never reached the agent back to the host, with the follow-ups
-	 * that rode on it. Synthetic prompts only release their follow-ups.
+	 * that rode on it. Synthetic and explicitly withdrawn prompts are not handed
+	 * back to the host.
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "synthetic" | "inputAdmission"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
 		const unsent = followUps?.handBack() ?? [];
-		if (options?.synthetic) return;
+		if (options?.synthetic || options?.inputAdmission?.withdrawn) return;
 		this.#promptDropped?.({
 			text,
 			images: options?.images,
