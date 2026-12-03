@@ -133,9 +133,9 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("model");
 	}
 
-	/** The model the session asked for: the peer's mirror names only the route serving it, so that route. */
+	/** The model the session asked for; {@link model} is the route serving its runs. */
 	get requestedModel(): Model | undefined {
-		return this.#field("model");
+		return this.#field("requestedModel");
 	}
 
 	get thinkingLevel(): ThinkingLevel | undefined {
