@@ -139,15 +139,23 @@ export interface RouteStopShape {
 	reason?: string;
 }
 
-/** A route stop read off an `unknown`: an object with a string `code` (its other fields are read as optional). */
+/** A route stop read off an `unknown`: an object with a string `code`, and each other field of its type. */
 function asRouteStop(value: unknown): RouteStopShape | undefined {
 	if (!value || typeof value !== "object") return undefined;
-	if ("code" in value && typeof value.code === "string") {
-		// Checked: an object whose `code` is a string; the shape's other fields are optional reads.
-		const stop: RouteStopShape = value;
-		return stop;
+	if (!("code" in value) || typeof value.code !== "string") {
+		return "stop" in value ? asRouteStop(value.stop) : undefined;
 	}
-	return "stop" in value ? asRouteStop(value.stop) : undefined;
+	const field = (name: string): unknown => (name in value ? Reflect.get(value, name) : undefined);
+	const text = (name: string) => (typeof field(name) === "string" ? String(field(name)) : undefined);
+	const retryable = field("retryable");
+	const retryAtMs = field("retryAtMs");
+	return {
+		code: value.code,
+		retryable: typeof retryable === "boolean" ? retryable : undefined,
+		route: text("route"),
+		retryAtMs: typeof retryAtMs === "number" ? retryAtMs : undefined,
+		reason: text("reason"),
+	};
 }
 
 /**
@@ -569,8 +577,10 @@ export interface TaskRun {
 	error: string | undefined;
 	/** The mock model ids that received a request, in order. */
 	requests: string[];
-	/** The model the child's transcript saves as its default (`provider/id`). */
+	/** The model the child's transcript saves as its default (`provider/id`), where a transcript was written. */
 	savedDefault: string | undefined;
+	/** Whether the run reports the model that served it as other than the one it asked for. */
+	servedOnAnother: boolean | undefined;
 }
 
 /**
@@ -582,6 +592,8 @@ export async function runTaskSubagent(options: {
 	modelOverride: string | string[];
 	ids: readonly string[];
 	unusableKeys?: readonly string[];
+	/** Settings beside the harness's own. */
+	settings?: Record<string, unknown>;
 }): Promise<TaskRun> {
 	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 	const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
@@ -642,6 +654,7 @@ export async function runTaskSubagent(options: {
 				"todo.enabled": false,
 				"todo.reminders": false,
 				"advisor.enabled": false,
+				...options.settings,
 			}),
 			cyberPolicyClosure: new CyberPolicyClosure(),
 			sessionFile,
@@ -650,11 +663,25 @@ export async function runTaskSubagent(options: {
 			enableMCP: false,
 			enableIrc: false,
 		});
+		// The child's transcript: the file asked for, or one it wrote under the run's home.
+		const transcripts = [
+			sessionFile,
+			...fs
+				.readdirSync(root, { recursive: true, encoding: "utf8" })
+				.filter(file => file.endsWith(".jsonl"))
+				.map(file => path.join(root, file)),
+		].filter(file => fs.existsSync(file));
 		let savedDefault: string | undefined;
-		if (fs.existsSync(sessionFile)) {
-			savedDefault = (await SessionManager.open(sessionFile)).buildSessionContext().models.default;
+		for (const file of transcripts) {
+			savedDefault ??= (await SessionManager.open(file)).buildSessionContext().models.default;
 		}
-		return { exitCode: result.exitCode, error: result.error, requests, savedDefault };
+		return {
+			exitCode: result.exitCode,
+			error: result.error,
+			requests,
+			savedDefault,
+			servedOnAnother: result.resolvedModelIsFallback,
+		};
 	} finally {
 		await AgentLifecycleManager.global().dispose();
 		AgentLifecycleManager.resetGlobalForTests();

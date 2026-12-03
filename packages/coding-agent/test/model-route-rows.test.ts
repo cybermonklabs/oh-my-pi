@@ -18,7 +18,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, Effort, type Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -551,15 +551,15 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 		const { live, requests } = rows.session({
 			model: rows.sol,
 			chains: { [SOL_ROUTE]: [`${OPUS_ROUTE}:low`] },
-			extra: { thinkingLevel: "high" },
+			extra: { thinkingLevel: Effort.High },
 			answer: refusedBySol,
 		});
 
 		await turn(live, "Refused on Sol");
 
 		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
-		expect(requests[0]!.options?.reasoning).toBe("high");
-		expect(requests[1]!.options?.reasoning).toBe("low");
+		expect(requests[0]!.options?.reasoning).toBe(Effort.High);
+		expect(requests[1]!.options?.reasoning).toBe(Effort.Low);
 		expect(live.model?.contextWindow).toBe(CLAUDE_WINDOW);
 
 		const endsAt = Math.max(live.cyberPolicyClosure.endsAt ?? 0, rows.coolingUntil(SOL_ROUTE) ?? 0);
@@ -567,7 +567,7 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 		requests.length = 0;
 		await turn(live, "Back on Sol");
 		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
-		expect(requests[0]!.options?.reasoning).toBe("high");
+		expect(requests[0]!.options?.reasoning).toBe(Effort.High);
 		expect(live.model?.contextWindow).toBe(rows.sol.contextWindow);
 	});
 });

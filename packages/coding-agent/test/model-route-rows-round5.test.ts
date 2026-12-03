@@ -423,6 +423,8 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			modelOverride: ["mock/route-a", "mock/route-b"],
 			ids: ["route-a", "route-b"],
 			unusableKeys: ["route-a"],
+			// Model fallback on, with a chain for another model only: A's own chain is empty.
+			settings: { "retry.modelFallback": true, "retry.fallbackChains": { "mock/route-c": ["mock/route-b"] } },
 		});
 
 		expect({ exitCode: run.exitCode, error: run.error, requests: run.requests }).toEqual({
@@ -457,7 +459,8 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		let failGemini = false;
 		const { live, requests } = rows.session({
 			model: rows.model("openai", "gpt-4o-mini"),
-			chains: { advisor: [`${GEMINI_ROUTE}:low`] },
+			// B's own chain names A bare, as the fallback the finding's batch took from B.
+			chains: { advisor: [`${GEMINI_ROUTE}:low`], [GEMINI_ROUTE]: [SONNET_ROUTE] },
 			roles: { advisor: `${SONNET_ROUTE}:high` },
 			settings: { "advisor.syncBacklog": "1" },
 			answer: () => OK,
@@ -478,10 +481,10 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 
 		const advisor = advisorRequests(requests);
 		expect(advisor[0]?.route).toBe(GEMINI_ROUTE);
-		expect(advisor[0]?.options?.reasoning).toBe("low");
+		expect(advisor[0]?.options?.reasoning).toBe(Effort.Low);
 		const onA = advisor.filter(request => request.route === SONNET_ROUTE);
 		expect(onA.length).toBeGreaterThanOrEqual(2);
-		expect(onA.map(request => request.options?.reasoning)).toEqual(onA.map(() => "high"));
+		expect(onA.map(request => request.options?.reasoning)).toEqual(onA.map(() => Effort.High));
 	});
 
 	it("round 5, finding 18 (do not leave a successful same-model retry inconsistent with its cooldown): a timeout the same model's retry answers cools nothing, and the next turn stays on it", async () => {
