@@ -4952,7 +4952,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				settingsApproval: toolSession.settingsApproval === true,
 				outReplies: outRepliesActive(settings, tuiTranscript),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
-				model: getActiveModelString(),
+				model: (process.env.OMP_DIAG && console.error("DIAG render", getActiveModelString(), new Error().stack?.split("\n").slice(2, 7).join(" | ")), getActiveModelString()),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(renderSettings),
 				personality: agentKind === "sub" ? "none" : cfgPersonality.get(renderSettings),
 				subagent: agentKind === "sub",

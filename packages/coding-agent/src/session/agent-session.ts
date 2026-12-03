@@ -7242,6 +7242,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the whole prompt anyway), and what came due by its time goes out at the run's next request.
 	 */
 	async #releaseWithheldPromptChangesIfDue(): Promise<void> {
+		if (process.env.OMP_DIAG) console.error("DIAG releaseWithheld", this.model?.id, this.#tools.keepsStoredPromptBytes, this.#maintenance.promptCacheLapsed());
 		if (!this.#tools.keepsStoredPromptBytes) return;
 		const lapsed = this.#maintenance.promptCacheLapsed();
 		try {

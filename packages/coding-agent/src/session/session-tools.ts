@@ -2656,6 +2656,7 @@ export class SessionTools {
 	 */
 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
 		const currentEditMode = this.resolveActiveEditMode();
+		if (process.env.OMP_DIAG) console.error("DIAG syncAfterModelChange", JSON.stringify({ model: this.#host.model()?.id, previousEditMode, currentEditMode, retryFallback: options?.retryFallback, inlineNow: this.#currentInlineDescriptors(), inlinePrompt: this.#promptInlineDescriptors }));
 		if (options?.retryFallback) {
 			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
 			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) await this.refreshBaseSystemPrompt();
