@@ -475,9 +475,9 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			answer: () => OK,
 			advisor: model => {
 				if (routeOf(model) !== GEMINI_ROUTE || !failGemini) return OK;
-				// A becomes free just as B fails.
-				failGemini = false;
-				clockAt(sonnetEnds + 1_000);
+				// A becomes free just as B first fails; B fails every request of the batch, so no same-model retry
+				// of B answers it and the batch walks on.
+				if (Date.now() < sonnetEnds) clockAt(sonnetEnds + 1_000);
 				return ADVISOR_OVERLOADED;
 			},
 		});
@@ -486,6 +486,7 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		await advisorBatch(live, "The first batch, while A cools");
 		failGemini = true;
 		await advisorBatch(live, "The second batch, B fails");
+		failGemini = false;
 		await advisorBatch(live, "The third batch");
 
 		const advisor = advisorRequests(requests);
