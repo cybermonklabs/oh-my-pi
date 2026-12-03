@@ -2533,7 +2533,8 @@ export class AcpAgent implements Agent {
 		];
 
 		const models = session.getAvailableModels();
-		const currentModel = session.model;
+		// ACP's current model and its effort are the model the session asked for, not the route serving it.
+		const currentModel = session.requestedModel ?? session.model;
 		if (models.length > 0) {
 			configOptions.push({
 				id: MODEL_CONFIG_ID,
@@ -2555,7 +2556,7 @@ export class AcpAgent implements Agent {
 			category: "thought_level",
 			type: "select",
 			currentValue: this.#toThinkingConfigValue(
-				session.model?.reasoning ? this.#getConfiguredThinkingLevel(session) : undefined,
+				currentModel?.reasoning ? this.#getConfiguredThinkingLevel(session) : undefined,
 			),
 			options: this.#buildThinkingOptions(session),
 		});

@@ -334,7 +334,7 @@ export default function (pi: ExtensionAPI) {
 - `deliverAs: "nextTurn"` — kept out of the editable pending-message UI; while streaming it waits for the next turn, and when idle without `triggerTurn` it is appended to context/history without starting a turn
 - `deliverAs: "aside"` — injected at the next agent step boundary without interrupting the current tool batch, except that it ends a running interruptible `wait` (the wait returns "Wait interrupted by message." and its job keeps running); when idle it normally starts a turn. Plan mode or user-interrupt auto-resume suppression folds it into context instead, unless `triggerTurn` is true: an aside sent with `triggerTurn` that no running turn consumes starts a turn even then, and folds only when a user interrupt came after it was sent
 - `triggerTurn: true` — starts a turn when idle (also honored with `deliverAs: "nextTurn"`: idle prompts immediately; while streaming the queued message schedules an internal continuation)
-- `origin: "outside"` — the message relays input from outside the session: a person, or a harness on their behalf (for example a person's turn delivered from a chat or ticket system). Only such input ends the session's cyber-policy hold (an OpenAI `cyber_policy` refusal holds OpenAI's routes until input from outside the root session arrives). Leave it unset for messages the extension makes itself or relays from another agent. An omp without the option ignores it
+- `origin: "outside"` — the message relays input from outside the session: a person, or a harness on their behalf (for example a person's turn delivered from a chat or ticket system). Leave it unset for messages the extension makes itself or relays from another agent. No input, outside or not, ends a model's cooldown, the cooldown after an OpenAI `cyber_policy` refusal included: each ends at its deadline. An omp without the option ignores it
 
 When idle without `triggerTurn`, ordinary `sendMessage` delivery appends the
 message without starting a turn. A `display: true` message is rendered
@@ -361,7 +361,7 @@ from another agent. `origin: "outside"` works as for `sendMessage`.
 
 `deliverAs` picks how a submitted message queues while the agent is streaming (default steer, like Enter); an idle session starts a turn either way. `tag` is recorded on the message the input submits (the user message, or the skill prompt message) and so appears on its `message_start`/`message_end` events and in the session file, letting a bridge match the message to the input it forwarded. `listUserInputBuiltinCommands()` (exported from `extensibility/extensions/send-user-input-handler`) lists the built-ins with a `terminalOnly` flag, for completion. SDK embedders that build their own `ExtensionActions` can wire the optional `sendUserInput` action with `sendSessionUserInput(session, text, options, host)` from the same module, where `host` is the `SlashCommandHost` (`slash-commands/types`) their own built-in dispatch uses; without one, a built-in's output only returns to the extension.
 
-`origin: "outside"` marks the text as a person's own input that the extension relays, such as a bridge's typed Send. As with `sendMessage`, only such input ends the session's cyber-policy hold, and only in the root session: an extension in a subagent session that relays with it ends nothing. The prompt or skill the text submits, a relayed `/compact` or `/handoff`, and the prompt a built-in submits carry it; other built-ins read no origin. Leave it unset for input the extension makes itself.
+`origin: "outside"` marks the text as a person's own input that the extension relays, such as a bridge's typed Send. The prompt or skill the text submits, a relayed `/compact` or `/handoff`, and the prompt a built-in submits carry it; other built-ins read no origin. Leave it unset for input the extension makes itself.
 
 Tagged input waiting in the queue is never handed back as editable text, since the editor and RPC clients carry only text and the tag would be lost. It still shows as a queue chip, but Alt+Up steps over it and RPC `remove_queued_message` does not match it, so it stays queued and is delivered with its tag. When the person interrupts (Esc, or RPC `abort_and_restore_queue`), the abort records it in the transcript without starting a turn, tag included, so the bridge can still match it.
 
@@ -381,14 +381,14 @@ Handlers and tool `execute` receive `ctx` with:
 - `cwd`
 - `sessionManager` (read-only)
 - `modelRegistry`, `model`
-- `models` (read-only model query — see below)
+- `models` (model query and failure record — see below)
 - `localProtocolOptions` (optional calling-session `local://` root mapping for external tool bridges)
 - `getContextUsage()`
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context
-- `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, `suppressContinuation`, and `origin`. Pass `origin: "outside"` only when the compaction relays a person's request: then it ends the session's cyber-policy hold, as a person's `/compact` does. An extension's own compaction leaves it unset and keeps the hold
+- `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, `suppressContinuation`, and `origin`. Pass `origin: "outside"` only when the compaction relays a person's request. An extension's own compaction leaves it unset
 - `isIdle()`, `hasPendingMessages()`, `abort()`
 - `shutdown()`
-- `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable, `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`). Pass `input.origin: "outside"` only when the answer relays a person's pick: then the approval or refinement it starts ends the session's cyber-policy hold, as a person's pick in the review does. An extension's own answer leaves it unset and keeps the hold
+- `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable, `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`). Pass `input.origin: "outside"` only when the answer relays a person's pick. An extension's own answer leaves it unset
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected
 - `openPlanReview()`: open the interactive plan review on the newest plan file, like `/plan-review`; resolves `true` once a review awaits an answer, without waiting for a choice. An already-open review is kept rather than replaced. Unlike `/plan-review` it never aborts work: it resolves `false`, silently, while the agent is streaming or compacting, when plan mode is inactive, or when no non-empty plan file exists
 - `sessionModes` (interactive TUI sessions only; `undefined` in print, JSON, RPC, ACP, and subagents): direct control of the built-in plan, vibe, goal, and loop modes without slash commands or dialogs. `getState()` returns a detached snapshot (`plan`/`goal`: `inactive | active | paused`, `vibe`: `inactive | active`, `loop`: `inactive | active | paused`, plus the plan file and goal objective/budget), so an extension that loaded late can read the current state. `set(request)` runs one explicit transition: `{ mode: "plan" | "vibe", action: "enter" | "exit" }`, `{ mode: "goal", action: "enter", objective, tokenBudget? }`, `{ mode: "goal", action: "pause" | "resume" | "drop" }`, `{ mode: "loop", action: "enter", prompt?, limit?, condition? }`, or `{ mode: "loop", action: "exit" }`. Requesting a state that already holds returns `{ ok: true, changed: false }`. Refusals return `{ ok: false, code, message, state }` with `code` `busy` (a turn, compaction, or another mode transition is running; the session is still restoring its saved modes, as during `session_start` or a session switch; or a completed goal is still being torn down), `conflict` (another mode blocks it, as with the slash commands), `disabled` (`extensionHandlers.modeControl` off, or `plan.enabled` / `goal.enabled` off), or `invalid_request`. No transition submits a prompt — send one separately; goal continuation and loop repetition start once the next turn ends. Loop `prompt` is the text repeated after each turn (without it, the user's next typed prompt); on an active loop it replaces that text, and `enter` on a paused loop resumes it. Plan `exit` leaves plan mode fully, restoring tools and model, without approving the plan or deleting its draft. Setting `extensionHandlers.modeControl: false` refuses every `set()` while `getState()` and `mode_changed` keep working.
@@ -488,17 +488,22 @@ If you use raw `setInterval`/`setTimeout` or detached promises instead, you own 
 
 ### Model selection (`ctx.models`)
 
-`ctx.models` is a read-only facade for picking and comparing models the same way core does:
+`ctx.models` picks and compares models the same way core does. Its one write, `recordFailure`, records a failure with the session's router and makes no switch:
 
 - `list()` — authenticated models available this session.
-- `current()` — the live session model (read lazily, so it reflects `/model` switches).
+- `current()` — the route serving the session now (read lazily, so it reflects `/model` switches). It is the requested model unless that model is cooling, when it is the model of the chain that serves meanwhile. `ctx.model` reads the same route.
 - `resolve(spec)` — a model string (`provider/id`, bare id) or role alias (`@slow`, a configured role) → `Model`, honoring the same settings-backed aliases and match preferences as `--model`. Returns `undefined` when nothing matches.
 - `family(model)` — an opaque lineage token for "same family?" checks (Claude point releases share a token; Claude and GPT differ). Compare it; don't persist it (the vocabulary tracks new releases).
+- `recordFailure(model, { reason, untilMs? })` — records a failure of `model` that Oh My Pi did not classify itself, for example a content filter that ended a reply after it sent text. It makes no switch: the model's route (`provider/id` with its `@upstream`) cools until `untilMs`, else for the backoff `reason` reads as (5 minutes when it names no known limit), and a longer cooldown the route already has stands. The session's next run serves on the next model of its chain that is not cooling, and on its own model again once the cooldown ends. The record is the session's: its subagents share it and its transcript keeps it. Returns the cooldown's end (epoch ms).
+- `cooldownUntil(model)` — when the cooldown of `model` ends (epoch ms), or `undefined` while none runs: the cooldown its route has and, for an OpenAI model or one whose family the catalog cannot tell, the session tree's `cyber_policy` cooldown, whichever ends later. No run sends a request to `model` before then.
 
 ```ts
 // Pick a model from a different family than the current one (e.g. a cross-family reviewer).
 const current = ctx.models.current();
 const contrasting = ctx.models.list().find(m => current && ctx.models.family(m) !== ctx.models.family(current));
+
+// A reply the extension's own filter rejected: cool that model for ten minutes; the next run serves elsewhere.
+if (current) ctx.models.recordFailure(current, { reason: "reply rejected by the content filter", untilMs: Date.now() + 600_000 });
 ```
 
 ## 3) Command context (`ExtensionCommandContext`)
