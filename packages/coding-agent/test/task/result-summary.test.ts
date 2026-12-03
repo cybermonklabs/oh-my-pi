@@ -185,7 +185,8 @@ describe("formatTaskResultSummary", () => {
 			{ totalDurationMs: 5 },
 		);
 
-		const element = /<model [^>]*>[\s\S]*?<\/model>/.exec(summary)?.[0] ?? "";
+		// The element closes itself when it carries no text.
+		const element = /<model [^>]*?(?:\/>|>[\s\S]*?<\/model>)/.exec(summary)?.[0] ?? "";
 		expect(element).toContain('served="anthropic/claude-opus-5-5:high"');
 		expect(element).toContain('requested="openai/gpt-6-astra:xhigh"');
 	});
