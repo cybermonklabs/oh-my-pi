@@ -649,7 +649,12 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 			role: "user",
 			content: [
 				{ type: "text", text: "Inspect this screenshot." },
-				{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+				// A decodable 1x1 PNG: the pipeline replaces undecodable bytes with text before any route reads them.
+				{
+					type: "image",
+					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+					mimeType: "image/png",
+				},
 			],
 			timestamp: Date.now(),
 		});
