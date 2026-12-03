@@ -60,7 +60,6 @@ const GEMINI_ROUTE = "google/gemini-2.5-flash";
 const DEEPSEEK_ROUTE = "openrouter/deepseek/deepseek-v4-pro";
 const GLM = "openrouter/z-ai/glm-4.7";
 const SOL_TO_OPUS = { [SOL_ROUTE]: [OPUS_ROUTE] };
-const ADVISOR_OVERLOADED = { throw: "overloaded_error: provider returned error 503" };
 
 const requestedRoute = (live: AgentSession) => {
 	const requested = requestedOf(live);
@@ -476,9 +475,10 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			advisor: model => {
 				if (routeOf(model) !== GEMINI_ROUTE || !failGemini) return OK;
 				// A becomes free just as B first fails; B fails every request of the batch, so no same-model retry
-				// of B answers it and the batch walks on.
+				// of B answers it and the batch walks on. The failure is a reply that ends in error, the kind the
+				// advisor's recovery walks the chain for (session-advisors.ts:2202 at 756d44ac).
 				if (Date.now() < sonnetEnds) clockAt(sonnetEnds + 1_000);
-				return ADVISOR_OVERLOADED;
+				return OVERLOADED;
 			},
 		});
 		expect(live.setAdvisorEnabled(true)).toBe(true);
