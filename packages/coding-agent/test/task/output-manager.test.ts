@@ -3,10 +3,11 @@ import * as path from "node:path";
 import { AgentOutputManager, PINNED_HUD_TOGGLE_ID } from "@oh-my-pi/pi-coding-agent/task/output-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-// Contract: subagent output ids are the requested name, used verbatim the first
-// time and suffixed (`-2`, `-3`, …) only when the same name recurs. A parent
-// prefix nests ids under it. On resume the manager scans existing output and
-// child-session files so it never reuses a name that would clobber prior state.
+// Contract: subagent output ids are the requested name, cleaned to `A-Za-z0-9_-`,
+// then used as is the first time and suffixed (`-2`, `-3`, …) only when the same
+// name recurs. A parent prefix nests ids under it. On resume the manager scans
+// existing output and child-session files so it never reuses a name that would
+// clobber prior state.
 
 describe("AgentOutputManager", () => {
 	it("uses the requested name verbatim and suffixes only on repeat", async () => {

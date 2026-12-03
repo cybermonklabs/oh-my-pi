@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Subagent ids no longer take a folder the session keeps (`local`, `btw-history`, `annotation-drafts`, `url-search`, in any letter case) and no longer differ from another id only in letter case; such a request gets a numbered id such as `local-2`
+- Subagent ids no longer take a folder the session keeps (`local`, `btw-history`, `annotation-drafts`, `url-search`, in any letter case), no longer differ from another id only in letter case, and are cleaned to letters, digits, `-` and `_` (a task name with a space, a dot or a path part gets an id without it); such a request gets a numbered id such as `local-2`, and a nested subagent no longer reuses the id of an earlier child of its parent
 
 ## [18.18.6] - 2026-11-09
 

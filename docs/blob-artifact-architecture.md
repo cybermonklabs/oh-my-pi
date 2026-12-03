@@ -79,7 +79,7 @@ Non-persistent sessions without an adopted manager can store `saveArtifact(...)`
 
 ### Agent output IDs (`agent://`)
 
-`AgentOutputManager` allocates IDs from the requested name, used verbatim the first time and suffixed (`-2`, `-3`, …) only when repeated; repeats are found without regard to letter case. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`). Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; the advisor transcript stem and pinned-HUD toggle sentinel are reserved, and so is each fixed entry of the session folder (`local`, `btw-history`, `annotation-drafts`, `url-search`, listed in `session/artifacts-dir-entries.ts`).
+`AgentOutputManager` allocates IDs from the requested name, cleaned to `A-Za-z0-9_-` (a name that cleans to nothing gets a generated one), used as is the first time and suffixed (`-2`, `-3`, …) only when repeated; repeats are found without regard to letter case. Nested outputs use a dot-qualified parent prefix (for example `Parent.Child`). Initialization scans both `.md` outputs and `.jsonl` child-session files so resume cannot clobber either; a nested manager scans the folder of its parent's children (the parent's session file without `.jsonl`). The advisor transcript stem and pinned-HUD toggle sentinel are reserved, and for an ID without a parent prefix so is each fixed entry of the session folder (`local`, `btw-history`, `annotation-drafts`, `url-search`, listed in `session/artifacts-dir-entries.ts`).
 
 ## Persistence dataflow
 

@@ -2814,7 +2814,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.localProtocolOptions = localProtocolOptions;
 		toolSession.agentOutputManager = new AgentOutputManager(
 			getArtifactsDir,
-			options.parentTaskPrefix ? { parentPrefix: options.parentTaskPrefix } : undefined,
+			options.parentTaskPrefix
+				? {
+						parentPrefix: options.parentTaskPrefix,
+						// A subagent's artifacts dir is its root's; its own children are written beside its session file.
+						getSessionFile: () => sessionManager.getSessionFile(),
+					}
+				: undefined,
 		);
 
 		// Create built-in tools (already wrapped with meta notice formatting)
