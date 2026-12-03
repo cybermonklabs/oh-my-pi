@@ -316,49 +316,43 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
-			// The session history never records a switch onto the spent model.
+			// The session history records only the requested model: no switch onto either fallback.
 			const entries = run.sessionManager.getEntries();
 			const modelChanges = entries.flatMap(entry => (entry.type === "model_change" ? [entry.model] : []));
-			expect(modelChanges).toContain(formatModelString(NEXT_FALLBACK));
 			expect(modelChanges).not.toContain(formatModelString(FALLBACK));
+			expect(modelChanges).not.toContain(formatModelString(NEXT_FALLBACK));
 		});
 
-		it("pins the fallback after a spent one, so the primary is not restored when its cooldown ends", async () => {
-			// The walk's switch from the spent model to the fallback after it is
-			// pinned, like the switch the check before a model call makes from a
-			// depleted model. `cooldown-expiry` restores only an unpinned fallback's
-			// primary.
+		it("returns to the primary once its cooldown ends, and walks past the spent fallback again", async () => {
+			// The walk's move past the spent model holds only for its turn: once the primary's cooldown
+			// ends, the next turn's route is the requested model again.
 			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
 			const requestedModels: string[] = [];
 			const run = startSession(
 				createWalkAgent(PRIMARY, requestedModels, ACCOUNT_POLICY_DENIAL),
-				walkSettings(PRIMARY, {
-					"retry.fallbackChains": chainOf(FALLBACK, NEXT_FALLBACK),
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
-				}),
+				walkSettings(PRIMARY, { "retry.fallbackChains": chainOf(FALLBACK, NEXT_FALLBACK) }),
 			);
 			let now = Date.now();
 			vi.spyOn(Date, "now").mockImplementation(() => now);
 
 			await runTurn(run.session, "Fail on the primary");
-			// Past every fallback cooldown (30 minutes at most), so only the pin keeps
-			// the session on the fallback.
+			// Past every cooldown the first turn recorded.
 			now += 60 * 60 * 1000;
-			await runTurn(run.session, "Stay on the fallback after the cooldown");
+			await runTurn(run.session, "Return to the primary after the cooldown");
 
 			expect(requestedModels).toEqual([
 				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
+				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
 			]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("answers on the fallback after a spent one at the level the spent fallback's selector names", async () => {
-			// The fallback after the spent one names no level, so it takes the level
-			// the switch onto the spent fallback would set: low, which that
-			// fallback's selector names.
+		it("answers on the fallback after a spent one at the requested effort, since its own entry names none", async () => {
+			// A route's effort is its own chain entry's, else the requested effort fitted to it: the spent
+			// fallback's level is no part of the next fallback's run.
 			stubUsageReads({ [formatModelString(CODEX_FALLBACK)]: depletedRead("usage") });
 			const requests: string[] = [];
 			const mock = createMockModel();
@@ -391,9 +385,9 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 
 			expect(requests).toEqual([
 				`${formatModelString(PRIMARY)} at high`,
-				`${formatModelString(NEXT_FALLBACK)} at low`,
+				`${formatModelString(NEXT_FALLBACK)} at high`,
 			]);
-			expect(run.session.thinkingLevel).toBe(Effort.Low);
+			expect(run.session.thinkingLevel).toBe(Effort.High);
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 

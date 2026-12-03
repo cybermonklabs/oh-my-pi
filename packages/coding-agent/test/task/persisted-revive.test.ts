@@ -2242,7 +2242,12 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
 			// Holds no catalog: a park asks it for the model its session ran on, which this registry never held.
-			modelRegistry: { refresh: async () => {}, find: () => undefined } as unknown as ModelRegistry,
+			// Nor any cooldown, which the model-call guard reads from it before each request.
+			modelRegistry: {
+				refresh: async () => {},
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+			} as unknown as ModelRegistry,
 			enableLsp: false,
 			artifactsDir: cwd,
 			keepAlive,
@@ -2936,7 +2941,12 @@ describe("cold revival replays the system prompt the last request sent", () => {
 			id: "prompt-blocks",
 			settings: Settings.isolated(),
 			// Holds no catalog: a park asks it for the model its session ran on, which this registry never held.
-			modelRegistry: { refresh: async () => {}, find: () => undefined } as unknown as ModelRegistry,
+			// Nor any cooldown, which the model-call guard reads from it before each request.
+			modelRegistry: {
+				refresh: async () => {},
+				find: () => undefined,
+				selectorSuppression: () => undefined,
+			} as unknown as ModelRegistry,
 			enableLsp: false,
 			sessionFile: parentFile,
 			artifactsDir: childrenDir,

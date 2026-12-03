@@ -454,6 +454,9 @@ describe("a retryable failure after either revive", () => {
 			await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
 		}
 		warmModels = await wakeModelsAfterRefusal(env, await env.revive("RetryWarm"), "RetryWarm");
+		// The warm wake's failure cooled the spawn's model for the whole process; the cold revive starts from the
+		// same state the warm one did.
+		env.modelRegistry.clearSuppressedSelectors();
 		coldModels = await wakeModelsAfterRefusal(env, await reviveCold(env, "RetryCold"), "RetryCold");
 	}, 60_000);
 
