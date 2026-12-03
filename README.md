@@ -126,3 +126,9 @@ cybermonklabs/legion:
   (setModelTemporary instead of agent.setModel). Controls rebuilt: ba43 4e193037e3, 7f9a 3326731785, d7d6 e315613652,
   756d 939bb883ec, 9aa5 9126c8a50a. Full run 3,330/0/96 + types 0; controls as before; rest 31,150/10/1,964, all 10 also at ba438879.
 - Follow-up posted: dispatch://LINUX-2309/comment/79461914-8433-4f52-a83d-5be497e79a96. Running Jobs: none.
+
+## Round 7 triage (review f447384e of e23d9142), started 21:10Z
+- Brief: notes/round7-brief.md. Slices (subagents, rows only, no source): startup (1,2,4,5,6), boundary (3,9,15,17), runs (7,8,14),
+  side (10,11,12,13,16,E17), stops (18,19,20,E15). Branches legion/LINUX-2309-v7-rows-<slice>, controls
+  legion/LINUX-2309-v7-ctl-ba438879-<slice>; merged rows go to legion/LINUX-2309-v7-rows (based on e23d9142).
+- legion/LINUX-2309-v6 stays at e23d9142 (GPT-6.1 Sol reads it for the verdict).
