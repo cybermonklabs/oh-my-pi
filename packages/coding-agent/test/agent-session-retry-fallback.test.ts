@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { createCompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	type AnthropicFallbackCreditHandle,
@@ -7792,13 +7793,14 @@ describe("AgentSession retry fallback", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry,
-			// The compaction's summary request is a side request: it answers with a short summary.
-			sideStreamFn: (model, context, options) => {
-				mock.push({ content: ["Summary of the earlier conversation."] });
-				return mock.stream(model, context, options);
-			},
 		});
-		// The clock runs (a side request waits out the primary's 200 ms cooldown) and jumps ahead below.
+		// The compaction the chain's smallest window triggers answers with a short summary, sent nowhere.
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "Summary of the earlier conversation.",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		// The clock runs (a cooldown of 200 ms can end) and jumps ahead below.
 		const realNow = Date.now.bind(Date);
 		let offsetMs = 0;
 		vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
