@@ -71,6 +71,7 @@ type PromptCustomMessage = Mock<
 			onPromptQueued?: (queued: readonly unknown[]) => void;
 			onPromptAdmitted?: () => void;
 			origin?: "outside" | "inside";
+			onPromptDropped?: () => void;
 		},
 	) => Promise<void>
 >;
@@ -210,6 +211,7 @@ describe("InputController skill queue chip metadata", () => {
 			streamingBehavior: "steer",
 			queueChipText: "/skill:test-skill arg1 arg2",
 			origin: "outside",
+			onPromptDropped: expect.any(Function),
 		});
 		expect(promptCustomMessage.mock.calls[0]?.[0].details.__queueChipText).toBeUndefined();
 		expect(updatePendingMessagesDisplay).toHaveBeenCalledTimes(1);
@@ -280,6 +282,7 @@ describe("InputController skill queue chip metadata", () => {
 			streamingBehavior: "followUp",
 			queueChipText: "/skill:test-skill arg1 arg2",
 			origin: "outside",
+			onPromptDropped: expect.any(Function),
 		});
 	});
 
@@ -332,6 +335,7 @@ describe("InputController skill queue chip metadata", () => {
 			streamingBehavior: "steer",
 			queueChipText: "/skill:test-skill arg1 arg2",
 			origin: "outside",
+			onPromptDropped: expect.any(Function),
 		});
 		expect(promptCustomMessage.mock.calls[0]?.[0].details.__queueChipText).toBeUndefined();
 	});
