@@ -1,17 +1,16 @@
 /**
- * Where a session's `local://` root lives. Dependency-free so the session manager can place
- * spills (`local://<N>.log`) there without importing the protocol handler.
+ * Where a session's `local://` root lives. Dependency-free (it reads its folder name from the import-free
+ * `session/artifacts-dir-entries`) so the session manager can place spills (`local://<N>.log`) there without
+ * importing the protocol handler.
  */
 import * as os from "node:os";
 import * as path from "node:path";
+import { LOCAL_ROOT_DIR } from "../session/artifacts-dir-entries";
 
 export interface LocalProtocolOptions {
 	getArtifactsDir?: () => string | null;
 	getSessionId?: () => string | null;
 }
-
-/** Name of the session's `local://` root folder inside its artifacts dir. */
-export const LOCAL_ROOT_DIR = "local";
 
 const WINDOWS_LOCAL_ROOT_MAX_CHARS = 180;
 

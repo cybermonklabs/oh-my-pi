@@ -3,9 +3,10 @@
  *
  * Keeps every subagent output id unique within a session without polluting the
  * common case with bookkeeping. With cross-instance messaging enabled, digit-only
- * names get an `Agent` prefix to distinguish them from PIDs. Repeated names get a
- * numeric suffix (e.g. "Anna", "Anna-2", "Anna-3"). With a parent prefix, ids
- * are nested under it (e.g. "Anna.Bob") so hierarchical outputs stay grouped.
+ * names get an `Agent` prefix to distinguish them from PIDs. Repeated names, found
+ * without regard to letter case, get a numeric suffix (e.g. "Anna", "anna-2",
+ * "Anna-3"). With a parent prefix, ids are nested under it (e.g. "Anna.Bob") so
+ * hierarchical outputs stay grouped.
  *
  * This enables reliable agent:// URL resolution and prevents artifact
  * collisions across repeated or nested task invocations.
@@ -13,7 +14,7 @@
 import * as fs from "node:fs/promises";
 import { ADVISOR_TRANSCRIPT_STEM } from "../advisor/transcript-names";
 import type { Settings } from "../config/settings";
-import { LOCAL_ROOT_DIR } from "../internal-urls/local-root";
+import { RESERVED_AGENT_IDS } from "../session/artifacts-dir-entries";
 import { cfgTaskCrossInstance } from "./settings";
 /** HUD expander click target reserved by the allocator so it cannot name a subagent. */
 export const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
@@ -21,13 +22,18 @@ export const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
 /**
  * Manages agent output ID allocation to ensure uniqueness.
  *
- * Repeated allocations of a name get a `-2`, `-3`, … suffix. On resume, scans
- * existing output and child-session files so prior state is never overwritten.
+ * Repeated allocations of a name, found without regard to letter case, get a
+ * `-2`, `-3`, … suffix. On resume, scans existing output and child-session files
+ * so prior state is never overwritten.
  */
 export class AgentOutputManager {
 	#initialized = false;
 	#initializing: Promise<void> | undefined;
-	/** Final ids already handed out, relative to this manager's scope. */
+	/**
+	 * Final ids already handed out, relative to this manager's scope, in lower case: on a
+	 * case-insensitive volume two ids that differ only in letter case name one transcript
+	 * and one folder, so ids compare without regard to case.
+	 */
 	readonly #taken = new Set<string>();
 	readonly #getArtifactsDir: () => string | null;
 	readonly #parentPrefix: string | undefined;
@@ -40,10 +46,14 @@ export class AgentOutputManager {
 		// Reserve the advisor transcript stem: a subagent allocated this id would
 		// write `<id>.jsonl`, clobbering the advisor's `__advisor.jsonl` in the same
 		// artifacts dir. Reserving bumps such a request to `__advisor-2`.
-		this.#taken.add(ADVISOR_TRANSCRIPT_STEM);
+		this.#taken.add(ADVISOR_TRANSCRIPT_STEM.toLowerCase());
 		// Reserve the pinned-HUD toggle sentinel the same way: a colliding agent
 		// id would be indistinguishable from the expander row in click routing.
-		this.#taken.add(PINNED_HUD_TOGGLE_ID);
+		this.#taken.add(PINNED_HUD_TOGGLE_ID.toLowerCase());
+		// Reserve each fixed entry of the session folder: an id equal to one would
+		// write into it or take it as its own folder, and a `/tan` clone that fails
+		// to start removes its folder.
+		for (const id of RESERVED_AGENT_IDS) this.#taken.add(id.toLowerCase());
 	}
 
 	/**
@@ -81,22 +91,20 @@ export class AgentOutputManager {
 			// manager only owns the first segment of whatever remains.
 			const dot = rest.indexOf(".");
 			const segment = dot === -1 ? rest : rest.slice(0, dot);
-			if (segment) this.#taken.add(segment);
+			if (segment) this.#taken.add(segment.toLowerCase());
 		}
 	}
 
-	/** Pick the first free name (base, then `base-2`, `base-3`, …) and reserve it. */
+	/**
+	 * Pick the first free name (base, then `base-2`, `base-3`, …) and reserve it. The
+	 * result keeps the request's letter case.
+	 */
 	#allocateUnique(id: string): string {
 		let candidate = id;
-		// Reserve the session's `local://` root name too: an id of `local` would write
-		// `local.jsonl` beside that root and take the folder as its own directory (a
-		// `/tan` clone that fails to start removes its directory, which would remove the
-		// whole root). Compared without regard to case because a case-insensitive volume
-		// folds `Local` onto `local`.
-		for (let n = 2; this.#taken.has(candidate) || candidate.toLowerCase() === LOCAL_ROOT_DIR; n++) {
+		for (let n = 2; this.#taken.has(candidate.toLowerCase()); n++) {
 			candidate = `${id}-${n}`;
 		}
-		this.#taken.add(candidate);
+		this.#taken.add(candidate.toLowerCase());
 		return this.#parentPrefix ? `${this.#parentPrefix}.${candidate}` : candidate;
 	}
 
@@ -112,7 +120,7 @@ export class AgentOutputManager {
 			}
 			const dot = rest.indexOf(".");
 			const segment = dot === -1 ? rest : rest.slice(0, dot);
-			if (segment) this.#taken.add(segment);
+			if (segment) this.#taken.add(segment.toLowerCase());
 		}
 	}
 
