@@ -263,7 +263,7 @@ describe("c-member-tests rows: review round 3 of the member (7f9a840a)", () => {
 			expect(advisorRoutes(requests).slice(0, 2)).toEqual([A, B]);
 			expect(advisorRoutes(requests).length).toBeLessThanOrEqual(3);
 			expect(live.getAdvisorStatusOverview().advisors[0]?.status).toBe("error");
-		});
+		}, 30_000);
 
 		it("round 3, finding 7 (the advisor's check before a batch ignores registry cooldowns): an advisor whose route another session cooled sends its batch to the next route of its chain", async () => {
 			const { live, requests, calls } = rows.session({

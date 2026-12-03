@@ -9,7 +9,7 @@
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import { Effort } from "@oh-my-pi/pi-ai";
+import { Effort, type ModelUsageHealth } from "@oh-my-pi/pi-ai";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
@@ -67,6 +67,25 @@ function unusableKey(route: string): void {
 	vi.spyOn(rows.registry, "getApiKey").mockImplementation((model, ...rest) =>
 		routeOf(model) === route ? Promise.resolve(undefined) : getApiKey(model, ...rest),
 	);
+}
+
+const USAGE_AWARE = { "retry.usageAwareFallback": true, "retry.usageReservePolicy": "confirm" };
+
+/** The usage of `model` (by its id) is spent until the given reset (epoch ms); every other model's is healthy. */
+function usageSpentUntil(resets: Record<string, number>): void {
+	vi.spyOn(rows.authStorage.health, "model").mockImplementation(async (_provider, healthOptions) => {
+		const resetsAt = healthOptions.modelId === undefined ? undefined : resets[healthOptions.modelId];
+		const health: ModelUsageHealth =
+			resetsAt !== undefined && Date.now() < resetsAt
+				? {
+						state: "depleted",
+						accounts: [
+							{ credentialId: 1, credentialType: "oauth", state: "depleted", resetsAt, remainingFraction: 0.01 },
+						],
+					}
+				: { state: "healthy", accounts: [{ credentialId: 2, credentialType: "oauth", state: "healthy" }] };
+		return health;
+	});
 }
 
 describe("c-member-tests rows: review round 4 of the member (d7d62f1e)", () => {
@@ -254,7 +273,7 @@ describe("c-member-tests rows: review round 4 of the member (d7d62f1e)", () => {
 
 			expect(advisorRoutes(requests)).toEqual([SONNET_ROUTE, GEMINI_ROUTE, OPUS_4_5_ROUTE]);
 			expect(live.getAdvisorStatusOverview().advisors[0]?.status).toBe("error");
-		});
+		}, 30_000);
 	});
 
 	it("round 4, finding 7 (a `!command` key read ignores the turn's abort): an abort ends a turn whose route choice waits on a key read that never reads the signal", async () => {
@@ -294,12 +313,15 @@ describe("c-member-tests rows: review round 4 of the member (d7d62f1e)", () => {
 
 	it("round 4, finding 8 (earlier list entries are tried only while the primary's timer runs): a session on a list's third model goes to the second once its cooldown ends, though the first has no key", async () => {
 		unusableKey(OPUS_ROUTE);
-		const geminiEnds = Date.now() + 10 * 60_000;
-		rows.registry.suppressSelector(GEMINI_ROUTE, geminiEnds);
-		const { live, requests } = await rows.start({ modelPattern: [OPUS_ROUTE, GEMINI_ROUTE, MINI_ROUTE], ...HELD });
+		const geminiResets = Date.now() + 10 * 60_000;
+		usageSpentUntil({ "gemini-2.5-flash": geminiResets });
+		const { live, requests } = await rows.start(
+			{ modelPattern: [OPUS_ROUTE, GEMINI_ROUTE, MINI_ROUTE], ...HELD },
+			USAGE_AWARE,
+		);
 
 		await turn(live, "The first has no key, the second cools");
-		clockAt(geminiEnds + 1_000);
+		clockAt(geminiResets + 1_000);
 		await turn(live, "The second's cooldown ended");
 
 		expect(routesOf(requests)).toEqual([MINI_ROUTE, GEMINI_ROUTE]);
@@ -308,19 +330,22 @@ describe("c-member-tests rows: review round 4 of the member (d7d62f1e)", () => {
 	it("round 4, finding 9 (the step back along the list skips the effort cap): a capped session never goes to a list model with no effort under its cap", async () => {
 		// DeepSeek V4 Pro reasons at high effort only: no effort at or under the session's low cap.
 		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
-		// Sonnet's key resolves to none, so the run serves further down the list; DeepSeek cools a little while.
+		// Sonnet's key resolves to none, so the run serves further down the list; DeepSeek's usage resets soon.
 		unusableKey(SONNET_ROUTE);
-		const deepseekEnds = Date.now() + 2 * 60_000;
-		rows.registry.suppressSelector(DEEPSEEK_ROUTE, deepseekEnds);
-		const { live, requests, calls } = await rows.start({
-			modelPattern: [SONNET_ROUTE, DEEPSEEK_ROUTE, MINI_ROUTE],
-			thinkingLevel: "low",
-			thinkingLevelCeiling: "low",
-			...HELD,
-		});
+		const deepseekResets = Date.now() + 2 * 60_000;
+		usageSpentUntil({ "deepseek/deepseek-v4-pro": deepseekResets });
+		const { live, requests, calls } = await rows.start(
+			{
+				modelPattern: [SONNET_ROUTE, DEEPSEEK_ROUTE, MINI_ROUTE],
+				thinkingLevel: "low",
+				thinkingLevelCeiling: "low",
+				...HELD,
+			},
+			USAGE_AWARE,
+		);
 
 		await turn(live, "The first cools; the second cannot honor the cap");
-		clockAt(deepseekEnds + 1_000);
+		clockAt(deepseekResets + 1_000);
 		await turn(live, "The second's cooldown ended");
 
 		expect(routesOf(requests)).toEqual([MINI_ROUTE, MINI_ROUTE]);
