@@ -14,7 +14,7 @@ import {
 	type SkillRediscoverySource,
 } from "../../extensibility/skills";
 import type { AgentSession } from "../../session/agent-session";
-import type { InputOrigin, QueuedInputAdmission } from "../../session/agent-session-types";
+import type { InputOrigin, PromptOptions, QueuedInputAdmission } from "../../session/agent-session-types";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../../session/messages";
 
 export type RpcSkillCommandSession = Pick<
@@ -54,8 +54,10 @@ export interface RpcSkillCommandOptions {
 	images?: ImageContent[];
 	/** Caller correlation id recorded as `tag` on the skill prompt message. */
 	tag?: string;
-	/** Present only while the skill is being prepared for a queue. */
+	/** Owns this input's effects until the skill opens a run or enters a queue. */
 	inputAdmission?: QueuedInputAdmission;
+	/** Recheck for a competing submission when the skill file finishes loading. */
+	prepareInput?: PromptOptions["prepareInput"];
 	/** `"outside"` when a person or a client sent the invocation: it ends the session's cyber-policy hold. */
 	origin?: InputOrigin;
 }
@@ -72,12 +74,14 @@ export async function runRpcSkillCommand(
 	invocation: RpcSkillInvocation,
 	options: RpcSkillCommandOptions = {},
 ): Promise<boolean> {
-	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin, inputAdmission } = options;
+	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin, prepareInput } = options;
+	let inputAdmission = options.inputAdmission;
 	if (inputAdmission?.withdrawn) return false;
 	let built = prebuilt;
-	if (!built && inputAdmission) {
+	if (!built && (inputAdmission || prepareInput)) {
 		const loaded = await loadSkillPrompt(invocation.skill, session);
-		if (inputAdmission.withdrawn) return false;
+		inputAdmission ??= prepareInput?.();
+		if (inputAdmission?.withdrawn) return false;
 		built = session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission);
 	}
 	built ??= await session.buildUserSkillPrompt(invocation.skill, invocation);

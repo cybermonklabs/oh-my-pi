@@ -1260,10 +1260,26 @@ function dropMessages(messages: AgentMessage[], drop: WeakSet<AgentMessage>): vo
 
 /** Apply delivery-time companion edits without changing the identity of surviving inputs. */
 function replaceInputMessages(messages: AgentMessage[], replacements: InputMessageReplacements): void {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const replacement = replacements.get(messages[i]);
-		if (replacement) messages.splice(i, 1, ...replacement);
+	let write = 0;
+	let expandedTail: AgentMessage[] | undefined;
+	const length = messages.length;
+	for (let read = 0; read < length; read++) {
+		const message = messages[read];
+		const replacement = replacements.get(message);
+		// Compact in place until an expansion would overwrite an unread entry.
+		if (expandedTail || (replacement && read < length - 1 && write + replacement.length > read + 1)) {
+			expandedTail ??= [];
+			if (replacement) for (const item of replacement) expandedTail.push(item);
+			else expandedTail.push(message);
+		} else if (replacement) {
+			for (const item of replacement) messages[write++] = item;
+		} else {
+			if (write !== read) messages[write] = message;
+			write++;
+		}
 	}
+	if (expandedTail) for (const message of expandedTail) messages[write++] = message;
+	messages.length = write;
 }
 
 const STALE_INPUT_CONTEXT = Symbol("Stale input context");
@@ -1704,7 +1720,6 @@ async function runLoopBody(
 				// messages are added now but their events remain deferred until
 				// provider preparation either succeeds or opens an error turn.
 				const turnMessages = messagesToEmit;
-				const appendedInputStart = turnMessages.length;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
 					for (const message of pendingMessages) {
@@ -1718,6 +1733,16 @@ async function runLoopBody(
 				const inputCount = turnMessages.length;
 				// Remember the aside's ownership before a context hook can suspend and withdrawal removes it.
 				const hasPendingAside = config.hasPendingDrainedAside?.(turnMessages) === true;
+				const hasWithdrawableInput =
+					hasPendingAside ||
+					turnMessages.some(
+						message =>
+							(message.role === "user" || message.role === "custom") &&
+							"tag" in message &&
+							typeof message.tag === "string" &&
+							// Ownership survives a retry of the same preparation, unlike its input position.
+							isQueueOwnedInput(message),
+					);
 				const replay = liveReplay;
 				liveReplay = undefined;
 				let replacements: InputMessageReplacements | null | undefined;
@@ -1947,22 +1972,21 @@ async function runLoopBody(
 					return;
 				}
 
-				// Open a native turn before credential lookup. A staged draft or
-				// withdrawable input (including a drained tagged aside) can still
-				// leave the run with no turn to record.
-				if (
-					!turnOpen &&
-					!staged &&
-					!turnMessages.some(
-						(message, index) =>
-							isQueueOwnedInput(message) ||
-							(index >= appendedInputStart &&
-								(message.role === "user" || message.role === "custom") &&
-								"tag" in message &&
-								typeof message.tag === "string"),
-					)
-				) {
+				// Staged input still settles at the send boundary. It must not delay
+				// the event for a turn the run owes independently.
+				if (!turnOpen && modelCallOwed) {
 					openTurn();
+				} else if (!turnOpen && !staged) {
+					const dependsOnWithdrawableInput =
+						hasWithdrawableInput &&
+						!turnMessages.some(
+							(message, index) =>
+								index < inputCount &&
+								message.role === "user" &&
+								message.tag === undefined &&
+								isQueueOwnedInput(message),
+						);
+					if (!dependsOnWithdrawableInput) openTurn();
 				}
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;

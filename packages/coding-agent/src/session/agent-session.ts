@@ -1243,9 +1243,11 @@ interface TaggedPrewalkSwitch {
 	withdraw(): Promise<void> | undefined;
 }
 
+type OrderedInputBudget = { value: TurnBudget | null; order: number };
+
 type TaggedInputEffects = {
 	/** undefined leaves the previous budget alone; null opens an uncapped window. */
-	budget?: TurnBudget | null;
+	budget?: OrderedInputBudget;
 	discardDeferredPlanChoice?: () => void;
 	noteUserTurn?: boolean;
 	/** A later interrupt supersedes this input's permission to wake the session. */
@@ -1578,9 +1580,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Held messages taken back meanwhile; their holder does not put them back. */
 	readonly #withdrawnHeldMessages = new WeakSet<AgentMessage>();
 	readonly #queuedInputAdmissions = new Set<ActiveQueuedInputAdmission>();
+	/** Groups visible to queue listeners during their synchronous publication. */
+	readonly #publishingQueuedInputs = new WeakMap<
+		AgentMessage,
+		{ withdrawn: boolean; admission?: ActiveQueuedInputAdmission }
+	>();
 	/** Wake records waiting for history replacement, before they own a run. */
 	readonly #parkedIrcWakes = new Set<AgentMessage[]>();
-	/** Tagged inputs opening their own runs, until recorded or the run ends. */
+	/** Tagged inputs opening their own runs, until emission starts or the run ends. */
 	readonly #runOpeners = new Set<AgentMessage>();
 	#drainedAsideRun?: DrainedAsideRun;
 	readonly #ircRollbackSnapshots = new Set<IrcPendingSnapshot>();
@@ -1638,6 +1645,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#planModeReminderCount = 0;
 	#planModeReminderAwaitingProgress = false;
 	readonly #taggedInputEffects = new WeakMap<AgentMessage, TaggedInputEffects>();
+	#inputBudgetOrder = 0;
+	#appliedInputBudgetOrder = 0;
 	// Effort stays pending after the other tagged effects commit to the transcript.
 	#pendingInputThinking: WeakMap<object, InputThinkingCandidate> | undefined;
 	readonly #todo: TodoTracker;
@@ -11198,8 +11207,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#toolChoiceQueue.removeByLabel("plan-mode-decision");
 	}
 
-	#beginInputBudget(budget: TurnBudget | null): void {
+	#beginInputBudget(budget: TurnBudget | null, order: number): void {
+		// Delivery may record older tagged input after a newer budget was already set.
+		if (order <= this.#appliedInputBudgetOrder) return;
+		this.#appliedInputBudgetOrder = order;
 		this.sessionManager.beginTurnBudget(budget?.total ?? null, budget?.hard ?? false);
+	}
+
+	#onQueuedPromptAdmitted(
+		followUps: PromptFollowUps | undefined,
+		releaseClosure: boolean,
+		onAdmitted: (() => void) | undefined,
+	): (() => void) | undefined {
+		if (!followUps && !releaseClosure) return onAdmitted;
+		return () => {
+			if (releaseClosure) this.#endCyberPolicyClosureFrom("outside");
+			followUps?.release();
+			onAdmitted?.();
+		};
 	}
 
 	async #prompt(text: string, options?: PromptOptions): Promise<boolean> {
@@ -11262,34 +11287,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
-		const admission = options?.inputAdmission;
+		let admission = options?.inputAdmission;
 		if (admission?.withdrawn) return false;
+		if (!admission && this.isStreaming) admission = options?.prepareInput?.(true);
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
-		const releaseClosureOnAdmission = admission !== undefined && options?.origin === "outside";
+		const releaseClosureOnAdmission =
+			(admission !== undefined || options?.prepareInput !== undefined) && options?.origin === "outside";
 		// Ordinary outside input releases the hold before running even a local command. A
 		// tagged queue admission can still withdraw, so wait for a command or queue to take it.
 		if (!releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom(options?.origin);
-		const onPromptQueuedAdmitted =
-			followUps || releaseClosureOnAdmission
-				? () => {
-						if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
-						followUps?.release();
-						options?.onPromptAdmitted?.();
-					}
-				: options?.onPromptAdmitted;
+		const onPromptQueuedAdmitted = this.#onQueuedPromptAdmitted(
+			followUps,
+			releaseClosureOnAdmission,
+			options?.onPromptAdmitted,
+		);
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
-				const onRouted = admission
-					? () => {
-							admission.finish();
-							if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
-							options?.onPromptAdmitted?.();
-						}
-					: options?.onPromptAdmitted;
+				const onRouted =
+					admission || releaseClosureOnAdmission
+						? () => {
+								admission?.finish();
+								if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
+								options?.onPromptAdmitted?.();
+							}
+						: options?.onPromptAdmitted;
 				const command = await this.#tryExecuteExtensionCommand(text, onRouted);
 				if (command) {
 					// Queued only now, so whatever the command sent runs before them. A failed
@@ -11300,14 +11325,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 
 				// Try custom commands (TypeScript slash commands)
-				if (options?.inputAdmission?.withdrawn) return false;
+				if (admission?.withdrawn) return false;
 				const customResult = await this.#tryExecuteCustomCommand(text, admission, releaseClosureOnAdmission);
-				if (options?.inputAdmission?.withdrawn) return false;
+				if (admission?.withdrawn) return false;
 				if (customResult !== null) {
 					if (customResult === "") {
 						followUps?.release();
 						return false;
 					}
+					// The local command finished its admission. Route its returned prompt separately.
+					admission = undefined;
 					text = customResult;
 				}
 			}
@@ -11319,6 +11346,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
+		// An idle submission may still lose the run during image preparation. Keep
+		// its model mentions provisional until it opens a run or joins a queue.
+		admission ??= options?.prepareInput?.(false);
+
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
 		const expandedText = options?.synthetic ? templated : this.#expandInputModelMentions(templated, admission);
@@ -11328,23 +11359,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// agent-initiated turns never trigger them.
 		const budget = options?.synthetic ? undefined : parseTurnBudget(expandedText);
 		const tagged = !options?.synthetic && (admission !== undefined || options?.tag !== undefined);
-		if (!tagged && budget !== undefined) this.#beginInputBudget(budget);
+		const budgetOrder = budget !== undefined ? ++this.#inputBudgetOrder : 0;
+		if (!tagged && budget !== undefined) this.#beginInputBudget(budget, budgetOrder);
 		const keywordNotices = options?.synthetic ? [] : this.#createMagicKeywordNotices(expandedText);
-
-		// A `^` mention in a non-synthetic prompt mints a new alias. The hidden
-		// session-agent notice (which tells the model about the alias) must ride
-		// with the message via prependMessages — not as a separate steer — so the
-		// model sees both in the same turn (#14093).
-		const provisionalNotice = this.#previewInputModelNotice(admission);
-		const sessionAgentNotice = options?.synthetic
-			? undefined
-			: (provisionalNotice ?? this.#tools.takeSessionAgentNotice());
-		const prependNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 
 		// Agent-initiated synthetic prompts (auto-continue, plan, reminders) are not user turns.
 		const noteUserTurn = options?.userInitiated ?? !options?.synthetic;
 		const inputEffects: TaggedInputEffects | undefined = tagged
-			? { budget, noteUserTurn, resumeAtInterrupt: noteUserTurn ? this.#userInterruptCount : undefined }
+			? {
+					budget: budget === undefined ? undefined : { value: budget, order: budgetOrder },
+					noteUserTurn,
+					resumeAtInterrupt: noteUserTurn ? this.#userInterruptCount : undefined,
+				}
 			: undefined;
 		if (!tagged && noteUserTurn) this.#noteUserTurn();
 
@@ -11362,6 +11388,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
+			admission?.track();
 
 			// abort() can land while the images are prepared; the message is then
 			// dropped instead of queued (same contract as the idle drop below).
@@ -11369,7 +11396,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
-				prependMessages: prependNotices,
+				prependMessages: options?.synthetic ? keywordNotices : this.#queuedPromptNotices(keywordNotices, admission),
 				rawText: typedText,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: heldSteer
@@ -11380,12 +11407,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
 				tag: options?.tag,
-				inputAdmission: options?.inputAdmission,
+				inputAdmission: admission,
 				inputEffects,
 				nextRun: heldSteer !== undefined,
 				queueId: heldSteer?.queueId,
 				onTaken: heldSteer?.onTaken,
 			});
+			if (admission?.withdrawn) return false;
 			// A held steer starts no turn, so it claims nothing.
 			outcome.sessionClaimed = queued && !heldSteer;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
@@ -11414,7 +11442,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!options?.synthetic && !hasPendingUserDirective ? this.#todo.createEagerTaskPrelude(expandedText) : undefined;
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(options?.images, submittedAt);
 		const normalizedImages = await this.#normalizeImagesForModel(options?.images);
-		if (options?.inputAdmission?.withdrawn) return false;
+		if (admission?.withdrawn) return false;
+		// Normalization can outlast idle routing. Register before a second
+		// preparation request if this input now belongs to another run.
+		if (this.isStreaming && this.#promptGeneration === preflightGeneration) admission?.track();
 
 		const userContent: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
 		if (normalizedImages?.length) {
@@ -11423,7 +11454,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Text-only model + image attachment: describe via a vision model and inject the
 		// description as a hidden companion (the image stays in the visible user message).
 		const imageDescriptionNotice = normalizedImages?.length
-			? await this.#buildImageDescriptionNotice(normalizedImages, options?.inputAdmission?.signal)
+			? await this.#buildImageDescriptionNotice(normalizedImages, admission?.signal)
 			: undefined;
 
 		// abort() bumps #promptGeneration and can land while normalization and the
@@ -11432,7 +11463,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// would dispatch a brand-new turn as if the abort never happened. Drop the
 		// prompt here instead — same contract as #promptWithMessage's own
 		// generation-race checks further down.
-		if (options?.inputAdmission?.withdrawn) return false;
+		if (admission?.withdrawn) return false;
 		if (this.#promptGeneration !== preflightGeneration) {
 			outcome.sessionClaimed = false;
 			this.#reportDroppedPrompt(typedText, options, followUps);
@@ -11455,13 +11486,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
+			admission?.track();
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
-				prependMessages: prependNotices,
+				prependMessages: options?.synthetic ? keywordNotices : this.#queuedPromptNotices(keywordNotices, admission),
 				rawText: typedText,
 				tag: options?.tag,
-				inputAdmission: options?.inputAdmission,
+				inputAdmission: admission,
 				inputEffects,
 				preprocessed: {
 					images: normalizedImages,
@@ -11470,13 +11502,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
 			});
+			if (admission?.withdrawn) return false;
 			outcome.sessionClaimed = queued;
 			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
 
-		if (tagged && budget !== undefined) this.#beginInputBudget(budget);
+		if (tagged && budget !== undefined) this.#beginInputBudget(budget, budgetOrder);
 		if (tagged && noteUserTurn) this.#noteUserTurn();
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
 		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
@@ -11648,16 +11681,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
-		if (options?.inputAdmission?.withdrawn) return false;
-		const releaseClosureOnAdmission = options?.inputAdmission !== undefined && options.origin === "outside";
-		const onPromptQueuedAdmitted =
-			followUps || releaseClosureOnAdmission
-				? () => {
-						if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
-						followUps?.release();
-						options?.onPromptAdmitted?.();
-					}
-				: options?.onPromptAdmitted;
+		const admission = options?.inputAdmission;
+		if (admission?.withdrawn) return false;
+		const releaseClosureOnAdmission = admission !== undefined && options?.origin === "outside";
+		const onPromptQueuedAdmitted = this.#onQueuedPromptAdmitted(
+			followUps,
+			releaseClosureOnAdmission,
+			options?.onPromptAdmitted,
+		);
 		const textContent =
 			typeof message.content === "string"
 				? message.content
@@ -11667,25 +11698,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						.join("");
 
 		let keywordNotices: CustomMessage[] = [];
-		// Queued deliveries bypass the idle-turn notice injection, so a queued user
-		// skill prompt carries the session-agent notice itself, like a queued typed
-		// prompt (#14093).
-		let queuedNotices: CustomMessage[] = keywordNotices;
-		let provisionalNotice: CustomMessage | undefined;
 		let inputEffects: TaggedInputEffects | undefined;
-		if (message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user") {
+		const userSkill = message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user";
+		if (userSkill) {
 			const details = message.details;
 			let skillArgs = "";
 			if (details && typeof details === "object" && "args" in details && typeof details.args === "string") {
 				skillArgs = details.args;
 			}
 			const budget = parseTurnBudget(skillArgs);
-			if (options?.inputAdmission || message.tag !== undefined) inputEffects = { budget };
-			else this.#beginInputBudget(budget);
+			const order = ++this.#inputBudgetOrder;
+			if (admission || message.tag !== undefined) inputEffects = { budget: { value: budget, order } };
+			else this.#beginInputBudget(budget, order);
 			keywordNotices = this.#createMagicKeywordNotices(skillArgs);
-			provisionalNotice = this.#previewInputModelNotice(options?.inputAdmission);
-			const sessionAgentNotice = provisionalNotice ?? this.#tools.takeSessionAgentNotice();
-			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
 		}
 
 		if (options?.queueOnly || this.isStreaming) {
@@ -11697,16 +11722,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (this.isStreaming) outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
+			admission?.track();
 
 			await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
-				prependMessages: queuedNotices,
+				prependMessages: userSkill ? this.#queuedPromptNotices(keywordNotices, admission) : undefined,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
-				inputAdmission: options?.inputAdmission,
+				inputAdmission: admission,
 				inputEffects,
 			});
-			if (options?.inputAdmission?.withdrawn) return false;
+			if (admission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			outcome.sessionClaimed = true;
@@ -11729,13 +11755,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			customMessage.content.some(part => part.type === "image");
 		const preparationGeneration = this.#promptGeneration;
 		const preparedMessage = hasSkillImages ? await this.#normalizeAgentMessageImages(customMessage) : customMessage;
-		if (options?.inputAdmission?.withdrawn) return false;
+		if (admission?.withdrawn) return false;
+		if (this.isStreaming && this.#promptGeneration === preparationGeneration) admission?.track();
 		const descriptionNotice = hasSkillImages
-			? await this.#buildSkillImageDescriptionNotice(preparedMessage, options?.inputAdmission?.signal)
+			? await this.#buildSkillImageDescriptionNotice(preparedMessage, admission?.signal)
 			: undefined;
 		// Same drop as #dispatchPrompt: abort() during normalization or the vision
 		// description must not publish the skill or start a turn afterwards.
-		if (options?.inputAdmission?.withdrawn) return false;
+		if (admission?.withdrawn) return false;
 		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
 			outcome.sessionClaimed = false;
 			this.#reportDroppedCustomPrompt(message, options, followUps);
@@ -11753,23 +11780,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
+			admission?.track();
 			await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
 				preprocessed: { content: preparedMessage.content, descriptionNotice },
-				prependMessages: queuedNotices,
+				prependMessages: userSkill ? this.#queuedPromptNotices(keywordNotices, admission) : undefined,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
-				inputAdmission: options?.inputAdmission,
+				inputAdmission: admission,
 				inputEffects,
 			});
-			if (options?.inputAdmission?.withdrawn) return false;
+			if (admission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			outcome.sessionClaimed = true;
 			return true;
 		}
-		if (inputEffects?.budget !== undefined) this.#beginInputBudget(inputEffects.budget);
-		const openingModelNotice = this.#finishOpeningAdmission(options?.inputAdmission);
+		if (inputEffects?.budget) this.#beginInputBudget(inputEffects.budget.value, inputEffects.budget.order);
+		const openingModelNotice = this.#finishOpeningAdmission(admission);
 		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
@@ -12764,7 +12792,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const result = await withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
 			// If result is a string, it's a prompt to send to LLM
 			// If void/undefined, command handled everything
-			if (result) admission?.resumePrompt();
 			return result ?? "";
 		} catch (err) {
 			// Emit error via extension runner
@@ -13140,6 +13167,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.inputAdmission,
 			inputEffects ? { ...inputEffects, resumeAtInterrupt } : undefined,
 		);
+		if (!queued) return false;
 		if (options?.nextRun) {
 			for (const message of queued) this.#nextRunSteers.add(message);
 		}
@@ -13173,7 +13201,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		tagField?: { tag: string },
 		inputAdmission?: QueuedInputAdmission,
 		inputEffects?: TaggedInputEffects,
-	): AgentMessage[] {
+	): AgentMessage[] | undefined {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage =
 			mode === "followUp"
@@ -13181,14 +13209,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: { role: "user", content, steering: true, attribution, timestamp, ...tagField };
 		this.#bindInputModelMentions(inputAdmission, userMessage);
 		if (inputEffects) this.#taggedInputEffects.set(userMessage, inputEffects);
-		inputAdmission?.finish(true);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
-		if (mode === "followUp") {
-			for (const message of group) this.agent.followUp(message);
-			return group;
-		}
-		for (const message of group) this.agent.steer(message);
+		if (!this.#publishQueuedInputGroup(mode, group, inputAdmission)) return undefined;
+		if (mode === "followUp") return group;
 		// Wake any listener parked on steering arrival (the ACP permission
 		// gate): the message is on the queue now, so its wait ends even
 		// though the streaming boundary poll has not run yet. The whole
@@ -13197,6 +13221,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// enqueued in the same window without firing the signal.
 		this.#fireSteeringArrival(group);
 		return group;
+	}
+
+	#publishQueuedInputGroup(
+		mode: "steer" | "followUp",
+		group: readonly AgentMessage[],
+		admission: QueuedInputAdmission | undefined,
+	): boolean {
+		const message = group.at(-1)!;
+		const publication =
+			queuedInputTag(message) === undefined
+				? undefined
+				: { withdrawn: false, admission: admission as ActiveQueuedInputAdmission | undefined };
+		admission?.finish(true);
+		if (publication) this.#publishingQueuedInputs.set(message, publication);
+		try {
+			if (mode === "steer") this.agent.steer(group);
+			else this.agent.followUp(group);
+		} finally {
+			if (publication) this.#publishingQueuedInputs.delete(message);
+		}
+		return !publication?.withdrawn;
 	}
 
 	/** Queue text follow-ups without yielding, as {@link followUp} queues them without images. */
@@ -13817,19 +13862,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#resumeStrandedIrcAsides();
 			return;
 		}
-		options?.inputAdmission?.finish(true);
 		this.#allowQueuedMessageDrainRetry();
-		// Keyword notices and their user message must enter the queue in one synchronous phase.
-		if (deliverAs === "followUp") {
-			for (const notice of prependMessages) this.agent.followUp(notice);
-			if (descriptionNotice) this.agent.followUp(descriptionNotice);
-			this.agent.followUp(normalizedAppMessage);
-		} else {
-			for (const notice of prependMessages) this.agent.steer(notice);
-			if (descriptionNotice) this.agent.steer(descriptionNotice);
-			this.agent.steer(normalizedAppMessage);
-		}
-		onPromptQueued?.([...prependMessages, ...(descriptionNotice ? [descriptionNotice] : []), normalizedAppMessage]);
+		const group = [...prependMessages, ...(descriptionNotice ? [descriptionNotice] : []), normalizedAppMessage];
+		if (!this.#publishQueuedInputGroup(deliverAs, group, options?.inputAdmission)) return;
+		onPromptQueued?.(group);
 		onPromptAdmitted?.();
 		this.#scheduleIdleQueueDrain();
 	}
@@ -14268,8 +14304,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	/** Track an input being prepared for the queue of a starting or live run. */
-	admitQueuedInput(tag: string, delivery: "steer" | "followUp" | "aside"): QueuedInputAdmission {
+	/** Own pre-dispatch effects without tracking withdrawal until the input is queue-bound. */
+	createQueuedInputAdmission(tag: string, delivery: "steer" | "followUp" | "aside"): QueuedInputAdmission {
 		const queue = delivery === "steer" ? "steering" : delivery;
 		const controller = new AbortController();
 		const admission: ActiveQueuedInputAdmission = {
@@ -14278,6 +14314,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			controller,
 			signal: controller.signal,
 			withdrawn: false,
+			track: () => {
+				this.#queuedInputAdmissions.add(admission);
+			},
 			finish: admitted => {
 				this.#queuedInputAdmissions.delete(admission);
 				const mentions = this.#pendingModelMentions.get(admission);
@@ -14289,15 +14328,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				admission.modelMentionRecord = undefined;
 			},
-			resumePrompt: () => {
-				if (!admission.withdrawn) this.#queuedInputAdmissions.add(admission);
-			},
 		};
-		this.#queuedInputAdmissions.add(admission);
 		return admission;
 	}
 
-	/** A queued admission whose run ended can open its own run instead. */
+	/** Publish the input's aliases when it opens a run instead of entering a queue. */
 	#finishOpeningAdmission(admission: QueuedInputAdmission | undefined): CustomMessage | undefined {
 		if (!admission) return undefined;
 		const mentions = this.#pendingModelMentions.get(admission);
@@ -14340,6 +14375,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message: AgentMessage,
 			companions: readonly AgentMessage[],
 		): void => {
+			const publication = this.#publishingQueuedInputs.get(message);
+			if (publication) {
+				publication.withdrawn = true;
+				if (publication.admission) publication.admission.withdrawn = true;
+			}
 			this.#dropInputModelMentions(message);
 			this.#taggedInputEffects.delete(message);
 			this.#discardInputThinking(message);
@@ -14924,12 +14964,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	#previewInputModelNotice(admission?: QueuedInputAdmission): CustomMessage | undefined {
+	/** Keep the model notice with the prompt when a queued delivery skips idle notice injection. */
+	#queuedPromptNotices(notices: CustomMessage[], admission: QueuedInputAdmission | undefined): CustomMessage[] {
 		const mentions = admission && this.#pendingModelMentions.get(admission);
-		if (!mentions) return undefined;
-		const notice = this.#tools.previewSessionAgentNotice(this.#modelMentions.sessionAgents(mentions));
-		if (notice) this.#previewModelNotices.add(notice);
-		return notice;
+		const preview = mentions && this.#tools.previewSessionAgentNotice(this.#modelMentions.sessionAgents(mentions));
+		if (preview) this.#previewModelNotices.add(preview);
+		const notice = preview ?? this.#tools.takeSessionAgentNotice();
+		return notice ? [...notices, notice] : notices;
 	}
 
 	#bindInputModelMentions(admission: QueuedInputAdmission | undefined, message: AgentMessage): void {
@@ -15061,7 +15102,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (effects) {
 				this.#taggedInputEffects.delete(message);
 				const resume = effects.resumeAtInterrupt === this.#userInterruptCount;
-				if (effects.budget !== undefined) this.#beginInputBudget(effects.budget);
+				if (effects.budget) this.#beginInputBudget(effects.budget.value, effects.budget.order);
 				effects.discardDeferredPlanChoice?.();
 				if (effects.noteUserTurn) this.#noteUserTurn(resume);
 				else if (resume) this.#advisors.autoResumeSuppressed = false;

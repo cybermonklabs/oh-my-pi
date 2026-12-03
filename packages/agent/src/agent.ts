@@ -1582,8 +1582,10 @@ export class Agent {
 	}
 
 	#markLiveSteeringSent(originals: readonly AgentMessage[]): void {
+		if (originals.length === 0) return;
+		const sent = originals.length > 1 ? new Set(originals) : undefined;
 		for (const entry of this.#liveSteered) {
-			if (!entry.sent && originals.includes(entry.message)) entry.sent = true;
+			if (!entry.sent && (sent ? sent.has(entry.message) : originals[0] === entry.message)) entry.sent = true;
 		}
 	}
 
@@ -2013,11 +2015,16 @@ export class Agent {
 	}
 
 	/**
-	 * Queue a steering message to interrupt the agent mid-run.
+	 * Queue a steering message or group to interrupt the agent mid-run.
 	 * Delivered after current tool execution, skips remaining tools.
+	 * Queue listeners see the entire group at once.
 	 */
-	steer(m: AgentMessage) {
-		this.#steeringQueue.push(m);
+	steer(input: AgentMessage | readonly AgentMessage[]): void {
+		if ("role" in input) this.#steeringQueue.push(input);
+		else {
+			if (input.length === 0) return;
+			for (const message of input) this.#steeringQueue.push(message);
+		}
 		this.#notifySteeringWaiters();
 		this.#emitQueueChanged();
 	}
@@ -2037,11 +2044,16 @@ export class Agent {
 	}
 
 	/**
-	 * Queue a follow-up message to be processed after the agent finishes.
+	 * Queue a follow-up message or group to be processed after the agent finishes.
 	 * Delivered only when agent has no more tool calls or steering messages.
+	 * Queue listeners see the entire group at once.
 	 */
-	followUp(m: AgentMessage) {
-		this.#followUpQueue.push(m);
+	followUp(input: AgentMessage | readonly AgentMessage[]): void {
+		if ("role" in input) this.#followUpQueue.push(input);
+		else {
+			if (input.length === 0) return;
+			for (const message of input) this.#followUpQueue.push(message);
+		}
 		this.#emitQueueChanged();
 	}
 

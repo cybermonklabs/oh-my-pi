@@ -6,6 +6,7 @@ import { contentText as extractContentText } from "@oh-my-pi/pi-coding-agent/ext
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { queuedInputTag as tagOf } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
 export const TAG = "bridge-msg-1";
@@ -19,9 +20,7 @@ export type Delivery = "steer" | "followUp" | "aside";
 export type WithdrawQueued = NonNullable<ExtensionContext["withdrawQueued"]>;
 export type Queue = WithdrawnQueuedInput["queue"];
 
-export function tagOf(message: AgentMessage): string | undefined {
-	return message.role === "user" || message.role === "custom" ? message.tag : undefined;
-}
+export { tagOf };
 
 export function contentText(message: AgentMessage | { content: unknown }): string {
 	return "content" in message ? extractContentText(message.content, "") : "";

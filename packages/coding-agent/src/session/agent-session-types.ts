@@ -544,14 +544,14 @@ export interface AgentSessionConfig {
  */
 export type InputOrigin = "outside" | "inside";
 
-/** Lifetime of a tagged extension input being prepared for a queue. */
+/** Lifetime of a tagged extension input until it opens a run or enters a queue. */
 export interface QueuedInputAdmission {
 	readonly withdrawn: boolean;
 	readonly signal: AbortSignal;
+	/** Make this input withdrawable once it is preparing for a queue. */
+	track(): void;
 	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
 	finish(admitted?: boolean): void;
-	/** Resume tracking only if a local command returned prompt text. */
-	resumePrompt(): void;
 }
 
 /** Options for AgentSession.prompt(). */
@@ -601,6 +601,8 @@ export interface PromptOptions {
 	tag?: string;
 	/** Internal admission shared with the extension input handler. */
 	inputAdmission?: QueuedInputAdmission;
+	/** Prepare a tagged input's effects. Pass whether it is queue-bound if already inside its submission. */
+	prepareInput?: (queueBound?: boolean) => QueuedInputAdmission;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */

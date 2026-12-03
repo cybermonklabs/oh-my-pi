@@ -119,7 +119,12 @@ describe("agentLoop with AgentMessage", () => {
 		expect(eventTypes).toContain("agent_end");
 	});
 
-	it("opens a native turn for a credential resolver waiting on its event", async () => {
+	it.each([
+		{ name: "a native prompt", opener: true, queued: false },
+		{ name: "a native prompt with untagged steering", opener: true, queued: true },
+		{ name: "a native prompt with tagged steering", opener: true, queued: true, tag: "queued-input" },
+		{ name: "an untagged queue continuation", opener: false, queued: true },
+	])("opens a turn for a credential resolver waiting on its event: $name", async ({ opener, queued, tag }) => {
 		const mock = createMockModel({ responses: [{ content: ["done"] }] });
 		const opened = Promise.withResolvers<void>();
 		const agent = new Agent({
@@ -133,9 +138,12 @@ describe("agentLoop with AgentMessage", () => {
 		agent.subscribe(event => {
 			if (event.type === "turn_start") opened.resolve();
 		});
-		await agent.prompt("native prompt");
+		if (queued) agent.steer({ ...createUserMessage("queued steer"), tag });
+		if (opener) await agent.prompt("native prompt");
+		else await agent.continue();
 		expect(agent.state.error).toBeUndefined();
 		expect(mock.calls).toHaveLength(1);
+		expect(mock.calls[0]?.context.messages).toHaveLength(Number(opener) + Number(queued));
 	});
 
 	it("delivers a prompt when the input preparation list is empty", async () => {

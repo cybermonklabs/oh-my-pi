@@ -47,6 +47,7 @@ import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { isRecord, readJsonl, removeWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import {
@@ -66,6 +67,7 @@ import {
 	TYPED,
 	type WithdrawQueued,
 } from "./fixtures/queued-withdrawal";
+import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
 
 type Host = "runtime-init" | "interactive" | "interactive-reinit" | "acp" | "no-runner" | "unwired";
 
@@ -617,7 +619,11 @@ describe("pi.sendUserInput", () => {
 		}
 	});
 
-	it.each([false, true])("W10b: withdraws live image preparation (first request sent: %s)", async sent => {
+	it.each([
+		{ sent: false, idle: false },
+		{ sent: true, idle: false },
+		{ sent: false, idle: true },
+	])("W10b: withdraws image preparation (sent: $sent, initially idle: $idle)", async ({ sent, idle }) => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-vision-"));
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected the bundled vision test model");
@@ -625,18 +631,22 @@ describe("pi.sendUserInput", () => {
 		const image = {
 			type: "image",
 			mimeType: "image/png",
-			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+			data: ONE_PIXEL_PNG,
 		} as const;
+		const input = idle ? `${TARGET} ^${establishedSelector}` : TARGET;
+		const opener = "open a turn before attaching an image";
+		const normalizing = Promise.withResolvers<void>();
+		const releaseNormalization = Promise.withResolvers<void>();
 		const streaming = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
 		const credentialReached = Promise.withResolvers<void>();
 		const releaseCredential = Promise.withResolvers<void>();
 		const requestReached = Promise.withResolvers<void>();
 		const releaseResponse = Promise.withResolvers<void>();
-		const { api, session, manager, mock, started } = await start({
+		const { api, session, manager, mock, started, withdrawAction } = await start({
 			inspectWithdrawal: true,
 			model: textOnly,
-			onInput: event => (event.text === TARGET ? { images: sent ? [image, image] : [image] } : undefined),
+			onInput: event => (event.text === input ? { images: sent ? [image, image] : [image] } : undefined),
 			responses: [
 				async () => {
 					streaming.resolve();
@@ -645,6 +655,7 @@ describe("pi.sendUserInput", () => {
 				},
 			],
 		});
+		const withdraw = (await withdrawAction()) as WithdrawQueued;
 		const requests: string[] = [];
 		const description = "description for the withdrawn attachment";
 		const server = Bun.serve({
@@ -687,11 +698,28 @@ describe("pi.sendUserInput", () => {
 				return "test-key";
 			};
 		});
-		const running = api.sendUserInput("open a turn before attaching an image", { tag: "opening-send" });
+		const normalizeImages = imageLoading.normalizeModelContextImages;
+		const imageBoundary = idle ? spyOn(imageLoading, "normalizeModelContextImages") : undefined;
+		let running: Promise<SendUserInputResult> | undefined;
 		let sending: Promise<SendUserInputResult> | undefined;
 		try {
+			if (imageBoundary) {
+				imageBoundary.mockImplementationOnce(async (images, options) => {
+					const result = await normalizeImages(images, options);
+					normalizing.resolve();
+					await releaseNormalization.promise;
+					return result;
+				});
+				sending = api.sendUserInput(input, { tag: TAG });
+				await waitForPhase(normalizing.promise, sending, "idle image normalization");
+				expect(session.isStreaming).toBe(false);
+				expect(withdraw([TAG])).toEqual({ withdrawn: [], taken: [] });
+				expect(readModelMentions(manager.getBranch())).toEqual([]);
+			}
+			running = api.sendUserInput(opener, { tag: "opening-send" });
 			await waitForPhase(streaming.promise, running, "the opening request");
-			sending = api.sendUserInput(TARGET, { tag: TAG });
+			sending ??= api.sendUserInput(input, { tag: TAG });
+			releaseNormalization.resolve();
 			await withTimeout(
 				waitForPhase(credentialReached.promise, sending, "the vision credential"),
 				2_000,
@@ -715,7 +743,7 @@ describe("pi.sendUserInput", () => {
 					],
 				});
 			}
-			expect(session.withdrawQueued([TAG])).toEqual({
+			expect(withdraw([TAG])).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
 				taken: [],
 			});
@@ -728,23 +756,34 @@ describe("pi.sendUserInput", () => {
 			finish.resolve();
 			await running;
 			await session.waitForIdle();
-			await session.prompt("next independent input");
+			expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG })).toEqual({ handled: "prompt" });
 			expect(mock.calls).toHaveLength(2);
-			const later = JSON.stringify(mock.calls[1]?.context.messages);
-			expect(later).not.toContain(TARGET);
-			expect(later).not.toContain(description);
-			expect(later).not.toContain('<image path="');
+			const modelRequests = JSON.stringify(mock.calls.map(call => call.context.messages));
+			for (const marker of [TARGET, description, '<image path="', establishedSelector, agentNoticeMarker]) {
+				expect(modelRequests).not.toContain(marker);
+			}
+			expect(mock.calls[0]?.context.messages.map(messageText)).toContain(opener);
+			expect(mock.calls[1]?.context.messages.map(messageText)).toContain(OTHER);
+			expect(persistedTranscript(manager)).toContainEqual({ text: opener, tag: "opening-send" });
+			expect(persistedTranscript(manager)).toContainEqual({ text: OTHER, tag: OTHER_TAG });
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+			expect(session.getSessionAgents()).toEqual([]);
 			expect(started.map(tagOf)).not.toContain(TAG);
 			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
 			expect(manager.getBranch()).not.toContainEqual(
 				expect.objectContaining({ type: "custom_message", customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE }),
 			);
+			expect(manager.getBranch()).not.toContainEqual(
+				expect.objectContaining({ type: "custom_message", customType: "session-agent-notice" }),
+			);
 		} finally {
-			session.withdrawQueued([TAG]);
+			withdraw([TAG]);
+			releaseNormalization.resolve();
 			releaseCredential.resolve();
 			releaseResponse.resolve();
 			finish.resolve();
 			await Promise.allSettled([running, sending]);
+			imageBoundary?.mockRestore();
 			server.stop(true);
 			resolver.mockRestore();
 			getApiKey.mockRestore();
@@ -803,13 +842,19 @@ describe("pi.sendUserInput", () => {
 		expect(persisted.map(entry => entry.tag)).toEqual(["msg-4"]);
 	});
 
-	it("W10d: does not render tagged skill arguments when withdrawal wins during the file read", async () => {
+	it.each([false, true])("W10d: withdraws a skill (a run opened during its file read: %s)", async late => {
 		const skill = await writeMentionSkill();
 		const streaming = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
-		const { api, session, manager, mock, started } = await start({
+		const normalizing = Promise.withResolvers<void>();
+		const normalized = Promise.withResolvers<void>();
+		const input = `/skill:reviewer ${TARGET} ^${selector}`;
+		const image = { type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG } as const;
+		const opener = "first prompt";
+		const { api, session, manager, mock, started, withdrawAction } = await start({
 			skills: [skill],
 			inspectWithdrawal: true,
+			onInput: event => (late && event.text === input ? { images: [image] } : undefined),
 			responses: [
 				async () => {
 					streaming.resolve();
@@ -819,6 +864,7 @@ describe("pi.sendUserInput", () => {
 				{ content: ["later answer"] },
 			],
 		});
+		const withdraw = (await withdrawAction()) as WithdrawQueued;
 		const reading = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const realFile = Bun.file.bind(Bun);
@@ -836,47 +882,80 @@ describe("pi.sendUserInput", () => {
 			return file;
 		});
 		const render = spyOn(session, "renderUserSkillPrompt");
-		const running = session.prompt("first prompt");
+		const normalizeImages = imageLoading.normalizeModelContextImages;
+		const imageBoundary = late ? spyOn(imageLoading, "normalizeModelContextImages") : undefined;
+		let running: Promise<boolean> | undefined;
 		let sending: Promise<SendUserInputResult> | undefined;
 		try {
-			await waitForPhase(streaming.promise, running, "the first model request");
-			sending = api.sendUserInput(`/skill:reviewer ${TARGET} ^${selector}`, { tag: TAG });
+			if (!late) {
+				running = session.prompt(opener);
+				await waitForPhase(streaming.promise, running, "the first model request");
+			}
+			sending = api.sendUserInput(input, { tag: TAG, origin: "outside" });
 			await waitForPhase(reading.promise, sending, "the skill file read");
-			expect(session.withdrawQueued([TAG])).toEqual({
+			if (imageBoundary) {
+				expect(session.isStreaming).toBe(false);
+				expect(withdraw([TAG])).toEqual({ withdrawn: [], taken: [] });
+				running = session.prompt(opener);
+				await waitForPhase(streaming.promise, running, "the competing model request");
+			}
+			session.cyberPolicyClosure.record();
+			if (imageBoundary) {
+				imageBoundary.mockImplementationOnce(async (images, options) => {
+					const result = await normalizeImages(images, options);
+					normalizing.resolve();
+					await normalized.promise;
+					return result;
+				});
+				release.resolve();
+				await waitForPhase(normalizing.promise, sending, "the queued skill's image normalization");
+				expect(readModelMentions(manager.getBranch())).toEqual([]);
+			}
+			expect(withdraw([TAG])).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
 				taken: [],
 			});
 			release.resolve();
+			normalized.resolve();
 			expect(await sending).toEqual({ handled: "withdrawn" });
-			expect(render).not.toHaveBeenCalled();
+			expect(render).toHaveBeenCalledTimes(late ? 1 : 0);
+			expect(session.cyberPolicyClosure.active).toBe(true);
 			assertTagGone(session);
 			expect(pendingInput(session)).toEqual([]);
 			expect(session.agent.hasQueuedAsides?.()).toBe(false);
 			expect(started.map(tagOf)).not.toContain(TAG);
 			expect(mock.calls).toHaveLength(1);
+			expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG, origin: "outside" })).toEqual({ handled: "prompt" });
+			expect(session.cyberPolicyClosure.active).toBe(false);
 			finish.resolve();
 			await running;
 			await session.waitForIdle();
-			expect(mock.calls).toHaveLength(1);
+			expect(mock.calls).toHaveLength(2);
 			await session.prompt("after the canceled skill read");
 			expect(manager.getEntries()).not.toContainEqual(
 				expect.objectContaining({ type: "custom", customType: MODEL_MENTION_ENTRY_TYPE }),
 			);
 			expect(session.getSessionAgents()).toEqual([]);
 			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			expect(persistedTranscript(manager)).toContainEqual({ text: opener, tag: undefined });
+			expect(persistedTranscript(manager)).toContainEqual({ text: OTHER, tag: OTHER_TAG });
 			expect(manager.getBranch()).not.toContainEqual(
 				expect.objectContaining({ type: "custom_message", customType: "session-agent-notice" }),
 			);
-			expect(mock.calls).toHaveLength(2);
-			const later = JSON.stringify(mock.calls[1]?.context.messages);
-			expect(later).not.toContain(selector);
-			expect(later).not.toContain(TARGET);
-			expect(later).not.toContain("session-agent-notice");
+			expect(mock.calls).toHaveLength(3);
+			expect(mock.calls[0]?.context.messages.map(messageText)).toContain(opener);
+			expect(mock.calls[1]?.context.messages.map(messageText)).toContain(OTHER);
+			const requests = JSON.stringify(mock.calls.map(call => call.context.messages));
+			for (const marker of [selector, TARGET, "<model agent=", agentNoticeMarker]) {
+				expect(requests).not.toContain(marker);
+			}
 		} finally {
 			release.resolve();
+			normalized.resolve();
 			finish.resolve();
 			await Promise.allSettled([running, sending]);
 			render.mockRestore();
+			imageBoundary?.mockRestore();
 			fileSpy.mockRestore();
 		}
 	});
@@ -955,15 +1034,17 @@ describe("pi.sendUserInput", () => {
 		});
 	}
 
-	it("authorizes a directly delivered tagged model before starting the provider", async () => {
-		const { api, session, manager, mock } = await start({ inspectWithdrawal: true });
+	it.each(["prompt", "skill"] as const)("publishes an opening %s's model before provider start", async kind => {
+		const skills = kind === "skill" ? [await writeMentionSkill()] : undefined;
+		const { api, session, manager, mock } = await start({ skills, inspectWithdrawal: true });
 		const stream = session.agent.streamFn;
 		let liveAtRequest: string[] | undefined;
 		session.agent.streamFn = (model, context, options) => {
 			liveAtRequest = session.getSessionAgents().find(agent => agent.name === "m1")?.model;
 			return stream(model, context, options);
 		};
-		expect(await api.sendUserInput(`direct ^${selector}`, { tag: TAG })).toEqual({ handled: "prompt" });
+		const input = `${kind === "skill" ? "/skill:reviewer " : ""}direct ^${selector}`;
+		expect(await api.sendUserInput(input, { tag: TAG })).toEqual({ handled: kind });
 		expect(liveAtRequest).toEqual([selector]);
 		expect(readModelMentions(manager.getBranch())).toEqual([expect.objectContaining({ agent: "m1", selector })]);
 		const request = mock.calls[0]?.context.messages.map(messageText).join("\n");
@@ -1440,49 +1521,112 @@ describe("pi.sendUserInput", () => {
 		expect(userTurns(started)).toHaveLength(0);
 	});
 
-	it.each(["built-in", "custom"] as const)(
-		"runs a %s command locally, then treats its idle prompt as the opening input",
-		async kind => {
-			const enteredCommand = Promise.withResolvers<void>();
-			const releaseCommand = Promise.withResolvers<void>();
-			const enteredSetup = Promise.withResolvers<void>();
-			const releaseSetup = Promise.withResolvers<void>();
-			const runCommand = async () => {
-				enteredCommand.resolve();
-				await releaseCommand.promise;
-				return TARGET;
-			};
-			const { api, session, manager, mock, started } = await start({
-				beforeAgentStart: async text => {
-					if (text !== TARGET) return;
-					enteredSetup.resolve();
-					await releaseSetup.promise;
+	it.each([
+		{ kind: "built-in", queue: false },
+		{ kind: "custom", queue: false },
+		{ kind: "built-in", queue: true },
+		{ kind: "custom", queue: true },
+		{ kind: "input hook", queue: true },
+	])("routes a $kind prompt after waiting (competing run: $queue)", async ({ kind, queue }) => {
+		const enteredCommand = Promise.withResolvers<void>();
+		const releaseCommand = Promise.withResolvers<void>();
+		const enteredSetup = Promise.withResolvers<void>();
+		const releaseSetup = Promise.withResolvers<void>();
+		const competingStarted = Promise.withResolvers<void>();
+		const releaseCompeting = Promise.withResolvers<void>();
+		const normalizing = Promise.withResolvers<void>();
+		const normalized = Promise.withResolvers<void>();
+		const runCommand = async () => {
+			enteredCommand.resolve();
+			await releaseCommand.promise;
+			return TARGET;
+		};
+		const input = kind === "built-in" ? "/ratchet" : kind === "custom" ? "/return-prompt" : "rewrite this input";
+		const image = { type: "image", mimeType: "image/png", data: ONE_PIXEL_PNG } as const;
+		const nativePrompt = "a native run claimed the session";
+		const { api, session, manager, mock, started } = await start({
+			onInput: async event => {
+				if (event.text !== input || !queue) return;
+				const text = kind === "input hook" ? await runCommand() : undefined;
+				return { text, images: [image] };
+			},
+			beforeAgentStart: async text => {
+				if (text !== TARGET) return;
+				enteredSetup.resolve();
+				await releaseSetup.promise;
+			},
+			customCommands: [
+				{
+					path: "return-prompt.ts",
+					resolvedPath: path.resolve("return-prompt.ts"),
+					source: "user",
+					command: { name: "return-prompt", description: "Return prompt text", execute: runCommand },
 				},
-				customCommands: [
-					{
-						path: "return-prompt.ts",
-						resolvedPath: path.resolve("return-prompt.ts"),
-						source: "user",
-						command: { name: "return-prompt", description: "Return prompt text", execute: runCommand },
-					},
-				],
-			});
-			const builtin = lookupBuiltinSlashCommand("ratchet");
-			if (!builtin?.handle) throw new Error("Expected a text-mode ratchet command");
-			const handle =
-				kind === "built-in"
-					? spyOn(builtin, "handle").mockImplementation(async () => ({ prompt: await runCommand() }))
-					: undefined;
-			const sending = api.sendUserInput(kind === "built-in" ? "/ratchet" : "/return-prompt", { tag: TAG });
-			try {
-				await enteredCommand.promise;
-				expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [] });
+			],
+			responses: queue
+				? [
+						async () => {
+							competingStarted.resolve();
+							await releaseCompeting.promise;
+							return { content: ["native run completed"] };
+						},
+					]
+				: undefined,
+		});
+		const builtin = lookupBuiltinSlashCommand("ratchet");
+		if (!builtin?.handle) throw new Error("Expected a text-mode ratchet command");
+		const handle =
+			kind === "built-in"
+				? spyOn(builtin, "handle").mockImplementation(async (_input, ctx) => {
+						await ctx.output("Local command output");
+						return { prompt: await runCommand() };
+					})
+				: undefined;
+		const normalizeImages = imageLoading.normalizeModelContextImages;
+		const imageBoundary = spyOn(imageLoading, "normalizeModelContextImages");
+		const sending = api.sendUserInput(input, { tag: TAG });
+		let competing: Promise<unknown> | undefined;
+		try {
+			await waitForPhase(enteredCommand.promise, sending, "the ingress or command wait");
+			expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [] });
+			if (queue) {
+				competing = session.prompt(nativePrompt);
+				await waitForPhase(competingStarted.promise, competing, "the native provider call");
+				imageBoundary.mockImplementationOnce(async (images, options) => {
+					const result = await normalizeImages(images, options);
+					normalizing.resolve();
+					await normalized.promise;
+					return result;
+				});
 				releaseCommand.resolve();
-				await enteredSetup.promise;
+				await waitForPhase(normalizing.promise, sending, "the queued image preparation");
+				expect(session.withdrawQueued([TAG])).toEqual({
+					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+					taken: [],
+				});
+				normalized.resolve();
+				expect(await sending).toEqual({ handled: "withdrawn" });
+				assertTagGone(session);
+				expect(session.isStreaming).toBe(true);
+				releaseCompeting.resolve();
+				await competing;
+				await session.waitForIdle();
+				expect(userTurns(started).map(tagOf)).not.toContain(TAG);
+				expect(persistedTranscript(manager)).toContainEqual({ text: nativePrompt, tag: undefined });
+				expect(persistedTranscript(manager)).toContainEqual({ text: "native run completed", tag: undefined });
+				expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
+				expect(mock.calls).toHaveLength(1);
+				expect(mock.calls[0]?.context.messages.map(messageText)).toContain(nativePrompt);
+				expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(TARGET);
+			} else {
+				releaseCommand.resolve();
+				await waitForPhase(enteredSetup.promise, sending, "the opening prompt setup");
 				expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [TAG] });
 				expect(session.withdrawQueued([TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [TAG] });
 				releaseSetup.resolve();
-				expect(await sending).toEqual({ handled: "prompt" });
+				expect(await sending).toEqual(
+					kind === "built-in" ? { handled: "prompt", output: "Local command output" } : { handled: "prompt" },
+				);
 				expect(mock.calls).toHaveLength(1);
 				expect(persistedTranscript(manager)).toContainEqual({ tag: TAG, text: TARGET });
 				expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [] });
@@ -1492,14 +1636,89 @@ describe("pi.sendUserInput", () => {
 					[TAG, TARGET],
 					[TAG, "fresh input"],
 				]);
-			} finally {
-				releaseCommand.resolve();
-				releaseSetup.resolve();
-				await sending.catch(() => {});
-				handle?.mockRestore();
 			}
-		},
-	);
+		} finally {
+			releaseCommand.resolve();
+			releaseSetup.resolve();
+			normalized.resolve();
+			releaseCompeting.resolve();
+			await Promise.allSettled([sending, competing]);
+			imageBoundary.mockRestore();
+			handle?.mockRestore();
+		}
+	});
+
+	it.each([
+		{ deliverAs: "steer", queue: "steering", skill: false },
+		{ deliverAs: "followUp", queue: "followUp", skill: true },
+	] as const)("publishes a tagged $deliverAs and its companion before notifying queue observers", async row => {
+		const streaming = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { api, session, manager, mock, started } = await start({
+			inspectWithdrawal: true,
+			skills: row.skill ? [await writeMentionSkill()] : undefined,
+			responses: [
+				async () => {
+					streaming.resolve();
+					await finish.promise;
+					return { content: ["opening answer"] };
+				},
+			],
+		});
+		const running = session.prompt("independent opening input");
+		let unsubscribe: (() => void) | undefined;
+		try {
+			await waitForPhase(streaming.promise, running, "the opening provider call");
+			await queueInput(session, row.deliverAs, TYPED);
+			await queueInput(session, row.deliverAs, OTHER, OTHER_TAG);
+			const pending = () => (row.skill ? session.agent.peekFollowUpQueue() : session.agent.peekSteeringQueue());
+			const survivors = [...pending()];
+			let observed: AgentMessage[] | undefined;
+			let withdrawal: WithdrawQueuedResult | undefined;
+			unsubscribe = session.agent.onQueueChange(() => {
+				if (observed) return;
+				observed = [...pending()].slice(survivors.length);
+				withdrawal = session.withdrawQueued([TAG]);
+			});
+			const text = `${row.skill ? "/skill:reviewer " : ""}${TARGET} ^${selector}`;
+			expect(await api.sendUserInput(text, { deliverAs: row.deliverAs, tag: TAG })).toEqual({
+				handled: "withdrawn",
+			});
+			if (!observed) throw new Error("The queue observer did not see publication");
+			expect(observed).toEqual([
+				expect.objectContaining({ customType: "session-agent-notice" }),
+				expect.objectContaining({ tag: TAG }),
+			]);
+			expect(withdrawal).toEqual({
+				withdrawn: [
+					{
+						tag: TAG,
+						queue: row.queue,
+						state: "queued",
+						message: observed[1],
+						companions: observed.slice(0, 1),
+					},
+				],
+				taken: [],
+			});
+			expect(pending()).toEqual(survivors);
+			finish.resolve();
+			await running;
+			await session.waitForIdle();
+			expect(started.map(tagOf)).not.toContain(TAG);
+			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+			const requests = JSON.stringify(mock.calls.map(call => call.context.messages));
+			expect(requests).not.toContain(TARGET);
+			expect(requests).not.toContain(agentNoticeMarker);
+			expect(requests).toContain(TYPED);
+			expect(requests).toContain(OTHER);
+		} finally {
+			unsubscribe?.();
+			finish.resolve();
+			await running;
+		}
+	});
 
 	it("reports a built-in that starts a turn, as /retry does, so the host counts the input as invoking the agent", async () => {
 		const { api, session, invoking } = await start({

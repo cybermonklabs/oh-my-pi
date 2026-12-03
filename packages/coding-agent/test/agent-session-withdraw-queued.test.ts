@@ -1076,9 +1076,13 @@ describe("AgentSession tagged queue withdrawal", () => {
 		{ kind: "skill", args: "+100", total: 100, withdrawAtDelivery: false },
 		{ kind: "skill", args: "", total: null, withdrawAtDelivery: true },
 		{ kind: "skill", args: "", total: null, withdrawAtDelivery: false },
+		{ kind: "typed", args: "+1000!", total: 100, newer: "skill", withdrawAtDelivery: false },
+		{ kind: "typed", args: "+1000!", total: 100, newer: "skill", withdrawAtDelivery: true },
+		{ kind: "skill", args: "+1000!", total: 100, newer: "typed", withdrawAtDelivery: false },
+		{ kind: "skill", args: "+1000!", total: 100, newer: "typed", withdrawAtDelivery: true },
 	])(
-		"preserves live output budget at $kind admission and delivery (args: '$args', withdraw: $withdrawAtDelivery)",
-		async ({ kind, args, total, withdrawAtDelivery }) => {
+		"keeps the output budget in submission order ($kind '$args', newer: $newer, withdraw: $withdrawAtDelivery)",
+		async ({ kind, args, total, newer, withdrawAtDelivery }) => {
 			const competingStarted = Promise.withResolvers<void>();
 			const releaseCompeting = Promise.withResolvers<void>();
 			const deliveryEntered = Promise.withResolvers<void>();
@@ -1093,8 +1097,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 			const oldBudget = { total: 10, spent: 11, hard: true };
 			manager.beginTurnBudget(oldBudget.total, true);
 			manager.recordEvalSubagentOutput(oldBudget.spent);
-			const assertHardCap = async () => {
-				expect(manager.getTurnBudget()).toEqual(oldBudget);
+			const assertHardCap = async (budget = oldBudget) => {
+				expect(manager.getTurnBudget()).toEqual(budget);
 				await expect(
 					runEvalAgent(
 						{ prompt: "Do not start a child" },
@@ -1109,25 +1113,23 @@ describe("AgentSession tagged queue withdrawal", () => {
 							},
 						},
 					),
-				).rejects.toThrow("turn token budget exhausted (11/10 output tokens)");
+				).rejects.toThrow(`turn token budget exhausted (${budget.spent}/${budget.total} output tokens)`);
 			};
-			const submit = () => {
+			const submit = (kind: string, args: string, text: string, tag?: string) => {
 				const options = { streamingBehavior: "steer" as const };
-				const pending =
-					kind === "typed"
-						? session.prompt(`candidate ${args}`.trimEnd(), { ...options, tag: TAG })
-						: session.promptCustomMessage(
-								{
-									customType: SKILL_PROMPT_MESSAGE_TYPE,
-									content: "candidate expanded from skill body +3!",
-									details: { args },
-									display: true,
-									attribution: "user",
-									tag: TAG,
-								},
-								options,
-							);
-				return pending;
+				return kind === "typed"
+					? session.prompt(`${text} ${args}`.trimEnd(), { ...options, tag })
+					: session.promptCustomMessage(
+							{
+								customType: SKILL_PROMPT_MESSAGE_TYPE,
+								content: `${text} expanded from skill body +3!`,
+								details: { args },
+								display: true,
+								attribution: "user",
+								tag,
+							},
+							options,
+						);
 			};
 			const removeGate = session.agent.addBeforeModelCallHook(async (_signal, context) => {
 				if (!context.messages.some(message => contentText(message).includes("candidate"))) return;
@@ -1137,13 +1139,23 @@ describe("AgentSession tagged queue withdrawal", () => {
 			const competing = session.agent.prompt("independent work");
 			try {
 				await withTimeout(competingStarted.promise, 2_000, "competing turn did not reach the provider");
-				await submit();
+				await submit(kind, args, "older candidate", TAG);
 				await assertHardCap();
+				if (newer) {
+					await submit(newer, "+100!", "newer candidate");
+					expect(manager.getTurnBudget()).toEqual({ total: 100, spent: 0, hard: true });
+					if (withdrawAtDelivery) {
+						expect(withdraw(session, [TAG]).withdrawn).toEqual([
+							expect.objectContaining({ tag: TAG, state: "queued" }),
+						]);
+					}
+				}
 				releaseCompeting.resolve();
 				await withTimeout(deliveryEntered.promise, 2_000, "queued input did not reach the pre-model hold");
 				expect(mock.calls).toHaveLength(1);
-				await assertHardCap();
-				if (withdrawAtDelivery) {
+				if (newer) expect(manager.getTurnBudget()).toEqual({ total: 100, spent: 0, hard: true });
+				else await assertHardCap();
+				if (withdrawAtDelivery && !newer) {
 					const result = withdraw(session, [TAG], { forInterrupt: true });
 					const aborting = session.abort(interrupt);
 					releaseDelivery.resolve();
@@ -1160,11 +1172,26 @@ describe("AgentSession tagged queue withdrawal", () => {
 					expect(final?.role).toBe("assistant");
 					expect(manager.getTurnBudget()).toEqual({
 						total,
-						hard: false,
+						hard: newer !== undefined,
 						spent: final?.role === "assistant" ? final.usage.output : 0,
 					});
 					expect(mock.calls).toHaveLength(2);
-					expect(session.messages.map(tagOf)).toContain(TAG);
+					if (newer) {
+						const request = mock.calls[1]?.context.messages.map(contentText).join("\n");
+						expect(request).toContain("newer candidate");
+						if (withdrawAtDelivery) {
+							expect(request).not.toContain("older candidate");
+							expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+						} else {
+							expect(request).toContain("older candidate");
+							expect(persistedTranscript(manager).map(message => message.tag)).toContain(TAG);
+						}
+						const spent = final?.role === "assistant" ? final.usage.output : 0;
+						manager.recordEvalSubagentOutput(101 - spent);
+						await assertHardCap({ total: 100, spent: 101, hard: true });
+					} else {
+						expect(session.messages.map(tagOf)).toContain(TAG);
+					}
 				}
 			} finally {
 				removeGate();
