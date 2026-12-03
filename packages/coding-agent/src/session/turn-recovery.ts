@@ -4730,7 +4730,7 @@ export class TurnRecovery {
 					throw error;
 				});
 				// A successful claim sets streaming before yielding, so the input stops being admitting now.
-				if (canClaim && this.#host.agent.state.isStreaming) admission.finish();
+				if (canClaim && this.#host.agent.state.isStreaming) admission.finish(true);
 				// One microtask turn: an already-rejected promise's reaction
 				// job is queued ahead of this await's continuation, so
 				// `claimFailed` is settled by the time we resume.

@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { buildSkillPromptMessage, renderSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { dispatchRpcSkillPrompt, tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import type { RpcSkillCommandSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-skill-invocation";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -13,8 +14,8 @@ import { removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 const skillPromptBuilder = {
 	buildUserSkillPrompt: buildSkillPromptMessage,
-	renderUserSkillPrompt: renderSkillPromptMessage,
-};
+	renderUserSkillPrompt: (skill, input, body) => renderSkillPromptMessage(skill, input, body),
+} satisfies Pick<RpcSkillCommandSession, "buildUserSkillPrompt" | "renderUserSkillPrompt">;
 
 describe("tryRunRpcSkillCommand", () => {
 	test("dispatches registered /skill commands as skill prompt messages", async () => {

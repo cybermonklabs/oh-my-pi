@@ -548,7 +548,10 @@ export class Agent {
 	 */
 	#withdrawnMessages = new WeakMap<AbortController, WeakSet<AgentMessage>>();
 	/** Pending queue-delivery records, with whether the loop has emitted them to the event reader. */
-	#queuedInputEmissions?: { controller: AbortController; emitted: Map<AgentMessage, boolean> };
+	#queuedInputEmissions?: {
+		controller: AbortController;
+		emitted: Map<AgentMessage, boolean | readonly AgentMessage[]>;
+	};
 	#steeringWaiters = new Set<() => void>();
 	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
 
@@ -628,8 +631,9 @@ export class Agent {
 	#cursorToolResultDrain: CursorToolResultEntry[] | undefined;
 
 	streamFn: StreamFn;
-	/** Synchronous input-emission boundary for asides owned by the host. */
-	onAsideInputsEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
+	prepareInputMessages?: AgentLoopConfig["prepareInputMessages"];
+	/** Synchronous boundary where the loop commits input events. */
+	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
@@ -1560,7 +1564,8 @@ export class Agent {
 
 	/** Whether a queued delivery record has been emitted but not yet appended. */
 	hasEmittedRunInput(message: AgentMessage): boolean {
-		return this.#queuedInputEmissions?.emitted.get(message) === true;
+		const state = this.#queuedInputEmissions?.emitted.get(message);
+		return state !== undefined && state !== false;
 	}
 
 	#suppressRunMessages(controller: AbortController | undefined, messages: readonly AgentMessage[], start = 0): void {
@@ -1570,7 +1575,15 @@ export class Agent {
 			withdrawn = new WeakSet();
 			this.#withdrawnMessages.set(controller, withdrawn);
 		}
-		for (let i = start; i < messages.length; i++) withdrawn.add(messages[i]);
+		const inputs = this.#queuedInputEmissions;
+		for (let i = start; i < messages.length; i++) {
+			const message = messages[i];
+			withdrawn.add(message);
+			const replacement = inputs?.controller === controller ? inputs.emitted.get(message) : undefined;
+			if (replacement && replacement !== true) {
+				for (const companion of replacement) withdrawn.add(companion);
+			}
+		}
 	}
 
 	/** Steering live steering took for the streaming response; the transcript records it once
@@ -1848,19 +1861,50 @@ export class Agent {
 
 	appendMessage(m: AgentMessage) {
 		this.#state.messages.push(m);
+		if (this.#settleQueuedDelivery(m)) this.#emitQueueChanged();
+	}
+
+	/** Retire a delivery; only live steering needs to notify queue listeners. */
+	#settleQueuedDelivery(m: AgentMessage): boolean {
 		const live = this.#liveSteered.findIndex(entry => entry.message === m);
 		if (live >= 0) {
 			this.#liveSteered.splice(live, 1);
-			// The message landed in the transcript, so it stops counting as
-			// queued pending input; snapshots shrink and listeners must hear it.
-			this.#emitQueueChanged();
-			return;
+			return true;
 		}
 		for (const delivery of this.#queuedMessageDeliveries) {
 			if (delivery.messages[delivery.next] !== m) continue;
 			if (++delivery.next === delivery.messages.length) this.#queuedMessageDeliveries.delete(delivery);
 			break;
 		}
+		return false;
+	}
+
+	/** Retire only originals that won't get an append event, even behind still-pending originals. */
+	#omitQueuedDeliveries(omitted: ReadonlySet<AgentMessage>): boolean {
+		const live = this.#liveSteered;
+		let kept = 0;
+		for (const entry of live) {
+			if (!omitted.has(entry.message)) {
+				live[kept++] = entry;
+			} else if (entry.additional) {
+				// The last entry held the delivery's extra context. Move it to the last survivor.
+				const last = live[kept - 1];
+				if (last?.delivery === entry.delivery) last.additional = entry.additional;
+			}
+		}
+		const changed = live.length !== kept;
+		live.length = kept;
+		for (const delivery of this.#queuedMessageDeliveries) {
+			const { messages, next } = delivery;
+			let end = next;
+			for (let index = next; index < messages.length; index++) {
+				const message = messages[index];
+				if (!omitted.has(message)) messages[end++] = message;
+			}
+			messages.length = end;
+			if (end === next) this.#queuedMessageDeliveries.delete(delivery);
+		}
+		return changed;
 	}
 
 	popMessage(): AgentMessage | undefined {
@@ -2505,6 +2549,7 @@ export class Agent {
 				config.kimiApiFormat = this.#requestKimiApiFormat();
 			},
 			getMissingContextMessages: context => this.#missingContextMessageProvider?.(context) ?? [],
+			prepareInputMessages: this.prepareInputMessages,
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal) => {
@@ -2567,13 +2612,30 @@ export class Agent {
 			isUndeliveredQueuedMessage: message =>
 				this.#withdrawnMessages.get(loopAbortController)?.has(message) === true ||
 				this.#isUndeliveredQueuedMessage(message),
-			onInputMessagesEmitted: messages => {
+			onInputMessagesEmitted: (messages, replacements) => {
 				if (this.#abortController !== loopAbortController) return;
-				this.onAsideInputsEmitted?.(messages);
+				const withdrawn = this.#withdrawnMessages.get(loopAbortController);
+				const emitted = withdrawn ? messages.filter(message => !withdrawn.has(message)) : messages;
 				const inputs = this.#queuedInputEmissions;
-				if (inputs?.controller !== loopAbortController) return;
-				for (const message of messages) {
-					if (inputs.emitted.get(message) === false) inputs.emitted.set(message, true);
+				let omitted: Set<AgentMessage> | undefined;
+				if (inputs?.controller === loopAbortController) {
+					for (const message of emitted) {
+						if (inputs.emitted.get(message) !== false) continue;
+						const replacement = replacements?.get(message);
+						if (replacement && !replacement.includes(message)) {
+							(omitted ??= new Set()).add(message);
+							inputs.emitted.delete(message);
+						} else {
+							inputs.emitted.set(message, replacement ?? true);
+						}
+					}
+				}
+				this.onInputMessagesEmitted?.(emitted, replacements);
+				if (omitted) {
+					if (inputs && this.#queuedInputEmissions === inputs && inputs.emitted.size === 0) {
+						this.#queuedInputEmissions = undefined;
+					}
+					if (this.#omitQueuedDeliveries(omitted)) this.#emitQueueChanged();
 				}
 			},
 			hasSteeringMessages: () =>

@@ -1466,11 +1466,8 @@ describe("AgentSession aside delivery", () => {
 		// A wake deferred while pooled must survive the next pooled turn's
 		// pre-dispatch flush and loop aside poll: with no observer attached,
 		// flushing it as an ordinary aside would answer the sender never.
-		const emitted: AgentMessage[] = [];
 		const host: IrcBridgeHost = {
-			agent: {
-				emitExternalEvent: (event: { message: AgentMessage }) => emitted.push(event.message),
-			} as unknown as Agent,
+			agent: {} as Agent,
 			sessionManager: {} as SessionManager,
 			isDisposed: () => false,
 			isStreaming: () => false,
@@ -1497,8 +1494,7 @@ describe("AgentSession aside delivery", () => {
 		irc.queueDeferredWake([wake]);
 		irc.queueAside([aside]);
 		expect(irc.hasPending()).toBe(true);
-		irc.flushPending();
-		expect(emitted).toEqual([aside, aside]);
+		expect(irc.drainPending()).toEqual([aside]);
 		expect(irc.drainPending()).toEqual([]);
 		expect(irc.drainDeferredWakes()).toEqual([wake]);
 		expect(irc.hasPending()).toBe(false);

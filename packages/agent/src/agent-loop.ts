@@ -106,6 +106,7 @@ import type {
 	AsideMessage,
 	BeforeToolCallResult,
 	CommittableAsideMessage,
+	InputMessageReplacements,
 	SoftToolRequirement,
 	SteeringInterruptSource,
 	SteeringQueueState,
@@ -701,8 +702,11 @@ export function agentLoop(
  * provider already executed those server-side. `length`-truncated turns never
  * qualify: their trailing call arguments may be incomplete.
  */
-export function unpairedToolCallTail(messages: readonly AgentMessage[]): AssistantMessage | undefined {
-	const tail = messages[messages.length - 1];
+export function unpairedToolCallTail(
+	messages: readonly AgentMessage[],
+	end = messages.length,
+): AssistantMessage | undefined {
+	const tail = messages[end - 1];
 	if (tail?.role !== "assistant") return undefined;
 	// Mirrors the loop's `runnableStop` rule for fresh turns.
 	if (tail.stopReason !== "toolUse" && tail.stopReason !== "stop") return undefined;
@@ -1247,6 +1251,14 @@ function dropMessages(messages: AgentMessage[], drop: WeakSet<AgentMessage>): vo
 	messages.length = kept;
 }
 
+/** Apply delivery-time companion edits without changing the identity of surviving inputs. */
+function replaceInputMessages(messages: AgentMessage[], replacements: InputMessageReplacements): void {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const replacement = replacements.get(messages[i]);
+		if (replacement) messages.splice(i, 1, ...replacement);
+	}
+}
+
 async function runLoopBody(
 	currentContext: AgentContext,
 	newMessages: AgentMessage[],
@@ -1283,6 +1295,8 @@ async function runLoopBody(
 	// `liveAccepted` reached the model inside it, `liveDeferred` did not.
 	let liveAccepted: AgentMessage[] = [];
 	let liveDeferred: AgentMessage[] = [];
+	let liveAcceptedReplacements: InputMessageReplacements | undefined;
+	let liveReplay: { count: number; replacements?: InputMessageReplacements } | undefined;
 	// Input the loop dequeued from its host (steering, follow-ups, live steering)
 	// stays the host's until a turn records it, and the host requeues whatever a
 	// run did not record (see `onLiveSteeringTaken`). Nothing answers input once
@@ -1293,8 +1307,26 @@ async function runLoopBody(
 		for (const message of messages) unrecordedQueueInput.add(message);
 		return messages;
 	};
-	const emitInputs = (messages: readonly AgentMessage[]): void => {
-		if (messages.length > 0) config.onInputMessagesEmitted?.(messages);
+	const prepareTurnInputs = (messages: AgentMessage[], replay: typeof liveReplay): InputMessageReplacements | null => {
+		const prepare = config.prepareInputMessages;
+		if (!replay) return prepare?.(messages) ?? null;
+		if (!prepare || replay.count === messages.length) return replay.replacements ?? null;
+		const next = prepare(messages.slice(replay.count), replay.replacements);
+		if (!replay.replacements || !next) return replay.replacements ?? next ?? null;
+		const combined = new Map(replay.replacements);
+		for (const [original, replacement] of next) combined.set(original, replacement);
+		return combined;
+	};
+	const emitInputs = (
+		messages: AgentMessage[],
+		replacements = config.prepareInputMessages?.(messages) ?? null,
+	): void => {
+		if (messages.length > 0) config.onInputMessagesEmitted?.(messages, replacements ?? undefined);
+		if (replacements) {
+			replaceInputMessages(currentContext.messages, replacements);
+			replaceInputMessages(newMessages, replacements);
+			replaceInputMessages(messages, replacements);
+		}
 		emitInputMessages(stream, messages);
 	};
 	// The input the turn about to open records. Dequeued input an aborted run
@@ -1317,26 +1349,41 @@ async function runLoopBody(
 	const resumeTail = unpairedToolCallTail(currentContext.messages);
 	const lastMessage = currentContext.messages.at(-1);
 	let modelCallOwed = resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
-	const endAbortedBeforeModel = async (messages: AgentMessage[], turnOpen: boolean): Promise<boolean> => {
+	const endAbortedBeforeModel = async (
+		messages: AgentMessage[],
+		turnOpen: boolean,
+		inputCount = messages.length,
+		replacements?: InputMessageReplacements | null,
+	): Promise<boolean> => {
 		if (!signal?.aborted || !config.isUndeliveredQueuedMessage) return false;
-		const undelivered = new Set(
+		const undelivered = new WeakSet(
 			messages.filter(message => unrecordedQueueInput.has(message) || config.isUndeliveredQueuedMessage?.(message)),
 		);
-		for (const list of [currentContext.messages, newMessages]) {
-			for (let i = list.length - 1; i >= 0; i--) {
-				if (undelivered.has(list[i])) list.splice(i, 1);
-			}
-		}
+		const generated = new WeakSet(messages.slice(inputCount));
+		dropMessages(currentContext.messages, undelivered);
+		dropMessages(newMessages, undelivered);
 		const recorded = messages.filter(message => !undelivered.has(message));
+		// An opening aside can have been the only reason the initial context owed
+		// a call. Recheck the retained tail if that input was removed.
+		if (lastMessage && undelivered.has(lastMessage)) {
+			const retainedEnd = currentContext.messages.findLastIndex(message => !generated.has(message)) + 1;
+			const tail = currentContext.messages[retainedEnd - 1];
+			modelCallOwed =
+				tail !== undefined &&
+				(tail.role !== "assistant" || unpairedToolCallTail(currentContext.messages, retainedEnd) !== undefined);
+		}
 		// With its dequeued input back with the host and nothing else to answer, the
 		// run ends as an abort before that dequeue would have: without a turn, as at
 		// the boundary park below. A turn already open still closes aborted.
-		if (turnOpen || modelCallOwed || recorded.length > 0) {
+		if (turnOpen || modelCallOwed || recorded.some(message => !generated.has(message))) {
 			if (!turnOpen) stream.push({ type: "turn_start" });
-			emitInputs(recorded);
+			emitInputs(recorded, replacements);
 			const aborted = emitAbortedAssistantMessage(null, false, new Set(), currentContext, config, stream, signal);
 			newMessages.push(aborted);
 			await emitTurnEnd(stream, currentContext, aborted, [], config, signal, { willContinue: false });
+		} else if (inputCount < messages.length) {
+			dropMessages(currentContext.messages, generated);
+			dropMessages(newMessages, generated);
 		}
 		endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 		return true;
@@ -1469,6 +1516,10 @@ async function runLoopBody(
 					}
 					pendingMessages = [];
 				}
+				const inputCount = turnMessages.length;
+				const replay = liveReplay;
+				liveReplay = undefined;
+				let replacements: InputMessageReplacements | null | undefined;
 
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
@@ -1479,6 +1530,7 @@ async function runLoopBody(
 								? turnMessages.filter(message => !config.isUndeliveredQueuedMessage?.(message))
 								: turnMessages,
 						),
+						replacements === undefined ? prepareTurnInputs(turnMessages, replay) : replacements,
 					);
 				};
 				try {
@@ -1519,12 +1571,23 @@ async function runLoopBody(
 						directiveResolvedForTurn = true;
 					}
 
-					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
-					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
-					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
+					replacements = prepareTurnInputs(turnMessages, replay);
+					let providerContext = currentContext;
+					if (replacements) {
+						const messages = currentContext.messages.slice();
+						replaceInputMessages(messages, replacements);
+						providerContext = { ...currentContext, messages };
+					}
+					preparedProviderCall = await prepareProviderCall(providerContext, config, signal);
+					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen, inputCount, replacements)))
+						return;
+					if (liveDeferred.length === 0) {
+						preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
+					}
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 				} catch (error) {
-					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen, inputCount, replacements)))
+						return;
 					if (!turnOpen) {
 						stream.push({ type: "turn_start" });
 						emitTurnInputs();
@@ -1536,7 +1599,8 @@ async function runLoopBody(
 				// Hold the call here, before the turn opens and records its input; a
 				// gate that already stopped the call has nothing to hold.
 				if (!gateResult?.stop && agentPauseGate.paused) await waitForProcessPause(config, signal);
-				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen, inputCount, replacements)))
+					return;
 				if (config.beforeModelCall && signal?.aborted) {
 					gateResult = { stop: true };
 				}
@@ -1549,7 +1613,7 @@ async function runLoopBody(
 							config.onToolChoiceRejected?.();
 						} catch (error) {
 							stream.push({ type: "turn_start" });
-							emitInputs(turnMessages);
+							emitInputs(turnMessages, replacements);
 							turnOpen = true;
 							throw error;
 						}
@@ -1587,6 +1651,7 @@ async function runLoopBody(
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;
 				let inputsEmitted = false;
+				let retryingResponse = false;
 				try {
 					message = await streamAssistantResponse(
 						currentContext,
@@ -1633,7 +1698,11 @@ async function runLoopBody(
 					harmonyTruncateResumeCount = 0;
 				} catch (err) {
 					if (!inputsEmitted) {
-						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+						if (
+							signal?.aborted &&
+							(await endAbortedBeforeModel(turnMessages, turnOpen, inputCount, replacements))
+						)
+							return;
 						emitTurnInputs();
 					}
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
@@ -1661,12 +1730,19 @@ async function runLoopBody(
 						}
 						await emitHarmonyAudit(config, err, "abort_retry", harmonyRetryAttempt);
 						harmonyRetryAttempt++;
+						retryingResponse = true;
 						continue;
 					}
 				} finally {
 					const channel = preparedProviderCall.liveSteering;
 					if (channel) {
-						liveAccepted.push(...channel.accepted);
+						if (retryingResponse) {
+							// The abandoned response is not replayed. Re-prepare these originals in queue order.
+							liveDeferred.push(...channel.accepted);
+						} else {
+							liveAccepted.push(...channel.accepted);
+							liveAcceptedReplacements = channel.acceptedReplacements;
+						}
 						liveDeferred.push(...channel.deferred);
 					}
 				}
@@ -1829,6 +1905,7 @@ async function runLoopBody(
 						telemetry,
 						invokeAgentSpan,
 						[...liveAccepted, ...liveDeferred],
+						preparedProviderCall.liveSteering?.accepted,
 					);
 					toolResults.push(...executionResult.toolResults);
 
@@ -1939,6 +2016,10 @@ async function runLoopBody(
 						if (message.role === "user") message.liveSteered = true;
 					}
 				}
+				if (liveReachedModel && config.prepareInputMessages) {
+					liveReplay = { count: liveAccepted.length, replacements: liveAcceptedReplacements };
+				}
+				liveAcceptedReplacements = undefined;
 				liveAccepted = [];
 				liveDeferred = [];
 				if (liveReachedModel) {
@@ -2074,7 +2155,7 @@ function openLiveSteering(
 	const { getSteeringMessages, waitForSteeringMessages } = config;
 	if (!getSteeringMessages || !waitForSteeringMessages || prepared.ownedDialect) return undefined;
 	const bound = (signal: AbortSignal): AbortSignal => (loopSignal ? AbortSignal.any([signal, loopSignal]) : signal);
-	return new LiveSteeringChannel({
+	const channel = new LiveSteeringChannel({
 		wait: signal => waitForSteeringMessages(bound(signal)),
 		take: async signal => {
 			const messages = await getSteeringMessages(bound(signal));
@@ -2082,6 +2163,11 @@ function openLiveSteering(
 			return messages;
 		},
 		toProvider: async (messages, signal) => {
+			const replacements = config.prepareInputMessages?.(messages, channel.acceptedReplacements);
+			if (replacements) {
+				messages = messages.slice();
+				replaceInputMessages(messages, replacements);
+			}
 			const transformed = config.transformContext
 				? await config.transformContext(messages, bound(signal))
 				: messages;
@@ -2094,9 +2180,10 @@ function openLiveSteering(
 				}
 				userMessages.push(message);
 			}
-			return userMessages.length > 0 ? userMessages : undefined;
+			return userMessages.length > 0 ? { messages: userMessages, replacements } : undefined;
 		},
 	});
+	return channel;
 }
 
 async function prepareProviderCall(
@@ -3480,6 +3567,7 @@ async function executeToolCalls(
 	// Steering the provider took off the queue during the response that emitted
 	// this batch; it injects at this batch's boundary like queued steering.
 	liveSteering: readonly AgentMessage[],
+	acceptedSteering?: readonly AgentMessage[],
 ): Promise<{ toolResults: ToolResultMessage[]; additionalContext?: string }> {
 	const tools = currentContext.tools;
 	const {
@@ -3528,6 +3616,7 @@ async function executeToolCalls(
 		? AbortSignal.any([signal, steeringAbortController.signal, ircAbortController.signal])
 		: AbortSignal.any([steeringAbortController.signal, ircAbortController.signal]);
 	const interruptState: { triggered: boolean; source?: AsideInterruptSource } = { triggered: false };
+	const responseSteering = acceptedSteering?.length ? { messages: acceptedSteering, signal } : undefined;
 
 	// Streamed messages were prepared (validation + `beforeToolCall`) before
 	// `message_end`, so hook revisions are already part of the message; anything
@@ -3861,7 +3950,7 @@ async function executeToolCalls(
 					// The run this call is about to make, prepared first so the context the
 					// host builds for it is bound to this run and not to a later one that
 					// reuses the id.
-					const execution = createToolExecution(config.owner, toolCall.id);
+					const execution = createToolExecution(config.owner, toolCall.id, responseSteering);
 					const { deadline } = record;
 					let streamSession: ToolSpeculationStreamSession | undefined;
 					let rawResult: unknown;

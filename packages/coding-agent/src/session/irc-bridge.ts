@@ -161,7 +161,7 @@ export class IrcBridge {
 	/** Snapshots and discards every queued IRC record — used when a session-boundary transition
 	 *  (new/switch) begins, since an aborted turn skips its final aside poll and would otherwise
 	 *  leak the outgoing transcript's extension/peer content into the next session via the first
-	 *  ordinary prompt's `flushPending()`. Deferred wakes ride along: without them a later
+	 *  ordinary prompt's fold. Deferred wakes ride along: without them a later
 	 *  contract clear could wake the new transcript with a peer message belonging to the
 	 *  previous session. Pass the snapshot to `restorePending` to undo the clear
 	 *  if the transition is rolled back. */
@@ -198,8 +198,8 @@ export class IrcBridge {
 	}
 
 	/** Parks wake-intended records while a pooled contract owns the worker. Unlike
-	 *  asides, these are invisible to turn injection (`flushPending`, the loop
-	 *  aside poll) and resume into a monitored wake once the contract clears. */
+	 *  asides, these are invisible to turn injection and transcript folds and resume into a
+	 *  monitored wake once the contract clears or the hold is released. */
 	queueDeferredWake(records: AgentMessage[]): void {
 		this.#deferredWakes.push(...records);
 	}
@@ -355,14 +355,5 @@ export class IrcBridge {
 	/** Emits an IRC relay observation for rendering without persisting it. */
 	emitRelayObservation(record: CustomMessage): void {
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
-	}
-
-	/** Persists queued IRC records that missed their step-boundary injection. */
-	flushPending(): void {
-		for (const record of this.drainPending()) {
-			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
-			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
-			commitRecordReceipts([record]);
-		}
 	}
 }

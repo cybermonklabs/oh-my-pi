@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -22,6 +23,7 @@ import type {
 	ExtensionAPI,
 	InputEvent,
 	InputEventResult,
+	WithdrawQueuedResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
@@ -35,8 +37,12 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { MODEL_MENTION_ENTRY_TYPE, readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { isRecord, readJsonl, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
@@ -66,6 +72,7 @@ interface Harness {
 	manager: SessionManager;
 	mock: MockModel;
 	withdrawAction: () => Promise<unknown>;
+	withdrawForInterrupt: (tags: readonly string[]) => Promise<WithdrawQueuedResult | undefined>;
 	prompt: (text: string) => Promise<unknown>;
 	/** Every message whose `message_start` reached the extension, in order. */
 	started: AgentMessage[];
@@ -80,6 +87,17 @@ interface Harness {
 function userTurns(started: AgentMessage[]): AgentMessage[] {
 	return started.filter(message => message.role === "user" || message.role === "custom");
 }
+
+/** A supported context hook can turn the hidden notice into live-steerable user text. */
+async function exposeAliasNotices(messages: AgentMessage[]): Promise<AgentMessage[]> {
+	return messages.map(message =>
+		message.role === "custom" && message.customType === "session-agent-notice"
+			? { role: "user", content: messageText(message), timestamp: message.timestamp }
+			: message,
+	);
+}
+
+const agentNoticeMarker = '<system-notice id="session-agents">';
 
 describe("pi.sendUserInput", () => {
 	let authStorage: AuthStorage;
@@ -104,6 +122,17 @@ describe("pi.sendUserInput", () => {
 		tempDir = undefined;
 	});
 
+	const selector = "anthropic/claude-opus-4-6";
+	const establishedSelector = "anthropic/claude-sonnet-4-5";
+	const independentSelector = "anthropic/claude-haiku-4-5";
+
+	async function writeMentionSkill(): Promise<Skill> {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-skill-"));
+		const filePath = path.join(tempDir, "SKILL.md");
+		await Bun.write(filePath, `Review the supplied code. Keep ^${independentSelector} literal in this skill.`);
+		return { name: "reviewer", description: "Review code", filePath, baseDir: tempDir, source: "project" };
+	}
+
 	async function start(options?: {
 		skills?: Skill[];
 		promptTemplates?: PromptTemplate[];
@@ -120,6 +149,7 @@ describe("pi.sendUserInput", () => {
 		customCommands?: LoadedCustomCommand[];
 		/** The model's scripted replies, one per turn. */
 		responses?: MockHandler[];
+		transformContext?: (messages: AgentMessage[]) => Promise<AgentMessage[]>;
 	}): Promise<Harness> {
 		const manager = SessionManager.inMemory(options?.inspectWithdrawal ? tempDir : undefined);
 		const runtime = new ExtensionRuntime();
@@ -129,6 +159,7 @@ describe("pi.sendUserInput", () => {
 		const invoking: Promise<unknown>[] = [];
 		let api: ExtensionAPI | undefined;
 		const contextActions: unknown[] = [];
+		let interruptResult: WithdrawQueuedResult | undefined;
 		const extension = await loadExtensionFromFactory(
 			pi => {
 				api = pi;
@@ -141,6 +172,13 @@ describe("pi.sendUserInput", () => {
 					pi.registerCommand("inspect-withdrawal", {
 						handler: async (_args, ctx) => {
 							contextActions.push(Reflect.get(ctx, "withdrawQueued"));
+						},
+					});
+					pi.registerCommand("withdraw-and-abort", {
+						handler: async (args, ctx) => {
+							const result = ctx.withdrawQueued?.(args.split(/\s+/), { forInterrupt: true });
+							ctx.abort();
+							interruptResult = result;
 						},
 					});
 				}
@@ -176,6 +214,7 @@ describe("pi.sendUserInput", () => {
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 			convertToLlm: options?.inspectWithdrawal ? convertToLlm : undefined,
+			transformContext: options?.transformContext,
 			streamFn: mock.stream,
 		});
 		const runner = new ExtensionRunner([extension], runtime, manager.getCwd(), manager, modelRegistry);
@@ -293,6 +332,10 @@ describe("pi.sendUserInput", () => {
 				await created.prompt("/inspect-withdrawal");
 				expect(contextActions).toHaveLength(1);
 				return contextActions[0];
+			},
+			withdrawForInterrupt: async tags => {
+				await created.prompt(`/withdraw-and-abort ${tags.join(" ")}`);
+				return interruptResult;
 			},
 		};
 	}
@@ -429,6 +472,610 @@ describe("pi.sendUserInput", () => {
 		const persisted = manager.getEntries().flatMap(entry => (entry.type === "custom_message" ? [entry] : []));
 		expect(persisted.map(entry => entry.tag)).toEqual(["msg-4"]);
 	});
+
+	it("does not render tagged skill arguments when withdrawal wins during the file read", async () => {
+		const skill = await writeMentionSkill();
+		const { api, session, manager, mock } = await start({ skills: [skill], inspectWithdrawal: true });
+		const reading = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const realFile = Bun.file.bind(Bun);
+		const fileSpy = spyOn(Bun, "file").mockImplementation((source, options) => {
+			const file = realFile(source as string, options);
+			if (source === skill.filePath) {
+				const text = file.text.bind(file);
+				file.text = async () => {
+					const body = text();
+					reading.resolve();
+					await release.promise;
+					return body;
+				};
+			}
+			return file;
+		});
+		const render = spyOn(session, "renderUserSkillPrompt");
+		const sending = api.sendUserInput(`/skill:reviewer ${TARGET} ^${selector}`, { tag: TAG });
+		try {
+			await reading.promise;
+			expect(session.withdrawQueued([TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+				taken: [],
+			});
+			release.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(render).not.toHaveBeenCalled();
+			expect(mock.calls).toEqual([]);
+			await session.prompt("after the canceled skill read");
+			expect(manager.getEntries()).not.toContainEqual(
+				expect.objectContaining({ type: "custom", customType: MODEL_MENTION_ENTRY_TYPE }),
+			);
+			expect(session.getSessionAgents()).toEqual([]);
+			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			expect(manager.getBranch()).not.toContainEqual(
+				expect.objectContaining({ type: "custom_message", customType: "session-agent-notice" }),
+			);
+			expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(selector);
+			expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(TARGET);
+		} finally {
+			release.resolve();
+			await sending.catch(() => {});
+			render.mockRestore();
+			fileSpy.mockRestore();
+		}
+	});
+
+	for (const kind of ["typed prompt", "skill prompt"] as const) {
+		it(`does not authorize models from a withdrawn tagged ${kind}`, async () => {
+			const isSkill = kind === "skill prompt";
+			const first = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const taken = Promise.withResolvers<void>();
+			const releaseTaken = Promise.withResolvers<void>();
+			const { api, session, manager, mock } = await start({
+				inspectWithdrawal: true,
+				skills: isSkill ? [await writeMentionSkill()] : undefined,
+				responses: [
+					async () => {
+						first.resolve();
+						await releaseFirst.promise;
+						return { content: ["first response"] };
+					},
+				],
+			});
+			const removeGate = session.agent.addBeforeModelCall(async context => {
+				if (!context.messages.some(message => messageText(message).includes(TARGET))) return;
+				taken.resolve();
+				await releaseTaken.promise;
+			});
+			const running = session.prompt("first task");
+			try {
+				await first.promise;
+				const text = `${isSkill ? "/skill:reviewer " : ""}${TARGET} ^${selector}`;
+				expect(await api.sendUserInput(text, { tag: TAG })).toEqual({ handled: isSkill ? "skill" : "prompt" });
+				expect(manager.getEntries()).not.toContainEqual(
+					expect.objectContaining({ type: "custom", customType: MODEL_MENTION_ENTRY_TYPE }),
+				);
+				expect(session.getSessionAgents()).toEqual([]);
+				const group = [...session.agent.peekSteeringQueue()];
+				expect(group).toEqual([
+					expect.objectContaining({ role: "custom", customType: "session-agent-notice", display: false }),
+					expect.objectContaining({ tag: TAG }),
+				]);
+				expect(messageText(group[0]!)).toContain(selector);
+				expect(messageText(group[1]!)).toContain('<model agent="m1"');
+				releaseFirst.resolve();
+				await taken.promise;
+				const result = session.withdrawQueued([TAG], { forInterrupt: true });
+				const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+				releaseTaken.resolve();
+				await aborting;
+				await running;
+				expect(result).toEqual({
+					withdrawn: [
+						{ tag: TAG, queue: "steering", state: "dequeued", message: group[1], companions: [group[0]] },
+					],
+					taken: [],
+				});
+				await session.prompt("after the withdrawn model selector");
+				expect(manager.getEntries()).not.toContainEqual(
+					expect.objectContaining({ type: "custom", customType: MODEL_MENTION_ENTRY_TYPE }),
+				);
+				expect(session.getSessionAgents()).toEqual([]);
+				expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+				expect(manager.getBranch()).not.toContainEqual(
+					expect.objectContaining({ type: "custom_message", customType: "session-agent-notice" }),
+				);
+				expect(mock.calls).toHaveLength(2);
+				const next = JSON.stringify(mock.calls[1]?.context.messages);
+				for (const marker of [selector, TARGET, "<model agent="]) expect(next).not.toContain(marker);
+			} finally {
+				releaseFirst.resolve();
+				releaseTaken.resolve();
+				removeGate();
+				if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		});
+	}
+
+	it("authorizes a directly delivered tagged model before starting the provider", async () => {
+		const { api, session, manager, mock } = await start({ inspectWithdrawal: true });
+		const stream = session.agent.streamFn;
+		let liveAtRequest: string[] | undefined;
+		session.agent.streamFn = (model, context, options) => {
+			liveAtRequest = session.getSessionAgents().find(agent => agent.name === "m1")?.model;
+			return stream(model, context, options);
+		};
+		expect(await api.sendUserInput(`direct ^${selector}`, { tag: TAG })).toEqual({ handled: "prompt" });
+		expect(liveAtRequest).toEqual([selector]);
+		expect(readModelMentions(manager.getBranch())).toEqual([expect.objectContaining({ agent: "m1", selector })]);
+		const request = mock.calls[0]?.context.messages.map(messageText).join("\n");
+		expect(request).toContain('direct <model agent="m1"');
+		expect(request).toContain(`(${selector})`);
+		expect(request).not.toContain("No longer available");
+	});
+
+	it("reuses the first alias after withdrawing its only owner even if the result is retained", async () => {
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { api, session, manager, mock } = await start({
+			inspectWithdrawal: true,
+			responses: [
+				async () => {
+					parked.resolve();
+					await release.promise;
+					return { content: ["first response"] };
+				},
+			],
+		});
+		const running = session.prompt("hold the first request");
+		try {
+			await parked.promise;
+			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG, deliverAs: "followUp" });
+			const result = session.withdrawQueued([TAG]);
+			await api.sendUserInput(`${OTHER} ^${independentSelector}`, { tag: OTHER_TAG, deliverAs: "followUp" });
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+			release.resolve();
+			await running;
+			await session.waitForIdle();
+			expect(result.withdrawn).toEqual([
+				expect.objectContaining({ tag: TAG, state: "queued", message: expect.objectContaining({ tag: TAG }) }),
+			]);
+			expect(messageText(result.withdrawn[0]!.message!)).toContain('<model agent="m1"');
+			expect(readModelMentions(manager.getBranch())).toEqual([
+				expect.objectContaining({ agent: "m1", selector: independentSelector }),
+			]);
+			const request = mock.calls[1]?.context.messages.map(messageText).join("\n");
+			expect(request).toContain(`${OTHER} <model agent="m1"`);
+			expect(request).not.toContain(TARGET);
+			expect(request).not.toContain(selector);
+		} finally {
+			release.resolve();
+			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await running;
+		}
+	});
+
+	it.each([
+		{ change: "enabled", initiallyDisabled: true },
+		{ change: "disabled", initiallyDisabled: false },
+	])("refreshes a queued alias notice when the alias is $change before delivery", async ({ initiallyDisabled }) => {
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { api, session, manager, mock } = await start({
+			inspectWithdrawal: true,
+			responses: [
+				async () => {
+					parked.resolve();
+					await release.promise;
+					return { content: ["first response"] };
+				},
+			],
+		});
+		cfgTaskDisabledAgents.override(session.settings, initiallyDisabled ? ["m1"] : []);
+		const running = session.prompt("hold while the roster changes");
+		try {
+			await parked.promise;
+			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG, deliverAs: "followUp" });
+			const previews = session.agent
+				.peekFollowUpQueue()
+				.filter(message => message.role === "custom" && message.customType === "session-agent-notice");
+			expect(previews).toHaveLength(initiallyDisabled ? 0 : 1);
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+			cfgTaskDisabledAgents.override(session.settings, initiallyDisabled ? [] : ["m1"]);
+			release.resolve();
+			await running;
+			await session.waitForIdle();
+			expect(readModelMentions(manager.getBranch())).toEqual([expect.objectContaining({ agent: "m1", selector })]);
+			const request = mock.calls[1]?.context.messages.map(messageText).join("\n") ?? "";
+			expect(request).toContain(`${TARGET} <model agent="m1"`);
+			expect(request.match(/<system-notice id="session-agents">/g) ?? []).toHaveLength(initiallyDisabled ? 1 : 0);
+			if (initiallyDisabled) expect(request).toContain("Now available:");
+			expect(request).not.toContain("No longer available");
+			expect(
+				manager
+					.getBranch()
+					.filter(entry => entry.type === "custom_message" && entry.customType === "session-agent-notice"),
+			).toHaveLength(initiallyDisabled ? 1 : 0);
+		} finally {
+			release.resolve();
+			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await running;
+		}
+	});
+
+	it("announces a staged steer alias only once when a queued ordinary prompt authorized it", async () => {
+		const parked = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { api, session, manager, mock } = await start({
+			inspectWithdrawal: true,
+			responses: [
+				async () => {
+					parked.resolve();
+					await release.promise;
+					return { content: ["first response"] };
+				},
+			],
+		});
+		const running = session.prompt("hold while both inputs queue");
+		try {
+			await parked.promise;
+			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
+			await session.prompt(`ordinary input ^${selector}`, { streamingBehavior: "followUp" });
+			expect(readModelMentions(manager.getBranch())).toEqual([expect.objectContaining({ agent: "m1", selector })]);
+			release.resolve();
+			await running;
+			await session.waitForIdle();
+			const request = mock.calls[1]?.context.messages.map(messageText).join("\n") ?? "";
+			expect(request).toContain(`${TARGET} <model agent="m1"`);
+			expect(request).not.toContain("ordinary input");
+			expect(request.match(/<system-notice id="session-agents">/g) ?? []).toHaveLength(1);
+			expect(request).toContain(`(${selector})`);
+			expect(request).not.toContain("No longer available");
+			expect(readModelMentions(manager.getBranch())).toHaveLength(1);
+		} finally {
+			release.resolve();
+			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await running;
+		}
+	});
+
+	it("resolves only provider-accepted live aliases in the same response's task preflight before recording them", async () => {
+		const opened = Promise.withResolvers<void>();
+		const accepted = Promise.withResolvers<string>();
+		const { api, session, manager } = await start({
+			inspectWithdrawal: true,
+			transformContext: exposeAliasNotices,
+			responses: [
+				async (_context, options) => {
+					try {
+						opened.resolve();
+						const { liveSteering, signal } = options ?? {};
+						if (!liveSteering || !signal) throw new Error("Expected live steering");
+						await liveSteering.wait(signal);
+						const claim = await liveSteering.claim(signal);
+						if (!claim) throw new Error("Expected the provider to take the first steer");
+						claim.accept();
+						accepted.resolve(claim.messages.map(messageText).join("\n"));
+						await liveSteering.wait(signal);
+						const rejected = await liveSteering.claim(signal);
+						if (!rejected) throw new Error("Expected a second steer to reject");
+						rejected.reject();
+						return { content: [{ type: "toolCall", id: "live-task", name: "task", arguments: { agent: "m1" } }] };
+					} catch (error) {
+						accepted.reject(error);
+						throw error;
+					}
+				},
+			],
+		});
+		const toolSession: ToolSession = {
+			cwd: manager.getCwd(),
+			hasUI: false,
+			getSessionFile: () => manager.getSessionFile() ?? null,
+			settings: session.settings,
+			getSessionSpawns: () => "*",
+			getSessionAgents: () => session.getSessionAgents(),
+			authorizeModelAliasForToolCall: name => session.authorizeModelAliasForToolCall(name),
+		};
+		const schema = type({ agent: "string" });
+		let atTool: { journal: unknown; global: unknown } | undefined;
+		session.agent.setTools([
+			{
+				name: "task",
+				label: "Task",
+				description: "Resolve the requested task agent without launching it",
+				parameters: schema,
+				async execute(_callId, { agent }) {
+					atTool = { journal: readModelMentions(manager.getBranch()), global: session.getSessionAgents() };
+					const resolve = (name: string) =>
+						resolveEffectiveSubagentPolicy({
+							session: toolSession,
+							assignment: "Check the agent alias",
+							invocationKind: "task",
+							agent: name,
+						});
+					const policy = await resolve(agent);
+					await expect(resolve("m2")).rejects.toThrow('Unknown agent "m2"');
+					return { content: [{ type: "text", text: `resolved ${policy.agent.model?.[0]}` }], details: {} };
+				},
+			},
+		]);
+		const running = session.prompt("start a live response");
+		try {
+			await opened.promise;
+			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
+			const liveText = await accepted.promise;
+			expect(liveText).toContain(`${TARGET} <model agent="m1"`);
+			expect(liveText).toContain("Now available:");
+			expect(session.getSessionAgents()).toEqual([]);
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+			await api.sendUserInput(`${OTHER} ^${independentSelector}`, { tag: OTHER_TAG });
+			await running;
+			await session.waitForIdle();
+			expect(atTool).toEqual({ journal: [], global: [] });
+			expect(session.messages).toContainEqual(
+				expect.objectContaining({
+					role: "toolResult",
+					toolCallId: "live-task",
+					isError: false,
+					content: [{ type: "text", text: `resolved ${selector}` }],
+				}),
+			);
+			expect(readModelMentions(manager.getBranch())).toEqual([
+				expect.objectContaining({ agent: "m1", selector }),
+				expect.objectContaining({ agent: "m2", selector: independentSelector }),
+			]);
+			expect(
+				manager
+					.getBranch()
+					.filter(entry => entry.type === "custom" && entry.customType === MODEL_MENTION_ENTRY_TYPE),
+			).toHaveLength(2);
+		} finally {
+			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await running;
+			await accepted.promise.catch(() => {});
+		}
+	});
+
+	it.each([
+		{ label: "enabled then disabled", initiallyDisabled: false, disabledAfterFirst: true },
+		{ label: "disabled then enabled", initiallyDisabled: true, disabledAfterFirst: false },
+		{ label: "enabled throughout", initiallyDisabled: false, disabledAfterFirst: false },
+	])(
+		"replays exact live alias notices when the alias is $label",
+		async ({ initiallyDisabled, disabledAfterFirst }) => {
+			const opened = Promise.withResolvers<void>();
+			const claims = [
+				Promise.withResolvers<string[]>(),
+				Promise.withResolvers<string[]>(),
+				Promise.withResolvers<string[]>(),
+			];
+			for (const claim of claims) void claim.promise.catch(() => {});
+			const { api, session, manager, mock } = await start({
+				transformContext: exposeAliasNotices,
+				responses: [
+					async (_context, options) => {
+						try {
+							opened.resolve();
+							const { liveSteering, signal } = options ?? {};
+							if (!liveSteering || !signal) throw new Error("Expected live steering");
+							for (const [index, outcome] of claims.entries()) {
+								await liveSteering.wait(signal);
+								const claim = await liveSteering.claim(signal);
+								if (!claim) throw new Error(`No live claim at index ${index}`);
+								if (index === 2) {
+									claim.reject();
+									// The rejected notice must be prepared again with the settings
+									// of its actual delivery, not the settings in this offer.
+									cfgTaskDisabledAgents.override(session.settings, disabledAfterFirst ? ["m1", "m2"] : ["m2"]);
+								} else {
+									claim.accept();
+									if (index === 0) {
+										cfgTaskDisabledAgents.override(session.settings, disabledAfterFirst ? ["m1"] : []);
+									}
+								}
+								outcome.resolve(claim.messages.map(messageText));
+							}
+							return { content: ["first response"] };
+						} catch (error) {
+							for (const outcome of claims) outcome.reject(error);
+							throw error;
+						}
+					},
+				],
+			});
+			cfgTaskDisabledAgents.override(session.settings, initiallyDisabled ? ["m1"] : []);
+			const running = session.prompt("start a live response");
+			try {
+				await opened.promise;
+				await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
+				const first = await claims[0]!.promise;
+				expect(first.filter(text => text.includes(agentNoticeMarker))).toHaveLength(initiallyDisabled ? 0 : 1);
+				expect(first.join("\n")).toContain(`${TARGET} <model agent="m1"`);
+				await api.sendUserInput(`${OTHER} ^${selector}`, { tag: OTHER_TAG });
+				const second = await claims[1]!.promise;
+				expect(second.filter(text => text.includes(agentNoticeMarker))).toHaveLength(initiallyDisabled ? 1 : 0);
+				expect(second.join("\n")).toContain(`${OTHER} <model agent="m1"`);
+				expect(readModelMentions(manager.getBranch())).toEqual([]);
+
+				await api.sendUserInput(`rejected steer ^${independentSelector}`, { tag: "bridge-msg-3" });
+				const rejected = await claims[2]!.promise;
+				expect(rejected.filter(text => text.includes(agentNoticeMarker))).toEqual([
+					expect.stringContaining(independentSelector),
+				]);
+				await running;
+				await session.waitForIdle();
+				const exactNotice = [...first, ...second].filter(text => text.includes(agentNoticeMarker));
+				const replay = mock.calls[1]!.context.messages.map(messageText);
+				expect(replay.filter(text => text.includes(agentNoticeMarker))).toEqual(exactNotice);
+				const liveOwner = initiallyDisabled ? OTHER : TARGET;
+				expect(replay.indexOf(exactNotice[0]!)).toBe(replay.findIndex(text => text.includes(liveOwner)) - 1);
+				expect(replay.join("\n")).toContain('rejected steer <model agent="m2"');
+				expect(
+					manager
+						.getBranch()
+						.flatMap(entry =>
+							entry.type === "custom_message" && entry.customType === "session-agent-notice"
+								? [entry.content]
+								: [],
+						),
+				).toEqual(exactNotice);
+				expect(readModelMentions(manager.getBranch())).toEqual([
+					expect.objectContaining({ agent: "m1", selector }),
+					expect.objectContaining({ agent: "m2", selector: independentSelector }),
+				]);
+			} finally {
+				if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+				await Promise.allSettled(claims.map(claim => claim.promise));
+			}
+		},
+	);
+
+	it("does not write or replay the notice from a withdrawn live claim", async () => {
+		const opened = Promise.withResolvers<void>();
+		const accepted = Promise.withResolvers<string[]>();
+		const { api, session, manager, mock } = await start({
+			transformContext: exposeAliasNotices,
+			responses: [
+				async (_context, options) => {
+					try {
+						opened.resolve();
+						const { liveSteering, signal } = options ?? {};
+						if (!liveSteering || !signal) throw new Error("Expected live steering");
+						await liveSteering.wait(signal);
+						const claim = await liveSteering.claim(signal);
+						if (!claim) throw new Error("No live claim to withdraw");
+						claim.accept();
+						accepted.resolve(claim.messages.map(messageText));
+						return { content: ["working"], delayMs: 60_000 };
+					} catch (error) {
+						accepted.reject(error);
+						throw error;
+					}
+				},
+			],
+		});
+		const running = session.prompt("start a live response");
+		try {
+			await opened.promise;
+			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
+			const live = await accepted.promise;
+			const notice = live.find(text => text.includes(agentNoticeMarker));
+			expect(notice).toContain(selector);
+			const result = session.withdrawQueued([TAG], { forInterrupt: true });
+			const aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+			expect(result.withdrawn).toEqual([expect.objectContaining({ tag: TAG, state: "liveSteered" })]);
+			await aborting;
+			await running;
+			await session.prompt("next prompt after the live interrupt");
+			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			expect(
+				manager
+					.getBranch()
+					.filter(entry => entry.type === "custom_message" && entry.customType === "session-agent-notice"),
+			).toEqual([]);
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+			const next = mock.calls.at(-1)!.context.messages.map(messageText);
+			expect(next).not.toContain(notice);
+			expect(next.join("\n")).not.toContain(TARGET);
+		} finally {
+			if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+			await running;
+			await accepted.promise.catch(() => {});
+		}
+	});
+
+	it.each(["before", "after"] as const)(
+		"authorizes a surviving skill's model when it queued %s another owner that was withdrawn",
+		async order => {
+			const parked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const { api, session, manager, mock } = await start({
+				inspectWithdrawal: true,
+				skills: [await writeMentionSkill()],
+				responses: [
+					{ content: ["established"] },
+					async () => {
+						parked.resolve();
+						await release.promise;
+						return { content: ["parked response"] };
+					},
+				],
+			});
+			await session.prompt(`establish ^${establishedSelector}`);
+			const established = readModelMentions(manager.getBranch());
+			expect(established).toEqual([expect.objectContaining({ agent: "m1", selector: establishedSelector })]);
+			const running = session.prompt("park for both owners");
+			try {
+				await parked.promise;
+				for (const tag of order === "before" ? [OTHER_TAG, TAG] : [TAG, OTHER_TAG]) {
+					const text =
+						tag === TAG
+							? `${TARGET} ^${selector} ^${establishedSelector}`
+							: `/skill:reviewer ${OTHER} ^${selector}`;
+					expect(await api.sendUserInput(text, { tag, deliverAs: "followUp" })).toEqual({
+						handled: tag === TAG ? "prompt" : "skill",
+					});
+				}
+				expect(readModelMentions(manager.getBranch())).toEqual(established);
+				// An ordinary prompt can authorize an unrelated selector while both owners wait.
+				await session.prompt(`unrelated ^${independentSelector}`, { streamingBehavior: "followUp" });
+				expect(readModelMentions(manager.getBranch())).toEqual([
+					...established,
+					expect.objectContaining({ agent: "m3", selector: independentSelector }),
+				]);
+				const result = session.withdrawQueued([TAG]);
+				expect(result).toEqual({
+					withdrawn: [
+						expect.objectContaining({
+							tag: TAG,
+							queue: "followUp",
+							state: "queued",
+							companions: [expect.objectContaining({ customType: "session-agent-notice" })],
+						}),
+					],
+					taken: [],
+				});
+				release.resolve();
+				await running;
+				await session.waitForIdle();
+				const mentions = readModelMentions(manager.getBranch());
+				expect(mentions).toEqual([
+					...established,
+					expect.objectContaining({ agent: "m3", selector: independentSelector }),
+					expect.objectContaining({ agent: "m2", selector }),
+				]);
+				expect(session.getSessionAgents().find(agent => agent.name === "m2")?.model).toEqual([selector]);
+				expect(persistedTranscript(manager)).toContainEqual({
+					tag: OTHER_TAG,
+					text: expect.stringContaining(`${OTHER} <model agent="m2"`),
+				});
+				expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+				expect(manager.getBranch()).toContainEqual(
+					expect.objectContaining({
+						type: "custom_message",
+						customType: "session-agent-notice",
+						content: expect.stringContaining(selector),
+					}),
+				);
+				const request = mock.calls
+					.slice(2)
+					.find(call => call.context.messages.some(message => messageText(message).includes(OTHER)));
+				expect(request).toBeDefined();
+				const providerText = request?.context.messages.map(messageText).join("\n");
+				expect(providerText).toContain(`${OTHER} <model agent="m2"`);
+				expect(providerText).toContain(`^${independentSelector} literal`);
+				expect(providerText).toContain(`(${selector})`);
+				expect(providerText).not.toContain("No longer available");
+				expect(providerText).not.toContain(TARGET);
+			} finally {
+				release.resolve();
+				if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		},
+	);
 
 	it("runs a built-in the headless modes run and returns what it printed", async () => {
 		const { api, session, started } = await start();
@@ -577,6 +1224,67 @@ describe("pi.sendUserInput", () => {
 		expect(await withdrawAction()).toBeUndefined();
 	});
 
+	it.each(["interactive", "interactive-reinit"] as const)(
+		"withdraws dequeued input with forInterrupt and aborts through the %s extension context",
+		async host => {
+			tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-mode-"));
+			const first = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const taken = Promise.withResolvers<void>();
+			const releaseTaken = Promise.withResolvers<void>();
+			const { api, session, manager, mock, prompt, withdrawForInterrupt } = await start({
+				host,
+				inspectWithdrawal: true,
+				responses: [
+					async () => {
+						first.resolve();
+						await releaseFirst.promise;
+						return { content: ["first response"] };
+					},
+				],
+			});
+			const removeGate = session.agent.addBeforeModelCallHook(async (_signal, context) => {
+				if (!context.messages.some(message => tagOf(message) === TAG)) return;
+				taken.resolve();
+				await releaseTaken.promise;
+			});
+			const running = prompt("first task");
+			try {
+				await first.promise;
+				expect(await api.sendUserInput(TARGET, { tag: TAG })).toEqual({ handled: "prompt" });
+				releaseFirst.resolve();
+				await taken.promise;
+				expect(session.agent.peekSteeringQueue()).toEqual([]);
+				const dequeued = session.agent.peekUndeliveredQueuedMessages();
+				expect(dequeued.map(tagOf)).toEqual([TAG]);
+				const result = await withdrawForInterrupt([TAG]);
+				releaseTaken.resolve();
+				await running;
+				await session.waitForIdle();
+				expect(result).toEqual({
+					withdrawn: [{ tag: TAG, queue: "steering", state: "dequeued", message: dequeued[0], companions: [] }],
+					taken: [],
+				});
+				await prompt("one more terminal prompt");
+				await session.waitForIdle();
+				assertTagGone(session);
+				const transcript = persistedTranscript(manager);
+				expect(transcript.map(message => message.tag)).not.toContain(TAG);
+				expect(transcript.map(message => message.text)).not.toContain(TARGET);
+				expect(mock.calls).toHaveLength(2);
+				const next = mock.calls[1]?.context.messages.map(messageText);
+				expect(next).toContain("one more terminal prompt");
+				expect(next).not.toContain(TARGET);
+			} finally {
+				releaseFirst.resolve();
+				releaseTaken.resolve();
+				removeGate();
+				if (session.isStreaming) await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		},
+	);
+
 	const kinds = [
 		{ name: "tagged steer", delivery: "steer" },
 		{ name: "tagged follow-up", delivery: "followUp" },
@@ -657,6 +1365,7 @@ describe("pi.sendUserInput", () => {
 interface RpcBridgeClient {
 	send: (command: { id: string; type: string; message?: string }) => Promise<void>;
 	next: (match: (frame: Record<string, unknown>) => boolean) => Promise<Record<string, unknown>>;
+	notify: () => Promise<unknown>;
 	directory: string;
 }
 
@@ -667,7 +1376,7 @@ async function runRpcBridge(
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-rpc-${Snowflake.next()}-`));
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "send-user-input-rpc-agent.ts")], {
 		cwd: directory,
-		env: { PATH: Bun.env.PATH, HOME: directory, PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
+		env: { PATH: Bun.env.PATH, HOME: directory, TMPDIR: directory, PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -681,25 +1390,31 @@ async function runRpcBridge(
 		child.stdin.write(`${JSON.stringify(command)}\n`);
 		await child.stdin.flush();
 	};
+	const isNotify = (frame: Record<string, unknown>): boolean =>
+		frame.type === "extension_ui_request" && frame.method === "notify";
 	const next: RpcBridgeClient["next"] = async match => {
 		for (;;) {
 			const { value: frame, done } = await reader.next();
 			if (done) throw new Error(`RPC bridge ended early: ${await stderr}`);
 			if (!isRecord(frame)) continue;
 			frames.push(frame);
-			if (frame.type === "extension_ui_request" && frame.method === "notify") {
+			if (isNotify(frame)) {
 				results.push(JSON.parse(String(frame.message)));
 			}
 			if (match(frame)) return frame;
 		}
 	};
+	const notify: RpcBridgeClient["notify"] = async () => {
+		await next(isNotify);
+		return results.at(-1);
+	};
 	try {
 		if (typeof inputs === "function") {
-			await inputs({ send, next, directory });
+			await inputs({ send, next, notify, directory });
 		} else {
 			for (const [index, input] of inputs.entries()) {
 				await send({ type: "prompt", id: `p${index}`, message: `/bridge ${input}` });
-				await next(frame => frame.type === "extension_ui_request" && frame.method === "notify");
+				await notify();
 			}
 		}
 	} catch (error) {
@@ -727,15 +1442,11 @@ describe("pi.sendUserInput in RPC mode", () => {
 	}, 30_000);
 
 	it("RPC1: withdraws a tagged steer and aside through a real RPC extension command", async () => {
-		await runRpcBridge(async ({ send, next, directory }) => {
+		await runRpcBridge(async ({ send, next, notify, directory }) => {
 			const reply = async (id: string) => {
 				const frame = await next(frame => frame.type === "response" && frame.id === id);
 				expect(frame.success).toBe(true);
 				return frame.data;
-			};
-			const notify = async (): Promise<unknown> => {
-				const frame = await next(frame => frame.type === "extension_ui_request" && frame.method === "notify");
-				return JSON.parse(String(frame.message));
 			};
 
 			await next(frame => frame.type === "ready");
@@ -785,6 +1496,49 @@ describe("pi.sendUserInput in RPC mode", () => {
 			const request = await Bun.file(path.join(directory, "model-requests.json")).text();
 			expect(request).toContain("one more RPC prompt");
 			for (const marker of [TAG, TARGET, OTHER_TAG, aside]) expect(request).not.toContain(marker);
+		});
+	}, 30_000);
+
+	it("withdraws dequeued input with forInterrupt and aborts through a real RPC extension command", async () => {
+		await runRpcBridge(async ({ send, next, notify, directory }) => {
+			const command = async (id: string, message: string): Promise<unknown> => {
+				await send({ id, type: "prompt", message });
+				return notify();
+			};
+
+			await next(frame => frame.type === "ready");
+			await send({ id: "start", type: "prompt", message: "hold RPC before dequeue" });
+			expect(await command("wait", "/dequeue wait")).toBe("first model started");
+			expect(
+				await command("queue", `/bridge ${JSON.stringify({ tag: TAG, deliverAs: "steer", text: TARGET })}`),
+			).toEqual({ handled: "prompt" });
+			expect(await command("dequeue", "/dequeue release")).toEqual([TAG]);
+			expect(await command("stop", `/withdraw-and-abort ${TAG}`)).toEqual({
+				withdrawn: [
+					{
+						tag: TAG,
+						queue: "steering",
+						state: "dequeued",
+						message: expect.objectContaining({ tag: TAG }),
+						companions: [],
+					},
+				],
+				taken: [],
+			});
+			await send({ id: "next", type: "prompt", message: "one more RPC interrupt prompt" });
+			const completed = await next(frame => frame.type === "prompt_result" && frame.id === "next");
+			expect(completed.status).toBe("completed");
+
+			const transcript = JSON.stringify(await command("transcript", "/inspect-transcript"));
+			expect(transcript).toContain("one more RPC interrupt prompt");
+			expect(transcript).not.toContain(TAG);
+			expect(transcript).not.toContain(TARGET);
+			const requests = await Bun.file(path.join(directory, "model-requests.json")).json();
+			expect(requests).toHaveLength(2);
+			const request = JSON.stringify(requests[1]);
+			expect(request).toContain("one more RPC interrupt prompt");
+			expect(request).not.toContain(TAG);
+			expect(request).not.toContain(TARGET);
 		});
 	}, 30_000);
 });

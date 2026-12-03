@@ -548,7 +548,8 @@ export type InputOrigin = "outside" | "inside";
 export interface QueuedInputAdmission {
 	readonly withdrawn: boolean;
 	readonly signal: AbortSignal;
-	finish(): void;
+	/** End withdrawal by admission; transfer any staging only when the record was admitted. */
+	finish(admitted?: boolean): void;
 	/** Resume tracking only if a local command returned prompt text. */
 	resumePrompt(): void;
 }

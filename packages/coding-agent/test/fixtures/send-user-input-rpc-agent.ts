@@ -22,6 +22,11 @@ authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(process.cwd(), "models.yml"));
 const sessionManager = SessionManager.inMemory(process.cwd());
 const runtime = new ExtensionRuntime();
+const firstModel = Promise.withResolvers<void>();
+const releaseFirstModel = Promise.withResolvers<void>();
+const dequeued = Promise.withResolvers<string[]>();
+const releaseDequeued = Promise.withResolvers<void>();
+let parkDequeued = false;
 const extension = await loadExtensionFromFactory(
 	pi => {
 		pi.registerCommand("bridge", {
@@ -49,6 +54,32 @@ const extension = await loadExtensionFromFactory(
 				ctx.ui.notify(JSON.stringify(host.withdrawQueued?.(args.split(/\s+/)) ?? null));
 			},
 		});
+		pi.registerCommand("dequeue", {
+			handler: async (args, ctx) => {
+				if (args === "wait") {
+					await firstModel.promise;
+					ctx.ui.notify(JSON.stringify("first model started"));
+					return;
+				}
+				parkDequeued = true;
+				releaseFirstModel.resolve();
+				ctx.ui.notify(JSON.stringify(await dequeued.promise));
+			},
+		});
+		pi.registerCommand("withdraw-and-abort", {
+			handler: async (args, ctx) => {
+				const result = ctx.withdrawQueued?.(args.split(/\s+/), { forInterrupt: true });
+				ctx.abort();
+				releaseDequeued.resolve();
+				await session.waitForIdle();
+				ctx.ui.notify(JSON.stringify(result ?? null));
+			},
+		});
+		pi.registerCommand("inspect-transcript", {
+			handler: async (_args, ctx) => {
+				ctx.ui.notify(JSON.stringify(sessionManager.getBranch()));
+			},
+		});
 	},
 	process.cwd(),
 	new EventBus(),
@@ -66,6 +97,10 @@ const mock = createMockModel({
 		if (first && request.includes("park the RPC turn")) {
 			return { content: ["working"], delayMs: 60_000 };
 		}
+		if (first && request.includes("hold RPC before dequeue")) {
+			firstModel.resolve();
+			await releaseFirstModel.promise;
+		}
 		return { content: ["ok"] };
 	},
 });
@@ -81,5 +116,15 @@ const session = new AgentSession({
 	settings: Settings.isolated({ "compaction.enabled": false }),
 	modelRegistry,
 	extensionRunner,
+});
+agent.addBeforeModelCallHook(async () => {
+	if (!parkDequeued) return;
+	parkDequeued = false;
+	dequeued.resolve(
+		agent
+			.peekUndeliveredQueuedMessages()
+			.flatMap(message => (message.role === "user" && message.tag !== undefined ? [message.tag] : [])),
+	);
+	await releaseDequeued.promise;
 });
 await runRpcMode(session);

@@ -7,6 +7,7 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	type BuiltSkillPromptMessage,
+	loadSkillPrompt,
 	parseSkillInvocation,
 	type Skill,
 	type SkillPromptInput,
@@ -71,8 +72,14 @@ export async function runRpcSkillCommand(
 	options: RpcSkillCommandOptions = {},
 ): Promise<boolean> {
 	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin, inputAdmission } = options;
-	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	if (inputAdmission?.withdrawn) return false;
+	let built = prebuilt;
+	if (!built && inputAdmission) {
+		const loaded = await loadSkillPrompt(invocation.skill, session);
+		if (inputAdmission.withdrawn) return false;
+		built = session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body, inputAdmission);
+	}
+	built ??= await session.buildUserSkillPrompt(invocation.skill, invocation);
 	return session.promptCustomMessage(
 		{
 			customType: SKILL_PROMPT_MESSAGE_TYPE,

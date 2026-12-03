@@ -198,8 +198,11 @@ export interface ProviderContextRequest {
 }
 
 /**
- * Configuration for the agent loop.
+ * Delivery-time substitutions keyed by the original queued records.
  */
+export type InputMessageReplacements = ReadonlyMap<AgentMessage, readonly AgentMessage[]>;
+
+/** Configuration for the agent loop. */
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model;
 
@@ -321,8 +324,14 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	/** Whether input is still owned by a queue and must be restored if a model call is aborted before it starts. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
 
-	/** Synchronous notice that these input events have been committed to the event stream. */
-	onInputMessagesEmitted?: (messages: readonly AgentMessage[]) => void;
+	/** Refresh companions, retaining the notices already accepted by the provider as prior announcements. */
+	prepareInputMessages?: (
+		inputs: readonly AgentMessage[],
+		acceptedReplacements?: InputMessageReplacements,
+	) => InputMessageReplacements | undefined;
+
+	/** Original input records committed to the event stream, including any replaced companions. */
+	onInputMessagesEmitted?: (messages: readonly AgentMessage[], replacements?: InputMessageReplacements) => void;
 
 	/**
 	 * Peeks whether steering messages are queued, without consuming them.

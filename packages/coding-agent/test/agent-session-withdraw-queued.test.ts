@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { Agent, type AgentMessage, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
+import { mkdir } from "node:fs/promises";
+import { dirname } from "node:path";
+import { Agent, type AgentMessage, ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -10,13 +12,16 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { PrewalkCoordinator } from "@oh-my-pi/pi-coding-agent/session/prewalk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
+import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
@@ -27,6 +32,7 @@ import {
 	contentText,
 	type Delivery,
 	hiddenCompanion,
+	NOTICE,
 	OTHER,
 	OTHER_TAG,
 	pendingInput,
@@ -49,6 +55,15 @@ interface Harness {
 }
 
 const interrupt = { reason: USER_INTERRUPT_LABEL };
+const mentionedSelector = "anthropic/claude-opus-4-6";
+const independentSelector = "anthropic/claude-haiku-4-5";
+const sessionAgentNotice = "session-agent-notice";
+
+function agentNotices(manager: SessionManager) {
+	return manager
+		.getBranch()
+		.filter(entry => entry.type === "custom_message" && entry.customType === sessionAgentNotice);
+}
 
 function withdraw(session: AgentSession, tags: readonly string[], options?: { forInterrupt?: boolean }) {
 	const host = session as AgentSession & { withdrawQueued?: WithdrawQueued };
@@ -89,12 +104,18 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	});
 
-	async function createSession(responses: MockHandler[], onInput?: (text: string) => Promise<void>): Promise<Harness> {
+	async function createSession(
+		responses: MockHandler[],
+		onInput?: (text: string) => Promise<void>,
+		persisted = false,
+	): Promise<Harness> {
 		const temp = (directory = TempDir.createSync("@pi-withdraw-queue-"));
 		const storage = (auth = await AuthStorage.create(":memory:"));
 		storage.keys.setRuntime("anthropic", "test-key");
 		const modelRegistry = new ModelRegistry(storage, temp.join("models.yml"));
-		const manager = SessionManager.inMemory(temp.path());
+		const manager = persisted
+			? SessionManager.create(temp.path(), temp.join("sessions"))
+			: SessionManager.inMemory(temp.path());
 		const mock = createMockModel({ responses, handler: { content: ["done"] } });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
@@ -132,7 +153,11 @@ describe("AgentSession tagged queue withdrawal", () => {
 	}
 
 	/** An abortable stream keeps the first model call open; no timer releases it during the test. */
-	async function createParkedSession(tail: MockHandler[] = [], onInput?: (text: string) => Promise<void>) {
+	async function createParkedSession(
+		tail: MockHandler[] = [],
+		onInput?: (text: string) => Promise<void>,
+		persisted = false,
+	) {
 		const started = Promise.withResolvers<void>();
 		const harness = await createSession(
 			[
@@ -143,6 +168,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				...tail,
 			],
 			onInput,
+			persisted,
 		);
 		return { ...harness, streamStarted: started.promise };
 	}
@@ -654,7 +680,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			let aborting: Promise<void> | undefined;
 			try {
 				await firstStarted.promise;
-				const target = await queueTarget(session, row.aside ? "aside" : "steer");
+				const target = await queueTarget(session, row.aside ? "aside" : "steer", { companion: row.aside });
 				if (!row.aside) await queueSurvivors(session, "steer");
 				releaseFirst.resolve();
 				await reached.promise;
@@ -664,6 +690,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
 				if (row.aside) {
 					expect(session.agent.hasQueuedAsides?.()).toBe(false);
+					expect(preparedRequest).toContain(NOTICE);
 					await queueSurvivors(session, "steer");
 				} else {
 					expect(session.agent.peekUndeliveredQueuedMessages().map(tagOf)).toEqual([TAG, undefined, OTHER_TAG]);
@@ -683,12 +710,21 @@ describe("AgentSession tagged queue withdrawal", () => {
 						],
 						taken: [],
 					});
-					assertTagGone(session);
+					assertTagGone(session, target.companions);
 					expectSurvivors(pendingInput(session));
 					release.resolve();
 					await aborting;
 					await running;
 					await checkNextPrompt(harness, before);
+					if (row.aside) {
+						expect(manager.getBranch()).not.toContainEqual(
+							expect.objectContaining({
+								type: "custom_message",
+								customType: "ultrathink-notice",
+								content: NOTICE,
+							}),
+						);
+					}
 				} else {
 					expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [TAG] });
 					expect(session.agent.peekUndeliveredQueuedMessages().map(tagOf)).toEqual([TAG, undefined, OTHER_TAG]);
@@ -714,6 +750,88 @@ describe("AgentSession tagged queue withdrawal", () => {
 			}
 		});
 	}
+
+	it.each([
+		{
+			name: "closes an opening aside wake without a turn when its only input and companion are withdrawn",
+			planNotice: false,
+		},
+		{
+			name: "drops generated context for a withdrawn opening aside and sends it on the next actual request",
+			planNotice: true,
+		},
+	])("$name", async ({ planNotice }) => {
+		const harness = await createParkedSession([], undefined, planNotice);
+		const { session, manager, mock, streamStarted } = harness;
+		const planText = "Use a table to record the results.";
+		const retainedNotice = expect.objectContaining({
+			type: "custom_message",
+			customType: "plan-mode-reference",
+			content: expect.stringContaining(planText),
+		});
+		const wakeReached = Promise.withResolvers<readonly AgentMessage[]>();
+		const releaseWake = Promise.withResolvers<void>();
+		const holdWake = async (messages: readonly AgentMessage[]): Promise<void> => {
+			if (!messages.some(message => tagOf(message) === TAG || contentText(message).includes(TARGET))) return;
+			wakeReached.resolve(messages);
+			await releaseWake.promise;
+		};
+		const removeGate = planNotice
+			? session.agent.addBeforeModelCall(context => holdWake(context.messages))
+			: session.agent.addBeforeModelCallHook((_signal, context) => holdWake(context.messages));
+		const running = session.prompt("first task");
+		try {
+			await streamStarted;
+			if (planNotice) {
+				const url = "local://approved-plan.md";
+				const file = resolveLocalUrlToPath(url, {
+					getArtifactsDir: () => manager.getArtifactsDir(),
+					getSessionId: () => manager.getSessionId(),
+				});
+				await mkdir(dirname(file), { recursive: true });
+				await Bun.write(file, `# Approved plan\n\n${planText}\n`);
+				session.setPlanReferencePath(url);
+			}
+			const target = await queueTarget(session, "aside", { companion: true });
+			// Let the stranded aside start a wake instead of folding it at a user interrupt.
+			session.agent.abort();
+			const wakeMessages = await wakeReached.promise;
+			if (planNotice) expect(wakeMessages.map(contentText).join("\n")).toContain(planText);
+			expect(mock.calls).toHaveLength(1);
+			expect(session.agent.hasQueuedAsides?.()).toBe(false);
+			const assistants = () =>
+				manager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "assistant");
+			const before = assistants();
+			expect(before).toHaveLength(1);
+			const result = withdraw(session, [TAG], { forInterrupt: true });
+			const aborting = session.abort(interrupt);
+			releaseWake.resolve();
+			await aborting;
+			await running;
+			await session.waitForIdle();
+			expect(result).toEqual({
+				withdrawn: [{ tag: TAG, queue: "aside", state: "drained", ...target }],
+				taken: [],
+			});
+			expect(mock.calls).toHaveLength(1);
+			expect(assistants()).toEqual(before);
+			expect(persistedTranscript(manager).map(message => message.text)).not.toContain(NOTICE);
+			if (planNotice) expect(manager.getBranch()).not.toContainEqual(retainedNotice);
+			await session.prompt("after the withdrawn wake");
+			expect(mock.calls).toHaveLength(2);
+			expect(mock.calls[1]?.context.messages.map(contentText)).not.toContain(NOTICE);
+			expect(mock.calls[1]?.context.messages.map(contentText)).not.toContain(TARGET);
+			if (planNotice) {
+				expect(mock.calls[1]?.context.messages.map(contentText).join("\n")).toContain(planText);
+				expect(manager.getBranch()).toContainEqual(retainedNotice);
+			}
+		} finally {
+			releaseWake.resolve();
+			removeGate();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
 
 	it.each(["steer", "aside"] as const)(
 		"does not withdraw an emitted %s before its transcript append",
@@ -879,6 +997,142 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	});
 
+	it.each([
+		{ label: "drops a stale notice", initiallyDisabled: false, disabled: true, dispose: false },
+		{
+			label: "announces newly enabled aliases before the aside",
+			initiallyDisabled: true,
+			disabled: false,
+			dispose: false,
+		},
+		{ label: "announces an unchanged alias only once", initiallyDisabled: false, disabled: false, dispose: false },
+		{ label: "reconciles the parked aside at disposal", initiallyDisabled: false, disabled: true, dispose: true },
+	])("ACP aside fold $label after canceling the owning prompt", async ({ initiallyDisabled, disabled, dispose }) => {
+		const { session, manager, mock, streamStarted } = await createParkedSession();
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		cfgTaskDisabledAgents.override(session.settings, initiallyDisabled ? ["m1"] : []);
+		const running = session.prompt("first client prompt");
+		const inserts = spyOn(IrcBridge.prototype, "queueAside");
+		const order: string[] = [];
+		const unsubscribe = session.agent.subscribe(event => {
+			if (event.type !== "message_end" || event.message.role !== "custom") return;
+			if (event.message.customType === "aside-receipt") order.push(`append ${contentText(event.message)}`);
+		});
+		try {
+			await streamStarted;
+			const queueNote = async (text: string) => {
+				await session.sendCustomMessage(
+					{ customType: "aside-receipt", content: text, display: true, attribution: "agent" },
+					{ deliverAs: "aside" },
+				);
+				const note = inserts.mock.calls.at(-1)?.[0][0];
+				expect(note).toMatchObject({ content: text });
+				Object.defineProperty(note!, ASIDE_MESSAGE_COMMIT, { value: () => order.push(`receipt ${text}`) });
+			};
+			await queueNote("before");
+			await sendSessionUserInput(session, `${TARGET} ^${mentionedSelector}`, { tag: TAG, deliverAs: "aside" });
+			await queueNote("after");
+			const preview = inserts.mock.calls
+				.flatMap(([records]) => records)
+				.find(message => message.role === "custom" && message.customType === sessionAgentNotice);
+			expect(preview !== undefined).toBe(!initiallyDisabled);
+			cfgTaskDisabledAgents.override(session.settings, disabled ? ["m1"] : []);
+
+			await session.abort(interrupt);
+			await running;
+			expect(session.agent.hasQueuedAsides?.()).toBe(true);
+			expect(mock.calls).toHaveLength(1);
+			expect(order).toEqual([]);
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+
+			if (dispose) session.beginDispose();
+			else await session.prompt("next client prompt");
+			await session.waitForIdle();
+
+			expect(order).toEqual(["append before", "receipt before", "append after", "receipt after"]);
+			expect(readModelMentions(manager.getBranch())).toEqual([
+				expect.objectContaining({ agent: "m1", selector: mentionedSelector }),
+			]);
+			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
+				expect.objectContaining({ text: expect.stringContaining(`${TARGET} <model agent="m1"`) }),
+			]);
+			expect(agentNotices(manager)).toHaveLength(disabled ? 0 : 1);
+			if (dispose) {
+				expect(mock.calls).toHaveLength(1);
+			} else {
+				const texts = mock.calls[1]!.context.messages.map(contentText);
+				const tagIndex = texts.findIndex(text => text.includes(TARGET));
+				const notices = texts.filter(text => text.includes('<system-notice id="session-agents">'));
+				expect(tagIndex).toBeGreaterThan(-1);
+				expect(notices).toHaveLength(disabled ? 0 : 1);
+				if (!disabled) {
+					expect(texts.indexOf(notices[0]!)).toBeLessThan(tagIndex);
+					expect(notices[0]).toContain("Now available:");
+				}
+			}
+		} finally {
+			unsubscribe();
+			inserts.mockRestore();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
+	it("restores an ordinary steer on Esc before a mixed batch reaches the transcript", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const { session, manager, mock } = await createSession([
+			async () => {
+				firstStarted.resolve();
+				await releaseFirst.promise;
+				return { content: ["first response"] };
+			},
+		]);
+		const stream = session.agent.streamFn;
+		let queued: AgentMessage[] | undefined;
+		let recorded: AgentMessage[] | undefined;
+		let restored: string[] | undefined;
+		let aborting: Promise<void> | undefined;
+		session.agent.streamFn = (model, context, options) => {
+			if (!aborting && context.messages.some(message => contentText(message).includes(TARGET))) {
+				queued = session.agent.peekUndeliveredQueuedMessages();
+				recorded = session.agent.state.messages.slice();
+				restored = session.clearQueue({ forInterrupt: true }).steering.map(message => message.text);
+				aborting = session.abort(interrupt);
+			}
+			return stream(model, context, options);
+		};
+		const running = session.prompt("first task");
+		try {
+			await firstStarted.promise;
+			await queueInput(session, "steer", TYPED);
+			await sendSessionUserInput(session, `${TARGET} ^${mentionedSelector}`, { tag: TAG });
+			const [typed, preview, tagged] = session.agent.peekSteeringQueue();
+			expect(preview).toMatchObject({ customType: sessionAgentNotice });
+			expect(tagged).toMatchObject({ tag: TAG });
+			releaseFirst.resolve();
+			await running;
+			await aborting;
+			expect(queued).toEqual([typed, tagged]);
+			expect(recorded).not.toContain(typed);
+			expect(recorded).not.toContain(tagged);
+			expect(restored).toEqual([TYPED]);
+			expect(pendingInput(session)).toEqual([]);
+			await session.prompt("next prompt after Esc");
+			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toHaveLength(1);
+			expect(persistedTranscript(manager).map(message => message.text)).not.toContain(TYPED);
+			expect(session.messages.filter(message => tagOf(message) === TAG)).toHaveLength(1);
+			expect(agentNotices(manager)).toHaveLength(1);
+			const nextText = mock.calls.at(-1)?.context.messages.map(contentText).join("\n");
+			expect(nextText).toContain(TARGET);
+			expect(nextText).not.toContain(TYPED);
+		} finally {
+			releaseFirst.resolve();
+			if (session.isStreaming) await session.abort(interrupt);
+			await running;
+		}
+	});
+
 	it("W17: withdraws a tagged aside held in a session transition's pending snapshot so a rollback never puts it back", async () => {
 		const harness = await createParkedSession();
 		const { session, manager, mock, temp, streamStarted } = harness;
@@ -950,9 +1204,11 @@ describe("AgentSession tagged queue withdrawal", () => {
 		let switching: Promise<boolean> | undefined;
 		try {
 			await firstStarted.promise;
-			await queueTarget(session, "aside", { companion: true });
+			await sendSessionUserInput(session, `${TARGET} ^${mentionedSelector}`, { tag: TAG, deliverAs: "aside" });
 			finishFirst.resolve();
-			expect((await asideReached.promise).map(tagOf)).toContain(TAG);
+			const prepared = await asideReached.promise;
+			expect(prepared.map(tagOf)).toContain(TAG);
+			expect(prepared.map(contentText).join("\n")).toContain(mentionedSelector);
 			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [TAG] });
 			switching = session.switchSession(temp.join("target.jsonl"));
 			releaseCall.resolve();
@@ -960,11 +1216,25 @@ describe("AgentSession tagged queue withdrawal", () => {
 			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
 			expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [] });
 			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
 			expect(mock.calls).toHaveLength(1);
 			releaseSwitch.resolve();
 			await expect(switching).rejects.toThrow("forced switch failure");
 			await running;
 			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
+			expect(readModelMentions(manager.getBranch())).toEqual([]);
+			expect(session.getSessionAgents()).toEqual([]);
+			expect(agentNotices(manager)).toEqual([]);
+
+			await session.prompt(`new input ^${independentSelector}`);
+			expect(readModelMentions(manager.getBranch())).toEqual([
+				expect.objectContaining({ agent: "m1", selector: independentSelector }),
+			]);
+			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+			const next = mock.calls[1]?.context.messages.map(contentText).join("\n");
+			expect(next).toContain(independentSelector);
+			expect(next).not.toContain(mentionedSelector);
+			expect(next).not.toContain(TARGET);
 		} finally {
 			finishFirst.resolve();
 			releaseCall.resolve();

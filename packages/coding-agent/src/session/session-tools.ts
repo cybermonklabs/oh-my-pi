@@ -879,7 +879,7 @@ export type CustomMessagesByType = ReadonlyMap<string, readonly CustomMessage[]>
 const NO_CUSTOM_MESSAGES: readonly CustomMessage[] = [];
 
 /** Reads `messages` once into its custom messages by `customType`, each list in the order `messages` holds them. */
-export function customMessagesByType(messages: readonly AgentMessage[]): CustomMessagesByType {
+export function customMessagesByType(messages: readonly AgentMessage[]): Map<string, readonly CustomMessage[]> {
 	const byType = new Map<string, CustomMessage[]>();
 	for (const message of messages) {
 		if (message.role !== "custom") continue;
@@ -4773,6 +4773,12 @@ export class SessionTools {
 			this.#host.sessionAgents(),
 			messages,
 		);
+	}
+
+	/** A withdrawable input carries only the new aliases it can authorize. */
+	previewSessionAgentNotice(agents: readonly AgentDefinition[]): CustomMessage<AgentNoticeDetails> | undefined {
+		if (agents.length === 0) return undefined;
+		return this.#agentRosterNotice(SESSION_AGENT_NOTICE_TYPE, sessionAgentNoticePrompt, [], agents, []);
 	}
 
 	/**
