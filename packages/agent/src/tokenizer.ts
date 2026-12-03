@@ -629,11 +629,8 @@ export class Tokenizer {
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
 		if (message.role !== "assistant") return this.#counter.count(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
-		// `transformMessages` drops another model's thinking before the encoder reads the turn's
-		// opaque reasoning state, so only the thinking that survives the drop can replay it.
-		const kept = this.#withoutForeignThinking(message);
-		if (!hasOpaqueThinkingSignature(kept)) return this.#counter.count(kept, plan);
-		return this.#countAssistantWithOpaqueReplay(kept, plan, excludeEncryptedReasoning, latestTurn);
+		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(message, plan);
+		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
 	}
 
 	/**
@@ -830,8 +827,7 @@ export class Tokenizer {
 			ollamaChatDropsOwnThinking(model) === this.#dropsOllamaThinking &&
 			completionsDropsOwnThinking(model) === this.#dropsCompletionsThinking &&
 			opaqueReplayPolicy(model) === this.#opaqueReplayPolicy &&
-			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay &&
-			foreignThinkingKey(foreignThinkingReader(model)) === this.#foreignThinkingKey
+			(options?.nativeHistoryReplay ?? true) === this.nativeHistoryReplay
 		);
 	}
 }
