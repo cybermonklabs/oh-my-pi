@@ -2161,11 +2161,14 @@ export class SessionAdvisors {
 				advisor.agent.setDisableReasoning(shouldDisableReasoning(level));
 				advisor.thinkingLevel = level;
 			}
+			// No move: no reason waits for a later one.
+			advisor.routePassReason = undefined;
 			return { model: request.model };
 		};
 		switch (answer.kind) {
 			case "model":
-				advisor.routePassReason = answer.passedOver;
+				// The failure the record site walked away from names the move; else why earlier routes were passed over.
+				advisor.routePassReason ??= answer.passedOver;
 				return serve(answer.candidate);
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
@@ -2352,6 +2355,7 @@ export class SessionAdvisors {
 		if (next.kind === "model" || next.kind === "wait") {
 			// The batch does not go back to the route it walked away from, even once its cooldown ends.
 			advisor.heldRoutes.add(currentRoute);
+			advisor.routePassReason = `Advisor request failed: ${message}`;
 			return "switched";
 		}
 		return waitOrDecline();
