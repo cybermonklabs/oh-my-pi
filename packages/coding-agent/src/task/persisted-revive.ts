@@ -1337,8 +1337,6 @@ function coldReviveSpawnSpec(
 				? subagentRetryFallbackRole(id)
 				: undefined,
 		prewalk: parts.prewalk,
-		// The constructor records it for the revived session; a record with no spec holds none.
-		startupFallback: parts.startupFallback,
 		settings: parts.settings ?? legacySubagentSettings(id, init, settingsParent),
 		tools,
 		// A host that keeps MCP per top-level session gives the revived agent its own manager

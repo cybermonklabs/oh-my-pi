@@ -1166,12 +1166,6 @@ export interface CreateAgentSessionResult {
 	mcpManager?: MCPManager;
 	/** Warning if session was restored with a different model than saved */
 	modelFallbackMessage?: string;
-	/**
-	 * Set when startup replaced a requested subagent model (`modelPatternChainFallback`):
-	 * the model that serves instead (provider/id with routing) and the `Fallback:` notice
-	 * saying why. A run's result reports the substitution while that model serves.
-	 */
-	startupModelFallback?: { model: string; reason: string };
 	/** LSP servers detected for startup; warmup may continue in the background */
 	lspServers?: LspStartupServerInfo[];
 	/** Start cache-aware online runtime model discovery after the first UI paint. */
@@ -2422,7 +2416,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	);
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
-	let startupModelFallback: { model: string; reason: string } | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
 	// Identify session model strings to restore in fallback order. We do an
 	// initial pass here so model-dependent setup (thinking-level resolution,
@@ -3467,6 +3460,34 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			const allEnabledModels = enabledProviderModels(modelRegistry.getAll(), disabledProviders);
 			const availableModels = enabledProviderModels(modelRegistry.getAvailable(), disabledProviders);
+			// A task spawn's selection keeps the level it picked for the spawn (`modelPatternChainFallback`).
+			const chainFallback = options.modelPatternChainFallback === true;
+			// A task spawn's model the catalog does not hold is read as the list of its own
+			// `retry.fallbackChains` entry: the first entry that names a model is the requested model. A
+			// subagent held to its named models (`exclusiveRetryFallbackRole`) takes no configured chain.
+			const absentModelChain = (
+				selector: string,
+			): Array<{ pattern: string; retryFallback: InitialRetryFallbackState | undefined }> => {
+				if (!chainFallback || options.exclusiveRetryFallbackRole !== undefined) return [];
+				if (!cfgRetryModelFallback.get(settings)) return [];
+				if (parseModelPattern(selector, allEnabledModels, matchPreferences).model) return [];
+				const fallbackContext: RetryFallbackResolutionContext = {
+					chains: cfgRetryFallbackChains.get(settings),
+					getModelRole: role => settings.getModelRole(role),
+					modelLookup: modelRegistry,
+				};
+				const chainKey = resolveRetryFallbackChainKey(fallbackContext, selector, undefined, "default");
+				if (!chainKey) return [];
+				const retryFallback: InitialRetryFallbackState = {
+					role: chainKey,
+					originalSelector: selector,
+					originalThinkingLevel: parseModelString(selector, { allowMaxSuffix: true, allowAutoAlias: true })
+						?.thinkingLevel,
+				};
+				return findRetryFallbackCandidates(fallbackContext, chainKey, selector, undefined, {
+					allowMissingPrimary: true,
+				}).map(candidate => ({ pattern: candidate.raw, retryFallback }));
+			};
 			const expandedModelPatterns = deferredModelPatterns.flatMap(pattern =>
 				pattern.split(",").flatMap(selector => {
 					const trimmedSelector = selector.trim();
@@ -3536,10 +3557,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							},
 						];
 					}
-					return resolveConfiguredModelPatterns([trimmedSelector], settings).map(pattern => ({
-						pattern,
-						retryFallback: undefined,
-					}));
+					return resolveConfiguredModelPatterns([trimmedSelector], settings).flatMap(pattern => [
+						{ pattern, retryFallback: undefined },
+						...absentModelChain(pattern),
+					]);
 				}),
 			);
 			const resolutionModels = expandedModelPatterns.some(
@@ -3547,14 +3568,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			)
 				? availableModels
 				: allEnabledModels;
-			// A task spawn's selection keeps the level it picked for the spawn (`modelPatternChainFallback`).
-			const chainFallback = options.modelPatternChainFallback === true;
 			// Every deferred selection ends the same way: the session adopts the
 			// model's thinking level and warms the model's connection.
 			const settleDeferredModel = (selected: Model): void => {
 				adoptThinkingForModel(selected);
 				modelFallbackMessage = undefined;
-				startupModelFallback = undefined;
 				prewarmUnlessPaused(selected);
 			};
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
@@ -6429,7 +6447,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setToolUIContext,
 			mcpManager: ownedMcpManager ?? (mcpManager instanceof MCPManager ? mcpManager : undefined),
 			modelFallbackMessage,
-			startupModelFallback,
 			lspServers,
 			startBackgroundModelDiscovery: startRuntimeDiscovery,
 			eventBus,

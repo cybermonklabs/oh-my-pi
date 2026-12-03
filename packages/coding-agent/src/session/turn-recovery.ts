@@ -2590,7 +2590,11 @@ export class TurnRecovery {
 				this.#heldRoutes.has(formatModelStringWithRouting(candidate.model)),
 			admits: usageAware
 				? async (candidate, signal) => {
-						const health = await this.#readCandidateUsage(candidate.model, () => signal?.aborted === true, signal);
+						const health = await this.#readCandidateUsage(
+							candidate.model,
+							() => signal?.aborted === true,
+							signal,
+						);
 						return health === "stale" || health === undefined || !isUsageSpent(health);
 					}
 				: undefined,
@@ -2679,7 +2683,13 @@ export class TurnRecovery {
 		const reason = this.#lastFailureReason;
 		this.#routedFallback = { role: this.resolveRetryFallbackRole(fromSelector, from) ?? "fallback", served: false };
 		this.#noteServingChange(fromSelector, from, reason);
-		await this.#host.emitSessionEvent({ type: "retry_fallback_applied", from: fromSelector, to: toRoute, role: this.#routedFallback.role, reason });
+		await this.#host.emitSessionEvent({
+			type: "retry_fallback_applied",
+			from: fromSelector,
+			to: toRoute,
+			role: this.#routedFallback.role,
+			reason,
+		});
 	}
 
 	/** Ends a retry saga whose continued run the route hook stopped before any request (`model_cooldown`). */
@@ -3051,8 +3061,8 @@ export class TurnRecovery {
 	 *   hook serves the turn on that candidate;
 	 * - `await`: none can now but one is cooling, and no same-model retry is worth taking: the cooldown
 	 *   is recorded and the next run's hook waits for the soonest cooldown within `retry.maxDelayMs`, or
-	 *   ends the turn with the retryable `model_cooldown` stop past it (a wait only while the saga has
-	 *   attempts left);
+	 *   ends the turn with the retryable `model_cooldown` stop past it. Like a switch, it takes no
+	 *   same-model retry budget: the wait bound and the cooldowns end a saga whose models keep failing;
 	 * - `same`: none can serve now and a same-model retry is worth taking: nothing is recorded, and the
 	 *   policy retries the failed model as before;
 	 * - `end`: none can serve and no retry remains: the cooldown is recorded and the turn ends on the error;
@@ -3069,7 +3079,6 @@ export class TurnRecovery {
 		serving: Model,
 		options: {
 			sameModelRetry: boolean;
-			budgetLeft: boolean;
 			failure: RouteFailure | undefined;
 			refusalWalk: boolean;
 			preserveFailedTurn: boolean;
@@ -3117,7 +3126,8 @@ export class TurnRecovery {
 			latestAssistant.model !== model.id &&
 			latestAssistant.content.some(
 				block =>
-					(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) || block.type === "redactedThinking",
+					(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+					block.type === "redactedThinking",
 			);
 		const controller = new AbortController();
 		this.#retryAbortController?.abort();
@@ -3142,7 +3152,7 @@ export class TurnRecovery {
 				? "switch"
 				: options.sameModelRetry
 					? "same"
-					: answer.kind === "none" || (answer.kind === "wait" && !options.budgetLeft)
+					: answer.kind === "none"
 						? "end"
 						: "await";
 		if (outcome === "same") return outcome;
@@ -3839,7 +3849,6 @@ export class TurnRecovery {
 								errorMessage,
 							},
 					refusalWalk: classifierRefusal,
-					budgetLeft: !retryBudgetExhausted,
 					preserveFailedTurn,
 				});
 				if (routeAfterFailure === "cancelled") {
@@ -3892,7 +3901,7 @@ export class TurnRecovery {
 				return false;
 			}
 			// A fallback model that can serve now gets a fresh retry budget; a wait for a cooling one
-			// keeps the count, so models that keep failing in turn end the saga. Credential rotation
+			// keeps the count. Credential rotation
 			// instead keeps the cumulative attempt count while bypassing the
 			// same-route budget: every distinct account must be tried first.
 			if (routeAfterFailure === "switch") {
