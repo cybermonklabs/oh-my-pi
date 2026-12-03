@@ -1089,9 +1089,9 @@ describe("pi.sendUserInput", () => {
 		},
 	);
 
-	it("does not write or replay the notice from a withdrawn live claim", async () => {
+	it("does not write or replay the notice from a withdrawn unsent live claim", async () => {
 		const opened = Promise.withResolvers<void>();
-		const accepted = Promise.withResolvers<string[]>();
+		const prepared = Promise.withResolvers<string[]>();
 		const { api, session, manager, mock } = await start({
 			transformContext: exposeAliasNotices,
 			responses: [
@@ -1102,8 +1102,7 @@ describe("pi.sendUserInput", () => {
 					await liveSteering.wait(signal);
 					const claim = await liveSteering.claim(signal);
 					if (!claim) throw new Error("No live claim to withdraw");
-					claim.accept();
-					accepted.resolve(claim.messages.map(messageText));
+					prepared.resolve(claim.messages.map(messageText));
 					return { content: ["working"], delayMs: 60_000 };
 				},
 			],
@@ -1114,12 +1113,12 @@ describe("pi.sendUserInput", () => {
 		try {
 			await waitForPhase(opened.promise, running, "the live response");
 			await api.sendUserInput(`${TARGET} ^${selector}`, { tag: TAG });
-			const live = await waitForPhase(accepted.promise, running, "live steering acceptance");
+			const live = await waitForPhase(prepared.promise, running, "live steering preparation");
 			const notice = live.find(text => text.includes(agentNoticeMarker));
 			expect(notice).toContain(selector);
 			const result = session.withdrawQueued([TAG], { forInterrupt: true });
 			aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
-			expect(result.withdrawn).toEqual([expect.objectContaining({ tag: TAG, state: "liveSteered" })]);
+			expect(result.withdrawn).toEqual([expect.objectContaining({ tag: TAG, state: "dequeued" })]);
 			await aborting;
 			await running;
 			await session.prompt("next prompt after the live interrupt");

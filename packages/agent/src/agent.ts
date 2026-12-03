@@ -458,7 +458,8 @@ interface QueuedMessageDelivery {
 
 interface UndeliveredQueuedBatch {
 	queue: QueuedMessageQueue;
-	state: "dequeued" | "liveSteered";
+	/** Whether the socket already sent this live-steering batch. */
+	sent: boolean;
 	messages: readonly AgentMessage[];
 	start: number;
 }
@@ -466,6 +467,7 @@ interface UndeliveredQueuedBatch {
 interface LiveSteeredEntry {
 	message: AgentMessage;
 	delivery: QueuedMessageDelivery;
+	sent: boolean;
 	/** Context preparation committed for the batch, carried by its last adopted entry. Never requeued. */
 	additional?: readonly AgentMessage[];
 }
@@ -1560,7 +1562,7 @@ export class Agent {
 			adopted = true;
 			for (const message of pending) {
 				if (!taken.includes(message)) continue;
-				last = { message, delivery };
+				last = { message, delivery, sent: false };
 				this.#liveSteered.push(last);
 			}
 			if (kept.length === 0) {
@@ -1578,11 +1580,19 @@ export class Agent {
 		if (adopted) this.#emitQueueChanged();
 	}
 
+	#markLiveSteeringSent(originals: readonly AgentMessage[]): void {
+		for (const entry of this.#liveSteered) {
+			if (!entry.sent && originals.includes(entry.message)) entry.sent = true;
+		}
+	}
+
 	/**
 	 * Take back dequeued input the transcript has not recorded yet, ahead of an abort (Esc restores
 	 * it to the editor): steering live steering took for the in-flight response, then each batch
 	 * dequeued for the next model call, oldest first. The aborted run then neither records it (or
 	 * the context prepared for it) nor requeues it.
+	 * A filtered withdrawal leaves live steering that was sent with the run.
+	 * The unfiltered form still takes it back for native queue restoration.
 	 */
 	withdrawUndeliveredQueuedMessages(matches?: (message: AgentMessage) => boolean): {
 		steering: AgentMessage[];
@@ -1595,7 +1605,7 @@ export class Agent {
 		for (let i = 0; i < this.#liveSteered.length; i++) {
 			const entry = this.#liveSteered[i];
 			const { message, additional, delivery } = entry;
-			if (!shouldWithdraw(message)) {
+			if ((matches && entry.sent) || !shouldWithdraw(message)) {
 				keptLive?.push(entry);
 				continue;
 			}
@@ -2116,10 +2126,10 @@ export class Agent {
 		const batches: UndeliveredQueuedBatch[] = [];
 		let previous: QueuedMessageDelivery | undefined;
 		let live: AgentMessage[] | undefined;
-		for (const { message, delivery } of this.#liveSteered) {
-			if (!live || delivery !== previous) {
+		for (const { message, delivery, sent } of this.#liveSteered) {
+			if (!live || delivery !== previous || batches.at(-1)?.sent !== sent) {
 				live = [];
-				batches.push({ queue: "steering", state: "liveSteered", messages: live, start: 0 });
+				batches.push({ queue: "steering", sent, messages: live, start: 0 });
 				previous = delivery;
 			}
 			live.push(message);
@@ -2127,7 +2137,7 @@ export class Agent {
 		for (const delivery of this.#queuedMessageDeliveries) {
 			batches.push({
 				queue: delivery.queue,
-				state: "dequeued",
+				sent: false,
 				messages: delivery.messages,
 				start: delivery.next,
 			});
@@ -2804,6 +2814,7 @@ export class Agent {
 				),
 			waitForSteeringMessages: signal => this.#waitForSteeringMessages(signal),
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),
+			onLiveSteeringSent: messages => this.#markLiveSteeringSent(messages),
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,

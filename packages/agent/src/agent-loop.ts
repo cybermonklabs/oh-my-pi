@@ -2532,6 +2532,7 @@ function openLiveSteering(
 			if (messages.length > 0) config.onLiveSteeringTaken?.(messages);
 			return messages;
 		},
+		onSent: config.onLiveSteeringSent,
 		toProvider: async (messages, signal) => {
 			// These companions are still provisional. A live frame cannot take
 			// just the originals while their context waits for the next request.

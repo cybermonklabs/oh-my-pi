@@ -826,7 +826,10 @@ describe("task spawn routing", () => {
 
 	it.each([
 		{ mode: "launch", name: "launches a delayed task with the exact live-accepted selector before recording it" },
-		{ mode: "withdraw", name: "rejects a delayed task when its withdrawn alias name is reused" },
+		{
+			mode: "sent-stop",
+			name: "rejects a delayed task when a stopped live steer loses its alias and the name is reused",
+		},
 		{ mode: "abort", name: "rejects a delayed task when its response aborts before the alias is recorded" },
 		{ mode: "disable", name: "rechecks disabled agents after a live-accepted task waits for its spawn permit" },
 	])("$name", async ({ mode }) => {
@@ -924,6 +927,7 @@ describe("task spawn routing", () => {
 					await liveSteering.wait(signal);
 					const claim = await liveSteering.claim(signal);
 					if (!claim) throw new Error("Expected to claim the tagged steer");
+					claim.markSent?.();
 					claim.accept();
 					accepted.resolve(claim.messages.map(contentText).join("\n"));
 					return {
@@ -941,7 +945,9 @@ describe("task spawn routing", () => {
 			handler: { content: ["done"] },
 		});
 		session.agent.streamFn = mock.stream;
-		if (mode === "abort") session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		if (mode === "abort" || mode === "sent-stop") {
+			session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		}
 		let reachedGate = false;
 		const removeGate = session.agent.addBeforeModelCallHook(async () => {
 			if (mock.calls.length !== 2 || reachedGate) return;
@@ -984,24 +990,25 @@ describe("task spawn routing", () => {
 			expect(session.getSessionAgents()).toEqual([]);
 			expect(readModelMentions(manager.getBranch())).toEqual([]);
 
-			if (mode === "withdraw") {
-				const withdrawn = session.withdrawQueued([tag], { forInterrupt: true });
+			if (mode === "sent-stop" || mode === "abort") {
+				const result = mode === "sent-stop" ? session.withdrawQueued([tag], { forInterrupt: true }) : undefined;
 				aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
-				expect(withdrawn.withdrawn).toEqual([expect.objectContaining({ tag, state: "liveSteered" })]);
-				releaseNextRequest.resolve();
-				await aborting;
-				await running;
-				await session.prompt(`Authorize a different model ^${replacementSelector}`);
-				expect(readModelMentions(manager.getBranch())).toEqual([
-					expect.objectContaining({ agent: "m1", selector: replacementSelector }),
-				]);
-			} else if (mode === "abort") {
-				aborting = session.abort({ reason: USER_INTERRUPT_LABEL });
+				if (mode === "sent-stop") expect(result).toEqual({ withdrawn: [], taken: [tag] });
 				releaseNextRequest.resolve();
 				await aborting;
 				await running;
 				expect(session.agent.peekSteeringQueue()).toContainEqual(expect.objectContaining({ tag }));
 				expect(readModelMentions(manager.getBranch())).toEqual([]);
+				if (mode === "sent-stop") {
+					// Ordinary abort restored the steer. It is removable again as a queued input.
+					expect(session.withdrawQueued([tag]).withdrawn).toEqual([
+						expect.objectContaining({ tag, state: "queued" }),
+					]);
+					await session.prompt(`Authorize a different model ^${replacementSelector}`);
+					expect(readModelMentions(manager.getBranch())).toEqual([
+						expect.objectContaining({ agent: "m1", selector: replacementSelector }),
+					]);
+				}
 			} else if (mode === "disable") {
 				cfgTaskDisabledAgents.override(settings, ["m1"]);
 			}

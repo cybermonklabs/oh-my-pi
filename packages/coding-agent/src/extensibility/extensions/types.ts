@@ -808,7 +808,7 @@ export interface ExtensionLiveSession {
 export interface WithdrawnQueuedInput {
 	readonly tag: string;
 	readonly queue: "steering" | "followUp" | "aside";
-	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained" | "liveSteered";
+	readonly state: "admitting" | "queued" | "held" | "dequeued" | "drained";
 	/** Absent when the input was still being admitted. */
 	readonly message?: AgentMessage;
 	readonly companions: readonly AgentMessage[];
@@ -817,7 +817,7 @@ export interface WithdrawnQueuedInput {
 export interface WithdrawQueuedResult {
 	/** Removed inputs in queue order. */
 	readonly withdrawn: readonly WithdrawnQueuedInput[];
-	/** Matching tags owned by a run and not withdrawn. Opening inputs are taken with either option. */
+	/** Matching tags held by a run. Opening inputs and live steering already sent are taken with either option. */
 	readonly taken: readonly string[];
 }
 

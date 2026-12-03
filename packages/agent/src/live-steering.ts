@@ -22,6 +22,8 @@ export interface LiveSteeringQueue {
 	wait(signal: AbortSignal): Promise<void>;
 	/** Dequeues the next steering batch. */
 	take(signal: AbortSignal): Promise<AgentMessage[]>;
+	/** Marks the original messages sent, independently of acknowledgment. */
+	onSent?(messages: readonly AgentMessage[]): void;
 	/**
 	 * Provider view of `messages` appended to the in-flight call's context, or
 	 * `undefined` when that view is not purely user messages.
@@ -81,6 +83,7 @@ export class LiveSteeringChannel implements LiveSteering {
 		let settled = false;
 		return {
 			messages: provider.messages,
+			markSent: () => this.#queue.onSent?.(messages),
 			accept: () => {
 				if (settled) return;
 				settled = true;

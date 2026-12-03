@@ -25,7 +25,7 @@
 
 ### Added
 
-- Extensions can use `ctx.withdrawQueued` to remove tagged input from a queue or stop `sendUserInput` from queuing it. Input that starts its own run is reported as taken and follows ordinary abort behavior. Withdrawal does not undo a local command. Queued input authorizes model aliases when the session records it. A tool in the same live response can use an alias once the provider accepts its input.
+- Extensions can use `ctx.withdrawQueued` to remove tagged input from a queue or stop `sendUserInput` from queuing it. Input that starts its own run and live steering already sent are reported as taken and follow ordinary abort behavior. Withdrawal does not undo a local command. Queued input authorizes model aliases when the session records it. A tool in the same live response can use an alias once the provider accepts its input.
 - `--resume-in-cwd` keeps the launch directory for a named resume and its restored subagents that shared the original project, without moving session files.
 - Append-only Responses sessions keep their first tool declarations and reasoning across restarts until compaction. New tools are appended to the request history, and calls to removed tools return an error.
 - A `tool_call` handler can return `deadlineMs` to bound the tool's execution time; the smallest of several applies, and the approval prompt does not count. At the deadline the call's signal aborts, OMP stops waiting for the tool even if the tool ignores the signal, and the call ends with one error result; for a model-issued call the session then asks the model again. Calls the agent loop does not dispatch (nested `xd://` device calls, Cursor exec-channel calls) are bounded by the tool wrapper

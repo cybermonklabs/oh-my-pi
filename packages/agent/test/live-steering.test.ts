@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
@@ -87,9 +87,8 @@ async function runSteered(
 }
 
 /**
- * Starts an `Agent` run whose provider stream stays open until aborted and
- * claims one steer live without settling it, as while `response.steer` awaits
- * its acknowledgement; resolves once claimed.
+ * Starts an `Agent` run whose provider claims a steer without sending it.
+ * Resolves once the steer is claimed. The stream stays open until abort.
  */
 async function startLiveSteeredRun(): Promise<{ agent: Agent; steer: AgentMessage; running: Promise<void> }> {
 	const claimed = Promise.withResolvers<void>();
@@ -135,6 +134,7 @@ describe("agent loop live steering", () => {
 			queue.push(createUserMessage("use tabs"));
 			const claim = await live.claim(new AbortController().signal);
 			claimedView = claim?.messages.map(textOf);
+			claim?.markSent?.();
 			claim?.accept();
 			// Queued after the server took the first steer.
 			queue.push(createUserMessage("also lint"));
@@ -210,7 +210,9 @@ describe("agent loop live steering", () => {
 		const { contexts, transcript } = await runSteered(
 			async (live, queue) => {
 				queue.push(createUserMessage("use tabs"));
-				(await live.claim(new AbortController().signal))?.accept();
+				const claim = await live.claim(new AbortController().signal);
+				claim?.markSent?.();
+				claim?.accept();
 			},
 			{
 				first: { content: [{ type: "toolCall", id: "call-1", name: "work", arguments: {} }] },
@@ -268,7 +270,9 @@ describe("agent loop live steering", () => {
 					const signal = options?.signal;
 					if (!live || !signal) throw new Error("live steering was not offered");
 					await live.wait(signal);
-					(await live.claim(signal))?.accept();
+					const claim = await live.claim(signal);
+					claim?.markSent?.();
+					claim?.accept();
 				}
 				return mock.stream(model, context, options);
 			},
@@ -305,11 +309,21 @@ describe("agent loop live steering", () => {
 		expect(agent.peekSteeringQueue()).toEqual([]);
 	});
 
-	it.each(["deliver", "withdraw"] as const)(
-		"never sends a bare native Codex steer before it can %s the staged group",
-		async outcome => {
+	it.each([
+		{ outcome: "deliver", name: "delivers a staged group together on the next request" },
+		{ outcome: "withdraw", name: "withdraws a staged group before the next request" },
+		{ outcome: "unsent", name: "W13a: aborts a prepared live claim without sending it" },
+		{ outcome: "sent", name: "W13b: leaves the sent original with the run in the outbound observer before ACK" },
+		{ outcome: "failed", name: "W13b: leaves a live claim withdrawable when the socket send throws" },
+	] as const)(
+		"native Codex distinguishes staged, unsent, and sent live input at the socket boundary: $name",
+		async ({ outcome }) => {
 			const opened = Promise.withResolvers<Bun.ServerWebSocket<undefined>>();
 			const polled = Promise.withResolvers<void>();
+			const releaseClaim = Promise.withResolvers<void>();
+			const sendFailed = Promise.withResolvers<void>();
+			let outboundSteers = 0;
+			let withdrawnInObserver: AgentMessage[] | undefined;
 			const frames: Array<{ type: string; input?: unknown }> = [];
 			const usage = { input_tokens: 5, output_tokens: 3, total_tokens: 8 };
 			const server = Bun.serve<undefined>({
@@ -375,7 +389,8 @@ describe("agent loop live steering", () => {
 			const account = { "https://api.openai.com/auth": { chatgpt_account_id: crypto.randomUUID() } };
 			const key = `aaa.${Buffer.from(JSON.stringify(account)).toBase64()}.bbb`;
 			const base = ["Test prompt"];
-			const tagged: AgentMessage = { role: "user", content: "use tabs", tag: "tagged-tabs", timestamp: 2 };
+			const tagged: AgentMessage = { role: "user", content: "use tabs", tag: "bridge-msg-1", timestamp: 2 };
+			const selectTagged = (input: AgentMessage) => input === tagged;
 			const companion: AgentMessage = {
 				role: "custom",
 				customType: "extension-context",
@@ -389,6 +404,13 @@ describe("agent loop live steering", () => {
 				providerSessionState: new Map(),
 				getApiKey: () => key,
 				convertToLlm,
+				onSseEvent: raw => {
+					if (raw.event !== "response.steer") return;
+					outboundSteers++;
+					if (outcome === "sent") {
+						withdrawnInObserver = agent.withdrawUndeliveredQueuedMessages(selectTagged).steering;
+					}
+				},
 				streamFn: (_model, context, options) => {
 					const live = options?.liveSteering;
 					return streamOpenAICodexResponses(model, context, {
@@ -398,7 +420,8 @@ describe("agent loop live steering", () => {
 							wait: signal => live.wait(signal),
 							async claim(signal) {
 								const claim = await live.claim(signal);
-								if (!claim) polled.resolve();
+								if (!claim || outcome === "unsent") polled.resolve();
+								if (claim && outcome === "unsent") await releaseClaim.promise;
 								return claim;
 							},
 						},
@@ -415,12 +438,31 @@ describe("agent loop live steering", () => {
 				commit,
 			};
 			agent.prepareQueuedMessages = messages => {
+				if (outcome !== "deliver" && outcome !== "withdraw") return;
 				if (!messages.includes(tagged)) return;
 				return {
 					commit: () => [],
 					inputContext: { owners: [tagged], initial: preview, isOwned: commit, prepare: () => preview },
 				};
 			};
+			const originalSend = WebSocket.prototype.send;
+			const refuseSend =
+				outcome === "failed"
+					? spyOn(WebSocket.prototype, "send").mockImplementation(function (
+							this: WebSocket,
+							data: Parameters<WebSocket["send"]>[0],
+						) {
+							if (
+								new URL(this.url).host === server.url.host &&
+								typeof data === "string" &&
+								JSON.parse(data).type === "response.steer"
+							) {
+								sendFailed.resolve();
+								throw new Error("socket refused to send steer");
+							}
+							originalSend.call(this, data);
+						})
+					: undefined;
 			const running = agent.prompt("start");
 			try {
 				const endedEarly = running.then(() => {
@@ -428,11 +470,21 @@ describe("agent loop live steering", () => {
 				});
 				const socket = await Promise.race([opened.promise, endedEarly]);
 				agent.steer(tagged);
-				await Promise.race([polled.promise, endedEarly]);
-				expect(frames.map(frame => frame.type)).toEqual(["response.create"]);
-				if (outcome === "withdraw") {
-					expect(agent.withdrawUndeliveredQueuedMessages(input => input === tagged).steering).toEqual([tagged]);
+				await Promise.race([outcome === "failed" ? sendFailed.promise : polled.promise, endedEarly]);
+				expect(agent.peekLiveSteeredMessages()).toEqual([tagged]);
+				if (outcome === "sent") {
+					// The peer received the converted input but did not send an ACK.
+					expect(frames.map(frame => frame.type)).toEqual(["response.create", "response.steer"]);
+					expect(JSON.stringify(frames[1].input)).toContain("<user>use tabs</user>");
+					expect(withdrawnInObserver).toEqual([]);
+					// Unfiltered native editor restore is unchanged, even before the ACK.
+					expect(agent.withdrawUndeliveredQueuedMessages().steering).toEqual([tagged]);
 					agent.abort();
+				} else if (outcome !== "deliver") {
+					expect(frames.map(frame => frame.type)).toEqual(["response.create"]);
+					expect(agent.withdrawUndeliveredQueuedMessages(selectTagged).steering).toEqual([tagged]);
+					agent.abort();
+					releaseClaim.resolve();
 				} else {
 					socket.send(
 						JSON.stringify({
@@ -442,8 +494,13 @@ describe("agent loop live steering", () => {
 					);
 				}
 				await running;
-				if (outcome === "withdraw") {
-					expect(frames).toHaveLength(1);
+				if (outcome !== "deliver") {
+					expect(frames.map(frame => frame.type)).toEqual(
+						outcome === "sent" ? ["response.create", "response.steer"] : ["response.create"],
+					);
+					expect(outboundSteers).toBe(outcome === "sent" ? 1 : 0);
+					expect(agent.peekSteeringQueue()).toEqual([]);
+					expect(agent.peekUndeliveredQueuedMessages()).toEqual([]);
 					expect(agent.state.messages).not.toContain(tagged);
 					expect(agent.state.messages).not.toContain(companion);
 				} else {
@@ -455,6 +512,8 @@ describe("agent loop live steering", () => {
 				}
 			} finally {
 				agent.abort();
+				releaseClaim.resolve();
+				refuseSend?.mockRestore();
 				server.stop(true);
 				await running;
 			}

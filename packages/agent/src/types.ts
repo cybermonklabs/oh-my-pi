@@ -437,6 +437,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * unrecorded for the host to requeue.
 	 */
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
+	/** Called synchronously on socket send with the original messages taken for the live frame. */
+	onLiveSteeringSent?: (messages: readonly AgentMessage[]) => void;
 
 	/**
 	 * Peeks whether IRC messages should interrupt an interruptible waiting tool.

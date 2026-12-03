@@ -149,6 +149,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			inheritedCacheKey?: string;
 			thinkingLevel?: ConfiguredThinkingLevel;
 			transformProviderContext?: AgentOptions["transformProviderContext"];
+			transformContext?: AgentOptions["transformContext"];
 			beforeCompact?: () => Promise<void>;
 		},
 	): Promise<Harness> {
@@ -168,6 +169,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				tools: [],
 			},
 			convertToLlm,
+			transformContext: options?.transformContext,
 			transformProviderContext: options?.transformProviderContext,
 			streamFn: mock.stream,
 			promptCacheKey: options?.inheritedCacheKey,
@@ -1375,50 +1377,85 @@ describe("AgentSession tagged queue withdrawal", () => {
 		},
 	);
 
-	it("W13: with forInterrupt and an abort, a live-steered tagged input is not recorded or requeued", async () => {
+	it.each([
+		{ phase: "unsent", row: "W13a" },
+		{ phase: "awaiting acknowledgment", row: "W13b" },
+		{ phase: "acknowledged", row: "W13b" },
+	] as const)("$row: applies host withdrawal to a live claim that is $phase", async ({ phase }) => {
 		const streamStarted = Promise.withResolvers<void>();
-		const accepted = Promise.withResolvers<string>();
-		const harness = await createSession([
-			async (_context, options) => {
-				const { liveSteering, signal } = options ?? {};
-				streamStarted.resolve();
-				if (!liveSteering || !signal) throw new Error("Expected a live steering channel");
-				await liveSteering.wait(signal);
-				const claim = await liveSteering.claim(signal);
-				if (!claim) throw new Error("Provider did not take the tagged steer");
-				claim.accept();
-				accepted.resolve(JSON.stringify(claim.messages));
-				return { content: ["working"], delayMs: 60_000 };
+		const allowClaim = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<string[]>();
+		const harness = await createSession(
+			[
+				async (_context, options) => {
+					const { liveSteering, signal } = options ?? {};
+					if (!liveSteering || !signal) throw new Error("Expected a live steering channel");
+					streamStarted.resolve();
+					await allowClaim.promise;
+					const claim = await liveSteering.claim(signal);
+					if (!claim) throw new Error("Provider did not take the tagged steer");
+					if (phase !== "unsent") claim.markSent?.();
+					if (phase === "acknowledged") claim.accept();
+					prepared.resolve(claim.messages.map(contentText));
+					return { content: ["working"], delayMs: 60_000 };
+				},
+			],
+			undefined,
+			false,
+			{
+				transformContext: async messages =>
+					messages.map(message =>
+						message.role === "custom" && message.customType === "ultrathink-notice"
+							? { role: "user", content: contentText(message), timestamp: message.timestamp }
+							: message,
+					),
 			},
-		]);
-		const { session, mock } = harness;
+		);
+		const { session, manager, mock } = harness;
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
 		const previousDialect = Bun.env.PI_DIALECT;
 		delete Bun.env.PI_DIALECT;
 		const running = session.prompt("first task");
 		let aborting: Promise<void> | undefined;
 		const ended = running.then(() => {
-			throw new Error("The run ended before accepting the tagged live steer");
+			throw new Error(session.agent.state.error ?? "The run ended before the live claim was prepared");
 		});
 		try {
 			await Promise.race([streamStarted.promise, ended]);
-			await queueInput(session, "steer", TARGET, TAG);
-			expect(await Promise.race([accepted.promise, ended])).toContain(TARGET);
-			const [message] = session.agent.peekLiveSteeredMessages();
-			expect(message).toMatchObject({ role: "user", tag: TAG });
+			const target = await queueTarget(session, "steer", { companion: true });
 			await queueSurvivors(session, "steer");
+			const originals = [...session.agent.peekSteeringQueue()];
+			allowClaim.resolve();
+			expect(await Promise.race([prepared.promise, ended])).toEqual([NOTICE, TARGET, TYPED, OTHER]);
+			expect(session.agent.peekLiveSteeredMessages()).toEqual(originals);
+			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [TAG] });
 			const before = mock.calls.length;
 			const result = withdraw(session, [TAG], { forInterrupt: true });
 			aborting = session.abort(interrupt);
-			expect(result).toEqual({
-				withdrawn: [{ tag: TAG, queue: "steering", state: "liveSteered", message, companions: [] }],
-				taken: [],
-			});
-			assertTagGone(session);
-			expectQueuedSurvivors(session, "steer");
+			if (phase === "unsent") {
+				expect(result).toEqual({
+					withdrawn: [{ tag: TAG, queue: "steering", state: "dequeued", ...target }],
+					taken: [],
+				});
+				assertTagGone(session, target.companions);
+				expectSurvivors(session.agent.peekLiveSteeredMessages());
+			} else {
+				expect(result).toEqual({ withdrawn: [], taken: [TAG] });
+				expect(session.agent.peekLiveSteeredMessages()).toEqual(originals);
+			}
 			await aborting;
 			await running;
-			await checkNextPrompt(harness, before);
+			expect(session.agent.peekUndeliveredQueuedMessages()).toEqual([]);
+			if (phase === "unsent") {
+				expectQueuedSurvivors(session, "steer");
+				await checkNextPrompt(harness, before);
+			} else {
+				// A normal abort still owns the whole batch. It requeues the originals in order.
+				expect(session.agent.peekSteeringQueue()).toEqual(originals);
+				expect(persistedTranscript(manager).map(({ tag }) => tag)).not.toContain(TAG);
+			}
 		} finally {
+			allowClaim.resolve();
 			try {
 				if (aborting) await aborting;
 				else if (session.isStreaming) await session.abort(interrupt);

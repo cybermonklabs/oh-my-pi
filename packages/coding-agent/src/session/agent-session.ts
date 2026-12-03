@@ -14333,8 +14333,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					batch.start,
 					isEmitted,
 				)) {
-					if (options?.forInterrupt) {
-						note(queue, batch.state, message, companions);
+					if (options?.forInterrupt && !batch.sent) {
+						note(queue, "dequeued", message, companions);
 						for (const record of companions) undelivered.add(record);
 						undelivered.add(message);
 					} else taken.add(queuedInputTag(message)!);

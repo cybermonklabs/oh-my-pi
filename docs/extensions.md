@@ -390,6 +390,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `isIdle()`, `hasPendingMessages()`, `abort()`
 - `withdrawQueued(tags, options?)` (optional): synchronously removes matching tagged input and its hidden companions from queues. It returns `{ withdrawn, taken }`. Each removed input includes its tag, queue, state, message, and companions (`admitting` entries have no message).
   - `taken` lists matching tags held by a run but not withdrawn. To also withdraw eligible input that a run took from a queue, pass `{ forInterrupt: true }` and call `ctx.abort()` in the same synchronous turn.
+  - Live steering is `dequeued` if withdrawn before the socket sends it. Once sent, its tag is in `taken` with either option, even before the provider acknowledges it. An abort handles it as usual.
   - An input that starts its own run, such as a prompt to an idle session or an opening aside wake, is never withdrawn. Until the session records it, its tag is in `taken` with either option. An abort stops that run as usual.
   - Withdrawal does not delete transcript entries or record the withdrawn input. It may append model and effort entries to restore an auto-prewalk switch that a dequeued input caused.
   - Withdrawal does not authorize model agents or undo a preparation request or local command that already started. If a local command returns prompt text for a queue, the text is eligible for withdrawal.
