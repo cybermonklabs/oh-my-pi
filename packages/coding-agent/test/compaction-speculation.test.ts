@@ -167,6 +167,8 @@ describe("async speculative compaction", () => {
 			setModelTemporary: async () => {},
 			abort: async () => {},
 			abortHandoff: () => {},
+			// No route cools here: a side request's route is the model it names.
+			chooseSideRoute: async (sideModel: Model) => sideModel,
 		} as unknown as SessionMaintenanceHost;
 		return new SessionMaintenance(host);
 	}
