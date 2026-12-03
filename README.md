@@ -1,11 +1,31 @@
 LINUX-2309 v6 build notes and Job runners (scratch branch, not for review).
-Rebuild a work dir: clone cybermonklabs/oh-my-pi (full, no blob filter) to $TMPDIR/r2309w/omp-full;
-copy jobrunner/ to $TMPDIR/r2309w/jobrunner; there run `gcloud container clusters get-credentials`
+Rebuild a work dir: clone cybermonklabs/oh-my-pi (full, no blob filter) to $TMPDIR/r6/omp;
+copy jobrunner/ to $TMPDIR/r6/jobrunner; there run `gcloud container clusters get-credentials`
 for theorem-multikueue and theorem-us-central1 into multikueue-kubeconfig and central-kubeconfig
 (agent-infra legion/references/reads.md, "The MultiKueue manager"), and save the bash block of the
 running-heavy-jobs skill's references/job-where.md as job_where.sh. Branches: legion/LINUX-2309-v6
 (member), -v6-wip, -v6-tests, -v6-rows, -v6-ctl-<base>.
-## State at 2026-12-03 16:30Z
+## Round 6 (review 95153588 of 9aa51ddd) — state at 2026-12-03 17:20Z
+Builder: Member2309r6 (Claude Opus 5.5). Work dir: $TMPDIR/r6 (clone omp/, worktree m/ = 9aa51ddd, jobrunner/ with
+make-ctl.sh <base> <head> [repo-dir] generalized). Brief for the slice builders: $TMPDIR/r6/BRIEF.md (not in git).
+Method: each finding gets a row that fails at 9aa51ddd (rows-only commit = control), then the fix; rows the review
+says pass on broken code are rewritten to fail at the code before their fix.
+
+### Slices (each a subagent, branch legion/LINUX-2309-v6-wip-<slice> from 9aa51ddd, rows in
+packages/coding-agent/test/model-route-rows-round6-<slice>.test.ts)
+- boundary: findings 1, 2 (=earlier 4), 3, 16; writers agent-session.ts:5132, 9312, 16233/16244, 19464; R5 rows 4, 21.
+- candidates: findings 4, 7 (=earlier 11 switch, earlier 16 live open), 9; writers :17386, :17566; worker handles.
+- startup: findings 5 (=earlier 11 default role, earlier 15 no-source task), 8 (=earlier 16 late discovery); R5 row 15.
+- cooldowns: findings 6, 10; R5 rows 1, 7, 13.
+- advisor: finding 11 (=earlier 14); writers session-advisors.ts:2018, 2473-2475.
+- stops: findings 12 (=earlier 8), 13 (=earlier 19), 14, 15; earlier 10 (helper recorder, R5 row 10, row (i)); R5 row 22.
+- side: findings 17, 18.
+
+### Running Jobs
+- slice Jobs: labels r6<slice>-<n> in $TMPDIR/r6/jobrunner (owner label linux-2309 in builds-linux).
+- r6-smoke (linux-2309-omp-test-2xtbl): round-5 rows at 9aa51ddd: 24 pass, 0 fail (pipeline check).
+
+## Round 5 state at 2026-12-03 16:30Z (before round 6)
 
 ### Branch heads
 cybermonklabs/oh-my-pi:
