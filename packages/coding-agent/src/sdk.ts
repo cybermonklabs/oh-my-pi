@@ -3509,18 +3509,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// A task spawn's model the catalog does not hold is read as the list of its own
 			// `retry.fallbackChains` entry: the first entry that names a model is the requested model. A
 			// subagent held to its named models (`exclusiveRetryFallbackRole`) takes no configured chain.
+			const absentChainContext: RetryFallbackResolutionContext = {
+				chains: cfgRetryFallbackChains.get(settings),
+				getModelRole: role => settings.getModelRole(role),
+				modelLookup: modelRegistry,
+			};
+			/** The chain key of a spawn's model the catalog does not hold, when it has one. */
+			const absentModelChainKey = (selector: string): string | undefined => {
+				if (!chainFallback || options.exclusiveRetryFallbackRole !== undefined) return undefined;
+				if (!cfgRetryModelFallback.get(settings)) return undefined;
+				if (parseModelPattern(selector, allEnabledModels, matchPreferences).model) return undefined;
+				return resolveRetryFallbackChainKey(absentChainContext, selector, undefined, "default");
+			};
 			const absentModelChain = (
 				selector: string,
 			): Array<{ pattern: string; retryFallback: InitialRetryFallbackState | undefined }> => {
-				if (!chainFallback || options.exclusiveRetryFallbackRole !== undefined) return [];
-				if (!cfgRetryModelFallback.get(settings)) return [];
-				if (parseModelPattern(selector, allEnabledModels, matchPreferences).model) return [];
-				const fallbackContext: RetryFallbackResolutionContext = {
-					chains: cfgRetryFallbackChains.get(settings),
-					getModelRole: role => settings.getModelRole(role),
-					modelLookup: modelRegistry,
-				};
-				const chainKey = resolveRetryFallbackChainKey(fallbackContext, selector, undefined, "default");
+				const chainKey = absentModelChainKey(selector);
 				if (!chainKey) return [];
 				const retryFallback: InitialRetryFallbackState = {
 					role: chainKey,
@@ -3528,7 +3532,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					originalThinkingLevel: parseModelString(selector, { allowMaxSuffix: true, allowAutoAlias: true })
 						?.thinkingLevel,
 				};
-				return findRetryFallbackCandidates(fallbackContext, chainKey, selector, undefined, {
+				return findRetryFallbackCandidates(absentChainContext, chainKey, selector, undefined, {
 					allowMissingPrimary: true,
 				}).map(candidate => ({ pattern: candidate.raw, retryFallback }));
 			};
@@ -3703,6 +3707,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				settleDeferredModel(primary.model);
 				break;
+			}
+			// A task spawn's model the catalog does not hold, whose own `retry.fallbackChains` entry names no model,
+			// has no requested model: the spawn is refused. With no entry of its own it starts as any session whose
+			// model the catalog lacks does, with the not-found notice below.
+			const refusedChain = model ? undefined : deferredModelPatterns.map(absentModelChainKey).find(Boolean);
+			if (refusedChain !== undefined) {
+				throw new Error(
+					`Subagent ${options.agentName ?? "(unnamed)"} requested ${deferredModelPatterns.join(", ")}, which matches no model in the catalog, and retry.fallbackChains["${refusedChain}"] names none.`,
+				);
 			}
 			if (!model) {
 				modelFallbackMessage = modelNotFoundMessage(deferredModelPatterns, allEnabledModels);
