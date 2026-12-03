@@ -4858,7 +4858,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			...cfgSampling.get(settings),
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
-			streamReportsDispatch: true,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
 				options.assertDispatchModel?.(streamModel);
@@ -4913,7 +4912,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// loop (side-channel, advisor, and maintenance requests use
 				// dedicated wrappers), so it owns the warmer. The replay omits the
 				// one-shot fallback-credit redemption.
-				session.startCacheWarming(streamModel, context, { ...merged, beforeDispatch: undefined });
+				session.startCacheWarming(streamModel, context, merged);
 				return stream;
 			},
 			cursorExecHandlers,

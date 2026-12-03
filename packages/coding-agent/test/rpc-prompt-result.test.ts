@@ -259,7 +259,7 @@ describe("RpcPromptResults", () => {
 		};
 		const gate: { refusal?: CostCapRefusal } = {};
 		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
-			costCapRefusal: () => gate.refusal,
+			requestCapRefusal: () => gate.refusal,
 		});
 		const message = "Cost cap reached: this session spent $1.50 of its $1.00 cap";
 
@@ -297,7 +297,7 @@ describe("RpcPromptResults", () => {
 		watcher.markActive();
 		const gate: { refusal?: CostCapRefusal } = {};
 		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
-			costCapRefusal: () => gate.refusal,
+			requestCapRefusal: () => gate.refusal,
 			settledWithoutRun: () => void watcher.check(),
 		});
 		const message = "Cost cap reached: this session spent $1.50 of its $1.00 cap";

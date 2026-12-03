@@ -2,10 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `Agent.addModelDispatchObserver` to observe main-loop dispatches without replacing other observers.
-
 ## [18.18.2] - 2026-11-08
 
 ### Added

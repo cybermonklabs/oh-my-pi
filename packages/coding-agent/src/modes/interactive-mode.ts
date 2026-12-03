@@ -3358,7 +3358,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled || this.planModePaused) return;
 		if (!this.goalModeEnabled || this.goalModePaused) return;
 		if (this.#goalSuppressNextContinuation) return;
-		if (this.session.modelCallCapReached) return;
 		if (this.#goalOpenWorkAllBlocked()) return;
 		if (this.#pendingSubmittedInput) return;
 		if (this.editor.getText().trim().length > 0) return;
@@ -3372,7 +3371,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				if (!this.onInputCallback) return;
 				if (!this.goalModeEnabled || this.goalModePaused) return;
-				if (this.session.modelCallCapReached) return;
 				// The 800ms timer can outlive the idle window that scheduled it: a
 				// `/goal set` taken via the streaming branch (or any extension/hook
 				// path that starts a turn while we wait) leaves the agent busy. Firing

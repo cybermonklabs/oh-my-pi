@@ -1062,9 +1062,7 @@ Both are unset by default and accept positive USD amounts; `--warn-cost` and `--
 
 Set `session.maxModelCalls` to a positive integer to limit how many times one prompt's main agent loop can call a model. It is unset by default. `--max-model-calls <n>` overrides it for one run.
 
-If you enable the limit while the agent is running without a model-call gate, it takes effect the next time the loop starts. Calls already dispatched on that prompt count toward the limit.
-
-The same limit applies through tool rounds, automatic retries and continuations, and a manual `/retry`. A new caller prompt starts a new count. Steering or a follow-up delivered into the live run uses that run's count. If a refusal leaves caller input waiting, the session delivers it with a new count. Provider adapter retries within one model call do not count separately. Compaction, automatic thinking-level selection, other side requests, and subagent calls do not spend the main loop's limit. Each subagent session applies its own setting to its own prompt.
+The same limit applies through tool rounds, automatic retries and continuations, and a manual `/retry`. A new caller prompt starts a new count; steering or a follow-up delivered into the live run does not. Provider adapter retries within a single model call do not count separately. Compaction, automatic thinking-level selection, other side requests, and subagent calls do not spend the main loop's limit. Each subagent session applies its own setting to its own prompt.
 
 ### Spotlight experiment
 

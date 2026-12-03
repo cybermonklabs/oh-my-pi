@@ -30,10 +30,7 @@ import {
 	guardStreamFn,
 } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	getProviderSemaphore,
-	wrapStreamFnWithProviderConcurrency,
-} from "@oh-my-pi/pi-coding-agent/task/provider-concurrency";
+import { wrapStreamFnWithProviderConcurrency } from "@oh-my-pi/pi-coding-agent/task/provider-concurrency";
 import { cfgSessionMaxCost, cfgSessionWarnCost } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -315,7 +312,6 @@ describe("cost gate in a running session", () => {
 		const tempDir = TempDir.createSync("@omp-cost-gate-session-");
 		tempDirs.push(tempDir);
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
-		if (extra.model?.provider === "ollama-cloud") authStorage.keys.setRuntime("ollama-cloud", "test-key");
 		authStorages.push(authStorage);
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
@@ -615,7 +611,7 @@ describe("cost gate in a running session", () => {
 			let dispatches = 0;
 			const session = await createSession(
 				api,
-				{ "session.maxCost": 1, "session.maxModelCalls": 1 },
+				{ "session.maxCost": 1 },
 				{ onFirstChatDispatch: () => dispatches++ },
 			);
 			// A side request finishes after the loop's own cap check passed.
@@ -634,83 +630,5 @@ describe("cost gate in a running session", () => {
 			expect(dispatches).toBe(0);
 			expect(output.stderr.join("")).toContain("Cost cap reached");
 		});
-	});
-
-	it("does not spend a model call on a late SDK cost refusal and allows retry after the cap is raised", async () => {
-		const api = "test-model-call-cap-late-cost";
-		const provider = scriptedProvider(api, [response(1.2), response(0.1)]);
-		const session = await createSession(api, {
-			"session.maxCost": 1,
-			"session.maxModelCalls": 1,
-			"retry.enabled": false,
-		});
-		const remove = session.agent.addBeforeModelCall(async () => {
-			remove();
-			await session.runEphemeralTurn({ promptText: "side work" });
-		});
-		await session.prompt("main work");
-		await session.waitForIdle();
-		expect(provider.calls()).toBe(1); // Only the side request reached the provider.
-		expect(session.costCapRefusal?.spent).toBe(1.2);
-		cfgSessionMaxCost.override(session.settings, 2);
-		expect(await session.retry()).toBe(true);
-		await session.waitForIdle();
-		expect(provider.calls()).toBe(2);
-		expect(session.modelCallCapReached).toBe(false);
-	});
-
-	it("does not spend a model call when aborted while waiting for a provider slot", async () => {
-		const api = "test-model-call-cap-slot";
-		const provider = scriptedProvider(api, [response(0.1)]);
-		const session = await createSession(
-			api,
-			{
-				"session.maxModelCalls": 1,
-				"providers.ollama-cloud.maxConcurrency": 1,
-			},
-			{ model: { ...createCostModel(api), provider: "ollama-cloud" } },
-		);
-		const limiter = getProviderSemaphore(session.settings, "ollama-cloud")!;
-		await limiter.acquire();
-		const waiting = Promise.withResolvers<void>();
-		const acquire = limiter.acquire.bind(limiter);
-		const observe = vi.spyOn(limiter, "acquire").mockImplementation(signal => {
-			const slot = acquire(signal);
-			waiting.resolve();
-			return slot;
-		});
-		const prompting = session.prompt("wait for a provider slot");
-		try {
-			await waiting.promise;
-			await session.abort();
-			await prompting;
-			expect(provider.calls()).toBe(0);
-		} finally {
-			limiter.release();
-			observe.mockRestore();
-		}
-		expect(await session.retry()).toBe(true);
-		await session.waitForIdle();
-		expect(provider.calls()).toBe(1);
-		expect(session.requestCapRefusal).toBeUndefined();
-	});
-
-	it("counts only one main-loop call when the dispatch callback is invoked again", async () => {
-		const api = "test-model-call-cap-repeat-dispatch";
-		let calls = 0;
-		registerCustomApi(api, (_model, _context, options) => {
-			calls++;
-			// The provider boundary has already invoked the hook, as it does
-			// on each attempt of credential rotation.
-			options?.beforeDispatch?.();
-			const message = response(0.1);
-			message.stopDetails = { type: "pause_turn" };
-			return streamOf(message);
-		});
-		const session = await createSession(api, { "session.maxModelCalls": 2 });
-		await session.prompt("continue until refused");
-		await session.waitForIdle();
-		expect(calls).toBe(2);
-		expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 	});
 });

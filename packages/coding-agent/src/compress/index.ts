@@ -199,18 +199,14 @@ async function compressFile(input: {
 			}),
 		);
 		let reviewed = 0;
-		while (!session.modelCallCapReached && !protocol.approved) {
+		while (!protocol.approved) {
 			const draft = protocol.latest;
 			// No draft at all, a reviewed draft the agent neither replaced nor approved,
 			// or a draft past the budget: every one of these ends the run.
 			if (!draft || draft.round === reviewed || draft.round > maxRounds) break;
 			reviewed = draft.round;
 			protocol.markReviewed(draft.round);
-			await turn(
-				session,
-				renderReview({ protocol, draft, nonce, maxRounds, final: draft.round >= maxRounds }),
-				true,
-			);
+			await turn(session, renderReview({ protocol, draft, nonce, maxRounds, final: draft.round >= maxRounds }));
 		}
 
 		const draft = protocol.latest;
@@ -238,8 +234,8 @@ async function compressFile(input: {
 }
 
 /** Send one prompt and wait for the agent to settle. */
-async function turn(session: AgentSession, text: string, continuation?: true): Promise<void> {
-	await session.prompt(text, { expandPromptTemplates: false, synthetic: true, userInitiated: false, continuation });
+async function turn(session: AgentSession, text: string): Promise<void> {
+	await session.prompt(text, { expandPromptTemplates: false, synthetic: true, userInitiated: false });
 	await session.waitForIdle();
 }
 

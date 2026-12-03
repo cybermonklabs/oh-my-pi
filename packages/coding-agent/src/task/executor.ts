@@ -2693,7 +2693,6 @@ async function driveSessionToResult(
 						reminder,
 						{
 							attribution: "agent",
-							continuation: true,
 							synthetic: true,
 							...(isFinalRetry && reminderToolChoice ? { toolChoice: reminderToolChoice } : {}),
 						},
@@ -2783,11 +2782,7 @@ async function driveSessionToResult(
 						jobs,
 					});
 					try {
-						await dispatchPrompt(
-							notice,
-							{ attribution: "agent", synthetic: true, continuation: true },
-							"async-pending notice",
-						);
+						await dispatchPrompt(notice, { attribution: "agent", synthetic: true }, "async-pending notice");
 						await awaitAbortable(session.waitForIdle());
 					} catch (err) {
 						if (abortSignal.aborted || err instanceof ToolAbortError || endsRun(err)) throw err;

@@ -160,8 +160,6 @@ export interface AgentOptions {
 	 * Custom stream function (for proxy backends, etc.). Default uses streamSimple.
 	 */
 	streamFn?: StreamFn;
-	/** The custom stream calls `options.beforeDispatch` after its local admission checks. */
-	streamReportsDispatch?: boolean;
 	/** Absolute wall-clock deadline in Unix epoch milliseconds. */
 	deadline?: number;
 
@@ -516,8 +514,6 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
-	#modelDispatchObservers = new Set<() => void>();
-	readonly #streamReportsDispatch: boolean;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -584,7 +580,6 @@ export class Agent {
 		this.#followUpMode = opts.followUpMode || "one-at-a-time";
 		this.#interruptMode = opts.interruptMode || "immediate";
 		this.streamFn = opts.streamFn || streamSimple;
-		this.#streamReportsDispatch = opts.streamReportsDispatch ?? opts.streamFn === undefined;
 		this.#sessionId = opts.sessionId;
 		this.#deadline = opts.deadline;
 		this.#promptCacheKey = opts.promptCacheKey;
@@ -1254,14 +1249,6 @@ export class Agent {
 	/** Called with the exact system prompt each model call is built from, after before-model-call hooks. */
 	setOnModelCallSystemPrompt(fn: ((systemPrompt: string[]) => void) | undefined): void {
 		this.#onModelCallSystemPrompt = fn;
-	}
-
-	/** Observe each main-loop dispatch. The disposer removes only this observer. */
-	addModelDispatchObserver(observer: () => void): () => void {
-		this.#modelDispatchObservers.add(observer);
-		return () => {
-			this.#modelDispatchObservers.delete(observer);
-		};
 	}
 
 	/**
@@ -2156,37 +2143,9 @@ export class Agent {
 		let turnOpen = false;
 
 		try {
-			const streamFn = this.streamFn;
-			const dispatch: StreamFn =
-				this.#modelDispatchObservers.size === 0
-					? streamFn
-					: (model, context, options) => {
-							let dispatched = false;
-							const observe = () => {
-								if (dispatched || options?.signal?.aborted) return;
-								dispatched = true;
-								for (const observer of this.#modelDispatchObservers) observer();
-							};
-							// A custom transport that does its own admission opts into the late
-							// boundary. Otherwise the stream invocation is its dispatch.
-							if (!this.#streamReportsDispatch) {
-								observe();
-								return streamFn(model, context, options);
-							}
-							const beforeDispatch = options?.beforeDispatch;
-							return streamFn(model, context, {
-								...options,
-								beforeDispatch: beforeDispatch
-									? () => {
-											beforeDispatch();
-											observe();
-										}
-									: observe,
-							});
-						};
 			const stream = messages
-				? agentLoop(messages, context, config, loopSignal, dispatch)
-				: agentLoopContinue(context, config, loopSignal, dispatch);
+				? agentLoop(messages, context, config, loopSignal, this.streamFn)
+				: agentLoopContinue(context, config, loopSignal, this.streamFn);
 
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;

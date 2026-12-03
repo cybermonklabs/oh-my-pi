@@ -172,12 +172,11 @@ export async function runCommitAgentSession(input: CommitAgentInput): Promise<Co
 			attribution: "agent",
 			expandPromptTemplates: false,
 		});
-		while (!session.modelCallCapReached && retryCount < MAX_RETRIES && !isProposalComplete(state, needsChangelog)) {
+		while (retryCount < MAX_RETRIES && !isProposalComplete(state, needsChangelog)) {
 			retryCount += 1;
 			const reminder = buildReminderMessage(state, needsChangelog, retryCount, MAX_RETRIES);
 			await session.prompt(reminder, {
 				attribution: "agent",
-				continuation: true,
 				expandPromptTemplates: false,
 				synthetic: true,
 			});
