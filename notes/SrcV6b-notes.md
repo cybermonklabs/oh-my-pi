@@ -31,3 +31,8 @@ Not changed (not my files): status line threshold marker (tui component + sessio
 - 567a3e50: modes/ readers + docs (settings.md, non-compaction-retry-policy.md, advisor-watchdog.md, extensions.md).
 - No Job at 567a3e50/ce2950f2 yet: run `run-omp-tests.sh --check ce2950f2 srcv6b-m1 test/compaction-chain-reads.test.ts test/interactive-mode-plan-review.test.ts test/rpc-open-session.test.ts ...`.
 Left: sdk.md (resume()/sendCustomMessage throw ModelCooldownError, stop fields; line 278 origin text says outside input ends the hold: wrong now), rpc.md 367 (model_cooldown/context_overflow codes; cyber_policy text), compaction.md (chain-read paragraph after line 66), CHANGELOG entry (Breaking Changes: fallbackRevertPolicy removed, per-run route, cooldowns, recordFailure/cooldownUntil, model_cooldown/context_overflow, maxDelayMs bound).
+
+## Continued (Router2309's order)
+- 224b935a: sdk.md (route stops, ModelCooldownError, origin text), rpc.md (model_cooldown/context_overflow, cyber_policy text), compaction.md (chain-read rule), CHANGELOG entry (Breaking Changes).
+- Head fa935021 (merged v6 6e200b45), pushed, SrcV6 told. Job srcv6b-m1 at fa935021 (--check; compaction-chain-reads, interactive-mode-plan-review, rpc-open-session).
+- Status-line threshold marker left as it is (Router2309's ruling).

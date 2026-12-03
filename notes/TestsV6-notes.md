@@ -105,3 +105,9 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
 - h10 at 5113af6b (45735a35): a 771/30, b 788/16 (regressions 37 order, 38 model-route-run-boundary), c 3609/1 (40), types clean.
 - infra-6974 diff found (finding 41): fallback request's system prompt "- Model:" names the requested model, not the route.
 - 441c7724 merge v6 9f8ff29d (37-40, 30, 31; 8 reverted). e18c8692: usage counts +1 (hook read). Jobs h11-{a,b(+infra,cold),c}.
+- h11 at e18c8692: a 781/20, b 1007/7/7 (incl. infra + cold-entries), c 3610/0/14 types clean.
+- 3cc4b283 merge v6 2a8d97d2 (rows merged, 29, 41). 4fd54748 usage lists; 18138fe6 rulings 26/30/31/42/43 rewrites.
+- Regression 44 sent (installed role chain lost default chain). Jobs h12-{a,b,c} at 18138fe6.
+- h12 at 18138fe6: a 791/10, c 3610/0/14 types clean; b not read (Job testsv6-h12-b).
+- efc058f1 ruling 44 rewrite; ff5ca003 merge v6 a2045e0f; then long-limit rows (ruling 30) + hop `from` level back.
+- STOPPED (budget). Remaining: subagent-revive-behaviour retry test (21): SrcV6 ruled by design (warm wake's model-cooldown entry is read back by the cold revive); move the clock past the deadline (vi.spyOn(Date,"now") offset during the cold wake) or assert the chain route. Over-window test (43) timed out at 5 s in h12-a: needs reading (likely the run waits on the compaction). Usage-walk 492 (fail-closed reserve, fixed by SrcV6 626cc25a?), 1066 (re-ask offered list), 1852 (Fable unpinned: prompt did not settle). aside Esc isTerminal, advisor-auto-thinking 292 (33, maybe fixed), sdk 14/18 + pooled empty-chain.

@@ -108,3 +108,6 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
   7f9a840a eab14c27 rowsv6-ctl-7f9a-final 7/24 (14 round-3 fail, row i passes); d7d62f1e 28576585 rowsv6-ctl-d7d6-final 7/27
   (17 round-4 fail, row i passes); 756d44ac f01a47d6 rowsv6-ctl-756d-final 9/32 (22 round-5 fail; 10 and 17 pass; row i passes).
 - SrcV6 merged fdfa82f3 into v6 at 2a8d97d2; PeerAgentSession.requestedModel fixed in 1ccf291d; SrcV6 runs the rows at its merged head.
+- head-18 at 6e200b45 (v6 = rows merged + v6-src2): rowsv6-head-18 72 pass 0 fail; check:types: 23 errors, all in TestsV6's existing test files (none in source, none in row files).
+- head-19 at 6b614b21 (v6 head): rowsv6-head-19 72 pass 0 fail; check:types 23 errors, all in TestsV6's existing test files.
+- head-20 at a2045e0f (v6 head): rowsv6-head-20 72 pass 0 fail; check:types the same 23 errors, all in TestsV6's existing test files.
