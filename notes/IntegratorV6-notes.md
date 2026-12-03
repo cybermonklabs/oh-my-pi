@@ -120,3 +120,35 @@ Squash script: IntegratorV6/squash.sh <green-sha> (worktree squash-wt; parts by 
 - full2-02 Job deleted (superseded). sdk "keeps a requested auto level ... absent from the catalog" timed out at 5004 ms in full2-02 under load (3.6 s alone earlier).
 - full3 at 09a3c7c9: 00 1095/0/6; 01 968/0/7; 02 1042/2/83 (41 x2) check:types 0.
 - infra-1 at b48031d2: 41 still fails (both). basediag (fd909183 on ba438879) and headdiag (532cb9bc buffered) Jobs running.
+
+## STATE at 15:06Z (pod replaced 15:34Z) — resume here
+legion/LINUX-2309-v6 = 2067fc24 (pushed; = 09a3c7c9 [TestsV6 green 09a3c7c9 incl. rows fa33e5bd] + b48031d2 + 2067fc24).
+DONE: source items 14 x2, 45, 46 (advisor :auto), Esc isTerminal, remote compaction guard (model required), dead host method,
+docs/tools/task.md, auto compaction route choice (2067fc24). 18/47/45-turn3/over-window/result-summary/snapcompact-budget = test-side, fixed by TestsV6.
+Full list at 09a3c7c9 (full3-00/01/02): 1095/0/6, 968/0/7, 1042/2/83 + check:types 0; only failure 41 (infra-6974 gpt-6.2-sol x2).
+LEFT:
+1. 41: headdiag-1 (532cb9bc) shows: a prompt refresh R fires after the failed request; at base R lands after the hop (record
+   site hops synchronously) and renders the route (Model: gpt-6.1-sol); at head R lands before or after the run-boundary hop
+   (timing): before -> renders 6.2 (no-op), hop keeps the Model line (retryFallback) -> fallback names 6.2 -> snapshot diff.
+   Job integratorv6-headdiag-2 (diag 8807c3bb on legion/LINUX-2309-v6-integ-diag) prints R's caller ("refresh"/"session.refresh"
+   lines, buffered, printed at drive end). Then: make R's effect land after the hop (or re-run R at #installRoute), keep
+   "keeps the rendered system prompt across a retry-fallback hop" (agent-session-retry-fallback.test.ts:986) green.
+   f26dd79d/b48031d2 (unsent-prompt rule + serialization) did NOT fix it: in the failing flow the prompt at the hop was sent.
+   Consider reverting b48031d2/f26dd79d if the real fix makes them unnecessary.
+2. Full list (list via SrcV6/make-list.sh, split -n l/3, part 02 --check) at the final head until green; then squash.sh <green>,
+   force-push with lease on 2067fc24 (or later pushed head), final report.
+3. Controls: row files unchanged since 8e65d4c8 -> RowsV6 final controls stand (ctl-*-final: ba43 080749c1 1/16, 7f9a eab14c27 7/24,
+   d7d6 28576585 7/27, 756d f01a47d6 9/32). Rows at head 72/0 (rowsv6-head-21 at fa33e5bd).
+Running Jobs at 15:06Z: integratorv6-headdiag-2 (diag only), integratorv6-basediag-1/-2 (diag only, base fd909183). Nothing else.
+- 41 ROOT CAUSE (integratorv6-headdiag-2, diag 8807c3bb): R is the SECOND settings-change refresh of changePersonality
+  (the settings listener at sdk.ts:5775 queues refreshBaseSystemPrompt({settingsChange}) behind the registry-mutation tail; OpenAI
+  is not prefix-bound so it renders directly). It renders whatever model the agent holds when it gets the lock: at base the
+  record site hopped synchronously first, so R rendered gpt-6.1-sol (the snapshot); at head the hop is at the next run's
+  boundary and R usually renders first (gpt-6.2-sol, same bytes as the sent prompt), then the hop keeps the prompt (retryFallback
+  rule, unit test agent-session-retry-fallback.test.ts:986 requires keep). Racy at head (gateway passed in headdiag-1).
+  Plan: make it deterministic: in AgentSession #chooseRoute, before answering a route other than the serving one, await the
+  registry-mutation tail (queued prompt refreshes finish on the old route), then the hop keeps the prompt; revert f26dd79d and
+  b48031d2 (unneeded); ask TestsV6 to update the two infra-6974 snapshot entries (gpt-6.2-sol gateway / api.openai.com fallback
+  request: Model line names gpt-6.2-sol, the kept prompt) with that reason. Alternative if Router2309 prefers base bytes: none
+  deterministic without breaking :986.
+Running at 15:07Z: integratorv6-headdiag-2  (diag only; safe to ignore)
