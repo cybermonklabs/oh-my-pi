@@ -128,8 +128,6 @@ export const SPAWNER_LIVE_INPUT_NAMES = [
 	"costGate",
 	"getApiKey",
 	"inheritedSessionAgents",
-	"inheritedNamedSecrets",
-	"inheritedSecretKeyDir",
 	"contextFiles",
 	"skills",
 	"promptTemplates",

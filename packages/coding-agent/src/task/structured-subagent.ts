@@ -741,10 +741,6 @@ export function subagentLiveInputs(session: ToolSession): SubagentSpawnerLiveInp
 		settings: session.settings,
 		asyncJobManager: session.asyncJobManager,
 		inheritedSessionAgents: session.getSessionAgents?.(),
-		// The secrets this session authorized for its children and its placeholder key scope: live inputs, which a
-		// spawn spec names but never stores.
-		inheritedNamedSecrets: session.getNamedSecrets?.(),
-		inheritedSecretKeyDir: session.secretKeyDir,
 		// The provider offline mode holds a subagent's requests to.
 		parentActiveProvider: session.getActiveModel?.()?.provider,
 		mcpManager: session.mcpManager,

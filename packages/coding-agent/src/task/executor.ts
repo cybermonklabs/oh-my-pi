@@ -5284,8 +5284,6 @@ function subagentBaseOptions(input: SubagentCreateInput): SubagentBaseOptions {
 		credentialSourceSessionId: policy.credentialSourceSessionId,
 		oauthAccountPools: live.oauthAccountPools,
 		inheritedSessionAgents: live.inheritedSessionAgents,
-		inheritedNamedSecrets: live.inheritedNamedSecrets,
-		inheritedSecretKeyDir: live.inheritedSecretKeyDir,
 		...subagentModelOptions(input.model, spec),
 		...(spec.perCallModel || live.assertDispatchModel
 			? {
