@@ -34,3 +34,89 @@ Squash script: IntegratorV6/squash.sh <green-sha> (worktree squash-wt; parts by 
 - full2 at 03a0536d running (list-03a0.txt 228 files).
 - RowsV6: rows 72/0 at fa33e5bd (rowsv6-head-21); controls final stand (row files unchanged since 8e65d4c8).
 - squash.sh dry run at fa33e5bd: tree equal, 11 part commits on spike.
+
+## Deleted lines vs ba438879 at 09a3c7c9 (non-test 68 files +2931 -1970; tests 34 files +4189 -1445; deleted files: task/subagent-run-state.ts, test/advisor/closed-route-hold.test.ts)
+- docs/advisor-watchdog.md -2 +2
+- docs/extensions.md -7 +12
+- docs/non-compaction-retry-policy.md -5 +23
+- docs/rpc.md -1 +1
+- docs/sdk.md -1 +3
+- docs/settings.md -6 +7
+- docs/tools/task.md -1 +1
+- packages/agent/src/agent-loop.ts -4 +38
+- packages/agent/src/agent.ts -19 +127
+- packages/agent/src/compaction/openai.ts -21 +17
+- packages/coding-agent/src/advisor/runtime.ts -53 +41
+- packages/coding-agent/src/config/model-registry.ts -26 +75
+- packages/coding-agent/src/config/model-resolver.ts -3 +24
+- packages/coding-agent/src/extensibility/extensions/model-api.ts -6 +20
+- packages/coding-agent/src/extensibility/extensions/runner.ts -4 +36
+- packages/coding-agent/src/extensibility/extensions/types.ts -1 +26
+- packages/coding-agent/src/modes/acp/acp-agent.ts -2 +3
+- packages/coding-agent/src/modes/controllers/command-controller.ts -2 +4
+- packages/coding-agent/src/modes/controllers/selector-controller.ts -7 +9
+- packages/coding-agent/src/modes/controllers/tan-command-controller.ts -1 +2
+- packages/coding-agent/src/modes/interactive-mode.ts -9 +19
+- packages/coding-agent/src/modes/rpc/rpc-mode.ts -5 +18
+- packages/coding-agent/src/modes/rpc/rpc-prompt-results.ts -1 +14
+- packages/coding-agent/src/modes/rpc/rpc-types.ts -1 +9
+- packages/coding-agent/src/modes/rpc/wire/frames.ts -2 +4
+- packages/coding-agent/src/modes/rpc/wire/rpc-wire.generated.ts -2 +5
+- packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json -2 +15
+- packages/coding-agent/src/modes/runtime-init.ts -3 +11
+- packages/coding-agent/src/modes/setup.ts -1 +2
+- packages/coding-agent/src/prompts/tools/task-summary.md -1 +1
+- packages/coding-agent/src/sdk.ts -352 +186
+- packages/coding-agent/src/session/agent-session-types.ts -4 +7
+- packages/coding-agent/src/session/agent-session.ts -96 +420
+- packages/coding-agent/src/session/cyber-policy-closure.ts -18 +67
+- packages/coding-agent/src/session/model-controls.ts -9 +1
+- packages/coding-agent/src/session/retry-fallback-chains.ts -9 +1
+- packages/coding-agent/src/session/session-advisors.ts -183 +227
+- packages/coding-agent/src/session/session-handoff.ts -2 +9
+- packages/coding-agent/src/session/session-maintenance.ts -25 +135
+- packages/coding-agent/src/session/session-tools.ts -2 +15
+- packages/coding-agent/src/session/settings.ts -15 +7
+- packages/coding-agent/src/session/turn-recovery.ts -933 +632
+- packages/coding-agent/src/task/executor.ts -28 +37
+- packages/coding-agent/src/task/index.ts -5 +0
+- packages/coding-agent/src/task/persisted-revive.ts -2 +0
+- packages/coding-agent/src/task/result-summary.ts -10 +5
+- packages/coding-agent/src/task/spawn-spec.ts -25 +1
+- packages/coding-agent/src/task/subagent-run-state.ts -13 +0
+- packages/coding-agent/src/task/subagent-session-options.ts -8 +1
+- packages/coding-agent/src/thread/services/runtime-remote.ts -15 +24
+- packages/coding-agent/src/thread/services/runtime.ts -2 +7
+- packages/coding-agent/test/advisor-auto-thinking.test.ts -14 +21
+- packages/coding-agent/test/advisor/closed-route-hold.test.ts -71 +0
+- packages/coding-agent/test/agent-session-cyber-policy-refusal.test.ts -262 +126
+- packages/coding-agent/test/agent-session-prewalk.test.ts -3 +2
+- packages/coding-agent/test/agent-session-retry-cap.test.ts -19 +16
+- packages/coding-agent/test/agent-session-retry-fallback-alias-restore.test.ts -18 +12
+- packages/coding-agent/test/agent-session-retry-fallback-usage-walk.test.ts -246 +73
+- packages/coding-agent/test/agent-session-retry-fallback.test.ts -219 +109
+- packages/coding-agent/test/cyber-policy-closure.test.ts -2 +4
+- packages/coding-agent/test/extensibility/ext-model-query.test.ts -4 +10
+- packages/coding-agent/test/sdk-late-usage-minimal.test.ts -1 +3
+- packages/coding-agent/test/sdk-model-selection.test.ts -291 +269
+- packages/coding-agent/test/session/infra-6974-append-only.test.ts -1 +0
+- packages/coding-agent/test/task/persisted-revive.test.ts -4 +16
+- packages/coding-agent/test/task/result-summary.test.ts -23 +3
+- packages/coding-agent/test/task/subagent-revive-behaviour.test.ts -1 +7
+- packages/coding-agent/test/task/subagent-revive-startup-fallback.test.ts -26 +17
+- packages/coding-agent/test/task/subagent-spawn-spec.test.ts -3 +3
+- packages/coding-agent/test/task/subagent-unavailable-model-session.test.ts -32 +27
+- packages/coding-agent/test/task/subagent-unavailable-model.test.ts -54 +2
+- packages/coding-agent/test/turn-recovery-replay-unsafe.test.ts -151 +9
+- packages/tui/src/tools/task.ts -5 +1
+- sdk/go/omp-rpc/wire.go -6 +14
+- sdk/python/omp-rpc/src/omp_rpc/_wire.py -3 +9
+- sdk/rust/omp-rpc/src/wire.rs -1 +13
+- full2 at 03a0536d: 00 1095/0/6; 01 965/3/7 (over-window, snapcompact-budget: test fixes in 09a3c7c9; trigger-room 5094ms timeout; alone at head 4652ms pass, at ba438879 4457ms pass: load-sensitive near its 5 s limit).
+- v6 ff to 09a3c7c9 (TestsV6 a60250c6 + 09a3c7c9). full3 at 09a3c7c9 running.
+- TestsV6 green 09a3c7c9 (h20-a 801/0 types clean; h19-b at 03a0536d 1013/1 = 41 gateway; h19-c 3610/0/14).
+- b48031d2: hop decides prompt inside runToolRegistryMutation (after in-flight absorb commits). Job integratorv6-infra-1.
+- 2067fc24: automatic compaction loop asks #chooseSideRoute per candidate (TestsV6 note: context-full loop took no route choice).
+- full2-02 Job deleted (superseded). sdk "keeps a requested auto level ... absent from the catalog" timed out at 5004 ms in full2-02 under load (3.6 s alone earlier).
+- full3 at 09a3c7c9: 00 1095/0/6; 01 968/0/7; 02 1042/2/83 (41 x2) check:types 0.
+- infra-1 at b48031d2: 41 still fails (both). basediag (fd909183 on ba438879) and headdiag (532cb9bc buffered) Jobs running.

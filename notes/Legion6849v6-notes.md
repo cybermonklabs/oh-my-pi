@@ -23,3 +23,11 @@ Old runner cmds: /legion/scratch/tmp/r2309w/Legion6849/cmds/{bun,go-sup,go-daemo
 - legion6849v6-m1-member @a899bad5f: member a2045e0f built (bun run build in Job, natives v18.18.6-sami.20261203-063141), .omp-pin rewritten in checkout: 4/4 real-binary rows PASS.
 - wip head now 109ca7928; h2-bun running.
 - cmds/make-control.sh <base> <head> <branch>; cmds/member-omp.sh.
+- h2-bun @109ca7928: pi-shared 21/0; pi-legion 257 pass 4 skip 0 fail; pi-envoy 1060 pass 8 skip 1 fail (AskGate, pre-existing); tsc clean; biome clean.
+- PUSHED #6849 head linux-2309/fallback = 109ca79282a5f21352b33fdd1e1df27412fdb822.
+- #6849 control e961c45477eac0d3d062d650059c123b4e0dba16 (ab9c434a + head test files) on linux-2309/legion6849-control-6849.
+- PUSHED #6878 head linux-2309/hold-cleanup = d6fea3042daaef1bbbaffb76256fbf4926f4579a (merge of 109ca7928; conflict in daemon fragment resolved: #6878's removal of the "keeps its hold" sentence + #6849's router sentence). main still e6bc1bf8 (already merged at 87eaac36).
+- #6878 control 81575f1dea64b18c611444054ffbbc10980b80c7 (e6bc1bf8 + 34 head test files) on linux-2309/legion6849-control-6878.
+- Jobs running: legion6849v6-h3-{gosup,godaemon}, legion6849v6-c1-{bun,gosup,godaemon,member}, legion6849v6-h6878-{bun,gosup,godaemon,goextra}, legion6849v6-c6878-{bun,gosup,godaemon,goextra}.
+- envoy.ts ranges at #6849 head (vs merge base ab9c434a): 2060-2062, 2542 (main side 2060-2062, 2542-2543). kubernetes.md: 1743-1761 at head (main 1743-1767), section "Starting fresh when a session is lost or wedged".
+- pi-legion/src place list: no cooldown deadline, no setModel; one record: model-fallback.ts `models.recordFailure(current, {reason})` (settled), wired at extensions/legion.ts agent_end. tools.ts dueAt = daemon wakes, not a model cooldown.

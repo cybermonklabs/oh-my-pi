@@ -143,3 +143,6 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
 - a60250c640: result-summary self-closed regex, snapcompact-budget requested model (IntegratorV6 full-list items 1,2).
 - diag-ow6: threshold compaction (chain's smallest window) calls compact() directly with real streaming -> hang. 09a3c7c939: compact spy.
 - h19-c at 03a0536d: 3610/0/14, types clean. h19-x (result-summary, snapcompact-budget, trigger-room) at a60250c6: 48/0.
+- h19-b at 03a0536d: 1013/1/7 (only 41 gateway variant, IntegratorV6).
+- h20-a at 09a3c7c9 (--check): 801/0, types clean. GREEN except 41 (IntegratorV6). Sent SHA 09a3c7c9 to IntegratorV6.
+- DONE 15:2xZ: green SHA 09a3c7c9 sent to IntegratorV6 (only 41 remains, theirs). changed-tests.md final.
