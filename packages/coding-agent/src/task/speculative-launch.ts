@@ -369,8 +369,7 @@ export class TaskLaunchSession implements ToolSpeculationStreamSession {
 		if (this.#closed || this.#halted) return;
 		const { authorizer, tool, launcher } = this.#options;
 		const authorization = await authorizer.authorizeLaunch({ tool, toolCall, args });
-		// The wait is where a later chunk arrives: `update` may have halted the session since.
-		if (this.#closed || this.#halted) return;
+		if (this.#closed) return;
 		if (!authorization.allowed) {
 			this.#halted = true;
 			return;
