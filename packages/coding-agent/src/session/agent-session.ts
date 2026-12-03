@@ -4993,6 +4993,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * What a child that inherits this session's model asks for: the requested model with its `@upstream` pin,
+	 * then the candidates its list gave that model (`ModelCandidates`: the list's later models, then its tail),
+	 * so the child can serve where this session can. A requested model no list gave is asked for alone.
+	 */
+	get requestedModelPatterns(): string[] | undefined {
+		const requested = this.#requestedModel ?? this.model;
+		if (!requested) return undefined;
+		const patterns = [formatModelStringWithRouting(requested)];
+		const candidates = this.#recovery.modelCandidates;
+		if (candidates && areCandidatesOf(candidates, requested)) patterns.push(...candidates.chain, ...candidates.tail);
+		return patterns;
+	}
+
+	/**
 	 * The route hook of an agent that replays this session's turn on the route that turn ran on (the auto-learn
 	 * capture, `createAutoLearnCaptureRunner`): the router's answer over that one route, its only candidate, since the
 	 * replay's prompt, tools and cache key are built for it. The replay waits for the route's cooldown within

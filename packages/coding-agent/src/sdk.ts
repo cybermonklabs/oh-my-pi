@@ -2772,11 +2772,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
 
 	try {
-		// The model a child inherits is the one this session asks for, with its `@upstream` pin, not the route that
-		// serves it while that model cools: the child's own first run chooses its route.
+		// Tools are built and run for the route that serves the run (the edit variant, hashline display), not for
+		// the requested model that route stands in for.
 		const getActiveModelString = (): string | undefined => {
-			const requested = session?.requestedModel ?? agent?.state.model ?? model;
-			return requested && formatModelStringWithRouting(requested);
+			const active = agent?.state.model ?? model;
+			return active && formatModelString(active);
+		};
+		// A child that inherits this session's model asks for the requested model, with its `@upstream` pin and the
+		// candidates its list gave it (`AgentSession.requestedModelPatterns`): the child's own first run chooses its
+		// route among them.
+		const getRequestedModelPatterns = (): string[] | undefined => {
+			if (session) return session.requestedModelPatterns;
+			const requested = agent?.state.model ?? model;
+			return requested && [formatModelStringWithRouting(requested)];
 		};
 		// Per-path mutation counter shared across edit/write tools. Late-diagnostics
 		// entries capture it at fetch time and are dropped at injection if a newer
@@ -2899,6 +2907,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advertisedPerCallModels: () => session?.getAdvertisedPerCallModels(),
 			getModelString: () => (hasExplicitModel && model ? formatModelString(model) : undefined),
 			getActiveModelString,
+			getRequestedModelPatterns,
 			getActiveModel: () => agent?.state.model ?? model,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
@@ -6131,7 +6140,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							sessionManager,
 							asyncJobManager: scopedAsyncJobManager,
 							settings,
-							getActiveModelString,
+							getRequestedModelPatterns,
 						};
 						// The teardown stops the workers' turns and their own jobs: a vibe turn the
 						// parent's teardown interrupts is not resumed (`docs/vibe-mode.md`).
