@@ -5297,7 +5297,6 @@ function subagentBaseOptions(input: SubagentCreateInput): SubagentBaseOptions {
 		outputSchema: tools.outputSchema,
 		outputSchemaMode: tools.outputSchemaMode,
 		restrictToolNames: tools.restrictToolNames,
-		allowRestrictedExtensionTools: live.policy.allowRestrictedExtensionTools,
 		requireYieldTool: tools.requireYieldTool,
 		contextFiles: live.contextFiles,
 		noContextFiles: policy.noContextFiles,
@@ -6312,11 +6311,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				parentArtifactManager: options.parentArtifactManager,
 				// The main session whose tree the child joins; a warm revive builds from these live inputs too.
 				rootSessionId: options.rootSessionId,
-				// The spawner applied its process's LSP/IRC/MCP policy to the spec; restricted extension-tool
-				// admission stays live owner policy, never stored in a transcript.
-				policy: {
-					allowRestrictedExtensionTools: options.allowRestrictedExtensionTools,
-				},
+				// The spawner applied its process's policy to the values the spec stores.
+				policy: {},
 			};
 
 			const { normalized: normalizedOutputSchema } = normalizeSchema(outputSchema);

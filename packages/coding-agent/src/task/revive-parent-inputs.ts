@@ -245,7 +245,6 @@ export async function coldReviveLiveInputs(
 		enableLsp: ctx.enableLsp,
 		enableIrc: rootTools?.enableIrc,
 		enableMCP: rootTools?.enableMCP,
-		allowRestrictedExtensionTools: root.allowRestrictedExtensionTools,
 	};
 	const inputs = parent?.inputs ?? (rootTools ? parentLiveInputs(rootTools) : undefined);
 	let live: ColdReviveLiveInputs;
