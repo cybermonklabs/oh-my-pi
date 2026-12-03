@@ -1756,6 +1756,12 @@ export class SessionTools {
 	#turnSystemPromptOverride: string[] | undefined;
 	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
 	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/**
+	 * Whether a run preparation committed the system prompt of the turn in progress, as an override
+	 * ({@link setTurnSystemPromptOverride}) or as the base ({@link setTurnBasePrompt}). The turn's end unsets it with the
+	 * override ({@link clearTurnSystemPromptOverride}).
+	 */
+	#turnPromptPrepared = false;
 	#lastAppliedToolSignature: string | undefined;
 	/** Roster {@link #baseSystemPrompt} rendered; captured only for prefix-bound models. */
 	#basePromptRoster: PromptRoster | undefined;
@@ -2053,7 +2059,23 @@ export class SessionTools {
 	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
 		this.#turnSystemPromptOverride = prompt;
 		this.#lastTurnSystemPromptOverride = { prompt, base };
+		this.#turnPromptPrepared = true;
 		this.#host.agent.setSystemPrompt(prompt);
+	}
+
+	/**
+	 * Commits the base prompt as the turn's system prompt, for a preparation whose hooks returned none: base rebuilds
+	 * during the turn apply theirs.
+	 */
+	setTurnBasePrompt(): void {
+		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = true;
+		this.#host.agent.setSystemPrompt(this.#baseSystemPrompt);
+	}
+
+	/** Whether a run preparation committed the system prompt of the turn in progress ({@link #turnPromptPrepared}). */
+	get turnPromptPrepared(): boolean {
+		return this.#turnPromptPrepared;
 	}
 
 	/**
@@ -2090,9 +2112,10 @@ export class SessionTools {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
-	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
+	/** Drops the active per-turn override and ends the turn's preparation; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#turnPromptPrepared = false;
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
