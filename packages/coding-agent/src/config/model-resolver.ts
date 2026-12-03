@@ -1364,7 +1364,8 @@ export interface AgentModelPatternResolutionOptions {
 	settingsOverride?: string | string[];
 	agentModel?: string | string[];
 	settings?: Settings;
-	activeModelPattern?: string;
+	/** The parent's model a child inherits when nothing else names one: its requested model, then its candidates. */
+	activeModelPattern?: string | string[];
 	fallbackModelPattern?: string;
 }
 
@@ -1402,8 +1403,11 @@ function resolveEffectiveAgentModelSelection(
 		if (!agentInheritsSessionModel) return { source: agentModel, patterns: configuredAgentPatterns };
 	}
 
+	const inheritedPatterns = normalizeModelPatternList(activeModelPattern);
 	const fallback =
-		activeModelPattern?.trim() || fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
+		inheritedPatterns.length > 0
+			? inheritedPatterns
+			: fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
 	return { patterns: resolveConfiguredModelPatterns(fallback, settings) };
 }
 

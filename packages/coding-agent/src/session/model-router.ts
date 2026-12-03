@@ -34,8 +34,8 @@
  * - `none`: no candidate can serve and none is cooling (no key): the requested model serves, and its own
  *   key resolution fails the request, so the retry rule decides as for any request without a key;
  * - `aborted`: the run's signal fired.
- * A candidate over the effort cap neither serves nor counts for the wait. Routes compare as strings,
- * `@upstream` included.
+ * A candidate over the effort cap, the requested model included, neither serves nor counts for the wait. Routes
+ * compare as strings, `@upstream` included.
  *
  * From LiteLLM's Router (https://docs.litellm.ai/docs/routing) it takes a cooldown per deployment (here
  * per route, `cooldown_time`), ordered fallbacks (the chain, a content-policy refusal included) and the
@@ -76,7 +76,7 @@ export interface RouteCandidate {
 	thinkingLevel?: ThinkingLevel;
 	/** The spelling names `:auto`: the route runs at the level auto thinking starts that model on. */
 	autoThinking?: boolean;
-	/** The requested model itself: the effort cap does not pass it over (the session clamps its effort). */
+	/** The requested model itself: a host's test may hold it apart (the session's context-fit test asks it first). */
 	requested?: boolean;
 }
 
@@ -249,14 +249,14 @@ export class ModelRouter {
 		return maxDelayMs > 0 ? maxDelayMs : Number.POSITIVE_INFINITY;
 	}
 
-	/** Whether `candidate` may serve at all, before its cooldown is read: the host's exclusion and the effort cap. */
+	/**
+	 * Whether `candidate` may serve at all, before its cooldown is read: the host's exclusion and the effort cap. The
+	 * cap holds for the requested model too: one with an effort at or under it runs at its effort clamped to the cap,
+	 * one whose lowest effort is above it is passed over like any other candidate.
+	 */
 	#eligible<T extends RouteCandidate>(request: RouteRequest<T>, candidate: T): boolean {
 		if (request.excludes?.(candidate)) return false;
-		return (
-			candidate.requested === true ||
-			request.ceiling === undefined ||
-			modelSupportsEffortCeiling(candidate.model, request.ceiling)
-		);
+		return request.ceiling === undefined || modelSupportsEffortCeiling(candidate.model, request.ceiling);
 	}
 
 	/** The wait or block for `soonest`, by the wait bound; `none` without one. */

@@ -1007,7 +1007,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 			modelRegistry,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			getActiveModelString: () => parentModel,
+			getRequestedModelPatterns: () => [parentModel],
 			enableMCP: false,
 			enableLsp: false,
 			enableIrc: false,
