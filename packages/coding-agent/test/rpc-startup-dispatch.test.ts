@@ -43,12 +43,12 @@ const SERIAL_COMMAND_MS = 3_000;
 const EXIT_BUDGET_MS = HELD_HANDLER_MS + 15_000;
 
 /**
- * Spawn the slow-startup RPC agent in `temp`, with a minimal environment: the child must not read
+ * Spawn the RPC agent `fixture` names in `temp`, with a minimal environment: the child must not read
  * the developer's or the runner's home-rooted plugin and config state, which would make a test
  * machine-dependent.
  */
-const spawnSlowStartupAgent = (temp: TempDir, handlerMs: number, extraEnv: Record<string, string> = {}) =>
-	Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "slow-startup-rpc-agent.ts")], {
+const spawnRpcAgent = (temp: TempDir, fixture: string, extraEnv: Record<string, string> = {}) =>
+	Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", fixture)], {
 		cwd: temp.path(),
 		env: {
 			PATH: Bun.env.PATH,
@@ -59,13 +59,16 @@ const spawnSlowStartupAgent = (temp: TempDir, handlerMs: number, extraEnv: Recor
 			XDG_CACHE_HOME: temp.join("cache"),
 			CI: "true",
 			PI_NO_TITLE: "1",
-			OMP_STARTUP_HANDLER_MS: String(handlerMs),
 			...extraEnv,
 		},
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",
 	});
+
+/** Spawn the slow-startup RPC agent in `temp`, its `session_start` handler blocking for `handlerMs`. */
+const spawnSlowStartupAgent = (temp: TempDir, handlerMs: number, extraEnv: Record<string, string> = {}) =>
+	spawnRpcAgent(temp, "slow-startup-rpc-agent.ts", { OMP_STARTUP_HANDLER_MS: String(handlerMs), ...extraEnv });
 
 describe("RPC startup input dispatch", () => {
 	test("a command sent after the ready frame is answered while a slow startup handler still runs", async () => {
@@ -889,4 +892,122 @@ describe("RPC startup input dispatch", () => {
 			await temp.remove();
 		}
 	}, 120_000);
+
+	/**
+	 * Input is read before extension startup whether or not `initializeExtensions` waits for the
+	 * turns its handlers start, so all `drainSends: false` still decides is when a frame of a type
+	 * startup holds runs if a `session_start` handler started a turn: during that turn, as it would
+	 * during any other, or only once that turn ends. This is the case that fails when the option is
+	 * dropped; no other case of this file has a `session_start` handler start a turn.
+	 *
+	 * The fixture's startup turn streams until it is aborted, and this case aborts it only once it
+	 * has read the answers below, so no clock decides whether a frame was answered during the turn.
+	 * A `steer` and a `prompt` go out together right after the ready frame. The steer joins the turn
+	 * and is answered `success`. The prompt, sent with no `streamingBehavior`, meets a turn the agent
+	 * started by itself, so it is not refused as busy: it waits for that turn to end. The `get_state`
+	 * sent once the steer is answered shows the turn still streaming and the prompt still
+	 * unanswered. The case then ends the turn with `abort_and_restore_queue`, which hands the steer
+	 * back from that turn's queue, so no run follows the abort. The abort drops the prompt that
+	 * waited for the turn, as an abort drops any prompt it lands on before that prompt reaches the
+	 * agent: the prompt is answered `success`, its `prompt_result` reports `aborted`, and its text is
+	 * in no message of the session. (A plain `abort` leaves the steer queued, and the steer starts a
+	 * run after the abort: the prompt waits that run out too and is dropped all the same, but its
+	 * `prompt_result` then reports that run's outcome.) Without the option the steer waits for a turn
+	 * that never ends on its own, so the case fails at the deadline of that wait (with the earlier
+	 * 60 s turn, the steer was answered only once that turn had ended, and the prompt was then
+	 * accepted and ran a turn of its own). A session that still refuses a prompt during a turn the
+	 * agent started, as this fork's did before the port of upstream's prompt wait, answers the prompt
+	 * with an error before the `get_state` is answered.
+	 */
+	test("frames held for startup run during a turn a session_start handler started: a steer joins it and a prompt waits for it until an abort drops it", async () => {
+		const temp = await TempDir.create("@omp-rpc-startup-turn-");
+		const child = spawnRpcAgent(temp, "startup-turn-rpc-agent.ts");
+		try {
+			// One waiter per frame this case reads, settled by the first frame of its key: a response or
+			// a `prompt_result` is keyed by its type and id, any other frame by its type alone. The
+			// first frame wins because the agent answers a refused prompt twice: the error, then an
+			// acknowledgement. `arrived` holds the key of every frame read so far, so the case can tell
+			// that a frame has not come yet without waiting for it.
+			const frames = new Map<string, PromiseWithResolvers<Record<string, unknown>>>();
+			const arrived = new Set<string>();
+			const frameFor = (key: string) => {
+				let waiter = frames.get(key);
+				if (!waiter) {
+					waiter = Promise.withResolvers<Record<string, unknown>>();
+					frames.set(key, waiter);
+				}
+				return waiter;
+			};
+			const rejectWaiters = (reason: unknown) => {
+				for (const waiter of frames.values()) waiter.reject(reason);
+			};
+			void (async () => {
+				for await (const frame of readJsonl<unknown>(child.stdout as ReadableStream<Uint8Array>)) {
+					if (!isRecord(frame)) continue;
+					const keyedById = frame.type === "response" || frame.type === "prompt_result";
+					const key = keyedById ? `${frame.type} ${String(frame.id)}` : String(frame.type);
+					arrived.add(key);
+					frameFor(key).resolve(frame);
+				}
+				// A no-op for every waiter already settled; the others fail their wait at once.
+				rejectWaiters(new Error("the agent closed its output before it wrote the frame"));
+			})().catch((readError: unknown) => {
+				// As in the cases above: reported through the waits rather than left unobserved.
+				rejectWaiters(readError);
+			});
+			// Each wait has the margin the cases above give a loaded runner, well inside the case's timeout.
+			const next = (key: string, what: string) =>
+				withTimeout(frameFor(key).promise, 30_000, `the agent wrote no ${what} before the timeout`);
+			const send = async (...commands: Record<string, unknown>[]) => {
+				child.stdin.write(`${commands.map(command => JSON.stringify(command)).join("\n")}\n`);
+				await child.stdin.flush();
+			};
+			const steerText = "steer the startup turn";
+			const promptText = "a prompt of its own";
+
+			await next("ready", "ready frame");
+			// One write, so the agent reads the prompt right behind the steer.
+			await send(
+				{ type: "steer", message: steerText, id: "steer" },
+				{ type: "prompt", message: promptText, id: "prompt" },
+			);
+
+			const steered = await next("response steer", "answer to the steer");
+			expect(steered).toMatchObject({ command: "steer", success: true });
+
+			// The turn a `session_start` handler started still streams, so the steer was answered during
+			// it. The prompt has had no answer yet, so it was not refused as busy: only the abort below
+			// ends that turn, so an answer read by now would have come during it.
+			await send({ type: "get_state", id: "state" });
+			const state = await next("response state", "answer to get_state");
+			expect(state).toMatchObject({ command: "get_state", success: true, data: { isStreaming: true } });
+			expect(arrived.has("response prompt")).toBe(false);
+
+			await send({ type: "abort_and_restore_queue", id: "abort" });
+			await next("agent_end", "agent_end of the startup turn");
+			const aborted = await next("response abort", "answer to the abort");
+			expect(aborted).toMatchObject({
+				command: "abort_and_restore_queue",
+				success: true,
+				data: { steering: [{ text: steerText }], followUp: [] },
+			});
+			// The abort took the waiting prompt with the turn it waited for: the prompt is answered, but it
+			// reports `aborted` and started no turn of its own, so its text reached no model request.
+			const answered = await next("response prompt", "answer to the prompt");
+			expect(answered).toMatchObject({ command: "prompt", success: true });
+			const promptResult = await next("prompt_result prompt", "prompt_result of the prompt");
+			expect(promptResult).toMatchObject({ agentInvoked: true, status: "aborted" });
+			await send({ type: "get_messages", id: "messages" });
+			const messages = await next("response messages", "answer to get_messages");
+			expect(messages).toMatchObject({ command: "get_messages", success: true });
+			expect(JSON.stringify(messages.data)).not.toContain(promptText);
+
+			child.stdin.end();
+			expect(await withTimeout(child.exited, EXIT_BUDGET_MS, "the agent did not exit after stdin closed")).toBe(0);
+		} finally {
+			child.kill();
+			await child.exited;
+			await temp.remove();
+		}
+	}, 60_000);
 });
