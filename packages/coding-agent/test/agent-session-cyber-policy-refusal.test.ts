@@ -15,6 +15,7 @@ import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CyberPolicyClosureApi } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
+import { ModelCooldownError } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as imageVision from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
@@ -294,13 +295,13 @@ describe("AgentSession after a cyber_policy refusal", () => {
 
 		expect(requested).toEqual([selector(gateway)]);
 		expect(fallbacks).toEqual([]);
-		expect(live.lastRouteStop?.stop).toMatchObject({
+		expect(live.lastRouteStop).toMatchObject({
 			code: "model_cooldown",
 			retryable: true,
 			route: selector(gateway),
 			retryAtMs: live.cyberPolicyClosure.endsAt,
 		});
-		expect(live.lastRouteStop?.stop.reason).toContain("cyber_policy");
+		expect(live.lastRouteStop?.reason).toContain("cyber_policy");
 		expect(live.isRetrying).toBe(false);
 	});
 
@@ -453,15 +454,17 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		await live.waitForIdle();
 		expect(requested).toEqual([selector(gateway)]);
 
-		// A background job result arrives: the session starts a turn of its own.
-		await live.sendCustomMessage(
-			{ customType: "test-job-result", content: "job finished", display: true },
-			{ triggerTurn: true },
-		);
+		// A background job result arrives: the session starts a turn of its own, which the stop ends at once.
+		await expect(
+			live.sendCustomMessage(
+				{ customType: "test-job-result", content: "job finished", display: true },
+				{ triggerTurn: true },
+			),
+		).rejects.toThrow(ModelCooldownError);
 		await live.waitForIdle();
 
 		expect(requested).toEqual([selector(gateway)]);
-		expect(live.lastRouteStop?.stop.code).toBe("model_cooldown");
+		expect(live.lastRouteStop?.code).toBe("model_cooldown");
 		expect(live.messages.some(message => message.role === "custom" && message.customType === "test-job-result")).toBe(
 			true,
 		);
@@ -470,7 +473,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		await live.prompt("Try another way", OUTSIDE);
 		await live.waitForIdle();
 		expect(requested).toEqual([selector(gateway)]);
-		expect(live.lastRouteStop?.stop).toMatchObject({
+		expect(live.lastRouteStop).toMatchObject({
 			code: "model_cooldown",
 			retryable: true,
 			route: selector(gateway),
@@ -539,10 +542,12 @@ describe("AgentSession after a cyber_policy refusal", () => {
 
 		await live.sendUserMessage("A person's reply", OUTSIDE);
 		await live.waitForIdle();
-		await live.sendCustomMessage(
-			{ customType: "relay-message", content: "a person's comment", display: true },
-			{ triggerTurn: true, origin: "outside" },
-		);
+		await expect(
+			live.sendCustomMessage(
+				{ customType: "relay-message", content: "a person's comment", display: true },
+				{ triggerTurn: true, origin: "outside" },
+			),
+		).rejects.toThrow(ModelCooldownError);
 		await live.waitForIdle();
 		await sendSessionUserInput(live, "A person's Send", OUTSIDE);
 		await live.waitForIdle();
@@ -672,8 +677,8 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		// The parent's run was in flight when the closure opened: its next call is held, and with no route open its
 		// turn ends with the retryable cooldown stop.
 		expect(parent.requested).toEqual([selector(openai)]);
-		expect(parent.live.lastRouteStop?.stop).toMatchObject({ code: "model_cooldown", retryable: true });
-		expect(parent.live.lastRouteStop?.stop.reason).toContain("cyber_policy");
+		expect(parent.live.lastRouteStop).toMatchObject({ code: "model_cooldown", retryable: true });
+		expect(parent.live.lastRouteStop?.reason).toContain("cyber_policy");
 	});
 
 	it("a subagent shares its root's closure, and input to the subagent does not end it", async () => {
@@ -697,8 +702,8 @@ describe("AgentSession after a cyber_policy refusal", () => {
 		await child.live.waitForIdle();
 
 		expect(child.requested).toEqual([]);
-		expect(child.live.lastRouteStop?.stop).toMatchObject({ code: "model_cooldown", retryable: true });
-		expect(child.live.lastRouteStop?.stop.reason).toContain("cyber_policy");
+		expect(child.live.lastRouteStop).toMatchObject({ code: "model_cooldown", retryable: true });
+		expect(child.live.lastRouteStop?.reason).toContain("cyber_policy");
 		expect(parent.live.cyberPolicyClosure.isClosed(codex)).toBe(true);
 	});
 
