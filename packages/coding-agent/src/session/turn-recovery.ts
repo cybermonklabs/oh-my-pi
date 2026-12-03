@@ -79,6 +79,7 @@ import {
 	formatRetryFallbackBaseSelector,
 	formatRetryFallbackSelector,
 	getRetryFallbackChains,
+	type ModelCandidates,
 	parseRetryFallbackSelector,
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
@@ -488,8 +489,8 @@ export interface TurnRecoveryOptions {
 	 * `default` chain applies to it. A hinted role (the advisor's) still resolves its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
-	/** Candidates of the requested model after its own chain (`AgentSessionConfig.routeTail`). */
-	routeTail?: readonly string[];
+	/** The candidates a list gave the session's requested model (`AgentSessionConfig.modelCandidates`). */
+	modelCandidates?: ModelCandidates;
 	/**
 	 * Override for the unexpected-stop judge verdict budget (default 15s).
 	 * Test seam so the slow-verdict boundary runs in milliseconds instead of
@@ -626,7 +627,8 @@ export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	readonly #exclusiveRetryFallbackRole: string | undefined;
-	readonly #routeTail: readonly string[];
+	/** The session's own list candidates ({@link modelCandidates}); a session switch replaces them. */
+	#modelCandidates: ModelCandidates | undefined;
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
@@ -793,13 +795,26 @@ export class TurnRecovery {
 		this.#host = host;
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		this.#exclusiveRetryFallbackRole = options.exclusiveRetryFallbackRole;
-		this.#routeTail = options.routeTail ?? [];
+		this.#modelCandidates = options.modelCandidates;
 		if (!options.deferFallbackChainValidation) this.validateRetryFallbackChains();
 	}
 
 	/** Current automatic retry attempt. */
 	get attempt(): number {
 		return this.#retryAttempt;
+	}
+
+	/**
+	 * The candidates a list gave the session's requested model: they lead that model's chains while the session's
+	 * last model change records their role, and their tail follows them ({@link routeCandidates}). They are this
+	 * session's alone; a session switch sets the destination transcript's (`model-candidates`), or none.
+	 */
+	get modelCandidates(): ModelCandidates | undefined {
+		return this.#modelCandidates;
+	}
+
+	set modelCandidates(candidates: ModelCandidates | undefined) {
+		this.#modelCandidates = candidates;
 	}
 
 	/** Promise settled when the active retry saga finishes. */
@@ -2445,12 +2460,30 @@ export class TurnRecovery {
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
 		return {
 			chains: this.#getRetryFallbackChains(),
-			getModelRole: role => this.#host.settings.getModelRole(role),
+			getModelRole: role => this.#roleSelector(role),
 			modelLookup: this.#host.modelRegistry,
 		};
 	}
+
+	/**
+	 * The configured chains, with the session's own list ({@link modelCandidates}) leading them under its role, as
+	 * a role installed ahead of every configured chain: another role assigned the same model cannot capture it.
+	 */
 	#getRetryFallbackChains(): RetryFallbackChains {
-		return getRetryFallbackChains(this.#host.settings);
+		const configured = getRetryFallbackChains(this.#host.settings);
+		const candidates = this.#modelCandidates;
+		if (!candidates) return configured;
+		const chains: RetryFallbackChains = { [candidates.role]: candidates.chain };
+		for (const key in configured) {
+			if (key !== candidates.role) chains[key] = configured[key];
+		}
+		return chains;
+	}
+
+	/** The selector `role` is assigned: the session's own list's requested model for its role, else the setting's. */
+	#roleSelector(role: string): string | undefined {
+		const candidates = this.#modelCandidates;
+		return candidates?.role === role ? candidates.primary : this.#host.settings.getModelRole(role);
 	}
 
 	/**
@@ -2585,8 +2618,8 @@ export class TurnRecovery {
 				}
 			}
 		}
-		// After the requested model's chains: the session's tail (a spawn's default chain, the parent's model).
-		for (const selector of this.#routeTail) {
+		// After the requested model's chains: the list's tail (a spawn's default chain, the parent's model).
+		for (const selector of this.#modelCandidates?.tail ?? []) {
 			const model =
 				resolveModelOverride([selector], registry, this.#host.settings).model ??
 				resolveSpawnModelIdentity(selector, registry);
@@ -2597,13 +2630,14 @@ export class TurnRecovery {
 
 	/**
 	 * The role a list or a spawn installed the requested model's candidates under (`session:list`, a
-	 * `subagent:` role), when the session's last model change records one with a configured chain; a session
-	 * held to its named models answers its own role.
+	 * `subagent:` role), when the session's last model change records the session's own list's role or one
+	 * with a configured chain; a session held to its named models answers its own role.
 	 */
 	#sessionListRole(): string | undefined {
 		if (this.#exclusiveRetryFallbackRole !== undefined) return this.#exclusiveRetryFallbackRole;
 		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		if (!role || role === "default") return undefined;
+		if (role === this.#modelCandidates?.role) return role;
 		return Object.hasOwn(cfgRetryFallbackChains.get(this.#host.settings), role) ? role : undefined;
 	}
 
@@ -2919,7 +2953,7 @@ export class TurnRecovery {
 	#liveRetryRoleHint(currentModel: Model | null | undefined): string | undefined {
 		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		if (!role || !currentModel) return undefined;
-		const configured = this.#host.settings.getModelRole(role);
+		const configured = this.#roleSelector(role);
 		if (!configured) return undefined;
 		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
 		return resolved.model && modelsAreEqual(resolved.model, currentModel) ? role : undefined;

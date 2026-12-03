@@ -2,7 +2,11 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import {
+	formatModelSelectorValue,
+	parseModelString,
+	splitThinkingSuffix,
+} from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
@@ -14,7 +18,7 @@ import {
 } from "@oh-my-pi/pi-tui/thinking";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
-
+import type { SessionEntry } from "./session-entries";
 import { cfgRetryFallbackChains, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
@@ -241,7 +245,10 @@ export function getRetryFallbackRole(settings: Settings, role: string): RetryFal
 /**
  * Assigns `role` its primary and installs its chain ahead of every configured
  * chain, so another role assigned the same model cannot capture its routing.
- * Overrides are session-scoped: nothing is written to the user's config.
+ * Overrides are scoped to `settings`: nothing is written to the user's config.
+ * Only a spawn's own `subagent:<id>` role goes here, in the spawn's own overlay,
+ * whose revival contract records it; a `Settings` that sessions share takes no
+ * session's candidates ({@link ModelCandidates}).
  */
 export function installRetryFallbackRole(
 	settings: Settings,
@@ -262,6 +269,53 @@ export function installRetryFallbackRole(
 		if (key !== role) fallbackChains[key] = existingChains[key];
 	}
 	cfgRetryFallbackChains.override(settings, fallbackChains);
+}
+
+/** Transcript entry with the candidates a list gave the session's requested model ({@link ModelCandidates}). */
+export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
+
+/**
+ * The candidates a list gave a session's requested model, which belong to that session alone: the role its model
+ * change records (`session:list`, a spawn's `subagent:<id>`), the requested model (`primary`), the list's later
+ * models (`chain`, the role's chain) and the candidates after the requested model's own chain (`tail`: a spawn's
+ * default chain, the parent's model). The session keeps them (`TurnRecovery.modelCandidates`), never a `Settings`
+ * another session may share, and a {@link MODEL_CANDIDATES_ENTRY_TYPE} entry keeps them for a resume, a session
+ * switch and a revive.
+ */
+export interface ModelCandidates {
+	role: string;
+	primary: string;
+	chain: string[];
+	tail: string[];
+}
+
+/** The latest list candidates `entries` record, if any. */
+export function readModelCandidatesEntry(entries: readonly SessionEntry[]): ModelCandidates | undefined {
+	const selectors = (value: unknown): value is string[] =>
+		Array.isArray(value) && value.every(selector => typeof selector === "string");
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry.type !== "custom" || entry.customType !== MODEL_CANDIDATES_ENTRY_TYPE) continue;
+		const data = entry.data as Partial<ModelCandidates> | undefined;
+		if (typeof data?.role === "string" && typeof data.primary === "string" && selectors(data.chain)) {
+			return {
+				role: data.role,
+				primary: data.primary,
+				chain: data.chain,
+				tail: selectors(data.tail) ? data.tail : [],
+			};
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
+/**
+ * Whether `candidates` are `model`'s: their requested model is `model`'s route (its effort suffix aside). A caller
+ * that names the transcript's requested model (a revive, an explicit model equal to it) keeps its candidates.
+ */
+export function areCandidatesOf(candidates: ModelCandidates, model: Model): boolean {
+	return splitThinkingSuffix(candidates.primary).base === formatModelStringWithRouting(model);
 }
 
 /**

@@ -250,10 +250,14 @@ import {
 	sessionImageDropRecord,
 } from "./session/provider-image-budget";
 import {
+	areCandidatesOf,
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
 	installRetryFallbackRole,
+	MODEL_CANDIDATES_ENTRY_TYPE,
+	type ModelCandidates,
 	type RetryFallbackResolutionContext,
+	readModelCandidatesEntry,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
@@ -1636,44 +1640,11 @@ const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
 const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
 
-/** The retry-fallback role a list given to a session installs its candidates under (a spawn names its own). */
-const SESSION_LIST_ROLE = "session:list";
-/** Transcript entry with the candidates a list gave the session's requested model, read again on resume. */
-const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
-
 /**
- * The data of a {@link MODEL_CANDIDATES_ENTRY_TYPE} entry: the role, the requested model, the list's later models
- * (`chain`, the role's chain) and the candidates after the requested model's own chain (`tail`: a spawn's default
- * chain, the parent's model).
+ * The role a list given to a session records its candidates under (a spawn names its own). The candidates are the
+ * session's ({@link ModelCandidates}); only a spawn's own role goes into its own settings too.
  */
-interface ModelCandidatesEntryData {
-	role: string;
-	primary: string;
-	chain: string[];
-	tail: string[];
-}
-
-/** The latest list candidates the session's transcript records, if any. */
-function readModelCandidatesEntry(sessionManager: SessionManager): ModelCandidatesEntryData | undefined {
-	const entries = sessionManager.getEntries();
-	const selectors = (value: unknown): value is string[] =>
-		Array.isArray(value) && value.every(selector => typeof selector === "string");
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (entry.type !== "custom" || entry.customType !== MODEL_CANDIDATES_ENTRY_TYPE) continue;
-		const data = entry.data as Partial<ModelCandidatesEntryData> | undefined;
-		if (typeof data?.role === "string" && typeof data.primary === "string" && selectors(data.chain)) {
-			return {
-				role: data.role,
-				primary: data.primary,
-				chain: data.chain,
-				tail: selectors(data.tail) ? data.tail : [],
-			};
-		}
-		return undefined;
-	}
-	return undefined;
-}
+const SESSION_LIST_ROLE = "session:list";
 
 let sshCleanupRegistered = false;
 
@@ -2458,13 +2429,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
-	// The candidates a list gave the requested model, kept in the transcript so a resume without the list has them.
-	let listCandidates: ModelCandidatesEntryData | undefined =
-		!hasExplicitModel && hasExistingSession ? readModelCandidatesEntry(sessionManager) : undefined;
-	if (listCandidates) {
-		installRetryFallbackRole(settings, listCandidates.role, listCandidates);
-		modelPatternRetryFallbackRole = listCandidates.role;
+	// The candidates a list gave the requested model, kept in the transcript so a resume without the list has them, and
+	// a revive that passes the requested model it stored too (an explicit model other than that one drops them). They
+	// are this session's own (`modelCandidates`), never a key of `settings`, which other sessions may share.
+	let listCandidates: ModelCandidates | undefined;
+	if (hasExistingSession && deferredModelPatterns.length === 0) {
+		const recorded = readModelCandidatesEntry(sessionManager.getEntries());
+		if (recorded && (!options.model || areCandidatesOf(recorded, options.model))) listCandidates = recorded;
 	}
+	if (listCandidates) modelPatternRetryFallbackRole = listCandidates.role;
 	const restoredCandidates = listCandidates;
 	// A saved model is restored when it has configured auth, or when it is the model a list made the requested one
 	// (its candidates serve while it has no key).
@@ -3700,12 +3673,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					tailSelectors.push(options.modelPatternAuthFallback);
 				}
 				// A list makes its first model the requested one and the rest its candidates, under the spawn's
-				// role or, for a list given to a session, `session:list`; the transcript keeps them, so a resume
-				// without the list has the same candidates (`MODEL_CANDIDATES_ENTRY_TYPE`).
+				// role or, for a list given to a session, `session:list`. They are the session's own
+				// (`modelCandidates`), and the transcript keeps them, so a resume without the list has the same
+				// candidates (`MODEL_CANDIDATES_ENTRY_TYPE`). A spawn's role goes into its own settings overlay too,
+				// where its revival contract reads it back (`session_init`, the spawn spec); `settings` a caller
+				// passes may be another session's too, and takes no session's list.
 				const hasCandidates = fallbackSelectors.length > 0 || tailSelectors.length > 0;
 				const role = options.modelPatternFallbackRole ?? (hasCandidates ? SESSION_LIST_ROLE : undefined);
 				if (role && (hasCandidates || options.modelPatternDefaultFallbackChain?.length === 0)) {
-					installRetryFallbackRole(settings, role, { primary: primarySelector, chain: fallbackSelectors });
+					if (options.modelPatternFallbackRole !== undefined) {
+						installRetryFallbackRole(settings, role, { primary: primarySelector, chain: fallbackSelectors });
+					}
 					modelPatternRetryFallbackRole = role;
 					listCandidates = { role, primary: primarySelector, chain: fallbackSelectors, tail: tailSelectors };
 				}
@@ -5579,7 +5557,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			disableModelFallback: options.disableModelFallback,
 			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
-			routeTail: listCandidates?.tail,
+			modelCandidates: listCandidates,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
 			suppressAutoPrewalk: options.suppressAutoPrewalk,

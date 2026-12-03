@@ -56,6 +56,7 @@ import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-to
 import type { CostGateApi } from "./cost-gate";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
+import type { ModelCandidates } from "./retry-fallback-chains";
 
 /** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
@@ -276,10 +277,11 @@ export interface AgentSessionConfig {
 	 */
 	exclusiveRetryFallbackRole?: string;
 	/**
-	 * Candidates of the requested model after its own chain, in order (a spawn's default chain, then the parent's
-	 * model a task spawn or cold revive names), as `TurnRecovery.routeCandidates` reads them.
+	 * The candidates a list gave the requested model (its role, the list's later models and the tail after the
+	 * model's own chain: a spawn's default chain, then the parent's model a task spawn or cold revive names), as
+	 * `TurnRecovery.routeCandidates` reads them. They are this session's alone, never read from a shared `Settings`.
 	 */
-	routeTail?: readonly string[];
+	modelCandidates?: ModelCandidates;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
 	/**
