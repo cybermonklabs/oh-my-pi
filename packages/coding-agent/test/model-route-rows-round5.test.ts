@@ -128,7 +128,7 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expect(calls.filter(route => route === SOL_ROUTE)).toEqual([]);
 	});
 
-	it("round 5, finding 4 (preserve a manual upstream change during a lookup): a person's choice of another @upstream route while a run reads a key stays the requested model, and the next run serves on it", async () => {
+	it("round 5, finding 4 (preserve a manual upstream change during a lookup): a person's choice of another @upstream route while a run reads a key serves that pending run, stays the requested model, and the next run serves on it", async () => {
 		const cerebras = `${GLM}@cerebras`;
 		const together = `${GLM}@together`;
 		const all = rows.registry.getAll();
@@ -157,6 +157,11 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		pending.resolve("openai-test-key");
 		await prompted;
 		await live.waitForIdle();
+		// The pending run serves the person's route: the choice made for Cerebras before it is never installed.
+		expect({ pendingRun: routesOf(requests), serving: live.model && routeOf(live.model) }).toEqual({
+			pendingRun: [together],
+			serving: together,
+		});
 		requests.length = 0;
 		await turn(live, "On the person's route");
 
@@ -567,7 +572,7 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expect(keyReadsAfterStop).toBe(0);
 	});
 
-	it("round 5, finding 21 (keep an operator switch made during recovery compaction): a model a person chooses while the context is fitted to the chain's model stays requested and serves the next run", async () => {
+	it("round 5, finding 21 (keep an operator switch made during recovery compaction): the run admitted on Opus sends to Opus while a model a person chooses during the fit stays requested and serves the next run", async () => {
 		const compacting = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		rows.onCleanup(() => release.resolve());
@@ -602,6 +607,8 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		release.resolve();
 		await prompted;
 		await live.waitForIdle();
+		// The compacting run was admitted on Opus: its requests go to Opus, not to the model chosen during the fit.
+		expect(routesOf(requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
 		requests.length = 0;
 		await turn(live, "On the person's choice");
 
