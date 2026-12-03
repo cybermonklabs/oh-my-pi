@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A subagent named `local`, in any letter case, now gets a numbered id such as `local-2`, so it no longer takes the session's `local://` folder
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

@@ -15,6 +15,9 @@ import { ADVISOR_TRANSCRIPT_STEM } from "../advisor/transcript-recorder";
 /** HUD expander click target reserved by the allocator so it cannot name a subagent. */
 export const PINNED_HUD_TOGGLE_ID = "@omp:toggle-pinned-hud";
 
+/** Name of the session's `local://` root folder (`resolveLocalRoot` in `internal-urls/local-protocol.ts`). */
+const LOCAL_ROOT_DIR = "local";
+
 /**
  * Manages agent output ID allocation to ensure uniqueness.
  *
@@ -84,7 +87,11 @@ export class AgentOutputManager {
 	/** Pick the first free name (base, then `base-2`, `base-3`, …) and reserve it. */
 	#allocateUnique(id: string): string {
 		let candidate = id;
-		for (let n = 2; this.#taken.has(candidate); n++) {
+		// Reserve the session's `local://` root name too: an id of `local` would write
+		// `local.jsonl` beside that root and take the folder as its own directory.
+		// Compared without regard to case because a case-insensitive volume folds
+		// `Local` onto `local`.
+		for (let n = 2; this.#taken.has(candidate) || candidate.toLowerCase() === LOCAL_ROOT_DIR; n++) {
 			candidate = `${id}-${n}`;
 		}
 		this.#taken.add(candidate);
