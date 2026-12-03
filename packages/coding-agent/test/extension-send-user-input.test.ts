@@ -12,6 +12,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockHandler, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-templates";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -40,6 +41,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MODEL_MENTION_ENTRY_TYPE, readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
@@ -171,6 +173,7 @@ describe("pi.sendUserInput", () => {
 		/** The model's scripted replies, one per turn. */
 		responses?: MockHandler[];
 		transformContext?: (messages: AgentMessage[]) => Promise<AgentMessage[]>;
+		model?: Model;
 	}): Promise<Harness> {
 		const manager = SessionManager.inMemory(options?.inspectWithdrawal ? tempDir : undefined);
 		const runtime = new ExtensionRuntime();
@@ -225,7 +228,7 @@ describe("pi.sendUserInput", () => {
 		);
 		if (!api) throw new Error("extension factory did not run");
 
-		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const model = options?.model ?? getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
 		const mock = createMockModel({
 			responses: options?.responses ?? [{ content: ["First reply"] }, { content: ["Second reply"] }],
@@ -242,8 +245,8 @@ describe("pi.sendUserInput", () => {
 		const created = new AgentSession({
 			agent,
 			sessionManager: manager,
-			// No automatic retry, so a failed turn stays failed for `/retry`.
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			// Keep `/retry` explicit and `/rename` independent of a title model.
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "title.icons": "boring" }),
 			modelRegistry,
 			extensionRunner: options?.host === "no-runner" ? undefined : runner,
 			skills: options?.skills,
@@ -553,6 +556,199 @@ describe("pi.sendUserInput", () => {
 			release.resolve();
 			releaseOpening.resolve();
 			await Promise.allSettled([opening, sending]);
+		}
+	});
+
+	it("W10a: withdraws an admission at the deferred extension load without changing other sends", async () => {
+		const streaming = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const loading = Promise.withResolvers<void>();
+		const loaded = Promise.withResolvers<void>();
+		const opener = "opening Send";
+		const openerTag = "opening-send";
+		const { api, session, manager, mock } = await start({
+			inspectWithdrawal: true,
+			responses: [
+				async () => {
+					streaming.resolve();
+					await finish.promise;
+					return { content: ["opening answer"] };
+				},
+			],
+		});
+		session.agent.setSteeringMode("all");
+		const running = api.sendUserInput(opener, { tag: openerTag });
+		let sending: Promise<SendUserInputResult> | undefined;
+		try {
+			await waitForPhase(streaming.promise, running, "the opening request");
+			session.setDeferredExtensionLoader(async () => {
+				loading.resolve();
+				await loaded.promise;
+			});
+			sending = api.sendUserInput(TARGET, { tag: TAG });
+			await waitForPhase(loading.promise, sending, "the deferred extension load");
+			expect(session.withdrawQueued([openerTag, TAG]).withdrawn).toEqual([
+				{ tag: TAG, queue: "steering", state: "admitting", companions: [] },
+			]);
+			loaded.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG })).toEqual({ handled: "prompt" });
+			expect(await api.sendUserInput(TYPED)).toEqual({ handled: "prompt" });
+			expect(pendingInput(session).map(messageText)).toEqual([OTHER, TYPED]);
+			finish.resolve();
+			expect(await running).toEqual({ handled: "prompt" });
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain(opener);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain(OTHER);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain(TYPED);
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(TARGET);
+			expect(
+				persistedTranscript(manager).filter(item => [openerTag, TAG, OTHER_TAG].includes(item.tag ?? "")),
+			).toEqual([
+				{ text: opener, tag: openerTag },
+				{ text: OTHER, tag: OTHER_TAG },
+			]);
+			expect(persistedTranscript(manager)).toContainEqual({ text: TYPED, tag: undefined });
+		} finally {
+			loaded.resolve();
+			finish.resolve();
+			await Promise.allSettled([running, sending]);
+		}
+	});
+
+	it.each([false, true])("W10b: withdraws live image preparation (first request sent: %s)", async sent => {
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-vision-"));
+		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!bundled) throw new Error("Expected the bundled vision test model");
+		const textOnly: Model = { ...bundled, input: ["text"] };
+		const image = {
+			type: "image",
+			mimeType: "image/png",
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+		} as const;
+		const streaming = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const credentialReached = Promise.withResolvers<void>();
+		const releaseCredential = Promise.withResolvers<void>();
+		const requestReached = Promise.withResolvers<void>();
+		const releaseResponse = Promise.withResolvers<void>();
+		const { api, session, manager, mock, started } = await start({
+			inspectWithdrawal: true,
+			model: textOnly,
+			onInput: event => (event.text === TARGET ? { images: sent ? [image, image] : [image] } : undefined),
+			responses: [
+				async () => {
+					streaming.resolve();
+					await finish.promise;
+					return { content: ["opening answer"] };
+				},
+			],
+		});
+		const requests: string[] = [];
+		const description = "description for the withdrawn attachment";
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/messages") {
+					return new Response("Unexpected vision request", { status: 404 });
+				}
+				requests.push(await request.text());
+				requestReached.resolve();
+				await releaseResponse.promise;
+				const usage = { input_tokens: 1, output_tokens: 1 };
+				const events = [
+					{ type: "message_start", message: { id: "vision-response", usage } },
+					{ type: "content_block_start", index: 0, content_block: { type: "text", text: description } },
+					{ type: "content_block_stop", index: 0 },
+					{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+					{ type: "message_stop" },
+				];
+				return new Response(
+					events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+					{
+						headers: { "content-type": "text/event-stream" },
+					},
+				);
+			},
+		});
+		const vision = { ...bundled, baseUrl: server.url.origin };
+		const list = spyOn(modelRegistry, "getAvailable").mockReturnValue([vision]);
+		const getApiKey = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		let descriptions = 0;
+		const resolver = spyOn(modelRegistry, "resolver").mockImplementation(() => {
+			const hold = !sent || descriptions++ > 0;
+			return async () => {
+				if (hold) {
+					credentialReached.resolve();
+					await releaseCredential.promise;
+				}
+				return "test-key";
+			};
+		});
+		const running = api.sendUserInput("open a turn before attaching an image", { tag: "opening-send" });
+		let sending: Promise<SendUserInputResult> | undefined;
+		try {
+			await waitForPhase(streaming.promise, running, "the opening request");
+			sending = api.sendUserInput(TARGET, { tag: TAG });
+			await withTimeout(
+				waitForPhase(credentialReached.promise, sending, "the vision credential"),
+				2_000,
+				"vision credential was not requested",
+			);
+			if (sent) {
+				await withTimeout(
+					waitForPhase(requestReached.promise, sending, "the first vision request"),
+					2_000,
+					"first vision request was not sent",
+				);
+			}
+			expect(requests).toHaveLength(sent ? 1 : 0);
+			if (sent) {
+				const request = JSON.parse(requests[0]!);
+				expect(request.messages[0]).toMatchObject({
+					role: "user",
+					content: [
+						{ type: "image", source: { type: "base64", data: expect.stringMatching(/^[A-Za-z0-9+/]{16}/) } },
+						{ type: "text" },
+					],
+				});
+			}
+			expect(session.withdrawQueued([TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+				taken: [],
+			});
+			releaseCredential.resolve();
+			releaseResponse.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(requests).toHaveLength(sent ? 1 : 0);
+			expect(pendingInput(session)).toEqual([]);
+			expect(session.agent.hasQueuedAsides?.()).toBe(false);
+			finish.resolve();
+			await running;
+			await session.waitForIdle();
+			await session.prompt("next independent input");
+			expect(mock.calls).toHaveLength(2);
+			const later = JSON.stringify(mock.calls[1]?.context.messages);
+			expect(later).not.toContain(TARGET);
+			expect(later).not.toContain(description);
+			expect(later).not.toContain('<image path="');
+			expect(started.map(tagOf)).not.toContain(TAG);
+			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
+			expect(manager.getBranch()).not.toContainEqual(
+				expect.objectContaining({ type: "custom_message", customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE }),
+			);
+		} finally {
+			session.withdrawQueued([TAG]);
+			releaseCredential.resolve();
+			releaseResponse.resolve();
+			finish.resolve();
+			await Promise.allSettled([running, sending]);
+			server.stop(true);
+			resolver.mockRestore();
+			getApiKey.mockRestore();
+			list.mockRestore();
 		}
 	});
 
@@ -1529,9 +1725,22 @@ async function runRpcBridge(
 ): Promise<{ frames: Record<string, unknown>[]; results: unknown[] }> {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), `omp-send-user-input-rpc-${Snowflake.next()}-`));
 	await using _directory = { [Symbol.asyncDispose]: () => removeWithRetries(directory) };
+	// A typed /rename can ask for a title icon even with PI_NO_TITLE. Keep its optional request local.
+	using titleProvider = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		fetch: () => new Response("No title icon configured for this fixture", { status: 400 }),
+	});
 	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "fixtures", "send-user-input-rpc-agent.ts")], {
 		cwd: directory,
-		env: { PATH: Bun.env.PATH, HOME: directory, TMPDIR: directory, PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
+		env: {
+			PATH: Bun.env.PATH,
+			HOME: directory,
+			TMPDIR: directory,
+			PI_CODING_AGENT_DIR: directory,
+			PI_NO_TITLE: "1",
+			ANTHROPIC_BASE_URL: titleProvider.url.origin,
+		},
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",

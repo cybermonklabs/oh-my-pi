@@ -1181,7 +1181,13 @@ type PromptDispatchOutcome = { sessionClaimed: boolean };
 
 type CustomPromptOptions = Pick<
 	PromptOptions,
-	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "inputAdmission"
+	| "streamingBehavior"
+	| "toolChoice"
+	| "onPromptAdmitted"
+	| "onPromptQueued"
+	| "followUps"
+	| "inputAdmission"
+	| "origin"
 > & { queueChipText?: string; queueOnly?: boolean };
 
 interface ActiveQueuedInputAdmission extends QueuedInputAdmission {
@@ -3805,6 +3811,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.agent.prepareInputMessages = this.#prepareInputMessages;
 		this.agent.onInputMessagesEmitted = this.#onInputMessagesEmitted;
+		this.agent.hasPendingDrainedAside = this.#hasPendingDrainedAside;
 		this.agent.commitInputThinking = this.#commitInputThinking;
 		this.agent.withInputToolChoice = this.#withTaggedInputToolChoice;
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
@@ -8882,6 +8889,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.onInputMessagesEmitted === this.#onInputMessagesEmitted) {
 			this.agent.onInputMessagesEmitted = undefined;
 		}
+		if (this.agent.hasPendingDrainedAside === this.#hasPendingDrainedAside) {
+			this.agent.hasPendingDrainedAside = undefined;
+		}
 		if (this.agent.commitInputThinking === this.#commitInputThinking) {
 			this.agent.commitInputThinking = undefined;
 		}
@@ -11252,30 +11262,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
-		if (options?.inputAdmission?.withdrawn) return false;
+		const admission = options?.inputAdmission;
+		if (admission?.withdrawn) return false;
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
 		const typedText = text;
-		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
-		const onPromptQueuedAdmitted = followUps
-			? () => {
-					followUps.release();
-					options?.onPromptAdmitted?.();
-				}
-			: options?.onPromptAdmitted;
-		// Input from outside the session (a person, the harness or an RPC client) may reach OpenAI again
-		// after a cyber-policy refusal; prompts the session, its extensions or its agents make keep the
-		// closure. It ends here, before a command the input names runs, so a person's typed `/mycommand`
-		// ends it for what that command's handler sends.
-		this.#endCyberPolicyClosureFrom(options?.origin);
+		const releaseClosureOnAdmission = admission !== undefined && options?.origin === "outside";
+		// Ordinary outside input releases the hold before running even a local command. A
+		// tagged queue admission can still withdraw, so wait for a command or queue to take it.
+		if (!releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom(options?.origin);
+		const onPromptQueuedAdmitted =
+			followUps || releaseClosureOnAdmission
+				? () => {
+						if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
+						followUps?.release();
+						options?.onPromptAdmitted?.();
+					}
+				: options?.onPromptAdmitted;
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if (options?.runCommands !== false) {
-				const admission = options?.inputAdmission;
 				const onRouted = admission
 					? () => {
 							admission.finish();
+							if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 							options?.onPromptAdmitted?.();
 						}
 					: options?.onPromptAdmitted;
@@ -11290,7 +11301,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 				// Try custom commands (TypeScript slash commands)
 				if (options?.inputAdmission?.withdrawn) return false;
-				const customResult = await this.#tryExecuteCustomCommand(text, admission);
+				const customResult = await this.#tryExecuteCustomCommand(text, admission, releaseClosureOnAdmission);
 				if (options?.inputAdmission?.withdrawn) return false;
 				if (customResult !== null) {
 					if (customResult === "") {
@@ -11310,7 +11321,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		// Expand file-based prompt templates if requested
 		const templated = expandPromptTemplates ? expandPromptTemplate(text, [...this.#promptTemplates]) : text;
-		const admission = options?.inputAdmission;
 		const expandedText = options?.synthetic ? templated : this.#expandInputModelMentions(templated, admission);
 
 		// Magic keywords (see modes/magic-keywords.ts): append hidden system notices after the
@@ -11469,6 +11479,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (tagged && budget !== undefined) this.#beginInputBudget(budget);
 		if (tagged && noteUserTurn) this.#noteUserTurn();
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
+		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 		if (externalThinkingToolChoice) {
 			this.#toolChoiceQueue.pushOnce(externalThinkingToolChoice, {
 				label: "external-thinking",
@@ -11577,10 +11588,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "tag">,
-		options?: CustomPromptOptions & Pick<PromptOptions, "origin">,
+		options?: CustomPromptOptions,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
-		this.#endCyberPolicyClosureFrom(options?.origin);
+		if (!options?.inputAdmission) this.#endCyberPolicyClosureFrom(options?.origin);
 		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
 	}
 
@@ -11638,13 +11649,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
 		if (options?.inputAdmission?.withdrawn) return false;
-		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
-		const onPromptQueuedAdmitted = followUps
-			? () => {
-					followUps.release();
-					options?.onPromptAdmitted?.();
-				}
-			: options?.onPromptAdmitted;
+		const releaseClosureOnAdmission = options?.inputAdmission !== undefined && options.origin === "outside";
+		const onPromptQueuedAdmitted =
+			followUps || releaseClosureOnAdmission
+				? () => {
+						if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
+						followUps?.release();
+						options?.onPromptAdmitted?.();
+					}
+				: options?.onPromptAdmitted;
 		const textContent =
 			typeof message.content === "string"
 				? message.content
@@ -11757,6 +11770,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (inputEffects?.budget !== undefined) this.#beginInputBudget(inputEffects.budget);
 		const openingModelNotice = this.#finishOpeningAdmission(options?.inputAdmission);
+		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
@@ -11985,6 +11999,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let journaled = false;
 		let withdrawn = false;
 		let rollback: Promise<void> | undefined;
+		let inheritedCacheKey: string | undefined;
 		const ownsSelection = () =>
 			revision === this.#modelSelectionRevision &&
 			this.model === selected &&
@@ -11994,6 +12009,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				const planningModel = await this.#models.prepareTemporaryModel(restore.model);
 				if (withdrawn || signal.aborted || generation !== this.#sessionGeneration || !start.isCurrent()) return;
+				if (this.agent.promptCacheKey === this.#inheritedProviderPromptCacheKey) {
+					inheritedCacheKey = this.#inheritedProviderPromptCacheKey;
+				}
 				await this.#models.setPreparedTemporaryModel(
 					planningModel,
 					restore.thinkingLevel,
@@ -12033,6 +12051,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						const editMode = this.#tools.resolveActiveEditMode();
 						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
 						const restoredRevision = this.#selectModelWithProviderSessionReset(previousModel, () => {
+							if (inheritedCacheKey !== undefined && this.agent.promptCacheKey === undefined) {
+								this.agent.promptCacheKey = this.#inheritedProviderPromptCacheKey = inheritedCacheKey;
+							}
 							// Restore effort before synchronous model_changed subscribers see the model.
 							this.#models.restoreThinkingSnapshot(level, auto, resolved);
 						});
@@ -12706,7 +12727,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
 	 * If the command returns void, returns empty string to indicate it was handled.
 	 */
-	async #tryExecuteCustomCommand(text: string, admission?: QueuedInputAdmission): Promise<string | null> {
+	async #tryExecuteCustomCommand(
+		text: string,
+		admission?: QueuedInputAdmission,
+		releaseClosureOnAdmission = false,
+	): Promise<string | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -12720,6 +12745,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#mcpPromptCommands.find(c => c.command.name === commandName);
 		if (!loaded) return null;
 		admission?.finish();
+		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 
 		// Get command context from extension runner (includes session control methods)
 		const baseCtx = this.#createCommandContext();
@@ -14424,6 +14450,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		return { withdrawn, taken: [...taken] };
 	}
+
+	#hasPendingDrainedAside = (messages: readonly AgentMessage[]): boolean => {
+		const pending = this.#drainedAsideRun?.pending;
+		return pending !== undefined && messages.some(message => pending.get(message) !== undefined);
+	};
 
 	#trackDrainedAsides(records: readonly AgentMessage[]): void {
 		if (records.length === 0) return;

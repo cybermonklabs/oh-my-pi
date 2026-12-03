@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
 	type AgentMessage,
 	type AgentOptions,
+	type AgentTool,
 	AppendOnlyContextManager,
 	ASIDE_MESSAGE_COMMIT,
 	ASIDE_MESSAGE_DISCARD,
+	type StreamFn,
 	ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
@@ -36,6 +39,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import {
@@ -57,6 +61,7 @@ import {
 	TARGET,
 	TYPED,
 } from "./fixtures/queued-withdrawal";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 interface Harness {
 	session: AgentSession;
@@ -151,11 +156,15 @@ describe("AgentSession tagged queue withdrawal", () => {
 			transformProviderContext?: AgentOptions["transformProviderContext"];
 			transformContext?: AgentOptions["transformContext"];
 			beforeCompact?: () => Promise<void>;
+			advisorStreamFn?: StreamFn;
+			nativeJudge?: boolean;
 		},
 	): Promise<Harness> {
 		const temp = (directory = TempDir.createSync("@pi-withdraw-queue-"));
 		const storage = (auth = await AuthStorage.create(":memory:"));
 		storage.keys.setRuntime("anthropic", "test-key");
+		if (options?.advisorStreamFn) storage.keys.setRuntime("openai", "test-advisor-key");
+		if (options?.nativeJudge) storage.keys.setRuntime("typesafe", "test-judge-key");
 		const modelRegistry = new ModelRegistry(storage, temp.join("models.yml"));
 		const manager = persisted
 			? SessionManager.create(temp.path(), temp.join("sessions"))
@@ -207,14 +216,31 @@ describe("AgentSession tagged queue withdrawal", () => {
 			);
 			extensionRunner = new ExtensionRunner([extension], runtime, temp.path(), manager, modelRegistry);
 		}
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": false,
+			"todo.enabled": false,
+			...(options?.advisorStreamFn && {
+				"advisor.syncBacklog": "1",
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { "openai/gpt-5.5": [] },
+			}),
+		});
+		if (options?.nativeJudge) settings.setModelRole("judge", "typesafe/jev-1.14.0");
+		if (options?.advisorStreamFn) settings.setModelRole("advisor", "openai/gpt-5.5");
 		const session = new AgentSession({
 			agent,
 			sessionManager: manager,
-			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
+			settings,
 			modelRegistry,
 			extensionRunner,
 			thinkingLevel: options?.thinkingLevel,
 			providerPromptCacheKeySource: options?.inheritedCacheKey ? "fork" : undefined,
+			...(options?.advisorStreamFn && {
+				advisorConfigs: [{ name: "reviewer", model: "openai/gpt-5.5" }],
+				advisorTools: [],
+				advisorStreamFn: options.advisorStreamFn,
+			}),
 		});
 		agent.setSteeringMode("all");
 		agent.setFollowUpMode("all");
@@ -631,6 +657,62 @@ describe("AgentSession tagged queue withdrawal", () => {
 			release.resolve();
 			await sending.catch(() => {});
 			preflight.mockRestore();
+		}
+	});
+
+	it("W10c: queue admission and non-prewalk dequeue do not run the opener's auto-thinking classifier", async () => {
+		const firstReached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, mock, manager } = await createSession(
+			[
+				async () => {
+					firstReached.resolve();
+					await release.promise;
+					return { content: ["opening answer"] };
+				},
+			],
+			undefined,
+			true,
+			{ modelId: "claude-sonnet-5-5", thinkingLevel: AUTO_THINKING, nativeJudge: true },
+		);
+		const judged: string[] = [];
+		const transport = spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (_input, init) => {
+				judged.push(String(init?.body));
+				return Response.json({
+					model: "jev",
+					answers: { level: { type: "choice", choice: "high" } },
+					usage: { input_tokens: 8, output_tokens: 2 },
+				});
+			}),
+		);
+		const effort = session.thinkingLevel;
+		const baseline = effortEntries(manager);
+		// Open the run without calling opener setup; only these queue deliveries are under test.
+		const running = session.agent.prompt("begin the existing run");
+		try {
+			await withTimeout(firstReached.promise, 2_000, "the opening request did not start");
+			await queueTarget(session, "steer");
+			await queueSurvivors(session, "steer");
+			await queueInput(session, "aside", "also keep this aside", "aside-survivor");
+			await queueInput(session, "followUp", "continue with this follow-up", "follow-up-survivor");
+			expect(withdraw(session, [TAG]).withdrawn).toEqual([expect.objectContaining({ tag: TAG, state: "queued" })]);
+			release.resolve();
+			await running;
+			await session.waitForIdle();
+			expect(judged).toEqual([]);
+			expect(effortEntries(manager)).toEqual(baseline);
+			expect(mock.calls.length).toBeGreaterThan(1);
+			expect(mock.calls.every(call => call.options?.reasoning === effort)).toBe(true);
+			const requests = JSON.stringify(mock.calls.map(call => call.context.messages));
+			expect(requests).toContain(OTHER);
+			expect(requests).toContain("also keep this aside");
+			expect(requests).toContain("continue with this follow-up");
+			expect(requests).not.toContain(TARGET);
+		} finally {
+			release.resolve();
+			await running;
+			transport.mockRestore();
 		}
 	});
 
@@ -1203,6 +1285,198 @@ describe("AgentSession tagged queue withdrawal", () => {
 			}
 		});
 	}
+
+	it.each(["context hook", "credentials"] as const)(
+		"A3: a drained aside does not stamp call state at %s",
+		async boundary => {
+			const firstReached = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const reached = Promise.withResolvers<void>();
+			const releaseContext = Promise.withResolvers<void>();
+			const credential = Promise.withResolvers<string>();
+			const { session, manager, mock } = await createSession(
+				[
+					async () => {
+						firstReached.resolve();
+						await releaseFirst.promise;
+						return { content: ["original answer"] };
+					},
+				],
+				undefined,
+				true,
+			);
+			const { agent } = session;
+			const schema = type({});
+			const originalTool: AgentTool<typeof schema, undefined> = {
+				name: "original_tool",
+				label: "Original",
+				description: "Original provider declaration",
+				parameters: schema,
+				async execute() {
+					return { content: [{ type: "text", text: "original result" }], details: undefined };
+				},
+			};
+			const draftTool = { ...originalTool, name: "aside_only_tool", description: "Unsent aside declaration" };
+			agent.setTools([originalTool]);
+			manager.appendSessionInit({
+				systemPrompt: session.baseSystemPrompt,
+				task: "seed task",
+				tools: [originalTool.name],
+			});
+			const inits = () => manager.getEntries().filter(entry => entry.type === "session_init");
+			let holdCredential = false;
+			const removeHook = agent.addBeforeModelCallHook(async (_signal, context) => {
+				if (!context.messages.some(message => tagOf(message) === TAG)) return;
+				agent.setSystemPrompt(["changed call prompt"]);
+				agent.setTools([originalTool, draftTool]);
+				if (boundary === "context hook") {
+					reached.resolve();
+					await releaseContext.promise;
+				} else {
+					holdCredential = true;
+				}
+			});
+			const prepared = agent.addBeforeModelCall(context => {
+				if (!holdCredential) return;
+				expect(context.systemPrompt).toContain("changed call prompt");
+				expect(context.tools?.map(tool => tool.name)).toContain(draftTool.name);
+			});
+			const getKey = agent.getApiKey;
+			agent.getApiKey = () => () => {
+				if (!holdCredential) return "test-key";
+				reached.resolve();
+				return credential.promise;
+			};
+			const running = agent.prompt("start the existing run");
+			try {
+				await withTimeout(firstReached.promise, 2_000, "the opening provider call did not start");
+				const baseline = inits();
+				expect(baseline).toHaveLength(1);
+				const firstTools = mock.calls[0]?.context.tools;
+				expect(firstTools?.map(tool => tool.name)).toEqual([originalTool.name]);
+				const target = await queueTarget(session, "aside", { companion: true });
+				releaseFirst.resolve();
+				await withTimeout(reached.promise, 2_000, `the drained aside did not reach ${boundary}`);
+				expect(agent.hasQueuedAsides?.()).toBe(false);
+				expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({
+					withdrawn: [{ tag: TAG, queue: "aside", state: "drained", ...target }],
+					taken: [],
+				});
+				const stopping = session.abort(interrupt);
+				releaseContext.resolve();
+				credential.resolve("test-key");
+				await stopping;
+				await running;
+				await session.waitForIdle();
+				expect(inits()).toEqual(baseline);
+				expect(mock.calls).toHaveLength(1);
+				expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
+				expect(JSON.stringify(manager.getBranch())).not.toContain(NOTICE);
+				// The wire ledger could re-declare a tool only if a previous call really sent its definition.
+				const definition = agent
+					.copySentToolDefinitions()
+					.inactiveFor({ declared: [draftTool.name], deferred: [], active: [draftTool.name] }, firstTools!);
+				expect(definition).toBeUndefined();
+
+				holdCredential = false;
+				await agent.prompt("independent request after withdrawal");
+				expect(mock.calls).toHaveLength(2);
+				expect(mock.calls[1]?.context.systemPrompt).toContain("changed call prompt");
+				expect(mock.calls[1]?.context.tools?.map(tool => tool.name)).toContain(draftTool.name);
+				expect(JSON.stringify(mock.calls[1]?.context.messages)).not.toContain(TARGET);
+				expect(inits().at(-1)?.systemPrompt).toEqual(["changed call prompt"]);
+			} finally {
+				releaseFirst.resolve();
+				releaseContext.resolve();
+				credential.resolve("test-key");
+				removeHook();
+				prepared();
+				agent.getApiKey = getKey;
+				await running;
+			}
+		},
+	);
+
+	it("H1: only a deliberate input admitted to the queue releases an advisor's held batch", async () => {
+		const live = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const normalizing = Promise.withResolvers<void>();
+		const normalized = Promise.withResolvers<void>();
+		const advisorStarted = Promise.withResolvers<void>();
+		const advisor = createMockModel({ handler: { content: ["held review completed"] } });
+		const firstInput = "review work that started before the hold";
+		const { session, manager, mock } = await createSession(
+			[
+				() => {
+					session.cyberPolicyClosure.record();
+					return { content: ["first reply held for review"] };
+				},
+				async () => {
+					live.resolve();
+					await finish.promise;
+					return { content: ["existing run completed"] };
+				},
+			],
+			undefined,
+			true,
+			{
+				advisorStreamFn: (model, context, options) => {
+					advisorStarted.resolve();
+					return advisor.stream(model, context, options);
+				},
+			},
+		);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.prompt(firstInput);
+		await session.waitForIdle();
+		expect(session.cyberPolicyClosure.active).toBe(true);
+		expect(advisor.calls).toHaveLength(0);
+
+		const running = session.agent.prompt("continue on the current route while review is held");
+		let sending: Promise<SendUserInputResult> | undefined;
+		const normalizeImages = imageLoading.normalizeModelContextImages;
+		const imageBoundary = spyOn(imageLoading, "normalizeModelContextImages");
+		try {
+			await withTimeout(live.promise, 2_000, "the existing primary run did not start");
+			const held = session.getAdvisorStatusOverview().advisors[0]?.backlog;
+			expect(held).toBeGreaterThan(0);
+			imageBoundary.mockImplementationOnce(async (images, options) => {
+				const result = await normalizeImages(images, options);
+				normalizing.resolve();
+				await normalized.promise;
+				return result;
+			});
+			sending = sendSessionUserInput(session, TARGET, { tag: TAG, origin: "outside" });
+			await withTimeout(normalizing.promise, 2_000, "the outside send did not reach queue preparation");
+			expect(withdraw(session, [TAG])).toEqual({
+				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+				taken: [],
+			});
+			normalized.resolve();
+			expect(await sending).toEqual({ handled: "withdrawn" });
+			expect(session.cyberPolicyClosure.active).toBe(true);
+			expect(session.getAdvisorStatusOverview().advisors[0]?.backlog).toBe(held);
+			expect(advisor.calls).toHaveLength(0);
+
+			expect(await sendSessionUserInput(session, OTHER, { tag: OTHER_TAG, origin: "outside" })).toEqual({
+				handled: "prompt",
+			});
+			expect(session.cyberPolicyClosure.active).toBe(false);
+			await withTimeout(advisorStarted.promise, 2_000, "deliberate input did not release the advisor's batch");
+			expect(JSON.stringify(advisor.calls[0]?.context.messages)).toContain("first reply held for review");
+			finish.resolve();
+			await running;
+			await session.waitForIdle();
+			expect(persistedTranscript(manager).map(item => item.tag)).toContain(OTHER_TAG);
+			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(TARGET);
+		} finally {
+			normalized.resolve();
+			finish.resolve();
+			await Promise.allSettled([running, sending]);
+			imageBoundary.mockRestore();
+		}
+	});
 
 	it.each([undefined, false, true])(
 		"O1: an opening aside still records on abort (interrupt option: %s)",

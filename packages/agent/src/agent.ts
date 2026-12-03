@@ -647,6 +647,7 @@ export class Agent {
 	prepareInputMessages?: AgentLoopConfig["prepareInputMessages"];
 	/** Synchronous boundary where the loop commits input events. */
 	onInputMessagesEmitted?: AgentLoopConfig["onInputMessagesEmitted"];
+	hasPendingDrainedAside?: AgentLoopConfig["hasPendingDrainedAside"];
 	commitInputThinking?: AgentLoopConfig["commitInputThinking"];
 	/** Scope the usual directive selection for particular unrecorded inputs. */
 	withInputToolChoice?: (
@@ -2778,6 +2779,7 @@ export class Agent {
 			isUndeliveredQueuedMessage: message =>
 				this.#withdrawnMessages.get(loopAbortController)?.has(message) === true ||
 				this.#isUndeliveredQueuedMessage(message),
+			hasPendingDrainedAside: this.hasPendingDrainedAside,
 			onInputMessagesEmitted: (messages, replacements) => {
 				if (this.#abortController !== loopAbortController) return;
 				const withdrawn = this.#withdrawnMessages.get(loopAbortController);

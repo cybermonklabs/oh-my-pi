@@ -115,7 +115,15 @@ describe("AgentSession auto-prewalk", () => {
 	 * Answer System One requests from `replies` (then `DIRECT`) and record each one.
 	 * `gate` parks the route question until its promise settles.
 	 */
-	function stubJudge(replies: Reply[] = [], gate?: { hold: Promise<void>; requested: () => void }): JudgeCall[] {
+	function stubJudge(
+		replies: Reply[] = [],
+		gate?: {
+			hold: Promise<void>;
+			requested?: () => void;
+			request?: string;
+			captureSignal?: (signal: AbortSignal | null | undefined) => void;
+		},
+	): JudgeCall[] {
 		const calls: JudgeCall[] = [];
 		const usage = { input_tokens: 8, output_tokens: 2 };
 		vi.spyOn(globalThis, "fetch").mockImplementation(
@@ -132,11 +140,12 @@ describe("AgentSession auto-prewalk", () => {
 					model: session?.model?.id,
 					configured: session?.configuredThinkingLevel(),
 				});
-				if (gate) {
-					gate.requested();
+				const reply = replies.shift() ?? DIRECT;
+				if (gate && (gate.request === undefined || body.state.request === gate.request)) {
+					gate.requested?.();
+					gate.captureSignal?.(init?.signal);
 					await gate.hold;
 				}
-				const reply = replies.shift() ?? DIRECT;
 				if (reply === "http-400") return new Response("bad request", { status: 400 });
 				return Response.json({ model: "jev", answers: { route: reply }, usage });
 			}),
@@ -190,6 +199,7 @@ describe("AgentSession auto-prewalk", () => {
 		const mock = createMockModel({ responses });
 		const requested: string[] = [];
 		const efforts: Array<string | undefined> = [];
+		const cacheKeys: Array<string | undefined> = [];
 		const nudges: string[][] = [];
 		const customs: string[][] = [];
 		const contexts: string[] = [];
@@ -210,6 +220,7 @@ describe("AgentSession auto-prewalk", () => {
 			streamFn: async (model, context, streamOptions) => {
 				requested.push(model.id);
 				efforts.push(streamOptions?.reasoning);
+				cacheKeys.push(streamOptions?.promptCacheKey);
 				nudges.push(requestCustoms.filter(customType => customType.startsWith("prewalk-")));
 				customs.push(requestCustoms);
 				contexts.push(JSON.stringify(context.messages));
@@ -254,6 +265,7 @@ describe("AgentSession auto-prewalk", () => {
 			target,
 			requested,
 			efforts,
+			cacheKeys,
 			nudges,
 			customs,
 			contexts,
@@ -523,6 +535,79 @@ describe("AgentSession auto-prewalk", () => {
 			expect(f.nudges[1]).toContain("prewalk-plan");
 			expect(f.requested).toEqual([f.primary.id, f.primary.id, f.primary.id, f.target.id]);
 		});
+
+		it.each([false, true])("W10c: withdraws a claimed follow-up around the judge (request sent: %s)", async sent => {
+			const pending = "fix the stale cursor after tracing the sync engine";
+			const surviving = "explain the journal ordering instead";
+			const firstReached = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const judgeReached = Promise.withResolvers<AbortSignal | null | undefined>();
+			const releaseJudge = Promise.withResolvers<void>();
+			const releaseCredential = Promise.withResolvers<void>();
+			const calls = stubJudge(
+				sent ? [PREWALK, DIRECT] : [DIRECT],
+				sent ? { request: pending, hold: releaseJudge.promise, captureSignal: judgeReached.resolve } : undefined,
+			);
+			const f = createFixture([done("first"), done("surviving follow-up")], {
+				auto: "on",
+				beforeStream: async () => {
+					if (f.requested.length !== 1) return;
+					firstReached.resolve();
+					await releaseFirst.promise;
+				},
+			});
+			if (!sent) {
+				const resolveHeaders = f.modelRegistry.resolveModelHeaders.bind(f.modelRegistry);
+				let hold = true;
+				vi.spyOn(f.modelRegistry, "resolveModelHeaders").mockImplementation(async (model, signal) => {
+					if (hold && model.provider === "typesafe") {
+						hold = false;
+						judgeReached.resolve(signal);
+						await releaseCredential.promise;
+					}
+					return resolveHeaders(model, signal);
+				});
+			}
+			const running = f.session.agent.prompt("opening work");
+			const tag = "bridge-msg-1";
+			try {
+				await withTimeout(firstReached.promise, 2_000, "the opening request did not start");
+				expect(await sendSessionUserInput(f.session, pending, { tag, deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				releaseFirst.resolve();
+				const signal = await withTimeout(
+					judgeReached.promise,
+					2_000,
+					"the claimed follow-up did not reach the judge",
+				);
+				expect(asked(calls).map(call => call.state.request)).toEqual(sent ? [pending] : []);
+				expect(await sendSessionUserInput(f.session, surviving, { deliverAs: "followUp" })).toEqual({
+					handled: "prompt",
+				});
+				expect(f.session.withdrawQueued([tag])).toEqual({
+					withdrawn: [expect.objectContaining({ tag, queue: "followUp", state: "queued" })],
+					taken: [],
+				});
+				expect(signal?.aborted).toBe(true);
+				releaseCredential.resolve();
+				releaseJudge.resolve();
+				await running;
+				await f.session.waitForIdle();
+				expect(asked(calls).map(call => call.state.request)).toEqual(sent ? [pending, surviving] : [surviving]);
+				expect(f.requested).toEqual([f.primary.id, f.primary.id]);
+				expect(f.contexts[1]).toContain(surviving);
+				expect(f.contexts[1]).not.toContain(pending);
+				expect(f.nudges.flat()).toEqual([]);
+				expect(f.session.getPrewalkState()).toBeUndefined();
+				expect(f.session.messages.some(message => "tag" in message && message.tag === tag)).toBe(false);
+			} finally {
+				releaseFirst.resolve();
+				releaseCredential.resolve();
+				releaseJudge.resolve();
+				await running;
+			}
+		});
 	});
 
 	describe("one task at a time", () => {
@@ -679,6 +764,87 @@ describe("AgentSession auto-prewalk", () => {
 				await running;
 			}
 		});
+
+		it.each([false, true])(
+			"P2: the next request uses the owned cache key after rollback (new selection: %s)",
+			async newer => {
+				stubJudge([PREWALK, PREWALK]);
+				const f = createFixture([...cycle(), done("existing run"), done("next request")], {
+					auto: "on",
+					persist: true,
+				});
+				await f.session.prompt(TASK);
+				expect(f.session.model?.id).toBe(f.target.id);
+				const inherited = f.session.sessionId;
+				expect(await f.session.fork()).toBe(true);
+				expect(f.session.sessionManager.getHeader()?.providerPromptCacheKey).toBe(inherited);
+
+				const firstReached = Promise.withResolvers<void>();
+				const releaseFirst = Promise.withResolvers<void>();
+				const credentialReached = Promise.withResolvers<Model>();
+				const releaseCredential = Promise.withResolvers<string>();
+				const pending = "plan a separate fix for the stale lock";
+				let holdCredential = false;
+				const remove = f.session.agent.addBeforeModelCall(async context => {
+					const request = JSON.stringify(context.messages);
+					if (request.includes(pending)) holdCredential = true;
+					else if (request.includes("independent work before cache rollback")) {
+						firstReached.resolve();
+						await releaseFirst.promise;
+					}
+				});
+				f.session.agent.getApiKey = model => () => {
+					if (!holdCredential) return "test-key";
+					credentialReached.resolve(model);
+					return releaseCredential.promise;
+				};
+				const running = f.session.agent.prompt("independent work before cache rollback");
+				const tag = "bridge-msg-1";
+				try {
+					await withTimeout(firstReached.promise, 2_000, "the existing run did not reach its gate");
+					expect(await sendSessionUserInput(f.session, pending, { tag, deliverAs: "followUp" })).toEqual({
+						handled: "prompt",
+					});
+					releaseFirst.resolve();
+					const preparingModel = await withTimeout(
+						credentialReached.promise,
+						2_000,
+						"follow-up did not reach credentials",
+					);
+					expect(preparingModel.id).toBe(f.primary.id);
+					expect(f.cacheKeys.at(-1)).toBe(inherited);
+					expect(f.session.agent.promptCacheKey).toBeUndefined();
+
+					const expectedModel = newer ? modelOrThrow("claude-opus-4-6") : f.target;
+					const expectedKey = newer ? "new-selection-cache-key" : inherited;
+					if (newer) {
+						await f.session.setModelTemporary(expectedModel, Effort.High);
+						f.session.agent.promptCacheKey = expectedKey;
+					}
+					expect(f.session.withdrawQueued([tag], { forInterrupt: true })).toEqual({
+						withdrawn: [expect.objectContaining({ tag, state: "dequeued" })],
+						taken: [],
+					});
+					const aborting = f.session.abort({ reason: USER_INTERRUPT_LABEL });
+					releaseCredential.resolve("test-key");
+					await aborting;
+					await running;
+					await f.session.waitForIdle();
+					expect(f.requested.at(-1)).toBe(f.target.id);
+					remove();
+					await f.session.agent.prompt("an unrelated request after rollback");
+					expect(f.requested.at(-1)).toBe(expectedModel.id);
+					expect(f.efforts.at(-1)).toBe(newer ? Effort.High : Effort.Low);
+					expect(f.cacheKeys.at(-1)).toBe(expectedKey);
+					expect(f.contexts.at(-1)).not.toContain(pending);
+				} finally {
+					releaseFirst.resolve();
+					releaseCredential.resolve("test-key");
+					remove();
+					await running;
+				}
+			},
+		);
 
 		it("a later positive task plans on the planning model and hands off again", async () => {
 			stubJudge([PREWALK, PREWALK]);

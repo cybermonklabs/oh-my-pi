@@ -388,6 +388,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	/** Whether input is still owned by a queue until the run records it. */
 	isUndeliveredQueuedMessage?: (message: AgentMessage) => boolean;
 
+	/** Whether the call includes an unrecorded tagged aside drained by the existing run. */
+	hasPendingDrainedAside?: (messages: readonly AgentMessage[]) => boolean;
+
 	/** Refresh companions, retaining the notices already accepted by the provider as prior announcements. */
 	prepareInputMessages?: (
 		inputs: readonly AgentMessage[],

@@ -1716,6 +1716,8 @@ async function runLoopBody(
 					pendingMessages = [];
 				}
 				const inputCount = turnMessages.length;
+				// Remember the aside's ownership before a context hook can suspend and withdrawal removes it.
+				const hasPendingAside = config.hasPendingDrainedAside?.(turnMessages) === true;
 				const replay = liveReplay;
 				liveReplay = undefined;
 				let replacements: InputMessageReplacements | null | undefined;
@@ -1764,7 +1766,9 @@ async function runLoopBody(
 						await config.syncContextBeforeModelCall(currentContext, signal);
 					}
 					const preparations = config.getInputPreparations?.(turnMessages);
-					if (!preparations?.length) config.onModelCallSystemPrompt?.(currentContext.systemPrompt);
+					if (!preparations?.length && !hasPendingAside) {
+						config.onModelCallSystemPrompt?.(currentContext.systemPrompt);
+					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					if (preparations?.length) {
 						staged = await composeStagedTurnInput(config, turnMessages, preparations, undefined, signal, true);
@@ -1844,7 +1848,7 @@ async function runLoopBody(
 						providerContext,
 						config,
 						signal,
-						staged !== undefined,
+						staged !== undefined || hasPendingAside,
 						staged?.delivery?.modelState,
 					);
 					if (
@@ -1860,13 +1864,13 @@ async function runLoopBody(
 					) {
 						return;
 					}
-					if (staged && config.capturePreparedModelCall) {
+					if ((staged || hasPendingAside) && config.capturePreparedModelCall) {
 						const { model, context, promptToolWireTools } = preparedProviderCall;
 						stamp = config.capturePreparedModelCall(
 							model,
 							context,
 							callSystemPrompt,
-							staged.promptOwner?.baseSystemPrompt,
+							staged?.promptOwner?.baseSystemPrompt,
 							promptToolWireTools,
 							callContext.tools,
 						);
@@ -1996,6 +2000,8 @@ async function runLoopBody(
 								if (stagedHistory) currentContext.messages = [...stagedHistory, ...turnMessages];
 								recordPreparedInputs(turnMessages, staged, stagedMessages, true);
 								unacceptedReminders = undefined;
+							}
+							if (staged || hasPendingAside) {
 								if (config.capturePreparedModelCall) stamp?.();
 								else config.onModelCallSystemPrompt?.(callSystemPrompt);
 								const tools = preparedProviderCall.context.tools;
@@ -2568,7 +2574,7 @@ async function prepareProviderCall(
 	context: AgentContext,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
-	staged = false,
+	deferDeclarations = false,
 	modelState?: PreparedInputDelivery["modelState"],
 ): Promise<PreparedProviderCall> {
 	const model = config.getModel?.() ?? config.model;
@@ -2643,7 +2649,7 @@ async function prepareProviderCall(
 	}
 	// After `transformProviderContext`, so the recorded definitions are exactly what the provider receives.
 	if (config.sentToolDefinitions) {
-		if (!staged && llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
+		if (!deferDeclarations && llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
 	}
 	return { model, context: llmContext, promptToolWireTools, ownedDialect, perCallMessagesSent };

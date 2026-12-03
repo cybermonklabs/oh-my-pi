@@ -340,4 +340,27 @@ describe("describeAttachedImagesForTextModel", () => {
 		await held;
 		expect(released).toBe(true);
 	});
+
+	it("W10b: withdrawal closes the dispatch gate for a pending description retry", async () => {
+		const image = { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" } as const;
+		const described = makeCompleteStub("a description from the first request");
+		const controller = new AbortController();
+		const received = await describeAttachedImagesForTextModel(
+			[image],
+			makeDeps(testDir, [textModel, visionModel], described.fn),
+			controller.signal,
+		);
+		expect(received[0]?.text).toContain("a description from the first request");
+		const options = described.calls[0]?.[2] as { beforeDispatch?: () => void | Promise<void> } | undefined;
+		const beforeDispatch = options?.beforeDispatch;
+		if (!beforeDispatch) throw new Error("the vision request carries no dispatch hold");
+
+		agentPauseGate.pause();
+		const retry = beforeDispatch();
+		const cancelled = new DOMException("queued input withdrawn", "AbortError");
+		controller.abort(cancelled);
+		await expect(retry).rejects.toBe(cancelled);
+		agentPauseGate.resume();
+		await expect(beforeDispatch()).rejects.toBe(cancelled);
+	});
 });
