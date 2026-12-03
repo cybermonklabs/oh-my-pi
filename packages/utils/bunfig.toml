@@ -1,3 +1,0 @@
-[test]
-# Marks the run as a test run before any test file loads, whatever NODE_ENV it keeps (../../scripts/test-preload.ts).
-preload = ["../../scripts/test-preload.ts"]
