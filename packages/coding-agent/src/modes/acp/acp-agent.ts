@@ -3378,12 +3378,14 @@ export class AcpAgent implements Agent {
 		extensionRunner.initialize(
 			{
 				sendMessage: (message, options) => {
+					const held = extensionRunner.sends.holding;
 					const task = extensionRunner.sends.dispatch(() => record.session.sendCustomMessage(message, options));
 					task.catch((error: unknown) => {
 						logger.warn("ACP extension sendMessage failed", { error });
 					});
-					// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`).
-					return task.then(() => {});
+					// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send
+					// held until the startup handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+					return held ? Promise.resolve() : task.then(() => {});
 				},
 				sendUserMessage: (content, options) => {
 					const sendTask = extensionRunner.sends.dispatch(() => record.session.sendUserMessage(content, options));

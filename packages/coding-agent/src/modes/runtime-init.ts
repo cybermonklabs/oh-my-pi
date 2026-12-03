@@ -367,15 +367,15 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	const shutdown = onShutdown ?? (() => {});
 
 	// resources_discover and session_start handlers share this action context, so
-	// a handler calling sendMessage/sendUserMessage starts an async session send
-	// that the action itself does not expose a promise for (callers only see
-	// trackAgentInvokingMessage/markAgentInvokingMessage side effects). Every
-	// such send dispatches through the runner, which holds it until startup
-	// discovery below has rebuilt the prompt and tracks it for draining.
+	// a handler calling sendMessage/sendUserMessage starts an async session send.
+	// Every such send dispatches through the runner, which holds it until startup
+	// discovery below has rebuilt the prompt and tracks it for draining; a held
+	// sendMessage resolves for its handler once accepted (`ExtensionSendQueue.holding`).
 	runner.initialize(
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
+				const held = runner.sends.holding;
 				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
@@ -412,8 +412,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					reportSendError("extension_send", toError(e));
 				});
 				runner.sends.track(trackedSend);
-				// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`).
-				return sendTask.then(() => {});
+				// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send
+				// held until the startup handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+				return held ? Promise.resolve() : sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));
