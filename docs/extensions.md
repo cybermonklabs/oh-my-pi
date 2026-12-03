@@ -348,8 +348,14 @@ When a turn it starts cannot go to any model (every candidate cooling past
 `retry.maxDelayMs`, or the chosen model cannot hold the context), the promise
 rejects with a `ModelCooldownError` (`session/model-router`) whose `stop`
 carries `code`, `retryable`, `route`, `reason` and, for a cooldown, `retryAtMs`;
-the message stays in the session for the next turn. The host reports a failed
-send too, so callers that do not await it leave no unhandled rejection.
+the message stays in the session for the next turn. Only the stop of the turn
+the send started counts: a stop that ended another run while the send was
+prepared (its images normalizing, for example) is not its result. The host
+reports a failed send too, so callers that do not await it leave no unhandled
+rejection. A send made while startup or `/reload-plugins` discovery runs (from
+a `session_start` or `resources_discover` handler) is held until those handlers
+return, so a handler can await it: it resolves once accepted, and only the host
+reports how it ends.
 
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;

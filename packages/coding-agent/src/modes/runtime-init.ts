@@ -376,6 +376,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
+				const held = runner.sends.holding;
 				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
@@ -412,8 +413,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					reportSendError("extension_send", toError(e));
 				});
 				runner.sends.track(trackedSend);
-				// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`).
-				return sendTask.then(() => {});
+				// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send
+				// held until the startup handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+				return held ? Promise.resolve() : sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));

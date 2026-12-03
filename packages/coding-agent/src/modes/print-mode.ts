@@ -288,7 +288,8 @@ async function runPrintModeCore(
 	let admittedAgentTurn = false;
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
-	// The route stop the last admitted run ended with, when the router let no request go out.
+	// The route stop the last run ended with, when the router let no request go out. Only a run that starts clears
+	// it: an input that starts none (a local extension command) leaves the last run's outcome as the result.
 	let lastRunRouteStop: AgentRouteStop | undefined;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
 	// are real in the headless runtime belong here: each runs a session API
@@ -506,7 +507,6 @@ async function runPrintModeCore(
 		if (!(await prepareAgentTurn())) return;
 		admittedAgentTurn = true;
 		costCapRefusalBeforeTurn = session.costCapRefusal;
-		lastRunRouteStop = undefined;
 		// The CLI's input: from outside the session.
 		await logger.time("print:prompt", () =>
 			session.prompt(text, images !== undefined ? { images, origin: "outside" } : { origin: "outside" }),

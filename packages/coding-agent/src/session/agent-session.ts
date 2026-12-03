@@ -1174,13 +1174,14 @@ type AgentContinueOutcome =
 	| { status: "failed"; error: unknown };
 
 /**
- * Reported by `#dispatchPrompt` to `prompt()`: whether the prompt took the
- * session — a turn dispatched or queued, or the agent already owning one.
+ * Reported by `#dispatchPrompt` to `prompt()`, and by a custom message's dispatch to `sendCustomMessage`:
+ * whether the prompt took the session — a turn dispatched or queued, or the agent already owning one.
  * Distinct from the public return value, which stays `true` for a dropped
  * prompt. A dispatch that `agent.prompt` rejects started no turn and claims
- * nothing.
+ * nothing. `routeStop` is the stop the turn a custom message started ended with
+ * ({@link AgentSession.lastRouteStop}, read for that turn's own runs).
  */
-type PromptDispatchOutcome = { sessionClaimed: boolean };
+type PromptDispatchOutcome = { sessionClaimed: boolean; routeStop?: AgentRouteStop };
 
 /**
  * A `deliverAs: "aside"` send with `triggerTurn` between the call and the moment its record is
@@ -1394,11 +1395,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#requestedModel: Model | undefined;
 	/** The stop the last run of this session's agent ended with when its route hook let no request go out. */
 	#lastRouteStop: AgentRouteStop | undefined;
-	/** Counts those stops, so a caller that started a run tells its own stop from an older one. */
-	#routeStopCount = 0;
+	/** The run {@link #lastRouteStop} ended, numbered as {@link #runCount} numbers it. */
+	#lastRouteStopRun = 0;
 	/**
-	 * Whether the last run ended on a route stop. Queued steers, follow-ups and IRC records then wait for
-	 * a later run (the next prompt) instead of restarting at once a run the same stop would end.
+	 * Numbers the runs of this session's agent as they start (`agent_start`), so a caller that started a run reads
+	 * the stop of that run and of the runs continuing it, never one an earlier run ended with while it awaited.
+	 */
+	#runCount = 0;
+	/**
+	 * Whether the last run ended on a route stop, and no run has started since. Queued steers, follow-ups and IRC
+	 * records then wait for a later run (the next prompt) instead of restarting at once a run the same stop would
+	 * end; a run that starts takes them at its own polls.
 	 */
 	#routeStopped = false;
 	/** The edit mode the agent's model had when the run's hook chose another route; its switch then compares with it. */
@@ -3044,10 +3051,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#ircContinuationWillFollow(): boolean {
 		if (this.#isDisposed) return false;
 		if (this.#recordsInCustody > 0) return true;
-		// After a route stop #resumeStrandedIrcAsides does not wake, so neither stranded records nor an
-		// admitted aside promises a follow-up run: publish this end terminal instead of leaving it open.
-		if (this.#routeStopped) return false;
-		if (!this.#acpDefersAgentInitiatedTurns() && this.#irc.somePending(record => this.#strandedRecordWakes(record))) {
+		// After a route stop #resumeStrandedIrcAsides does not wake, so stranded records promise no follow-up
+		// run. An admitted aside still does: its own send starts that run once its record is ready (the idle
+		// aside branch of #dispatchCustomMessage), so the end stays open until the send settles.
+		if (
+			!this.#routeStopped &&
+			!this.#acpDefersAgentInitiatedTurns() &&
+			this.#irc.somePending(record => this.#strandedRecordWakes(record))
+		) {
 			return true;
 		}
 		// In an ACP session that defers agent-initiated turns, an admitted aside lands in the
@@ -5761,11 +5772,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
 		// Taken as the run emits it, before the queued handlers: the call that awaited the run reads it at once.
-		if (event.type === "agent_end") {
+		if (event.type === "agent_start") {
+			this.#runCount++;
+			this.#routeStopped = false;
+		} else if (event.type === "agent_end") {
 			this.#routeStopped = event.stop !== undefined;
 			if (event.stop) {
 				this.#lastRouteStop = event.stop;
-				this.#routeStopCount++;
+				this.#lastRouteStopRun = this.#runCount;
 			}
 		}
 		const processing = this.#dispatchAgentEvent(event);
@@ -11366,7 +11380,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * continuation. Both then wait for the continuation's end and report its route stop.
 	 */
 	async #resumeIdle(onAdmitted?: () => void, onScheduled?: () => void): Promise<void> {
-		const routeStops = this.#routeStopCount;
+		// The resume's runs start after this point.
+		const firstRun = this.#runCount + 1;
 		const prompt = this.#recovery.prepareResume();
 		if (!prompt) {
 			// A handoff or full compaction can leave only the summary: it carries the
@@ -11394,15 +11409,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onScheduled?.();
 			await this.#waitForPostPromptRecovery();
 		}
-		this.#throwRouteStopSince(routeStops);
+		const stop = this.#routeStopOfRunsFrom(firstRun);
+		if (stop) throw new ModelCooldownError(stop);
 	}
 
 	/**
-	 * Throws the stop a run ended with since the count was `mark` ({@link ModelCooldownError}): no route could
-	 * serve the turn the caller started, which never reached a model. Its input stays in the session.
+	 * The stop that ended run `firstRun` or a later run ({@link #runCount}): no route could serve the turn a caller
+	 * started as run `firstRun`, or a run continuing that turn before the caller returned (a retry), and the turn's
+	 * input stays in the session. A stop an earlier run ended with while the caller awaited is not the caller's.
 	 */
-	#throwRouteStopSince(mark: number): void {
-		if (this.#routeStopCount !== mark && this.#lastRouteStop) throw new ModelCooldownError(this.#lastRouteStop);
+	#routeStopOfRunsFrom(firstRun: number): AgentRouteStop | undefined {
+		return this.#lastRouteStopRun >= firstRun ? this.#lastRouteStop : undefined;
 	}
 
 	/**
@@ -13517,9 +13534,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  are expected) must not assume dispatch happened just because this was awaited. A message
 	 *  whose preparation an abort cancels stays in the transcript without a turn, and one whose
 	 *  preparation a run outlasts goes to that run as an aside; with `callerKeepsMessage` the
-	 *  caller keeps it in both cases instead. */
+	 *  caller keeps it in both cases instead. The stop the dispatched turn ended with goes to
+	 *  `outcome.routeStop`. */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
+		outcome: PromptDispatchOutcome,
 		options?: { acceptTerminalEmptyStop?: boolean; callerKeepsMessage?: boolean },
 	): Promise<boolean> {
 		const inFlightEpoch = this.#beginInFlight();
@@ -13590,6 +13609,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return false;
 			}
+			// `agent.prompt` claims the agent with no await before it, so the next run to start is this turn's.
+			const firstRun = this.#runCount + 1;
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
 			dispatched();
 			// No dispatch-live wake here: an agent-initiated turn has no
@@ -13598,6 +13619,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// would admit them into a run whose output the client drops.
 			await run;
 			await this.#waitForPostPromptRecovery();
+			outcome.routeStop = this.#routeStopOfRunsFrom(firstRun);
 			return true;
 		} finally {
 			dispatched();
@@ -13767,11 +13789,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#admitTurnRequestingAside(userInterruptCount)
 				: undefined;
 		try {
-			const routeStops = this.#routeStopCount;
+			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 			const started = await this.#admitSubmission(() =>
-				this.#sendCustomMessage(message, options, userInterruptCount, admission),
+				this.#sendCustomMessage(message, outcome, options, userInterruptCount, admission),
 			);
-			if (started) this.#throwRouteStopSince(routeStops);
+			// The stop of the turn this send started: another run's stop during this send's awaits is not its result.
+			if (outcome.routeStop) throw new ModelCooldownError(outcome.routeStop);
 			return started;
 		} finally {
 			if (admission) {
@@ -13787,6 +13810,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
+		outcome: PromptDispatchOutcome,
 		options:
 			| {
 					triggerTurn?: boolean;
@@ -13805,7 +13829,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// back while this turn is still in setup. Only a definitive dispatch, or a
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
-		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		if (!release) return this.#dispatchCustomMessage(message, options, outcome, userInterruptCount, admission);
 		try {
 			return await this.#dispatchCustomMessage(message, options, outcome, userInterruptCount, admission);
@@ -13933,7 +13956,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 					return false;
 				}
-				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 				});
 				return outcome.sessionClaimed;
@@ -14023,7 +14046,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const custody = this.#takeRecordCustody();
 			custody.handOff();
 			try {
-				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, {
+				outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome, {
 					acceptTerminalEmptyStop: options.acceptTerminalEmptyStop === true,
 					callerKeepsMessage: true,
 				});
@@ -14059,7 +14082,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queueHiddenNextTurnMessage(normalizedAppMessage, false);
 				return false;
 			}
-			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage);
+			outcome.sessionClaimed = await this.#promptAgentInitiatedMessage(normalizedAppMessage, outcome);
 			return outcome.sessionClaimed;
 		}
 

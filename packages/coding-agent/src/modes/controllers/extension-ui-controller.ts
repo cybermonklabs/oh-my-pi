@@ -1763,6 +1763,7 @@ export class ExtensionUiController {
 		const wasStreaming = this.ctx.session.isStreaming;
 		const messageCountBefore = this.ctx.session.messages.length;
 		const normalized = normalizeCustomMessagePayload(message);
+		const held = this.ctx.session.extensionRunner?.sends?.holding === true;
 		const task = this.#dispatchExtensionSend(() => this.ctx.session.sendCustomMessage(normalized, options));
 		task
 			.then(() => {
@@ -1775,8 +1776,9 @@ export class ExtensionUiController {
 			.catch((err: unknown) => {
 				this.ctx.showError(`Extension sendMessage failed: ${err instanceof Error ? err.message : String(err)}`);
 			});
-		// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`).
-		return task.then(() => {});
+		// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send held
+		// until the startup or reload handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+		return held ? Promise.resolve() : task.then(() => {});
 	};
 
 	/** Every `sendUserMessage` form prompts or queues a user turn (see `AgentSession.sendUserMessage`). */
