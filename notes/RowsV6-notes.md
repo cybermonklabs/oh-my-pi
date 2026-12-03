@@ -112,3 +112,4 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
 - head-19 at 6b614b21 (v6 head): rowsv6-head-19 72 pass 0 fail; check:types 23 errors, all in TestsV6's existing test files.
 - head-20 at a2045e0f (v6 head): rowsv6-head-20 72 pass 0 fail; check:types the same 23 errors, all in TestsV6's existing test files.
 - Ownership change: Router2309.IntegratorV6 owns source and legion/LINUX-2309-v6; send source asks and green SHAs there (not SrcV6).
+- head-21 at fa33e5bd (IntegratorV6 head): rowsv6-head-21 72 pass 0 fail; check:types 24 (23 TestsV6 as before + turn-recovery-replay-unsafe.test.ts:116 setModelWithProviderSessionReset). Row files unchanged since a2045e0f; final controls stand. Sent to IntegratorV6.

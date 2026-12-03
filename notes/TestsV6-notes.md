@@ -133,3 +133,13 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
 - diag-adv: main session's level returns to high after a prompt following setThinkingLevel(medium) -> bug 47 sent to IntegratorV6 (advisor :auto follows it correctly).
 - diag-ow3: at 2b6aec7c the threshold compaction's side route waits on the primary's 200 ms cooldown under a frozen Date.now -> d4857aa4 clock with offset.
 - Jobs h17-{a,b,c} at d4857aa4 (v6 2b6aec7c + all my fixes).
+- STATE 14:50Z: branch head d4857aa4 pushed (clean tree). Running Jobs testsv6-h17-{a,b,c} at d4857aa4 (logs h17-*.out here). Pending source (IntegratorV6): 46/47 (advisor/main level), 41 (infra-6974 snapshot), aside Esc isTerminal. Test-side all addressed; verify with h17. When h17 shows only source-owned failures: send IntegratorV6 the SHA.
+- h17-a at d4857aa4: 798/3 (over-window still times out -> diag testsv6-diag-ow4 at diag branch; aside Esc + auto-thinking = IntegratorV6).
+- merged v6 fa33e5bd (Esc fixed); advisor test on haiku (47 test-side). Head 4bb45d1569.
+- h17-b at d4857aa4: 1012/2/7 (only 41 infra-6974, IntegratorV6). h17-c: 3610/0/14, check:types clean.
+- 4bb45d15 = merge fa33e5bd + advisor on haiku. Jobs: h18-a at 4bb45d15; diag-ow5 (source logs in chooseSideRoute + compaction loop) on diag branch.
+- h18-a at 4bb45d15: 800/1 (only over-window).
+- merged v6 03a0536d00 -> head 03a0536d00; diag-ow6 (rescue tier logs) running.
+- a60250c640: result-summary self-closed regex, snapcompact-budget requested model (IntegratorV6 full-list items 1,2).
+- diag-ow6: threshold compaction (chain's smallest window) calls compact() directly with real streaming -> hang. 09a3c7c939: compact spy.
+- h19-c at 03a0536d: 3610/0/14, types clean. h19-x (result-summary, snapcompact-budget, trigger-room) at a60250c6: 48/0.
