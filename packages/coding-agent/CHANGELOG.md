@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Rust RPC SDK: `SessionTree::tree` is now a `DeepJson<Vec<Map<String, Value>>>`, which derefs to the list of roots and drops a tree of any depth without overflowing the stack, and a list taken out with `into_inner()` is dropped with `drop_deep` ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Sessions holding tool calls or entries nested tens of thousands of levels deep no longer fail with `Maximum call stack size exceeded`, the Python, Go and Rust RPC SDKs read a `get_tree` answer of any depth, and a Go SDK call whose response does not decode fails at once instead of at its timeout ([#20919](https://github.com/can1357/oh-my-pi/pull/20919) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
