@@ -1838,7 +1838,15 @@ export function resolveSessionModelSelector(
 ): RestoredSessionModel | undefined {
 	const parsed = parseSessionModelSelector(modelRegistry, selector);
 	if (!parsed) return undefined;
-	const model = modelRegistry.find(parsed.provider, parsed.id);
+	let model = modelRegistry.find(parsed.provider, parsed.id);
+	if (!model) {
+		// A saved aggregator model keeps its `@upstream` route (`openrouter/z-ai/glm-4.7@cerebras`).
+		const routing = splitUpstreamRouting(`${parsed.provider}/${parsed.id}`);
+		const base = routing
+			? modelRegistry.find(parsed.provider, routing.base.slice(parsed.provider.length + 1))
+			: undefined;
+		if (routing && base && supportsUpstreamRouting(base)) model = applyUpstreamRouting(base, routing.upstream);
+	}
 	if (!model || (options?.requireAuth !== false && !modelRegistry.hasConfiguredAuth(model))) return undefined;
 	return { model, thinkingLevel: parsed.thinkingLevel };
 }
