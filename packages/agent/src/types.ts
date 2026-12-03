@@ -397,8 +397,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 		acceptedReplacements?: InputMessageReplacements,
 	) => InputMessageReplacements | undefined;
 
-	/** Original input records committed to the event stream, including any replaced companions. */
-	onInputMessagesEmitted?: (messages: readonly AgentMessage[], replacements?: InputMessageReplacements) => void;
+	/** Original input records committed to the event stream. `forProvider` distinguishes a request from record-only input. */
+	onInputMessagesEmitted?: (
+		messages: readonly AgentMessage[],
+		replacements?: InputMessageReplacements,
+		forProvider?: boolean,
+	) => void;
 
 	/** Commit pending effort after input recording, using the messages this request will carry. */
 	commitInputThinking?: (messages: readonly Message[], model: Model) => PreparedInputThinking | undefined;
@@ -534,8 +538,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Runs after pending messages are folded in and before provider conversion.
 	 * Mutate the agent context here; use `beforeModelCall` to inspect the
 	 * provider-bound context.
+	 * The third argument says whether that call owes its existence only to withdrawable input.
 	 */
-	syncContextBeforeModelCall?: (context: AgentContext, signal?: AbortSignal) => void | Promise<void>;
+	syncContextBeforeModelCall?: (
+		context: AgentContext,
+		signal: AbortSignal | undefined,
+		dependsOnWithdrawableInput: boolean,
+	) => void | Promise<void>;
 
 	/** Staged preparations from this run, in the order their original inputs enter the request. */
 	getInputPreparations?: (inputs: readonly AgentMessage[]) => readonly AgentInputPreparation[] | undefined;

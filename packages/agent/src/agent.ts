@@ -637,7 +637,13 @@ export class Agent {
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
-	#beforeModelCallHooks = new Set<(signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void>();
+	#beforeModelCallHooks = new Set<
+		(
+			signal: AbortSignal | undefined,
+			context: AgentContext,
+			dependsOnWithdrawableInput: boolean,
+		) => Promise<void> | void
+	>();
 
 	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
 	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
@@ -1371,15 +1377,27 @@ export class Agent {
 	/** Register an independently removable hook that runs immediately before each model call, with the
 	 *  loop's live context (mutating `context.messages` changes what this and later calls send). */
 	addBeforeModelCallHook(
-		hook: (signal: AbortSignal | undefined, context: AgentContext) => Promise<void> | void,
+		hook: (
+			signal: AbortSignal | undefined,
+			context: AgentContext,
+			dependsOnWithdrawableInput: boolean,
+		) => Promise<void> | void,
 	): () => void {
-		const registration = (signal: AbortSignal | undefined, context: AgentContext) => hook(signal, context);
+		const registration: Parameters<Agent["addBeforeModelCallHook"]>[0] = (
+			signal,
+			context,
+			dependsOnWithdrawableInput,
+		) => hook(signal, context, dependsOnWithdrawableInput);
 		this.#beforeModelCallHooks.add(registration);
 		return () => this.#beforeModelCallHooks.delete(registration);
 	}
 
-	async #runBeforeModelCallHooks(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
-		for (const hook of this.#beforeModelCallHooks) await hook(signal, context);
+	async #runBeforeModelCallHooks(
+		signal: AbortSignal | undefined,
+		context: AgentContext,
+		dependsOnWithdrawableInput: boolean,
+	): Promise<void> {
+		for (const hook of this.#beforeModelCallHooks) await hook(signal, context, dependsOnWithdrawableInput);
 	}
 
 	async #runBeforeQueuedMessageDequeueHooks(signal?: AbortSignal): Promise<void> {
@@ -2134,6 +2152,19 @@ export class Agent {
 		return messages;
 	}
 
+	/** Whether an input already taken from a queue still awaits transcript acceptance. */
+	hasUndeliveredQueuedMessages(): boolean {
+		for (const { message } of this.#liveSteered) {
+			if (!this.hasEmittedRunInput(message)) return true;
+		}
+		for (const { messages, next } of this.#queuedMessageDeliveries) {
+			for (let i = next; i < messages.length; i++) {
+				if (!this.hasEmittedRunInput(messages[i])) return true;
+			}
+		}
+		return false;
+	}
+
 	/** Read-only batch views for a synchronous scan. Check each record against the emission boundary. */
 	peekUndeliveredQueuedBatches(): UndeliveredQueuedBatch[] {
 		const batches: UndeliveredQueuedBatch[] = [];
@@ -2701,8 +2732,8 @@ export class Agent {
 							...this.#captureModelCallTools(model, context, inBandTools),
 						})
 				: undefined,
-			syncContextBeforeModelCall: async (context, signal) => {
-				await this.#runBeforeModelCallHooks(signal, context);
+			syncContextBeforeModelCall: async (context, signal, dependsOnWithdrawableInput) => {
+				await this.#runBeforeModelCallHooks(signal, context, dependsOnWithdrawableInput);
 				if (this.#listeners.size > 0) {
 					await Bun.sleep(0);
 				}
@@ -2792,7 +2823,7 @@ export class Agent {
 				this.#withdrawnMessages.get(loopAbortController)?.has(message) === true ||
 				this.#isUndeliveredQueuedMessage(message),
 			hasPendingDrainedAside: this.hasPendingDrainedAside,
-			onInputMessagesEmitted: (messages, replacements) => {
+			onInputMessagesEmitted: (messages, replacements, forProvider) => {
 				if (this.#abortController !== loopAbortController) return;
 				const withdrawn = this.#withdrawnMessages.get(loopAbortController);
 				const emitted = withdrawn ? messages.filter(message => !withdrawn.has(message)) : messages;
@@ -2816,7 +2847,7 @@ export class Agent {
 						}
 					}
 				}
-				this.onInputMessagesEmitted?.(emitted, replacements);
+				this.onInputMessagesEmitted?.(emitted, replacements, forProvider);
 				if (omitted && this.#omitQueuedDeliveries(omitted)) this.#emitQueueChanged();
 			},
 			hasSteeringMessages: () =>

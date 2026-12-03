@@ -526,6 +526,7 @@ export interface SessionMaintenanceHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		hasQueuedInput?: () => boolean;
 		onSkip?: (
 			reason:
 				| "aborted"
@@ -5755,7 +5756,7 @@ export class SessionMaintenance {
 							source: "frame-rescue-queued-message",
 							delayMs: 100,
 							generation,
-							shouldContinue: () => this.#host.hasDrainableQueuedMessages(),
+							hasQueuedInput: () => this.#host.hasDrainableQueuedMessages(),
 						});
 						continuationScheduled = true;
 					}

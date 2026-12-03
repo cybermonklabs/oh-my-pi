@@ -286,6 +286,8 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	 * goes out with it.
 	 */
 	joinsHeldChange?: boolean;
+	/** A tentative model rebuild must not take in an unrelated pending settings change. */
+	preserveHeldSettings?: boolean;
 }
 
 /**
@@ -2677,13 +2679,13 @@ export class SessionTools {
 	 */
 	async syncAfterModelChange(
 		previousEditMode: EditModeSetting,
-		options?: { retryFallback?: boolean; isCurrent?: () => boolean },
+		options?: { retryFallback?: boolean; isCurrent?: () => boolean; preserveHeldSettings?: boolean },
 	): Promise<void> {
 		const currentEditMode = this.resolveActiveEditMode();
 		if (options?.retryFallback) {
 			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
 			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) {
-				await this.refreshBaseSystemPrompt(options.isCurrent);
+				await this.refreshBaseSystemPrompt(options.isCurrent, options);
 			}
 			return;
 		}
@@ -5800,18 +5802,7 @@ export class SessionTools {
 		return this.runToolRegistryMutation(async () => {
 			if (isCurrent?.() === false) return true;
 			const active = this.getEnabledToolNames();
-			if (!enabled) {
-				if (active.includes("think")) {
-					await this.#applyToolSet(
-						active.filter(name => name !== "think"),
-						false,
-						undefined,
-						isCurrent,
-					);
-				}
-				return true;
-			}
-			if (!this.#toolRegistry.has("think")) {
+			if (enabled && !this.#toolRegistry.has("think")) {
 				const tool = await this.#createThinkTool?.();
 				if (isCurrent?.() === false) return true;
 				if (tool?.name !== "think") return false;
@@ -5819,8 +5810,13 @@ export class SessionTools {
 				this.#toolRegistry.set(wrapped.name, wrapped);
 				this.#builtInToolNames.add(wrapped.name);
 			}
-			if (!active.includes("think")) {
-				await this.#applyToolSet([...active, "think"], false, undefined, isCurrent);
+			if (enabled !== active.includes("think")) {
+				await this.#applyToolSet(
+					enabled ? [...active, "think"] : active.filter(name => name !== "think"),
+					false,
+					undefined,
+					isCurrent,
+				);
 			}
 			return true;
 		});
@@ -5926,9 +5922,18 @@ export class SessionTools {
 				return;
 			}
 			const base = this.#baseSystemPrompt;
-			let prepared = await this.#prepareBaseSystemPrompt(commitIf, { keepsToldSections: true });
+			const preserveHeldSettings = options?.preserveHeldSettings;
+			let prepared = await this.#prepareBaseSystemPrompt(commitIf, {
+				keepsToldSections: true,
+				preserveHeldSettings,
+			});
 			if (commitIf?.() === false) return;
-			if (this.#heldSettingsRebuild && prepared && !sameItems(prepared.systemPrompt, base)) {
+			if (
+				!preserveHeldSettings &&
+				this.#heldSettingsRebuild &&
+				prepared &&
+				!sameItems(prepared.systemPrompt, base)
+			) {
 				await this.#absorbHeldSettingsRebuild(commitIf);
 				prepared = await this.#prepareBaseSystemPrompt(commitIf);
 			}
@@ -6835,7 +6840,10 @@ export class SessionTools {
 	 */
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
-		{ keepsToldSections = false }: { keepsToldSections?: boolean } = {},
+		{
+			keepsToldSections = false,
+			preserveHeldSettings = false,
+		}: { keepsToldSections?: boolean; preserveHeldSettings?: boolean } = {},
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
@@ -6843,9 +6851,13 @@ export class SessionTools {
 		const activeToolNames = this.getActiveToolNames();
 		this.#setActiveToolNames?.(activeToolNames);
 		const previousBaseSystemPrompt = this.#baseSystemPrompt;
+		// A kept transcript prompt and its hold share the identity of the base.
+		// Leave both in place until the model selection is accepted.
+		if (preserveHeldSettings && this.#keptRestoredPrompt()) return;
+		const held = preserveHeldSettings ? this.#heldSettingsRebuild : undefined;
 		const heldRoster =
 			this.#promptRosterHeld && this.#implicitRebuildBinding() !== "free" ? this.#basePromptRoster : undefined;
-		if (heldRoster) {
+		if (heldRoster && !held) {
 			const kept = await this.#prepareHeldRosterPrompt(heldRoster, rebuildSystemPrompt, isCurrent);
 			if (kept) return kept;
 		}
@@ -6857,9 +6869,11 @@ export class SessionTools {
 		// scope frame (not a rollback write) guarantees no clobbering of a newer
 		// winner. Under a held settings rebuild the render lists what that rebuild
 		// lists, so it is the build that rebuild commits ({@link #basePromptListed}).
-		const listed = this.#basePromptListed();
+		const listed: ListedPromptRoster = held
+			? (this.#basePromptRoster ?? { toolNames: activeToolNames, tools: this.#toolRegistry, xdev: this.#xdev })
+			: this.#basePromptListed();
 		const candidate = this.#derivePromptSurface(listed.skills);
-		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate);
+		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
 		// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 		// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
 		// process's state, as its own build's would, but for `eval`'s tool names while the base is the kept restored
@@ -6907,8 +6921,13 @@ export class SessionTools {
 				// snapshot, so only carry the prompt forward.
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
 				this.#baseSystemPrompt = this.#committedBase(built.systemPrompt, built.settingsRead);
-				this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
-				this.#promptUnreadChanges = NO_SETTINGS;
+				if (held && standIn?.base === previousBaseSystemPrompt) {
+					this.#baseStandIn = { ...standIn, base: this.#baseSystemPrompt };
+				}
+				if (!held) {
+					this.#promptSettingsRead = built.settingsRead ?? NO_SETTINGS;
+					this.#promptUnreadChanges = NO_SETTINGS;
+				}
 				this.#promptSurface = this.#committedSurface(candidate);
 				this.#host.clearMemoryPromotionSnapshot();
 				if (!sameItems(previousBaseSystemPrompt, this.#baseSystemPrompt)) {
@@ -6919,7 +6938,7 @@ export class SessionTools {
 				this.#promptModelKey = this.#currentPromptModelKey();
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				this.#lastAppliedToolSignature = signature;
-				this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames);
+				if (!held) this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames);
 				return true;
 			},
 		};

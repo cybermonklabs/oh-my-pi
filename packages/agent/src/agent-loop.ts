@@ -1533,8 +1533,9 @@ async function runLoopBody(
 	const emitInputs = (
 		messages: AgentMessage[],
 		replacements = config.prepareInputMessages?.(messages) ?? null,
+		forProvider?: boolean,
 	): void => {
-		if (messages.length > 0) config.onInputMessagesEmitted?.(messages, replacements ?? undefined);
+		if (messages.length > 0) config.onInputMessagesEmitted?.(messages, replacements ?? undefined, forProvider);
 		if (replacements) {
 			replaceInputMessages(currentContext.messages, replacements);
 			replaceInputMessages(newMessages, replacements);
@@ -1743,6 +1744,15 @@ async function runLoopBody(
 							// Ownership survives a retry of the same preparation, unlike its input position.
 							isQueueOwnedInput(message),
 					);
+				const dependsOnWithdrawableInput =
+					hasWithdrawableInput &&
+					!turnMessages.some(
+						(message, index) =>
+							index < inputCount &&
+							message.role === "user" &&
+							message.tag === undefined &&
+							isQueueOwnedInput(message),
+					);
 				const replay = liveReplay;
 				liveReplay = undefined;
 				let replacements: InputMessageReplacements | null | undefined;
@@ -1764,7 +1774,7 @@ async function runLoopBody(
 
 				let preparedProviderCall: PreparedProviderCall;
 				let gateResult: AgentPreModelCallResult;
-				const emitTurnInputs = () => {
+				const emitTurnInputs = (forProvider?: boolean) => {
 					emitInputs(
 						recordedInput(
 							signal?.aborted
@@ -1772,6 +1782,7 @@ async function runLoopBody(
 								: turnMessages,
 						),
 						replacements === undefined ? prepareTurnInputs(turnMessages, replay) : replacements,
+						forProvider,
 					);
 				};
 				const recordTurnInputs = async () => {
@@ -1788,7 +1799,12 @@ async function runLoopBody(
 				};
 				try {
 					if (config.syncContextBeforeModelCall) {
-						await config.syncContextBeforeModelCall(currentContext, signal);
+						const owesIndependentCall = modelCallOwed && (!lastMessage || !isQueueOwnedInput(lastMessage));
+						await config.syncContextBeforeModelCall(
+							currentContext,
+							signal,
+							!owesIndependentCall && dependsOnWithdrawableInput,
+						);
 					}
 					const preparations = config.getInputPreparations?.(turnMessages);
 					if (!preparations?.length && !hasPendingAside) {
@@ -1976,17 +1992,8 @@ async function runLoopBody(
 				// the event for a turn the run owes independently.
 				if (!turnOpen && modelCallOwed) {
 					openTurn();
-				} else if (!turnOpen && !staged) {
-					const dependsOnWithdrawableInput =
-						hasWithdrawableInput &&
-						!turnMessages.some(
-							(message, index) =>
-								index < inputCount &&
-								message.role === "user" &&
-								message.tag === undefined &&
-								isQueueOwnedInput(message),
-						);
-					if (!dependsOnWithdrawableInput) openTurn();
+				} else if (!turnOpen && !staged && !dependsOnWithdrawableInput) {
+					openTurn();
 				}
 				let recovered: HarmonyRecoveredToolCall | undefined;
 				let message: AssistantMessage;
@@ -2032,7 +2039,7 @@ async function runLoopBody(
 								if (tools) config.sentToolDefinitions?.record(tools);
 							}
 							openTurn();
-							emitTurnInputs();
+							emitTurnInputs(true);
 							inputsEmitted = true;
 							rebuiltStaleInputs = undefined;
 							staged?.delivery?.commit();

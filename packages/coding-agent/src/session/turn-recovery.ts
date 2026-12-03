@@ -382,7 +382,8 @@ type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "hand
 
 type QueuedUsageFallbackSelection = (
 	model: Model,
-	commit: (preserveThinking: boolean) => Promise<void>,
+	level: ConfiguredThinkingLevel | undefined,
+	commit: (applyThinking: () => void) => Promise<void>,
 ) => Promise<boolean>;
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -3141,11 +3142,11 @@ export class TurnRecovery {
 		// model-dependent prompt policy would otherwise stay pinned to the
 		// chain-head model after an auto-fallback (issue #11983).
 		const previousEditMode = this.#host.resolveActiveEditMode();
-		const commit = (preserveThinking: boolean) => {
+		const commit = (applyThinking: () => void) => {
 			this.#usageLimitFailedCredentialIds.clear();
 			this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
 			this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
-			if (!preserveThinking) this.#host.setThinkingLevel(nextThinkingLevel);
+			applyThinking();
 			if (!this.#activeRetryFallback) {
 				this.#activeRetryFallback = {
 					role,
@@ -3171,10 +3172,10 @@ export class TurnRecovery {
 		if (options?.selectQueuedFallback) {
 			// The live selection is provisional until the queue hands off input
 			// or another model call adopts it.
-			return options.selectQueuedFallback(candidate, preserveThinking => {
+			return options.selectQueuedFallback(candidate, nextThinkingLevel, applyThinking => {
 				this.#markFallbackRouted();
 				if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
-				commit(preserveThinking);
+				commit(applyThinking);
 				return emitApplied();
 			});
 		}
@@ -3192,7 +3193,7 @@ export class TurnRecovery {
 			}
 			return false;
 		}
-		commit(false);
+		commit(() => this.#host.setThinkingLevel(nextThinkingLevel));
 		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
 		await emitApplied();
 		return true;

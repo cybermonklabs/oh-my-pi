@@ -619,9 +619,14 @@ export class ModelControls {
 	 * auto writes its provisional level plus `configured: "auto"` immediately,
 	 * giving external readers an authoritative selection receipt before the next
 	 * user turn. Later classifications persist only changed concrete resolutions.
+	 * A fallback adopted at input acceptance preserves the input's staged selection.
 	 */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
-		this.#thinkingSelection++;
+	setThinkingLevel(
+		level: ConfiguredThinkingLevel | undefined,
+		persist: boolean = false,
+		{ preservesInputSelection = false }: { preservesInputSelection?: boolean } = {},
+	): void {
+		if (!preservesInputSelection) this.#thinkingSelection++;
 		if (level === AUTO_THINKING) {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,
