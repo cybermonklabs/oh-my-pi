@@ -2537,12 +2537,14 @@ describe("AgentSession retry delay cap", () => {
 		await session.waitForIdle();
 
 		// One request: no sibling account (transport or turn), no same-route retry, and the only
-		// fallback is another OpenAI route.
+		// fallback is another OpenAI route, which the refusal's hold cools too: the turn ends with the
+		// retryable cooldown stop, which names the refusal.
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 		expect(requestedKeys).toHaveLength(1);
 		expect(fallbackEvents).toEqual([]);
 		expect(session.isRetrying).toBe(false);
-		expect(lastAssistant(session).errorMessage).toContain("code=cyber_policy");
+		expect(session.lastRouteStop).toMatchObject({ code: "model_cooldown", retryable: true });
+		expect(session.lastRouteStop?.reason).toContain("cyber_policy");
 	});
 
 	it.each([false, true])(
@@ -2923,7 +2925,7 @@ describe("AgentSession retry delay cap", () => {
 			expect(run.advisorRequests[0]).toStartWith("anthropic/");
 		});
 
-		it("holds an OpenAI advisor's batch when no other family is reachable", async () => {
+		it("sends nothing from an OpenAI advisor while the hold runs and no other family is reachable, a person's next prompt included", async () => {
 			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!sonnet) throw new Error("Expected bundled test models to exist");
 			// A refusal elsewhere in the session tree (a subagent's, say) during the primary's first turn.
@@ -2944,11 +2946,10 @@ describe("AgentSession retry delay cap", () => {
 			expect(run.mainRequests).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 			expect(run.advisorRequests).toEqual([]);
 
-			// A person's next prompt ends the closure, and the held batch goes out.
+			// A person's next prompt does not end the hold: the advisor still sends nothing.
 			await session?.prompt("Carry on", { origin: "outside" });
-			await run.answered;
 			await session?.waitForIdle();
-			expect(run.advisorRequests[0]).toBe(advisorSelector);
+			expect(run.advisorRequests).toEqual([]);
 		});
 
 		it("still reviews on a Claude advisor after the primary's refusal, as before", async () => {

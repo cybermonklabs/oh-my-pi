@@ -163,7 +163,7 @@ it("fails the spawn on the declared model's key when its own chain is empty, wit
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true);
 
 	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain("No API key for provider: mistral");
+	expect(result.error).toContain("No API key found for mistral");
 	expect(parentCalls).toBe(0);
 }, 30_000);
 
@@ -172,7 +172,7 @@ it("fails the spawn on the declared model's key under an empty own chain when th
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true, "keyless");
 
 	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain("No API key for provider: mistral");
+	expect(result.error).toContain("No API key found for mistral");
 	expect(parentCalls).toBe(0);
 }, 30_000);
 
@@ -188,7 +188,7 @@ it("fails the spawn on the declared model's key under an empty own chain when no
 	const { result, parentCalls } = await spawnWithoutCredentials({ [DECLARED]: [] }, true, "absent");
 
 	expect(result.exitCode).not.toBe(0);
-	expect(result.error).toContain("No API key for provider: mistral");
+	expect(result.error).toContain("No API key found for mistral");
 	expect(parentCalls).toBe(0);
 }, 30_000);
 

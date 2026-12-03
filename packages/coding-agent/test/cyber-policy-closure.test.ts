@@ -98,7 +98,6 @@ describe("which session trees a refusal holds", () => {
 			"installCyberPolicyGuard(other);",
 			"await runInModelCallScope(mine, () => guardModelRequest(model, refused)).catch(() => {});",
 			"const inside = { mine: mine.active, other: other.active };",
-			"mine.end();",
 			"await guardModelRequest(model, refused).catch(() => {});",
 			"const outside = { mine: mine.active, other: other.active };",
 			'const next = await guardModelRequest(model, async () => "sent").catch(error =>',
