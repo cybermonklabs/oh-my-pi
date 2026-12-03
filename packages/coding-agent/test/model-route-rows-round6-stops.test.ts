@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
+import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as telemetryExport from "@oh-my-pi/pi-coding-agent/telemetry-export";
@@ -141,11 +142,19 @@ describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588)
 			expect(live.queuedMessageCount).toBe(0);
 		});
 
-		it("a triggerTurn aside that arrives while a prompt's run chooses a route and is blocked: the prompt's RPC result reports the stop, and the aside reaches a request after the deadline", async () => {
+		it("a triggerTurn aside that arrives while a prompt's run chooses a route and is blocked: the run's end is terminal and the RPC session settles, and the aside reaches a request after the deadline", async () => {
 			const ASIDE = "An aside sent while the run chose its route";
 			const cooldownEnd = Date.now() + HOUR_MS;
 			rows.registry.suppressSelector(SOL_ROUTE, cooldownEnd);
 			const { live, requests } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer: () => OK });
+			// What an RPC client waits on: whether each `agent_end` is terminal, and `session_settled`.
+			const terminalEnds: boolean[] = [];
+			const settledFrames: string[] = [];
+			const settleWatcher = new RpcSessionSettleWatcher(live, frame => settledFrames.push(frame.type));
+			live.subscribe(event => {
+				settleWatcher.observe(event);
+				if (event.type === "agent_end") terminalEnds.push(event.isTerminal !== false);
+			});
 			// While the run reads Opus's key, an extension's triggerTurn aside arrives; Opus then has no key, so
 			// the run is blocked on Sol's cooldown.
 			let asideQueued = false;
@@ -164,6 +173,7 @@ describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588)
 
 			const prompted = await settle(rpcPrompt(live, "Every route cools"));
 			await live.waitForIdle();
+			const settled = await eventually(() => settledFrames.length > 0);
 
 			expect(asideQueued).toBe(true);
 			expect(routesOf(requests)).toEqual([]);
@@ -172,6 +182,9 @@ describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588)
 			expect(prompted.value?.error?.code).toBe("model_cooldown");
 			expect(prompted.value?.error?.route).toBe(SOL_ROUTE);
 			expect(prompted.value?.error?.retryAtMs).toBe(cooldownEnd);
+			// The run promised no resume it does not run: its last end is terminal, and the session settles.
+			expect(terminalEnds.at(-1)).toBe(true);
+			expect(settled).toBe(true);
 			expect(live.isStreaming).toBe(false);
 
 			clockAt(cooldownEnd + 1_000);
