@@ -50,10 +50,12 @@ interface OpenPrompt {
  * session later (see {@link RpcSessionSettleWatcher}), which `sessionSettled`
  * on the frame reports.
  *
- * A prompt dispatched as a fresh turn owns the first run that starts after it
- * was accepted, so a late `agent_end` from an earlier run never settles it. A
- * prompt queued into a live run (steer/follow-up) resolves while that run
- * streams and reports at the first yield after its message left the queue.
+ * A prompt dispatched as a fresh turn owns the first run that starts after it was
+ * accepted, so a late `agent_end` from an earlier run never settles it, and once
+ * its own run takes the agent ({@link claimed}) it owns that run, not a run that
+ * took the agent first while the prompt waited. A prompt queued into a live run
+ * (steer/follow-up) resolves while that run streams and reports at the first
+ * yield after its message left the queue.
  */
 export class RpcPromptResults {
 	#agentStarts = 0;
@@ -131,6 +133,19 @@ export class RpcPromptResults {
 		if (!this.#open.has(ticket)) return;
 		this.#report(ticket, true, refusal === undefined ? { status: "aborted" } : costCapOutcome(refusal));
 		this.#settledWithoutRun?.();
+	}
+
+	/**
+	 * The prompt's own run took the agent (see `PromptOptions.onPromptClaimed`). An outcome cached before this came from
+	 * a run that started after acceptance but took the agent first, such as a run the agent started by itself that the
+	 * prompt waited out: it is not this prompt's, so it is dropped and the next yield reports instead. The claiming
+	 * run's `agent_start` can reach {@link observe} before or after this call; its `agent_end` comes only after it,
+	 * because the session holds an `agent_end` back while a prompt's turn setup is in flight, and the claim is made
+	 * there.
+	 */
+	claimed(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (open) open.ownOutcome = undefined;
 	}
 
 	/** The prompt was handled locally without an agent turn. */
@@ -356,20 +371,23 @@ export function reportPromptResult(input: {
  * Start a prompt under extension-message tracking and report its `prompt_result`.
  *
  * `startPrompt` receives an admission callback to forward as
- * `PromptOptions.onPromptAdmitted`. The returned promise resolves once the
+ * `PromptOptions.onPromptAdmitted`, and a claim callback to forward as
+ * `PromptOptions.onPromptClaimed`. The returned promise resolves once the
  * prompt is admitted, or once it settles without ever being admitted; it never
  * rejects, since drops and failures already report their `prompt_result`.
  * Await it to acknowledge the command only after admission.
  */
 export function watchAndReportPromptResult(input: {
 	ticket: RpcPromptTicket;
-	startPrompt: (onPromptAdmitted: () => void) => Promise<boolean>;
+	startPrompt: (onPromptAdmitted: () => void, onPromptClaimed: () => void) => Promise<boolean>;
 	results: RpcPromptResults;
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 }): Promise<void> {
 	const admitted = Promise.withResolvers<void>();
-	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() => input.startPrompt(admitted.resolve));
+	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() =>
+		input.startPrompt(admitted.resolve, () => input.results.claimed(input.ticket)),
+	);
 	reportPromptResult({
 		ticket: input.ticket,
 		prompt: trackedPrompt.prompt,

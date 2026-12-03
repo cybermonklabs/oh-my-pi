@@ -255,6 +255,31 @@ export class PromptIdleWaitTimeoutError extends Error {
 	}
 }
 
+/**
+ * What is left of the 30 s a prompt may wait in all for other runs to release the Agent. The busy retry at its claim
+ * ({@link TurnRecovery.promptAgentWithIdleRetry}) draws on it, and so does each wait a client prompt adds for a run the
+ * agent started after the prompt's first wait for such runs; a wait at a branch barrier does not. Once it is spent, a
+ * wait that would start fails with {@link PromptIdleWaitTimeoutError}.
+ */
+export class PromptIdleWaitBudget {
+	#remainingMs = 30_000;
+
+	/** Whether the waits drawn on it have used up the 30 s. */
+	get spent(): boolean {
+		return this.#remainingMs <= 0;
+	}
+
+	/** The deadline of a busy retry that starts now with what is left. */
+	deadline(): number {
+		return Date.now() + this.#remainingMs;
+	}
+
+	/** Draws the time of a wait that started at `startedAt` and has just returned. */
+	draw(startedAt: number): void {
+		this.#remainingMs -= Date.now() - startedAt;
+	}
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -270,8 +295,8 @@ type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "hand
  * asks `check` again after it.
  */
 export interface AgentClaimGate {
-	/** `"claim"` lets the claim go ahead now, `"wait"` waits first, and `"drop"` ends it with the Agent unclaimed. */
-	check(): "claim" | "wait" | "drop";
+	/** Distinguishes branch waits from waits for the Agent's current autonomous run. */
+	check(): "claim" | "wait" | "wait-for-agent-run" | "drop";
 	wait(): Promise<void>;
 }
 
@@ -896,7 +921,9 @@ export class TurnRecovery {
 
 	/** Prompts after transient overlap with a prior agent run. `gate` is asked before every attempt,
 	 *  busy retries included; resolves false when it dropped the claim, so the Agent was never claimed.
-	 *  Time spent in the gate's waits does not count against the busy-retry limit.
+	 *  The busy retry and the gate's waits for an agent-started run draw on `budget` (a fresh 30 s when the caller
+	 *  passes none); barrier waits do not. A spent budget fails the next such wait with
+	 *  {@link PromptIdleWaitTimeoutError}, checked between waits, never by cutting one short.
 	 *  `onClaimed` fires synchronously right after a successful `agent.prompt` claim (before the run
 	 *  is awaited), letting the caller mark the exact moment its own run went live. */
 	promptAgentWithIdleRetry(
@@ -904,8 +931,9 @@ export class TurnRecovery {
 		options?: { toolChoice?: ToolChoice },
 		gate?: AgentClaimGate,
 		onClaimed?: () => void,
+		budget?: PromptIdleWaitBudget,
 	): Promise<boolean> {
-		return this.#promptAgentWithIdleRetry(messages, options, gate, onClaimed);
+		return this.#promptAgentWithIdleRetry(messages, options, gate, onClaimed, budget);
 	}
 
 	/** Parses provider retry and rate-limit reset hints into a delay. */
@@ -3427,17 +3455,23 @@ export class TurnRecovery {
 		options?: { toolChoice?: ToolChoice },
 		gate?: AgentClaimGate,
 		onClaimed?: () => void,
+		budget = new PromptIdleWaitBudget(),
 	): Promise<boolean> {
-		let deadline = Date.now() + 30_000;
+		let deadline = budget.deadline();
 		for (;;) {
 			// No await between the gate's last answer and the claim below. With nothing to wait for, the gate
 			// answers at once, so the attempt runs as it does without one.
 			if (gate) {
 				let state = gate.check();
-				while (state === "wait") {
-					const waitStarted = Date.now();
+				while (state === "wait" || state === "wait-for-agent-run") {
+					// A wait for a run the agent started counts against the deadline, checked before it starts as the
+					// busy retry checks it below: past the deadline, the claim ends as that retry's timeout does.
+					if (state === "wait-for-agent-run" && Date.now() >= deadline) {
+						throw new PromptIdleWaitTimeoutError();
+					}
+					const waitStarted = state === "wait" ? Date.now() : undefined;
 					await gate.wait();
-					deadline += Date.now() - waitStarted;
+					if (waitStarted !== undefined) deadline += Date.now() - waitStarted;
 					state = gate.check();
 				}
 				if (state === "drop") return false;

@@ -51,6 +51,8 @@ export interface RpcSkillCommandOptions {
 	onPromptAdmitted?: () => void;
 	/** Reject with `PromptDroppedError` on a drop other than an input withdrawal. */
 	throwOnDrop?: boolean;
+	/** Called when the skill prompt's own run takes the agent; see `PromptOptions.onPromptClaimed`. */
+	onPromptClaimed?: () => void;
 	/** Images sent after the skill prompt text. */
 	images?: ImageContent[];
 	/** Caller correlation id recorded as `tag` on the skill prompt message. */
@@ -71,7 +73,7 @@ export async function runRpcSkillCommand(
 	invocation: RpcSkillInvocation,
 	options: RpcSkillCommandOptions = {},
 ): Promise<boolean> {
-	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin } = options;
+	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, onPromptClaimed, images, tag, origin } = options;
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(
 		{
@@ -86,6 +88,7 @@ export async function runRpcSkillCommand(
 			streamingBehavior,
 			queueChipText: invocation.queueChipText,
 			onPromptAdmitted,
+			onPromptClaimed,
 			origin,
 			throwOnDrop: options.throwOnDrop,
 		},

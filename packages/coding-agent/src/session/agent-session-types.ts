@@ -533,6 +533,13 @@ export interface PromptOptions {
 	 */
 	onPromptDropped?: () => void;
 	/**
+	 * Called synchronously when this prompt's own run takes the agent, right after the claim, so a host that reports
+	 * each prompt's outcome (RPC) reads that run's and not one that ran before it, such as a run the agent started by
+	 * itself that the prompt waited out. Not called for a prompt that lands on a queue or never reaches the agent. The
+	 * claiming run's `agent_start` can reach subscribers after this call.
+	 */
+	onPromptClaimed?: () => void;
+	/**
 	 * Text prompts that must run after this one, in order. The session holds them off the
 	 * queue until this prompt reaches the agent (its run goes live, it lands on a queue, or an
 	 * extension or custom command finishes handling it), then queues them right behind it, so
