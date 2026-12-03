@@ -423,8 +423,15 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 			modelOverride: ["mock/route-a", "mock/route-b"],
 			ids: ["route-a", "route-b"],
 			unusableKeys: ["route-a"],
-			// Model fallback on, with a chain for another model only: A's own chain is empty.
-			settings: { "retry.modelFallback": true, "retry.fallbackChains": { "mock/route-c": ["mock/route-b"] } },
+			// A named model may fall back past its list (`task.namedModelFallback`), and A's model-keyed chain is
+			// configured empty: at 756d44ac preflight finds B but reports A's failed key (model-resolver.ts:1949), the
+			// executor drops B for the startup's deferred resolution (executor.ts:4725-4732, chain fallback on at
+			// subagent-session-options.ts:717), and startup refuses on A's empty chain (sdk.ts:3645-3649).
+			settings: {
+				"task.namedModelFallback": true,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { "mock/route-a": [] },
+			},
 		});
 
 		expect({ exitCode: run.exitCode, error: run.error, requests: run.requests }).toEqual({
@@ -459,8 +466,10 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		let failGemini = false;
 		const { live, requests } = rows.session({
 			model: rows.model("openai", "gpt-4o-mini"),
-			// B's own chain names A bare, as the fallback the finding's batch took from B.
-			chains: { advisor: [`${GEMINI_ROUTE}:low`], [GEMINI_ROUTE]: [SONNET_ROUTE] },
+			// The advisor's chain names B at low effort and A bare: at 756d44ac the walk after B's failure takes the
+			// bare A at the effort it had (session-advisors.ts:2322-2329), and the restore before the next batch
+			// passes A over as the current route (2283-2287), so A stays at low effort.
+			chains: { advisor: [`${GEMINI_ROUTE}:low`, SONNET_ROUTE] },
 			roles: { advisor: `${SONNET_ROUTE}:high` },
 			settings: { "advisor.syncBacklog": "1" },
 			answer: () => OK,
