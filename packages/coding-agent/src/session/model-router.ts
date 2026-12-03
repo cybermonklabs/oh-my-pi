@@ -31,7 +31,8 @@
  * - `blocked`: the soonest cooldown ends past `retry.maxDelayMs`: the run ends with
  *   {@link ModelRouter.stopFor}'s retryable `model_cooldown` stop, which names that route and its end,
  *   and sends nothing;
- * - `none`: no candidate can serve and none is cooling (the run ends with `model_unavailable`);
+ * - `none`: no candidate can serve and none is cooling (no key): the requested model serves, and its own
+ *   key resolution fails the request, so the retry rule decides as for any request without a key;
  * - `aborted`: the run's signal fired.
  * A candidate over the effort cap neither serves nor counts for the wait. Routes compare as strings,
  * `@upstream` included.
@@ -122,7 +123,7 @@ export function describeCooldown(cooling: CoolingRoute, boundMs: number): string
 	return `Every model this turn can use is cooling; the soonest, ${cooling.route}${cause}, cools until ${new Date(cooling.untilMs).toISOString()}, past retry.maxDelayMs (${boundMs}ms), so the turn ends without a request.`;
 }
 
-/** A turn that cannot start ends with this (`code`, `retryable`, the route and its deadline: {@link AgentRouteStop}). */
+/** A turn no route could serve ends with this (`code`, `retryable`, the route and its deadline: {@link AgentRouteStop}). */
 export class ModelCooldownError extends Error {
 	readonly stop: AgentRouteStop;
 	constructor(stop: AgentRouteStop) {
@@ -306,22 +307,14 @@ export class ModelRouter {
 		return this.#waitOrBlock(soonest);
 	}
 
-	/** The stop a run that cannot go ends with, for a `blocked` or `none` answer. */
-	stopFor(answer: { kind: "blocked"; cooling: CoolingRoute } | { kind: "none" }, requested?: Model): AgentRouteStop {
-		if (answer.kind === "blocked") {
-			return {
-				code: "model_cooldown",
-				reason: describeCooldown(answer.cooling, this.waitBoundMs()),
-				retryable: true,
-				route: answer.cooling.route,
-				retryAtMs: answer.cooling.untilMs,
-			};
-		}
-		const named = requested ? ` for ${formatModelStringWithRouting(requested)}` : "";
+	/** The stop a run ends with when every route it may take is cooling past the wait bound (`blocked`). */
+	stopFor(cooling: CoolingRoute): AgentRouteStop {
 		return {
-			code: "model_unavailable",
-			reason: `No model this turn can use${named} can serve it (no credential, or none fits the effort cap), and none is cooling, so the turn ends without a request.`,
-			retryable: false,
+			code: "model_cooldown",
+			reason: describeCooldown(cooling, this.waitBoundMs()),
+			retryable: true,
+			route: cooling.route,
+			retryAtMs: cooling.untilMs,
 		};
 	}
 }

@@ -124,21 +124,20 @@ export type AgentBeforeModelCall = (
 
 /**
  * Why a run's route hook let no request go out ({@link AgentRouteChoice} `blocked`). The run's `agent_end` carries
- * it (`stop`), so every caller that started the run reads one code:
- * - `model_cooldown`: every route the run may take is cooling, and the soonest cooldown (`route`, until
- *   `retryAtMs`) ends past the host's wait bound. Retryable: the same input can go once the cooldown ends.
- * - `model_unavailable`: no route the run may take can serve (no key, no model) and none is cooling.
+ * it (`stop`), so every caller that started the run reads one code: `model_cooldown`, every route the run may take
+ * is cooling, and the soonest cooldown (`route`, until `retryAtMs`) ends past the host's wait bound. Retryable: the
+ * same input can go once the cooldown ends.
  */
 export interface AgentRouteStop {
-	code: "model_cooldown" | "model_unavailable";
-	/** Owner-facing text naming the route and its deadline when one applies. */
+	code: "model_cooldown";
+	/** Owner-facing text naming the route and its deadline. */
 	reason: string;
 	/** Whether the same input may be sent again later and succeed (a cooldown ends by its time). */
 	retryable: boolean;
-	/** The route whose cooldown ends soonest (`provider/id` with its `@upstream`), for `model_cooldown`. */
-	route?: string;
-	/** When that cooldown ends (epoch ms), for `model_cooldown`. */
-	retryAtMs?: number;
+	/** The route whose cooldown ends soonest (`provider/id` with its `@upstream`). */
+	route: string;
+	/** When that cooldown ends (epoch ms). */
+	retryAtMs: number;
 }
 
 /**
@@ -150,7 +149,10 @@ export interface AgentRouteStop {
  *   ({@link AgentPreModelCallStop}): its input is recorded, no turn opens and nothing is sent. Its `agent_end`
  *   carries `stop`.
  */
-export type AgentRouteChoice = { model: Model; thinkingLevel?: Effort } | { wait: number } | { blocked: AgentRouteStop };
+export type AgentRouteChoice =
+	| { model: Model; thinkingLevel?: Effort }
+	| { wait: number }
+	| { blocked: AgentRouteStop };
 
 /** What a route hook is asked: the model the agent holds, and the run's abort signal. */
 export interface AgentRouteRequest {

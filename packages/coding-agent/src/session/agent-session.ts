@@ -426,7 +426,7 @@ import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateAp
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
-import { ModelRouter, type RecordedCooldown } from "./model-router";
+import { ModelCooldownError, ModelRouter, type RecordedCooldown } from "./model-router";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
 import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-cwd-reminder";
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
@@ -607,6 +607,7 @@ import { YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
 export * from "./agent-session-types";
+export { ModelCooldownError } from "./model-router";
 export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from "./session-advisors";
 
 const SESSION_STOP_CONTINUATION_CAP = 8;
@@ -1384,8 +1385,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run's hook ({@link #chooseRoute}) and the re-route after the requested model changes ({@link #serveRequestedModel}).
 	 */
 	#requestedModel: Model | undefined;
-	/** The stop the last run of this session's agent ended with, when its route hook let no request go out. */
-	#lastRouteStop: { stop: AgentRouteStop; at: number } | undefined;
+	/** The stop the last run of this session's agent ended with when its route hook let no request go out. */
+	#lastRouteStop: AgentRouteStop | undefined;
+	/** Counts those stops, so a caller that started a run tells its own stop from an older one. */
+	#routeStopCount = 0;
 	/** The edit mode the agent's model had when the run's hook chose another route; its switch then compares with it. */
 	#routeFromEditMode: EditModeSetting | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
@@ -3342,9 +3345,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#extensionRunner = config.extensionRunner;
 		// `ctx.models.recordFailure` records a failure the extension classified with this session's router; it makes
 		// no switch, the next run's route hook chooses. `ctx.models.cooldownUntil` reads the same cooldowns.
-		this.#extensionRunner?.setModelCooldowns({
+		this.#extensionRunner?.setModelCooldowns?.({
 			recordFailure: (model, failure) =>
-				this.#router.recordFailure(model, { cause: "extension", untilMs: failure.untilMs, errorMessage: failure.reason }),
+				this.#router.recordFailure(model, {
+					cause: "extension",
+					untilMs: failure.untilMs,
+					errorMessage: failure.reason,
+				}),
 			cooldownUntil: model => this.#router.cooldownUntil(model),
 		});
 		this.#cacheWarmer = config.cacheWarmer;
@@ -4933,8 +4940,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#requestedModel;
 	}
 
-	/** The stop the session's last run ended with when its route hook let no request go out, and when it ended. */
-	get lastRouteStop(): { stop: AgentRouteStop; at: number } | undefined {
+	/** The stop the session's last blocked run ended with: its route hook let no request go out. */
+	get lastRouteStop(): AgentRouteStop | undefined {
 		return this.#lastRouteStop;
 	}
 
@@ -4944,38 +4951,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * tests of a candidate (`TurnRecovery.routeRequest`). Answering the agent's own model object keeps
 	 * the route; the run installs any other ({@link #installRoute}). A route other than the requested
 	 * model runs at the effort its chain entry names, else at the requested effort fitted to it; a return
-	 * to the requested model runs at the requested effort again. When no route can serve, the run ends
-	 * with the router's stop (`model_cooldown`, retryable, naming the route and its deadline; or
-	 * `model_unavailable`) and sends nothing: no request goes to a cooling route.
+	 * to the requested model runs at the requested effort again. When every route that could serve is cooling past
+	 * the wait bound, the run ends with the router's stop (`model_cooldown`, retryable, naming the route and its
+	 * deadline) and sends nothing: no request goes to a cooling route. When no route can serve and none is cooling
+	 * (no key), the requested model serves: its own key resolution fails the request, and the retry rule decides.
 	 */
 	async #chooseRoute({ model: serving, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
 		const requested = this.#requestedModel ?? serving;
 		const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
 		switch (answer.kind) {
-			case "model": {
-				const { model, thinkingLevel } = answer.candidate;
-				// The same route keeps the run's effort, as the session set it (auto thinking included).
-				if (formatModelStringWithRouting(model) === formatModelStringWithRouting(serving)) return { model: serving };
-				const level = clampThinkingLevelToCeiling(
-					model,
-					thinkingLevel ?? this.#models.thinkingLevel,
-					this.#models.thinkingLevelCeiling,
-				);
-				this.#routeFromEditMode = this.#tools.resolveActiveEditMode();
-				return { model, thinkingLevel: toReasoningEffort(resolveThinkingLevelForModel(model, level)) };
-			}
+			case "model":
+				return this.#routeChoice(answer.candidate.model, answer.candidate.thinkingLevel, serving);
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
-			case "blocked":
-			case "none": {
-				const stop = this.#router.stopFor(answer, requested);
+			case "blocked": {
+				const stop = this.#router.stopFor(answer.cooling);
 				this.emitNotice("error", stop.reason, "model-router");
 				return { blocked: stop };
 			}
+			case "none":
+				return this.#routeChoice(requested, undefined, serving);
 			case "aborted":
 				// The run ends at its first boundary, as every aborted run does.
 				return { model: serving };
 		}
+	}
+
+	/** The hook's answer for `model`: the agent's own object for the same route (its effort kept), else `model`. */
+	#routeChoice(model: Model, thinkingLevel: ThinkingLevel | undefined, serving: Model): AgentRouteChoice {
+		// The same route keeps the run's effort, as the session set it (auto thinking included).
+		if (formatModelStringWithRouting(model) === formatModelStringWithRouting(serving)) return { model: serving };
+		const level = clampThinkingLevelToCeiling(
+			model,
+			thinkingLevel ?? this.#models.thinkingLevel,
+			this.#models.thinkingLevelCeiling,
+		);
+		this.#routeFromEditMode = this.#tools.resolveActiveEditMode();
+		return { model, thinkingLevel: toReasoningEffort(resolveThinkingLevelForModel(model, level)) };
 	}
 
 	/**
@@ -5524,6 +5536,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		// Taken as the run emits it, before the queued handlers: the call that awaited the run reads it at once.
+		if (event.type === "agent_end" && event.stop) {
+			this.#lastRouteStop = event.stop;
+			this.#routeStopCount++;
+		}
 		const processing = this.#dispatchAgentEvent(event);
 		this.#inFlightEventHandlers.add(processing);
 		void processing.finally(() => this.#inFlightEventHandlers.delete(processing)).catch(() => {});
@@ -6533,12 +6550,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The calls a restored turn skips are its first batch's; nothing later can repeat their ids.
 			this.#restoreSkippedCalls = undefined;
 			this.#restoreSkippedResults.clear();
-			// A run the route hook ended before any request: its stop is what the run's caller reads (RPC's
-			// prompt result, `resume`, an extension's `triggerTurn`), and a retry it continued ends with it.
-			if (event.stop) {
-				this.#lastRouteStop = { stop: event.stop, at: Date.now() };
-				await this.#recovery.endRetryOnRouteStop(event.stop);
-			}
+			// A run the route hook ended before any request: its caller reads the stop ({@link #handleAgentEvent}
+			// took it), and a retry it continued ends with it.
+			if (event.stop) await this.#recovery.endRetryOnRouteStop(event.stop);
 			const settledMessages = event.messages;
 			const activeMessages = this.agent.state.messages;
 			// TTSR retry work runs concurrently and clears the live flag before
@@ -11065,9 +11079,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * directive would add nothing. Otherwise the hidden manual-continue directive
 	 * asks the model to pick its work back up. A conversation with neither a user
 	 * turn nor a compaction/branch summary of earlier ones cannot be continued.
+	 * Resolves when the continuation it started ends (an interrupt-and-send returns once the interrupt landed).
 	 *
 	 * @throws {AgentBusyError} when another turn claims the session between the interrupt and the continuation.
 	 * @throws {Error} when there is no conversation to resume.
+	 * @throws {ModelCooldownError} when every route the continuation may take is cooling past `retry.maxDelayMs`:
+	 *   its `stop` has the code `model_cooldown` (retryable), the route whose cooldown ends soonest and that
+	 *   deadline. The input stays in the session for the next turn.
 	 */
 	async resume(options?: { origin?: InputOrigin }): Promise<void> {
 		if (!this.isStreaming) return this.#resumeIdle();
@@ -11084,7 +11102,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: queued });
 			// Interrupt-and-send: the abort's own drain resumes the run with the queued input.
 			if (queued) return;
-			await this.#resumeIdle(() => void this.#waitForPromptDispatchLive().then(release));
+			await this.#resumeIdle(() => void this.#waitForPromptDispatchLive().then(release), release);
 		} finally {
 			release();
 		}
@@ -11092,10 +11110,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * {@link resume} on an idle session. `onAdmitted` fires once the directive
-	 * prompt claims the session; the bare resume schedules its continuation
-	 * before returning.
+	 * prompt claims the session; `onScheduled` once the bare resume scheduled its
+	 * continuation. Both then wait for the continuation's end and report its route stop.
 	 */
-	async #resumeIdle(onAdmitted?: () => void): Promise<void> {
+	async #resumeIdle(onAdmitted?: () => void, onScheduled?: () => void): Promise<void> {
+		const routeStops = this.#routeStopCount;
 		const prompt = this.#recovery.prepareResume();
 		if (!prompt) {
 			// A handoff or full compaction can leave only the summary: it carries the
@@ -11115,12 +11134,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				expandPromptTemplates: false,
 				onPromptAdmitted: onAdmitted,
 			});
-			return;
+		} else {
+			this.#noteUserTurn();
+			this.#todo.resetCycle();
+			this.#resetPromptMaintenanceState();
+			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
+			onScheduled?.();
+			await this.#waitForPostPromptRecovery();
 		}
-		this.#noteUserTurn();
-		this.#todo.resetCycle();
-		this.#resetPromptMaintenanceState();
-		this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
+		this.#throwRouteStopSince(routeStops);
+	}
+
+	/**
+	 * Throws the stop a run ended with since the count was `mark` ({@link ModelCooldownError}): no route could
+	 * serve the turn the caller started, which never reached a model. Its input stays in the session.
+	 */
+	#throwRouteStopSince(mark: number): void {
+		if (this.#routeStopCount !== mark && this.#lastRouteStop) throw new ModelCooldownError(this.#lastRouteStop);
 	}
 
 	/**
@@ -13430,6 +13460,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * — including when `triggerTurn` is downgraded because the client defers
 	 * agent-initiated turns. Callers that must mirror the resulting `agent_end`
 	 * use this to avoid acting on a turn that never ran.
+	 * @throws {ModelCooldownError} when the turn this call started could go to no route (its `stop`: the code,
+	 * and for a cooldown the route and its deadline). The message is in the session, for the next turn.
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -13455,9 +13487,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? this.#admitTurnRequestingAside(userInterruptCount)
 				: undefined;
 		try {
-			return await this.#admitSubmission(() =>
+			const routeStops = this.#routeStopCount;
+			const started = await this.#admitSubmission(() =>
 				this.#sendCustomMessage(message, options, userInterruptCount, admission),
 			);
+			if (started) this.#throwRouteStopSince(routeStops);
+			return started;
 		} finally {
 			if (admission) {
 				admission.settle();
