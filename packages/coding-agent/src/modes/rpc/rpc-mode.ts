@@ -286,11 +286,12 @@ export async function dispatchRpcSkillPrompt(input: {
 	// reports it separately as a prompt_result.
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
-		startPrompt: onPromptAdmitted =>
+		startPrompt: (onPromptAdmitted, onPromptClaimed) =>
 			runRpcSkillCommand(input.session, invocation, {
 				streamingBehavior: input.streamingBehavior,
 				prebuilt: built,
 				onPromptAdmitted,
+				onPromptClaimed,
 				images: input.images,
 				// An RPC client's command: input from outside the session.
 				origin: "outside",
@@ -1971,11 +1972,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!isCurrent() || !ticket) return "cancelled";
 			await watchAndReportPromptResult({
 				ticket,
-				startPrompt: onPromptAdmitted =>
+				startPrompt: (onPromptAdmitted, onPromptClaimed) =>
 					session.prompt(text, {
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
+						// The ticket reports the run that takes the agent for this prompt, not one it waited out.
+						onPromptClaimed,
 						origin: "outside",
 						throwOnDrop: true,
 					}),
