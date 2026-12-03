@@ -90,3 +90,12 @@ Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another ses
   R3.8, R4.1, R4.4 x2, R4.8. ctl 756d44ac 37bde4a1 (rowsv6-ctl-756d-6): all round-5 rows fail except 10 (by design) and 17.
   R5.15 reproduces exactly (empty-chain refusal). R5.17 does not: in 3 setups (diag Jobs rowsv6-diag-756d-r517, -r517b, and
   ctl-756d-6) 756d44ac ran the batch after B's failure on A at high effort (B:low, B:low, A:high, A:high).
+- 67e3b4c0 (rows + v6 a94bf4b6): rowsv6-head-11 66 pass 6 fail, row files type-clean. Left (sent to SrcV6): R3.8 x2 sender
+  not told (line 387), R3.1 resume goes to Opus after cooldowns ended (line 145), R3.2 current() without @upstream, R4.1, R4.8.
+- Diagnostics (rowsv6-diag-head-r31-r41, commit 3fe3a572 on legion/LINUX-2309-v6-rows-diag): R3.1/R3.2 failures were my test
+  extension matching the marker in the whole context (fixed 881d726a); R4.1: runSubprocess result has no resolvedModelIsFallback.
+- head-12 (f7f6c9f3 = rows + v6 377a2290): 68/4 (R3.1, R3.2 [fixed after], R4.1, R4.8 regressed: first prompt admitted spent gemini).
+- head-13 (881d726a = rows fix + v6 45735a35 chain-wide compaction): 64/8: R3.1/R3.2 pass; regressions (a)x2, (j), open item 5,
+  R4.11, R5.21: Claude (64k) passed over instead of compacted for -> no request. Sent to SrcV6 with R4.1, R4.8.
+- head-14 (d6e57542 = rows + v6 deb7799d): 70 pass 2 fail (R4.8 source; R5.21 5 s timeout -> 30 s in 814e9648).
+- 814e9648 = rows + v6 9b67c953; Job rowsv6-head-15 (--check).

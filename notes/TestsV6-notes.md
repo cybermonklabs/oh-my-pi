@@ -97,3 +97,8 @@ Work tree /legion/scratch/tmp/r2309w/v6-tests (branch v6-tests, from db78ab48). 
 - c013f09b merge v6 89d3a4c9 (36 reverted, side requests routed, fallbackRevertPolicy removed, 15 ruling: empty own chain
   keeps the parent last). 3c2c43ec: revert-policy setting lines removed from tests (also session/infra-6974-append-only);
   empty-own-chain sdk + spawn tests now expect the parent's model. Jobs h7-{a,b(+infra-6974),c} at 3c2c43ec.
+- 3f82fbab: compaction-speculation fake host gets chooseSideRoute (22 failures were that). cac72c1d: ruling 19 test removed.
+- 5113af6b = merge v6 45735a35 (27 fit pass-over, 15 in source, routeReaders). Jobs h10-{a,b,c} running.
+- infra-6974-append-only "model-switch retry.fallbackChains / gpt-6.2-sol (gateway|api.openai.com)" fail at db78ab48 too
+  (diag branches legion/LINUX-2309-v6-tests-diag-{head,base}; printed control bodies identical base vs head) -> checking ba438879
+  (Job testsv6-infra-sami).
