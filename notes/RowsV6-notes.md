@@ -29,3 +29,28 @@ Files (packages/coding-agent/test/):
   prompt resolves; model_unavailable gone (keyless none serves requested). Row (g) budget gap fixed in 19711097.
 - 3fa28fab: + round3 file; ctl 7f9a840a = c952d9ca (legion/LINUX-2309-v6-ctl-7f9a840a). Jobs rowsv6-head-2, rowsv6-ctl-7f9a-1.
 - make-ctl.sh <base> <head> builds a control (base tree + row files + helper).
+- head-2 (3fa28fab): 19 pass 12 fail; ctl-7f9a-1 (c952d9ca): every round-3 row fails, row (i) passes (5 pass 26 fail).
+- Sent SrcV6 (round 3 gaps): R3.3 list keyless first model must stay requested; R3.4 comma-list candidates; R3.5 advisor batch
+  bounded at 3 failed requests (13 now); R3.8 fail-closed loses custom message; R3.9 unfit context sent to Opus after fit
+  compaction throws (must end the turn).
+- Fixed after head-2 (not yet run): clockAt also setSystemTime (closure keeps its own Date.now ref -> (f), open item 2 failed);
+  open item 5 tail appended to live agent (stored branch drops unpaired calls); open item 3 compacts first while serving Sol;
+  R3.1/R3.2 await the extension's handling (agent_end handlers ran after next prompt's choice); asserts reordered.
+- Added runTaskSubagent (runSubprocess over mock models, sessionFile -> savedDefault) for R4.1 / R5.15.
+
+## Stopped here (request budget) at the commit below. Remaining:
+1. Run head + ctl ba438879 + ctl 7f9a840a again with the fixes (rebuild controls with make-ctl.sh).
+2. Round 4 file (13 findings; designs in this file's plan + below), control d7d62f1e (old natives).
+3. Round 5 file (22 findings), control 756d44ac (default natives); R5.10 = row (i) (does not apply at 756d44ac: a test finding).
+4. Merge SrcV6's fixes, all rows green at head, controls hold, tell SrcV6 the SHA; final report.
+Round 4 designs: R4.1 runTaskSubagent list [mock/a(unusable key), mock/b] -> requests [b], savedDefault mock/a; R4.2 list
+"opus,gpt-4o-mini" no anthropic key -> mini then opus after key; modelPattern opus + modelPatternAuthFallback mini same; R4.3
+modelPatternChainFallback + chain opus->mini, no key -> saved default opus; R4.4 glm-4.7@cerebras saved with route and resumed
+to @cerebras; list [@cerebras, X] saves @cerebras; R4.5 advisor A->B->C port (A,C cooling 1h -> B; B +300ms -> waits);
+R4.6 google key read throws -> advisor [a, c]; R4.7 getApiKey pending ignoring signal -> abort settles, no request;
+R4.8 list [opus(no key), gemini(cooling 10m), mini] -> mini, after gemini's cooldown -> gemini; R4.9 list [sonnet(1h),
+deepseek-v4-pro(10m), mini] ceiling low -> mini, after 11m still mini, never deepseek; R4.10 advisor A->B->C->D all fail ->
+[a,b,c] status error; R4.11 two notes alike (role/ms/customType) + failing fit compaction -> both once, no Opus request;
+R4.12 Fast fails, Standard +200 extended to +400 by timer -> Standard at >= +400; person setModel(mini) during wait -> no
+Standard request, model mini; R4.13 list [opus(no key, cooling 1h by another session), mini] -> opus cooldown unchanged.
+- Branch head at stop: 56128b9631831da179cd620df1398dbedbc89e61 (pushed).
