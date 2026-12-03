@@ -107,15 +107,15 @@ export class ToolChoiceQueue {
 
 	// ── Push ──────────────────────────────────────────────────────────────
 
-	pushOnce(choice: ToolChoice, options?: PushOptions): ToolChoiceDirective {
-		return this.push(onceGen(choice), options);
+	pushOnce(choice: ToolChoice, options?: PushOptions): void {
+		this.push(onceGen(choice), options);
 	}
 
 	pushSequence(choices: ToolChoice[], options?: PushOptions): void {
 		this.push(choices, options);
 	}
 
-	push(generator: Iterable<ToolChoice>, options?: PushOptions): ToolChoiceDirective {
+	push(generator: Iterable<ToolChoice>, options?: PushOptions): void {
 		const directive: ToolChoiceDirective = {
 			generator: generator[Symbol.iterator](),
 			label: options?.label ?? "anonymous",
@@ -130,7 +130,6 @@ export class ToolChoiceQueue {
 		} else {
 			this.#queue.push(directive);
 		}
-		return directive;
 	}
 
 	// ── Consume ───────────────────────────────────────────────────────────
@@ -231,10 +230,6 @@ export class ToolChoiceQueue {
 		return this.#inFlight !== undefined;
 	}
 
-	isInFlight(directive: ToolChoiceDirective | undefined): boolean {
-		return directive !== undefined && this.#inFlight?.directive === directive;
-	}
-
 	isInFlightLabel(label: string): boolean {
 		return this.#inFlight?.directive.label === label;
 	}
@@ -302,13 +297,6 @@ export class ToolChoiceQueue {
 			this.reject("removed");
 		}
 		this.#queue = this.#queue.filter(d => d.label !== label);
-	}
-
-	/** Remove the exact directive installed by a run, not another run's matching label. */
-	remove(directive: ToolChoiceDirective): void {
-		if (this.isInFlight(directive)) this.reject("removed");
-		const index = this.#queue.indexOf(directive);
-		if (index >= 0) this.#queue.splice(index, 1);
 	}
 
 	/** Empty the queue and reject any in-flight yield. */

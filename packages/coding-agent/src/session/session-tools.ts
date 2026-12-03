@@ -1496,8 +1496,6 @@ interface XdevMountNoticePreview {
 	contentKey: string;
 	/** The history the notice was derived from; maintenance that replaces it (a compaction) re-derives it. */
 	history: readonly AgentMessage[];
-	/** A tagged preview has no effect on the live deferral until claim. */
-	provisional: boolean;
 }
 
 /**
@@ -5021,41 +5019,26 @@ export class SessionTools {
 
 	/**
 	 * Previews, for a prompt's pre-prompt context maintenance, the hidden `xd://` mount notice its request needs: the
-	 * only hidden notice that can carry substantial inline docs (up to XDEV_DOCS_TOTAL_BUDGET). An ordinary prompt
-	 * ends the previous deferral here; a provisional preview leaves it alone until its own prompt claims a run.
+	 * only hidden notice that can carry substantial inline docs (up to XDEV_DOCS_TOTAL_BUDGET).
 	 */
-	peekXdevMountNotice(
-		systemPrompt: readonly string[] = this.#host.agent.state.systemPrompt,
-		overrideBase?: readonly string[],
-		provisional = false,
-	): XdevMountNoticePreview {
-		if (!provisional) this.#xdevMountNoticeDeferred = false;
+	peekXdevMountNotice(): XdevMountNoticePreview {
+		this.#xdevMountNoticeDeferred = false;
 		const history = this.#host.agent.state.messages;
-		const notice = this.#xdevMountNotice(history, systemPrompt, overrideBase);
-		return { notice, contentKey: this.#xdevNoticeContentKey(notice), history, provisional };
+		const notice = this.#xdevMountNotice(history, this.#host.agent.state.systemPrompt);
+		return { notice, contentKey: this.#xdevNoticeContentKey(notice), history };
 	}
 
 	/**
 	 * The mount notice a prompt's request carries once its pre-prompt maintenance ran with `preview` in its estimate.
 	 * A hidden base rebuild can leave it byte-identical: the exact content was budgeted, so it goes out. Maintenance
-	 * that replaced the history (a compaction) made room for what the context it left lacks. A provisional preview
-	 * budgets that new notice before it waits to claim, so no history replacement during the wait bypasses the check.
+	 * that replaced the history (a compaction) made room for what the context it left lacks.
 	 * If only previewed removals remain, they still fit. Defer other changes, including new or changed device docs,
 	 * until the next prompt budgets them.
 	 */
-	takeXdevMountNotice(
-		preview: XdevMountNoticePreview,
-		systemPrompt: readonly string[] = this.#host.agent.state.systemPrompt,
-		overrideBase?: readonly string[],
-	): CustomMessage<XdevMountNoticeDetails> | undefined {
-		// Ordinary prompts ended the deferral at preview. Tagged prompts end it only now, at claim.
-		if (preview.provisional) this.#xdevMountNoticeDeferred = false;
+	takeXdevMountNotice(preview: XdevMountNoticePreview): CustomMessage<XdevMountNoticeDetails> | undefined {
 		const history = this.#host.agent.state.messages;
-		const notice = this.#xdevMountNotice(history, systemPrompt, overrideBase);
-		if (
-			(!preview.provisional && history !== preview.history) ||
-			this.#xdevNoticeContentKey(notice) === preview.contentKey
-		) {
+		const notice = this.#xdevMountNotice(history, this.#host.agent.state.systemPrompt);
+		if (history !== preview.history || this.#xdevNoticeContentKey(notice) === preview.contentKey) {
 			return notice;
 		}
 		const estimatedRemovals = preview.notice?.details?.removed;

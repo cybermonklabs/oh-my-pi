@@ -8,7 +8,6 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -21,7 +20,7 @@ import {
 import { listXdevTools, XDEV_EXTERNAL_DESCRIPTION_CAP, type XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
-import { logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 
 import { cfgSkillful } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
@@ -1186,143 +1185,6 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(notices[0]).toContain("## Schema");
 	});
 
-	it("a withdrawn tagged preview does not release another request's deferred device docs", async () => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [{ content: ["first"] }, { content: ["independent"] }, { content: ["budgeted"] }],
-		});
-		cfgToolsXdevDocs.set(session.settings, "builtins");
-		cfgToolsXdevInlineDevices.set(session.settings, ["mcp__nucleus_*"]);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
-		await session.refreshMCPTools([search]);
-		const maintenance = vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded");
-		maintenance.mockImplementationOnce(async () => {
-			await session.refreshMCPTools([search, fetch]);
-		});
-		await session.prompt("first");
-		expect(mountNoticesIn(contexts[0])).toHaveLength(0);
-
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		maintenance.mockImplementationOnce(async () => {
-			entered.resolve();
-			await release.promise;
-		});
-		const tag = "mount-preview";
-		const sending = sendSessionUserInput(session, "withdraw this preview", { tag });
-		try {
-			await withTimeout(
-				Promise.race([
-					entered.promise,
-					sending.then(result => {
-						throw new Error(`Prompt returned ${result.handled} before previewing the device docs`);
-					}),
-				]),
-				2_000,
-				"the tagged input did not finish its mount preview",
-			);
-			expect(session.withdrawQueued([tag]).withdrawn).toEqual([expect.objectContaining({ state: "admitting" })]);
-			release.resolve();
-			expect(await sending).toEqual({ handled: "withdrawn" });
-			await session.agent.prompt("independent raw agent request");
-			expect(mountNoticesIn(contexts[1])).toHaveLength(0);
-			await session.prompt("next budgeted user prompt");
-			expect(mountNoticesIn(contexts[2])).toEqual([expect.stringContaining("xd://mcp__nucleus_fetch")]);
-		} finally {
-			release.resolve();
-			maintenance.mockRestore();
-			await sending;
-		}
-	});
-
-	it.each([
-		{ name: "does not defer a competing run's eligible docs when the tagged input is withdrawn", withdraw: true },
-		{ name: "checks same-name device docs again when the tagged prompt wins its idle retry", withdraw: false },
-	])("$name", async ({ withdraw }) => {
-		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
-			xdev: createTestXdevState(),
-			responses: [
-				{ content: ["first"] },
-				{ content: ["competing"] },
-				{ content: ["tagged"] },
-				{ content: ["budgeted"] },
-			],
-		});
-		cfgToolsXdevDocs.set(session.settings, "builtins");
-		cfgToolsXdevInlineDevices.set(session.settings, ["mcp__nucleus_*"]);
-		const search = createMcpCustomTool("mcp__nucleus_search", "nucleus", "search", "Search nucleus");
-		const fetch = createMcpCustomTool("mcp__nucleus_fetch", "nucleus", "fetch", "Fetch nucleus");
-		await session.refreshMCPTools([search]);
-		const maintenance = vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded");
-		if (!withdraw) {
-			// Set an existing deferral so the competing raw prompt cannot announce the devices.
-			maintenance.mockImplementationOnce(async () => {
-				await session.refreshMCPTools([search, fetch]);
-			});
-			await session.prompt("establish a deferral");
-			expect(mountNoticesIn(contexts[0])).toHaveLength(0);
-		}
-		const { agent } = session;
-		const releaseCompeting = Promise.withResolvers<void>();
-		const retryWaiting = Promise.withResolvers<void>();
-		const waitForIdle = agent.waitForIdle.bind(agent);
-		const idleSpy = vi.spyOn(agent, "waitForIdle").mockImplementation(() => {
-			if (agent.state.isStreaming) retryWaiting.resolve();
-			return waitForIdle();
-		});
-		const removeGate = agent.addBeforeModelCallHook(async (_signal, context) => {
-			const last = context.messages.at(-1);
-			if (last?.role === "user" && last.content === "competing work") await releaseCompeting.promise;
-		});
-		let competing: Promise<void> | undefined;
-		maintenance.mockImplementationOnce(async () => {
-			if (withdraw) await session.refreshMCPTools([search, fetch]);
-			competing = agent.prompt({ role: "user", content: "competing work", timestamp: Date.now() });
-		});
-		const tag = "mount-claim";
-		const sending = sendSessionUserInput(session, "tagged mount work", { tag });
-		try {
-			await withTimeout(
-				Promise.race([
-					retryWaiting.promise,
-					sending.then(result => {
-						throw new Error(`Prompt returned ${result.handled} before waiting for the competing run`);
-					}),
-				]),
-				2_000,
-				"the tagged prompt did not wait for the competing run",
-			);
-			expect(competing).toBeDefined();
-			if (withdraw) {
-				expect(session.withdrawQueued([tag]).withdrawn).toEqual([expect.objectContaining({ state: "admitting" })]);
-			} else {
-				const reconnected: CustomTool = { ...search, parameters: type({ reconnectedLimit: "number" }) };
-				await session.refreshMCPTools([reconnected, fetch]);
-				agent.replaceMessages([...agent.state.messages]);
-			}
-			releaseCompeting.resolve();
-			await competing;
-			expect(await sending).toEqual({ handled: withdraw ? "withdrawn" : "prompt" });
-			if (withdraw) {
-				expect(contexts).toHaveLength(1);
-				expect(mountNoticesIn(contexts[0])).toEqual([expect.stringContaining("xd://mcp__nucleus_fetch")]);
-			} else {
-				expect(contexts).toHaveLength(3);
-				expect(mountNoticesIn(contexts[1])).toHaveLength(0);
-				expect(mountNoticesIn(contexts[2])).toHaveLength(0);
-				await session.prompt("budget for the new docs");
-				expect(mountNoticesIn(contexts[3])).toEqual([expect.stringContaining("reconnectedLimit")]);
-			}
-		} finally {
-			releaseCompeting.resolve();
-			removeGate();
-			idleSpy.mockRestore();
-			maintenance.mockRestore();
-			await Promise.all([competing, sending]);
-		}
-	});
-
 	it("defers a mount notice whose docs change via a same-name schema replacement", async () => {
 		const { session, contexts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
 			xdev: createTestXdevState(),
@@ -1613,7 +1475,7 @@ These tools became available:
 		expect(notices[0]).toContain("xd://mcp__nucleus_search");
 	});
 
-	it.each(["direct", "follow-up"] as const)("reports the mount hidden by a staged %s override", async origin => {
+	it.each(["direct", "follow-up"] as const)("reports the mount hidden by a %s override", async origin => {
 		const override = ["private absolute override"];
 		const { session, contexts, systemPrompts } = newSession(async toolNames => `tools:${toolNames.join(",")}`, {
 			xdev: createTestXdevState(),
@@ -1626,7 +1488,7 @@ These tools became available:
 		]);
 		expect(session.systemPrompt.join("\n")).toContain("xd:// catalog: mcp__nucleus_search");
 		if (origin === "direct") {
-			await sendSessionUserInput(session, "use the mounted device", { tag: "staged-mount" });
+			await session.prompt("use the mounted device", { tag: "opening-mount" });
 		} else {
 			session.agent.followUp({
 				role: "user",

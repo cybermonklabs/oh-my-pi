@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { AccountPoolUnavailableError } from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -244,7 +243,6 @@ describe("issue #2372 pre-streaming chat rebuild preserves optimistic submission
 
 describe("terminal draft restoration after prompt setup", () => {
 	const queuedText = "withdraw this image prompt";
-	const directText = "withdraw this direct prompt";
 	const laterText = "unrelated request";
 	const image: ImageContent = {
 		type: "image",
@@ -398,68 +396,37 @@ describe("terminal draft restoration after prompt setup", () => {
 		await expectNoDraftOrDelivery(queuedText, 1);
 	});
 
-	it.each(["returns", "throws"] as const)(
-		"does not restore tagged input when direct preflight %s after withdrawal",
-		async outcome => {
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			vi.spyOn(session.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
-				entered.resolve();
-				await release.promise;
-				if (outcome === "throws") throw new AccountPoolUnavailableError("anthropic", session.sessionId);
-				return "test-key";
+	it.each([undefined, TAG])(
+		"restores an aborted terminal prompt with its image and unsent follow-up (tag: %s)",
+		async tag => {
+			const normalization = holdImageNormalization();
+			const pending = session.prompt("retry this prompt", {
+				tag,
+				images: [image],
+				followUps: ["keep my follow-up"],
 			});
-			vi.spyOn(session.modelRegistry, "missingKeyMayRecover").mockResolvedValueOnce(false);
-			const pending = api.sendUserInput(directText, { tag: TAG });
 			try {
 				await withTimeout(
 					Promise.race([
-						entered.promise,
+						normalization.entered,
 						pending.then(() => {
-							throw new Error("The direct input returned before credential preflight");
+							throw new Error("The native prompt returned before image normalization");
 						}),
 					]),
 					2_000,
-					"The direct input did not reach credential preflight",
+					"The native input did not reach image normalization",
 				);
-				expect(withdraw([TAG])).toEqual({
-					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-					taken: [],
-				});
-				release.resolve();
-				expect(await pending).toEqual({ handled: "withdrawn" });
+				await session.abort({ reason: USER_INTERRUPT_LABEL });
 			} finally {
-				release.resolve();
+				normalization.release();
 				await pending.catch(() => {});
 			}
-			await expectNoDraftOrDelivery(directText, 0);
+			expect(await pending).toBe(true);
+			expect(mode.editor.getExpandedText()).toBe("=>\n1. retry this prompt\n2. keep my follow-up");
+			expect(mode.editor.pendingImages).toEqual([image]);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+			expect(persistedTranscript(session.sessionManager)).toEqual([]);
+			expect(mock.calls).toHaveLength(0);
 		},
 	);
-
-	it("restores an ordinary aborted terminal prompt with its image and unsent follow-up", async () => {
-		const normalization = holdImageNormalization();
-		const pending = session.prompt("retry this prompt", { images: [image], followUps: ["keep my follow-up"] });
-		try {
-			await withTimeout(
-				Promise.race([
-					normalization.entered,
-					pending.then(() => {
-						throw new Error("The native prompt returned before image normalization");
-					}),
-				]),
-				2_000,
-				"The native input did not reach image normalization",
-			);
-			await session.abort({ reason: USER_INTERRUPT_LABEL });
-		} finally {
-			normalization.release();
-			await pending.catch(() => {});
-		}
-		expect(await pending).toBe(true);
-		expect(mode.editor.getExpandedText()).toBe("=>\n1. retry this prompt\n2. keep my follow-up");
-		expect(mode.editor.pendingImages).toEqual([image]);
-		expect(session.getQueuedMessages().followUp).toEqual([]);
-		expect(persistedTranscript(session.sessionManager)).toEqual([]);
-		expect(mock.calls).toHaveLength(0);
-	});
 });

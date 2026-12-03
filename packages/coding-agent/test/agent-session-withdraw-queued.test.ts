@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
 import {
 	Agent,
 	type AgentMessage,
@@ -21,9 +19,12 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	cfgCompactionEnabled,
+	cfgCompactionKeepRecentTokens,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import {
 	convertToLlm,
@@ -33,16 +34,9 @@ import {
 import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
-import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
-import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	resolveConfiguredThinkingLevel,
-	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	assertDelivery,
@@ -155,6 +149,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 			inheritedCacheKey?: string;
 			thinkingLevel?: ConfiguredThinkingLevel;
 			transformProviderContext?: AgentOptions["transformProviderContext"];
+			beforeCompact?: () => Promise<void>;
 		},
 	): Promise<Harness> {
 		const temp = (directory = TempDir.createSync("@pi-withdraw-queue-"));
@@ -178,14 +173,30 @@ describe("AgentSession tagged queue withdrawal", () => {
 			promptCacheKey: options?.inheritedCacheKey,
 		});
 		let extensionRunner: ExtensionRunner | undefined;
-		if (onInput) {
+		const beforeCompact = options?.beforeCompact;
+		if (onInput || beforeCompact) {
 			const runtime = new ExtensionRuntime();
 			const extension = await loadExtensionFromFactory(
 				pi => {
-					pi.on("input", async event => {
-						await onInput(event.text);
-						return undefined;
-					});
+					if (onInput) {
+						pi.on("input", async event => {
+							await onInput(event.text);
+							return undefined;
+						});
+					}
+					if (beforeCompact) {
+						pi.on("session_before_compact", async ({ preparation }) => {
+							await beforeCompact();
+							return {
+								compaction: {
+									summary: "earlier work summarized",
+									firstKeptEntryId: preparation.firstKeptEntryId,
+									tokensBefore: preparation.tokensBefore,
+									details: {},
+								},
+							};
+						});
+					}
 				},
 				temp.path(),
 				new EventBus(),
@@ -576,189 +587,54 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	});
 
-	it.each(["file mention generation", "image normalization"] as const)(
-		"does not request a vision description after withdrawing during %s",
-		async stage => {
-			const { session, mock } = await createSession([]);
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const generate = spyOn(fileMentions, "generateFileMentionMessages").mockImplementation(async () => {
-				if (stage === "file mention generation") {
-					entered.resolve();
-					await release.promise;
-				}
-				return [
-					{
-						role: "fileMention",
-						files: [{ path: "shot.png", content: "", image: { type: "image", data: "", mimeType: "image/png" } }],
-						timestamp: Date.now(),
-					},
-				];
-			});
-			const normalize = spyOn(SessionProviderBoundary.prototype, "normalizeAgentMessageImages").mockImplementation(
-				async <T extends AgentMessage>(message: T) => {
-					if (stage === "image normalization" && message.role === "fileMention") {
-						entered.resolve();
-						await release.promise;
-					}
-					return message;
-				},
-			);
-			const describeImage = spyOn(
-				SessionProviderBoundary.prototype,
-				"buildImageDescriptionNotice",
-			).mockResolvedValue(undefined);
-			const sending = sendSessionUserInput(session, "@shot.png what is in the picture?", { tag: TAG });
-			try {
-				await entered.promise;
-				expect(withdraw(session, [TAG])).toEqual({
-					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-					taken: [],
-				});
-				release.resolve();
-				expect(await sending).toEqual({ handled: "withdrawn" });
-				expect(describeImage).not.toHaveBeenCalled();
-				expect(mock.calls).toEqual([]);
-				assertTagGone(session);
-			} finally {
-				release.resolve();
-				await sending.catch(() => {});
-				generate.mockRestore();
-				normalize.mockRestore();
-				describeImage.mockRestore();
-			}
-		},
-	);
-
-	it("cancels automatic thinking before its request and does not apply its result", async () => {
-		const { session, mock } = await createSession([]);
-		session.setThinkingLevel(AUTO_THINKING);
-		const originalEffort = session.thinkingLevel;
-		const entered = Promise.withResolvers<AbortSignal | undefined>();
+	it.each([
+		{ kind: "ordinary abort of a plain prompt", skill: false, inspect: false },
+		{ kind: "stop of a plain prompt", skill: false, inspect: true },
+		{ kind: "ordinary abort of a skill prompt", skill: true, inspect: false },
+		{ kind: "stop of a skill prompt", skill: true, inspect: true },
+	])("O1: $kind leaves the idle opener to native abort", async ({ skill, inspect }) => {
+		const { session, manager, mock } = await createSession([]);
+		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const requests: string[] = [];
-		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockImplementation(
-			async (input, options) => {
-				entered.resolve(options.signal);
-				await release.promise;
-				if (!options.signal?.aborted) requests.push(input.request);
-				return Effort.Medium;
-			},
-		);
-		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
+		const preflight = spyOn(session.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+			return "test-key";
+		});
+		const sending = skill
+			? session.promptCustomMessage({
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: TARGET,
+					attribution: "user",
+					display: true,
+					tag: TAG,
+				})
+			: sendSessionUserInput(session, TARGET, { tag: TAG });
 		try {
-			const signal = await entered.promise;
-			expect(withdraw(session, [TAG])).toEqual({
-				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-				taken: [],
-			});
-			expect(signal?.aborted).toBe(true);
+			await withTimeout(entered.promise, 2_000, "opening prompt did not reach its credential preflight");
+			if (inspect) {
+				expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [TAG] });
+				expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [TAG] });
+			}
+			expect(mock.calls).toEqual([]);
+			const aborting = session.abort(interrupt);
 			release.resolve();
-			expect(await sending).toEqual({ handled: "withdrawn" });
-			expect(requests).toEqual([]);
-			expect(session.thinkingLevel).toBe(originalEffort);
-			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+			await aborting;
+			expect(await sending).toEqual(skill ? false : { handled: "prompt" });
+			expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
+			expect(persistedTranscript(manager)).toEqual([]);
 			expect(mock.calls).toEqual([]);
 			assertTagGone(session);
 		} finally {
 			release.resolve();
 			await sending.catch(() => {});
-			classify.mockRestore();
+			preflight.mockRestore();
 		}
 	});
 
-	it("keeps a withdrawn direct classification out of the competing provider request", async () => {
+	it("applies an opening tagged prompt's ordinary classification before provider credentials", async () => {
 		const { session, manager, mock } = await createSession([], undefined, true);
 		session.setThinkingLevel(AUTO_THINKING);
-		const originalEffort = session.thinkingLevel;
-		const baseline = effortEntries(manager);
-		const effortEvents: (ThinkingLevel | undefined)[] = [];
-		const unsubscribe = session.subscribe(event => {
-			if (event.type === "thinking_level_changed") effortEvents.push(event.thinkingLevel);
-		});
-		const classify = classifyWithUsage(session.model!, Effort.Low);
-		const maintenanceEntered = Promise.withResolvers<void>();
-		const releaseMaintenance = Promise.withResolvers<void>();
-		const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
-		const maintenance = spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
-			async function (this: SessionMaintenance, messages) {
-				maintenanceEntered.resolve();
-				await releaseMaintenance.promise;
-				return maintain.call(this, messages);
-			},
-		);
-		const competingText = "independent request";
-		const beforeProvider = Promise.withResolvers<void>();
-		const releaseProvider = Promise.withResolvers<void>();
-		const removeGate = session.agent.addBeforeModelCall(async context => {
-			if (context.messages.some(message => contentText(message) === competingText)) {
-				beforeProvider.resolve();
-				await releaseProvider.promise;
-			}
-		});
-		const busy = Promise.withResolvers<void>();
-		const waitForIdle = session.agent.waitForIdle.bind(session.agent);
-		const claim = spyOn(session.agent, "prompt");
-		let competing: Promise<void> | undefined;
-		const wait = spyOn(session.agent, "waitForIdle").mockImplementation(() => {
-			if (competing) busy.resolve();
-			return waitForIdle();
-		});
-		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
-		try {
-			await withTimeout(maintenanceEntered.promise, 2_000, "the classified prompt did not reach maintenance");
-			expect(manager.getEntries()).toContainEqual(
-				expect.objectContaining({
-					type: "model_usage",
-					purpose: "auto-thinking",
-					usage: expect.objectContaining({ totalTokens: 4 }),
-				}),
-			);
-			competing = session.agent.prompt(competingText);
-			await withTimeout(beforeProvider.promise, 2_000, "the competing turn did not reach the model gate");
-			releaseMaintenance.resolve();
-			await withTimeout(busy.promise, 2_000, "the tagged prompt did not reach the busy wait");
-			expect(claim).toHaveBeenCalledTimes(2);
-			expect(withdraw(session, [TAG]).withdrawn).toEqual([
-				expect.objectContaining({ tag: TAG, state: "admitting" }),
-			]);
-			expect(await withTimeout(sending, 2_000, "the withdrawn prompt waited for the competing run")).toEqual({
-				handled: "withdrawn",
-			});
-			expect(session.agent.state.isStreaming).toBe(true);
-			expect(claim).toHaveBeenCalledTimes(2);
-			expect(mock.calls).toHaveLength(0);
-			releaseProvider.resolve();
-			await competing;
-			expect(mock.calls.map(call => call.options?.reasoning)).toEqual([toReasoningEffort(originalEffort)]);
-			expect(mock.calls[0]?.context.messages.map(contentText)).toContain(competingText);
-			expect(persistedTranscript(manager)).toContainEqual({ text: competingText, tag: undefined });
-			expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
-			expect(session.thinkingLevel).toBe(originalEffort);
-			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
-			expect(effortEvents).toEqual([]);
-			expect(effortEntries(manager)).toEqual(baseline);
-		} finally {
-			releaseMaintenance.resolve();
-			releaseProvider.resolve();
-			removeGate();
-			claim.mockRestore();
-			wait.mockRestore();
-			maintenance.mockRestore();
-			classify.mockRestore();
-			unsubscribe();
-			await competing;
-			await sending;
-		}
-	});
-
-	it.each([
-		{ name: "applies a delivered tagged classification to the request exactly once", selectOff: false },
-		{ name: "uses a later explicit off selection while tagged credentials are pending", selectOff: true },
-	])("$name", async ({ selectOff }) => {
-		const { session, manager, mock } = await createSession([], undefined, true);
-		session.setThinkingLevel(AUTO_THINKING);
-		const originalEffort = session.thinkingLevel;
 		const baseline = effortEntries(manager);
 		const effortEvents: (ThinkingLevel | undefined)[] = [];
 		const unsubscribe = session.subscribe(event => {
@@ -774,28 +650,26 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
 		try {
 			await withTimeout(resolving.promise, 2_000, "the tagged prompt did not reach credential resolution");
-			expect(session.thinkingLevel).toBe(originalEffort);
-			expect(effortEntries(manager)).toEqual(baseline);
-			expect(effortEvents).toEqual([]);
-			if (selectOff) session.setThinkingLevel(ThinkingLevel.Off);
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			expect(effortEntries(manager)).toHaveLength(baseline.length + 1);
+			expect(effortEvents).toEqual([Effort.Low]);
 			credential.resolve("test-key");
 			expect(await sending).toEqual({ handled: "prompt" });
-			const expected = selectOff ? ThinkingLevel.Off : Effort.Low;
 			expect(mock.calls.map(call => [call.options?.reasoning, call.options?.disableReasoning])).toEqual([
-				[selectOff ? undefined : Effort.Low, selectOff],
+				[Effort.Low, false],
 			]);
 			expect(mock.calls[0]?.context.messages.map(contentText)).toContain(TARGET);
 			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
 				{ text: TARGET, tag: TAG },
 			]);
-			expect(session.thinkingLevel).toBe(expected);
-			expect(session.autoResolvedThinkingLevel()).toBe(selectOff ? undefined : Effort.Low);
-			expect(effortEvents).toEqual([expected]);
+			expect(session.thinkingLevel).toBe(Effort.Low);
+			expect(session.autoResolvedThinkingLevel()).toBe(Effort.Low);
+			expect(effortEvents).toEqual([Effort.Low]);
 			expect(
 				effortEntries(manager)
 					.slice(baseline.length)
 					.map(entry => entry.thinkingLevel),
-			).toEqual([expected]);
+			).toEqual([Effort.Low]);
 		} finally {
 			credential.resolve("test-key");
 			classify.mockRestore();
@@ -804,139 +678,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 		}
 	});
 
-	it("uses a same-model explicit Off selection made during tagged input emission", async () => {
-		const { session, manager, mock } = await createSession([], undefined, true, {
-			thinkingLevel: AUTO_THINKING,
-			inheritedCacheKey: "inherited-effort-affinity",
-		});
-		const { agent } = session;
-		const model = session.model;
-		const baseline = effortEntries(manager).length;
-		const effortEvents: (ThinkingLevel | undefined)[] = [];
-		const unsubscribe = session.subscribe(event => {
-			if (event.type === "thinking_level_changed") effortEvents.push(event.thinkingLevel);
-		});
-		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-		const emit = agent.onInputMessagesEmitted!;
-		agent.onInputMessagesEmitted = (inputs, replacements) => {
-			emit(inputs, replacements);
-			if (inputs.some(input => tagOf(input) === TAG)) session.setThinkingLevel(ThinkingLevel.Off);
-		};
-		try {
-			expect(await sendSessionUserInput(session, TARGET, { tag: TAG })).toEqual({ handled: "prompt" });
-			expect(session.model).toBe(model);
-			expect(mock.calls).toHaveLength(1);
-			expect(mock.calls[0]?.context.messages.map(contentText)).toContain(TARGET);
-			expect(mock.calls[0]?.options?.reasoning).toBeUndefined();
-			expect(mock.calls[0]?.options?.disableReasoning).toBe(true);
-			expect(mock.calls[0]?.options?.promptCacheKey).toBeUndefined();
-			expect(session.thinkingLevel).toBe(ThinkingLevel.Off);
-			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
-			expect(effortEvents).toEqual([ThinkingLevel.Off]);
-			expect(
-				effortEntries(manager)
-					.slice(baseline)
-					.map(entry => entry.thinkingLevel),
-			).toEqual([ThinkingLevel.Off]);
-		} finally {
-			agent.onInputMessagesEmitted = emit;
-			classify.mockRestore();
-			unsubscribe();
-		}
-	});
-
-	it("does not publish a tagged classification when the input is only recorded", async () => {
-		const { session, manager, mock } = await createSession([]);
-		session.setThinkingLevel(AUTO_THINKING);
-		const originalEffort = session.thinkingLevel;
-		const baseline = effortEntries(manager);
-		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-		const removeGate = session.agent.addBeforeModelCall(() => ({ stop: true }));
-		try {
-			await sendSessionUserInput(session, TARGET, { tag: TAG });
-			expect(persistedTranscript(manager)).toContainEqual({ text: TARGET, tag: TAG });
-			expect(mock.calls).toEqual([]);
-			expect(session.thinkingLevel).toBe(originalEffort);
-			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
-			expect(effortEntries(manager)).toEqual(baseline);
-		} finally {
-			removeGate();
-			classify.mockRestore();
-		}
-	});
-
-	it.each([
-		{ firstRequest: "carries the original", replaceOriginal: false },
-		{ firstRequest: "carries an unrelated input with the same tag", replaceOriginal: true },
-	])("applies a recorded tagged classification once when continuing ($firstRequest)", async ({ replaceOriginal }) => {
-		const { session, manager, mock } = await createSession([], undefined, true, { thinkingLevel: AUTO_THINKING });
-		const { agent } = session;
-		const originalEffort = session.thinkingLevel;
-		const baseline = effortEntries(manager).length;
-		const effortEvents: (ThinkingLevel | undefined)[] = [];
-		const unsubscribe = session.subscribe(event => {
-			if (event.type === "thinking_level_changed") effortEvents.push(event.thinkingLevel);
-		});
-		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-		const removeStop = agent.addBeforeModelCall(() => ({ stop: true }));
-		try {
-			expect(await sendSessionUserInput(session, TARGET, { tag: TAG })).toEqual({ handled: "prompt" });
-			expect(persistedTranscript(manager)).toContainEqual({ text: TARGET, tag: TAG });
-			expect(withdraw(session, [TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [] });
-			expect(mock.calls).toHaveLength(0);
-			expect(session.thinkingLevel).toBe(originalEffort);
-			expect(effortEvents).toEqual([]);
-			expect(effortEntries(manager)).toHaveLength(baseline);
-			removeStop();
-
-			if (replaceOriginal) {
-				const removeReplacement = agent.addBeforeModelCall(context => {
-					context.messages = context.messages.map(message =>
-						message.role === "user" && contentText(message) === TARGET
-							? { role: "user", content: OTHER, tag: TAG, timestamp: message.timestamp }
-							: message,
-					);
-				});
-				try {
-					await agent.continue();
-				} finally {
-					removeReplacement();
-				}
-				expect(mock.calls).toHaveLength(1);
-				expect(mock.calls[0]?.context.messages.map(contentText)).toContain(OTHER);
-				expect(mock.calls[0]?.context.messages.map(contentText)).not.toContain(TARGET);
-				expect(mock.calls[0]?.options?.reasoning).toBe(toReasoningEffort(originalEffort));
-				expect(effortEvents).toEqual([]);
-				expect(effortEntries(manager)).toHaveLength(baseline);
-				await agent.prompt(TYPED);
-			} else {
-				await agent.continue();
-			}
-
-			expect(mock.calls.at(-1)?.context.messages.map(contentText)).toContain(TARGET);
-			expect(mock.calls.at(-1)?.options?.reasoning).toBe(Effort.Low);
-			await agent.prompt("one more request");
-			expect(mock.calls.at(-1)?.context.messages.map(contentText)).toContain(TARGET);
-			expect(mock.calls.at(-1)?.options?.reasoning).toBe(Effort.Low);
-			expect(classify).toHaveBeenCalledTimes(1);
-			expect(session.autoResolvedThinkingLevel()).toBe(Effort.Low);
-			expect(effortEvents).toEqual([Effort.Low]);
-			expect(
-				effortEntries(manager)
-					.slice(baseline)
-					.map(entry => entry.thinkingLevel),
-			).toEqual([Effort.Low]);
-			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
-				{ text: TARGET, tag: TAG },
-			]);
-		} finally {
-			removeStop();
-			classify.mockRestore();
-			unsubscribe();
-		}
-	});
-
-	it("keeps the later untagged chillax when the opening request also holds a tagged classification", async () => {
+	it("applies a queued chillax after an opening prompt's ordinary auto classification", async () => {
 		const { session, manager, mock } = await createSession([], undefined, true, {
 			modelId: "claude-sonnet-5-5",
 			thinkingLevel: AUTO_THINKING,
@@ -967,83 +709,6 @@ describe("AgentSession tagged queue withdrawal", () => {
 		} finally {
 			release.resolve();
 			maintenance.mockRestore();
-			classify.mockRestore();
-			await sending;
-		}
-	});
-
-	it("does not apply an old tagged classification after a pre-prompt model switch", async () => {
-		const { session, manager, mock } = await createSession([]);
-		session.setThinkingLevel(AUTO_THINKING);
-		const original = session.model!;
-		const promoted = getBundledModel("anthropic", "claude-opus-4-6")!;
-		const requestedModels: string[] = [];
-		const stream = session.agent.streamFn;
-		session.agent.streamFn = (model, context, options) => {
-			requestedModels.push(model.id);
-			return stream(model, context, options);
-		};
-		const classify = classifyWithUsage(original, Effort.Low);
-		const maintenance = spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
-			() => session.setModelTemporary(promoted, undefined, { ephemeral: true }),
-		);
-		try {
-			await sendSessionUserInput(session, TARGET, { tag: TAG });
-			const expected = resolveConfiguredThinkingLevel(promoted, AUTO_THINKING);
-			expect(mock.calls.map(call => call.options?.reasoning)).toEqual([toReasoningEffort(expected)]);
-			expect(requestedModels).toEqual([promoted.id]);
-			expect(mock.calls[0]?.context.messages.map(contentText)).toContain(TARGET);
-			expect(persistedTranscript(manager)).toContainEqual({ text: TARGET, tag: TAG });
-			expect(session.model?.id).toBe(promoted.id);
-			expect(session.thinkingLevel).toBe(expected);
-			expect(session.autoResolvedThinkingLevel()).toBeUndefined();
-			expect(effortEntries(manager).map(entry => entry.thinkingLevel)).not.toContain(Effort.Low);
-			expect(
-				manager.getEntries().filter(entry => entry.type === "model_usage" && entry.purpose === "auto-thinking"),
-			).toEqual([expect.objectContaining({ model: original.id })]);
-		} finally {
-			maintenance.mockRestore();
-			classify.mockRestore();
-		}
-	});
-
-	it("keeps the effort for the captured model when the session selects a different model during credentials", async () => {
-		const { session, manager, mock } = await createSession([], undefined, true, { thinkingLevel: AUTO_THINKING });
-		const original = session.model!;
-		const initialEffort = toReasoningEffort(session.thinkingLevel);
-		const next = getBundledModel("anthropic", "claude-opus-4-6")!;
-		const classify = spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Low);
-		const resolving = Promise.withResolvers<void>();
-		const credential = Promise.withResolvers<string>();
-		session.agent.getApiKey = () => () => {
-			resolving.resolve();
-			return credential.promise;
-		};
-		const models: string[] = [];
-		const stream = session.agent.streamFn;
-		session.agent.streamFn = (model, context, options) => {
-			models.push(model.id);
-			return stream(model, context, options);
-		};
-		const sending = sendSessionUserInput(session, TARGET, { tag: TAG });
-		try {
-			await withTimeout(resolving.promise, 2_000, "the original draft did not reach credentials");
-			session.agent.setModel(next);
-			session.setThinkingLevel(ThinkingLevel.Off);
-			credential.resolve("test-key");
-			expect(await sending).toEqual({ handled: "prompt" });
-			await session.agent.prompt("independent next request");
-			expect(models).toEqual([original.id, next.id]);
-			expect(mock.calls.map(call => [call.options?.reasoning, call.options?.disableReasoning])).toEqual([
-				[initialEffort, false],
-				[undefined, true],
-			]);
-			expect(persistedTranscript(manager).filter(message => message.tag === TAG)).toEqual([
-				{ text: TARGET, tag: TAG },
-			]);
-			expect(session.thinkingLevel).toBe(ThinkingLevel.Off);
-		} finally {
-			credential.resolve("test-key");
 			classify.mockRestore();
 			await sending;
 		}
@@ -1330,8 +995,6 @@ describe("AgentSession tagged queue withdrawal", () => {
 	])(
 		"preserves live output budget at $kind admission and delivery (args: '$args', withdraw: $withdrawAtDelivery)",
 		async ({ kind, args, total, withdrawAtDelivery }) => {
-			const admissionEntered = Promise.withResolvers<void>();
-			const releaseAdmission = Promise.withResolvers<void>();
 			const competingStarted = Promise.withResolvers<void>();
 			const releaseCompeting = Promise.withResolvers<void>();
 			const deliveryEntered = Promise.withResolvers<void>();
@@ -1365,8 +1028,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 				).rejects.toThrow("turn token budget exhausted (11/10 output tokens)");
 			};
 			const submit = () => {
-				const inputAdmission = session.admitQueuedInput(TAG, "steer");
-				const options = { inputAdmission, streamingBehavior: "steer" as const };
+				const options = { streamingBehavior: "steer" as const };
 				const pending =
 					kind === "typed"
 						? session.prompt(`candidate ${args}`.trimEnd(), { ...options, tag: TAG })
@@ -1381,32 +1043,16 @@ describe("AgentSession tagged queue withdrawal", () => {
 								},
 								options,
 							);
-				return pending.finally(() => inputAdmission.finish());
+				return pending;
 			};
-			const preflight = spyOn(session.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
-				admissionEntered.resolve();
-				await releaseAdmission.promise;
-				return "test-key";
-			});
 			const removeGate = session.agent.addBeforeModelCallHook(async (_signal, context) => {
 				if (!context.messages.some(message => contentText(message).includes("candidate"))) return;
 				deliveryEntered.resolve();
 				await releaseDelivery.promise;
 			});
-			const admitting = submit();
-			let competing: Promise<void> | undefined;
+			const competing = session.agent.prompt("independent work");
 			try {
-				await withTimeout(admissionEntered.promise, 2_000, "tagged admission did not reach preflight");
-				competing = session.agent.prompt("independent work");
 				await withTimeout(competingStarted.promise, 2_000, "competing turn did not reach the provider");
-				await assertHardCap();
-				expect(withdraw(session, [TAG]).withdrawn).toEqual([
-					expect.objectContaining({ tag: TAG, state: "admitting" }),
-				]);
-				releaseAdmission.resolve();
-				await admitting;
-				await assertHardCap();
-
 				await submit();
 				await assertHardCap();
 				releaseCompeting.resolve();
@@ -1437,12 +1083,10 @@ describe("AgentSession tagged queue withdrawal", () => {
 					expect(session.messages.map(tagOf)).toContain(TAG);
 				}
 			} finally {
-				preflight.mockRestore();
 				removeGate();
-				releaseAdmission.resolve();
 				releaseCompeting.resolve();
 				releaseDelivery.resolve();
-				await Promise.all([admitting, competing]);
+				await competing;
 			}
 		},
 	);
@@ -1558,147 +1202,137 @@ describe("AgentSession tagged queue withdrawal", () => {
 		});
 	}
 
-	it.each([
-		{
-			name: "closes an opening aside wake without a turn when its only input and companion are withdrawn",
-			planNotice: false,
-		},
-		{
-			name: "drops generated context for a withdrawn opening aside and sends it on the next actual request",
-			planNotice: true,
-		},
-	])("$name", async ({ planNotice }) => {
-		const harness = await createParkedSession([], undefined, planNotice);
-		const { session, manager, mock, streamStarted } = harness;
-		const planText = "Use a table to record the results.";
-		const retainedNotice = expect.objectContaining({
-			type: "custom_message",
-			customType: "plan-mode-reference",
-			content: expect.stringContaining(planText),
-		});
-		const wakeReached = Promise.withResolvers<readonly AgentMessage[]>();
-		const releaseWake = Promise.withResolvers<void>();
-		const holdWake = async (messages: readonly AgentMessage[]): Promise<void> => {
-			if (!messages.some(message => tagOf(message) === TAG || contentText(message).includes(TARGET))) return;
-			wakeReached.resolve(messages);
-			await releaseWake.promise;
-		};
-		const removeGate = planNotice
-			? session.agent.addBeforeModelCall(context => holdWake(context.messages))
-			: session.agent.addBeforeModelCallHook((_signal, context) => holdWake(context.messages));
-		const running = session.prompt("first task");
-		try {
-			await streamStarted;
-			if (planNotice) {
-				const url = "local://approved-plan.md";
-				const file = resolveLocalUrlToPath(url, {
-					getArtifactsDir: () => manager.getArtifactsDir(),
-					getSessionId: () => manager.getSessionId(),
+	it.each([undefined, false, true])(
+		"O1: an opening aside still records on abort (interrupt option: %s)",
+		async forInterrupt => {
+			const { session, manager, mock, streamStarted } = await createParkedSession();
+			const credentialStarted = Promise.withResolvers<AbortSignal | undefined>();
+			const credential = Promise.withResolvers<string>();
+			const turnEvents: ("turn_start" | "turn_end")[] = [];
+			const unsubscribe = session.agent.subscribe(event => {
+				if (event.type === "turn_start" || event.type === "turn_end") turnEvents.push(event.type);
+			});
+			const running = session.prompt("first task");
+			try {
+				await streamStarted;
+				const queued = await queueTarget(session, "aside", { companion: true });
+				expect(withdraw(session, [TAG], { forInterrupt })).toEqual({
+					withdrawn: [{ tag: TAG, queue: "aside", state: "queued", ...queued }],
+					taken: [],
 				});
-				await mkdir(dirname(file), { recursive: true });
-				await Bun.write(file, `# Approved plan\n\n${planText}\n`);
-				session.setPlanReferencePath(url);
+				await queueTarget(session, "aside", { companion: true });
+				session.agent.getApiKey =
+					() =>
+					({ signal }) => {
+						credentialStarted.resolve(signal);
+						return credential.promise;
+					};
+				// The first run ends without an Esc, so the stranded aside starts its own wake.
+				session.agent.abort();
+				const signal = await withTimeout(credentialStarted.promise, 2_000, "the wake did not reach credentials");
+				expect(mock.calls).toHaveLength(1);
+				expect(session.agent.hasQueuedAsides?.()).toBe(false);
+				expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
+				if (forInterrupt !== undefined) {
+					expect(withdraw(session, [TAG], { forInterrupt })).toEqual({ withdrawn: [], taken: [TAG] });
+				}
+				const aborting = session.abort(interrupt);
+				expect(signal?.aborted).toBe(true);
+				credential.resolve("test-key");
+				await aborting;
+				await running;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(1);
+				expect(turnEvents).toEqual(["turn_start", "turn_end", "turn_start", "turn_end"]);
+				expect(persistedTranscript(manager)).toContainEqual({ tag: TAG, text: TARGET });
+				expect(persistedTranscript(manager).map(message => message.text)).toContain(NOTICE);
+				expect(withdraw(session, [TAG])).toEqual({ withdrawn: [], taken: [] });
+				await session.prompt("after the aborted wake");
+				expect(mock.calls).toHaveLength(2);
+				expect(mock.calls[1]?.context.messages.map(contentText)).toContain(TARGET);
+			} finally {
+				credential.resolve("test-key");
+				unsubscribe();
+				if (session.isStreaming) await session.abort(interrupt);
+				await running;
 			}
-			const target = await queueTarget(session, "aside", { companion: true });
-			// Let the stranded aside start a wake instead of folding it at a user interrupt.
-			session.agent.abort();
-			const wakeMessages = await wakeReached.promise;
-			if (planNotice) expect(wakeMessages.map(contentText).join("\n")).toContain(planText);
-			expect(mock.calls).toHaveLength(1);
-			expect(session.agent.hasQueuedAsides?.()).toBe(false);
-			const assistants = () =>
-				manager.getBranch().filter(entry => entry.type === "message" && entry.message.role === "assistant");
-			const before = assistants();
-			expect(before).toHaveLength(1);
-			const result = withdraw(session, [TAG], { forInterrupt: true });
-			const aborting = session.abort(interrupt);
-			releaseWake.resolve();
-			await aborting;
-			await running;
-			await session.waitForIdle();
-			expect(result).toEqual({
-				withdrawn: [{ tag: TAG, queue: "aside", state: "drained", ...target }],
-				taken: [],
-			});
-			expect(mock.calls).toHaveLength(1);
-			expect(assistants()).toEqual(before);
-			expect(persistedTranscript(manager).map(message => message.text)).not.toContain(NOTICE);
-			if (planNotice) expect(manager.getBranch()).not.toContainEqual(retainedNotice);
-			await session.prompt("after the withdrawn wake");
-			expect(mock.calls).toHaveLength(2);
-			expect(mock.calls[1]?.context.messages.map(contentText)).not.toContain(NOTICE);
-			expect(mock.calls[1]?.context.messages.map(contentText)).not.toContain(TARGET);
-			if (planNotice) {
-				expect(mock.calls[1]?.context.messages.map(contentText).join("\n")).toContain(planText);
-				expect(manager.getBranch()).toContainEqual(retainedNotice);
+		},
+	);
+
+	it.each([false, true])(
+		"O2: withdraws an aside and its companion while its wake waits for context replacement (interrupt: %s)",
+		async forInterrupt => {
+			const streamStarted = Promise.withResolvers<void>();
+			const compactionStarted = Promise.withResolvers<void>();
+			const releaseCompaction = Promise.withResolvers<void>();
+			const { session, manager, mock } = await createSession(
+				[
+					{ content: ["earlier answer"] },
+					() => {
+						streamStarted.resolve();
+						return { content: ["working"], delayMs: 60_000 };
+					},
+				],
+				undefined,
+				true,
+				{
+					beforeCompact: () => {
+						compactionStarted.resolve();
+						return releaseCompaction.promise;
+					},
+				},
+			);
+			await session.prompt("earlier task");
+			let compacting: Promise<void> | undefined;
+			let target: Awaited<ReturnType<typeof queueTarget>> | undefined;
+			try {
+				// Mode teardown holds the continuation until its original run settles, so
+				// the three asides reach one wake while compaction is replacing the context.
+				await session.runModeExitTeardown(async () => {
+					const running = session.prompt("now working");
+					try {
+						await withTimeout(streamStarted.promise, 2_000, "the original run did not reach its model");
+						await queueInput(session, "aside", TYPED);
+						target = await queueTarget(session, "aside", { companion: true });
+						await queueInput(session, "aside", OTHER, OTHER_TAG);
+					} finally {
+						session.agent.abort();
+						await running;
+					}
+					cfgCompactionEnabled.set(session.settings, true);
+					cfgCompactionKeepRecentTokens.set(session.settings, 1);
+					compacting = session.runIdleCompaction();
+					await withTimeout(compactionStarted.promise, 2_000, "idle compaction did not start");
+				});
+				if (!target) throw new Error("the tagged aside did not enter the original run's queue");
+				expect(session.agent.hasQueuedAsides?.()).toBe(false);
+				expect(session.ircWakesPending).toBe(true);
+				expect(mock.calls).toHaveLength(2);
+				expect(withdraw(session, [TAG], { forInterrupt })).toEqual({
+					withdrawn: [{ tag: TAG, queue: "aside", state: "queued", ...target }],
+					taken: [],
+				});
+				releaseCompaction.resolve();
+				await compacting;
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(3);
+				const asideTexts = new Set([TYPED, OTHER, TARGET, NOTICE]);
+				const request = mock.calls[2]?.context.messages.map(contentText).filter(text => asideTexts.has(text));
+				expect(request).toEqual([TYPED, OTHER]);
+				const transcript = persistedTranscript(manager);
+				expect(transcript.filter(({ text }) => asideTexts.has(text))).toEqual([
+					{ text: TYPED, tag: undefined },
+					{ text: OTHER, tag: OTHER_TAG },
+				]);
+				expect(transcript.map(({ tag }) => tag)).not.toContain(TAG);
+				assertTagGone(session);
+			} finally {
+				releaseCompaction.resolve();
+				await compacting;
+				await session.waitForIdle();
 			}
-		} finally {
-			releaseWake.resolve();
-			removeGate();
-			if (session.isStreaming) await session.abort(interrupt);
-			await running;
-		}
-	});
-
-	it("does not open a turn when an opening aside is withdrawn during credential resolution", async () => {
-		const { session, manager, mock, streamStarted } = await createParkedSession();
-		const credentialStarted = Promise.withResolvers<AbortSignal | undefined>();
-		const credential = Promise.withResolvers<string>();
-		const turnEvents: ("turn_start" | "turn_end")[] = [];
-		const unsubscribe = session.agent.subscribe(event => {
-			if (event.type === "turn_start" || event.type === "turn_end") turnEvents.push(event.type);
-		});
-
-		const running = session.prompt("first task");
-		try {
-			await streamStarted;
-			const target = await queueTarget(session, "aside", { companion: true });
-			session.agent.getApiKey =
-				() =>
-				({ signal }) => {
-					credentialStarted.resolve(signal);
-					return credential.promise;
-				};
-			// Stop the first run without an Esc so the stranded aside starts its own wake.
-			session.agent.abort();
-			const wakeSignal = await credentialStarted.promise;
-			expect(mock.calls).toHaveLength(1);
-			expect(session.agent.hasQueuedAsides?.()).toBe(false);
-			const before = persistedTranscript(manager);
-			expect(before.some(message => message.tag === TAG || message.text === NOTICE)).toBe(false);
-
-			const result = withdraw(session, [TAG], { forInterrupt: true });
-			const aborting = session.abort(interrupt);
-			const abortedBeforeCredential = wakeSignal?.aborted;
-			credential.resolve("test-key");
-			await aborting;
-			await running;
-			await session.waitForIdle();
-
-			expect(abortedBeforeCredential).toBe(true);
-			expect(result).toEqual({
-				withdrawn: [{ tag: TAG, queue: "aside", state: "drained", ...target }],
-				taken: [],
-			});
-			expect(mock.calls).toHaveLength(1);
-			expect(turnEvents).toEqual(["turn_start", "turn_end"]);
-			expect(persistedTranscript(manager)).toEqual(before);
-			assertTagGone(session, target.companions);
-
-			await session.prompt("after the withdrawn wake");
-			expect(mock.calls).toHaveLength(2);
-			const request = mock.calls[1]?.context.messages.map(contentText).join("\n");
-			expect(request).toContain("after the withdrawn wake");
-			expect(request).not.toContain(TARGET);
-			expect(request).not.toContain(NOTICE);
-			expect(turnEvents).toEqual(["turn_start", "turn_end", "turn_start", "turn_end"]);
-		} finally {
-			credential.resolve("test-key");
-			unsubscribe();
-			if (session.isStreaming) await session.abort(interrupt);
-			await running;
-		}
-	});
+		},
+	);
 
 	it.each(["steer", "aside"] as const)(
 		"does not withdraw an emitted %s before its transcript append",

@@ -817,7 +817,7 @@ export interface WithdrawnQueuedInput {
 export interface WithdrawQueuedResult {
 	/** Removed inputs in queue order. */
 	readonly withdrawn: readonly WithdrawnQueuedInput[];
-	/** Matching tags a running turn already took, left in place unless `forInterrupt` is set. */
+	/** Matching tags owned by a run and not withdrawn. Opening inputs are taken with either option. */
 	readonly taken: readonly string[];
 }
 
@@ -2537,7 +2537,7 @@ export interface SendUserInputOptions {
  * - `command`: handled locally and submitted nothing itself: a command ran (`output` is what a built-in
  *   printed), an extension `input` handler consumed the text, or no text was left to send.
  * - `skill`: `/skill:<name>` was submitted as the user's skill prompt message, carrying the caller's `tag`.
- * - `withdrawn`: the host withdrew the tagged input before it was queued or started a turn.
+ * - `withdrawn`: the host withdrew the tagged input while it was being prepared for a queue.
  * - `terminal-only`: a built-in only the interactive terminal runs (e.g. `/new`, `/resume`); nothing was sent.
  * - `unavailable`: the host mode does not wire `sendUserInput`, or the interactive session is joined to a collab
  *   session as a guest, where extension-initiated turns are host-only; nothing was sent or run.

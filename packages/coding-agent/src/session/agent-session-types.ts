@@ -544,11 +544,11 @@ export interface AgentSessionConfig {
  */
 export type InputOrigin = "outside" | "inside";
 
-/** Lifetime of a tagged extension submission, until it is queued, starts, or is dropped. */
+/** Lifetime of a tagged extension input being prepared for a queue. */
 export interface QueuedInputAdmission {
 	readonly withdrawn: boolean;
 	readonly signal: AbortSignal;
-	/** End withdrawal by admission; transfer any staging only when the record was admitted. */
+	/** Stop tracking admission. Transfer staged effects only if the input entered the queue. */
 	finish(admitted?: boolean): void;
 	/** Resume tracking only if a local command returned prompt text. */
 	resumePrompt(): void;

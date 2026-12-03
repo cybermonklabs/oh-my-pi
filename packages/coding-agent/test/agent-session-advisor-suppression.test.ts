@@ -901,7 +901,8 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		});
 		const preparing = sendSessionUserInput(session, "held direct prompt", { tag: "held-input" });
 		try {
-			await withTimeout(entered.promise, 2_000, "tagged admission did not reach preflight");
+			await withTimeout(entered.promise, 2_000, "the native opener did not reach preflight");
+			session.suppressAutoResumeUntilPrompt();
 			session.agent.setFollowUpMode(mode);
 			// This older record lacks an independent wake. In all mode the tagged
 			// candidate can authorize the batch only if it is still present after the wait.
@@ -911,9 +912,10 @@ describe("AgentSession advisor auto-resume suppression", () => {
 			).toEqual({
 				handled: "prompt",
 			});
-			expect(session.withdrawQueued(["held-input"]).withdrawn).toHaveLength(1);
+			const aborting = session.abort();
 			release.resolve();
-			expect(await preparing).toEqual({ handled: "withdrawn" });
+			await aborting;
+			expect(await preparing).toEqual({ handled: "prompt" });
 			if (mode === "all") {
 				await withTimeout(dequeueEntered.promise, 2_000, "tagged follow-up did not wake the drain");
 			}
@@ -1000,48 +1002,6 @@ describe("AgentSession advisor auto-resume suppression", () => {
 				.getEntries()
 				.filter(entry => entry.type === "custom_message" && entry.customType === BACKGROUND_TYPE),
 		).toHaveLength(1);
-	});
-
-	it("folds an unrelated background completion when the only tagged prompt is withdrawn", async () => {
-		const { session, sessionManager, mock, streamStarted } = await createParkedSession([
-			{ content: ["must not auto-resume"] },
-		]);
-		registerBackgroundDelivery(session);
-		const running = session.prompt("do the thing");
-		await streamStarted;
-		await session.abort({ reason: USER_INTERRUPT_LABEL });
-		await running;
-		await session.waitForIdle();
-
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const preflight = spyOn(session.modelRegistry, "getApiKey").mockImplementationOnce(async () => {
-			entered.resolve();
-			await release.promise;
-			return "test-key";
-		});
-		const sending = sendSessionUserInput(session, "withdraw before claim", { tag: "bridge-msg-1" });
-		try {
-			await withTimeout(entered.promise, 2_000, "tagged admission did not reach preflight");
-			const delivered = session.yieldQueue.enqueueWithReceipt(BACKGROUND_TYPE, "subagent finished");
-			expect(session.withdrawQueued(["bridge-msg-1"]).withdrawn).toEqual([
-				expect.objectContaining({ state: "admitting" }),
-			]);
-			release.resolve();
-			expect(await sending).toEqual({ handled: "withdrawn" });
-			await delivered;
-			await session.waitForIdle();
-			expect(mock.calls.length).toBe(1);
-			expect(
-				sessionManager
-					.getEntries()
-					.filter(entry => entry.type === "custom_message" && entry.customType === BACKGROUND_TYPE),
-			).toHaveLength(1);
-		} finally {
-			preflight.mockRestore();
-			release.resolve();
-			await sending;
-		}
 	});
 
 	it("wakes on a background completion when the user interrupt stopped nothing", async () => {

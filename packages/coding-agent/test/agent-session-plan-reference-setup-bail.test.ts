@@ -217,21 +217,14 @@ describe("AgentSession plan-reference delivery tracking (issue #4094)", () => {
 
 	it.each([
 		{
-			name: "a tagged prompt withdrawn in the busy idle retry leaves the approved plan for another request",
-			withdraw: true,
-			reapprove: false,
-		},
-		{
 			name: "a tagged prompt that wins the idle retry does not resend the competing run's plan reference",
-			withdraw: false,
 			reapprove: false,
 		},
 		{
 			name: "replays only the replacement approval recorded by the competing run",
-			withdraw: false,
 			reapprove: true,
 		},
-	])("$name", async ({ withdraw, reapprove }) => {
+	])("$name", async ({ reapprove }) => {
 		const { session, sessionManager, observedCalls } = await createHarness();
 		const { agent } = session;
 		const planUrl = "local://approved-busy-plan.md";
@@ -280,29 +273,19 @@ describe("AgentSession plan-reference delivery tracking (issue #4094)", () => {
 				session.setPlanReferencePath(expectedPlanUrl);
 				sessionManager.appendModeChange("none", { approvedPlanFilePath: expectedPlanUrl });
 			}
-			if (withdraw) {
-				expect(session.withdrawQueued([tag])).toEqual({
-					withdrawn: [expect.objectContaining({ tag, state: "admitting" })],
-					taken: [],
-				});
-			}
+			expect(session.withdrawQueued([tag], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [tag] });
 			releaseCompeting.resolve();
 			await competing;
-			expect(await sending).toEqual({ handled: withdraw ? "withdrawn" : "prompt" });
-			expect(observedCalls).toHaveLength(withdraw ? 1 : 2);
+			expect(await sending).toEqual({ handled: "prompt" });
+			expect(observedCalls).toHaveLength(2);
 			expect(countPlanReferences(observedCalls[0], expectedPlanUrl)).toBe(1);
 			expect(observedCalls[0]?.messageTexts.join("\n")).not.toContain("tagged work");
-			if (withdraw) await session.prompt("independent next work");
-			expect(observedCalls).toHaveLength(2);
 			expect(countPlanReferences(observedCalls[1], expectedPlanUrl)).toBe(1);
 			if (reapprove) {
 				expect(countPlanReferences(observedCalls[0], planUrl)).toBe(0);
 				expect(countPlanReferences(observedCalls[1], planUrl)).toBe(0);
 			}
-			expect(observedCalls[1]?.messageTexts.join("\n")).toContain(
-				withdraw ? "independent next work" : "tagged work",
-			);
-			if (withdraw) expect(observedCalls[1]?.messageTexts.join("\n")).not.toContain("tagged work");
+			expect(observedCalls[1]?.messageTexts.join("\n")).toContain("tagged work");
 			expect(
 				sessionManager
 					.getBranch()
@@ -322,19 +305,12 @@ describe("AgentSession plan-reference delivery tracking (issue #4094)", () => {
 		{
 			name: "uses the plan approved after a tagged prompt read its earlier reference",
 			samePath: false,
-			withdraw: false,
 		},
 		{
 			name: "uses a new approval of the same path, not the preview from its earlier approval",
 			samePath: true,
-			withdraw: false,
 		},
-		{
-			name: "leaves a replacement approval pending when its tagged prompt is withdrawn",
-			samePath: true,
-			withdraw: true,
-		},
-	])("$name", async ({ samePath, withdraw }) => {
+	])("$name", async ({ samePath }) => {
 		const { session, sessionManager, observedCalls } = await createHarness();
 		const historyUrl = "local://recorded-approval.md";
 		writePlanFile(sessionManager, historyUrl, "# Recorded plan\n\nHISTORY-APPROVAL-MARKER\n");
@@ -373,22 +349,14 @@ describe("AgentSession plan-reference delivery tracking (issue #4094)", () => {
 			writePlanFile(sessionManager, newUrl, "# New plan\n\nNEW-APPROVAL-MARKER\n");
 			session.setPlanReferencePath(newUrl);
 			sessionManager.appendModeChange("none", { approvedPlanFilePath: newUrl });
-			if (withdraw) {
-				expect(session.withdrawQueued([tag]).withdrawn).toEqual([expect.objectContaining({ state: "admitting" })]);
-			}
 			release.resolve();
-			expect(await sending).toEqual({ handled: withdraw ? "withdrawn" : "prompt" });
-			if (withdraw) {
-				expect(observedCalls).toHaveLength(1);
-				await session.prompt("independent work");
-			}
+			expect(await sending).toEqual({ handled: "prompt" });
 			const first = observedCalls[1];
 			expect(countPlanReferences(first, newUrl)).toBe(1);
 			expect(countPlanReferences(first, historyUrl)).toBe(1);
 			expect(first?.messageTexts.join("\n")).toContain("NEW-APPROVAL-MARKER");
 			expect(first?.messageTexts.join("\n")).not.toContain("OLD-APPROVAL-MARKER");
 			if (!samePath) expect(countPlanReferences(first, oldUrl)).toBe(0);
-			if (withdraw) expect(first?.messageTexts.join("\n")).not.toContain("tagged work");
 
 			await session.prompt("independent next work");
 			expect(countPlanReferences(observedCalls[2], newUrl)).toBe(1);
@@ -400,58 +368,6 @@ describe("AgentSession plan-reference delivery tracking (issue #4094)", () => {
 		} finally {
 			release.resolve();
 			gate.mockRestore();
-			await sending;
-		}
-	});
-
-	it.each([
-		{ name: "rebuilds a claimed tagged draft when approval changes at the model gate", stop: false },
-		{ name: "does not record or consume a stale approval when the model gate stops the tagged prompt", stop: true },
-	])("$name", async ({ stop }) => {
-		const { session, sessionManager, observedCalls } = await createHarness();
-		const planUrl = "local://gate-approval.md";
-		writePlanFile(sessionManager, planUrl, "# Approved plan\n\nBEFORE-GATE\n");
-		session.setPlanReferencePath(planUrl);
-		const entered = Promise.withResolvers<string>();
-		const release = Promise.withResolvers<void>();
-		let firstGate = true;
-		const removeGate = session.agent.addBeforeModelCall(async context => {
-			if (!firstGate) return;
-			firstGate = false;
-			entered.resolve(context.messages.map(getMessageText).join("\n"));
-			await release.promise;
-			if (stop) return { stop: true };
-		});
-		const sending = sendSessionUserInput(session, "tagged gate work", { tag: "gate-tag" });
-		try {
-			const initialDraft = await withTimeout(
-				Promise.race([
-					entered.promise,
-					sending.then(result => {
-						throw new Error(`Prompt returned ${result.handled} before the model gate`);
-					}),
-				]),
-				2_000,
-				"the tagged prompt did not reach the model gate",
-			);
-			expect(initialDraft).toContain("BEFORE-GATE");
-			writePlanFile(sessionManager, planUrl, "# Reapproved plan\n\nAFTER-GATE\n");
-			session.setPlanReferencePath(planUrl);
-			release.resolve();
-			expect(await sending).toEqual({ handled: "prompt" });
-			if (stop) {
-				expect(observedCalls).toHaveLength(0);
-				expect(session.messages.map(getMessageText).join("\n")).not.toContain("BEFORE-GATE");
-				await session.prompt("next request after the stop");
-			}
-			expect(countPlanReferences(observedCalls[0], planUrl)).toBe(1);
-			expect(observedCalls[0]?.messageTexts.join("\n")).toContain("AFTER-GATE");
-			expect(observedCalls[0]?.messageTexts.join("\n")).not.toContain("BEFORE-GATE");
-			await session.prompt("continue the current approval");
-			expect(countPlanReferences(observedCalls[1], planUrl)).toBe(1);
-		} finally {
-			release.resolve();
-			removeGate();
 			await sending;
 		}
 	});

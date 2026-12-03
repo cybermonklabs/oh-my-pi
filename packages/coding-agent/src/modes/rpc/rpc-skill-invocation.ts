@@ -54,6 +54,7 @@ export interface RpcSkillCommandOptions {
 	images?: ImageContent[];
 	/** Caller correlation id recorded as `tag` on the skill prompt message. */
 	tag?: string;
+	/** Present only while the skill is being prepared for a queue. */
 	inputAdmission?: QueuedInputAdmission;
 	/** `"outside"` when a person or a client sent the invocation: it ends the session's cyber-policy hold. */
 	origin?: InputOrigin;

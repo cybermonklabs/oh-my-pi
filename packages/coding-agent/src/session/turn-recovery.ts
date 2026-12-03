@@ -2,7 +2,6 @@ import {
 	type Agent,
 	AgentBusyError,
 	type AgentMessage,
-	type AgentPromptOptions,
 	isSyntheticToolResultMessage,
 	type ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -15,6 +14,7 @@ import type {
 	Model,
 	ModelUsageHealth,
 	TextContent,
+	ToolChoice,
 	AnthropicFallbackCreditHandle,
 } from "@oh-my-pi/pi-ai";
 import {
@@ -24,7 +24,6 @@ import {
 	parseRateLimitReason,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
@@ -64,7 +63,6 @@ import type { ResetRecoveryResult } from "./codex-auto-reset";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type {
 	InitialRetryFallbackState,
-	QueuedInputAdmission,
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
@@ -1348,11 +1346,10 @@ export class TurnRecovery {
 	 *  caller mark the exact moment its own run went live. */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
-		options?: AgentPromptOptions,
+		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
-		admission?: QueuedInputAdmission,
-	): Promise<boolean> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, admission);
+	): Promise<void> {
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
 	}
 
 	/**
@@ -4709,23 +4706,11 @@ export class TurnRecovery {
 
 	async #promptAgentWithIdleRetry(
 		messages: AgentMessage[],
-		options?: AgentPromptOptions,
+		options?: { toolChoice?: ToolChoice },
 		onClaimed?: () => void,
-		admission?: QueuedInputAdmission,
-	): Promise<boolean> {
+	): Promise<void> {
 		const deadline = Date.now() + 30_000;
-		const claimOptions = admission
-			? {
-					...options,
-					onClaimed: () => {
-						// A successful synchronous claim is the withdrawal cutoff.
-						admission.finish(true);
-						options?.onClaimed?.();
-					},
-				}
-			: options;
 		for (;;) {
-			if (admission?.withdrawn) return false;
 			// A claim whose synchronous prefix throws (busy agent, missing
 			// model) returns an already-rejected promise. Probe for that
 			// before firing `onClaimed`: a busy-retry parked behind an
@@ -4734,7 +4719,7 @@ export class TurnRecovery {
 			// still surfaces at the await below.
 			let claimFailed = false;
 			try {
-				const claim = this.#host.agent.prompt(messages, claimOptions).then(undefined, error => {
+				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
 					claimFailed = true;
 					throw error;
 				});
@@ -4744,21 +4729,15 @@ export class TurnRecovery {
 				await Promise.resolve();
 				if (!claimFailed) onClaimed?.();
 				await claim;
-				return true;
+				return;
 			} catch (err) {
 				if (!(err instanceof AgentBusyError)) {
 					throw err;
 				}
-				if (admission?.withdrawn) return false;
 				if (Date.now() >= deadline) {
 					throw new PromptIdleWaitTimeoutError();
 				}
-				try {
-					await raceWithSignal(this.#host.agent.waitForIdle(), admission?.signal);
-				} catch (error) {
-					if (admission?.withdrawn) return false;
-					throw error;
-				}
+				await this.#host.agent.waitForIdle();
 			}
 		}
 	}

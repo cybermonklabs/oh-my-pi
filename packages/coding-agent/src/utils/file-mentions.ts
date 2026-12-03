@@ -237,7 +237,6 @@ export async function generateFileMentionMessages(
 					continue;
 				}
 				const buffer = await fs.readFile(absolutePath);
-				if (options?.signal?.aborted) return [];
 				if (buffer.length === 0) {
 					continue;
 				}
@@ -337,7 +336,6 @@ export async function generateFileMentionMessages(
 			}
 
 			const content = await Bun.file(absolutePath).text();
-			if (options?.signal?.aborted) return [];
 			const snapshotStore = options?.useHashLines ? options.snapshotStore : undefined;
 			const normalized = snapshotStore ? normalizeToLF(content) : content;
 			const displayText = snapshotStore ? splitAddressableFileLines(normalized).join("\n") : normalized;

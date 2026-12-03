@@ -25,7 +25,7 @@
 
 ### Added
 
-- Extensions can synchronously withdraw tagged input with `ctx.withdrawQueued`, including a prompt that `sendUserInput` is still preparing or that a local command returned. Withdrawal does not undo the command's work. Tagged `sendUserInput` calls publish new model aliases when the session commits the input for recording. A tool can use an alias from input that the provider accepted in the same live response, before the input is recorded.
+- Extensions can use `ctx.withdrawQueued` to remove tagged input from a queue or stop `sendUserInput` from queuing it. Input that starts its own run is reported as taken and follows ordinary abort behavior. Withdrawal does not undo a local command. Queued input authorizes model aliases when the session records it. A tool in the same live response can use an alias once the provider accepts its input.
 - `--resume-in-cwd` keeps the launch directory for a named resume and its restored subagents that shared the original project, without moving session files.
 - Append-only Responses sessions keep their first tool declarations and reasoning across restarts until compaction. New tools are appended to the request history, and calls to removed tools return an error.
 - A `tool_call` handler can return `deadlineMs` to bound the tool's execution time; the smallest of several applies, and the approval prompt does not count. At the deadline the call's signal aborts, OMP stops waiting for the tool even if the tool ignores the signal, and the call ends with one error result; for a model-issued call the session then asks the model again. Calls the agent loop does not dispatch (nested `xd://` device calls, Cursor exec-channel calls) are bounded by the tool wrapper
@@ -83,20 +83,17 @@
 ### Fixed
 
 - Withdrawing a tagged prompt no longer leaves its memory recall, extension context, or system prompt in the session. If a queue batch included the withdrawn prompt, its remaining inputs prepare their own context when they run.
-- A tagged prompt recorded on abort keeps its prepared recall and extension context. A later queued steer still supplies the request's system prompt, and a private override that hides the base's tool or device listing carries the missing notices.
-- Withdrawing a tagged input no longer changes reasoning effort or prompt cache affinity. Automatic thinking and `chillax` stay provisional if the input is only recorded and apply at the first request that carries it. A queued `chillax` recalculates after an interrupted delivery, but a newer explicit effort or model choice wins.
+- Queued input retains its own prepared context. A later queued steer supplies the request's system prompt, and a private override that hides the base's tool or device listing carries the missing notices.
+- Withdrawing queued input does not apply its `chillax` effort. A queued `chillax` recalculates after an interrupted delivery unless a newer explicit effort or model choice wins.
 - When a withdrawn queued message and its replacement carry identical text, an append-only request uses the effort of the input it actually carries. A provider context transform that removes the input leaves its effort pending.
-- A withdrawn tagged prompt or skill leaves the running turn's output budget intact. A tagged prompt that never starts cannot change another turn's advisor suppression, plan reminder, eager tool choices, or recovery state.
+- A withdrawn queued prompt or skill leaves the running turn's output budget, advisor suppression, and plan reminder intact.
 - Staged requests record the base and tool definitions in their own draft, not a roster that changed while credentials were loading. Ordinary requests still record the updated base when credential lookup fails.
-- Withdrawing a tagged prompt while another run holds the agent no longer drops the approved plan reference. Withdrawing the only queued input for a request leaves a pending model-switch notice for the next request without starting an extra turn.
-- A tagged prompt waiting to run uses the latest plan approval, even when the same file was approved again. A withdrawn prompt leaves the previous device-docs deferral intact and does not defer notices for another request.
-- Tagged input that an extension withdraws during prompt setup no longer reappears in the terminal editor.
+- Withdrawing the only queued input for a request leaves a pending model-switch notice for the next request without starting an extra turn.
+- Tagged input withdrawn during queue preparation does not reappear in the terminal editor. Opening prompts still use ordinary draft restoration.
 - After a host rebind, a retained command or extension handler context withdraws from the same session it aborts. If the new host does not offer withdrawal, the action is `undefined`. `sendUserInput` reads `deliverAs` and `tag` once for admission and queueing.
-- Withdrawing a tagged prompt during usage or credential checks prevents a late fallback from changing the model. A tagged prompt withdrawn while waiting for another run returns before that run finishes.
-- Withdrawing a tagged prompt while vision credentials load skips saving and describing its images. Withdrawing it while an `@file` text read is pending skips recording that file's hashline snapshot.
-- Withdrawing a tagged prompt can stop pre-prompt compaction or model promotion triggered only by that prompt before it publishes a result. Maintenance needed by recorded history still runs, and a write already in progress finishes cleanup.
-- Withdrawing a tagged task keeps the previous auto-prewalk arm and guidance. If the new task already switched back to its planning model, withdrawal restores the previous model and effort in the session and its journal unless a newer selection took over.
-- An auto-prewalk switch for a tagged prompt no longer replaces the archive view or system prompt after a newer model selection. When withdrawal restores the previous model, `model_changed` subscribers see its restored configured and effective effort together with the model.
+- Withdrawing a tagged input while it prepares to queue prevents later image-description requests for it.
+- Withdrawing a dequeued tagged follow-up preserves the previous auto-prewalk arm and guidance. If the follow-up already switched to its planning model, withdrawal restores the previous model and effort unless a newer selection took over.
+- An auto-prewalk switch for a tagged follow-up cannot replace the archive view or system prompt after a newer model selection. On rollback, `model_changed` subscribers see the restored model and effort together.
 - The `bash` tool's `jq` builtin no longer copies input at every filter step, avoiding excessive agent memory use when `jq -s` reads large files.
 - A `/tan` clone revived from disk keeps the spawn policy it ran with before parking, so its first request retains the spawn guidance in `eval`'s description. Older records without a spawn policy still deny spawning.
 - When a resumed session rebuilds its prompt after the cache entry expires, its first request still tells the model about unmounted devices announced in the conversation, even if the rebuild removes other devices from the prompt itself.

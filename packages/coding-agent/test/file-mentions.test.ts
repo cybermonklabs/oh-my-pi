@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -54,57 +54,16 @@ describe("generateFileMentionMessages path resolution", () => {
 		expect(message.files[0]?.content).toContain("export const x = 1;");
 	});
 
-	test("does not record a withdrawn hashline snapshot after a held text read", async () => {
+	test("records the hashline snapshot shown by an ordinary file mention", async () => {
 		const cwd = await createTempDir();
-		const retainedPath = path.join(cwd, "retained.txt");
-		const withdrawnPath = path.join(cwd, "withdrawn.txt");
-		await Bun.write(retainedPath, "retained text");
-		await Bun.write(withdrawnPath, "withdrawn text");
-
+		const file = path.join(cwd, "notes.txt");
+		await Bun.write(file, "some text");
 		const snapshotStore = new EditStore();
-		const options = { useHashLines: true, snapshotStore };
-		const retained = await generateFileMentionMessages(["retained.txt"], cwd, options);
-		const retainedHash = snapshotStore.headHash(retainedPath);
-		expect(retainedHash).not.toBeNull();
-		expect(retained[0]?.files[0]?.content).toContain(`[retained.txt#${retainedHash}]`);
-
-		const reading = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const realFile = Bun.file.bind(Bun);
-		const fileSpy = spyOn(Bun, "file").mockImplementation((source, options) => {
-			const file = realFile(source as string, options);
-			if (source === withdrawnPath) {
-				const text = file.text.bind(file);
-				file.text = async () => {
-					const body = await text();
-					reading.resolve();
-					await release.promise;
-					return body;
-				};
-			}
-			return file;
-		});
-		const controller = new AbortController();
-		try {
-			const pending = generateFileMentionMessages(["withdrawn.txt"], cwd, { ...options, signal: controller.signal });
-			await Promise.race([
-				reading.promise,
-				pending.then(() => {
-					throw new Error("File mention finished without reading the withdrawn file as text");
-				}),
-			]);
-			controller.abort();
-			release.resolve();
-			const messages = await pending;
-
-			expect(snapshotStore.headHash(withdrawnPath)).toBeNull();
-			expect(snapshotStore.headHash(retainedPath)).toBe(retainedHash);
-			expect(snapshotStore.headText(retainedPath)).toBe("retained text");
-			expect(messages).toEqual([]);
-		} finally {
-			release.resolve();
-			fileSpy.mockRestore();
-		}
+		const messages = await generateFileMentionMessages(["notes.txt"], cwd, { useHashLines: true, snapshotStore });
+		const hash = snapshotStore.headHash(file);
+		expect(hash).not.toBeNull();
+		expect(messages[0]?.files[0]?.content).toContain(`[notes.txt#${hash}]`);
+		expect(snapshotStore.headText(file)).toBe("some text");
 	});
 
 	test("lists an exact directory path", async () => {

@@ -422,14 +422,6 @@ export interface AgentOptions {
 
 export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
-	/** Context for a prompt that could be withdrawn before this run claimed it. */
-	inputContext?: AgentInputPreparation;
-	/** Called synchronously after this prompt wins the run, before the loop starts. */
-	onClaimed?: () => void;
-	/** Refresh history after a successful claim whose callback retired an earlier task's guidance. */
-	refreshClaimedHistory?: boolean;
-	/** False for optional choices that must not be replayed outside this run. */
-	canReplayToolChoice?: () => boolean;
 }
 
 type FollowUpWake = {
@@ -2408,7 +2400,7 @@ export class Agent {
 				if (batch.length > 0 && this.#abortController === continuationAbortController) {
 					await this.#runLoop(
 						[],
-						{ dequeued: { queue: "followUp", messages: batch }, onClaimed: followUpWake.onClaimed },
+						{ dequeued: { queue: "followUp", messages: batch, onClaimed: followUpWake.onClaimed } },
 						signal,
 						true,
 					);
@@ -2499,7 +2491,9 @@ export class Agent {
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & { dequeued?: { queue: QueuedMessageQueue; messages: AgentMessage[] } },
+		options?: AgentPromptOptions & {
+			dequeued?: { queue: QueuedMessageQueue; messages: AgentMessage[]; onClaimed?: () => void };
+		},
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
@@ -2519,7 +2513,6 @@ export class Agent {
 		const loopSignal = continuationSignal
 			? AbortSignal.any([loopAbortController.signal, continuationSignal])
 			: loopAbortController.signal;
-		if (options?.inputContext) this.#stageInputContext(loopAbortController, options.inputContext);
 		this.#state.isStreaming = true;
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
@@ -2755,7 +2748,7 @@ export class Agent {
 			},
 			softToolRequirementState: this.#softToolRequirementState,
 			onToolChoiceRejected: () => {
-				if (claimedToolChoice !== undefined && options?.canReplayToolChoice?.() !== false) {
+				if (claimedToolChoice !== undefined) {
 					this.#deferredToolChoice = { choice: claimedToolChoice };
 				}
 			},
@@ -2830,8 +2823,7 @@ export class Agent {
 		let turnOpen = false;
 
 		try {
-			options?.onClaimed?.();
-			if (options?.refreshClaimedHistory) context.messages = this.#state.messages.slice();
+			options?.dequeued?.onClaimed?.();
 			const stream = messages
 				? agentLoop(messages, context, config, loopSignal, this.streamFn)
 				: agentLoopContinue(context, config, loopSignal, this.streamFn);

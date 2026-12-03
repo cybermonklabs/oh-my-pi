@@ -9,21 +9,17 @@ import { AUTO_PREWALK_TIMEOUT_MS, type PrewalkRoute } from "@oh-my-pi/pi-coding-
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
-import type { SendUserInputResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { cfgPrewalkAuto } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { EAGER_TODO_PRELUDE_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
-import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { asGlobalFetch } from "./helpers/fetch-mock";
 
@@ -530,23 +526,6 @@ describe("AgentSession auto-prewalk", () => {
 	});
 
 	describe("one task at a time", () => {
-		function waitForTaggedSetup(
-			ready: Promise<void>,
-			sending: Promise<SendUserInputResult>,
-			stage: string,
-		): Promise<void> {
-			return withTimeout(
-				Promise.race([
-					ready,
-					sending.then(result => {
-						throw new Error(`Tagged input returned ${result.handled} before reaching ${stage}`);
-					}),
-				]),
-				2_000,
-				`Tagged input did not reach ${stage}`,
-			);
-		}
-
 		it.each([
 			["primary", PRIMARY],
 			["direct", DIRECT],
@@ -558,268 +537,15 @@ describe("AgentSession auto-prewalk", () => {
 			await f.session.prompt("task one");
 			expect(f.session.model?.id).toBe(f.target.id);
 
-			await f.session.prompt("task two");
+			expect(await sendSessionUserInput(f.session, "task two", { tag: "bridge-msg-1" })).toEqual({
+				handled: "prompt",
+			});
+			expect(f.session.messages.some(message => "tag" in message && message.tag === "bridge-msg-1")).toBe(true);
 
 			expect(asked(calls).at(-1)?.model).toBe(f.primary.id);
 			expect(f.requested.at(-1)).toBe(f.primary.id);
 			expect(f.efforts.at(-1)).toBe(Effort.High);
 			expect(f.session.getPrewalkState()).toBeUndefined();
-		});
-
-		it.each([
-			{
-				name: "keeps the previous handed-off model when a tagged replacement is withdrawn",
-				handoff: true,
-				resume: false,
-			},
-			{
-				name: "keeps the previous unused arm when a tagged replacement is withdrawn",
-				handoff: false,
-				resume: false,
-			},
-			{
-				name: "resumes the handed-off model and effort after withdrawing the next task",
-				handoff: true,
-				resume: true,
-			},
-		])("$name", async ({ handoff, resume }) => {
-			stubJudge([PREWALK, PREWALK]);
-			const responses = handoff ? cycle() : [done("plan only"), done("still planning")];
-			const f = createFixture([...responses, done("independent request")], { auto: "on", persist: resume });
-			await f.session.prompt(TASK);
-			const originalModel = handoff ? f.target.id : f.primary.id;
-			const originalEffort = handoff ? Effort.Low : Effort.High;
-			const originalArm = f.session.getPrewalkState();
-			expect(f.session.model?.id).toBe(originalModel);
-			expect(originalArm?.target.id).toBe(handoff ? undefined : f.target.id);
-			const requestsBefore = f.requested.length;
-			const journal = () =>
-				f.session.sessionManager
-					.getEntries()
-					.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
-			const entriesBefore = journal();
-			const noticesBefore = [...f.notices];
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const maintenance = vi
-				.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
-				.mockImplementationOnce(async () => {
-					entered.resolve();
-					await release.promise;
-				});
-			const followUp = "Replace the earlier task";
-			const tag = "bridge-msg-1";
-			const modelChanges: Array<{
-				model: string | undefined;
-				configured: ConfiguredThinkingLevel | undefined;
-				effective: AgentSession["thinkingLevel"];
-			}> = [];
-			const unsubscribe = f.session.subscribe(event => {
-				if (event.type !== "model_changed") return;
-				modelChanges.push({
-					model: f.session.model?.id,
-					configured: f.session.configuredThinkingLevel(),
-					effective: f.session.thinkingLevel,
-				});
-			});
-			const sending = sendSessionUserInput(f.session, followUp, { tag });
-			try {
-				await waitForTaggedSetup(entered.promise, sending, "pre-prompt maintenance");
-				expect(f.session.model?.id).toBe(f.primary.id);
-				expect(f.session.withdrawQueued([tag]).withdrawn).toEqual([
-					expect.objectContaining({ state: "admitting" }),
-				]);
-				expect(f.session.model?.id).toBe(originalModel);
-				expect(f.session.configuredThinkingLevel()).toBe(originalEffort);
-				if (handoff) {
-					expect(modelChanges.at(-1)).toEqual({
-						model: originalModel,
-						configured: originalEffort,
-						effective: originalEffort,
-					});
-				}
-				release.resolve();
-				expect(await sending).toEqual({ handled: "withdrawn" });
-				expect(f.requested).toHaveLength(requestsBefore);
-				expect(f.session.model?.id).toBe(originalModel);
-				expect(f.session.configuredThinkingLevel()).toBe(originalEffort);
-				expect(f.session.getPrewalkState()).toBe(originalArm);
-				const entries = journal();
-				expect(f.notices).toEqual(noticesBefore);
-				await f.session.agent.prompt("independent request");
-				expect(f.requested.at(requestsBefore)).toBe(originalModel);
-				expect(f.efforts.at(requestsBefore)).toBe(originalEffort);
-				expect(f.contexts.at(requestsBefore)).not.toContain(followUp);
-				expect(f.nudges.at(requestsBefore)?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(
-					handoff ? 0 : 1,
-				);
-				expect(f.session.messages.some(message => "tag" in message && message.tag === tag)).toBe(false);
-				expect(
-					f.session.sessionManager
-						.getEntries()
-						.some(entry => entry.type === "message" && "tag" in entry.message && entry.message.tag === tag),
-				).toBe(false);
-				if (resume) {
-					const file = f.session.sessionManager.getSessionFile();
-					if (!file) throw new Error("Expected a persisted session");
-					await f.session.sessionManager.flush();
-					await f.session.dispose();
-					session = undefined;
-					const reopened = await createAgentSession({
-						cwd: tempDir.path(),
-						agentDir: tempDir.path(),
-						authStorage: f.authStorage,
-						modelRegistry: f.modelRegistry,
-						sessionManager: await SessionManager.open(file, tempDir.join("startup")),
-						settings: f.settings,
-						prewalk: { target: f.target, thinkingLevel: Effort.Low },
-						disableExtensionDiscovery: true,
-						skills: [],
-						contextFiles: [],
-						promptTemplates: [],
-						slashCommands: [],
-						enableMCP: false,
-						enableLsp: false,
-						skipPythonPreflight: true,
-					});
-					session = reopened.session;
-					expect(session.model?.id).toBe(f.target.id);
-					expect(session.configuredThinkingLevel()).toBe(Effort.Low);
-					expect(session.getPrewalkState()).toBeUndefined();
-					expect(session.messages.some(message => "tag" in message && message.tag === tag)).toBe(false);
-				}
-				expect(entries.slice(0, entriesBefore.length)).toEqual(entriesBefore);
-				expect(entries.slice(entriesBefore.length)).toEqual(
-					handoff
-						? [
-								expect.objectContaining({
-									type: "model_change",
-									model: `${f.primary.provider}/${f.primary.id}`,
-									role: PREWALK_MODEL_CHANGE_ROLE,
-								}),
-								expect.objectContaining({ type: "thinking_level_change", thinkingLevel: Effort.High }),
-								expect.objectContaining({
-									type: "model_change",
-									model: `${f.target.provider}/${f.target.id}`,
-									role: PREWALK_MODEL_CHANGE_ROLE,
-								}),
-								expect.objectContaining({ type: "thinking_level_change", thinkingLevel: Effort.Low }),
-							]
-						: [],
-				);
-			} finally {
-				unsubscribe();
-				release.resolve();
-				await sending.catch(() => undefined);
-				maintenance.mockRestore();
-			}
-		});
-
-		it("keeps the newer archive view when a tagged prewalk switch finishes rendering late", async () => {
-			const executionModel = getBundledModel("openai", "gpt-5.4");
-			if (!executionModel) throw new Error("Expected bundled gpt-5.4");
-			stubJudge([PREWALK, PREWALK]);
-			const f = createFixture(cycle(), { auto: "on", target: executionModel });
-			await f.session.prompt(TASK);
-			expect(f.session.model?.id).toBe(executionModel.id);
-
-			const manager = f.session.sessionManager;
-			const kept = manager.appendMessage({ role: "user", content: "Kept archive turn", timestamp: Date.now() });
-			const marker = "ARCHIVE-PLANNING-REASONING";
-			const summary = `¶user: archived turn\n¶think: ${marker}\n¶ai: archived reply`;
-			const archive: snapcompact.Archive = {
-				frames: [],
-				totalChars: summary.length,
-				truncatedChars: 0,
-				text: summary,
-			};
-			manager.appendCompaction(summary, "Earlier archive", kept, 1_000, {
-				method: "snapcompact",
-				preserveData: { [snapcompact.PRESERVE_KEY]: archive },
-			});
-			f.session.agent.replaceMessages(manager.buildSessionContext().messages);
-			const liveSummary = () => f.session.messages.find(message => message.role === "compactionSummary")?.summary;
-			expect(liveSummary()).toContain(marker);
-
-			const rendering = Promise.withResolvers<void>();
-			const finishRender = Promise.withResolvers<void>();
-			const compact = snapcompact.compact;
-			const render = vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
-				rendering.resolve();
-				await finishRender.promise;
-				return compact(...args);
-			});
-			const preparing = Promise.withResolvers<void>();
-			const finishPreparation = Promise.withResolvers<void>();
-			const maintenance = vi
-				.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
-				.mockImplementationOnce(async () => {
-					preparing.resolve();
-					await finishPreparation.promise;
-				});
-			const tag = "archive-switch";
-			const pending = sendSessionUserInput(f.session, "replace the task", { tag });
-			let selecting: Promise<void> | undefined;
-			try {
-				await waitForTaggedSetup(rendering.promise, pending, "archive rendering");
-				expect(f.session.model?.id).toBe(f.primary.id);
-				selecting = f.session.setModelTemporary(executionModel, Effort.Medium);
-				await withTimeout(selecting, 2_000, "The explicit reader did not finish switching");
-				expect(f.session.model?.id).toBe(executionModel.id);
-				expect(liveSummary()).toContain(marker);
-				finishRender.resolve();
-				await waitForTaggedSetup(preparing.promise, pending, "maintenance after archive rendering");
-				expect(liveSummary()).toContain(marker);
-				expect(f.session.withdrawQueued([tag]).withdrawn).toEqual([
-					expect.objectContaining({ tag, state: "admitting" }),
-				]);
-				finishPreparation.resolve();
-				expect(await pending).toEqual({ handled: "withdrawn" });
-				expect(f.session.model?.id).toBe(executionModel.id);
-				expect(f.session.configuredThinkingLevel()).toBe(Effort.Medium);
-			} finally {
-				f.session.withdrawQueued([tag]);
-				finishRender.resolve();
-				finishPreparation.resolve();
-				await Promise.allSettled([pending, selecting]);
-				render.mockRestore();
-				maintenance.mockRestore();
-			}
-		});
-
-		it("does not switch or judge a tagged task withdrawn during planning model metadata resolution", async () => {
-			const calls = stubJudge([PREWALK, PREWALK]);
-			const f = createFixture(cycle(), { auto: "on" });
-			await f.session.prompt(TASK);
-			const entered = Promise.withResolvers<Model>();
-			const release = Promise.withResolvers<void>();
-			const refresh = vi
-				.spyOn(f.modelRegistry, "refreshSelectedModelMetadata")
-				.mockImplementationOnce(async model => {
-					entered.resolve(model);
-					await release.promise;
-					return model;
-				});
-			const entries = f.session.sessionManager.getEntries();
-			const tag = "bridge-msg-1";
-			const sending = sendSessionUserInput(f.session, "Replace the task during metadata lookup", { tag });
-			try {
-				const planning = await withTimeout(entered.promise, 2_000, "the task did not resolve the planning model");
-				expect(planning.id).toBe(f.primary.id);
-				expect(f.session.withdrawQueued([tag]).withdrawn).toEqual([
-					expect.objectContaining({ state: "admitting" }),
-				]);
-				release.resolve();
-				expect(await sending).toEqual({ handled: "withdrawn" });
-				expect(asked(calls)).toHaveLength(1);
-				expect(f.session.model?.id).toBe(f.target.id);
-				expect(f.session.configuredThinkingLevel()).toBe(Effort.Low);
-				expect(f.session.sessionManager.getEntries()).toEqual(entries);
-			} finally {
-				release.resolve();
-				refresh.mockRestore();
-				await sending;
-			}
 		});
 
 		it.each([

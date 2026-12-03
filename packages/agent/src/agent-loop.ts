@@ -1704,6 +1704,7 @@ async function runLoopBody(
 				// messages are added now but their events remain deferred until
 				// provider preparation either succeeds or opens an error turn.
 				const turnMessages = messagesToEmit;
+				const appendedInputStart = turnMessages.length;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
 					for (const message of pendingMessages) {
@@ -1949,9 +1950,10 @@ async function runLoopBody(
 					!turnOpen &&
 					!staged &&
 					!turnMessages.some(
-						message =>
+						(message, index) =>
 							isQueueOwnedInput(message) ||
-							((message.role === "user" || message.role === "custom") &&
+							(index >= appendedInputStart &&
+								(message.role === "user" || message.role === "custom") &&
 								"tag" in message &&
 								typeof message.tag === "string"),
 					)

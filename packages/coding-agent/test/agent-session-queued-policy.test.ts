@@ -270,79 +270,53 @@ describe("queued user delivery policy", () => {
 	}
 
 	it.each(["hindsight", "mnemopi"] as const)(
-		"keeps real %s recall private while a tagged direct prompt waits for maintenance",
+		"commits real %s recall during ordinary setup for a tagged opener",
 		async backendId => {
-			const cancelled = "discard this tagged direct task";
-			const unrelated = "unrelated direct task";
+			const task = "tagged task starting its own run";
+			const recallText = "opening-task-memory";
 			const queries: string[] = [];
 			const { agent, events, manager, requests } = await setupMemory(
 				backendId,
 				async query => {
 					queries.push(query);
-					return query.includes(cancelled) ? "cancelled-direct-memory" : "unrelated-direct-memory";
+					return recallText;
 				},
 				true,
 			);
 			const reached = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
-			const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
-			vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(
-				async function (this: SessionMaintenance, messages) {
-					if (events.length === 1) {
-						reached.resolve();
-						await release.promise;
-					}
-					return maintain.call(this, messages);
-				},
-			);
-			const cancelledRun = sendSessionUserInput(session, cancelled, { tag: "cancel-direct" });
+			const maintenance = vi
+				.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded")
+				.mockImplementationOnce(() => {
+					reached.resolve();
+					return release.promise;
+				});
+			const sending = sendSessionUserInput(session, task, { tag: "opening-tag" });
 			try {
 				await reached.promise;
 				expect(queries).toHaveLength(1);
-				expect(queries[0]).toContain(cancelled);
-				expect(events[0]?.systemPrompt.join("\n")).toContain("cancelled-direct-memory");
-				expect(agent.state.systemPrompt.join("\n")).not.toContain("cancelled-direct-memory");
-				expect(JSON.stringify(manager.getEntries())).not.toContain("cancelled-direct-memory");
-				expect(session.withdrawQueued(["cancel-direct"]).withdrawn.map(record => record.state)).toEqual([
-					"admitting",
-				]);
-				release.resolve();
-				expect(await cancelledRun).toEqual({ handled: "withdrawn" });
+				expect(queries[0]).toContain(task);
+				expect(events[0]?.systemPrompt.join("\n")).toContain(recallText);
+				expect(agent.state.systemPrompt.join("\n")).toContain(recallText);
+				const recall = manager
+					.getEntries()
+					.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_ENTRY_TYPE);
+				expect(recall).toHaveLength(1);
+				expect(JSON.stringify(recall)).toContain(recallText);
+				expect(session.withdrawQueued(["opening-tag"])).toEqual({ withdrawn: [], taken: ["opening-tag"] });
+				expect(session.withdrawQueued(["opening-tag"], { forInterrupt: true })).toEqual({
+					withdrawn: [],
+					taken: ["opening-tag"],
+				});
 				expect(requests).toEqual([]);
-				expect(JSON.stringify(manager.getEntries())).not.toContain(cancelled);
-
-				const credentialStarted = Promise.withResolvers<void>();
-				const credential = Promise.withResolvers<string>();
-				agent.getApiKey = () => () => {
-					credentialStarted.resolve();
-					return credential.promise;
-				};
-				const delivered = sendSessionUserInput(session, unrelated, { tag: "accepted-direct" });
-				try {
-					await credentialStarted.promise;
-					expect(session.withdrawQueued(["accepted-direct"], { forInterrupt: true }).withdrawn).toEqual([]);
-					expect(requests).toEqual([]);
-					expect(JSON.stringify(manager.getEntries())).not.toContain("unrelated-direct-memory");
-				} finally {
-					credential.resolve("test-key");
-					await delivered;
-				}
-				expect(await delivered).toEqual({ handled: "prompt" });
-				await session.waitForIdle();
-				expect(queries).toHaveLength(2);
-				expect(queries[1]).toContain(unrelated);
-				expect(queries[1]).not.toContain(cancelled);
+				release.resolve();
+				expect(await sending).toEqual({ handled: "prompt" });
 				expect(requests).toHaveLength(1);
-				expect(requests[0]?.systemPrompt?.join("\n").match(/unrelated-direct-memory/g)).toHaveLength(1);
-				expect(JSON.stringify(requests)).not.toContain("cancelled-direct-memory");
-				const journal = manager.getEntries();
-				expect(
-					journal.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_ENTRY_TYPE),
-				).toHaveLength(1);
-				expect(JSON.stringify(journal)).toContain("unrelated-direct-memory");
+				expect(requests[0]?.systemPrompt?.join("\n").match(/opening-task-memory/g)).toHaveLength(1);
 			} finally {
 				release.resolve();
-				await cancelledRun;
+				await sending;
+				maintenance.mockRestore();
 			}
 		},
 	);
@@ -435,7 +409,7 @@ describe("queued user delivery policy", () => {
 		}
 		expect(requests).toEqual([]);
 		const journal = manager.getEntries();
-		expect(journal.filter(entry => entry.type === "session_init")).toHaveLength(1);
+		expect(journal.some(entry => entry.type === "session_init")).toBe(true);
 		expect(
 			journal.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_ENTRY_TYPE),
 		).toHaveLength(1);
@@ -534,7 +508,11 @@ describe("queued user delivery policy", () => {
 		const run = sendSessionUserInput(session, "retained direct task", { tag: "retained-direct" });
 		try {
 			await entered.promise;
-			expect(JSON.stringify(manager.getEntries())).not.toContain("retained-direct-memory");
+			expect(JSON.stringify(manager.getEntries())).toContain("retained-direct-memory");
+			expect(session.withdrawQueued(["retained-direct"], { forInterrupt: true })).toEqual({
+				withdrawn: [],
+				taken: ["retained-direct"],
+			});
 			const abort = session.abort();
 			release.resolve("test-key");
 			await abort;
@@ -544,7 +522,6 @@ describe("queued user delivery policy", () => {
 		}
 		expect(requests).toEqual([]);
 		const entries = manager.getEntries();
-		expect(entries.filter(entry => entry.type === "session_init")).toHaveLength(1);
 		expect(entries.filter(entry => entry.type === "message" && entry.message.role === "user")).toHaveLength(1);
 		const recall = entries.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_ENTRY_TYPE);
 		expect(recall).toHaveLength(1);
@@ -553,7 +530,7 @@ describe("queued user delivery policy", () => {
 	});
 
 	it.each(["dispatch", "gate stop"] as const)(
-		"rebuilds a tagged preview after real background Mnemopi recall wins before %s",
+		"rebuilds a queued preview after real background Mnemopi recall wins before %s",
 		async outcome => {
 			const task = "tagged owner task";
 			const background = Promise.withResolvers<string>();
@@ -596,7 +573,8 @@ describe("queued user delivery policy", () => {
 					return "test-key";
 				};
 			}
-			const run = sendSessionUserInput(session, task, { tag: "background-owner" });
+			agent.followUp({ role: "user", content: task, tag: "background-owner", timestamp: 2 });
+			const run = agent.continue();
 			try {
 				await entered.promise;
 				expect(gates[0]?.systemPrompt?.join("\n")).toContain("discarded-candidate-memory");
@@ -634,7 +612,7 @@ describe("queued user delivery policy", () => {
 		},
 	);
 
-	it("rebuilds the same tagged owner after the base changes during credentials", async () => {
+	it("rebuilds the same queued owner after the base changes during credentials", async () => {
 		let base = "old base draft";
 		const { agent, manager, requests, events } = setup(undefined, async () => ({ systemPrompt: [base] }));
 		const entered = Promise.withResolvers<void>();
@@ -648,7 +626,8 @@ describe("queued user delivery policy", () => {
 			entered.resolve();
 			return release.promise;
 		};
-		const run = sendSessionUserInput(session, task, { tag: "base-refresh" });
+		agent.followUp({ role: "user", content: task, tag: "base-refresh", timestamp: 1 });
+		const run = agent.continue();
 		try {
 			await entered.promise;
 			base = "new base draft";
@@ -691,7 +670,8 @@ describe("queued user delivery policy", () => {
 			entered.resolve();
 			return release.promise;
 		};
-		const run = sendSessionUserInput(session, "capture tools", { tag: "capture-tools" });
+		agent.followUp({ role: "user", content: "capture tools", tag: "capture-tools", timestamp: 1 });
+		const run = agent.continue();
 		try {
 			await entered.promise;
 			agent.setTools([tools[1]]);
@@ -747,57 +727,6 @@ describe("queued user delivery policy", () => {
 		const entries = manager.getEntries();
 		expect(entries.filter(entry => entry.type === "message" && entry.message.role === "user")).toHaveLength(1);
 		expect(preparedContexts(manager)).toEqual(["context:stamped task"]);
-	});
-
-	it("keeps a tagged prompt's candidate out of a competing run during the busy retry", async () => {
-		const { agent, requests } = await setupMemory("hindsight", async () => "private-competing-memory", true);
-		const maintenanceEntered = Promise.withResolvers<void>();
-		const releaseMaintenance = Promise.withResolvers<void>();
-		const maintain = SessionMaintenance.prototype.runPrePromptCompactionIfNeeded;
-		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementation(
-			async function (this: SessionMaintenance, messages) {
-				maintenanceEntered.resolve();
-				await releaseMaintenance.promise;
-				return maintain.call(this, messages);
-			},
-		);
-		const providerGateEntered = Promise.withResolvers<void>();
-		const releaseProviderGate = Promise.withResolvers<void>();
-		const removeGate = agent.addBeforeModelCall(async () => {
-			providerGateEntered.resolve();
-			await releaseProviderGate.promise;
-		});
-		const waiting = sendSessionUserInput(session, "tagged waiting task", { tag: "waiting-direct" });
-		let competing: Promise<void> | undefined;
-		try {
-			await maintenanceEntered.promise;
-			competing = agent.prompt("competing raw request");
-			await providerGateEntered.promise;
-			const busy = Promise.withResolvers<void>();
-			const waitForIdle = agent.waitForIdle.bind(agent);
-			vi.spyOn(agent, "waitForIdle").mockImplementation(() => {
-				busy.resolve();
-				return waitForIdle();
-			});
-			releaseMaintenance.resolve();
-			await busy.promise;
-			expect(session.withdrawQueued(["waiting-direct"]).withdrawn.map(record => record.state)).toEqual([
-				"admitting",
-			]);
-			releaseProviderGate.resolve();
-			await competing;
-			expect(await waiting).toEqual({ handled: "withdrawn" });
-			expect(requests).toHaveLength(1);
-			expect(JSON.stringify(requests)).toContain("competing raw request");
-			expect(JSON.stringify(requests)).not.toContain("tagged waiting task");
-			expect(JSON.stringify(requests)).not.toContain("private-competing-memory");
-		} finally {
-			releaseMaintenance.resolve();
-			releaseProviderGate.resolve();
-			removeGate();
-			await competing;
-			await waiting;
-		}
 	});
 
 	it("applies a tagged live steer policy when the accepted input is recorded by the next request", async () => {

@@ -87,7 +87,10 @@ export async function sendSessionUserInput(
 ): Promise<SendUserInputResult> {
 	const streamingBehavior = options?.deliverAs ?? "steer";
 	const tag = options?.tag;
-	const admission = tag === undefined ? undefined : session.admitQueuedInput(tag, streamingBehavior);
+	const admission =
+		tag !== undefined && (session.isStreaming || session.hasAdmittedSubmission)
+			? session.admitQueuedInput(tag, streamingBehavior)
+			: undefined;
 	try {
 		// Keep the origin read inside admission cleanup in case its getter throws.
 		const result = await submitUserInput(session, text, streamingBehavior, tag, options?.origin, host, admission);

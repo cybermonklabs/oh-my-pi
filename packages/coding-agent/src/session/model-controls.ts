@@ -377,12 +377,11 @@ export class ModelControls {
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; prewalk?: boolean; signal?: AbortSignal },
+		options?: { ephemeral?: boolean; prewalk?: boolean },
 		selection: "explicit" | "automatic" = "explicit",
 	): Promise<void> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		const targetModel = await this.prepareTemporaryModel(model);
-		options?.signal?.throwIfAborted();
 		await this.setPreparedTemporaryModel(targetModel, thinkingLevel, options, selection, previousEditMode);
 	}
 
@@ -726,19 +725,10 @@ export class ModelControls {
 	 * Bounded by a timeout + abort; on failure it preserves the last classified
 	 * level, or uses the provisional concrete level before the first resolution.
 	 * Never throws into the turn, and never clears `#autoThinking`.
-	 * With `stage`, the caller keeps the chosen effort until its request starts.
 	 */
-	async applyAutoThinkingLevel(
-		promptText: string,
-		generation: number,
-		solutionSpace?: string,
-		admissionSignal?: AbortSignal,
-		stage?: (candidate: InputThinkingCandidate) => void,
-	): Promise<void> {
+	async applyAutoThinkingLevel(promptText: string, generation: number, solutionSpace?: string): Promise<void> {
 		const model = this.#model;
-		if (admissionSignal?.aborted || !model?.reasoning || model.thinking?.unverified) return;
-		const selection = this.#thinkingSelection;
-		const resolution = this.#thinkingResolution;
+		if (!model?.reasoning || model.thinking?.unverified) return;
 		// Models with reasoning but no controllable effort surface (devin-agent
 		// Cascade routes effort via sibling model ids, not a wire param) have
 		// nothing to pick — skip classification rather than discard its result.
@@ -765,7 +755,7 @@ export class ModelControls {
 						registry: this.#host.modelRegistry,
 						model,
 						sessionId: this.#host.sessionId(),
-						signal: admissionSignal ? AbortSignal.any([controller.signal, admissionSignal]) : controller.signal,
+						signal: controller.signal,
 						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
@@ -783,17 +773,15 @@ export class ModelControls {
 			}
 		}
 
-		// Drop the result if the turn was aborted, superseded or withdrawn while classifying.
-		if (admissionSignal?.aborted || this.#host.promptGeneration() !== generation || !this.#autoThinking) return;
+		// Drop the result if the turn was aborted or superseded while classifying.
+		if (this.#host.promptGeneration() !== generation || !this.#autoThinking) return;
 
 		const effort = clampThinkingLevelToCeiling(
 			model,
 			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
 			this.#thinkingLevelCeiling,
 		);
-		if (effort === undefined) return;
-		if (stage) stage({ model, selection, resolution, effort });
-		else this.#resolveAutoThinkingLevel(effort);
+		if (effort !== undefined) this.#resolveAutoThinkingLevel(effort);
 	}
 
 	/**

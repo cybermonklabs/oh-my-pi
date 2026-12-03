@@ -23,6 +23,7 @@ import type {
 	ExtensionAPI,
 	InputEvent,
 	InputEventResult,
+	SendUserInputResult,
 	WithdrawQueuedResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
@@ -502,38 +503,56 @@ describe("pi.sendUserInput", () => {
 		expect(session.messages.some(message => message.role === "assistant")).toBe(false);
 	});
 
-	it("withdraws while the first input hook is paused and does not call the second hook", async () => {
+	it("withdraws a second Send in its first input hook while the opening Send is in setup", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const later: string[] = [];
+		const openingSetup = Promise.withResolvers<void>();
+		const releaseOpening = Promise.withResolvers<void>();
+		const openingText = "first Send owns the run";
+		const openerTag = "opening-send";
 		const { api, session, started, mock } = await start({
+			beforeAgentStart: async text => {
+				if (text !== openingText) return;
+				openingSetup.resolve();
+				await releaseOpening.promise;
+			},
 			onInput: async event => {
-				expect(event.text).toBe(TARGET);
+				if (event.text !== TARGET) return;
 				entered.resolve();
 				await release.promise;
 				return { text: "transformed input" };
 			},
 			secondInput: event => {
 				later.push(event.text);
-				return { handled: true };
+				if (event.text !== openingText) return { handled: true };
 			},
 		});
-		const sending = api.sendUserInput(TARGET, { tag: TAG });
+		const opening = api.sendUserInput(openingText, { tag: openerTag });
+		let sending: Promise<SendUserInputResult> | undefined;
 		try {
+			await waitForPhase(openingSetup.promise, opening, "opening Send setup");
+			sending = api.sendUserInput(TARGET, { tag: TAG });
 			await waitForPhase(entered.promise, sending, "the first input hook");
-			expect(session.withdrawQueued([TAG])).toEqual({
+			expect(session.withdrawQueued([openerTag, TAG], { forInterrupt: true })).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-				taken: [],
+				taken: [openerTag],
 			});
 			release.resolve();
 			expect(await sending).toEqual({ handled: "withdrawn" });
-			expect(later).toEqual([]);
+			expect(later).toEqual([openingText]);
 			expect(userTurns(started)).toEqual([]);
 			expect(mock.calls).toEqual([]);
 			assertTagGone(session);
+			releaseOpening.resolve();
+			expect(await opening).toEqual({ handled: "prompt" });
+			expect(userTurns(started).map(tagOf)).toEqual([openerTag]);
+			expect(mock.calls).toHaveLength(1);
+			expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(TARGET);
 		} finally {
 			release.resolve();
-			await sending.catch(() => {});
+			releaseOpening.resolve();
+			await Promise.allSettled([opening, sending]);
 		}
 	});
 
@@ -588,9 +607,22 @@ describe("pi.sendUserInput", () => {
 		expect(persisted.map(entry => entry.tag)).toEqual(["msg-4"]);
 	});
 
-	it("does not render tagged skill arguments when withdrawal wins during the file read", async () => {
+	it("W10d: does not render tagged skill arguments when withdrawal wins during the file read", async () => {
 		const skill = await writeMentionSkill();
-		const { api, session, manager, mock } = await start({ skills: [skill], inspectWithdrawal: true });
+		const streaming = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const { api, session, manager, mock, started } = await start({
+			skills: [skill],
+			inspectWithdrawal: true,
+			responses: [
+				async () => {
+					streaming.resolve();
+					await finish.promise;
+					return { content: ["opening answer"] };
+				},
+				{ content: ["later answer"] },
+			],
+		});
 		const reading = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const realFile = Bun.file.bind(Bun);
@@ -599,7 +631,7 @@ describe("pi.sendUserInput", () => {
 			if (source === skill.filePath) {
 				const text = file.text.bind(file);
 				file.text = async () => {
-					const body = text();
+					const body = await text();
 					reading.resolve();
 					await release.promise;
 					return body;
@@ -608,8 +640,11 @@ describe("pi.sendUserInput", () => {
 			return file;
 		});
 		const render = spyOn(session, "renderUserSkillPrompt");
-		const sending = api.sendUserInput(`/skill:reviewer ${TARGET} ^${selector}`, { tag: TAG });
+		const running = session.prompt("first prompt");
+		let sending: Promise<SendUserInputResult> | undefined;
 		try {
+			await waitForPhase(streaming.promise, running, "the first model request");
+			sending = api.sendUserInput(`/skill:reviewer ${TARGET} ^${selector}`, { tag: TAG });
 			await waitForPhase(reading.promise, sending, "the skill file read");
 			expect(session.withdrawQueued([TAG])).toEqual({
 				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
@@ -618,7 +653,15 @@ describe("pi.sendUserInput", () => {
 			release.resolve();
 			expect(await sending).toEqual({ handled: "withdrawn" });
 			expect(render).not.toHaveBeenCalled();
-			expect(mock.calls).toEqual([]);
+			assertTagGone(session);
+			expect(pendingInput(session)).toEqual([]);
+			expect(session.agent.hasQueuedAsides?.()).toBe(false);
+			expect(started.map(tagOf)).not.toContain(TAG);
+			expect(mock.calls).toHaveLength(1);
+			finish.resolve();
+			await running;
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(1);
 			await session.prompt("after the canceled skill read");
 			expect(manager.getEntries()).not.toContainEqual(
 				expect.objectContaining({ type: "custom", customType: MODEL_MENTION_ENTRY_TYPE }),
@@ -628,11 +671,15 @@ describe("pi.sendUserInput", () => {
 			expect(manager.getBranch()).not.toContainEqual(
 				expect.objectContaining({ type: "custom_message", customType: "session-agent-notice" }),
 			);
-			expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(selector);
-			expect(JSON.stringify(mock.calls[0]?.context.messages)).not.toContain(TARGET);
+			expect(mock.calls).toHaveLength(2);
+			const later = JSON.stringify(mock.calls[1]?.context.messages);
+			expect(later).not.toContain(selector);
+			expect(later).not.toContain(TARGET);
+			expect(later).not.toContain("session-agent-notice");
 		} finally {
 			release.resolve();
-			await sending.catch(() => {});
+			finish.resolve();
+			await Promise.allSettled([running, sending]);
 			render.mockRestore();
 			fileSpy.mockRestore();
 		}
@@ -1199,7 +1246,7 @@ describe("pi.sendUserInput", () => {
 	});
 
 	it.each(["built-in", "custom"] as const)(
-		"withdraws the prompt returned by a %s command without withdrawing the command itself",
+		"runs a %s command locally, then treats its idle prompt as the opening input",
 		async kind => {
 			const enteredCommand = Promise.withResolvers<void>();
 			const releaseCommand = Promise.withResolvers<void>();
@@ -1237,19 +1284,17 @@ describe("pi.sendUserInput", () => {
 				expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [] });
 				releaseCommand.resolve();
 				await enteredSetup.promise;
-				expect(session.withdrawQueued([TAG])).toEqual({
-					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-					taken: [],
-				});
+				expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [TAG] });
+				expect(session.withdrawQueued([TAG], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [TAG] });
 				releaseSetup.resolve();
-				expect(await sending).toEqual({ handled: "withdrawn" });
-				expect(mock.calls).toEqual([]);
-				expect(userTurns(started)).toEqual([]);
-				expect(persistedTranscript(manager).map(message => message.tag)).not.toContain(TAG);
-				assertTagGone(session);
+				expect(await sending).toEqual({ handled: "prompt" });
+				expect(mock.calls).toHaveLength(1);
+				expect(persistedTranscript(manager)).toContainEqual({ tag: TAG, text: TARGET });
+				expect(session.withdrawQueued([TAG])).toEqual({ withdrawn: [], taken: [] });
 
 				expect(await api.sendUserInput("fresh input", { tag: TAG })).toEqual({ handled: "prompt" });
 				expect(userTurns(started).map(message => [tagOf(message), messageText(message)])).toEqual([
+					[TAG, TARGET],
 					[TAG, "fresh input"],
 				]);
 			} finally {
