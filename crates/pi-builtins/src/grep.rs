@@ -838,12 +838,11 @@ fn utf8_alpha_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
 }
 
 /// Whether a translated pattern holds a `\1`-`\9` back-reference that
-/// [`Backrefs`] runs. A bracket expression is skipped ([`bracket_end`]):
-/// GNU grep reads an ERE's `\1` there as the two characters `\` and `1`, and
-/// a BRE's translation writes each `\` of one as `\\`. A pattern with a bracket
-/// expression whose end the `regex` crate reads otherwise holds none, so it
+/// [`Backrefs`] runs. A translation writes each `\` of a bracket expression
+/// as `\\`, so none reads as one. A pattern with a bracket expression whose
+/// end the `regex` crate reads otherwise ([`bracket_end`]) holds none, so it
 /// is read as before: a BRE as its own text, and an ERE refused.
-fn has_backreference(pattern: &str, extended: bool) -> bool {
+fn has_backreference(pattern: &str) -> bool {
 	let bytes = pattern.as_bytes();
 	let (mut at, mut found) = (0, false);
 	while at < bytes.len() {
@@ -853,7 +852,7 @@ fn has_backreference(pattern: &str, extended: bool) -> bool {
 				at += 2;
 			},
 			b'\\' => at += 2,
-			b'[' => match bracket_end(bytes, at, extended) {
+			b'[' => match bracket_end(bytes, at) {
 				Some(end) => at = end,
 				None => return false,
 			},
@@ -863,16 +862,16 @@ fn has_backreference(pattern: &str, extended: bool) -> bool {
 	found
 }
 
-/// Where the bracket expression whose `[` is at `open` in `pattern` ends:
-/// past its `]`, as GNU grep reads it. In an ERE (`extended`), as its
-/// translation copies it, a `\` is a member; in a BRE's translation a `\`
-/// escapes the character after it. A `]` first in it, or first after its `^`,
-/// is a member (`[]x]`, `[^]x]`), and `[:x:]` ends at its own `:]`. `None`
-/// where the `regex` crate reads its end otherwise: it holds another `[`,
-/// which the `regex` crate opens as a nested set (`[[b]`, `[[.a.]]`,
-/// `[[=a=]]`), or an ERE's `\]` or `\[`, which it reads as an escape. Where no
-/// `]` closes it, the `[` is read alone.
-fn bracket_end(pattern: &[u8], open: usize, extended: bool) -> Option<usize> {
+/// Where the bracket expression whose `[` is at `open` in `pattern`, as a
+/// translation writes it, ends: past its `]`, as GNU grep reads it. A `\`
+/// escapes the character after it. A `]` first in it, or first after its
+/// `^`, is a member (`[]x]`, `[^]x]`), and `[:x:]` ends at its own `:]`.
+/// `None` where the `regex` crate reads its end otherwise: it holds another
+/// `[`, which the translation copies and the `regex` crate opens as a nested
+/// set: a collating symbol or an equivalence class (`[[.a.]]`, `[[=a=]]`), or a
+/// `[` right after a byte outside ASCII; the translation writes any other `[`
+/// in it as `\[`. Where no `]` closes it, the `[` is read alone.
+fn bracket_end(pattern: &[u8], open: usize) -> Option<usize> {
 	let mut at = open + 1;
 	if pattern.get(at) == Some(&b'^') {
 		at += 1;
@@ -881,8 +880,7 @@ fn bracket_end(pattern: &[u8], open: usize, extended: bool) -> Option<usize> {
 	while at < pattern.len() {
 		match pattern[at] {
 			b']' if at != first => return Some(at + 1),
-			b'\\' if !extended => at += 2,
-			b'\\' if matches!(pattern.get(at + 1), Some(b']' | b'[')) => return None,
+			b'\\' => at += 2,
 			b'[' if pattern.get(at + 1) == Some(&b':') => {
 				at += 3;
 				while at < pattern.len() && !(pattern[at] == b']' && pattern[at - 1] == b':') {
@@ -907,30 +905,30 @@ const BACKREF_GROUP: &str = "backref";
 /// `(?P<backref1_0>\x00)`. [`Backrefs`] reads such a group as the
 /// back-reference, never as the byte; the byte is there because the syntax
 /// tree repeats an empty group at most once, so that `\1\{2\}` would read as
-/// `\1`. A bracket expression is copied as it is, as [`has_backreference`]
-/// skips it.
-fn name_back_references(pattern: &str, extended: bool) -> String {
+/// `\1`.
+fn name_back_references(pattern: &str) -> String {
 	use std::fmt::Write as _;
 
-	let bytes = pattern.as_bytes();
 	let mut written = String::with_capacity(pattern.len() + 24);
-	let (mut at, mut copied, mut count) = (0, 0, 0);
-	while at < bytes.len() {
-		match bytes[at] {
-			b'\\' if matches!(bytes.get(at + 1), Some(b'1'..=b'9')) => {
-				written.push_str(&pattern[copied..at]);
-				let digit = char::from(bytes[at + 1]);
+	let mut chars = pattern.chars();
+	let mut count = 0;
+	while let Some(c) = chars.next() {
+		if c != '\\' {
+			written.push(c);
+			continue;
+		}
+		match chars.next() {
+			Some(digit @ '1'..='9') => {
 				let _ = write!(written, r"(?P<{BACKREF_GROUP}{digit}_{count}>\x00)");
 				count += 1;
-				at += 2;
-				copied = at;
 			},
-			b'\\' => at += 2,
-			b'[' => at = bracket_end(bytes, at, extended).unwrap_or(at + 1),
-			_ => at += 1,
+			Some(next) => {
+				written.push(c);
+				written.push(next);
+			},
+			None => written.push(c),
 		}
 	}
-	written.push_str(&pattern[copied..]);
 	written
 }
 
@@ -1432,10 +1430,10 @@ fn perl_bytes(pattern: &[u8]) -> String {
 /// '[^h-j]'`). A Perl pattern's range is read by the values of its ends there,
 /// as the byte reading reads it (`-P '[^a-z]'` holds `\xe1`), so in one it is
 /// otherwise the classes alone, and a negated class (`[[:^alpha:]]`) too. It
-/// is also a `\` in a bracket expression the engine is given as written (an
-/// ERE's in every single-byte locale, a Perl pattern's where the locale has
-/// letters), which it reads as an escape where GNU grep reads an ERE's as a
-/// member: in C `[\W]` holds `\xe9` and no `W`, and `[\pL]` is refused. In a
+/// is also a `\` in a Perl pattern's bracket expression where the locale has
+/// letters, which the engine is given as written and reads as an escape, as
+/// it reads one outside: `[\W]` as `\W`. An ERE's bracket is written with its
+/// `\` as a member ([`bre::ere_to_rust`]), as GNU grep reads it. In a
 /// BRE or an ERE where the locale has letters it is also `\b`, `\B`, `\<` or
 /// `\>` in a pattern that holds a byte outside ASCII: the engine's word edges
 /// are ASCII's, where GNU grep takes the locale's letters for word characters,
@@ -1448,7 +1446,6 @@ fn reads_a_class_by_the_locale(
 	ascii_case: Option<&[bool; 256]>,
 ) -> bool {
 	let words = ascii_case.is_some();
-	let extended = mode != MatchMode::Default;
 	let posix = mode != MatchMode::Perl;
 	let caseless = (ignore_case && (posix || !opens_with_a_reset(pattern)))
 		|| (!posix && turns_caseless_on(pattern));
@@ -1491,9 +1488,9 @@ fn reads_a_class_by_the_locale(
 							}
 							at += 1;
 						},
-						// An ERE's bracket goes to the engine as written, which reads
-						// \W there as it reads it outside one.
-						b'\\' if extended => return true,
+						// A Perl pattern's bracket goes to the engine as written,
+						// which reads \W there as it reads it outside one.
+						b'\\' if !posix => return true,
 						b'-' if posix && at > first && pattern.get(at + 1).is_some_and(|&next| next != b']') => {
 							if words && (pattern[at - 1] >= 0x80 || pattern[at + 1] >= 0x80) {
 								return true;
@@ -2864,9 +2861,8 @@ fn holds_word_assertion(pattern: &str) -> bool {
 /// where it holds `true`; none where `None`) and with its stand-ins as their
 /// bytes ([`read_back`]), which under `-i` writes GNU's case counterparts
 /// where it reads the patterns, and the search reads a line as the matcher
-/// does with Unicode on where `unicode` (see [`for_locale`]). The patterns
-/// are EREs where `extended`, whose bracket expressions hold no
-/// back-reference. `Backrefs` finds the longest match at a start itself.
+/// does with Unicode on where `unicode` (see [`for_locale`]). `Backrefs`
+/// finds the longest match at a start itself.
 fn split_back_references<'t, P: AsRef<str>>(
 	translated: Vec<P>,
 	texts: &'t [String],
@@ -2875,16 +2871,15 @@ fn split_back_references<'t, P: AsRef<str>>(
 	cli: &GrepArgs,
 	ignore_case: bool,
 	unicode: bool,
-	extended: bool,
 ) -> Result<(Vec<P>, Vec<&'t str>, Option<Backrefs>), String> {
 	let mut plain = Vec::with_capacity(translated.len());
 	let mut plain_texts = Vec::with_capacity(translated.len());
 	let mut written = Vec::new();
 	for (pattern, text) in translated.into_iter().zip(texts) {
-		if has_backreference(pattern.as_ref(), extended) {
+		if has_backreference(pattern.as_ref()) {
 			// Named before the letter classes are written: those hold bracket
 			// expressions of the regex crate's own, which bracket_end does not read.
-			let named = name_back_references(pattern.as_ref(), extended);
+			let named = name_back_references(pattern.as_ref());
 			let classes = match letters {
 				Some(glibc) => letters_in_locale(named.into(), glibc, ignore_case),
 				None => named.into(),
@@ -2927,10 +2922,9 @@ fn build_matcher(
 	// `-P` reads `\W` and `[^[:alpha:]]` so too. Under `-i` it reads a negated
 	// bracket expression by the locale's case pairs: in tr_TR.ISO-8859-9
 	// `[^i]` holds `I` and no `\xdd`, where the ASCII reading holds `\xdd` and
-	// no `I`. In every single-byte locale it reads a `\` in an ERE's bracket as
-	// a member, where the engine reads an escape. A search with one of these
-	// in a pattern is read as it was before, as text, where a byte that is not
-	// UTF-8 is in no class and the word edges are the text's. In UTF-8 and in
+	// no `I`. A search with one of these in a pattern is read as it was
+	// before, as text, where a byte that is not UTF-8 is in no class and the
+	// word edges are the text's. In UTF-8 and in
 	// a multibyte locale that is not (GB18030, EUC-JP) a byte is not always a
 	// character, and where libc cannot be asked it is not known to be one; in
 	// each the line is read as text, as before.
@@ -3142,7 +3136,6 @@ fn build_matcher(
 				cli,
 				ignore_case,
 				unicode,
-				false,
 			)?
 		} else {
 			(translated, patterns.iter().map(String::as_str).collect(), None)
@@ -3212,7 +3205,6 @@ fn build_matcher(
 			cli,
 			ignore_case,
 			unicode,
-			true,
 		)?
 	} else {
 		(patterns, Vec::new(), None)
@@ -7231,12 +7223,13 @@ mod tests {
 			);
 		}
 		for (pattern, mode, ignore_case, words, want) in [
-			(&b"[\\W]"[..], MatchMode::Extended, false, true, true),
-			(b"[^a\\]", MatchMode::Extended, false, true, true),
+			(&b"[\\W]"[..], MatchMode::Extended, false, true, false),
+			(b"[^a\\]", MatchMode::Extended, false, true, false),
+			(b"[\\W]", MatchMode::Perl, false, true, true),
 			(b"[^\xe9]", MatchMode::Default, true, true, true),
 			(b"[^\xe9]", MatchMode::Default, false, true, false),
-			(b"[\\W]", MatchMode::Extended, false, false, true),
-			(b"[\\pL]", MatchMode::Extended, false, false, true),
+			(b"[\\W]", MatchMode::Extended, false, false, false),
+			(b"[\\pL]", MatchMode::Extended, false, false, false),
 			(b"[\\W]", MatchMode::Default, false, false, false),
 			(b"[^a-z]", MatchMode::Extended, true, false, false),
 			(b"\\W", MatchMode::Default, false, false, false),
@@ -7925,9 +7918,9 @@ mod tests {
 	/// `x\(a\)\1y` and no `aa`, and an ERE with one was refused, exit 2; and
 	/// a line that no match could fit went past the step bound and was
 	/// refused, exit 2; and an ERE's `[\1]` was read as a class of the group's
-	/// text, exit 0. Each expectation is GNU grep 3.11's, but that in an ERE a
-	/// bracket expression's `\1` is no back-reference, and the `regex` crate
-	/// refuses it, exit 2, as before back-references ran.
+	/// text. Each expectation is GNU grep 3.11's, but that an ERE whose bracket
+	/// expression the `regex` crate reads as a nested set is refused, exit 2,
+	/// as before back-references ran.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_back_reference_runs_or_is_refused_never_searched_as_text() {
@@ -8032,12 +8025,9 @@ mod tests {
 			assert_eq!((code, out.as_slice()), (1, &b"0\n"[..]), "grep {shown:?}: {err}");
 		}
 
-		// An ERE's bracket holds no back-reference; the `regex` crate refuses
-		// `\1` there.
+		// An ERE's bracket holds no back-reference: `[\1]` holds `\` and `1`.
 		let (code, out, err) = run_bytes(&[b"-cE", br"[\1]"], b"a\n", "C.UTF-8").await;
-		assert_eq!((code, out.as_slice()), (2, &b""[..]), "{err}");
-		assert!(err.starts_with("grep: regex parse error:"), "{err}");
-		assert!(err.contains("backreferences are not supported"), "{err}");
+		assert_eq!((code, out.as_slice()), (1, &b"0\n"[..]), "{err}");
 
 		// So too beside a letter class, which in a UTF-8 locale is written as
 		// glibc's and holds a bracket of the `regex` crate's own, and under `-i`
@@ -8055,23 +8045,25 @@ mod tests {
 		let mut wrong = Vec::new();
 		for (args, locale) in rows {
 			let (code, out, err) = run_bytes(args, b"((\n", locale).await;
-			if (code, out.as_slice()) != (2, &b""[..]) || !err.contains("backreferences are not supported") {
+			if (code, out.as_slice()) != (1, &b"0\n"[..]) {
 				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
 				wrong.push(format!("LC_ALL={locale} grep {shown:?} on ((: {code}, {:?}, {err}", out.escape_ascii().to_string()));
 			}
 		}
 		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
-		// A bracket expression whose end the `regex` crate reads otherwise, as a
-		// nested set or with an ERE's escaped `]`, sends its pattern the way it
-		// went before: a BRE is searched as its own text, an ERE refused.
+		// A bracket expression whose end the `regex` crate reads otherwise, a
+		// collating symbol or an equivalence class it opens as a nested set,
+		// sends its pattern the way it went before: a BRE is searched as its own
+		// text, an ERE refused. Any other `[` in one but one right after a byte
+		// outside ASCII, and an ERE's `[\]`, are read as GNU grep reads them.
 		let rows: Vec<(&[&[u8]], &[u8], (i32, &[u8]))> = vec![
 			(&[b"-c", br"\(a\)[[b]\1]"], b"ab\n", (1, b"0\n")),
 			(&[b"-c", br"\([[.a.]]\)\1"], b"..\n", (1, b"0\n")),
 			(&[b"-c", br"\([[=a=]]\)\1"], b"==\n", (1, b"0\n")),
-			(&[b"-cE", br"(a)[[b]\1]"], b"ab\n", (2, b"")),
+			(&[b"-cE", br"(a)[[b]\1]"], b"ab\n", (1, b"0\n")),
 			(&[b"-cE", br"([[.a.]])\1"], b"..\n", (2, b"")),
-			(&[b"-cE", br"(a)[\]\1]"], b"ab\n", (2, b"")),
+			(&[b"-cE", br"(a)[\]\1]"], b"ab\n", (1, b"0\n")),
 			(&[b"-c", br"\(a\)[[:alpha:]]\1"], b"aba\n", (0, b"1\n")),
 		];
 		for (args, line, want) in rows {

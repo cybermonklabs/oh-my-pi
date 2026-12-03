@@ -910,14 +910,15 @@ struct Bracket {
 ///
 /// With `normalize`, the body is rewritten so the engine reads it the way
 /// POSIX does: `\` has no special meaning inside a bracket expression, so it
-/// is doubled to stay a literal, and a leading `]` is escaped rather than
-/// closing the expression. Measured, `grep -c '[\(]'` selects lines holding a
+/// is doubled to stay a literal, a leading `]` is escaped rather than closing
+/// the expression, and a `[` that opens no `[:`, `[.` or `[=` is escaped
+/// rather than opening a nested set, but one right after a byte outside ASCII,
+/// which is kept as it is. Measured, `grep -c '[\(]'` selects lines holding a
 /// backslash OR a parenthesis, and `grep -c '[]x]'` selects lines holding a
 /// bracket or an `x`.
 ///
-/// Without it the body is copied verbatim, which is what an already-extended
-/// pattern needs: the caller is only locating the expression so it can skip
-/// over it, and must not change how it matches.
+/// Without it the body is copied verbatim, for a caller that only reads it,
+/// such as [`check_brackets`].
 fn take_bracket_expression(
 	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
 	normalize: bool,
@@ -946,7 +947,10 @@ fn take_bracket_expression(
 	// and the start of a range whose `-` has been read.
 	let mut endpoint = leading_close.then_some(']');
 	let mut range_start = None;
+	// Whether the character read last is outside ASCII.
+	let mut after_non_ascii = false;
 	while let Some(c) = probe.next() {
+		let follows_non_ascii = std::mem::replace(&mut after_non_ascii, !c.is_ascii());
 		// The character this member stands for, where it may end a range.
 		let member = match c {
 			']' => {
@@ -1006,6 +1010,15 @@ fn take_bracket_expression(
 						_ => return Err(BreError::InvalidCollation),
 					}
 				}
+			},
+			// Any other `[` is a member, escaped, as the engine reads a bare one
+			// as the start of a nested set. One right after a byte outside ASCII
+			// is kept as it is, in every locale: in SJIS, BIG5 and GB18030 that
+			// `[` can be the second byte of a character, and this writer reads
+			// bytes, not the locale's characters.
+			'[' => {
+				body.push_str(if normalize && !follows_non_ascii { r"\[" } else { "[" });
+				Some(c)
 			},
 			_ => {
 				body.push(c);
@@ -1545,7 +1558,9 @@ enum Operand {
 ///   [`EscapeInterval::BackReference`]). No operator after what matches
 ///   nothing makes it match the empty string.
 ///
-/// A bracket expression is copied as it is.
+/// A bracket expression is written so the engine reads it as POSIX does: a
+/// `\` in it is a member, and so is a `]` first in it
+/// ([`take_bracket_expression`]).
 #[cfg(feature = "util.grep")]
 pub(crate) fn ere_to_rust(
 	pattern: &str,
@@ -1655,7 +1670,7 @@ pub(crate) fn ere_to_rust(
 				},
 			},
 			'[' => {
-				let bracket = take_bracket_expression(&mut chars, false)?;
+				let bracket = take_bracket_expression(&mut chars, true)?;
 				result.push('[');
 				result.push_str(&bracket.body);
 				operand = Operand::Atom;
