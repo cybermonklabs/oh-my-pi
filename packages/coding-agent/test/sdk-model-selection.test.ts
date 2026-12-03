@@ -2133,28 +2133,31 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
-	test("installs an inherited fallback chain for a deferred singleton modelPattern", async () => {
+	// The spawn's default chain is the session's tail after the requested model's own chain (it is not written
+	// into the role's installed chain): while the requested model cools, the run goes to it.
+	test("serves a deferred singleton modelPattern on its inherited default chain while it cools", async () => {
 		const settings = Settings.isolated({
 			"retry.fallbackChains": {
 				default: ["runtime-provider/runtime-fallback-model"],
 			},
 		});
 		settings.setModelRole("default", "runtime-provider/runtime-fallback-model");
+		const options = buildSessionOptions("runtime-provider/runtime-model");
+		vi.spyOn(options.modelRegistry, "getApiKey").mockResolvedValue("runtime-key");
 		const { session } = await createAgentSession({
-			...buildSessionOptions("runtime-provider/runtime-model"),
+			...options,
 			settings,
 			modelPatternFallbackRole: "subagent:deferred-default",
 			modelPatternDefaultFallbackChain: ["runtime-provider/runtime-fallback-model"],
 		});
 
 		try {
-			expect(session.model?.provider).toBe("runtime-provider");
-			expect(session.model?.id).toBe("runtime-model");
+			expect(selectorOf(session.requestedModel)).toBe("runtime-provider/runtime-model");
 			expect(session.settings.getModelRole("subagent:deferred-default")).toBe("runtime-provider/runtime-model");
-			expect(cfgRetryFallbackChains.get(session.settings)["subagent:deferred-default"]).toEqual([
-				"runtime-provider/runtime-fallback-model",
-			]);
+			options.modelRegistry.suppressSelector("runtime-provider/runtime-model", Date.now() + 60_000);
+			expect(await promptModels(session)).toEqual(["runtime-provider/runtime-fallback-model"]);
 		} finally {
+			options.modelRegistry.clearSuppressedSelectors();
 			await session.dispose();
 		}
 	});
