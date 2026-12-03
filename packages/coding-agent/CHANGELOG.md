@@ -81,6 +81,7 @@
 
 ### Fixed
 
+- A run that goes on with the conversation after the turn that prepared it ended (a manual retry or resume while the session is idle, an `ask` re-answer from `/tree`) now fires `before_agent_start` with `reason: "wake"` and sends the system prompt its handlers return, as a run a message starts does: after a base prompt rebuild while the session was idle (an MCP, skill or memory refresh, a model sync), it no longer sends the system prompt without an extension's blocks, which made the provider write the whole prompt to its cache again, and the next prompt write it once more
 - OpenAI remote compaction preserves encrypted state larger than 500,000 characters when sessions are saved and reloaded
 - The `bash` tool's `jq` builtin no longer copies input at every filter step, avoiding excessive agent memory use when `jq -s` reads large files.
 - A `/tan` clone revived from disk keeps the spawn policy it ran with before parking, so its first request retains the spawn guidance in `eval`'s description. Older records without a spawn policy still deny spawning.

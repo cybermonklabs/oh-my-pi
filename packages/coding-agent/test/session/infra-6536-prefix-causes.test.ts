@@ -1,8 +1,9 @@
 /**
  * Every run applies the extensions' `before_agent_start` system prompt from its first request, whatever starts it: a
- * prompt, a message that triggers a turn (a card's aside), an IRC wake, a background job's result or a batch of agent
- * messages, in a restarted process too. A run that sent the base prompt without an extension's block would make the
- * provider write the whole prompt to its cache again, and so would the next run that sends the block.
+ * prompt, a message that triggers a turn (a card's aside), an IRC wake, a background job's result, a batch of agent
+ * messages or a manual retry after the turn ended, in a restarted process too. A run that sent the base prompt without
+ * an extension's block would make the provider write the whole prompt to its cache again, and so would the next run
+ * that sends the block.
  */
 import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it } from "bun:test";
@@ -74,17 +75,19 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 
 	/**
 	 * One process on the session file (a new session without one), with {@link appendsGuide} loaded. `nextRequest` resolves
-	 * once the gateway answered one more request than it had when it was called.
+	 * once the gateway answered one more request than it had when it was called. The gateway answers with `reply` (a
+	 * text reply by default), and `settings` override the session's settings.
 	 */
 	async function runProcess(
 		dir: TempDir,
 		sessionFile: string | undefined,
 		steps: (session: AgentSession, nextRequest: () => Promise<void>) => Promise<void>,
+		options: { reply?: (turn: number) => Response; settings?: Record<string, unknown> } = {},
 	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
 		const waiting: (() => void)[] = [];
 		const { requests, restore } = mockGatewayFetch(turn => {
 			for (const resolve of waiting.splice(0)) resolve();
-			return answer(turn, { cacheWriteTokens: 100 });
+			return options.reply?.(turn) ?? answer(turn, { cacheWriteTokens: 100 });
 		});
 		cleanups.push(restore);
 		const nextRequest = () => {
@@ -104,7 +107,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			sessionManager,
 			authStorage,
 			modelRegistry,
-			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			settings: Settings.isolated({ "providers.cacheRetention": "long", ...options.settings }),
 			model,
 			toolNames: ["read", "bash"],
 			contextFiles: [{ path: dir.join("AGENTS.md"), content: "Build with make." }],
@@ -205,6 +208,30 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		});
 
 		expectContinues(live.requests.at(-1), resumed.requests[0]);
+	}, 60_000);
+
+	it("O1: a run that a manual retry starts after an idle base rebuild keeps the extension's system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-retry-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				// The failed prompt's run has ended, so the rebuilt base leaves its override behind.
+				await session.refreshBaseSystemPrompt();
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+			},
+			{
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(requests).toHaveLength(2);
+		const [failed, retried] = requests;
+		expectContinues(failed, retried);
 	}, 60_000);
 });
 
