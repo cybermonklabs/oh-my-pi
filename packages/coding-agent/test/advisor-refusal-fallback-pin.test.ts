@@ -14,10 +14,9 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
-// A classifier refusal judges the advisor's context, not the model's health.
-// The advisor must stay on its fallback instead of returning to the refusing
-// model after every cooldown, and may retry it once a compaction has replaced
-// the history that triggered the refusal.
+// A classifier refusal is handled as every other failure is: the refusing model takes its
+// cooldown, the advisor goes on on its fallback, and it returns to its primary once the primary's
+// cooldown ends. Nothing else, a compaction included, ends the cooldown.
 describe("advisor classifier-refusal fallback", () => {
 	const PAST_COOLDOWN_MS = 10 * 60_000;
 	let tempDir: TempDir;
@@ -139,7 +138,8 @@ describe("advisor classifier-refusal fallback", () => {
 		const review = async (prompt: string) => {
 			await s.prompt(prompt);
 			await s.waitForIdle();
-			expect(await s.waitForAdvisorCatchup(5000)).toBe(true);
+			// A review may now meet a refusal again (on the primary it returned to) and recover on the fallback.
+			expect(await s.waitForAdvisorCatchup(5000, { waitThroughRecovery: true })).toBe(true);
 		};
 		await s.prompt("first turn triggers the fallback");
 		await s.waitForIdle();
@@ -147,17 +147,23 @@ describe("advisor classifier-refusal fallback", () => {
 		return { s, advisorRequests, review, controls };
 	}
 
-	it("keeps a refusal fallback past the cooldown a provider failure would observe", async () => {
+	it("returns a refusal fallback to its primary after the primary's cooldown, as a provider failure's", async () => {
 		const { s, advisorRequests, review } = await startSession("refusal");
-		const refusals = advisorRequests.filter(id => id === advisorPrimary.id).length;
+		const primaryRequests = () => advisorRequests.filter(id => id === advisorPrimary.id).length;
+		const refusals = primaryRequests();
 		expect(refusals).toBeGreaterThan(0);
 		expect(advisorRequests.at(-1)).toBe(advisorFallback.id);
 
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
+		// Past the cooldown the advisor asks its primary again, which refuses again and cools again.
 		await review("second turn after the cooldown window");
-		await review("third turn after the cooldown window");
+		const afterReturn = primaryRequests();
+		expect(afterReturn).toBeGreaterThan(refusals);
+		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorFallback.id);
+		// Inside that new cooldown it stays on the fallback.
+		await review("third turn inside the new cooldown");
 
-		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals);
+		expect(primaryRequests()).toBe(afterReturn);
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorFallback.id);
 	});
 
@@ -172,7 +178,7 @@ describe("advisor classifier-refusal fallback", () => {
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
 	});
 
-	it("retries the refusing primary after the session compacts", async () => {
+	it("returns to the refusing primary after its cooldown, and not at a compaction", async () => {
 		const { s, advisorRequests, review, controls } = await startSession("refusal");
 		const refusals = advisorRequests.filter(id => id === advisorPrimary.id).length;
 
@@ -181,7 +187,12 @@ describe("advisor classifier-refusal fallback", () => {
 
 		await s.compact();
 		controls.primaryRefuses = false;
-		await review("turn after compaction");
+		await review("turn after compaction stays on the fallback: its cooldown has not ended");
+		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals);
+		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorFallback.id);
+
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
+		await review("turn after the cooldown window");
 
 		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(refusals + 1);
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
@@ -199,7 +210,7 @@ describe("advisor classifier-refusal fallback", () => {
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(advisorPrimary.id);
 	});
 
-	it("stays pinned when the primary refuses and a fallback refuses too", async () => {
+	it("returns to a refusing primary after its cooldown when a fallback refuses too", async () => {
 		const { s, advisorRequests, review } = await startSession("refusal", { fallbackRefuses: true });
 		const primaryRequests = advisorRequests.filter(id => id === advisorPrimary.id).length;
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(secondFallback.id);
@@ -207,7 +218,8 @@ describe("advisor classifier-refusal fallback", () => {
 		vi.spyOn(Date, "now").mockReturnValue(Date.now() + PAST_COOLDOWN_MS);
 		await review("turn after the cooldown window");
 
-		expect(advisorRequests.filter(id => id === advisorPrimary.id)).toHaveLength(primaryRequests);
+		// The primary is asked again and refuses again; so does the fallback, and the second fallback answers.
+		expect(advisorRequests.filter(id => id === advisorPrimary.id).length).toBeGreaterThan(primaryRequests);
 		expect(s.getAdvisorAgent()?.state.model.id).toBe(secondFallback.id);
 	});
 });

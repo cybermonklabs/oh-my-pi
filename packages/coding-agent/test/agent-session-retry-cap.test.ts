@@ -1782,8 +1782,9 @@ describe("AgentSession retry delay cap", () => {
 		await session.waitForIdle();
 
 		// gpt-5.5 refused earlier in the turn, so the walk after the usage limit
-		// passes over it: the primary is in its cooldown and OpenCode Go is
-		// excluded, so nothing is switched to and the spent budget ends the turn.
+		// passes over it; the primary already failed in the turn (a model the saga
+		// left is no candidate) and OpenCode Go is excluded, so nothing is switched
+		// to and the spent budget ends the turn.
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
@@ -2464,7 +2465,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(last.content).toContainEqual({ type: "text", text: "recovered after sibling account" });
 	});
 
-	it("sends a cyber-policy refusal to no sibling Codex account and no OpenAI fallback", async () => {
+	it("sends a cyber-policy refusal to no sibling Codex account, and to the OpenAI fallback only once the hold's cooldown ends", async () => {
 		const primaryModel = getBundledModel("openai-codex", "gpt-5.6-sol");
 		const fallbackModel = getBundledModel("openai", "gpt-5.5");
 		if (!primaryModel || !fallbackModel) {
@@ -2495,6 +2496,7 @@ describe("AgentSession retry delay cap", () => {
 			},
 		});
 		const requestedModels: string[] = [];
+		const requestedAt: number[] = [];
 		const agent = new Agent({
 			getApiKey: model => modelRegistry.resolver(model, providerSessionId),
 			sessionId: providerSessionId,
@@ -2506,6 +2508,7 @@ describe("AgentSession retry delay cap", () => {
 			},
 			streamFn: (requestedModel, context, options) => {
 				requestedModels.push(`${requestedModel.provider}/${requestedModel.id}`);
+				requestedAt.push(Date.now());
 				return aiStream.streamSimple(mock.model, context, options);
 			},
 		});
@@ -2514,6 +2517,7 @@ describe("AgentSession retry delay cap", () => {
 			"compaction.enabled": false,
 			"retry.maxRetries": 3,
 			"retry.modelFallback": true,
+			"retry.cyberPolicyCooldownMs": 300,
 			"retry.fallbackChains": {
 				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
 			},
@@ -2536,13 +2540,17 @@ describe("AgentSession retry delay cap", () => {
 		await session.prompt("Continue authorized security work");
 		await session.waitForIdle();
 
-		// One request: no sibling account (transport or turn), no same-route retry, and the only
-		// fallback is another OpenAI route.
-		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
-		expect(requestedKeys).toHaveLength(1);
-		expect(fallbackEvents).toEqual([]);
+		// No sibling account (transport or turn) and no same-route retry. The only fallback is another
+		// OpenAI route: the turn waits for the hold's cooldown, then goes on there (which refuses again).
+		expect(requestedModels).toEqual([
+			`${primaryModel.provider}/${primaryModel.id}`,
+			`${fallbackModel.provider}/${fallbackModel.id}`,
+		]);
+		expect(requestedAt[1]! - requestedAt[0]!).toBeGreaterThanOrEqual(290);
+		expect(requestedKeys).toHaveLength(2);
+		expect(fallbackEvents.map(event => event.to)).toEqual([`${fallbackModel.provider}/${fallbackModel.id}`]);
 		expect(session.isRetrying).toBe(false);
-		expect(lastAssistant(session).errorMessage).toContain("code=cyber_policy");
+		expect(lastAssistant(session).errorMessage).toContain("cyber_policy");
 	});
 
 	it.each([false, true])(
@@ -2846,6 +2854,7 @@ describe("AgentSession retry delay cap", () => {
 			answerPrimary: (model: Model) => MockResponse;
 			chains: Record<string, string[]>;
 			advisor: string;
+			settings?: Record<string, unknown>;
 		}): { mainRequests: string[]; advisorRequests: string[]; answered: Promise<void> } {
 			registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
 			authStorage.keys.setRuntime("openai", "openai-advisor-key");
@@ -2872,6 +2881,7 @@ describe("AgentSession retry delay cap", () => {
 				"retry.maxRetries": 0,
 				"retry.modelFallback": true,
 				"retry.fallbackChains": options.chains,
+				...options.settings,
 			});
 			settings.setModelRole("default", `${options.primary.provider}/${options.primary.id}`);
 			settings.setModelRole("advisor", options.advisor);
@@ -2923,7 +2933,7 @@ describe("AgentSession retry delay cap", () => {
 			expect(run.advisorRequests[0]).toStartWith("anthropic/");
 		});
 
-		it("holds an OpenAI advisor's batch when no other family is reachable", async () => {
+		it("holds an OpenAI advisor's batch when no other family is reachable, until the hold's cooldown ends", async () => {
 			const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!sonnet) throw new Error("Expected bundled test models to exist");
 			// A refusal elsewhere in the session tree (a subagent's, say) during the primary's first turn.
@@ -2936,6 +2946,7 @@ describe("AgentSession retry delay cap", () => {
 				},
 				chains: { [advisorSelector]: [] },
 				advisor: advisorSelector,
+				settings: { "retry.cyberPolicyCooldownMs": 300 },
 			});
 
 			await session?.prompt("Review this change");
@@ -2944,10 +2955,10 @@ describe("AgentSession retry delay cap", () => {
 			expect(run.mainRequests).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 			expect(run.advisorRequests).toEqual([]);
 
-			// A person's next prompt ends the closure, and the held batch goes out.
-			await session?.prompt("Carry on", { origin: "outside" });
+			// No input ends the hold; its cooldown does, and then the held batch goes out.
 			await run.answered;
 			await session?.waitForIdle();
+			expect(session?.cyberPolicyClosure.active).toBe(false);
 			expect(run.advisorRequests[0]).toBe(advisorSelector);
 		});
 

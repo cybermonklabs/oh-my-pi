@@ -471,6 +471,10 @@ describe("AgentSession retry fallback", () => {
 		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
 
 		let primaryCredential = false;
+		// As every fallback's primary, the logged-out primary takes its cooldown, which only its time ends.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, ...rest) =>
 			model.provider === primaryModel.provider && !primaryCredential
@@ -514,9 +518,14 @@ describe("AgentSession retry fallback", () => {
 		]);
 
 		primaryCredential = true;
-		await session.prompt("Work after the primary logs back in");
+		// Inside the primary's cooldown a fresh login does not end it: the turn stays on the fallback.
+		await session.prompt("Work right after the primary logs back in");
 		await session.waitForIdle();
-		expect(requestedModels).toEqual([fallbackSelector, primarySelector]);
+		expect(requestedModels).toEqual([fallbackSelector, fallbackSelector]);
+		clockOffsetMs += 10 * 60 * 1000;
+		await session.prompt("Work after the primary's cooldown");
+		await session.waitForIdle();
+		expect(requestedModels).toEqual([fallbackSelector, fallbackSelector, primarySelector]);
 		expect(session.model?.provider).toBe(primaryModel.provider);
 	});
 
@@ -628,6 +637,10 @@ describe("AgentSession retry fallback", () => {
 		const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
 		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
 		let primaryCredential = false;
+		// The logged-out primary takes its cooldown, which only its time ends: the test moves the clock past it.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, ...rest) =>
 			model.provider === primaryModel.provider && !primaryCredential
@@ -651,18 +664,24 @@ describe("AgentSession retry fallback", () => {
 		await session?.prompt("Work while the primary is logged out");
 		await session?.waitForIdle();
 		primaryCredential = true;
-		await session?.prompt("Work after the primary logs back in");
+		// Inside the primary's cooldown a fresh login does not end it: that turn stays on the fallback.
+		await session?.prompt("Work right after the primary logs back in");
+		await session?.waitForIdle();
+		expect(session?.model?.provider).toBe(fallbackModel.provider);
+		clockOffsetMs += 10 * 60 * 1000;
+		await session?.prompt("Work after the primary's cooldown");
 		await session?.waitForIdle();
 		await session?.prompt("Third turn: which model are you?");
 		await session?.waitForIdle();
 
-		expect(requestContexts).toHaveLength(3);
+		expect(requestContexts).toHaveLength(4);
 		expect(fallbackNotices(requestContexts[1])).toEqual([`Fallback: ${primarySelector} → ${fallbackSelector}`]);
-		expect(fallbackNotices(requestContexts[2])).toEqual([
+		expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${primarySelector} → ${fallbackSelector}`]);
+		expect(fallbackNotices(requestContexts[3])).toEqual([
 			`Fallback: ${primarySelector} → ${fallbackSelector}`,
 			`Fallback: ${fallbackSelector} → ${primarySelector}`,
 		]);
-		expect(requestContexts[2]).toContain("The primary model is available again.");
+		expect(requestContexts[3]).toContain("The primary model is available again.");
 	});
 
 	it("names no serving model in the context by default", async () => {
@@ -883,11 +902,19 @@ describe("AgentSession retry fallback", () => {
 		});
 		settings.setModelRole("default", primarySelector);
 		let refuse = true;
+		// Each failed model keeps its cooldown into the new session, which only its time ends. The
+		// fallback's is short (its provider's retry-after), the primary's long, so once the clock passes
+		// the fallback's the new session starts on it at once, with the primary still cooling.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		recordRequests(
 			requestContexts,
 			model =>
 				refuse
-					? { throw: "overloaded_error: provider returned error 503" }
+					? model.provider === primaryModel.provider
+						? { throw: "overloaded_error: provider returned error 503" }
+						: { throw: "429 rate limit exceeded retry-after-ms=100" }
 					: { content: [`ok:${model.provider}/${model.id}`] },
 			primaryModel,
 			settings,
@@ -898,6 +925,7 @@ describe("AgentSession retry fallback", () => {
 		await session?.waitForIdle();
 		await session?.newSession();
 		refuse = false;
+		clockOffsetMs += 1_000;
 		await session?.prompt("First turn of the new session");
 		await session?.waitForIdle();
 		await session?.prompt("Second turn: which model are you?");
@@ -5681,7 +5709,7 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
-	it("falls back on structured classifier refusals and pins the fallback", async () => {
+	it("falls back on structured classifier refusals, and returns to the primary after its cooldown", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) {
@@ -5783,14 +5811,18 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe(fallbackModel.provider);
 		expect(session.model?.id).toBe(fallbackModel.id);
 
+		// Past the refused model's cooldown the next turn returns there, as after every fallback; it
+		// refuses again (and its one same-model retry too), so the turn goes on on the fallback.
 		now += 10 * 60 * 1000;
-		await session.prompt("Next turn stays pinned on fallback");
+		await session.prompt("Next turn returns to the primary after its cooldown");
 		await session.waitForIdle();
 
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 	});
@@ -6300,6 +6332,10 @@ describe("AgentSession retry fallback", () => {
 		const selectorB = `${modelB.provider}/${modelB.id}`;
 
 		const requestedModels: string[] = [];
+		// Each refused model takes its cooldown, and only its time ends it; the test moves the clock past it.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		// What each request answers, in order. Every model declines the first prompt, so nothing but
 		// the walk bound can end that turn; each later turn is declined once and then answered.
 		const script = ["decline", "decline", "decline", "answer", "decline", "answer"];
@@ -6353,15 +6389,18 @@ describe("AgentSession retry fallback", () => {
 		};
 
 		// The walk belongs to that turn. A turn that ended on the walk's last refusal must not carry
-		// its record into the next prompt: there the model the session is on declines again, and the
-		// other model, which would now answer, has to be asked rather than skipped as already tried.
+		// its record into the next prompt. Past both cooldowns the next turn returns to the primary,
+		// which declines again, and the other model, which would now answer, has to be asked rather
+		// than skipped as already tried.
+		clockOffsetMs += 10 * 60 * 1000;
 		await session.prompt("Ask again");
 		await session.waitForIdle();
-		expect(requestedModels.slice(2)).toEqual([selectorB, selectorA]);
+		expect(requestedModels.slice(2)).toEqual([selectorA, selectorB]);
 		expect(lastReply(session)).toEqual([{ type: "text", text: "answered request 4" }]);
 
 		// The same holds for a turn an extension starts, which does not go through prompt()'s
 		// per-prompt reset, after a turn whose walk ended in an answer rather than a refusal.
+		clockOffsetMs += 10 * 60 * 1000;
 		await session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
 			{ triggerTurn: true },
@@ -6545,6 +6584,11 @@ describe("AgentSession retry fallback", () => {
 		// same-model retries, and its fallback's request is still waiting when the user aborts; the
 		// next prompt is declined on B and B's two retries, and then answered on A.
 		const script = ["decline", "decline", "decline", "wait", "decline", "decline", "decline", "answer"];
+		// A's refusal gives it its cooldown, which only its time ends: the clock passes it while B's
+		// last retry runs, so the walk after it may ask A again without waiting.
+		let clockOffsetMs = 0;
+		const realNow = Date.now.bind(Date);
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const mock = createMockModel();
 		const agent = new Agent({
@@ -6552,6 +6596,7 @@ describe("AgentSession retry fallback", () => {
 			initialState: { model: modelA, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
+				if (requestedModels.length === 7) clockOffsetMs += 10 * 60 * 1000;
 				const step = script[requestedModels.length - 1];
 				if (step === "wait") {
 					fallbackRequestStarted.resolve();
@@ -7744,6 +7789,47 @@ describe("AgentSession retry fallback", () => {
 			isFallback: false,
 			contextWindow: baseModel.contextWindow,
 		});
+	});
+
+	it("round 3, finding 10 (Fast loses the turn while Standard cools): waits for a Fireworks Standard route in its cooldown after Fast fails, then degrades to it", async () => {
+		const fastModel = getBundledModel("fireworks", "kimi-k3-fast");
+		if (!fastModel) throw new Error("Expected the bundled Fireworks Fast model to exist");
+		const baseSelector = `fireworks/${fastModel.id.replace(/-fast$/, "")}`;
+
+		const requests: { model: string; at: number }[] = [];
+		const mock = createMockModel();
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: fastModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				requests.push({ model: `${model.provider}/${model.id}`, at: Date.now() });
+				mock.push(
+					model.id === fastModel.id
+						? { throw: "rate limit exceeded retry-after-ms=20" }
+						: { content: ["the base model did the work"] },
+				);
+				return mock.stream(model, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			// No same-model retry: the only step after Fast's failure is the degrade.
+			"retry.maxRetries": 0,
+		});
+		settings.setModelRole("default", `${fastModel.provider}/${fastModel.id}`);
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		// The Standard route failed a moment ago and is in the short cooldown that left. Fast fails too, so
+		// every model of the pair is cooling: the turn waits for the first to come back, Standard, and goes on there.
+		const standardCooldownEnd = Date.now() + 200;
+		modelRegistry.suppressSelector(baseSelector, standardCooldownEnd);
+
+		await session.prompt("Fail on Fast");
+		await session.waitForIdle();
+
+		expect(requests.map(request => request.model)).toEqual([`${fastModel.provider}/${fastModel.id}`, baseSelector]);
+		expect(requests[1]!.at).toBeGreaterThanOrEqual(standardCooldownEnd - 5);
+		expect(`${session.model?.provider}/${session.model?.id}`).toBe(baseSelector);
 	});
 
 	it.each([
@@ -9203,7 +9289,7 @@ describe("AgentSession retry fallback", () => {
 		expect(warningEvents).toBe(1);
 	});
 
-	it("normalizes suppression by base selector and clears it on model refresh", async () => {
+	it("normalizes suppression by base selector and keeps it across a model refresh", async () => {
 		const future = Date.now() + 60_000;
 		modelRegistry.suppressSelector("openai/gpt-4o:high", future);
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
@@ -9220,6 +9306,8 @@ describe("AgentSession retry fallback", () => {
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o:max")).toBe(true);
 
 		await modelRegistry.refresh("offline");
+		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
+		modelRegistry.clearSuppressedSelectors();
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(false);
 	});
 
