@@ -152,3 +152,4 @@ Running Jobs at 15:06Z: integratorv6-headdiag-2 (diag only), integratorv6-basedi
   request: Model line names gpt-6.2-sol, the kept prompt) with that reason. Alternative if Router2309 prefers base bytes: none
   deterministic without breaking :986.
 Running at 15:07Z: integratorv6-headdiag-2  (diag only; safe to ignore)
+- 15:09Z: integratorv6-headdiag-2 finished (both gpt-6.2-sol variants fail; confirms the 41 root cause above). No Jobs running.
