@@ -12,12 +12,14 @@ import { getModelMatchPreferences, resolveModelRoleValue } from "../../config/mo
 import type { Settings } from "../../config/settings";
 import type { ExtensionModelFailure, ExtensionModelQuery } from "./types";
 
-/** The session's cooldowns, which `ctx.models` records into and reads at each call. */
+/** The session's routes, which `ctx.models` records into and reads at each call. */
 export interface ExtensionModelCooldowns {
 	/** {@link ExtensionModelQuery.recordFailure}. */
 	recordFailure(model: Model, failure: ExtensionModelFailure): number;
 	/** {@link ExtensionModelQuery.cooldownUntil}. */
 	cooldownUntil(model: Model): number | undefined;
+	/** The route serving the session ({@link ExtensionModelQuery.current}), when the session binds it. */
+	current?(): Model | undefined;
 }
 
 /**
@@ -33,7 +35,7 @@ export function createExtensionModelQuery(
 ): ExtensionModelQuery {
 	return {
 		list: () => modelRegistry.getAvailable(),
-		current: () => getModel(),
+		current: () => cooldowns.current?.() ?? getModel(),
 		// resolveModelRoleValue expands a role alias (`@slow`) to its full configured
 		// priority list and tries each pattern — the same path core selection uses — so a
 		// fallback model lower in the list still resolves. Plain model strings pass through

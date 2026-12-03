@@ -1641,12 +1641,9 @@ export class SessionAdvisors {
 						advisorRef.pendingCoveredTurn,
 					);
 				},
-				onTurnError: async (error, failedMessages, signal) => {
-					const recovered = await this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal);
-					// A batch the record site gives up on is over: the next batch may take every route again.
-					if (!recovered) advisorRef.heldRoutes.clear();
-					return recovered;
-				},
+				// The batch's held routes stay until it is served or dropped (`#resetRecoveryBudgets`).
+				onTurnError: (error, failedMessages, signal) =>
+					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
 				onTurnSuccess: async () => {
 					// Commit the delivered batch so retries of a failed turn stay deduped
 					// while this successful turn's context is persisted once (issue #9553).
@@ -2090,21 +2087,29 @@ export class SessionAdvisors {
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return candidates;
 		const routes = new Set([formatModelStringWithRouting(requested)]);
 		const registry = this.#host.modelRegistry;
-		for (const role of this.#host.retryFallbackChainKeys(selector, requested, { roleHint: "advisor" })) {
-			for (const entry of this.#host.findRetryFallbackCandidates(role, selector, requested)) {
-				const model =
-					resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
-					registry.find(entry.provider, entry.id);
-				if (!model) continue;
-				const route = formatModelStringWithRouting(model);
-				if (routes.has(route)) continue;
-				routes.add(route);
-				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
-				const thinkingLevel =
-					entry.thinkingLevel === AUTO_THINKING
-						? automaticThinkingLevel(model, this.#autoAdvisorThinkingLevel())
-						: entry.thinkingLevel;
-				candidates.push({ model, spelling: entry.raw, thinkingLevel });
+		// The advisor role's chain, then each named model's own chain, as for the session's candidates.
+		const walked: Array<{ selector: string; model: Model }> = [{ selector, model: requested }];
+		for (let index = 0; index < walked.length; index++) {
+			const { selector: from, model: fromModel } = walked[index];
+			for (const role of this.#host.retryFallbackChainKeys(from, fromModel, { roleHint: "advisor" })) {
+				for (const entry of this.#host.findRetryFallbackCandidates(role, from, fromModel)) {
+					const model =
+						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
+						registry.find(entry.provider, entry.id);
+					if (!model) continue;
+					const route = formatModelStringWithRouting(model);
+					if (routes.has(route)) continue;
+					routes.add(route);
+					// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor; on a
+					// model whose thinking is unverified that is no effort.
+					const auto = entry.thinkingLevel === AUTO_THINKING;
+					const thinkingLevel =
+						entry.thinkingLevel === AUTO_THINKING
+							? automaticThinkingLevel(model, this.#autoAdvisorThinkingLevel())
+							: entry.thinkingLevel;
+					candidates.push({ model, spelling: entry.raw, thinkingLevel, autoThinking: auto });
+					walked.push({ selector: entry.raw, model });
+				}
 			}
 		}
 		return candidates;
@@ -2140,10 +2145,13 @@ export class SessionAdvisors {
 			keySessionId: advisor.providerSessionId,
 			signal: request.signal,
 		});
-		const serve = (model: Model, thinkingLevel: ThinkingLevel | undefined): AgentRouteChoice => {
-			const level =
-				resolveThinkingLevelForModel(model, thinkingLevel ?? advisor.requested.thinkingLevel) ??
-				ThinkingLevel.Inherit;
+		const serve = (candidate: RouteCandidate): AgentRouteChoice => {
+			const { model } = candidate;
+			// An `:auto` entry's level stands even when it is none (unverified thinking).
+			const named = candidate.autoThinking
+				? candidate.thinkingLevel
+				: (candidate.thinkingLevel ?? advisor.requested.thinkingLevel);
+			const level = resolveThinkingLevelForModel(model, named) ?? ThinkingLevel.Inherit;
 			if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(request.model)) {
 				advisor.thinkingLevel = level;
 				return { model, thinkingLevel: toReasoningEffort(level) };
@@ -2158,13 +2166,13 @@ export class SessionAdvisors {
 		switch (answer.kind) {
 			case "model":
 				advisor.routePassReason = answer.passedOver;
-				return serve(answer.candidate.model, answer.candidate.thinkingLevel);
+				return serve(answer.candidate);
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
 			case "blocked":
 				return { blocked: router.stopFor(answer.cooling) };
 			case "none":
-				return serve(advisor.requested.model, undefined);
+				return serve({ model: advisor.requested.model });
 			case "aborted":
 				return { model: request.model };
 		}
