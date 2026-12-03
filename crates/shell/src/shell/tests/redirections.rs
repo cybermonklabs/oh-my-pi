@@ -150,15 +150,53 @@ async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 /// status it gives a failed `write` (1).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_descriptor_stays_closed_in_a_script_the_kernel_refused() {
-	check(&[Row {
-		script: "printf '%s\\n' \"/bin/sh -c 'exec 9>&2'\" 'if [ $? -ne 0 ]; then echo fd2-closed; \
-		         else echo fd2-open; fi' > sc; chmod +x sc; ./sc 2>&- > out",
-		fifos:  &[],
-		output: "",
-		status: 0,
-		files:  &[("out", Some("fd2-closed\n"))],
-	}])
-	.await;
+	// WIP repro: the row `ROUNDS` times beside a forking thread; a failed
+	// round records the shell's diagnostics from the run's trace (the script
+	// closes stderr) and the processes that hold `sc` open after the run.
+	const SCRIPT: &str = "printf '%s\\n' \"/bin/sh -c 'exec 9>&2'\" 'if [ $? -ne 0 ]; then echo \
+	                      fd2-closed; else echo fd2-open; fi' > sc; chmod +x sc; ./sc 2>&- > out";
+	let forker = super::repro::Forker::start();
+	let mut tally = super::repro::Tally::default();
+	for round in 0..super::repro::ROUNDS {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let trace = Arc::new(RunTrace::new(SCRIPT));
+		let (tx, rx) = flume::unbounded::<String>();
+		let result = Shell::new(None)
+			.run(
+				ShellRunOptions {
+					command: SCRIPT.to_owned(),
+					cwd: Some(dir.path().to_string_lossy().into_owned()),
+					trace: Some(trace.clone()),
+					..Default::default()
+				},
+				Some(tx),
+				CancelToken::new(Some(10_000)),
+			)
+			.await
+			.expect("run");
+		let output = rx.drain().collect::<String>();
+		let out = std::fs::read_to_string(dir.path().join("out")).ok();
+		if result.exit_code == Some(0)
+			&& !result.timed_out
+			&& output.is_empty()
+			&& out.as_deref() == Some("fd2-closed\n")
+		{
+			continue;
+		}
+		let diags: Vec<String> = trace
+			.snapshot()
+			.diags
+			.iter()
+			.map(|d| format!("{}: {}", d.code, d.message))
+			.collect();
+		let sc = std::fs::canonicalize(dir.path()).expect("canonical dir").join("sc");
+		tally.fail(
+			round,
+			format!("status {:?} diags {diags:?}", result.exit_code),
+			&format!("output {output:?} out {out:?} holders of sc {:?}", super::repro::holders(&sc)),
+		);
+	}
+	tally.finish("refused-script", forker.stop());
 }
 
 /// What a [`omp_vfs::ChangeSink`] is told, as `name: before -> after` (`-`

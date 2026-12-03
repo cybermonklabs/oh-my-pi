@@ -1843,44 +1843,38 @@ async fn executable_text_without_shebang_preserves_arguments_and_exit_status() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn shebangless_background_script_with_fifo_stdin() {
-	use std::os::unix::fs::PermissionsExt;
+	// WIP repro: only the second half (the script writes `s` itself), `ROUNDS`
+	// times beside a forking thread.
+	use std::os::unix::fs::OpenOptionsExt as _;
 
-	let dir = tempfile::tempdir().expect("temp dir");
-	let script = dir.path().join("s");
-	std::fs::write(&script, "echo hi; cat\n").expect("write script");
-	std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-		.expect("make script executable");
-	std::fs::write(dir.path().join("input"), "data\n").expect("write input");
-	for (invocation, expected) in [
-		("./s < input & wait; echo status=$?", "hi\ndata\nstatus=0\n"),
-		("./s & wait; echo status=$?", "hi\nstatus=0\n"),
-		("mkfifo f; printf 'data\\n' > f & ./s < f; wait; echo status=$?", "hi\ndata\nstatus=0\n"),
-		(
-			"./s < f & timeout 2 sh -c \"printf 'data\\n' > f\"; wait; echo status=$?",
-			"hi\ndata\nstatus=0\n",
-		),
-	] {
-		let (result, output) = execute_captured(format!(
-			"cd {}; {invocation}",
+	let forker = super::repro::Forker::start();
+	let mut tally = super::repro::Tally::default();
+	for round in 0..super::repro::ROUNDS {
+		let dir = tempfile::tempdir().expect("acceptance temp dir");
+		let command = format!(
+			"cd {}; mkfifo f; printf 'echo hi; cat\\n' > s; chmod +x s; ./s < f & printf 'data\\n' > \
+			 f; wait; echo status=$?",
 			quote_arg(dir.path().to_str().expect("utf8 path")),
-		))
-		.await;
-		assert_eq!(result.exit_code, Some(0), "{invocation}: {output}");
-		assert_eq!(output, expected, "{invocation}");
-	}
-
-	let dir = tempfile::tempdir().expect("acceptance temp dir");
-	let command = format!(
-		"cd {}; mkfifo f; printf 'echo hi; cat\\n' > s; chmod +x s; ./s < f & printf 'data\\n' > f; \
-		 wait; echo status=$?",
-		quote_arg(dir.path().to_str().expect("utf8 path")),
-	);
-	let (result, output) =
-		tokio::time::timeout(std::time::Duration::from_secs(10), execute_captured(command))
+		);
+		match tokio::time::timeout(std::time::Duration::from_secs(10), execute_captured(command))
 			.await
-			.expect("FIFO script must finish");
-	assert_eq!(result.exit_code, Some(0), "{output}");
-	assert_eq!(output, "hi\ndata\nstatus=0\n");
+		{
+			Ok((result, output))
+				if result.exit_code == Some(0) && output == "hi\ndata\nstatus=0\n" => {},
+			Ok((result, output)) => {
+				tally.fail(round, format!("status {:?} output {output:?}", result.exit_code), "");
+			},
+			Err(_) => {
+				// Lets a writer still blocked on the FIFO go.
+				let _ = std::fs::OpenOptions::new()
+					.read(true)
+					.custom_flags(libc::O_NONBLOCK)
+					.open(dir.path().join("f"));
+				tally.fail(round, "timed out after 10 s".to_owned(), "");
+			},
+		}
+	}
+	tally.finish("fifo-script", forker.stop());
 }
 
 #[cfg(unix)]
