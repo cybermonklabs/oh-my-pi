@@ -1617,7 +1617,18 @@ export class AdvisorRuntime {
 					// Epoch guard after the async error hook.
 					if (this.#epoch !== epoch) continue;
 					if (recovered) {
-						this.#consecutiveFailures = 0;
+						// A failed request the record site routed around still counts: a batch whose
+						// routes keep failing ends at its third failed request, as on one route.
+						this.#consecutiveFailures++;
+						if (this.#consecutiveFailures >= 3) {
+							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
+							this.#notifyFailureOnce(err);
+							this.#notifyTurnAbandoned();
+							this.#consecutiveFailures = 0;
+							this.#clearSeenContext();
+							this.#noteDroppedBacklog(err);
+							continue;
+						}
 						this.#failureNotified = false;
 						this.#pending.unshift({
 							text: batch(),

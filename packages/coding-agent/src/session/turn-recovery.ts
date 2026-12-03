@@ -2667,26 +2667,41 @@ export class TurnRecovery {
 	 * for `retry.fallbackNotice` and announced as `retry_fallback_applied`, with the failure the record site
 	 * recorded as its reason, else why the router passed over the routes before `to` (`passedOver`). A run
 	 * back on the requested model ends the fallback. A refusal credit the walk queued for `to` stays only
-	 * while the run sends the request surface (system prompt, tools) it was refused with (`surfaceKept`).
+	 * while the run sends the request surface (system prompt, tools) it was refused with (`surfaceKept`,
+	 * read after the event's listeners ran: one may rebuild the prompt).
 	 */
 	async onRouteInstalled(
 		from: Model,
 		to: Model,
 		requested: Model | undefined,
-		surfaceKept: boolean,
+		surfaceKept: () => boolean,
 		passedOver?: string,
 	): Promise<void> {
 		this.#usageLimitFailedCredentialIds.clear();
-		const credit = this.#activeFallbackCreditRedemption;
-		if (credit && (!surfaceKept || credit.targetSelector !== `${to.provider}/${to.id}`)) {
-			this.#activeFallbackCreditRedemption = undefined;
+		try {
+			await this.#announceRouteInstalled(from, to, requested, passedOver);
+		} finally {
+			const credit = this.#activeFallbackCreditRedemption;
+			if (credit && (credit.targetSelector !== `${to.provider}/${to.id}` || !surfaceKept())) {
+				this.#activeFallbackCreditRedemption = undefined;
+			}
 		}
+	}
+
+	async #announceRouteInstalled(
+		from: Model,
+		to: Model,
+		requested: Model | undefined,
+		passedOver: string | undefined,
+	): Promise<void> {
 		const fromSelector = formatRetryFallbackSelector(from, this.#host.thinkingLevel());
 		const toRoute = formatModelStringWithRouting(to);
 		if (!requested || toRoute === formatModelStringWithRouting(requested)) {
+			// A return is a move only from a fallback this transcript served on (a new session starts fresh).
+			const returning = this.#fallbackRouted;
 			this.#fallbackRoutedFor = undefined;
 			this.#routedFallback = undefined;
-			this.#noteServingChange(fromSelector, from, "The primary model is available again.");
+			if (returning) this.#noteServingChange(fromSelector, from, "The primary model is available again.");
 			return;
 		}
 		this.#markFallbackRouted();
