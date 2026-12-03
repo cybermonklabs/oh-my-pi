@@ -107,3 +107,9 @@
 - head r6stops-head3 (linux-2309-omp-test-c9wt5) --check 29 files: 484 pass 0 fail, types 0. agent-session-queued-policy.test.ts
   5 fails + hang at head and 9aa51ddd (584t6): CHECK at ba438879.
 - docs: extensions.md:345-352, cli-reference.md:244-249.
+
+## candidates (findings 4, 7, 9; writers 17386, 17566; worker handles) — R6Candidates
+- branch legion/LINUX-2309-v6-wip-candidates head f0e96fd1; control 59895549 (r6candidates-1, linux-2309-omp-test-fc2xs: 0 pass 6 fail).
+- Its full report did not reach the integrator (only a final note): read history://Member2309r6.R6Candidates for rows, failures, fixes.
+- Open: run jobrunner/r6candidates-filesB4.txt (53 switchSession test files) at f0e96fd1 (label r6candidates-7) and at 59895549
+  (r6candidates-8) and compare; agent-session-acp-permission.test.ts hangs at 9aa51ddd too (excluded); 6 ACP-permission fails at both.

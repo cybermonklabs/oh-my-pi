@@ -22,8 +22,8 @@ packages/coding-agent/test/model-route-rows-round6-<slice>.test.ts)
 - side: findings 17, 18.
 
 ### State at 18:40Z (integrator stopped on its request budget; resume here)
-Integration worktree $TMPDIR/r6/m, branch r6, pushed to legion/LINUX-2309-v6-wip = 65e6aa7ca6 (9aa51ddd + merges of
-slices side daa12bfd, advisor e5ffb397, startup 47a36d1e, capture b40f5b23, cooldowns 4757530c, boundary 032fca8f, stops a765021a, and ab52f251: four
+Integration worktree $TMPDIR/r6/m, branch r6, pushed to legion/LINUX-2309-v6-wip = e88895b3c3 (9aa51ddd + merges of all 8 slices:
+slices side daa12bfd, advisor e5ffb397, startup 47a36d1e, capture b40f5b23, cooldowns 4757530c, boundary 032fca8f, stops a765021a, candidates f0e96fd1, and ab52f251: four
 existing test files' registry stubs gain selectorSuppression). Per-slice evidence (rows, control failures, Jobs,
 fixes): $TMPDIR/r6/results.md (copy below in notes/round6-results.md when committed).
 - DONE slices: side (17, 18), advisor (11 = earlier 14, writers 2018/2473-2475), startup (5, 8, earlier 11 default role,
@@ -32,9 +32,9 @@ fixes): $TMPDIR/r6/results.md (copy below in notes/round6-results.md when commit
 - boundary (1, 2 = earlier 4, 3, 16, writers 5132/9312/16233/19464, prewalk hands off at a run boundary) merged at 3fb5ada06d.
 - stops (12 = earlier 8, 13 = earlier 19, 14, 15, earlier 10 with mutants, R5 row 22) merged at 65e6aa7ca6. Check
   agent-session-queued-policy.test.ts at ba438879 (5 fails + hang at 9aa51ddd and at the stops head).
-- STILL RUNNING slice (subagent Member2309r6.R6Candidates): candidates (4, 7 = earlier 11
-  switch + earlier 16 live open, 9, writers 17386/17566, worker handles). Merge it into r6 when it reports (round5 test file: keep both sides of
-  import conflicts; docs/non-compaction-retry-policy.md: keep both paragraphs).
+- candidates (4, 7 = earlier 11 switch + earlier 16 live open, 9, writers 17386/17566, worker handles) merged at
+  e88895b3c3. Its full report: history://Member2309r6.R6Candidates. Open: jobrunner/r6candidates-filesB4.txt (53
+  switchSession test files) at f0e96fd1 vs control 59895549, compare failures.
 - Whole-suite check outside the 228 list at 9aa51ddd (lists $TMPDIR/r6/jobrunner/rest/part-00..11, labels
   r6rest-9aa5-NN): member regressions found and fixed in ab52f251 (stub lacks selectorSuppression):
   agent-session-side-state, -message-pipeline, -tool-rebuild-skip, -triggered-custom-message-before-agent-start
@@ -45,7 +45,7 @@ fixes): $TMPDIR/r6/results.md (copy below in notes/round6-results.md when commit
   r6int-stubs-1 at ab52f251: 159 pass 2 fail: message-pipeline 'rotates ephemeral side-channel credentials on Google
   Resource exhausted' (another stub without selectorSuppression) and side-state 'cancels a side turn held at entry when the
   session is disposed' (cause not read): fix both.
-- LEFT: merge candidates; rows + full list (make-list.sh) + check:types at the merged head; the writer
+- LEFT: the open checks above; rows + full list (make-list.sh) + check:types at the merged head; the writer
   list (jobrunner/writers.sh) in this README; CHANGELOG lines (slices' suggestions in results.md); squash.sh <green>
   (spike 1c5d4f73 on ba438879, last part names round 6), push with lease to legion/LINUX-2309-v6 (from 9aa51ddd); full run;
   five controls (ba438879, 7f9a840a and d7d62f1e with old natives, 756d44ac, 9aa51ddd) via make-ctl.sh; reply to
