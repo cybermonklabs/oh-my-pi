@@ -118,3 +118,4 @@ cybermonklabs/legion:
 
 ### Left
 - none (ready for next-family review of `9aa51ddd12` and merge of #6849 / #6878).
+- r6sq-rest-11 (kf56d): 3,595/9/49: task/prompt-cache.test.ts + task/prompt-cache-side-requests.test.ts fail at head and 9aa51ddd, pass at ba438879 (older member regressions, open). Follow-up posted on the reply.
