@@ -2153,12 +2153,11 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(last.errorMessage).toBe(WEEKLY_LIMIT_ERROR);
 		});
 
-		it("keeps the provider of a long usage limit out of the check before the call that the walk's switch leads to", async () => {
-			// The spent fallback's own chain names Claude Sonnet 4.5, which is at
-			// the reserve, and its own chain names deepseek-v4-pro and then the next
-			// fallback. The step past the spent fallback takes the reserve model.
-			// The check before its call moves off it under the auto reserve policy,
-			// and that check also passes over OpenCode Go.
+		it("passes over a reserve model and the provider of a long usage limit after a spent fallback, to the model after it", async () => {
+			// The spent fallback's own chain names Claude Sonnet 4.5, which is at the reserve, and its own chain
+			// names deepseek-v4-pro and then the next fallback. The route choice passes over the reserve model while
+			// a later candidate can serve (SrcV6 ruling 30) and passes over OpenCode Go, the provider of the long
+			// limit, for the rest of the saga: the next fallback answers, and the session moves only onto it.
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
 				[formatModelString(PRIMARY)]: RESERVE,
@@ -2179,21 +2178,16 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			await runTurn(run.session, "Hit the weekly usage limit");
 
 			expect(requestedModels).toEqual([formatModelString(OPENCODE_FLASH), formatModelString(NEXT_FALLBACK)]);
-			expect(run.fallbacks).toEqual([formatModelString(PRIMARY), formatModelString(NEXT_FALLBACK)]);
+			expect(run.fallbacks).toEqual([formatModelString(NEXT_FALLBACK)]);
 			expect(modelOf(run.session)).toBe(formatModelString(NEXT_FALLBACK));
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("lets the check before a later call switch to the provider of a long usage limit", async () => {
-			// The first turn runs as in the test above. In the second turn the next
-			// fallback is at the reserve, and its own chain names deepseek-v4-pro.
-			// The check before that call searches the pinned default chain first:
-			// deepseek-v4-flash is in its cooldown and the fallback is spent. Then
-			// it searches the next fallback's own chain. The exclusion bound only
-			// the check before the first call after the walk's switch, so this
-			// check switches to deepseek-v4-pro. That request hits the weekly limit
-			// too. The walk after it switches to Claude Sonnet 4.5, and the check
-			// before that call passes over deepseek-v4-pro and the next fallback.
+		it("takes the provider of a long usage limit again in a later turn's route choice", async () => {
+			// The first turn runs as in the test above. In the second turn the next fallback is at the reserve, and
+			// its own chain names deepseek-v4-pro. The long limit's exclusion bound only the first turn's saga, so
+			// this turn's route choice takes deepseek-v4-pro: that request hits the weekly limit too, and the route
+			// after it is Claude Sonnet 4.5 (deepseek-v4-pro now cools and the next fallback is at its reserve).
 			let turn = 1;
 			stubUsageReads({
 				[formatModelString(FALLBACK)]: depletedRead("usage"),
@@ -2224,8 +2218,8 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 				formatModelString(OPENCODE_PRO),
 				formatModelString(PRIMARY),
 			]);
+			// No move onto the reserve model in the first turn (ruling 30).
 			expect(run.fallbacks).toEqual([
-				formatModelString(PRIMARY),
 				formatModelString(NEXT_FALLBACK),
 				formatModelString(OPENCODE_PRO),
 				formatModelString(PRIMARY),

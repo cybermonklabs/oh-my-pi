@@ -3681,8 +3681,7 @@ describe("AgentSession retry fallback", () => {
 			},
 			{
 				type: "retry_fallback_applied",
-				// The route a run left, as a route string (routes compare without their level).
-				from: advisorFallbackSelector,
+				from: `${advisorFallbackSelector}:high`,
 				to: secondFallbackSelector,
 				role: advisorFallbackSelector,
 				reason: expect.stringContaining("overloaded_error: provider returned error 503"),
