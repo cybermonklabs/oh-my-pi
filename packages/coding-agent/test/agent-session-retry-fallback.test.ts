@@ -7794,10 +7794,18 @@ describe("AgentSession retry fallback", () => {
 			modelRegistry,
 			// The compaction's summary request is a side request: it answers with a short summary.
 			sideStreamFn: (model, context, options) => {
+				console.log(`OWDIAG side request ${model.provider}/${model.id} msgs=${context.messages.length}`);
 				mock.push({ content: ["Summary of the earlier conversation."] });
 				return mock.stream(model, context, options);
 			},
 		});
+		session.subscribe(event => {
+			const e = event as { type: string; [k: string]: unknown };
+			if (e.type === "message_update" || e.type === "message_start") return;
+			console.log(`OWDIAG ${e.type} ${JSON.stringify({ ...e, messages: undefined, message: undefined }).slice(0, 300)}`);
+		});
+		const owTimer = setInterval(() => console.log(`OWDIAG tick model=${session.model?.id} streaming=${session.isStreaming} reqs=${requestedModels.join(",")}`), 700);
+		setTimeout(() => clearInterval(owTimer), 6000);
 		// The clock runs (a side request waits out the primary's 200 ms cooldown) and jumps ahead below.
 		const realNow = Date.now.bind(Date);
 		let offsetMs = 0;
