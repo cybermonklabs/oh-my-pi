@@ -2682,10 +2682,11 @@ export class TurnRecovery {
 						}
 						if (health.state === "depleted") return "reserve";
 						if (health.state !== "reserve") return true;
-						const confirms =
-							cfgRetryUsageReservePolicy.get(this.#host.settings) === "confirm" &&
-							this.#host.hasUsageFallbackConfirmer?.() === true;
-						return confirms ? true : "reserve";
+						// Fail-closed refuses reserve spending outright; confirm with a person to ask admits it (the check
+						// before the call asks); otherwise the reserve serves only after the candidates after it.
+						const policy = cfgRetryUsageReservePolicy.get(this.#host.settings);
+						if (policy === "fail-closed") return false;
+						return policy === "confirm" && this.#host.hasUsageFallbackConfirmer?.() === true ? true : "reserve";
 					}
 				: undefined,
 		};
