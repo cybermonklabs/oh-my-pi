@@ -202,6 +202,7 @@ import {
 	cfgTaskAgentAdvisor,
 	cfgTaskAgentAccountPools,
 	cfgTaskEnableLsp,
+	cfgTaskMaxEffort,
 	taskEffortCeiling,
 } from "./settings";
 import {
@@ -5139,18 +5140,11 @@ function narrowedToLive(stored: boolean | undefined, allowed: boolean | undefine
 	return allowed === false ? false : stored;
 }
 
-/**
- * The effort ceiling of a build whose spawn spec stores `ceiling`: `main`'s task ceiling as the live settings give
- * it ({@link taskEffortCeiling}: `task.maxEffort`, lowered on each model by `task.maxEffortByModel`), never above
- * `ceiling`, the `task.maxEffort` the spawn ran under. Where a per-model entry is set it is a resolver, so the session
- * re-derives it for whichever model it runs on, as a spawn's does; undefined where the spawn set no ceiling.
- */
-export function liveEffortCeiling(ceiling: Effort | undefined, settings: Settings): ThinkingLevelCeiling | undefined {
+/** The spawn's effort ceiling, lowered to the live `task.maxEffort` when that is lower. */
+export function liveEffortCeiling(ceiling: Effort | undefined, settings: Settings): Effort | undefined {
 	if (ceiling === undefined) return undefined;
-	const live = taskEffortCeiling(settings);
-	const capped = (effort: Effort | undefined): Effort =>
-		effort !== undefined && THINKING_EFFORTS.indexOf(effort) < THINKING_EFFORTS.indexOf(ceiling) ? effort : ceiling;
-	return typeof live === "function" ? model => capped(live(model)) : capped(live);
+	const maxEffort = cfgTaskMaxEffort.get(settings);
+	return THINKING_EFFORTS.indexOf(maxEffort) < THINKING_EFFORTS.indexOf(ceiling) ? maxEffort : ceiling;
 }
 
 /**
@@ -6165,7 +6159,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// `task.maxEffortByModel` lowers the ceiling per model, so the session keeps
 			// the resolver and re-derives it for whichever model a fallback lands on.
 			const spawnEffortCeiling =
-				options.effort !== undefined || options.perCallModelGrants ? taskEffortCeiling(settings) : undefined;
+				options.effort !== undefined || options.perCallModelGrants ? cfgTaskMaxEffort.get(settings) : undefined;
 			const modelEffortCeiling = effortCeilingFor(spawnEffortCeiling, model);
 			if (model) assertModelFitsTaskEffortCeiling(model, spawnEffortCeiling);
 			// A per-call `model`'s explicit `:level` comes from the same caller as
