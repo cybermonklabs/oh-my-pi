@@ -77,6 +77,7 @@ import type {
 	AgentMessage,
 	AgentRouteChange,
 	AgentRouteHook,
+	AgentRouteStop,
 	AgentRunRoute,
 	AgentState,
 	AgentTool,
@@ -455,6 +456,32 @@ interface QueuedMessageClaim {
 	controller: AbortController;
 }
 
+/**
+ * A run in flight. `model` is its route: the model the run started on, then the one its route hook installs
+ * ({@link Agent.#chooseRunRoute}), then only a refit of that route ({@link Agent.refitModel}); every request of the run
+ * goes to it, whatever {@link Agent.setModel} writes meanwhile. `endsAfterTurn`: the host ended the run at the turn
+ * that just ended ({@link Agent.endRunAfterTurn}).
+ */
+interface AgentRunState {
+	model: Model;
+	endsAfterTurn: boolean;
+}
+
+/** The upstream routing a model's requests carry (OpenRouter's, Vercel AI Gateway's), part of its route. */
+function upstreamRouting(model: Model): unknown[] {
+	const { compat } = model;
+	if (!compat || typeof compat !== "object") return [];
+	return [
+		"openRouterRouting" in compat ? compat.openRouterRouting : undefined,
+		"vercelGatewayRouting" in compat ? compat.vercelGatewayRouting : undefined,
+	];
+}
+
+/** Whether `a` and `b` are one route: the same provider, model id and upstream routing. */
+function isSameRoute(a: Model, b: Model): boolean {
+	return a.provider === b.provider && a.id === b.id && Bun.deepEquals(upstreamRouting(a), upstreamRouting(b));
+}
+
 export class Agent {
 	#state: AgentState = {
 		systemPrompt: [],
@@ -608,6 +635,10 @@ export class Agent {
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#routeHook?: AgentRouteHook;
 	#onRouteChange?: AgentRouteChange;
+	/** The stop the last run ended with when its route hook let no request go out (`agent_end.stop`). */
+	#lastRunStop?: AgentRouteStop;
+	/** The run in flight ({@link AgentRunState}); a run that ends clears it unless a newer run replaced it. */
+	#run?: AgentRunState;
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
 	#missingContextMessageProvider?: AgentLoopConfig["getMissingContextMessages"];
 	#telemetry?: AgentLoopConfig["telemetry"];
@@ -1239,12 +1270,15 @@ export class Agent {
 	 * Assemble the provider Context for a side-channel (no-loop) request, mirroring
 	 * the main loop's prefix (system + normalized tools) so it shares the prompt
 	 * cache. Never touches the append-only log or the tool-choice queue. Owned/
-	 * in-band dialect sessions stay tools-less (matching their no-native-tools wire
+	 * in-band dialect routes stay tools-less (matching their no-native-tools wire
 	 * shape and avoiding tool-markup leakage). `llmMessages` is already converted
 	 * (and, in production, obfuscated) by the caller. The provider-context transform
 	 * is told the request is a side request, so state it keeps for the conversation's
 	 * requests (image drops) stays as the loop's requests left it.
 	 *
+	 * `model` is the route the side request goes to (default: the agent's own): its
+	 * tool dialect, history normalization and provider-context transform apply, so a
+	 * request a router sends to another route than the agent's is built for that route.
 	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
 	 * same cached prefix as the main loop. Callers that must pin a different prompt
 	 * (e.g. handoff generation, which uses the base prompt rather than a per-turn
@@ -1252,9 +1286,11 @@ export class Agent {
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],
-		systemPrompt: string[] = this.#state.systemPrompt,
+		{
+			model = this.#state.model,
+			systemPrompt = this.#state.systemPrompt,
+		}: { model?: Model; systemPrompt?: string[] } = {},
 	): Promise<Context> {
-		const model = this.#state.model;
 		if (!model) throw new Error("No active model on agent");
 		const tools = this.normalizeNativeTools(model);
 		const messages = normalizeMessagesForProvider(llmMessages, model);
@@ -1559,23 +1595,99 @@ export class Agent {
 	}
 
 	/**
-	 * The run's route ({@link AgentLoopConfig.chooseRoute}). A route other than the agent's model is installed here
-	 * for the run (its model, with the tokenizer and context window {@link setModel} fits, and its effort), the host
-	 * then follows it ({@link AgentRouteChange}), and the loop gets the agent's messages, which are then the history
-	 * rebuilt for the route. The loop asks before it emits anything, so those messages are the run's starting history
-	 * and stay this agent's copy of the loop's context: the run's messages join both as their events arrive.
+	 * The stop the last run ended with when its route hook let no request go out ({@link AgentRouteStop}), until
+	 * the next run starts; undefined after a run that sent its requests.
 	 */
-	async #chooseRunRoute(hook: AgentRouteHook, signal: AbortSignal): Promise<AgentRunRoute> {
-		const from = this.#state.model;
-		if (!from) return {};
+	get lastRunStop(): AgentRouteStop | undefined {
+		return this.#lastRunStop;
+	}
+
+	/**
+	 * The run's route ({@link AgentLoopConfig.chooseRoute}). A route other than the run's is installed here for the
+	 * run (its model, with the tokenizer and context window {@link setModel} fits, and its effort, with reasoning on
+	 * or off as the choice says), the host then follows it ({@link AgentRouteChange}), and the loop gets the agent's
+	 * messages, which are then the history rebuilt for the route. The loop asks before it emits anything, so those
+	 * messages are the run's starting history and stay this agent's copy of the loop's context: the run's messages
+	 * join both as their events arrive. The same route keeps the run's effort unless the choice names one. The route
+	 * installed is `run`'s for the rest of the run: a model the host writes while it follows the switch is not.
+	 *
+	 * A run that resumes a tail of unpaired tool calls runs them on the new route too: when the rebuilt history no
+	 * longer ends in that tail (a compaction for the route folded it in), the tail goes back at its end, in the
+	 * agent's copy and so in the loop's.
+	 */
+	async #chooseRunRoute(hook: AgentRouteHook, run: AgentRunState, signal: AbortSignal): Promise<AgentRunRoute> {
+		const from = run.model;
 		const choice = await hook({ model: from, signal });
 		if (!("model" in choice)) return choice;
-		if (choice.model === from || signal.aborted) return {};
+		if (signal.aborted) return {};
+		if ("thinkingLevel" in choice) {
+			this.setThinkingLevel(choice.thinkingLevel);
+			this.setDisableReasoning(choice.disableReasoning === true);
+		}
+		if (choice.model === from) return {};
+		const resumedTail = unpairedToolCallTail(this.#state.messages);
 		this.setModel(choice.model);
-		if (choice.thinkingLevel !== undefined) this.setThinkingLevel(choice.thinkingLevel);
 		const to = this.#state.model ?? choice.model;
-		await this.#onRouteChange?.({ from, to, signal });
+		run.model = to;
+		const stop = await this.#onRouteChange?.({ from, to, signal });
+		if (resumedTail && !unpairedToolCallTail(this.#state.messages)) this.#state.messages.push(resumedTail);
+		if (stop) return { blocked: stop };
 		return { history: this.#state.messages.slice() };
+	}
+
+	/**
+	 * The run options that follow the model a run serves on: its model and effort, the sampling and service tier the
+	 * host set for it, the prompt cache key, the Kimi request format, the websocket preference, the dialect, the
+	 * intent and description options and append-only context. A run reads them when it starts and again, all of
+	 * them, once its route hook installs another route ({@link #chooseRunRoute}), so no option of the old route
+	 * goes out with the new one's requests.
+	 */
+	#modelRunOptions(
+		model: Model,
+		reasoning: AgentLoopConfig["reasoning"],
+	): Pick<
+		AgentLoopConfig,
+		| "model"
+		| "reasoning"
+		| "disableReasoning"
+		| "temperature"
+		| "topP"
+		| "topK"
+		| "minP"
+		| "presencePenalty"
+		| "repetitionPenalty"
+		| "serviceTier"
+		| "hideThinkingSummary"
+		| "promptCacheKey"
+		| "thinkingBudgets"
+		| "kimiApiFormat"
+		| "preferWebsockets"
+		| "intentTracing"
+		| "pruneToolDescriptions"
+		| "dialect"
+		| "appendOnlyContext"
+	> {
+		return {
+			model,
+			reasoning,
+			disableReasoning: this.#state.disableReasoning,
+			temperature: this.#temperature,
+			topP: this.#topP,
+			topK: this.#topK,
+			minP: this.#minP,
+			presencePenalty: this.#presencePenalty,
+			repetitionPenalty: this.#repetitionPenalty,
+			serviceTier: this.#serviceTier,
+			hideThinkingSummary: this.#hideThinkingSummary,
+			promptCacheKey: this.#promptCacheKey,
+			thinkingBudgets: this.#thinkingBudgets,
+			kimiApiFormat: this.#requestKimiApiFormat(),
+			preferWebsockets: this.#preferWebsockets,
+			intentTracing: this.#intentTracing,
+			pruneToolDescriptions: this.#pruneToolDescriptions,
+			dialect: this.#dialect,
+			appendOnlyContext: this.#appendOnlyContext,
+		};
 	}
 
 	/**
@@ -1624,11 +1736,41 @@ export class Agent {
 		this.#state.systemPrompt = typeof v === "string" ? [v] : v;
 	}
 
+	/**
+	 * Installs `model` as the agent's model: a run's route hook installs the route it chose ({@link #chooseRunRoute}),
+	 * and a host its route choice between runs. A run in flight keeps its route: every request of the run goes to the
+	 * model it started on or its hook installed, whatever this writes meanwhile.
+	 */
 	setModel(model: Model) {
 		// Sessions may start with no model selected (`initialState.model: undefined`).
 		const resolved = this.#modelResolver && model ? this.#modelResolver(model) : model;
 		this.#state.model = resolved;
 		this.#syncTokenizer(resolved);
+	}
+
+	/**
+	 * Refits the agent's model with `model`, newer metadata of the same route (a context window a setting or a probe
+	 * changed), adopted through the model resolver as {@link setModel} adopts a model; a run in flight on that route goes
+	 * on with it. Returns false, and changes nothing, when `model` is another route or the agent holds no model: a
+	 * refit never changes the route.
+	 */
+	refitModel(model: Model): boolean {
+		const current = this.#state.model;
+		if (!current || !isSameRoute(current, model)) return false;
+		this.setModel(model);
+		const run = this.#run;
+		if (run && isSameRoute(run.model, model)) run.model = this.#state.model ?? model;
+		return true;
+	}
+
+	/**
+	 * Ends the run in flight at the turn that is ending, before another model call
+	 * ({@link AgentLoopConfig.endsRunAfterTurn}): a host that hands off to another model at that boundary goes on in a
+	 * new run, whose route hook chooses again. Called from the {@link setOnTurnEnd} callback; with no run in flight it
+	 * does nothing.
+	 */
+	endRunAfterTurn(): void {
+		if (this.#run) this.#run.endsAfterTurn = true;
 	}
 
 	/**
@@ -1638,7 +1780,7 @@ export class Agent {
 	 */
 	setModelResolver(resolver: ((model: Model) => Model) | undefined): void {
 		this.#modelResolver = resolver;
-		if (resolver && this.#state.model) this.setModel(this.#state.model);
+		if (resolver && this.#state.model) this.refitModel(this.#state.model);
 	}
 
 	setThinkingLevel(l: Effort | undefined) {
@@ -2259,6 +2401,7 @@ export class Agent {
 		this.#state.isStreaming = true;
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
+		this.#lastRunStop = undefined;
 		this.#isPaused = false;
 
 		// Clear Cursor tool result buffer at start of each run
@@ -2266,6 +2409,9 @@ export class Agent {
 
 		const reasoning = this.#state.thinkingLevel;
 		const routeHook = this.#routeHook;
+		// The run's route: the model it starts on until its hook installs another; no other write reaches its requests.
+		const run: AgentRunState = { model, endsAfterTurn: false };
+		this.#run = run;
 
 		// The run's one copy of the messages. A route the run's hook installs replaces it with the history rebuilt for
 		// that route before the loop records anything (`#chooseRunRoute`).
@@ -2360,28 +2506,14 @@ export class Agent {
 		};
 
 		const config: AgentLoopConfig = {
-			model,
-			reasoning,
-			disableReasoning: this.#state.disableReasoning,
-			temperature: this.#temperature,
-			topP: this.#topP,
-			topK: this.#topK,
-			minP: this.#minP,
-			presencePenalty: this.#presencePenalty,
-			repetitionPenalty: this.#repetitionPenalty,
-			serviceTier: this.#serviceTier,
-			hideThinkingSummary: this.#hideThinkingSummary,
+			...this.#modelRunOptions(model, reasoning),
 			interruptMode: this.#interruptMode,
 			sessionId: this.#sessionId,
 			deadline: this.#deadline,
-			promptCacheKey: this.#promptCacheKey,
 			metadata: this.#metadataResolver ? undefined : this.#metadata,
 			metadataResolver: this.#metadataResolver,
 			providerSessionState: this.#providerSessionState,
-			thinkingBudgets: this.#thinkingBudgets,
 			maxRetryDelayMs: this.#maxRetryDelayMs,
-			kimiApiFormat: this.#requestKimiApiFormat(),
-			preferWebsockets: this.#preferWebsockets,
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,
 			sentToolDefinitions: this.#sentToolDefinitions,
@@ -2399,7 +2531,7 @@ export class Agent {
 				}
 				context.systemPrompt = this.#state.systemPrompt;
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
-				context.tools = this.#toolsForModel(this.#state.model ?? model);
+				context.tools = this.#toolsForModel(run.model);
 				// The intent field and description pruning follow the agent's switches at each call, as the prompt and
 				// tools above do, so a rebuild that changes them all changes them at the same request. A response's
 				// calls are stripped by the switch of the request that produced it: the next sync runs after them.
@@ -2423,18 +2555,20 @@ export class Agent {
 					: undefined,
 			chooseRoute: routeHook
 				? async signal => {
-						const route = await this.#chooseRunRoute(routeHook, signal ?? loopSignal);
+						const route = await this.#chooseRunRoute(routeHook, run, signal ?? loopSignal);
 						if ("history" in route && route.history) {
-							// The run started with the old route's request options; the host's switch set the new route's.
-							config.model = this.#state.model ?? config.model;
+							// The run started with the old route's request options: every option that follows the
+							// model is read again, from the state the host's switch left ({@link #modelRunOptions}).
+							Object.assign(config, this.#modelRunOptions(run.model, this.#state.thinkingLevel));
+						} else if (!("wait" in route) && !("blocked" in route)) {
+							// The same route at the effort its choice named.
 							config.reasoning = this.#state.thinkingLevel;
 							config.disableReasoning = this.#state.disableReasoning;
-							config.promptCacheKey = this.#promptCacheKey;
-							config.appendOnlyContext = this.#appendOnlyContext;
 						}
 						return route;
 					}
 				: undefined,
+			endsRunAfterTurn: () => run.endsAfterTurn,
 			cursorExecHandlers: this.#cursorExecHandlers,
 			cursorOnToolResult,
 			cwd: this.#cwd,
@@ -2443,13 +2577,9 @@ export class Agent {
 			speculativeToolExecution: this.#speculativeToolExecution,
 			resolveFallbackTool: this.#resolveFallbackTool,
 			suggestFallbackToolNames: this.#suggestFallbackToolNames,
-			intentTracing: this.#intentTracing,
 			intentDescription: this.#intentDescription,
-			pruneToolDescriptions: this.#pruneToolDescriptions,
-			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,
 			abortOnFabricatedToolResult: this.#abortOnFabricatedToolResult,
-			appendOnlyContext: this.#appendOnlyContext,
 			beforeToolCall: this.beforeToolCall ? (ctx, signal) => this.beforeToolCall?.(ctx, signal) : undefined,
 			afterToolCall: this.afterToolCall ? (ctx, signal) => this.afterToolCall?.(ctx, signal) : undefined,
 			transformAssistantMessage: this.transformAssistantMessage
@@ -2469,7 +2599,8 @@ export class Agent {
 			onToolChoiceRejected: () => {
 				if (claimedToolChoice !== undefined) this.#deferredToolChoice = claimedToolChoice;
 			},
-			getModel: () => this.#state.model ?? model,
+			// Every request of the run goes to its route, whatever the agent's model is set to meanwhile.
+			getModel: () => run.model,
 			getReasoning: () => this.#state.thinkingLevel,
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
@@ -2526,6 +2657,7 @@ export class Agent {
 						const messages = event.messages.filter(m => !withdrawn.has(m));
 						if (messages.length < event.messages.length) event = { ...event, messages };
 					}
+					if (event.stop) this.#lastRunStop = event.stop;
 				}
 				if (event.type === "turn_start") turnOpen = true;
 				if (event.type === "turn_end") turnOpen = false;
@@ -2735,6 +2867,7 @@ export class Agent {
 			}
 		} finally {
 			this.#isPaused = false;
+			if (this.#run === run) this.#run = undefined;
 			this.#restoreUndeliveredQueuedMessages(loopAbortController);
 			resolveRun?.();
 			if (this.#abortController === loopAbortController) {
