@@ -275,6 +275,11 @@ export interface AgentSessionConfig {
 	 * and context promotion is off. A hinted role (the advisor's) keeps its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
+	/**
+	 * Candidates of the requested model after its own chain, in order (a spawn's default chain, then the parent's
+	 * model a task spawn or cold revive names), as `TurnRecovery.routeCandidates` reads them.
+	 */
+	routeTail?: readonly string[];
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
 	/**

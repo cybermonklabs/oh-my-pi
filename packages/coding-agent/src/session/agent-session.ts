@@ -3445,6 +3445,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#recovery = new TurnRecovery(recoveryHost, {
 			deferFallbackChainValidation: this.#fallbackChainValidationDeferred,
 			exclusiveRetryFallbackRole: config.exclusiveRetryFallbackRole,
+			routeTail: config.routeTail,
 			unexpectedStopJudgeTimeoutMs: config.unexpectedStopJudgeTimeoutMs,
 		});
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {

@@ -35,7 +35,11 @@ import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import {
+	formatModelStringWithRouting,
+	resolveModelOverride,
+	resolveSpawnModelIdentity,
+} from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -485,6 +489,8 @@ export interface TurnRecoveryOptions {
 	 * `default` chain applies to it. A hinted role (the advisor's) still resolves its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
+	/** Candidates of the requested model after its own chain (`AgentSessionConfig.routeTail`). */
+	routeTail?: readonly string[];
 	/**
 	 * Override for the unexpected-stop judge verdict budget (default 15s).
 	 * Test seam so the slow-verdict boundary runs in milliseconds instead of
@@ -621,6 +627,7 @@ export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	readonly #exclusiveRetryFallbackRole: string | undefined;
+	readonly #routeTail: readonly string[];
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
@@ -787,6 +794,7 @@ export class TurnRecovery {
 		this.#host = host;
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		this.#exclusiveRetryFallbackRole = options.exclusiveRetryFallbackRole;
+		this.#routeTail = options.routeTail ?? [];
 		if (!options.deferFallbackChainValidation) this.validateRetryFallbackChains();
 	}
 
@@ -2578,6 +2586,13 @@ export class TurnRecovery {
 				}
 			}
 		}
+		// After the requested model's chains: the session's tail (a spawn's default chain, the parent's model).
+		for (const selector of this.#routeTail) {
+			const model =
+				resolveModelOverride([selector], registry, this.#host.settings).model ??
+				resolveSpawnModelIdentity(selector, registry);
+			if (model && registry.hasConfiguredAuth(model)) add({ model, spelling: selector });
+		}
 		return candidates;
 	}
 
@@ -2604,7 +2619,7 @@ export class TurnRecovery {
 	 * serve (`admits`). The agent's route hook, the side requests and the record site all ask this one
 	 * request, so the route the record site counts on is the route the next run takes.
 	 */
-	routeRequest(requested: Model): Omit<RouteRequest<RouteCandidate>, "signal"> {
+	routeRequest(requested: Model, failed?: AssistantMessage): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
 		const candidates = this.routeCandidates(requested);
 		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
@@ -2619,7 +2634,8 @@ export class TurnRecovery {
 			const route = formatModelStringWithRouting(model);
 			let fit = fitting.get(route);
 			if (fit === undefined) {
-				fit = this.#host.contextFitsModel(model);
+				// Measured as the next run sends it: without the failed reply the record site drops (`failed`).
+				fit = this.#host.contextFitsModel(model, failed);
 				fitting.set(route, fit);
 			}
 			return fit;
@@ -2639,7 +2655,9 @@ export class TurnRecovery {
 		return {
 			candidates,
 			ceiling: this.#host.thinkingLevelCeiling(),
-			excludes: candidate => turnExcludes(candidate.model) || unfit(candidate.model),
+			// The requested model is asked first whatever its occupancy: a context over its window compacts for it.
+			excludes: candidate =>
+				turnExcludes(candidate.model) || (candidate.requested !== true && unfit(candidate.model)),
 			// The usage check of a candidate: a spent plan passes over until its reset time; a plan at its reserve,
 			// or held by a short account-policy block, serves only when no candidate after it can (`"reserve"`),
 			// unless a person confirms reserve spending before the call.
@@ -3202,7 +3220,10 @@ export class TurnRecovery {
 		},
 	): Promise<RouteAfterFailure> {
 		const failedRoute = formatModelStringWithRouting(serving);
-		const request = this.routeRequest(this.#host.requestedModel() ?? serving);
+		const request = this.routeRequest(
+			this.#host.requestedModel() ?? serving,
+			options.preserveFailedTurn ? undefined : failed,
+		);
 		const candidates = [...request.candidates];
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
 			return options.sameModelRetry ? "same" : "end";
