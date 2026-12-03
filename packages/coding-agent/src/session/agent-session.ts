@@ -10879,8 +10879,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Every caller runs this before its message is admitted (queued or dispatched), and
 	 * RPC acknowledges `prompt` only after admission. Bound the vision call so a slow
 	 * provider cannot hold admission past the bundled clients' 30 s request timeout, and
-	 * let abort() cancel it. Either way the image stays saved and the notice says the
-	 * description is unavailable.
+	 * let abort() cancel it. Cancellation before the save leaves no new artifact.
+	 * If saving already started, the fallback can return the saved path without a description.
 	 */
 	async #buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],

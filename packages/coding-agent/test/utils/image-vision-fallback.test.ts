@@ -17,6 +17,8 @@ import { removeWithRetries } from "@oh-my-pi/pi-utils";
 // 1x1 transparent PNG.
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+const RED_1X1_PNG_BASE64 =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
 const visionModel: Model<"openai-responses"> = buildModel({
 	id: "gpt-4o",
@@ -116,6 +118,44 @@ describe("describeAttachedImagesForTextModel", () => {
 		const fileName = match![1].slice("local://".length);
 		const saved = await fs.readFile(path.join(testDir, "local", fileName));
 		expect(saved.toString("base64")).toBe(TINY_PNG_BASE64);
+	});
+
+	it("does not save or describe withdrawn images after a held credential lookup", async () => {
+		const stub = makeCompleteStub("A retained image.");
+		const deps = makeDeps(testDir, [textModel, visionModel], stub.fn);
+		const retainedImage = { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" } as const;
+		const retained = await describeAttachedImagesForTextModel([retainedImage], deps);
+		expect(retained[0]?.text).toContain("A retained image.");
+		const localDir = path.join(testDir, "local");
+		const retainedFiles = await fs.readdir(localDir);
+		expect(retainedFiles).toHaveLength(1);
+
+		const checkingCredentials = Promise.withResolvers<void>();
+		const credentials = Promise.withResolvers<string>();
+		deps.modelRegistry.getApiKey = () => {
+			checkingCredentials.resolve();
+			return credentials.promise;
+		};
+		const controller = new AbortController();
+		const pending = describeAttachedImagesForTextModel(
+			[retainedImage, { ...retainedImage, data: RED_1X1_PNG_BASE64 }],
+			deps,
+			controller.signal,
+		);
+		await Promise.race([
+			checkingCredentials.promise,
+			pending.then(() => {
+				throw new Error("Image fallback finished without requesting vision credentials");
+			}),
+		]);
+		controller.abort();
+		credentials.resolve("test-key");
+		const blocks = await pending;
+
+		expect(await fs.readdir(localDir)).toEqual(retainedFiles);
+		expect((await fs.readFile(path.join(localDir, retainedFiles[0]!))).toString("base64")).toBe(TINY_PNG_BASE64);
+		expect(stub.calls).toHaveLength(1);
+		expect(blocks).toEqual([]);
 	});
 
 	it("counts each description against the session's cost cap and describes nothing at it", async () => {

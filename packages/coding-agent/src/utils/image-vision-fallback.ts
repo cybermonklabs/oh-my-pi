@@ -213,9 +213,9 @@ async function describeImage(
 
 /**
  * Save each attached image under `local://` and replace it with a descriptive
- * text block. Returns one {@link TextContent} per input image, in order. Never
- * throws for an individual image: a failed description falls back to a note while
- * the saved-path block is still emitted.
+ * text block. Returns no blocks if canceled before saving starts. Otherwise
+ * returns one {@link TextContent} per image in order; a failed description
+ * falls back to a note with the saved path.
  */
 export async function describeAttachedImagesForTextModel(
 	images: readonly ImageContent[],
@@ -225,6 +225,7 @@ export async function describeAttachedImagesForTextModel(
 	const localRoot = resolveLocalRoot(deps.localProtocolOptions);
 	const visionModel = resolveVisionModel(deps);
 	const apiKey = visionModel ? await deps.modelRegistry.getApiKey(visionModel, deps.sessionId) : undefined;
+	if (signal?.aborted) return [];
 	const canDescribe = Boolean(visionModel && apiKey);
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
 
