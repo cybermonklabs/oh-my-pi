@@ -269,6 +269,11 @@ describe("native security coordinator", () => {
 			// The security-reviewer agents the scan adopted are released with it.
 			const scanAgentId = registered.find(ref => ref.kind === "main" && ref.displayName === "security")?.id;
 			if (!scanAgentId) throw new Error("Expected the scan session to register its own agent");
+			const last = mock.calls.at(-1);
+			for (const message of last?.context.messages ?? []) {
+				const text = JSON.stringify(message.content ?? "").slice(0, 2500);
+				console.log("DIAG msg", message.role, "customType" in message ? message.customType : "", text);
+			}
 			const reviewers = registered.filter(ref => ref.parentId === scanAgentId).map(ref => ref.id);
 			expect(reviewers).not.toEqual([]);
 			expect(adopt.mock.calls.map(([id]) => id)).toEqual(expect.arrayContaining(reviewers));
