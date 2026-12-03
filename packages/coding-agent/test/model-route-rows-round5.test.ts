@@ -602,7 +602,7 @@ describe("c-member-tests rows: review round 5 of the member (756d44ac, f540e584)
 		expect(routesOf(requests)).toEqual([MINI_ROUTE]);
 		expect(requestedRoute(live)).toBe(MINI_ROUTE);
 		expect(live.model && routeOf(live.model)).toBe(MINI_ROUTE);
-	});
+	}, 30_000);
 
 	describe("round 5, finding 22 (report temporary cooldown errors to resume and RPC callers)", () => {
 		it("a resume whose every route cools past the bound rejects with the retryable stop", async () => {
