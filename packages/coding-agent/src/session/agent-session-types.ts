@@ -455,7 +455,7 @@ export interface PromptOptions {
 	 */
 	throwOnDrop?: boolean;
 	/** Continue the current assignment without granting a fresh model call budget. */
-	continuation?: true;
+	continuation?: boolean;
 	/** Image attachments. */
 	images?: ImageContent[];
 	/** Queue behavior while streaming. `"aside"` is non-interrupting — it does not steer/follow-up

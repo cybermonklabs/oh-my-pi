@@ -38,6 +38,8 @@ interface OpenPrompt {
 	waiting: boolean;
 	/** The latest cap refusal at acceptance; a newer one refused this prompt before dispatch. */
 	refusalAtBegin: RequestCapRefusal | undefined;
+	queuedMessage?: AgentMessage;
+	queuedMessageDelivered?: boolean;
 }
 
 /**
@@ -100,6 +102,16 @@ export class RpcPromptResults {
 		return ticket;
 	}
 
+	/** Associate a queued prompt with the message actually delivered to a run. */
+	markQueued(ticket: RpcPromptTicket, messages: readonly AgentMessage[]): void {
+		const open = this.#open.get(ticket);
+		const message = messages.at(-1);
+		if (!open || !message) return;
+		open.queuedMessage = message;
+		// A run may have ended while this submission was preparing attachments.
+		open.ownOutcome = undefined;
+	}
+
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
 	discard(ticket: RpcPromptTicket): void {
 		this.#open.delete(ticket);
@@ -114,7 +126,7 @@ export class RpcPromptResults {
 		if (!open) return;
 		if (open.ownOutcome) {
 			this.#report(ticket, true, open.ownOutcome);
-		} else if (this.#session.isStreaming || this.#agentStarts > open.startsAtBegin) {
+		} else if (open.queuedMessage || this.#session.isStreaming || this.#agentStarts > open.startsAtBegin) {
 			// Queued into a live run, or its own run paused for agent-owned follow-up work (e.g. a retry).
 			open.waiting = true;
 		} else {
@@ -157,17 +169,25 @@ export class RpcPromptResults {
 			this.#refusalAtRunStart = this.#requestCapRefusal?.();
 			return;
 		}
+		if (event.type === "message_end") {
+			for (const open of this.#open.values()) {
+				if (open.queuedMessage === event.message) open.queuedMessageDelivered = true;
+			}
+			return;
+		}
 		if (event.type !== "agent_end" || this.#open.size === 0) return;
 		// Older sessions omit `yielded`; only their terminal ends were yields.
 		if (!(event.yielded ?? event.isTerminal !== false)) return;
 		// A request refused by a cap during this run is its outcome, whatever message ended it.
 		const outcome = this.#capOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
-		// A queued steer/follow-up normally waits for delivery. The call cap ends
-		// the run it joined even if its message is still queued.
-		const reportWaiting = this.#session.queuedMessageCount === 0 || outcome.error?.code === "model_call_cap";
+		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
-			if (open.waiting) {
-				if (reportWaiting) this.#report(ticket, true, outcome);
+			if (open.queuedMessage) {
+				if (!open.queuedMessageDelivered && (!queueDrained || outcome.error?.code === "model_call_cap")) continue;
+				if (open.waiting) this.#report(ticket, true, outcome);
+				else open.ownOutcome ??= outcome;
+			} else if (open.waiting) {
+				if (queueDrained) this.#report(ticket, true, outcome);
 			} else if (!open.ownOutcome && this.#agentStarts > open.startsAtBegin) {
 				open.ownOutcome = outcome;
 			}

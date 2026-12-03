@@ -870,6 +870,7 @@ type ScheduledAgentContinueOptions = {
 
 type ScheduledAgentContinueRequest = {
 	schedulerToken: number;
+	modelCallRefusals: number;
 	options: ScheduledAgentContinueOptions;
 };
 
@@ -1028,7 +1029,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#requestCapRefusal: RequestCapRefusal | undefined;
 	#modelCallsUsed = 0;
 	#modelCallCapReached = false;
+	#modelCallRefusals = 0;
 	#modelCallCapRecords: AgentMessage[] | undefined;
+	#detachModelCallAccounting: (() => void) | undefined;
+	readonly #queuedCallerPrompts = new WeakMap<AgentMessage, boolean>();
+	#drainingRefusedQueue = false;
+	#heldRefusedQueue: readonly AgentMessage[] = [];
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -1626,7 +1632,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Runs whenever the session settles; the guard makes it a no-op when the
 	 *  queue was consumed normally or a new turn already started. */
 	#drainStrandedQueuedMessages(): void {
-		if (this.#abortInProgress || this.#modelCallCapReached) return;
+		if (this.#abortInProgress) return;
 		// Session transitions (newSession/`/new`, compact, model-switch, session-switch,
 		// dispose) call #disconnectFromAgent() BEFORE `await abort()`, so abort's own
 		// finally lands here with no listener attached. Auto-resuming now would snapshot
@@ -1650,8 +1656,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#preserveAdvisorCard(card);
 			}
 		}
+		const refused = this.#modelCallCapReached;
+		if (refused) this.#resumeStrandedIrcAsides();
 		this.#scheduleQueuedMessageDrain();
-		this.#resumeStrandedIrcAsides();
+		if (!refused) this.#resumeStrandedIrcAsides();
 	}
 
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
@@ -1676,6 +1684,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// non-streaming session, so without this guard it would wake/fold into the still-old context
 		// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 		if (this.#unsubscribeAgent === undefined) return;
+		if (this.#modelCallCapReached) {
+			this.#recordWithoutTurn([...this.#irc.drainDeferredWakes(), ...this.#irc.drainPending()]);
+			return;
+		}
 		if (this.#canAutoContinueForFollowUp() && this.agent.hasQueuedMessages()) return;
 		// Parked wake records resume alongside ordinary stranded asides; they were
 		// already decided wake-intended at deferral time.
@@ -2082,7 +2094,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const pending = this.#pendingAgentEndEmit;
 		if (!pending) return;
 		this.#pendingAgentEndEmit = undefined;
-		if (pending.type !== "agent_end" || pending.isTerminal === false || this.#modelCallCapReached) {
+		if (
+			pending.type !== "agent_end" ||
+			pending.isTerminal === false ||
+			this.#modelCallCapReached ||
+			this.#drainingRefusedQueue
+		) {
 			this.#emit(pending);
 			return;
 		}
@@ -2758,7 +2775,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			schedulePostPromptTask: task => this.#schedulePostPromptTask(task),
+			schedulePostPromptTask: task => {
+				const refusals = this.#modelCallRefusals;
+				this.#schedulePostPromptTask(async signal => {
+					if (!this.#modelCallCapReached && this.#modelCallRefusals === refusals) await task(signal);
+				});
+			},
 			discardAssistantTurn: message => this.#recovery.discardAssistantTurn(message),
 		};
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
@@ -3074,10 +3096,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		syncCostCapGate();
 		this.addDisposer(this.#costGate.onCapChange(syncCostCapGate));
 		this.addDisposer(() => removeCostCapGate?.());
-		this.agent.setOnModelDispatch(() => {
+		const removeModelDispatchObserver = this.agent.addModelDispatchObserver(() => {
 			this.#modelCallsUsed++;
 		});
-		this.addDisposer(() => this.agent.setOnModelDispatch(undefined));
 		let removeModelCallCapGate: (() => void) | undefined;
 		const syncModelCallCapGate = () => {
 			if (cfgSessionMaxModelCalls.get(this.settings) !== undefined) {
@@ -3091,7 +3112,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		syncModelCallCapGate();
 		cfgSessionMaxModelCalls.listen(this, syncModelCallCapGate);
-		this.addDisposer(() => removeModelCallCapGate?.());
+		this.#detachModelCallAccounting = () => {
+			removeModelCallCapGate?.();
+			removeModelDispatchObserver();
+		};
 
 		const handoffHost: SessionHandoffHost = {
 			agent: this.agent,
@@ -3744,20 +3768,53 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (cap === undefined || this.#modelCallsUsed < cap) return undefined;
 		const reason = `Model call limit reached: this prompt used ${this.#modelCallsUsed} of its ${cap} model calls (--max-model-calls / session.maxModelCalls), so the next model call was not sent.`;
 		this.#modelCallCapReached = true;
-		const { steering, followUp } = this.clearQueue({ forInterrupt: true });
-		this.#modelCallCapRecords = this.#extractInterruptedQueuedMessages(false);
+		this.#modelCallRefusals++;
+		this.#modelCallCapRecords = this.#separateRefusedQueue(true);
 		this.#scheduledHiddenNextTurnGeneration = undefined;
-		for (const { text, images } of [...steering, ...followUp]) {
-			this.#reportDroppedPrompt(text, { images }, undefined, reason);
-		}
+		this.#drainingRefusedQueue = this.agent.hasQueuedMessages();
 		this.#reportRequestCapRefusal({ code: "model_call_cap", message: reason });
 		return { stop: true, reason };
 	}
 
-	#resetModelCallLimit(): void {
+	/** Keep caller input on its queues, including inputs the refused call claimed but did not send. */
+	#separateRefusedQueue(reclaim: boolean): AgentMessage[] {
+		const withdrawn = reclaim ? this.agent.withdrawUndeliveredQueuedMessages() : undefined;
+		const records: AgentMessage[] = [];
+		const keepCallers = (queue: readonly AgentMessage[]): AgentMessage[] => {
+			const kept: AgentMessage[] = [];
+			let start = 0;
+			for (let i = 0; i < queue.length; i++) {
+				const message = queue[i];
+				if (isHiddenUserCompanion(message)) continue;
+				if (this.#queuedCallerPrompts.get(message) ?? isUserAuthoredQueuedMessage(message)) {
+					const group = queue.slice(start, i + 1);
+					// A provider that accepted the input via live steering already saw it.
+					if (message.role === "user" && message.liveSteered) records.push(...group);
+					else kept.push(...group);
+				} else {
+					this.#releaseTtsrReservations([message]);
+					if (message.role === "custom" || message.role === "user") records.push(...queue.slice(start, i + 1));
+				}
+				start = i + 1;
+			}
+			return kept;
+		};
+		const steering = this.agent.peekSteeringQueue();
+		const followUp = this.agent.peekFollowUpQueue();
+		if (withdrawn || steering.length || followUp.length) {
+			this.agent.replaceQueues(
+				keepCallers(withdrawn?.steering.length ? [...withdrawn.steering, ...steering] : steering),
+				keepCallers(withdrawn?.followUp.length ? [...withdrawn.followUp, ...followUp] : followUp),
+			);
+		}
+		return records;
+	}
+
+	#resetModelCallLimit(newTranscript = false): void {
 		this.#modelCallsUsed = 0;
 		this.#modelCallCapReached = false;
 		this.#modelCallCapRecords = undefined;
+		if (newTranscript && this.#requestCapRefusal?.code === "model_call_cap") this.#requestCapRefusal = undefined;
 	}
 
 	/** Records and announces a cost-cap refusal of the next model request; `undefined` lets it through. */
@@ -5128,6 +5185,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#recovery.failRetry(modelCallRefusal.message);
 				this.#resetSessionStopContinuationState();
 				if (modelCallCapRecords) this.#recordWithoutTurn(modelCallCapRecords);
+				this.#recordWithoutTurn([...this.#irc.drainDeferredWakes(), ...this.#irc.drainPending()]);
 				await emitAgentEndNotification();
 				return;
 			}
@@ -5564,7 +5622,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<AgentContinueOutcome> {
 		const autonomous = request.options.source !== "manual-retry" && request.options.source !== "manual-continue";
 		try {
-			if (autonomous && this.#modelCallCapReached) {
+			if (autonomous && (this.#modelCallCapReached || this.#modelCallRefusals !== request.modelCallRefusals)) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			// During an automatic-retry saga the primary model's selector cooldown
@@ -5598,7 +5656,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
-				if (autonomous && this.#modelCallCapReached) {
+				if (autonomous && (this.#modelCallCapReached || this.#modelCallRefusals !== request.modelCallRefusals)) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
 				try {
@@ -5649,6 +5707,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): void {
 		const request: ScheduledAgentContinueRequest = {
 			schedulerToken: ++this.#agentContinueSchedulerToken,
+			modelCallRefusals: this.#modelCallRefusals,
 			options,
 		};
 		logger.debug("agent.continue scheduled", {
@@ -6909,6 +6968,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const abortReason = options.reason === postmortem.Reason.EXIT ? INTERRUPTED_TURN_ERROR : undefined;
 		const postPromptDrain = this.#cancelPostPromptTasks(abortReason);
 		this.agent.abort(abortReason);
+		this.#detachModelCallAccounting?.();
+		this.#detachModelCallAccounting = undefined;
 		try {
 			await withTimeout(
 				postPromptDrain,
@@ -7146,6 +7207,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// calls, and error state. agent.reset() keeps the model and system prompt.
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
+		this.#resetModelCallLimit(true);
+		this.#drainingRefusedQueue = false;
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
@@ -8786,6 +8849,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				synthetic: true,
 				userInitiated: true,
 				expandPromptTemplates: false,
+				continuation: true,
 				onPromptAdmitted: onAdmitted,
 			});
 			return;
@@ -8947,6 +9011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				callerPrompt: !options?.continuation,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				onPromptQueued: options?.onPromptQueued,
@@ -9021,6 +9086,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
+				callerPrompt: !options?.continuation,
 				prependMessages: prependNotices,
 				rawText: typedText,
 				preprocessed: {
@@ -9133,7 +9199,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
+		options?: Pick<
+			PromptOptions,
+			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "continuation"
+		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -9144,7 +9213,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
+		options?: Pick<
+			PromptOptions,
+			"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "continuation"
+		> & {
 			queueChipText?: string;
 			queueOnly?: boolean;
 			onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -9195,7 +9267,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #dispatchCustomPrompt<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options:
-			| (Pick<PromptOptions, "streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps"> & {
+			| (Pick<
+					PromptOptions,
+					"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "followUps" | "continuation"
+			  > & {
 					queueChipText?: string;
 					queueOnly?: boolean;
 					onPromptQueued?: PromptOptions["onPromptQueued"];
@@ -9205,7 +9280,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		followUps: PromptFollowUps | undefined,
 	): Promise<boolean> {
 		// Goal continuations belong to the current prompt's budget.
-		const callerPrompt = message.customType !== "goal-continuation";
+		const callerPrompt = !(options?.continuation ?? message.customType === "goal-continuation");
 		if (!callerPrompt && this.#modelCallCapReached) {
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			return false;
@@ -9253,6 +9328,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
+				callerPrompt,
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
@@ -9302,6 +9378,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
+				callerPrompt,
 				preprocessed: { content: preparedMessage.content, descriptionNotice },
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -10057,7 +10134,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? await this.#buildImageDescriptionNotice(normalizedImages)
 			: undefined;
 		this.#allowQueuedMessageDrainRetry();
-		if (imageDescriptionNotice) this.agent.followUp(imageDescriptionNotice);
 		const directive: AgentMessage = {
 			role: "developer",
 			content,
@@ -10068,6 +10144,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// user's prompt anchor, matching the live agent_start clear.
 			synthetic: true,
 		};
+		this.#queuedCallerPrompts.set(directive, options.attribution !== "agent");
+		if (imageDescriptionNotice) this.agent.followUp(imageDescriptionNotice);
 		this.agent.followUp(directive);
 		options.onPromptQueued?.(imageDescriptionNotice ? [imageDescriptionNotice, directive] : [directive]);
 		this.#scheduleIdleQueueDrain();
@@ -10239,6 +10317,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			callerPrompt?: boolean;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -10319,6 +10398,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution,
 			timestamp ?? Date.now(),
 			rawText,
+			options?.callerPrompt ?? attribution !== "agent",
 		);
 		options?.onPromptQueued?.(queued);
 		options?.onPromptAdmitted?.();
@@ -10342,12 +10422,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
+		callerPrompt = attribution !== "agent",
 	): AgentMessage[] {
 		this.#allowQueuedMessageDrainRetry();
 		const userMessage: AgentMessage =
 			mode === "followUp"
 				? { role: "user", content, attribution, timestamp }
 				: { role: "user", content, steering: true, attribution, timestamp };
+		this.#queuedCallerPrompts.set(userMessage, callerPrompt);
 		this.#queuedMessageRawText.set(userMessage, rawText);
 		const group = [...companions, userMessage];
 		if (mode === "followUp") {
@@ -10555,6 +10637,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#scheduleQueuedMessageDrain(): void {
+		if (this.#modelCallCapReached || this.#drainingRefusedQueue) {
+			this.#scheduleRefusedQueueDrain();
+			return;
+		}
 		if (
 			this.#queuedMessageDrainScheduled ||
 			this.#modeExitDrainSuppressionDepth > 0 ||
@@ -10583,6 +10669,74 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
 			},
 		});
+	}
+
+	/** A refused run leaves each undelivered caller prompt with its own next run. */
+	#scheduleRefusedQueueDrain(): void {
+		if (
+			this.#queuedMessageDrainScheduled ||
+			this.#queuedMessageDrainBlocked ||
+			this.isStreaming ||
+			this.isRetrying ||
+			this.#abortInProgress ||
+			this.#isDisposed ||
+			this.#unsubscribeAgent === undefined ||
+			this.#modeExitDrainSuppressionDepth > 0
+		) {
+			return;
+		}
+		if (this.#modelCallCapReached) this.#recordWithoutTurn(this.#separateRefusedQueue(false));
+		if (!this.agent.hasQueuedMessages()) {
+			this.#drainingRefusedQueue = false;
+			return;
+		}
+		this.#drainingRefusedQueue = true;
+		this.#queuedMessageDrainScheduled = true;
+		this.#schedulePostPromptTask(
+			async signal => {
+				this.#queuedMessageDrainScheduled = false;
+				if (this.isStreaming || this.#abortInProgress || this.#unsubscribeAgent === undefined) return;
+				const steering = this.agent.peekSteeringQueue();
+				const followUp = this.agent.peekFollowUpQueue();
+				const queue = steering.length > 0 ? steering : followUp;
+				const end = queue.findIndex(message => !isHiddenUserCompanion(message));
+				if (end < 0) return;
+				const group = queue.slice(0, end + 1);
+				const remainingSteering = queue === steering ? steering.slice(end + 1) : steering;
+				const remainingFollowUp = queue === followUp ? followUp.slice(end + 1) : followUp;
+				const held = [...remainingSteering, ...remainingFollowUp];
+				this.#holdQueuedMessages(held);
+				this.#heldRefusedQueue = held;
+				// Use the ordinary queue delivery pipeline. Promoting a follow-up
+				// makes it the input even when the refused run left a tool result tail.
+				this.agent.replaceQueues(group, []);
+				const inFlightEpoch = this.#beginInFlight();
+				try {
+					this.#resetPromptMaintenanceState();
+					const run = this.agent.continue(signal);
+					this.#resetModelCallLimit();
+					this.#promptSequence++;
+					await run;
+					await this.#drainInFlightEventHandlers();
+				} catch (error) {
+					this.#queuedMessageDrainBlocked = this.agent.hasQueuedMessages();
+					logger.warn("Could not deliver queued caller input", { error: String(error) });
+				} finally {
+					this.agent.replaceQueues(
+						[...this.#releaseHeldQueuedMessages(remainingSteering), ...this.agent.peekSteeringQueue()],
+						[...this.#releaseHeldQueuedMessages(remainingFollowUp), ...this.agent.peekFollowUpQueue()],
+					);
+					this.#heldRefusedQueue = [];
+					this.#drainingRefusedQueue = true;
+					this.#endInFlight(inFlightEpoch);
+				}
+			},
+			{
+				onSkip: () => {
+					this.#queuedMessageDrainScheduled = false;
+				},
+			},
+		);
 	}
 
 	/**
@@ -10829,6 +10983,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptAdmitted?: () => void;
 			/** Called synchronously with the messages pushed onto the queue. See {@link PromptOptions.onPromptQueued}. */
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+			callerPrompt?: boolean;
 		},
 	): Promise<void> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
@@ -10862,6 +11017,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const descriptionNotice = preprocessed
 			? preprocessed.descriptionNotice
 			: await this.#buildSkillImageDescriptionNotice(normalizedAppMessage);
+		this.#queuedCallerPrompts.set(normalizedAppMessage, options?.callerPrompt === true);
 		if (deliverAs === "aside") {
 			if (await this.#sessionGenerationChanged(sessionGeneration)) return;
 			// Non-interrupting: rides the same step-boundary aside poll as
@@ -10962,6 +11118,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome: PromptDispatchOutcome,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
+		const modelCallRefusals = this.#modelCallRefusals;
 		const sessionGeneration = this.#sessionGeneration;
 		// A turn-triggering message waits out context replacement; plain appends do not.
 		const contextReplacement =
@@ -11008,6 +11165,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: Date.now(),
 		};
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		if (this.#modelCallCapReached || this.#modelCallRefusals !== modelCallRefusals) {
+			if (!(await this.#sessionGenerationChanged(sessionGeneration)))
+				this.#recordWithoutTurn([normalizedAppMessage]);
+			return false;
+		}
 		if (this.isStreaming) {
 			// Queued into a turn the agent owns: that turn holds the session. Busy only
 			// from another prompt's setup claims nothing (that prompt decides).
@@ -11285,6 +11447,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return (
 			this.agent.peekSteeringQueue().filter(isDisplayableQueuedMessage).length +
 			this.agent.peekFollowUpQueue().filter(isDisplayableQueuedMessage).length +
+			this.#heldRefusedQueue.filter(
+				message => this.#heldQueuedMessages.has(message) && isDisplayableQueuedMessage(message),
+			).length +
 			pendingNextTurnCount
 		);
 	}
@@ -12459,7 +12624,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
-			this.#resetModelCallLimit();
+			this.#resetModelCallLimit(true);
+			this.#drainingRefusedQueue = false;
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -14288,7 +14454,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
 
 			this.#reseedCostGate();
-			this.#resetModelCallLimit();
 			// Emit session_switch event to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -14428,6 +14593,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (modelFallbackWarning) {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);
+			}
+			if (switchingToDifferentSession) {
+				this.#resetModelCallLimit(true);
+				this.#drainingRefusedQueue = false;
 			}
 			return true;
 		} catch (error) {

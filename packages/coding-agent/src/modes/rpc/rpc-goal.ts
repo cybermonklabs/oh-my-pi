@@ -60,6 +60,8 @@ export class RpcGoalController {
 	/** Continuation turns submitted whose terminal `agent_end` has not arrived. */
 	#pendingContinuationTurns = 0;
 	#previousContinuationActivity: string | undefined;
+	/** A caller created the goal but its first assignment has not been submitted yet. */
+	#kickoffPending = false;
 	/** A continuation turn made no new progress; wait for the host before continuing. */
 	#suppressContinuation = false;
 	/**
@@ -252,7 +254,7 @@ export class RpcGoalController {
 		if (current?.goal.status === "paused") {
 			throw new Error("Resume or drop the paused goal before creating another.");
 		}
-		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective, tokenBudget }));
+		await this.#enter(() => this.#session.goalRuntime.createGoal({ objective, tokenBudget }), true);
 		return this.#state;
 	}
 
@@ -265,7 +267,7 @@ export class RpcGoalController {
 		return this.#state;
 	}
 
-	async #enter(start: () => Promise<GoalModeState>): Promise<void> {
+	async #enter(start: () => Promise<GoalModeState>, kickoff = false): Promise<void> {
 		// The pre-goal tool set is captured once, when this controller first adds `goal`
 		// (a reattached paused goal already holds it). A `goal` tool the host enabled
 		// before the goal stays enabled afterwards.
@@ -275,6 +277,7 @@ export class RpcGoalController {
 		await this.#session.setActiveToolsByName([...new Set([...previousTools, "goal"])]);
 		this.#session.setGoalModeState(state);
 		this.#resetContinuation();
+		this.#kickoffPending = kickoff;
 		if (this.#session.isStreaming) {
 			await this.#session.sendGoalModeContext({ deliverAs: "steer" });
 			return;
@@ -308,6 +311,7 @@ export class RpcGoalController {
 		this.#previousContinuationActivity = undefined;
 		this.#suppressContinuation = false;
 		this.#hostStopped = false;
+		this.#kickoffPending = false;
 	}
 
 	/**
@@ -406,8 +410,8 @@ export class RpcGoalController {
 	#continuationWanted(): boolean {
 		const session = this.#session;
 		if (!cfgGoalContinuationModes.get(session.settings).includes(RPC_GOAL_CONTINUATION_MODE)) return false;
-		if (this.#hostStopped || this.#suppressContinuation || session.isDisposed || session.modelCallCapReached)
-			return false;
+		if (this.#hostStopped || this.#suppressContinuation || session.isDisposed) return false;
+		if (session.modelCallCapReached && !this.#kickoffPending) return false;
 		if (session.getPlanModeState()?.enabled) return false;
 		const state = session.getGoalModeState();
 		if (!state?.enabled || state.goal.status !== "active") return false;
@@ -462,15 +466,24 @@ export class RpcGoalController {
 			// promptCustomMessage counts the submission as admitted synchronously, so every
 			// settle report sees it from here on. A continuation that is refused or bails
 			// before its run starts must neither stay counted nor withhold settlement.
-			session.promptCustomMessage({ customType: "goal-continuation", content: prompt, display: false }).then(
-				dispatched => {
-					if (!dispatched) unclaim();
-				},
-				error => {
-					unclaim();
-					reportControllerError(error);
-				},
-			);
+			const continuation = !this.#kickoffPending;
+			this.#kickoffPending = false;
+			session
+				.promptCustomMessage(
+					{ customType: "goal-continuation", content: prompt, display: false },
+					{
+						continuation,
+					},
+				)
+				.then(
+					dispatched => {
+						if (!dispatched) unclaim();
+					},
+					error => {
+						unclaim();
+						reportControllerError(error);
+					},
+				);
 		})().catch(error => {
 			this.#continuationScheduled = false;
 			this.#onContinuationDropped?.();

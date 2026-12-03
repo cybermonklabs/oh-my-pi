@@ -160,6 +160,8 @@ export interface AgentOptions {
 	 * Custom stream function (for proxy backends, etc.). Default uses streamSimple.
 	 */
 	streamFn?: StreamFn;
+	/** The custom stream calls `options.beforeDispatch` after its local admission checks. */
+	streamReportsDispatch?: boolean;
 	/** Absolute wall-clock deadline in Unix epoch milliseconds. */
 	deadline?: number;
 
@@ -514,7 +516,8 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
-	#onModelDispatch?: () => void;
+	#modelDispatchObservers = new Set<() => void>();
+	readonly #streamReportsDispatch: boolean;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -581,6 +584,7 @@ export class Agent {
 		this.#followUpMode = opts.followUpMode || "one-at-a-time";
 		this.#interruptMode = opts.interruptMode || "immediate";
 		this.streamFn = opts.streamFn || streamSimple;
+		this.#streamReportsDispatch = opts.streamReportsDispatch ?? opts.streamFn === undefined;
 		this.#sessionId = opts.sessionId;
 		this.#deadline = opts.deadline;
 		this.#promptCacheKey = opts.promptCacheKey;
@@ -1252,20 +1256,28 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
-	/** Observe a request when the main loop invokes its stream function. */
-	setOnModelDispatch(fn: (() => void) | undefined): void {
-		this.#onModelDispatch = fn;
+	/** Observe each main-loop dispatch. The disposer removes only this observer. */
+	addModelDispatchObserver(observer: () => void): () => void {
+		this.#modelDispatchObservers.add(observer);
+		return () => {
+			this.#modelDispatchObservers.delete(observer);
+		};
 	}
 
-	/** Install, replace, or remove the host gate at the next model-call boundary. */
+	/**
+	 * Install or replace the host pre-model-call gate; pass `undefined` to
+	 * remove it. Gates are sampled when a run starts: installing the first
+	 * gate while a run is in flight takes effect on the next run.
+	 */
 	setBeforeModelCall(fn: AgentBeforeModelCall | undefined): void {
 		this.#beforeModelCall = fn;
 	}
 
 	/**
 	 * Add a pre-model callback without replacing callbacks owned by the host.
-	 * Returns a disposer that removes only this callback. Changes take effect
-	 * at the next model-call boundary, even while a run is in flight.
+	 * Returns a disposer that removes only this callback. Like
+	 * {@link setBeforeModelCall}, the first gate installed while a run is in
+	 * flight takes effect on the next run.
 	 */
 	addBeforeModelCall(fn: AgentBeforeModelCall): () => void {
 		this.#additionalBeforeModelCalls.add(fn);
@@ -1273,16 +1285,6 @@ export class Agent {
 			this.#additionalBeforeModelCalls.delete(fn);
 		};
 	}
-
-	#runModelCallGates: AgentBeforeModelCall = async (context, signal) => {
-		const result = (await this.#beforeModelCall?.(context, signal)) || undefined;
-		if (result?.stop) return result;
-		for (const callback of this.#additionalBeforeModelCalls) {
-			const callbackResult = (await callback(context, signal)) || undefined;
-			if (callbackResult?.stop) return callbackResult;
-		}
-		return undefined;
-	};
 
 	/**
 	 * Provide a source of non-interrupting "aside" messages (e.g. background-job
@@ -2031,7 +2033,6 @@ export class Agent {
 			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
 		};
 
-		const agent = this;
 		const config: AgentLoopConfig = {
 			model,
 			reasoning,
@@ -2073,11 +2074,18 @@ export class Agent {
 				this.#onModelCallSystemPrompt?.(context.systemPrompt);
 				context.tools = this.#toolsForModel(this.#state.model ?? model);
 			},
-			get beforeModelCall() {
-				return agent.#beforeModelCall || agent.#additionalBeforeModelCalls.size > 0
-					? agent.#runModelCallGates
-					: undefined;
-			},
+			beforeModelCall:
+				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
+					? async (context, signal) => {
+							const result = (await this.#beforeModelCall?.(context, signal)) || undefined;
+							if (result?.stop) return result;
+							for (const callback of this.#additionalBeforeModelCalls) {
+								const callbackResult = (await callback(context, signal)) || undefined;
+								if (callbackResult?.stop) return callbackResult;
+							}
+							return undefined;
+						}
+					: undefined,
 			cursorExecHandlers: this.#cursorExecHandlers,
 			cursorOnToolResult,
 			cwd: this.#cwd,
@@ -2149,10 +2157,33 @@ export class Agent {
 
 		try {
 			const streamFn = this.streamFn;
-			const dispatch: StreamFn = (model, context, options) => {
-				this.#onModelDispatch?.();
-				return streamFn(model, context, options);
-			};
+			const dispatch: StreamFn =
+				this.#modelDispatchObservers.size === 0
+					? streamFn
+					: (model, context, options) => {
+							let dispatched = false;
+							const observe = () => {
+								if (dispatched || options?.signal?.aborted) return;
+								dispatched = true;
+								for (const observer of this.#modelDispatchObservers) observer();
+							};
+							// A custom transport that does its own admission opts into the late
+							// boundary. Otherwise the stream invocation is its dispatch.
+							if (!this.#streamReportsDispatch) {
+								observe();
+								return streamFn(model, context, options);
+							}
+							const beforeDispatch = options?.beforeDispatch;
+							return streamFn(model, context, {
+								...options,
+								beforeDispatch: beforeDispatch
+									? () => {
+											beforeDispatch();
+											observe();
+										}
+									: observe,
+							});
+						};
 			const stream = messages
 				? agentLoop(messages, context, config, loopSignal, dispatch)
 				: agentLoopContinue(context, config, loopSignal, dispatch);

@@ -1,22 +1,29 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, TERMINAL_TOOL_RESULT_ABORT_REASON } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { runCli } from "@oh-my-pi/pi-coding-agent/cli";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { runCommitAgentSession } from "@oh-my-pi/pi-coding-agent/commit/agentic/agent";
+import * as commitTools from "@oh-my-pi/pi-coding-agent/commit/agentic/tools";
+import { runCompressCommand } from "@oh-my-pi/pi-coding-agent/compress/index";
+import * as compressSession from "@oh-my-pi/pi-coding-agent/compress/session";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as extensions from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { PRINT_MODE_MODEL_CALL_CAP_EXIT_CODE, runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import { encodeRpcFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
+import { RpcGoalController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-goal";
 import { RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import * as sdk from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	AgentSession,
 	type AgentSessionEvent,
@@ -25,7 +32,9 @@ import {
 import { MODEL_CALL_CAP_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { cfgSessionMaxModelCalls } from "@oh-my-pi/pi-coding-agent/session/settings";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -43,7 +52,13 @@ const pause: MockResponse = { content: ["Checking the result."], stopDetails: { 
 function createSession(
 	responses: MockHandler[],
 	settings: Settings,
-	options: { model?: Model; judge?: Model; getApiKey?: Agent["getApiKey"]; persisted?: boolean } = {},
+	options: {
+		model?: Model;
+		judge?: Model;
+		getApiKey?: Agent["getApiKey"];
+		persisted?: boolean;
+		onToolExecution?: (agent: Agent) => void;
+	} = {},
 ) {
 	const temp = TempDir.createSync("@omp-model-call-limit-");
 	const auth = createInMemoryAuthStorage();
@@ -65,6 +80,7 @@ function createSession(
 		parameters,
 		async execute(id) {
 			toolExecutions.push(id);
+			options.onToolExecution?.(agent);
 			return { content: [{ type: "text", text: "Recorded." }] };
 		},
 	};
@@ -93,6 +109,7 @@ function createSession(
 	});
 	return {
 		session,
+		auth,
 		provider,
 		events,
 		toolExecutions,
@@ -250,104 +267,133 @@ it("closes a refused retry and starts the next prompt with a full retry budget",
 	]);
 });
 
-it("returns an undelivered RPC follow-up before settling and never replays it", async () => {
-	const started = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	await using harness = createSession(
-		[
-			async () => {
-				started.resolve();
-				await release.promise;
-				return callTool("allowed");
-			},
-			answer,
-		],
-		makeSettings(1),
-	);
-	const drops: string[] = [];
-	harness.session.setPromptDropped(dropped => drops.push(dropped.text));
-	const first = harness.rpc.begin("first");
-	const running = harness.session.prompt("Start the task.");
-	await started.promise;
-	const followUp = harness.rpc.begin("follow-up");
-	try {
-		await harness.session.prompt("Never replay this follow-up.", { streamingBehavior: "followUp" });
-		harness.rpc.settle(followUp);
-	} finally {
-		release.resolve();
-	}
-	await running;
-	harness.rpc.settle(first);
-	await harness.session.waitForIdle();
-	const flushed = Promise.withResolvers<void>();
-	setImmediate(flushed.resolve);
-	await flushed.promise;
+for (const late of [false, true]) {
+	it(`delivers queued RPC follow-ups once with fresh budgets${late ? " after image preparation spans the refusal" : ""}`, async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const preparing = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		const images: ImageContent[] = [{ type: "image", mimeType: "image/png", data: "cGljdHVyZQ==" }];
+		const normalize = imageLoading.normalizeModelContextImages;
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async (attachments, options) => {
+			if (!late || attachments !== images) return normalize(attachments, options);
+			preparing.resolve();
+			await prepared.promise;
+			return attachments;
+		});
+		await using harness = createSession(
+			[
+				async () => {
+					started.resolve();
+					await release.promise;
+					return callTool("allowed");
+				},
+				answer,
+				...(late ? [] : [pause]),
+				answer,
+			],
+			makeSettings(1),
+		);
+		const drops: string[] = [];
+		harness.session.setPromptDropped(dropped => drops.push(dropped.text));
+		const first = harness.rpc.begin("first");
+		const running = harness.session.prompt("Start the task.");
+		await started.promise;
+		const queue = async (id: string, attachments?: ImageContent[]) => {
+			const ticket = harness.rpc.begin(id);
+			await harness.session.prompt(id, {
+				images: attachments,
+				streamingBehavior: "followUp",
+				onPromptQueued: messages => harness.rpc.markQueued(ticket, messages),
+			});
+			harness.rpc.settle(ticket);
+		};
+		try {
+			if (late) {
+				const followUp = queue("follow-up-one", images);
+				await preparing.promise;
+				release.resolve();
+				await running;
+				expect(harness.session.modelCallCapReached).toBe(true);
+				prepared.resolve();
+				await followUp;
+			} else {
+				await queue("follow-up-one");
+				await queue("follow-up-two");
+			}
+		} finally {
+			release.resolve();
+			prepared.resolve();
+		}
+		await running;
+		harness.rpc.settle(first);
+		await harness.session.waitForIdle();
+		const flushed = Promise.withResolvers<void>();
+		setImmediate(flushed.resolve);
+		await flushed.promise;
 
-	expect(harness.provider.calls).toHaveLength(1);
-	expect(drops).toEqual(["Never replay this follow-up."]);
-	expect(harness.session.queuedMessageCount).toBe(0);
-	expect(harness.frames).toEqual([
-		expect.objectContaining({
-			id: "follow-up",
-			status: "error",
-			sessionSettled: true,
-			error: expect.objectContaining({ code: "model_call_cap" }),
-		}),
-		expect.objectContaining({
-			id: "first",
-			status: "error",
-			sessionSettled: true,
-			error: expect.objectContaining({ code: "model_call_cap" }),
-		}),
-	]);
-	expect((await harness.prompt("fresh")).status).toBe("completed");
-	expect(harness.provider.calls).toHaveLength(2);
-	expect(JSON.stringify(harness.provider.calls[1]?.context.messages)).not.toContain("Never replay this follow-up.");
-});
+		expect(drops).toEqual([]);
+		expect(harness.session.queuedMessageCount).toBe(0);
+		const byId = new Map(harness.frames.map(frame => [frame.id, frame]));
+		expect(harness.frames).toHaveLength(late ? 2 : 3);
+		expect(byId.get("first")).toMatchObject({ status: "error", error: { code: "model_call_cap" } });
+		expect(byId.get("follow-up-one")).toMatchObject({ status: "completed" });
+		if (!late)
+			expect(byId.get("follow-up-two")).toMatchObject({ status: "error", error: { code: "model_call_cap" } });
+		expect(harness.frames.at(-1)?.sessionSettled).toBe(true);
+		const userMessages = harness.session.messages.filter(message => message.role === "user");
+		expect(JSON.stringify(userMessages).match(/follow-up-one/g)).toHaveLength(1);
+		expect(harness.provider.calls).toHaveLength(late ? 2 : 3);
+		const firstDelivery = JSON.stringify(harness.provider.calls[1]?.context.messages);
+		expect(firstDelivery).toContain("follow-up-one");
+		expect(firstDelivery).not.toContain("follow-up-two");
+		if (late) expect(firstDelivery).toContain(images[0].data);
+		else expect(JSON.stringify(harness.provider.calls[2]?.context.messages)).toContain("follow-up-two");
+		expect((await harness.prompt("fresh")).status).toBe("completed");
+		expect(
+			JSON.stringify(harness.session.messages.filter(message => message.role === "user")).match(/follow-up-one/g),
+		).toHaveLength(1);
+	});
+}
 
-it("records a queued extension card before reporting the model call refusal", async () => {
-	const started = Promise.withResolvers<void>();
-	const release = Promise.withResolvers<void>();
-	const card = { customType: "peer-card", content: "A peer note for the transcript.", display: true };
-	await using harness = createSession(
-		[
-			async () => {
-				started.resolve();
-				await release.promise;
-				return callTool("allowed");
-			},
-		],
-		makeSettings(1),
-	);
-	const running = harness.prompt();
-	await started.promise;
-	try {
-		await harness.session.sendCustomMessage(card, { deliverAs: "followUp" });
-	} finally {
-		release.resolve();
-	}
-	expectRefusal(await running, harness.events, 1);
+it.each([
+	{ name: "visible follow-up", deliverAs: "followUp", display: true },
+	{ name: "hidden follow-up", deliverAs: "followUp", display: false },
+	{ name: "visible aside", deliverAs: "aside", display: true },
+] as const)(
+	"records a queued extension card before reporting the model call refusal ($name)",
+	async ({ deliverAs, display }) => {
+		const card = { customType: "peer-card", content: "A peer note for the transcript.", display };
+		await using harness = createSession([callTool("allowed")], makeSettings(1));
+		harness.session.agent.setBeforeModelCall(async () => {
+			// The model context and the preceding aside poll are already complete.
+			if (harness.provider.calls.length === 1) await harness.session.sendCustomMessage(card, { deliverAs });
+		});
+		expectRefusal(await harness.prompt(), harness.events, 1);
 
-	expect(harness.provider.calls).toHaveLength(1);
-	expect(JSON.stringify(harness.provider.calls[0]?.context.messages)).not.toContain(card.content);
-	expect(harness.session.queuedMessageCount).toBe(0);
-	expect(
-		harness.session.messages.filter(message => message.role === "custom" && message.customType === card.customType),
-	).toEqual([expect.objectContaining(card)]);
-	expect(
-		harness.session.sessionManager
-			.getBranch()
-			.filter(entry => entry.type === "custom_message" && entry.customType === card.customType),
-	).toEqual([expect.objectContaining(card)]);
-	const cardEnd = harness.events.findIndex(
-		event =>
-			event.type === "message_end" &&
-			event.message.role === "custom" &&
-			event.message.customType === card.customType,
-	);
-	expect(cardEnd).toBeGreaterThan(-1);
-	expect(cardEnd).toBeLessThan(harness.events.findIndex(event => event.type === "agent_end"));
-});
+		expect(harness.provider.calls).toHaveLength(1);
+		expect(JSON.stringify(harness.provider.calls[0]?.context.messages)).not.toContain(card.content);
+		expect(harness.session.queuedMessageCount).toBe(0);
+		expect(
+			harness.session.messages.filter(
+				message => message.role === "custom" && message.customType === card.customType,
+			),
+		).toEqual([expect.objectContaining(card)]);
+		expect(
+			harness.session.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "custom_message" && entry.customType === card.customType),
+		).toEqual([expect.objectContaining(card)]);
+		const cardEnd = harness.events.findIndex(
+			event =>
+				event.type === "message_end" &&
+				event.message.role === "custom" &&
+				event.message.customType === card.customType,
+		);
+		expect(cardEnd).toBeGreaterThan(-1);
+		expect(cardEnd).toBeLessThan(harness.events.findIndex(event => event.type === "agent_end"));
+	},
+);
 
 it("counts requests already dispatched when the limit is enabled during a run", async () => {
 	const settings = makeSettings();
@@ -361,9 +407,93 @@ it("counts requests already dispatched when the limit is enabled during a run", 
 		],
 		settings,
 	);
-	const frame = await harness.prompt();
+	expect((await harness.prompt()).status).toBe("completed");
+	expect(harness.provider.calls).toHaveLength(2);
+	expect(await harness.session.promptCustomMessage(goalContinuation)).toBe(true);
+	await harness.session.waitForIdle();
+	expect(harness.provider.calls).toHaveLength(2);
+	expect(harness.session.requestCapRefusal).toMatchObject({
+		code: "model_call_cap",
+		message: expect.stringContaining("used 2 of its 1"),
+	});
+});
+
+it("keeps the cap when the host adds and removes its own dispatch observer", async () => {
+	await using harness = createSession([pause, pause, answer], makeSettings(1));
+	let dispatched = 0;
+	const remove = harness.session.agent.addModelDispatchObserver(() => dispatched++);
+	expectRefusal(await harness.prompt("observed"), harness.events, 1);
+	remove();
+	expect(dispatched).toBe(1);
+	const frame = await harness.prompt("unobserved");
+	expect(frame.error?.code).toBe("model_call_cap");
+	expect(harness.provider.calls).toHaveLength(2);
+	expect(dispatched).toBe(1);
+});
+
+it("gives a new RPC goal its own budget but charges later goal turns to that same budget", async () => {
+	await using harness = createSession(
+		[pause, callTool("goal-progress"), answer],
+		makeSettings(1, { "goal.enabled": true, "goal.continuationModes": ["rpc"] }),
+		{ onToolExecution: agent => agent.abort(TERMINAL_TOOL_RESULT_ABORT_REASON) },
+	);
+	expectRefusal(await harness.prompt("earlier-prompt"), harness.events, 1);
+	// The lightweight harness installs `record` directly on the core Agent.
+	vi.spyOn(harness.session, "setActiveToolsByName").mockResolvedValue(undefined);
+	const refused = Promise.withResolvers<void>();
+	const controller = new RpcGoalController(harness.session);
+	const unsubscribe = harness.session.subscribe(event => {
+		controller.observe(event);
+		if (event.type === "notice" && event.source === MODEL_CALL_CAP_NOTICE_SOURCE) refused.resolve();
+	});
+	try {
+		await controller.handle({ op: "create", objective: "Complete the new goal" });
+		await refused.promise;
+		await harness.session.waitForIdle();
+		expect(harness.provider.calls).toHaveLength(2);
+		expect(JSON.stringify(harness.provider.calls[1]?.context.messages)).toContain("Complete the new goal");
+		expect(harness.toolExecutions).toEqual(["goal-progress"]);
+		expect(harness.events.filter(event => event.type === "agent_start")).toHaveLength(3);
+		expect(harness.session.requestCapRefusal?.code).toBe("model_call_cap");
+	} finally {
+		unsubscribe();
+	}
+});
+
+it("does not send the commit agent's proposal reminders past its assignment limit", async () => {
+	const settings = makeSettings(1);
+	await using harness = createSession([answer, answer], settings);
+	const { session } = harness;
+	vi.spyOn(sdk, "createAgentSession").mockResolvedValue({ session } as sdk.CreateAgentSessionResult);
+	vi.spyOn(commitTools, "createCommitTools").mockReturnValue([]);
+	vi.spyOn(process.stdout, "write").mockReturnValue(true);
+	await runCommitAgentSession({
+		cwd: session.sessionManager.getCwd(),
+		model: claude,
+		settings,
+		modelRegistry: session.modelRegistry,
+		authStorage: harness.auth,
+		changelogTargets: [],
+		requireChangelog: false,
+	});
 	expect(harness.provider.calls).toHaveLength(1);
-	expectRefusal(frame, harness.events, 1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("does not send a compressor's draft review past its assignment limit", async () => {
+	await using harness = createSession([answer, answer], makeSettings(1));
+	const { session } = harness;
+	const cwd = session.sessionManager.getCwd();
+	const source = path.join(cwd, "source.md");
+	await Bun.write(source, "Retain the defaults in the source document.");
+	vi.spyOn(compressSession, "createCompressSession").mockImplementation(async ({ protocol }) => {
+		protocol.submit("Retain the defaults.", []);
+		return { session, model: claude.id };
+	});
+	const result = await runCompressCommand({ files: [source] });
+	expect(result.files[0]?.status).toBe("unapproved");
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
 it("does not charge a request aborted while obtaining the stream credential", async () => {
@@ -431,6 +561,90 @@ for (const transition of ["new session", "switching sessions"] as const) {
 		expect(harness.provider.calls).toHaveLength(2);
 	});
 }
+
+it("preserves the count when reloading the unchanged session file", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persisted: true,
+	});
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	const file = harness.session.sessionFile;
+	expect(file).toBeDefined();
+	await harness.session.reload();
+	expect(harness.session.sessionFile).toBe(file);
+	expect(await harness.session.retry()).toBe(true);
+	await harness.session.waitForIdle();
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(harness.session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("keeps the count and refusal when a switch fails after loading the target", async () => {
+	await using harness = createSession([pause, answer], makeSettings(1), { persisted: true });
+	const { session } = harness;
+	expectRefusal(await harness.prompt(), harness.events, 1);
+	const file = session.sessionFile;
+	const cwd = session.sessionManager.getCwd();
+	const target = SessionManager.create(cwd, cwd);
+	target.appendMessage({ role: "user", content: "Another session", timestamp: Date.now() });
+	target.appendMessage({ ...createAssistantMessage("Another answer"), model: claude.id });
+	await target.flush();
+	const targetFile = target.getSessionFile();
+	await target.close();
+	if (!targetFile) throw new Error("Expected the target session to persist");
+	const failure = new Error("Could not reset transcript memory");
+	vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockRejectedValueOnce(failure);
+	await expect(session.switchSession(targetFile)).rejects.toBe(failure);
+	expect(session.sessionFile).toBe(file);
+	expect(await session.promptCustomMessage(goalContinuation)).toBe(false);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+	expect(harness.provider.calls).toHaveLength(1);
+});
+
+it("clears a refused budget when the conversation is discarded in place", async () => {
+	await using harness = createSession([pause, answer], makeSettings(1));
+	expectRefusal(await harness.prompt(), harness.events, 1);
+	expect(await harness.session.resetSessionContext()).toBeDefined();
+	expect(await harness.session.promptCustomMessage(goalContinuation)).toBe(true);
+	await harness.session.waitForIdle();
+	expect(harness.provider.calls).toHaveLength(2);
+});
+
+it("keeps the cap active while a shutdown hook waits", async () => {
+	const started = Promise.withResolvers<void>();
+	const allowTool = Promise.withResolvers<void>();
+	const shutdownStarted = Promise.withResolvers<void>();
+	const allowShutdown = Promise.withResolvers<void>();
+	vi.spyOn(extensions, "emitSessionShutdownEvent").mockImplementation(async () => {
+		shutdownStarted.resolve();
+		await allowShutdown.promise;
+		return true;
+	});
+	await using harness = createSession(
+		[
+			async () => {
+				started.resolve();
+				await allowTool.promise;
+				return callTool("during-shutdown");
+			},
+			answer,
+		],
+		makeSettings(1),
+	);
+	const prompting = harness.session.prompt("Start a tool");
+	await started.promise;
+	const disposing = harness.session.dispose();
+	await shutdownStarted.promise;
+	try {
+		allowTool.resolve();
+		await harness.session.agent.waitForIdle();
+		expect(harness.toolExecutions).toEqual(["during-shutdown"]);
+		expect(harness.provider.calls).toHaveLength(1);
+		expect(harness.session.requestCapRefusal?.code).toBe("model_call_cap");
+	} finally {
+		allowShutdown.resolve();
+		await disposing;
+		await prompting;
+	}
+});
 
 it("preserves the count for a manual retry of the same prompt", async () => {
 	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }));
