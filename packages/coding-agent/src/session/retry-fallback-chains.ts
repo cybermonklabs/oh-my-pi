@@ -2,12 +2,12 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import {
-	formatModelString,
-	formatModelStringWithRouting,
-	resolveSessionModelSelector,
-} from "../config/model-resolver";
+	formatModelSelectorValue,
+	MAX_THINKING_SUFFIX_OPTIONS,
+	parseModelString,
+} from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
 	AUTO_THINKING,
@@ -313,13 +313,23 @@ export function readModelCandidatesEntry(branch: readonly SessionEntry[]): Model
 }
 
 /**
- * Whether `candidates` are `model`'s: their requested model, read as a restore reads a saved selector (a literal
- * id first, then an effort suffix, `:max` and `:auto` included), is `model`'s route. A caller that names the
- * transcript's requested model (a revive, an explicit model equal to it) keeps its candidates.
+ * Whether `candidates` are `model`'s: their requested model is `model`'s route, spelled as it is or with an effort
+ * suffix, `:max` and `:auto` included. A suffix-shaped tail of a model id the catalog holds is that model's id,
+ * not an effort. A caller that names the transcript's requested model (a revive, an explicit model equal to it)
+ * keeps its candidates.
  */
-export function areCandidatesOf(candidates: ModelCandidates, model: Model, modelRegistry: ModelRegistry): boolean {
-	const listed = resolveSessionModelSelector(modelRegistry, candidates.primary, { requireAuth: false });
-	return listed !== undefined && formatModelStringWithRouting(listed.model) === formatModelStringWithRouting(model);
+export function areCandidatesOf(
+	candidates: ModelCandidates,
+	model: Model,
+	modelLookup: Pick<ModelRegistry, "find">,
+): boolean {
+	const route = formatModelStringWithRouting(model);
+	if (candidates.primary === route) return true;
+	const parsed = parseModelString(candidates.primary, {
+		...MAX_THINKING_SUFFIX_OPTIONS,
+		isLiteralModelId: (provider, id) => modelLookup.find(provider, id) !== undefined,
+	});
+	return parsed !== undefined && `${parsed.provider}/${parsed.id}` === route;
 }
 
 /**
