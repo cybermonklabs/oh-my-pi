@@ -8,7 +8,7 @@
  * interfaces every one of them has: a row that reads an interface an older commit lacks fails there on
  * its assertion, not on loading.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, setSystemTime, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, setSystemTime, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -25,12 +25,16 @@ import { createMockModel, type MockModel, type MockResponse, registerMockApi } f
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { formatModelStringWithRouting } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { reportPromptResult, RpcPromptResults } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
+import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./agent-session-setup";
 
 export const SOL_ROUTE = "openai/gpt-6.2-sol";
@@ -96,8 +100,13 @@ export interface RowSessionOptions {
 	/** Writes history into the session manager before the session starts; the agent starts on its context. */
 	seed?: (sessionManager: SessionManager) => void;
 	tools?: AgentTool[];
-	/** The advisor's requests, when the row runs one (`advisor` model role in `settings`). */
-	advisor?: boolean;
+	/**
+	 * The advisor's replies, when the row runs one (an `advisor` model role): its requests are recorded with
+	 * `by: "advisor"`. `true` answers them with `answer`.
+	 */
+	advisor?: true | RowSessionOptions["answer"];
+	/** Model roles beside `default` (an `advisor` role, say), set before the session starts. */
+	roles?: Record<string, string>;
 	extra?: Partial<ConstructorParameters<typeof AgentSession>[0]>;
 }
 
@@ -110,6 +119,8 @@ export interface RowSession {
 	calls: string[];
 	/** The `stop` of each `agent_end` the session emitted (undefined for a run that sent its requests). */
 	stops: Array<RouteStopShape | undefined>;
+	/** Each assistant message the session ended (`message_end`), in order: a failed reply included. */
+	replies: AssistantMessage[];
 }
 
 /** A route stop as the member reports it: `{ code, retryable, route, retryAtMs, reason }`. */
@@ -268,9 +279,9 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 
 	afterEach(async () => {
 		setSystemTime();
-		for (const cleanup of state.cleanups.splice(0).reverse()) await cleanup();
-		for (const live of state.sessions.splice(0)) await live.dispose();
 		vi.restoreAllMocks();
+		for (const live of state.sessions.splice(0)) await live.dispose();
+		for (const cleanup of state.cleanups.splice(0).reverse()) await cleanup();
 		state.registry!.clearSuppressedSelectors();
 	});
 
@@ -365,27 +376,36 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 				return streamSimple(mockFor(model), context, streamOptions);
 			};
 		},
-		/** Records the requests of a session another entry point built (startup, resume): replaces its agent's stream. */
-		record(live: AgentSession, answer: RowSessionOptions["answer"] = () => OK): RowSession {
-			const requests: RouteRequest[] = [];
-			const calls: string[] = [];
-			const stops: Array<RouteStopShape | undefined> = [];
+		/**
+		 * The session's run count, the stop of each run's `agent_end` and each assistant message it ended
+		 * (`message_end`), from its events.
+		 */
+		observe(live: AgentSession): Pick<RowSession, "stops" | "replies"> & { run: () => number } {
+			const stops: RowSession["stops"] = [];
+			const replies: AssistantMessage[] = [];
 			let run = 0;
 			live.subscribe(event => {
 				if (event.type === "agent_start") run++;
 				if (event.type === "agent_end") stops.push(stopOfEvent(event));
+				if (event.type === "message_end" && event.message.role === "assistant") replies.push(event.message);
 			});
-			live.agent.streamFn = rows.recorder(answer, "agent", { requests, calls, run: () => run });
-			return { live, sessionManager: live.sessionManager, requests, calls, stops };
+			return { stops, replies, run: () => run };
+		},
+		/** Records the requests of a session another entry point built (startup, resume): replaces its agent's stream. */
+		record(live: AgentSession, answer: RowSessionOptions["answer"] = () => OK): RowSession {
+			const requests: RouteRequest[] = [];
+			const calls: string[] = [];
+			const { stops, replies, run } = rows.observe(live);
+			live.agent.streamFn = rows.recorder(answer, "agent", { requests, calls, run });
+			return { live, sessionManager: live.sessionManager, requests, calls, stops, replies };
 		},
 		/** A session on `options.model` whose fallback chains are `options.chains`. */
 		session(options: RowSessionOptions): RowSession {
 			const requests: RouteRequest[] = [];
 			const calls: string[] = [];
-			const stops: Array<RouteStopShape | undefined> = [];
-			const attempts = new Map<string, number>();
-			let run = 0;
-			const sink = { requests, calls, run: () => run, attempts };
+			// The session's events are observed once it exists; a request comes only after.
+			let run = (): number => 0;
+			const sink = { requests, calls, run: () => run(), attempts: new Map<string, number>() };
 			const sessionManager = options.sessionManager ?? SessionManager.inMemory();
 			options.seed?.(sessionManager);
 			const agent = new Agent({
@@ -408,6 +428,7 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 				...options.settings,
 			});
 			settings.setModelRole("default", routeOf(options.model));
+			for (const [role, selector] of Object.entries(options.roles ?? {})) settings.setModelRole(role, selector);
 			const live = new AgentSession({
 				agent,
 				sessionManager,
@@ -415,16 +436,60 @@ export function useRouteRows(options: { name: string; extraYml?: string; keyed?:
 				modelRegistry: state.registry!,
 				sideStreamFn: rows.recorder(options.answer, "side", sink),
 				...(options.advisor
-					? { advisorTools: [], advisorStreamFn: rows.recorder(options.answer, "advisor", sink) }
+					? {
+							advisorTools: [],
+							advisorStreamFn: rows.recorder(
+								options.advisor === true ? options.answer : options.advisor,
+								"advisor",
+								{ requests, calls, run: () => run() },
+							),
+						}
 					: {}),
 				...options.extra,
 			});
-			live.subscribe(event => {
-				if (event.type === "agent_start") run++;
-				if (event.type === "agent_end") stops.push(stopOfEvent(event));
-			});
+			const observed = rows.observe(live);
+			run = observed.run;
 			rows.track(live);
-			return { live, sessionManager, requests, calls, stops };
+			return { live, sessionManager, requests, calls, stops: observed.stops, replies: observed.replies };
+		},
+		/**
+		 * A session as startup builds it (`createAgentSession`, with no discovery), over this file's registry and
+		 * keys; its requests are recorded ({@link record}). `overrides` and `settings` name what the row starts with.
+		 */
+		async start(
+			overrides: Record<string, unknown>,
+			settings: Record<string, unknown> = {},
+			answer: RowSessionOptions["answer"] = () => OK,
+		): Promise<RowSession> {
+			// Keys a base's options type may lack are passed as the startup reads them.
+			const startOptions = {
+				cwd: state.tempDir!.path(),
+				agentDir: state.tempDir!.path(),
+				authStorage: state.authStorage!,
+				modelRegistry: state.registry!,
+				settings: Settings.isolated({ "compaction.enabled": false, "retry.baseDelayMs": 1, ...settings }),
+				sessionManager: SessionManager.inMemory(),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: ["read"],
+				hasUI: false,
+				...overrides,
+			} as CreateAgentSessionOptions;
+			rows.onCleanup(() => {
+				resetSettingsForTest();
+				AgentStorage.close();
+			});
+			const created = await createAgentSession(startOptions);
+			rows.track(created.session);
+			return rows.record(created.session, answer);
 		},
 	};
 	return rows;
@@ -436,4 +501,54 @@ export async function reopen(sessionManager: SessionManager): Promise<SessionMan
 	const file = sessionManager.getSessionFile();
 	if (!file) throw new Error("Expected a session file");
 	return SessionManager.open(file);
+}
+
+/** The route stop a row expects: retryable `model_cooldown`, naming `route` and its deadline. */
+export function expectCooldownStop(stop: RouteStopShape | undefined, route: string, untilMs: number): void {
+	expect(stop?.code).toBe("model_cooldown");
+	expect(stop?.retryable).toBe(true);
+	expect(stop?.route).toBe(route);
+	expect(stop?.retryAtMs).toBe(untilMs);
+}
+
+/** A prompt sent as RPC mode sends one (`RpcPromptResults`, `reportPromptResult`), and its `prompt_result`. */
+export async function rpcPrompt(live: AgentSession, text: string): Promise<RpcPromptResultFrame> {
+	const reported = Promise.withResolvers<RpcPromptResultFrame>();
+	const results = new RpcPromptResults(live, frame => reported.resolve(frame));
+	const unsubscribe = live.subscribe(event => results.observe(event));
+	try {
+		const ticket = results.begin("route-rows");
+		reportPromptResult({ ticket, prompt: live.prompt(text), results, onError: () => {} });
+		return await withTimeout(reported.promise, 10_000, "No prompt_result");
+	} finally {
+		unsubscribe();
+	}
+}
+
+/** True once `text` is in a message of the stored branch. */
+export function storedOnBranch(live: AgentSession, text: string): boolean {
+	return JSON.stringify(live.sessionManager.buildSessionContext().messages).includes(text);
+}
+
+/** A prompt, then the advisor batch it starts: resolves once the advisor answered or reported its failure. */
+export async function advisorBatch(live: AgentSession, text: string): Promise<void> {
+	const settled = Promise.withResolvers<void>();
+	const unsubscribe = live.subscribe(event => {
+		if (event.type === "advisor_yielded" || (event.type === "notice" && event.source === "advisor")) {
+			settled.resolve();
+		}
+	});
+	try {
+		await turn(live, text);
+		await withTimeout(settled.promise, 15_000, `The advisor batch of "${text}" neither ended nor was answered`);
+	} finally {
+		unsubscribe();
+	}
+}
+
+const realNow = Date.now.bind(Date);
+/** Moves the clock the router reads (`Date.now`) to `at` (epoch ms); it goes on ticking from there. */
+export function clockAt(at: number): void {
+	const offset = at - realNow();
+	vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
 }
