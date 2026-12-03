@@ -11026,12 +11026,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Every caller runs this before its message is admitted (queued or dispatched), and
 	 * RPC acknowledges `prompt` only after admission. Bound the vision call so a slow
 	 * provider cannot hold admission past the bundled clients' 30 s request timeout, and
-	 * let abort() cancel it. Cancellation before the save leaves no new artifact.
-	 * If saving already started, the fallback can return the saved path without a description.
+	 * let abort() cancel it. A tagged input keeps its files private until its run owns them.
 	 */
 	async #buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
+		deferSave = false,
 	): Promise<CustomMessage | undefined> {
 		const controller = new AbortController();
 		this.#imageDescriptionAbortControllers.add(controller);
@@ -11046,6 +11046,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						AbortSignal.timeout(IMAGE_DESCRIPTION_ADMISSION_TIMEOUT_MS),
 						...(signal ? [signal] : []),
 					]),
+					deferSave,
 				),
 			);
 		} finally {
@@ -11474,7 +11475,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Text-only model + image attachment: describe via a vision model and inject the
 		// description as a hidden companion (the image stays in the visible user message).
 		const imageDescriptionNotice = normalizedImages?.length
-			? await this.#buildImageDescriptionNotice(normalizedImages, admission?.signal)
+			? await this.#buildImageDescriptionNotice(normalizedImages, admission?.signal, tagged)
 			: undefined;
 
 		// abort() bumps #promptGeneration and can land while normalization and the
@@ -11485,6 +11486,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// generation-race checks further down.
 		if (admission?.withdrawn) return false;
 		if (this.#promptGeneration !== preflightGeneration) {
+			// A normal abort still keeps a file whose preparation reached the save step.
+			admission?.finish();
+			this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
 			outcome.sessionClaimed = false;
 			this.#reportDroppedPrompt(typedText, options, followUps);
 			if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -11533,6 +11537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (tagged && budget !== undefined) this.#beginInputBudget(budget, budgetOrder);
 		if (tagged && noteUserTurn) this.#noteUserTurn();
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
+		this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
 		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 		if (externalThinkingToolChoice) {
 			this.#toolChoiceQueue.pushOnce(externalThinkingToolChoice, {
@@ -11792,6 +11797,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// description must not publish the skill or start a turn afterwards.
 		if (admission?.withdrawn) return false;
 		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
+			admission?.finish();
+			this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 			outcome.sessionClaimed = false;
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			return true;
@@ -11827,6 +11834,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (inputEffects?.budget) this.#beginInputBudget(inputEffects.budget.value, inputEffects.budget.order);
 		const openingModelNotice = this.#finishOpeningAdmission(admission);
+		this.#providerBoundary.publishImageDescriptionFiles(descriptionNotice);
 		if (releaseClosureOnAdmission) this.#endCyberPolicyClosureFrom("outside");
 		if (runSetup !== undefined) this.#pendingRunSetups.delete(runSetup);
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
@@ -11852,7 +11860,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<CustomMessage | undefined> {
 		if (!isUserInvokedSkillPrompt(message) || !Array.isArray(message.content)) return undefined;
 		const images = message.content.filter((part): part is ImageContent => part.type === "image");
-		return images.length > 0 ? this.#buildImageDescriptionNotice(images, signal) : undefined;
+		return images.length > 0
+			? this.#buildImageDescriptionNotice(images, signal, queuedInputTag(message) !== undefined)
+			: undefined;
 	}
 
 	/**
@@ -13143,12 +13153,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const imageDescriptionNotice = preprocessed
 			? preprocessed.descriptionNotice
 			: normalizedImages?.length
-				? await this.#buildImageDescriptionNotice(normalizedImages, options?.inputAdmission?.signal)
+				? await this.#buildImageDescriptionNotice(
+						normalizedImages,
+						options?.inputAdmission?.signal,
+						tagField !== undefined,
+					)
 				: undefined;
+		if (options?.inputAdmission?.withdrawn) return false;
 		if (options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) {
+			options.inputAdmission?.finish();
+			this.#providerBoundary.publishImageDescriptionFiles(imageDescriptionNotice);
 			return false;
 		}
-		if (options?.inputAdmission?.withdrawn) return false;
 		// `joinActiveTurn` admission: after every await above, the run that was
 		// live at call time may have settled — or `abort()` may have started
 		// (its `#abortInProgress` flag is raised synchronously at entry, while
@@ -14427,6 +14443,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				publication.withdrawn = true;
 				if (publication.admission) publication.admission.withdrawn = true;
 			}
+			for (const companion of companions) this.#providerBoundary.discardImageDescriptionFiles(companion);
 			this.#dropInputModelMentions(message);
 			this.#taggedInputEffects.delete(message);
 			this.#discardInputThinking(message);
@@ -15141,7 +15158,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const asides = this.#drainedAsideRun?.pending;
+		// The loop commits these inputs before it sends a request. This hook also runs when
+		// a queued input folds into the transcript without a request.
 		for (const message of messages) {
+			this.#providerBoundary.publishImageDescriptionFiles(message);
 			this.#runOpeners.delete(message);
 			asides?.delete(message);
 			this.#queuedPrewalkSwitches.delete(message);

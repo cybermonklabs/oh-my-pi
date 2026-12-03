@@ -235,6 +235,38 @@ describe("describeAttachedImagesForTextModel", () => {
 		expect(saved.toString("base64")).toBe(TINY_PNG_BASE64);
 	});
 
+	it("keeps a deferred fallback note and publishes only new paths", async () => {
+		const stub = makeCompleteStub("should not be used");
+		const deps = makeDeps(testDir, [textModel], stub.fn);
+		let publish: (() => void) | undefined;
+		deps.deferSave = save => {
+			publish = save;
+		};
+		const blocks = await describeAttachedImagesForTextModel(
+			[
+				{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" },
+				{ type: "image", data: RED_1X1_PNG_BASE64, mimeType: "image/png" },
+			],
+			deps,
+		);
+		expect(stub.calls).toHaveLength(0);
+		expect(blocks).toHaveLength(2);
+		for (const block of blocks) expect(block.text).toContain("No vision-capable model");
+		const localDir = path.join(testDir, "local");
+		const [existing, fresh] = blocks.map(block =>
+			path.join(localDir, block.text.match(/path="local:\/\/([^"]+)"/)![1]!),
+		);
+		expect(await Bun.file(existing!).exists()).toBe(false);
+		expect(await Bun.file(fresh!).exists()).toBe(false);
+		await Bun.write(existing!, "existing contents");
+
+		if (!publish) throw new Error("No deferred image publication");
+		publish();
+
+		expect(await Bun.file(existing!).text()).toBe("existing contents");
+		expect((await fs.readFile(fresh!)).toString("base64")).toBe(RED_1X1_PNG_BASE64);
+	});
+
 	it("falls back to a note when the vision model returns no text", async () => {
 		const stub = makeCompleteStub("   ");
 		const blocks = await describeAttachedImagesForTextModel(

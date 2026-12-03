@@ -62,6 +62,8 @@ export interface SessionProviderBoundaryHost {
 /** Owns the transformations at the session/provider boundary. */
 export class SessionProviderBoundary {
 	readonly #host: SessionProviderBoundaryHost;
+	// Weak keys keep discarded queue entries from retaining image data. Nothing is staged on disk.
+	#pendingImageSaves?: WeakMap<AgentMessage, () => void>;
 
 	constructor(host: SessionProviderBoundaryHost) {
 		this.#host = host;
@@ -316,11 +318,13 @@ export class SessionProviderBoundary {
 	async buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
+		deferSave = false,
 	): Promise<CustomMessage | undefined> {
 		const model = this.#host.model();
 		if (!shouldDescribeImagesForTextModel(model, this.#host.settings)) return undefined;
 
 		let blocks: TextContent[];
+		let publish: (() => void) | undefined;
 		try {
 			blocks = await describeAttachedImagesForTextModel(
 				normalizedImages,
@@ -329,6 +333,11 @@ export class SessionProviderBoundary {
 					modelRegistry: this.#host.modelRegistry,
 					settings: this.#host.settings,
 					localProtocolOptions: this.#host.localProtocolOptions(),
+					deferSave: deferSave
+						? save => {
+								publish = save;
+							}
+						: undefined,
 					activeModelString: formatModelString(model),
 					telemetryConfig: this.#host.agent.telemetry,
 					sessionId: this.#host.sessionId(),
@@ -343,7 +352,7 @@ export class SessionProviderBoundary {
 			return undefined;
 		}
 		if (blocks.length === 0) return undefined;
-		return {
+		const notice: CustomMessage = {
 			role: "custom",
 			customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
 			content: blocks,
@@ -351,6 +360,26 @@ export class SessionProviderBoundary {
 			attribution: "user",
 			timestamp: Date.now(),
 		};
+		if (publish) (this.#pendingImageSaves ??= new WeakMap()).set(notice, publish);
+		return notice;
+	}
+
+	publishImageDescriptionFiles(notice: AgentMessage | undefined): void {
+		if (!notice) return;
+		const publish = this.#pendingImageSaves?.get(notice);
+		if (!publish) return;
+		this.#pendingImageSaves?.delete(notice);
+		try {
+			publish();
+		} catch (error) {
+			logger.warn("failed to publish image attachment files", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	discardImageDescriptionFiles(notice: AgentMessage): void {
+		this.#pendingImageSaves?.delete(notice);
 	}
 
 	/** Normalizes every image embedded in an agent message. */

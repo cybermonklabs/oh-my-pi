@@ -11,6 +11,7 @@
  *
  * Without this the provider layer drops the image entirely (NON_VISION_IMAGE_PLACEHOLDER).
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	agentPauseGate,
@@ -22,7 +23,7 @@ import {
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, completeSimple, ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
-import { logger, prompt, toError } from "@oh-my-pi/pi-utils";
+import { isEexist, logger, prompt, toError } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { expandRoleAlias, getModelMatchPreferences, resolveModelFromString } from "../config/model-resolver";
@@ -67,6 +68,8 @@ export interface DescribeAttachedImagesDeps {
 	settings: Settings;
 	/** Inputs for resolving the session-scoped `local://` root. */
 	localProtocolOptions: LocalProtocolOptions;
+	/** Keep the images in memory until the input is accepted for recording or delivery. */
+	deferSave?: (publish: () => void) => void;
 	/** `provider/id` of the active model; a last-resort vision-model candidate (filtered to image-capable). */
 	activeModelString?: string;
 	telemetryConfig?: AgentTelemetryConfig;
@@ -103,13 +106,16 @@ function imageFileName(image: ImageContent): string {
 	return `image-${hash}.${extensionForMime(image.mimeType)}`;
 }
 
-/** Persist an image under the local root; returns its `local://` URL. */
-async function saveImage(image: ImageContent, localRoot: string): Promise<string> {
-	const fileName = imageFileName(image);
-	const filePath = path.join(localRoot, fileName);
-	// Content-addressed: identical bytes overwrite themselves harmlessly. Bun.write creates parent dirs.
-	await Bun.write(filePath, Buffer.from(image.data, "base64"));
-	return `local://${fileName}`;
+/** Publish without yielding to withdrawal or replacing an existing file. */
+function publishImages(localRoot: string, images: ReadonlyMap<string, string>): void {
+	fs.mkdirSync(localRoot, { recursive: true });
+	for (const [fileName, data] of images) {
+		try {
+			fs.writeFileSync(path.join(localRoot, fileName), data, { encoding: "base64", flag: "wx" });
+		} catch (error) {
+			if (!isEexist(error)) throw error;
+		}
+	}
 }
 
 function formatImageBlock(localUrl: string, description: string): string {
@@ -213,9 +219,9 @@ async function describeImage(
 
 /**
  * Save each attached image under `local://` and replace it with a descriptive
- * text block. Returns no blocks if canceled before saving starts. Otherwise
- * returns one {@link TextContent} per image in order; a failed description
- * falls back to a note with the saved path.
+ * text block, or leave publication to the caller when it supplies {@link DescribeAttachedImagesDeps.deferSave}.
+ * Returns no blocks if canceled before preparing the images. Otherwise a failed
+ * description falls back to a note with the image path.
  */
 export async function describeAttachedImagesForTextModel(
 	images: readonly ImageContent[],
@@ -229,9 +235,12 @@ export async function describeAttachedImagesForTextModel(
 	const canDescribe = Boolean(visionModel && apiKey);
 	const telemetry = resolveTelemetry(deps.telemetryConfig, deps.sessionId);
 
-	return Promise.all(
+	const pending = deps.deferSave ? new Map<string, string>() : undefined;
+	const blocks = await Promise.all(
 		images.map(async (image): Promise<TextContent> => {
-			const localUrl = await saveImage(image, localRoot);
+			const fileName = imageFileName(image);
+			if (pending) pending.set(fileName, image.data);
+			else await Bun.write(path.join(localRoot, fileName), Buffer.from(image.data, "base64"));
 			let description: string;
 			if (canDescribe && visionModel) {
 				description =
@@ -239,7 +248,9 @@ export async function describeAttachedImagesForTextModel(
 			} else {
 				description = NO_VISION_MODEL_NOTE;
 			}
-			return { type: "text", text: formatImageBlock(localUrl, description) };
+			return { type: "text", text: formatImageBlock(`local://${fileName}`, description) };
 		}),
 	);
+	if (pending?.size) deps.deferSave?.(() => publishImages(localRoot, pending));
+	return blocks;
 }

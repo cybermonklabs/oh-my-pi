@@ -28,6 +28,7 @@ import type {
 	WithdrawQueuedResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { type InitializeExtensionsOptions, initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -41,6 +42,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { MODEL_MENTION_ENTRY_TYPE, readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { lookupBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -67,6 +69,7 @@ import {
 	TYPED,
 	type WithdrawQueued,
 } from "./fixtures/queued-withdrawal";
+import { streamedAnswer } from "./helpers/anthropic-gateway";
 import { ONE_PIXEL_PNG } from "./helpers/skill-image-vision";
 
 type Host = "runtime-init" | "interactive" | "interactive-reinit" | "acp" | "no-runner" | "unwired";
@@ -166,6 +169,7 @@ describe("pi.sendUserInput", () => {
 		 * the interactive TUI's controller, or a host that leaves `sendUserInput` out.
 		 */
 		host?: Host;
+		sessionManager?: SessionManager;
 		inspectWithdrawal?: boolean;
 		/** An `input` handler the bridge extension registers. */
 		onInput?: (event: InputEvent) => InputEventResult | undefined | Promise<InputEventResult | undefined>;
@@ -178,7 +182,8 @@ describe("pi.sendUserInput", () => {
 		transformContext?: (messages: AgentMessage[]) => Promise<AgentMessage[]>;
 		model?: Model;
 	}): Promise<Harness> {
-		const manager = SessionManager.inMemory(options?.inspectWithdrawal ? tempDir : undefined);
+		const manager =
+			options?.sessionManager ?? SessionManager.inMemory(options?.inspectWithdrawal ? tempDir : undefined);
 		const runtime = new ExtensionRuntime();
 		const started: AgentMessage[] = [];
 		const deployRuns: string[] = [];
@@ -694,10 +699,13 @@ describe("pi.sendUserInput", () => {
 	});
 
 	it.each([
-		{ sent: false, idle: false },
-		{ sent: true, idle: false },
-		{ sent: false, idle: true },
-	])("W10b: withdraws image preparation (sent: $sent, initially idle: $idle)", async ({ sent, idle }) => {
+		{ stage: "credential", idle: false, shared: false },
+		{ stage: "request", idle: false, shared: false },
+		{ stage: "credential", idle: true, shared: false },
+		{ stage: "credential", idle: false, shared: true },
+		{ stage: "queued", idle: false, shared: false },
+		{ stage: "dequeued", idle: false, shared: false },
+	] as const)("W10b: $stage withdrawal (idle: $idle, shared: $shared)", async ({ stage, idle, shared }) => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-withdraw-vision-"));
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected the bundled vision test model");
@@ -709,6 +717,38 @@ describe("pi.sendUserInput", () => {
 		} as const;
 		const input = idle ? `${TARGET} ^${establishedSelector}` : TARGET;
 		const opener = "open a turn before attaching an image";
+		const admitting = stage === "credential" || stage === "request";
+		const deliversSurvivor = stage === "queued";
+		const ownerDescription = "description for the kept attachment";
+		let describingOwner = false;
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		const urlContext = {
+			localProtocolOptions: {
+				getArtifactsDir: () => sessionManager.getArtifactsDir(),
+				getSessionId: () => sessionManager.getSessionId(),
+			},
+		};
+		const router = InternalUrlRouter.instance();
+		const normalized = (await imageLoading.normalizeModelContextImages([image], { model: textOnly }))?.[0];
+		if (!normalized) throw new Error("Expected a normalized test image");
+		const imageUrl = `local://image-${Bun.hash(normalized.data).toString(16)}.${normalized.mimeType.split("/")[1]}`;
+		const checkFile = async (exists: boolean) => {
+			const listing = await router.resolve("local://", urlContext);
+			const file = await router.locate(imageUrl, urlContext);
+			if (exists) {
+				expect(listing.content).toContain("1 file available:");
+				expect(listing.content).toContain(`](${imageUrl})`);
+				expect(file).not.toBeNull();
+				expect((await fs.readFile(file!)).toString("base64")).toBe(normalized.data);
+			} else {
+				expect(listing.content).toContain("(empty)");
+				expect(file).toBeNull();
+			}
+			return file;
+		};
+		let fileAtNextCall: string | null | undefined;
 		const normalizing = Promise.withResolvers<void>();
 		const releaseNormalization = Promise.withResolvers<void>();
 		const streaming = Promise.withResolvers<void>();
@@ -717,15 +757,28 @@ describe("pi.sendUserInput", () => {
 		const releaseCredential = Promise.withResolvers<void>();
 		const requestReached = Promise.withResolvers<void>();
 		const releaseResponse = Promise.withResolvers<void>();
+		const dequeued = Promise.withResolvers<void>();
+		const releaseDequeued = Promise.withResolvers<void>();
 		const { api, session, manager, mock, started, withdrawAction } = await start({
 			inspectWithdrawal: true,
 			model: textOnly,
-			onInput: event => (event.text === input ? { images: sent ? [image, image] : [image] } : undefined),
+			sessionManager,
+			onInput: event => {
+				if (event.text === input) return { images: stage === "request" ? [image, image] : [image] };
+				if ((shared && event.text === opener) || (deliversSurvivor && event.text === OTHER)) {
+					return { images: [image] };
+				}
+				return undefined;
+			},
 			responses: [
 				async () => {
 					streaming.resolve();
 					await finish.promise;
 					return { content: ["opening answer"] };
+				},
+				async () => {
+					fileAtNextCall = await checkFile(shared || deliversSurvivor);
+					return { content: ["next answer"] };
 				},
 			],
 		});
@@ -739,22 +792,19 @@ describe("pi.sendUserInput", () => {
 				if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/messages") {
 					return new Response("Unexpected vision request", { status: 404 });
 				}
-				requests.push(await request.text());
-				requestReached.resolve();
-				await releaseResponse.promise;
-				const usage = { input_tokens: 1, output_tokens: 1 };
-				const events = [
-					{ type: "message_start", message: { id: "vision-response", usage } },
-					{ type: "content_block_start", index: 0, content_block: { type: "text", text: description } },
-					{ type: "content_block_stop", index: 0 },
-					{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
-					{ type: "message_stop" },
-				];
-				return new Response(
-					events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-					{
-						headers: { "content-type": "text/event-stream" },
-					},
+				const forOwner = describingOwner;
+				const body = await request.text();
+				if (!forOwner) {
+					requests.push(body);
+					requestReached.resolve();
+					if (stage === "request") await releaseResponse.promise;
+				}
+				const text = forOwner ? ownerDescription : description;
+				return streamedAnswer(
+					requests.length + 1,
+					{ type: "text", text: "" },
+					[{ type: "text_delta", text }],
+					"end_turn",
 				);
 			},
 		});
@@ -763,7 +813,7 @@ describe("pi.sendUserInput", () => {
 		const getApiKey = spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		let descriptions = 0;
 		const resolver = spyOn(modelRegistry, "resolver").mockImplementation(() => {
-			const hold = !sent || descriptions++ > 0;
+			const hold = !describingOwner && (stage === "credential" || (stage === "request" && descriptions++ > 0));
 			return async () => {
 				if (hold) {
 					credentialReached.resolve();
@@ -774,8 +824,17 @@ describe("pi.sendUserInput", () => {
 		});
 		const normalizeImages = imageLoading.normalizeModelContextImages;
 		const imageBoundary = idle ? spyOn(imageLoading, "normalizeModelContextImages") : undefined;
+		const removeGate =
+			stage === "dequeued"
+				? session.agent.addBeforeModelCallHook(async (_signal, context) => {
+						if (!context.messages.some(message => tagOf(message) === TAG)) return;
+						dequeued.resolve();
+						await releaseDequeued.promise;
+					})
+				: undefined;
 		let running: Promise<SendUserInputResult> | undefined;
 		let sending: Promise<SendUserInputResult> | undefined;
+		let stopping: Promise<void> | undefined;
 		try {
 			if (imageBoundary) {
 				imageBoundary.mockImplementationOnce(async (images, options) => {
@@ -790,24 +849,39 @@ describe("pi.sendUserInput", () => {
 				expect(withdraw([TAG])).toEqual({ withdrawn: [], taken: [] });
 				expect(readModelMentions(manager.getBranch())).toEqual([]);
 			}
+			describingOwner = shared;
 			running = api.sendUserInput(opener, { tag: "opening-send" });
 			await waitForPhase(streaming.promise, running, "the opening request");
+			describingOwner = false;
 			sending ??= api.sendUserInput(input, { tag: TAG });
 			releaseNormalization.resolve();
-			await withTimeout(
-				waitForPhase(credentialReached.promise, sending, "the vision credential"),
-				2_000,
-				"vision credential was not requested",
-			);
-			if (sent) {
+			if (admitting) {
+				await withTimeout(
+					waitForPhase(credentialReached.promise, sending, "the vision credential"),
+					2_000,
+					"vision credential was not requested",
+				);
+			} else {
+				expect(await sending).toEqual({ handled: "prompt" });
+				if (deliversSurvivor) {
+					describingOwner = true;
+					expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG })).toEqual({ handled: "prompt" });
+					describingOwner = false;
+				} else {
+					finish.resolve();
+					await withTimeout(
+						waitForPhase(dequeued.promise, running, "the dequeued attachment"),
+						2_000,
+						"attachment did not leave the queue",
+					);
+				}
+			}
+			if (stage === "request") {
 				await withTimeout(
 					waitForPhase(requestReached.promise, sending, "the first vision request"),
 					2_000,
 					"first vision request was not sent",
 				);
-			}
-			expect(requests).toHaveLength(sent ? 1 : 0);
-			if (sent) {
 				const request = JSON.parse(requests[0]!);
 				expect(request.messages[0]).toMatchObject({
 					role: "user",
@@ -817,25 +891,50 @@ describe("pi.sendUserInput", () => {
 					],
 				});
 			}
-			expect(withdraw([TAG])).toEqual({
-				withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
-				taken: [],
-			});
-			releaseCredential.resolve();
-			releaseResponse.resolve();
-			expect(await sending).toEqual({ handled: "withdrawn" });
-			expect(requests).toHaveLength(sent ? 1 : 0);
-			expect(pendingInput(session)).toEqual([]);
+			const requestCount = stage === "credential" ? 0 : 1;
+			expect(requests).toHaveLength(requestCount);
+			const ownedPath = await checkFile(shared);
+			if (admitting) {
+				expect(withdraw([TAG])).toEqual({
+					withdrawn: [{ tag: TAG, queue: "steering", state: "admitting", companions: [] }],
+					taken: [],
+				});
+				releaseCredential.resolve();
+				releaseResponse.resolve();
+				expect(await sending).toEqual({ handled: "withdrawn" });
+			} else {
+				const result = withdraw([TAG], { forInterrupt: stage === "dequeued" });
+				if (stage === "dequeued") stopping = session.abort({ reason: USER_INTERRUPT_LABEL });
+				expect(result.taken).toEqual([]);
+				expect(result.withdrawn).toEqual([
+					expect.objectContaining({
+						tag: TAG,
+						state: stage,
+						companions: [expect.objectContaining({ customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE })],
+					}),
+				]);
+				releaseDequeued.resolve();
+			}
+			expect(await checkFile(shared)).toBe(ownedPath);
+			expect(requests).toHaveLength(requestCount);
+			assertTagGone(session);
 			expect(session.agent.hasQueuedAsides?.()).toBe(false);
 			finish.resolve();
 			await running;
+			await stopping;
 			await session.waitForIdle();
-			expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG })).toEqual({ handled: "prompt" });
+			if (!deliversSurvivor)
+				expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG })).toEqual({ handled: "prompt" });
+			expect(fileAtNextCall).toBe(await checkFile(shared || deliversSurvivor));
 			expect(mock.calls).toHaveLength(2);
 			const modelRequests = JSON.stringify(mock.calls.map(call => call.context.messages));
-			for (const marker of [TARGET, description, '<image path="', establishedSelector, agentNoticeMarker]) {
+			for (const marker of [TARGET, description, establishedSelector, agentNoticeMarker]) {
 				expect(modelRequests).not.toContain(marker);
 			}
+			if (shared || deliversSurvivor) {
+				expect(modelRequests).toContain(ownerDescription);
+				expect(mock.calls[shared ? 0 : 1]?.context.messages.map(messageText).join("\n")).toContain(imageUrl);
+			} else expect(modelRequests).not.toContain('<image path="');
 			expect(mock.calls[0]?.context.messages.map(messageText)).toContain(opener);
 			expect(mock.calls[1]?.context.messages.map(messageText)).toContain(OTHER);
 			expect(persistedTranscript(manager)).toContainEqual({ text: opener, tag: "opening-send" });
@@ -844,9 +943,15 @@ describe("pi.sendUserInput", () => {
 			expect(session.getSessionAgents()).toEqual([]);
 			expect(started.map(tagOf)).not.toContain(TAG);
 			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
-			expect(manager.getBranch()).not.toContainEqual(
-				expect.objectContaining({ type: "custom_message", customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE }),
-			);
+			const descriptionsInTranscript = manager
+				.getBranch()
+				.filter(entry => entry.type === "custom_message" && entry.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE);
+			expect(descriptionsInTranscript).toHaveLength(shared || deliversSurvivor ? 1 : 0);
+			if (shared || deliversSurvivor) {
+				expect(descriptionsInTranscript[0]).toMatchObject({
+					content: [{ type: "text", text: `<image path="${imageUrl}">\n${ownerDescription}\n</image>` }],
+				});
+			}
 			expect(manager.getBranch()).not.toContainEqual(
 				expect.objectContaining({ type: "custom_message", customType: "session-agent-notice" }),
 			);
@@ -855,8 +960,10 @@ describe("pi.sendUserInput", () => {
 			releaseNormalization.resolve();
 			releaseCredential.resolve();
 			releaseResponse.resolve();
+			releaseDequeued.resolve();
 			finish.resolve();
-			await Promise.allSettled([running, sending]);
+			await Promise.allSettled([running, sending, stopping]);
+			removeGate?.();
 			imageBoundary?.mockRestore();
 			server.stop(true);
 			resolver.mockRestore();
