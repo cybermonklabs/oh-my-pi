@@ -14075,6 +14075,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
+		const previousModelCallsUsed = this.#modelCallsUsed;
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
@@ -14400,6 +14401,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
+			this.#modelCallsUsed = Math.max(this.#modelCallsUsed, previousModelCallsUsed);
 			this.agent.replaceQueues(
 				this.#releaseHeldQueuedMessages(previousSteeringMessages),
 				this.#releaseHeldQueuedMessages(previousFollowUpMessages),

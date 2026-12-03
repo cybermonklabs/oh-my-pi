@@ -529,7 +529,38 @@ it("(e) refuses a retry in the restored file after a nested fork and switch roll
 	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
-it("(e) keeps a source-file call spent while a malformed switch target is waiting to be read", async () => {
+it("(e1) refuses a retry after a nested /clear and switch rollback", async () => {
+	await using harness = createSession([transient, answer], makeSettings(1, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	await session.sessionManager.flush();
+	const source = session.sessionFile;
+	expect(source).toBeDefined();
+	expect(provider.calls).toHaveLength(1);
+
+	using targetCwd = TempDir.createSync("@omp-model-call-clear-rollback-");
+	const target = SessionManager.create(targetCwd.path(), targetCwd.path());
+	await target.ensureOnDisk();
+	const targetFile = target.getSessionFile()!;
+	await target.close();
+	const onCwdChange = vi.fn(async () => {
+		expect(session.sessionFile).toBe(targetFile);
+		expect(await session.resetSessionContext()).toBeDefined();
+		return false;
+	});
+
+	expect(await session.switchSession(targetFile, { onCwdChange })).toBe(false);
+	expect(onCwdChange).toHaveBeenCalledTimes(1);
+	expect(session.sessionFile).toBe(source);
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(1);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("(e2) keeps a source-file call spent while a malformed switch target is waiting to be read", async () => {
 	await using harness = createSession([transient, answer, answer], makeSettings(2, { "retry.enabled": false }), {
 		persistent: true,
 	});
@@ -568,6 +599,44 @@ it("(e) keeps a source-file call spent while a malformed switch target is waitin
 	expect(await session.retry()).toBe(true);
 	await session.waitForIdle();
 	expect(provider.calls).toHaveLength(2);
+	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
+});
+
+it("(e2) refuses a retry of the restored prompt after another prompt runs during the switch", async () => {
+	await using harness = createSession([transient, transient, answer], makeSettings(2, { "retry.enabled": false }), {
+		persistent: true,
+	});
+	const { session, provider } = harness;
+	expect((await harness.prompt()).error?.message).toContain("overloaded_error");
+	await session.sessionManager.flush();
+	const source = session.sessionFile!;
+	expect(provider.calls).toHaveLength(1);
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(session.getLastAssistantMessage()?.errorMessage).toContain("overloaded_error");
+	expect(provider.calls).toHaveLength(2);
+
+	using targetCwd = TempDir.createSync("@omp-model-call-prompt-rollback-");
+	const target = SessionManager.create(targetCwd.path(), targetCwd.path());
+	await target.ensureOnDisk();
+	const targetFile = target.getSessionFile()!;
+	await target.close();
+	const secondPrompt = "Handle a separate request.";
+	const onCwdChange = async () => {
+		expect(session.sessionFile).toBe(targetFile);
+		expect(await session.prompt(secondPrompt)).toBe(true);
+		await session.waitForIdle();
+		expect(provider.calls).toHaveLength(3);
+		expect(JSON.stringify(provider.calls[2]?.context.messages)).toContain(secondPrompt);
+		return false;
+	};
+	expect(await session.switchSession(targetFile, { onCwdChange })).toBe(false);
+
+	expect(session.sessionFile).toBe(source);
+	expect(session.getLastAssistantMessage()?.errorMessage).toContain("overloaded_error");
+	expect(await session.retry()).toBe(true);
+	await session.waitForIdle();
+	expect(provider.calls).toHaveLength(3);
 	expect(session.requestCapRefusal?.code).toBe("model_call_cap");
 });
 
