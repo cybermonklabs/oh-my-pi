@@ -28,6 +28,7 @@ import {
 } from "../registry/agent-registry";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
+import { ModelCooldownError } from "../session/model-router";
 import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 
@@ -382,9 +383,16 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
 					// result should mark this send as agent-invoking, so downstream trackers (RPC's
 					// hasAgentMessageTask) don't wait on agent events that will never arrive.
-					const invokingTask = sendTask.then(started => {
-						if (!started) throw new Error("send did not invoke the agent");
-					});
+					// A turn no route could serve did invoke the agent: its `agent_end` carries the stop (RPC's result
+					// reports it as retryable); the rejection itself reaches `reportSendError` below.
+					const invokingTask = sendTask.then(
+						started => {
+							if (!started) throw new Error("send did not invoke the agent");
+						},
+						error => {
+							if (!(error instanceof ModelCooldownError)) throw error;
+						},
+					);
 					// A send that starts no turn (idle steer superseded by a concurrent turn,
 					// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
 					// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
@@ -404,6 +412,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					reportSendError("extension_send", toError(e));
 				});
 				runner.sends.track(trackedSend);
+				// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`).
+				return sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));
