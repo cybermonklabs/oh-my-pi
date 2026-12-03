@@ -47,6 +47,11 @@ interface InvokeSkillCommandOptions {
 	/** With `queueOnly`: called with the messages the skill prompt pushed onto a queue (see `PromptOptions.onPromptQueued`). */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
+	 * Called, in place of the editor hand-back, when a branch drops the skill before it reaches the agent and the
+	 * session hands nothing back. `handBack` puts its input back in the editor and returns whether the editor took it.
+	 */
+	onPromptDropped?: (handBack: () => boolean) => void;
+	/**
 	 * Without `queueOnly`: prompts that must run after the skill, in order (see `PromptOptions.followUps`).
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
 	 */
@@ -111,9 +116,21 @@ export async function invokeSkillCommandFromText(
 			restoreUndeliveredList(ctx, text, options);
 			return false;
 		}
+		// The session restores a dropped skill with its held follow-ups. Otherwise restore it here.
+		const sessionHandsBack = !options?.queueOnly && (options?.followUps?.length ?? 0) > 0;
+		const handBack = (): boolean => ctx.restoreDroppedPrompt({ text, images: options?.images });
+		const onPromptDropped = sessionHandsBack
+			? undefined
+			: () => (options?.onPromptDropped ? options.onPromptDropped(handBack) : handBack());
 		const promptOptions = options?.queueOnly
-			? { ...built.options, queueOnly: true, onPromptQueued: options.onPromptQueued, origin: options.origin }
-			: { ...built.options, followUps: options?.followUps, origin: options?.origin };
+			? {
+					...built.options,
+					queueOnly: true,
+					onPromptQueued: options.onPromptQueued,
+					origin: options.origin,
+					onPromptDropped,
+				}
+			: { ...built.options, followUps: options?.followUps, origin: options?.origin, onPromptDropped };
 		optimistic = options?.optimistic === true && !options?.queueOnly && !ctx.session.isStreaming;
 		if (optimistic) {
 			ctx.renderOptimisticSkillMessage(

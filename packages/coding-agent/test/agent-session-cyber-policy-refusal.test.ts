@@ -729,7 +729,7 @@ describe("AgentSession after a cyber_policy refusal", () => {
 			renderOptimisticSkillMessage: () => {},
 			clearOptimisticSkillMessage: () => {},
 			optimisticSkillMessagePending: false,
-			restoreDroppedPrompt: () => {},
+			restoreDroppedPrompt: () => true,
 		} as never;
 
 		// `/loop` resubmits its body as a submission without an origin.

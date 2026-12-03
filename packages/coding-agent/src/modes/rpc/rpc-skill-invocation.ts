@@ -49,6 +49,8 @@ export interface RpcSkillCommandOptions {
 	prebuilt?: BuiltSkillPromptMessage;
 	/** Called once the session admits the prompt. */
 	onPromptAdmitted?: () => void;
+	/** Called when a branch drops the prompt before it reaches the agent; see `PromptOptions.onPromptDropped`. */
+	onPromptDropped?: () => void;
 	/** Images sent after the skill prompt text. */
 	images?: ImageContent[];
 	/** Caller correlation id recorded as `tag` on the skill prompt message. */
@@ -69,7 +71,7 @@ export async function runRpcSkillCommand(
 	invocation: RpcSkillInvocation,
 	options: RpcSkillCommandOptions = {},
 ): Promise<boolean> {
-	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, images, tag, origin } = options;
+	const { streamingBehavior = "steer", prebuilt, onPromptAdmitted, onPromptDropped, images, tag, origin } = options;
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(
 		{
@@ -80,6 +82,6 @@ export async function runRpcSkillCommand(
 			attribution: "user",
 			...(tag !== undefined && { tag }),
 		},
-		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted, origin },
+		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted, onPromptDropped, origin },
 	);
 }

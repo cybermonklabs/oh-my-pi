@@ -1382,12 +1382,15 @@ export class UiHelpers {
 	}
 
 	/**
-	 * Deliver one compaction-queued message; `onQueued` receives what it pushes onto the session queues.
+	 * Deliver one compaction-queued message. `onQueued` receives its session queue entries; `onDropped` decides
+	 * what happens when a branch drops its skill: `handBack` returns it to the editor and says whether the editor
+	 * took it.
 	 * Only typed input is queued here, so each delivery is input from outside the session.
 	 */
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
+		onDropped: (handBack: () => boolean) => void,
 	): Promise<void> {
 		const builtin = await executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
@@ -1413,6 +1416,7 @@ export class UiHelpers {
 				queueOnly: true,
 				images: message.images,
 				onPromptQueued: onQueued,
+				onPromptDropped: onDropped,
 				origin: "outside",
 			})
 		) {
@@ -1484,6 +1488,29 @@ export class UiHelpers {
 			deliveredByFlush.push(...queued);
 		};
 		let restored = false;
+		// Entries whose skill a branch dropped and the editor took: the editor owns them now, so a rollback leaves
+		// them out.
+		const returnedToEditor = new Set<CompactionQueuedMessage>();
+		const onDropped = (message: CompactionQueuedMessage) => (handBack: () => boolean) => {
+			if (!restored) {
+				if (handBack()) returnedToEditor.add(message);
+				return;
+			}
+			// After a rollback the restored queue owns the entry: it leaves the queue for the editor, in this same
+			// step. One no longer there was taken out, or sent, by another path, and is not handed back at all.
+			const queue = this.ctx.compactionQueuedMessages;
+			const at = queue.indexOf(message);
+			if (at === -1) return;
+			this.ctx.compactionQueuedMessages = queue.filter((_, index) => index !== at);
+			if (!handBack()) {
+				// The editor refused it: back where the rollback put it.
+				const current = this.ctx.compactionQueuedMessages;
+				this.ctx.compactionQueuedMessages = [...current.slice(0, at), message, ...current.slice(at)];
+			}
+			this.ctx.updatePendingMessagesDisplay();
+		};
+		const deliver = (message: CompactionQueuedMessage) =>
+			this.#deliverQueuedMessage(message, onDelivered, onDropped(message));
 		// The fire-and-forget first prompt belongs to the session once admitted (queued, or its turn
 		// started): a restore then leaves it out of the batch, and keeps its queued messages, instead
 		// of sending it again on the next flush — unless the prompt itself fails.
@@ -1509,7 +1536,8 @@ export class UiHelpers {
 			restored = true;
 			firstLeftOut = firstAdmitted !== undefined && !firstFailed;
 			this.ctx.session.dropQueuedMessages(firstLeftOut ? deliveredByFlush : [...deliveredByFlush, ...firstQueued]);
-			const batch = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
+			const kept = firstLeftOut ? queuedMessages.filter(message => message !== firstPrompt) : queuedMessages;
+			const batch = returnedToEditor.size > 0 ? kept.filter(message => !returnedToEditor.has(message)) : kept;
 			this.ctx.compactionQueuedMessages = batch;
 			reportFailure(batch.length, error);
 		};
@@ -1517,7 +1545,7 @@ export class UiHelpers {
 		try {
 			if (options?.willRetry) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await deliver(message);
 				}
 				this.ctx.updatePendingMessagesDisplay();
 				return;
@@ -1532,7 +1560,7 @@ export class UiHelpers {
 			}
 			if (firstPromptIndex === -1) {
 				for (const message of queuedMessages) {
-					await this.#deliverQueuedMessage(message, onDelivered);
+					await deliver(message);
 				}
 				return;
 			}
@@ -1546,7 +1574,7 @@ export class UiHelpers {
 				// preCommands are all slash commands; #deliverQueuedMessage handles
 				// that branch (no local-submission marking needed since slash
 				// commands don't generate a matching user message_start).
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await deliver(message);
 			}
 
 			const onFirstQueued = (queued: readonly AgentMessage[]) => {
@@ -1634,7 +1662,7 @@ export class UiHelpers {
 			}
 
 			for (const message of rest) {
-				await this.#deliverQueuedMessage(message, onDelivered);
+				await deliver(message);
 				// The first prompt failed while the rest was still being delivered: the whole batch is
 				// back in the compaction queue, so take back what was delivered since and stop.
 				if (restored) {

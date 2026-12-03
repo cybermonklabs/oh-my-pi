@@ -133,6 +133,16 @@ export class RpcPromptResults {
 	}
 
 	/**
+	 * A branch replaced the transcript the prompt was sent to before it reached the agent. No run carries it, so
+	 * it reports `aborted` itself instead of through {@link settle}, which would read whatever run yielded since.
+	 */
+	abortDropped(ticket: RpcPromptTicket): void {
+		if (!this.#open.has(ticket)) return;
+		this.#report(ticket, false, { status: "aborted" });
+		this.#settledWithoutRun?.();
+	}
+
+	/**
 	 * Mark every open prompt aborted after a session transition (host command or
 	 * extension). Transitions detach the agent before aborting it, so the
 	 * interrupted run never publishes a terminal `agent_end` for them.
@@ -310,9 +320,11 @@ export class RpcExtensionUserMessageTracker {
 }
 
 /**
- * Route a started prompt's resolution into its `prompt_result`: `false` without
- * extension-scheduled agent work completes locally, agent work settles through
- * the run, and a rejection is reported via `onError` and as a failed result.
+ * Route a started prompt's resolution into its `prompt_result`: a prompt
+ * `wasDropped` by a branch reports aborted before anything else is read,
+ * `false` without extension-scheduled agent work completes locally, agent work
+ * settles through the run, and a rejection is reported via `onError` and as a
+ * failed result.
  */
 export function reportPromptResult(input: {
 	ticket: RpcPromptTicket;
@@ -321,9 +333,13 @@ export function reportPromptResult(input: {
 	onError: (error: Error) => void;
 	hasExtensionAgentMessageTask?: () => boolean;
 	waitForExtensionAgentMessageTasks?: () => Promise<void>;
+	/** True once `PromptOptions.onPromptDropped` was called for this prompt. */
+	wasDropped?: () => boolean;
 }): void {
 	void input.prompt
 		.then(async agentInvoked => {
+			// No run carries a prompt a branch dropped, so no extension work its scope saw is its outcome.
+			if (input.wasDropped?.()) return input.results.abortDropped(input.ticket);
 			if (!agentInvoked) await input.waitForExtensionAgentMessageTasks?.();
 			if (agentInvoked || input.hasExtensionAgentMessageTask?.()) input.results.settle(input.ticket);
 			else input.results.completeLocal(input.ticket);
@@ -339,20 +355,26 @@ export function reportPromptResult(input: {
  * Start a prompt under extension-message tracking and report its `prompt_result`.
  *
  * `startPrompt` receives an admission callback to forward as
- * `PromptOptions.onPromptAdmitted`. The returned promise resolves once the
+ * `PromptOptions.onPromptAdmitted`, and a drop callback to forward as
+ * `PromptOptions.onPromptDropped`. The returned promise resolves once the
  * prompt is admitted, or once it settles without ever being admitted; it never
  * rejects, since a failure is already routed to `onError` and the failed
  * `prompt_result`. Await it to acknowledge the command only after admission.
  */
 export function watchAndReportPromptResult(input: {
 	ticket: RpcPromptTicket;
-	startPrompt: (onPromptAdmitted: () => void) => Promise<boolean>;
+	startPrompt: (onPromptAdmitted: () => void, onPromptDropped: () => void) => Promise<boolean>;
 	results: RpcPromptResults;
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 }): Promise<void> {
 	const admitted = Promise.withResolvers<void>();
-	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() => input.startPrompt(admitted.resolve));
+	let dropped = false;
+	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() =>
+		input.startPrompt(admitted.resolve, () => {
+			dropped = true;
+		}),
+	);
 	reportPromptResult({
 		ticket: input.ticket,
 		prompt: trackedPrompt.prompt,
@@ -360,6 +382,7 @@ export function watchAndReportPromptResult(input: {
 		onError: input.onError,
 		hasExtensionAgentMessageTask: trackedPrompt.hasAgentMessageTask,
 		waitForExtensionAgentMessageTasks: trackedPrompt.waitForAgentMessageTasks,
+		wasDropped: () => dropped,
 	});
 	const settled = () => admitted.resolve();
 	void trackedPrompt.prompt.then(settled, settled);

@@ -303,11 +303,12 @@ export async function dispatchRpcSkillPrompt(input: {
 	// call) — reportPromptResult already routed it to onError and a failed prompt_result.
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
-		startPrompt: onPromptAdmitted =>
+		startPrompt: (onPromptAdmitted, onPromptDropped) =>
 			runRpcSkillCommand(input.session, invocation, {
 				streamingBehavior: input.streamingBehavior,
 				prebuilt: built,
 				onPromptAdmitted,
+				onPromptDropped,
 				images: input.images,
 				// An RPC client's command: input from outside the session.
 				origin: "outside",
@@ -2140,11 +2141,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!isCurrent() || !ticket) return "cancelled";
 			await watchAndReportPromptResult({
 				ticket,
-				startPrompt: onPromptAdmitted =>
+				startPrompt: (onPromptAdmitted, onPromptDropped) =>
 					session.prompt(text, {
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
+						onPromptDropped,
 						origin: "outside",
 					}),
 				results: promptResults,

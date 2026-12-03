@@ -4196,9 +4196,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * usage preflight denial or the cost cap raced turn setup). The message was
 	 * never persisted, so the tree/branch selectors cannot offer it — remove the
 	 * optimistic transcript row and put the typed text back in the editor for editing.
-	 * A prompt with unsent follow-ups comes back as one `=>` list.
+	 * A prompt with unsent follow-ups comes back as one `=>` list. Returns whether it was taken: by the editor,
+	 * or by a /btw inject's own retry.
 	 */
-	restoreDroppedPrompt(prompt: DroppedPrompt): void {
+	restoreDroppedPrompt(prompt: DroppedPrompt): boolean {
 		this.clearOptimisticUserMessage();
 		this.#pendingWorkingMessage = undefined;
 		if (this.loadingAnimation) {
@@ -4209,19 +4210,21 @@ export class InteractiveMode implements InteractiveModeContext {
 		// to the editor as well would offer a second way to send it.
 		if (this.#btwController.reclaimDroppedPrompt(prompt)) {
 			this.ui.requestRender();
-			return;
+			return true;
 		}
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
 		// The drop arrives asynchronously (after the abort settles); never clobber
 		// a draft the user has already started typing in the meantime.
-		if (!this.editor.getText().trim()) {
+		const taken = !this.editor.getText().trim();
+		if (taken) {
 			this.editor.pendingImages = prompt.images ? [...prompt.images] : [];
 			this.editor.pendingImageLinks = prompt.images ? prompt.images.map(() => undefined) : [];
 			this.editor.imageLinks = this.editor.pendingImageLinks;
 			this.editor.setText(prompt.followUps ? formatQueueShorthand([prompt.text, ...prompt.followUps]) : prompt.text);
 		}
 		this.ui.requestRender();
+		return taken;
 	}
 
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean {
