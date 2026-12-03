@@ -1751,15 +1751,18 @@ export class Agent {
 	/**
 	 * Refits the agent's model with `model`, newer metadata of the same route (a context window a setting or a probe
 	 * changed), adopted through the model resolver as {@link setModel} adopts a model; a run in flight on that route goes
-	 * on with it. Returns false, and changes nothing, when `model` is another route or the agent holds no model: a
-	 * refit never changes the route.
+	 * on with it. Returns false, and changes nothing, when `model` or the model the resolver makes of it is another
+	 * route, or the agent holds no model: a refit never changes the route, the agent's or a run's.
 	 */
 	refitModel(model: Model): boolean {
 		const current = this.#state.model;
 		if (!current || !isSameRoute(current, model)) return false;
-		this.setModel(model);
+		const refitted = this.#modelResolver ? this.#modelResolver(model) : model;
+		if (!isSameRoute(current, refitted)) return false;
+		this.#state.model = refitted;
+		this.#syncTokenizer(refitted);
 		const run = this.#run;
-		if (run && isSameRoute(run.model, model)) run.model = this.#state.model ?? model;
+		if (run && isSameRoute(run.model, refitted)) run.model = refitted;
 		return true;
 	}
 
@@ -1778,8 +1781,11 @@ export class Agent {
 
 	/**
 	 * Route every model this agent adopts through `resolver` (e.g. to fit a
-	 * shared catalog row to this agent's own settings), starting with the
-	 * current one; `undefined` adopts models as given from now on.
+	 * shared catalog row to this agent's own settings) from now on, and refit the
+	 * current one with it ({@link refitModel}): a resolver that would move the
+	 * current model to another route (another upstream) leaves it, and a run in
+	 * flight, on its route; the next model the agent adopts takes the resolver's.
+	 * `undefined` adopts models as given from now on.
 	 */
 	setModelResolver(resolver: ((model: Model) => Model) | undefined): void {
 		this.#modelResolver = resolver;

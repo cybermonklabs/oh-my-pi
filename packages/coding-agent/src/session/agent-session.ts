@@ -5215,32 +5215,48 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Writes the requested model (a person's, an extension's, prewalk's or a plan handoff's choice, or a
 	 * resume's) and, between runs, serves the session on the router's answer for it until the next run's hook
 	 * chooses again. A run in flight keeps its route: the choice is the next run's requested model. It clears no
-	 * cooldown: a cooling requested model is served by the next model of its chain.
+	 * cooldown: a cooling requested model is served by the next model of its chain. The session's subscribers (ACP's
+	 * model option, RPC, the status line) show the requested model, so a choice of another route emits
+	 * `model_changed` once, also when the serving route stays (a run in flight, or a chain that keeps serving).
 	 */
 	async #setModelWithProviderSessionReset(model: Model): Promise<void> {
+		const previous = this.#requestedModel;
 		this.#requestedModel = model;
 		// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here.
 		this.#recovery.onRequestedModelChanged();
-		await this.#serveRequestedModel();
+		const switched = await this.#serveRequestedModel();
+		if (!switched && (!previous || formatModelStringWithRouting(previous) !== formatModelStringWithRouting(model))) {
+			this.#emit({ type: "model_changed" });
+		}
 	}
 
 	/**
-	 * The serving route between runs: the router's answer for the requested model at once
-	 * (`ModelRouter.chooseNow`, no key read), at the effort that route runs at ({@link #candidateLevel}), so the
-	 * session shows the route its next run will most likely take; that run's hook makes the full choice. With no
-	 * open candidate, the requested model. While a run is in flight (`agent.state.isStreaming`: from its route hook
-	 * through its compaction and tool calls until the run ends) it writes nothing: that run keeps the route it chose,
-	 * and the next run's hook chooses for the requested model.
+	 * The route the next run will most likely take: the router's answer for the requested model at once
+	 * (`ModelRouter.chooseNow`, no key read), else the requested model; undefined while the session requests none.
+	 * That run's hook makes the full choice.
 	 */
-	async #serveRequestedModel(): Promise<void> {
+	#likelyRoute(): RouteCandidate | undefined {
 		const requested = this.#requestedModel;
-		if (!requested || this.agent.state.isStreaming) return;
+		if (!requested) return undefined;
 		const answer = this.#router.chooseNow(this.#recovery.routeRequest(requested));
-		const candidate: RouteCandidate = answer.kind === "model" ? answer.candidate : { model: requested };
+		return answer.kind === "model" ? answer.candidate : { model: requested };
+	}
+
+	/**
+	 * The serving route between runs: the route the next run will most likely take ({@link #likelyRoute}), at the
+	 * effort that route runs at ({@link #candidateLevel}), so the session shows it; that run's hook makes the full
+	 * choice. While a run is in flight (`agent.state.isStreaming`: from its route hook through its compaction and tool
+	 * calls until the run ends) it writes nothing: that run keeps the route it chose, and the next run's hook chooses
+	 * for the requested model. Returns whether the serving route changed (`model_changed` went out).
+	 */
+	async #serveRequestedModel(): Promise<boolean> {
+		if (this.agent.state.isStreaming) return false;
+		const candidate = this.#likelyRoute();
+		if (!candidate) return false;
 		const currentModel = this.model;
 		this.agent.setModel(candidate.model);
 		this.#applyRouteLevel(this.#candidateLevel(candidate));
-		await this.#followModelSwitch(currentModel, candidate.model);
+		return this.#followModelSwitch(currentModel, candidate.model);
 	}
 
 	/** The agent runs at `level`: its effort, and reasoning off for an explicit `off`. */
@@ -11184,8 +11200,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	#normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.model });
+	/** Normalizes image payloads for `model`, the route they go to: by default the serving route. */
+	#normalizeImagesForModel(
+		images: ImageContent[] | undefined,
+		model = this.model,
+	): Promise<ImageContent[] | undefined> {
+		return normalizeModelContextImages(images, { model });
 	}
 
 	/**
@@ -11222,11 +11242,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * RPC acknowledges `prompt` only after admission. Bound the vision call so a slow
 	 * provider cannot hold admission past the bundled clients' 30 s request timeout, and
 	 * let abort() cancel it. Either way the image stays saved and the notice says the
-	 * description is unavailable.
+	 * description is unavailable. `model` is the route the images go to: by default the
+	 * serving route.
 	 */
 	async #buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
+		model?: Model,
 	): Promise<CustomMessage | undefined> {
 		const controller = new AbortController();
 		this.#imageDescriptionAbortControllers.add(controller);
@@ -11241,6 +11263,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						AbortSignal.timeout(IMAGE_DESCRIPTION_ADMISSION_TIMEOUT_MS),
 						...(signal ? [signal] : []),
 					]),
+					model,
 				),
 			);
 		} finally {
@@ -11610,7 +11633,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const eagerTaskPrelude =
 			!options?.synthetic && !hasPendingUserDirective ? this.#todo.createEagerTaskPrelude(expandedText) : undefined;
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(options?.images, submittedAt);
-		const normalizedImages = await this.#normalizeImagesForModel(options?.images);
+		// The images go to the run this prompt starts, whose hook chooses for the requested model: they are fitted, and
+		// described when that route reads no images, for the route that run will most likely take, not the last run's.
+		const imageRoute = options?.images?.length ? this.#likelyRoute()?.model : undefined;
+		const normalizedImages = await this.#normalizeImagesForModel(options?.images, imageRoute);
 
 		const userContent: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
 		if (normalizedImages?.length) {
@@ -11619,7 +11645,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Text-only model + image attachment: describe via a vision model and inject the
 		// description as a hidden companion (the image stays in the visible user message).
 		const imageDescriptionNotice = normalizedImages?.length
-			? await this.#buildImageDescriptionNotice(normalizedImages)
+			? await this.#buildImageDescriptionNotice(normalizedImages, undefined, imageRoute)
 			: undefined;
 
 		// abort() bumps #promptGeneration and can land while normalization and the
@@ -12377,10 +12403,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				for (const fileMentionMessage of fileMentionMessages) {
 					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage));
 					// `@image.png` mentions are attachments too: a text-only model gets the
-					// same vision-description companion as `options.images`.
+					// same vision-description companion as `options.images`, decided for the
+					// route the run this prompt starts will most likely take.
 					const mentionImages = fileMentionMessage.files.flatMap(file => (file.image ? [file.image] : []));
 					const descriptionNotice = mentionImages.length
-						? await this.#buildImageDescriptionNotice(mentionImages)
+						? await this.#buildImageDescriptionNotice(mentionImages, undefined, this.#likelyRoute()?.model)
 						: undefined;
 					if (descriptionNotice) messages.push(descriptionNotice);
 				}
@@ -16441,8 +16468,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	/** Makes the session's own state follow the agent's switch from `currentModel` to `model` (routes compare as strings). */
-	async #followModelSwitch(currentModel: Model | undefined, model: Model): Promise<void> {
+	/**
+	 * Makes the session's own state follow the agent's switch from `currentModel` to `model` (routes compare as
+	 * strings). Returns whether the route changed (`model_changed` went out).
+	 */
+	async #followModelSwitch(currentModel: Model | undefined, model: Model): Promise<boolean> {
 		const isChanging =
 			!currentModel || formatModelStringWithRouting(currentModel) !== formatModelStringWithRouting(model);
 		if (currentModel) {
@@ -16456,10 +16486,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Model mutations driven through ModelControls (explicit /model, prewalk
 		// hand-offs, retry-fallback, model cycling) funnel through this method,
 		// so this is the single point that notifies subscribers (ACP config
-		// sync, RPC, TUI status line) — callers that bypass ModelControls never
-		// need to remember to notify separately. `switchSession`'s rollback
-		// restores via `agent.setModel` directly and emits its own corrective
-		// event.
+		// sync, RPC, TUI status line) of a route switch — callers that bypass
+		// ModelControls never need to remember to notify separately. A requested
+		// model the serving route does not follow is announced where it is
+		// written (`#setModelWithProviderSessionReset`). `switchSession`'s
+		// rollback restores via `agent.setModel` directly and emits its own
+		// corrective event.
 		//
 		// Fan-out uses the synchronous `#emit`, matching `thinking_level_changed`:
 		// `model_changed` has no extension-facing hook (`#emitExtensionEvent`
@@ -16478,6 +16510,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		await this.#reconcileModelDependentState(model);
+		return isChanging;
 	}
 
 	async #reconcileModelDependentState(model: Model): Promise<void> {
