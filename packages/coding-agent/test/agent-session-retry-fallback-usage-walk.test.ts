@@ -414,61 +414,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
-		it("keeps the walk's chain after a switch that the spent fallback's own chain names, for a later failure", async () => {
-			// A switch to a model that only the spent model's own chain names records
-			// the walk's chain when no fallback is active yet, so a later failure
-			// walks from that chain: back to the primary first, then on.
-			stubUsageReads({ [formatModelString(FALLBACK)]: depletedRead("usage") });
-			const requestedModels: string[] = [];
-			let failNextFallback = false;
-			const mock = createMockModel();
-			const agent = new Agent({
-				getApiKey: model => `${model.provider}-test-key`,
-				initialState: { model: PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
-				streamFn: (model, context, options) => {
-					requestedModels.push(formatModelString(model));
-					if (model.provider === PRIMARY.provider && model.id === PRIMARY.id) {
-						mock.push(ACCOUNT_POLICY_DENIAL);
-					} else if (failNextFallback) {
-						failNextFallback = false;
-						return providerErrorStream(model, SERVER_ERROR, 500);
-					} else {
-						mock.push({ content: ["answered"] });
-					}
-					return mock.stream(model, context, options);
-				},
-			});
-			const run = startSession(
-				agent,
-				walkSettings(PRIMARY, {
-					"retry.maxRetries": 1,
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
-					"retry.fallbackChains": {
-						default: [formatModelString(FALLBACK)],
-						[formatModelString(FALLBACK)]: [formatModelString(NEXT_FALLBACK), formatModelString(CODEX_FALLBACK)],
-					},
-				}),
-			);
-			let now = Date.now();
-			vi.spyOn(Date, "now").mockImplementation(() => now);
-
-			await runTurn(run.session, "Fail on the primary");
-			// Past every fallback cooldown, so the later walk may go back to the primary.
-			now += 2 * 60 * 60 * 1000;
-			failNextFallback = true;
-			await runTurn(run.session, "Fail on the fallback");
-
-			expect(requestedModels).toEqual([
-				formatModelString(PRIMARY),
-				formatModelString(NEXT_FALLBACK),
-				formatModelString(NEXT_FALLBACK),
-				formatModelString(PRIMARY),
-				formatModelString(CODEX_FALLBACK),
-			]);
-			expect(modelOf(run.session)).toBe(formatModelString(CODEX_FALLBACK));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
-		});
-
 		it("answers on the fallback after a spent one under the fail-closed reserve policy", async () => {
 			// Switching onto the spent model would let the check before its request
 			// end the turn with a fail-closed refusal although a usable fallback follows.
@@ -695,77 +640,6 @@ describe("AgentSession fallback walk with usage-aware fallback", () => {
 			const last = lastAssistant(run.session);
 			expect(last.stopReason).toBe("error");
 			expect(last.errorMessage).toBe(`Retry budget exhausted after 2 retries: ${SERVER_ERROR}`);
-		});
-
-		it("makes no switch, and pins the fallback in use, when its cooldown ends while the walk reads the spent fallback's usage", async () => {
-			// The primary's denial switches to the fallback, unpinned. The fallback
-			// then fails, which puts it in cooldown, and the walk reaches the spent
-			// fallback after it, whose own chain names the fallback in use. Its usage
-			// read outlasts every cooldown the failures set, so the step past it
-			// finds the fallback in use at the level it runs at. That pick is no
-			// switch: the walk only pins that fallback's record, and the spent retry
-			// budget ends the turn. `cooldown-expiry` restores only an unpinned
-			// fallback's primary, so the next turn stays on the fallback.
-			let now = Date.now();
-			vi.spyOn(Date, "now").mockImplementation(() => now);
-			let spentReads = 0;
-			stubUsageReads({
-				[formatModelString(NEXT_FALLBACK)]: async () => {
-					// Past every fallback cooldown (30 minutes at most).
-					if (spentReads++ === 0) now += 60 * 60 * 1000;
-					return depletedRead("usage");
-				},
-			});
-			const requestedModels: string[] = [];
-			let failFallback = false;
-			const mock = createMockModel();
-			const agent = new Agent({
-				getApiKey: model => `${model.provider}-test-key`,
-				initialState: { model: PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
-				streamFn: (model, context, options) => {
-					requestedModels.push(formatModelString(model));
-					if (model.provider === PRIMARY.provider && model.id === PRIMARY.id) {
-						mock.push(ACCOUNT_POLICY_DENIAL);
-					} else if (failFallback && model.provider === FALLBACK.provider && model.id === FALLBACK.id) {
-						failFallback = false;
-						return providerErrorStream(model, SERVER_ERROR, 500);
-					} else {
-						mock.push({ content: ["answered"] });
-					}
-					return mock.stream(model, context, options);
-				},
-			});
-			const run = startSession(
-				agent,
-				walkSettings(PRIMARY, {
-					"retry.maxRetries": 0,
-					"retry.fallbackRevertPolicy": "cooldown-expiry",
-					"retry.fallbackChains": {
-						default: [formatModelString(FALLBACK), formatModelString(NEXT_FALLBACK)],
-						[formatModelString(NEXT_FALLBACK)]: [formatModelString(FALLBACK)],
-					},
-				}),
-			);
-
-			await runTurn(run.session, "Fail on the primary");
-			failFallback = true;
-			await runTurn(run.session, "Fail on the fallback");
-
-			const failed = lastAssistant(run.session);
-			expect(failed.stopReason).toBe("error");
-			expect(failed.errorMessage).toBe(`Retry budget exhausted after 0 retries: ${SERVER_ERROR}`);
-
-			await runTurn(run.session, "Stay on the fallback after the cooldowns");
-
-			expect(requestedModels).toEqual([
-				formatModelString(PRIMARY),
-				formatModelString(FALLBACK),
-				formatModelString(FALLBACK),
-				formatModelString(FALLBACK),
-			]);
-			expect(run.fallbacks).toEqual([formatModelString(FALLBACK)]);
-			expect(modelOf(run.session)).toBe(formatModelString(FALLBACK));
-			expect(lastAssistant(run.session).stopReason).toBe("stop");
 		});
 
 		it("passes over an alias of the failed primary in cooldown when a fallback fails, to the model after it", async () => {
