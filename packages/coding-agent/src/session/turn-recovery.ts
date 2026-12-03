@@ -398,6 +398,11 @@ export interface TurnRecoveryHost {
 	thinkingLevelCeiling(): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
+	/**
+	 * Whether the usage health of `model` was read for the next model call already (the prompt's preflight):
+	 * the route choice then reads it no second time.
+	 */
+	usageReadForNextCall?(model: Model): boolean;
 	/** The session tree's cyber-policy closure: fallback searches pass over the routes it closes. */
 	cyberPolicyClosure?(): CyberPolicyClosureApi;
 	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
@@ -2593,12 +2598,19 @@ export class TurnRecovery {
 				this.#heldRoutes.has(formatModelStringWithRouting(candidate.model)),
 			admits: usageAware
 				? async (candidate, signal) => {
+						if (this.#host.usageReadForNextCall?.(candidate.model)) return true;
 						const health = await this.#readCandidateUsage(
 							candidate.model,
 							() => signal?.aborted === true,
 							signal,
 						);
-						return health === "stale" || health === undefined || !isUsageSpent(health);
+						if (health === "stale" || health === undefined || !isUsageSpent(health)) return true;
+						// A spent read whose every account has passed its reset time is spent no more.
+						const now = Date.now();
+						return health.accounts.every(
+							account =>
+								account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
+						);
 					}
 				: undefined,
 		};
@@ -2971,7 +2983,15 @@ export class TurnRecovery {
 		// No switch here: the spent usage cools the route, so the process's guard sends it no request and the
 		// next run's route hook serves the turn on the fallback (the one choice of a run's route).
 		this.#lastFailureReason = describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings));
-		this.#host.modelRouter().recordFailure(currentModel, { cause: "usage", errorMessage: this.#lastFailureReason });
+		// The route serves again when its first account's usage resets, when the provider says when that is.
+		const resets = health.accounts.flatMap(account =>
+			account.resetsAt !== undefined && account.resetsAt > Date.now() ? [account.resetsAt] : [],
+		);
+		this.#host.modelRouter().recordFailure(currentModel, {
+			cause: "usage",
+			errorMessage: this.#lastFailureReason,
+			untilMs: resets.length > 0 ? Math.min(...resets) : undefined,
+		});
 		return true;
 	}
 

@@ -3399,6 +3399,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
+			usageReadForNextCall: model =>
+				this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === model,
 			cyberPolicyClosure: () => this.#cyberPolicyClosure,
 			requestedModel: () => this.#requestedModel,
 			modelRouter: () => this.#router,
@@ -5086,7 +5088,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		};
 		await this.#recovery.onRouteInstalled(from, to, this.#requestedModel, surfaceKept, passedOver);
-		if (await this.#maintenance.fitContextToRoute(to)) return undefined;
+		if (await this.#maintenance.fitContextToRoute(to)) {
+			// The hook's choice read `to`'s usage health (`TurnRecovery.routeRequest`): the run's first call reads it
+			// no second time.
+			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+				this.#usagePreflightReadyForNextModelCall = true;
+				this.#usagePreflightReadyModel = this.model;
+			}
+			return undefined;
+		}
 		const stop: AgentRouteStop = {
 			code: "context_overflow",
 			reason: `The context does not fit ${toRoute}, compacted or not, so the turn ends without a request.`,
