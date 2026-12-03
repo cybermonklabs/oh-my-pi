@@ -65,6 +65,13 @@ Disabling future native compaction does not disable normal replay of an existing
 
 The LLM context is built for the model that reads it. When the active model cannot replay the latest OpenAI payload (another provider, including `openai` ↔ `openai-codex`), the context stands on the newest compaction it can read and carries the raw history behind the unreadable one; a model switch rebuilds the agent's messages when the two models stand on different boundaries. The pre-prompt threshold then measures that history, so a target whose window cannot hold it compacts before its first request. Retry fallback and context promotion judge a candidate's window against the context that candidate would read, and a compact-first switch (`/switch`, Alt+P, plan approval) skips a native method whose payload the target cannot replay.
 
+Compaction reads the whole chain. Every model a run of the session may be served by (the route candidates of its requested model: the model, its Fireworks Standard pair, and the models of its fallback chains that have configured auth) must read the compaction and fit what it leaves:
+
+- Method: when one of those models cannot replay a remote compaction the active model makes (`canReplayRemoteCompactionFrom`; an OpenAI remote compaction is readable only by OpenAI routes of the same provider), `remote` leaves `compaction.methodOrder` for the session, so a chain that holds a model of another family compacts with the next configured method, which every model reads. An order of `remote` alone becomes a local summary (`soft`). An armed remote speculation is then refused. A chain of OpenAI models only keeps `remote`.
+- Threshold: the threshold, the recovery band, the speculation band and the snapcompact budgets are computed on the smallest context window among the active model and those models, with the active model's compaction settings. Overflow detection keeps the active model's own window, since it judges the request that went out.
+
+A session compacted before this rule, or before its chain changed, can still stand on a compaction the route a run chooses cannot read. Before that run's first request the session rebuilds the context for the route and, when it does not fit, runs the configured methods for it with Auto-Compact off too (`fitContextToRoute`); when nothing makes it fit, the run ends with the `context_overflow` stop and sends nothing.
+
 ## Compaction pipeline
 
 ### Triggers
@@ -527,6 +534,7 @@ Post-navigation event exposing new/old leaf and optional summary entry.
 - `abortCompaction()` cancels manual compaction, auto-compaction, and handoff generation controllers.
 - Auto compaction emits start/end session events for UI/state updates.
 - Auto compaction can try multiple model candidates and retry transient failures; long retry delays prefer the next candidate when one is available.
+- Manual and automatic compaction choose each summary request's route with one question to the model router over every summary candidate (the model's `compactionModel`, the active model, the role models, the largest window) and each one's fallback chain, in that order, passing over the routes already tried. A candidate that cools while another can serve is passed over at once; the summary waits for the soonest cooldown only while every candidate cools, within `retry.maxDelayMs`, and past that bound the compaction fails with the `model_cooldown` stop of the soonest deadline.
 - Overflow errors are excluded from generic retry path because they are handled by context promotion/compaction.
 - If auto-compaction fails:
    - overflow path emits `Context overflow recovery failed: ...`
