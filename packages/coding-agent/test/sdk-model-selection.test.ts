@@ -72,6 +72,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		// The fixture registry is shared by every test: a cooldown one test's failure recorded must not route the next.
+		fixtureModelRegistry.clearSuppressedSelectors();
 		schedulerClockMocked = false;
 		for (const authStorage of authStoragesToClose) {
 			authStorage.close();
