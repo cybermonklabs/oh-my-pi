@@ -693,13 +693,11 @@ async function runPrintModeCore(
 
 	// Text mode reports the terminal failure on stderr exactly as before: same
 	// line, same ordering after dispose, without terminating the process here.
-	const terminalErrorLine = routeStop
-		? sanitizeText(routeStop.reason)
-		: assistantMsg
-			? sanitizeText(errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`)
-			: undefined;
-	if (mode === "text" && terminalFailure && terminalErrorLine) {
-		if (!process.stderr.write(`${terminalErrorLine}\n`)) {
+	if (mode === "text" && terminalFailure) {
+		const errorLine = routeStop
+			? routeStop.reason
+			: assistantMsg && (errorDisplayText(assistantMsg) || `Request ${assistantMsg.stopReason}`);
+		if (errorLine && !process.stderr.write(`${sanitizeText(errorLine)}\n`)) {
 			const { promise, resolve } = Promise.withResolvers<void>();
 			process.stderr.once("drain", resolve);
 			await promise;
