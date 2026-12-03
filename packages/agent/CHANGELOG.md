@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `Agent.setOnModelDispatch` to observe each main-loop model request when the agent invokes its stream function.
+
 ### Changed
 
 - Model-call gates added or removed during a run now take effect at the next model call.

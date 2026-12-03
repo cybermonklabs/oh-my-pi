@@ -305,6 +305,50 @@ it("returns an undelivered RPC follow-up before settling and never replays it", 
 	expect(JSON.stringify(harness.provider.calls[1]?.context.messages)).not.toContain("Never replay this follow-up.");
 });
 
+it("records a queued extension card before reporting the model call refusal", async () => {
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const card = { customType: "peer-card", content: "A peer note for the transcript.", display: true };
+	await using harness = createSession(
+		[
+			async () => {
+				started.resolve();
+				await release.promise;
+				return callTool("allowed");
+			},
+		],
+		makeSettings(1),
+	);
+	const running = harness.prompt();
+	await started.promise;
+	try {
+		await harness.session.sendCustomMessage(card, { deliverAs: "followUp" });
+	} finally {
+		release.resolve();
+	}
+	expectRefusal(await running, harness.events, 1);
+
+	expect(harness.provider.calls).toHaveLength(1);
+	expect(JSON.stringify(harness.provider.calls[0]?.context.messages)).not.toContain(card.content);
+	expect(harness.session.queuedMessageCount).toBe(0);
+	expect(
+		harness.session.messages.filter(message => message.role === "custom" && message.customType === card.customType),
+	).toEqual([expect.objectContaining(card)]);
+	expect(
+		harness.session.sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom_message" && entry.customType === card.customType),
+	).toEqual([expect.objectContaining(card)]);
+	const cardEnd = harness.events.findIndex(
+		event =>
+			event.type === "message_end" &&
+			event.message.role === "custom" &&
+			event.message.customType === card.customType,
+	);
+	expect(cardEnd).toBeGreaterThan(-1);
+	expect(cardEnd).toBeLessThan(harness.events.findIndex(event => event.type === "agent_end"));
+});
+
 it("counts requests already dispatched when the limit is enabled during a run", async () => {
 	const settings = makeSettings();
 	await using harness = createSession(

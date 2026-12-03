@@ -38,6 +38,23 @@ describe("Agent", () => {
 		expect(mock.calls).toHaveLength(1);
 	});
 
+	it("observes the next model dispatch when an observer is installed during a run", async () => {
+		const observed: number[] = [];
+		const mock = createMockModel({
+			responses: [
+				() => {
+					agent.setOnModelDispatch(() => observed.push(mock.calls.length));
+					return { content: ["Still working."], stopDetails: { type: "pause_turn" } };
+				},
+				{ content: ["Finished."] },
+			],
+		});
+		const agent = new Agent({ initialState: { model: mock.model }, streamFn: mock.stream });
+		await agent.prompt("Start");
+		expect(mock.calls).toHaveLength(2);
+		expect(observed).toEqual([1]);
+	});
+
 	it("classifies agent-authored steering as a parent steering message", async () => {
 		const toolSchema = type({ value: type("string") });
 		const executed: string[] = [];

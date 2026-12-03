@@ -1027,7 +1027,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#costCapRefusal: CostCapRefusal | undefined;
 	#requestCapRefusal: RequestCapRefusal | undefined;
 	#modelCallsUsed = 0;
-	#modelCallRefusedInRun = false;
+	#modelCallCapReached = false;
+	#modelCallCapRecords: AgentMessage[] | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
 	getXdevToolEntries: () => Array<{ name: string; summary: string }>;
 	readonly yieldQueue: YieldQueue;
@@ -1625,7 +1626,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Runs whenever the session settles; the guard makes it a no-op when the
 	 *  queue was consumed normally or a new turn already started. */
 	#drainStrandedQueuedMessages(): void {
-		if (this.#abortInProgress || this.#modelCallRefusedInRun) return;
+		if (this.#abortInProgress || this.#modelCallCapReached) return;
 		// Session transitions (newSession/`/new`, compact, model-switch, session-switch,
 		// dispose) call #disconnectFromAgent() BEFORE `await abort()`, so abort's own
 		// finally lands here with no listener attached. Auto-resuming now would snapshot
@@ -1742,7 +1743,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  because #canAutoContinueForFollowUp suppresses follow-up auto-resume while a user interrupt is
 	 *  in effect, even though the wake left a provider-valid tail. */
 	#wakeForIrc(wakeRecords: AgentMessage[]): void {
-		if (this.#modelCallRefusedInRun) {
+		if (this.#modelCallCapReached) {
 			this.#recordWithoutTurn(wakeRecords);
 			return;
 		}
@@ -1871,7 +1872,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					logger.debug("IRC wake turn deferred behind the running turn");
 					return;
 				}
-				if (this.#modelCallRefusedInRun) {
+				if (this.#modelCallCapReached) {
 					this.#recordWithoutTurn(records);
 					return;
 				}
@@ -2081,7 +2082,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const pending = this.#pendingAgentEndEmit;
 		if (!pending) return;
 		this.#pendingAgentEndEmit = undefined;
-		if (pending.type !== "agent_end" || pending.isTerminal === false || this.#modelCallRefusedInRun) {
+		if (pending.type !== "agent_end" || pending.isTerminal === false || this.#modelCallCapReached) {
 			this.#emit(pending);
 			return;
 		}
@@ -2542,7 +2543,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const first = messages[0];
 				if (!first) return;
 				if (
-					this.#modelCallRefusedInRun ||
+					this.#modelCallCapReached ||
 					(this.#clientBridge?.deferAgentInitiatedTurns && !this.#allowAcpAgentInitiatedTurns)
 				) {
 					this.#recordWithoutTurn(messages);
@@ -3669,7 +3670,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * so they don't count.
 	 */
 	#hasPendingAsyncWake(): boolean {
-		if (this.#modelCallRefusedInRun) return false;
+		if (this.#modelCallCapReached) return false;
 		const manager = this.#asyncJobManager;
 		if (!manager) return false;
 		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
@@ -3719,7 +3720,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Whether this prompt stopped at its model-call limit. */
 	get modelCallCapReached(): boolean {
-		return this.#modelCallRefusedInRun;
+		return this.#modelCallCapReached;
 	}
 
 	/** Records and announces a spend cap refusal of this session's own requests. */
@@ -3742,9 +3743,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const cap = cfgSessionMaxModelCalls.get(this.settings);
 		if (cap === undefined || this.#modelCallsUsed < cap) return undefined;
 		const reason = `Model call limit reached: this prompt used ${this.#modelCallsUsed} of its ${cap} model calls (--max-model-calls / session.maxModelCalls), so the next model call was not sent.`;
-		this.#modelCallRefusedInRun = true;
+		this.#modelCallCapReached = true;
 		const { steering, followUp } = this.clearQueue({ forInterrupt: true });
-		this.#extractInterruptedQueuedMessages(false);
+		this.#modelCallCapRecords = this.#extractInterruptedQueuedMessages(false);
 		this.#scheduledHiddenNextTurnGeneration = undefined;
 		for (const { text, images } of [...steering, ...followUp]) {
 			this.#reportDroppedPrompt(text, { images }, undefined, reason);
@@ -3755,7 +3756,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#resetModelCallLimit(): void {
 		this.#modelCallsUsed = 0;
-		this.#modelCallRefusedInRun = false;
+		this.#modelCallCapReached = false;
+		this.#modelCallCapRecords = undefined;
 	}
 
 	/** Records and announces a cost-cap refusal of the next model request; `undefined` lets it through. */
@@ -4686,7 +4688,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
 		const modelCallRefusal =
-			event.type === "agent_end" && this.#modelCallRefusedInRun ? this.#requestCapRefusal : undefined;
+			event.type === "agent_end" && this.#modelCallCapReached ? this.#requestCapRefusal : undefined;
+		const modelCallCapRecords = modelCallRefusal ? this.#modelCallCapRecords : undefined;
+		if (modelCallRefusal) this.#modelCallCapRecords = undefined;
 		if (event.type === "agent_end" && this.#activeAgentContinue) {
 			this.#activeAgentContinue.turnEnded = true;
 		}
@@ -4698,7 +4702,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// batch) executes that turn's calls without a new message_end.
 			this.#runToolCallIds = new Set(event.resumedToolCallIds);
 			this.#prunedTerminalFailure = undefined;
-			this.#modelCallRefusedInRun = false;
+			this.#modelCallCapReached = false;
 			this.#advisors.onPrimaryAgentStart();
 			this.#emitRunState("running");
 			this.#maintenance.noteTurnStarted();
@@ -5123,6 +5127,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				await this.#recovery.failRetry(modelCallRefusal.message);
 				this.#resetSessionStopContinuationState();
+				if (modelCallCapRecords) this.#recordWithoutTurn(modelCallCapRecords);
 				await emitAgentEndNotification();
 				return;
 			}
@@ -5557,7 +5562,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		coalescedSources: Set<string>,
 		onStart?: () => void,
 	): Promise<AgentContinueOutcome> {
+		const autonomous = request.options.source !== "manual-retry" && request.options.source !== "manual-continue";
 		try {
+			if (autonomous && this.#modelCallCapReached) {
+				return { status: "skipped", reason: "session-unavailable" };
+			}
 			// During an automatic-retry saga the primary model's selector cooldown
 			// can expire while a chain-tail fallback is still mid-backoff. Restoring
 			// the primary then would reset the retry budget and re-enter a model
@@ -5589,11 +5598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
 			for (;;) {
-				if (
-					this.#modelCallRefusedInRun &&
-					request.options.source !== "manual-retry" &&
-					request.options.source !== "manual-continue"
-				) {
+				if (autonomous && this.#modelCallCapReached) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
 				try {
@@ -9201,7 +9206,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<boolean> {
 		// Goal continuations belong to the current prompt's budget.
 		const callerPrompt = message.customType !== "goal-continuation";
-		if (!callerPrompt && this.#modelCallRefusedInRun) {
+		if (!callerPrompt && this.#modelCallCapReached) {
 			this.#reportDroppedCustomPrompt(message, options, followUps);
 			return false;
 		}
@@ -9544,7 +9549,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// every pre-dispatch bail (generation bump from abort, disposal, usage
 		// preflight denial) exits silently, and prompt() uses the outcome to hand
 		// the typed text back to the host instead of losing it.
-		if (!options?.callerPrompt && this.#modelCallRefusedInRun) return false;
+		if (!options?.callerPrompt && this.#modelCallCapReached) return false;
 		const inFlightEpoch = this.#beginInFlight();
 		// Client ownership is reserved by #prompt before dispatch preprocessing
 		// and released when its bracket settles; callers that reach this
@@ -10584,7 +10589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Gate for idle-path queued-message auto-continue (see `#scheduleQueuedMessageDrain`).
 	 */
 	#canAutoContinueForFollowUp(): boolean {
-		if (this.isRetrying || this.#modelCallRefusedInRun) return false;
+		if (this.isRetrying || this.#modelCallCapReached) return false;
 		// An ACP client that defers agent-initiated turns owns turn
 		// lifecycle, and a queued steer/follow-up may only resume while a
 		// CLIENT prompt owns the turn: `#clientPromptInFlightCount` covers
@@ -10674,7 +10679,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #promptQueuedHiddenNextTurnMessages(): Promise<void> {
-		if (this.#pendingNextTurnMessages.length === 0 || this.#modelCallRefusedInRun) {
+		if (this.#pendingNextTurnMessages.length === 0 || this.#modelCallCapReached) {
 			return;
 		}
 
@@ -10733,7 +10738,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: CustomMessage,
 		options?: { acceptTerminalEmptyStop?: boolean },
 	): Promise<boolean> {
-		if (this.#modelCallRefusedInRun) {
+		if (this.#modelCallCapReached) {
 			this.#recordWithoutTurn([message]);
 			return false;
 		}
@@ -10750,7 +10755,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
-			if (this.#modelCallRefusedInRun) {
+			if (this.#modelCallCapReached) {
 				this.#recordWithoutTurn(prepared);
 				return false;
 			}
@@ -11267,11 +11272,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  Untriggered hidden next-turn context rides with the next prompt, so it is not queued work for
 	 *  hasPendingMessages()/RPC or the empty-submit abort gate. */
 	get queuedMessageCount(): number {
-		// A scheduled hidden turn runs every pending message; otherwise only advisor cards count.
-		let pendingNextTurnCount = this.#pendingNextTurnMessages.length;
-		if (this.#scheduledHiddenNextTurnGeneration === undefined || this.#modelCallRefusedInRun) {
-			pendingNextTurnCount = 0;
-			if (!this.#modelCallRefusedInRun) {
+		// Pending next-turn messages count as nothing after a refusal. Otherwise a
+		// scheduled hidden turn runs them all, or only parked advisor cards count.
+		let pendingNextTurnCount = 0;
+		if (!this.#modelCallCapReached) {
+			if (this.#scheduledHiddenNextTurnGeneration !== undefined) {
+				pendingNextTurnCount = this.#pendingNextTurnMessages.length;
+			} else {
 				for (const message of this.#pendingNextTurnMessages) if (isAdvisorCard(message)) pendingNextTurnCount++;
 			}
 		}

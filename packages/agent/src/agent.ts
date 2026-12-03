@@ -2149,12 +2149,10 @@ export class Agent {
 
 		try {
 			const streamFn = this.streamFn;
-			const dispatch: StreamFn = this.#onModelDispatch
-				? (model, context, options) => {
-						this.#onModelDispatch?.();
-						return streamFn(model, context, options);
-					}
-				: streamFn;
+			const dispatch: StreamFn = (model, context, options) => {
+				this.#onModelDispatch?.();
+				return streamFn(model, context, options);
+			};
 			const stream = messages
 				? agentLoop(messages, context, config, loopSignal, dispatch)
 				: agentLoopContinue(context, config, loopSignal, dispatch);
