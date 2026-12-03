@@ -1233,6 +1233,7 @@ type RecordCustody = {
 type TaggedInputEffects = {
 	/** undefined leaves the previous budget alone; null opens an uncapped window. */
 	budget?: TurnBudget | null;
+	recordMaintenance?: (() => void)[];
 	discardDeferredPlanChoice?: () => void;
 	noteUserTurn?: boolean;
 	/** A later interrupt supersedes this input's permission to wake the session. */
@@ -4264,8 +4265,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
-			generateHandoffDocument: (customInstructions, options) =>
-				this.#handoff.generateDocument(customInstructions, options),
+			generateHandoffDocument: (customInstructions, options, candidateOnly) =>
+				this.#handoff.generateDocument(customInstructions, options, candidateOnly),
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
 			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
@@ -12391,7 +12392,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				maintenanceMessages.splice(hiddenNoticeIndex, 0, previewXdevMountNotice.notice);
 			}
 			await logger.time("prompt:prePromptCompaction", () =>
-				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
+				this.#maintenance.runPrePromptCompactionIfNeeded(
+					maintenanceMessages,
+					admission &&
+						inputEffects && {
+							signal: setupSignal,
+							onInputRecorded: commit => (inputEffects.recordMaintenance ??= []).push(commit),
+						},
+				),
 			);
 			if (admission?.withdrawn || this.#promptGeneration !== generation) {
 				return false;
@@ -14981,6 +14989,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				effects.discardDeferredPlanChoice?.();
 				if (effects.noteUserTurn) this.#noteUserTurn(resume);
 				else if (resume) this.#advisors.autoResumeSuppressed = false;
+				if (effects.recordMaintenance) {
+					for (const commit of effects.recordMaintenance) commit();
+				}
 			}
 			if (message.role === "custom" && message.customType === PLAN_MODE_REFERENCE_MESSAGE_TYPE) {
 				this.#unrecordedPlanReferences.delete(message);

@@ -95,8 +95,13 @@ export class SessionHandoff {
 	async generateDocument(
 		customInstructions?: string,
 		options?: SessionHandoffOptions,
+		candidateOnly = false,
 	): Promise<HandoffResult | undefined> {
-		this.#host.setSkipPostTurnMaintenance(undefined);
+		if (candidateOnly) {
+			if (options?.signal?.aborted || this.#handoffAbortController) return undefined;
+		} else {
+			this.#host.setSkipPostTurnMaintenance(undefined);
+		}
 
 		this.#handoffAbortController = new AbortController();
 		const handoffAbortController = this.#handoffAbortController;
@@ -121,7 +126,12 @@ export class SessionHandoff {
 			if (!model) {
 				throw new Error("No model selected for handoff");
 			}
-			const apiKey = await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId());
+			const apiKey = await this.#host.modelRegistry.getApiKey(
+				model,
+				this.#host.sessionId(),
+				candidateOnly ? { signal: handoffSignal } : undefined,
+			);
+			if (candidateOnly) throwIfHandoffAborted(handoffSignal);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
 			}
@@ -151,6 +161,7 @@ export class SessionHandoff {
 				},
 			];
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
+			if (candidateOnly) throwIfHandoffAborted(handoffSignal);
 			// Base system prompt, not a per-turn `before_agent_start` hook override —
 			// the document seeds the post-compaction context and must not carry
 			// prompt-specific hook state.
@@ -158,6 +169,7 @@ export class SessionHandoff {
 				handoffLlmMessages,
 				this.#host.baseSystemPrompt(),
 			);
+			if (candidateOnly) throwIfHandoffAborted(handoffSignal);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),

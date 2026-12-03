@@ -456,6 +456,11 @@ interface SpeculationRun {
 	armed?: ArmedSpeculation;
 }
 
+type PrePromptMaintenanceAdmission = {
+	signal: AbortSignal;
+	onInputRecorded: (commit: () => void) => void;
+};
+
 function mergeLlmCompactionPreserveData(
 	hookPreserveData: Record<string, unknown> | undefined,
 	resultPreserveData: Record<string, unknown> | undefined,
@@ -604,6 +609,7 @@ export interface SessionMaintenanceHost {
 	generateHandoffDocument(
 		customInstructions?: string,
 		options?: SessionHandoffOptions,
+		candidateOnly?: boolean,
 	): Promise<HandoffResult | undefined>;
 	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
 	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined>;
@@ -622,7 +628,7 @@ export interface SessionMaintenanceHost {
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
+		options?: { ephemeral?: boolean; signal?: AbortSignal },
 	): Promise<void>;
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
@@ -682,7 +688,7 @@ export class SessionMaintenance {
 	 * pre-prompt check. That check must not warn again for the same oversized
 	 * persisted turn, but a new agent loop still gets its own live-array guard.
 	 */
-	#midTurnDeadEndPendingPrePrompt: string | null | undefined = undefined;
+	#midTurnDeadEndPendingPrePrompt: { firstKeptEntryId: string | null } | undefined;
 	/** Suppress repeated fixed-context notices only within the transcript that received one. */
 	#fixedContextDeadEndNotifiedSessionId: string | undefined;
 	/** In-flight or armed background speculative compaction, if any. */
@@ -2067,6 +2073,7 @@ export class SessionMaintenance {
 			triggerContextTokens?: number;
 			explicitNewContextRequest?: boolean;
 			detachPostCommit?: boolean;
+			candidateSignal?: AbortSignal;
 		},
 	): Promise<CompactionCheckResult> {
 		const model = this.#model;
@@ -2079,10 +2086,13 @@ export class SessionMaintenance {
 		const sourceSessionId = this.#host.sessionId();
 		const sourceModel = `${model.provider}/${model.id}`;
 
-		this.cancelSpeculation();
+		if (!options.candidateSignal) this.cancelSpeculation();
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
+		const signal = options.candidateSignal
+			? AbortSignal.any([controller.signal, options.candidateSignal])
+			: controller.signal;
 		const generation = this.#host.promptGeneration();
 		const suppressContinuation = options.suppressContinuation === true;
 		const shouldAutoContinue =
@@ -2090,9 +2100,10 @@ export class SessionMaintenance {
 		const terminalTextAnswer =
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
 		const detachPostCommit = options.detachPostCommit === true;
+		let committed = false;
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action: "context-full" }, false);
-			if (controller.signal.aborted) {
+			if (signal.aborted) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
@@ -2114,7 +2125,7 @@ export class SessionMaintenance {
 					preparation,
 					branchEntries: this.#host.sessionManager.getBranch(),
 					customInstructions: undefined,
-					signal: controller.signal,
+					signal,
 				})) as SessionBeforeCompactResult | undefined;
 				if (hookResult?.cancel) {
 					await this.#emitLifecycleEvent(
@@ -2134,24 +2145,24 @@ export class SessionMaintenance {
 					fromExtension = true;
 				}
 			}
-			if (controller.signal.aborted || !this.#usesExperimentalContextManagement()) {
+			if (signal.aborted || !this.#usesExperimentalContextManagement()) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
 						result: undefined,
-						aborted: controller.signal.aborted,
+						aborted: signal.aborted,
 						willRetry: false,
-						skipped: !controller.signal.aborted,
+						skipped: !signal.aborted,
 					},
 					detachPostCommit,
 				);
 				return COMPACTION_CHECK_NONE;
 			}
 
-			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, controller.signal);
+			const prepared = await this.#prepareCompactionFromHooks(preparation, hookCompaction, signal);
 			if (
-				controller.signal.aborted ||
+				signal.aborted ||
 				!this.#usesExperimentalContextManagement() ||
 				this.#host.sessionId() !== sourceSessionId ||
 				this.#host.sessionManager.getBranch().at(-1)?.id !== sourceLeafId ||
@@ -2162,9 +2173,9 @@ export class SessionMaintenance {
 						type: "auto_compaction_end",
 						action: "context-full",
 						result: undefined,
-						aborted: controller.signal.aborted,
+						aborted: signal.aborted,
 						willRetry: false,
-						skipped: !controller.signal.aborted,
+						skipped: !signal.aborted,
 					},
 					detachPostCommit,
 				);
@@ -2193,6 +2204,7 @@ export class SessionMaintenance {
 							details: { kind: "experimental-context-rollover", version: 1 },
 							preserveData: prepared.preserveData,
 						};
+			committed = true;
 			await this.#commitCompactionEntry({
 				...result,
 				fromExtension,
@@ -2246,17 +2258,19 @@ export class SessionMaintenance {
 				? COMPACTION_CHECK_CONTINUATION
 				: COMPACTION_CHECK_NONE;
 		} catch (error) {
+			const withdrawn = !committed && options.candidateSignal?.aborted === true;
 			await this.#emitLifecycleEvent(
 				{
 					type: "auto_compaction_end",
 					action: "context-full",
 					result: undefined,
-					aborted: controller.signal.aborted,
+					aborted: controller.signal.aborted || withdrawn,
 					willRetry: false,
-					errorMessage: error instanceof Error ? error.message : String(error),
+					errorMessage: withdrawn ? undefined : error instanceof Error ? error.message : String(error),
 				},
 				detachPostCommit,
 			);
+			if (withdrawn) return COMPACTION_CHECK_NONE;
 			throw error;
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
@@ -2476,11 +2490,22 @@ export class SessionMaintenance {
 	 * A turn that jumps past the threshold before a run armed is handled by
 	 * {@link deferThresholdCompactionToSpeculation}'s grace band instead.
 	 */
-	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
+	maybeStartSpeculativeCompaction(
+		contextTokens: number,
+		contextWindow: number,
+		onInputRecorded?: PrePromptMaintenanceAdmission["onInputRecorded"],
+	): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
+		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
+		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
+		if (thresholdTokens - contextTokens > resolveSpeculationLeadTokens(thresholdTokens)) return;
 		if (this.#usesExperimentalContextManagement()) {
-			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
+			if (onInputRecorded) {
+				onInputRecorded(() => this.maybeStartSpeculativeCompaction(contextTokens, contextWindow));
+			} else {
+				this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
+			}
 			return;
 		}
 		if (!settings.enabled || settings.asyncEnabled === false || !hasConfiguredCompactionMethod(settings)) return;
@@ -2488,9 +2513,6 @@ export class SessionMaintenance {
 		// Extensions that intercept compaction (cancel/replace) keep exact
 		// blocking semantics; a speculated result would bypass their veto.
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return;
-		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
-		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
-		if (thresholdTokens - contextTokens > resolveSpeculationLeadTokens(thresholdTokens)) return;
 		const current = this.#speculation;
 		if (current) {
 			if (!current.armed) return; // one run at a time
@@ -2504,7 +2526,7 @@ export class SessionMaintenance {
 				this.#armedSpeculationValid(current.armed, contextTokens)
 			)
 				return;
-			this.cancelSpeculation();
+			if (!onInputRecorded) this.cancelSpeculation();
 		}
 		const model = this.#model;
 		if (!model) return;
@@ -2512,7 +2534,11 @@ export class SessionMaintenance {
 			skipRemote: this.#nativeSpeculationFailed(model),
 		});
 		if (!method) return;
-		this.#startSpeculationRun(contextTokens, method);
+		if (onInputRecorded) {
+			onInputRecorded(() => this.maybeStartSpeculativeCompaction(contextTokens, contextWindow));
+		} else {
+			this.#startSpeculationRun(contextTokens, method);
+		}
 	}
 
 	/** Install and launch one background speculation run for `method`. */
@@ -2578,7 +2604,11 @@ export class SessionMaintenance {
 	 * async compaction is disabled, or when a `session_before_compact`
 	 * extension must keep exact blocking semantics.
 	 */
-	deferThresholdCompactionToSpeculation(contextTokens: number, contextWindow: number): boolean {
+	deferThresholdCompactionToSpeculation(
+		contextTokens: number,
+		contextWindow: number,
+		onInputRecorded?: PrePromptMaintenanceAdmission["onInputRecorded"],
+	): boolean {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return false;
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) return false;
@@ -2602,14 +2632,20 @@ export class SessionMaintenance {
 		if (run) {
 			if (run.armed) {
 				if (!this.#armedSpeculationValid(run.armed, contextTokens)) {
-					this.cancelSpeculation();
+					if (!onInputRecorded) this.cancelSpeculation();
 					return false;
 				}
 				return false; // ready — the real pass splices it in now
 			}
 			return true; // still summarizing in the background
 		}
-		this.#startSpeculationRun(contextTokens, method);
+		if (onInputRecorded) {
+			onInputRecorded(() => {
+				if (!this.#speculation) this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow);
+			});
+		} else {
+			this.#startSpeculationRun(contextTokens, method);
+		}
 		return true;
 	}
 
@@ -2807,13 +2843,18 @@ export class SessionMaintenance {
 	 * Consume the speculation slot for a real maintenance pass. An in-flight run
 	 * is aborted (the real pass supersedes it); an armed result is returned only
 	 * when still valid for the current branch, model, and settings.
+	 * A prompt-owned pass only looks until it can actually publish the result.
 	 */
-	#claimArmedSpeculation(triggerContextTokens?: number, pendingContextTokens?: number): ArmedSpeculation | undefined {
+	#claimArmedSpeculation(
+		triggerContextTokens?: number,
+		pendingContextTokens?: number,
+		peek = false,
+	): ArmedSpeculation | undefined {
 		const run = this.#speculation;
 		if (!run) return undefined;
-		this.#speculation = undefined;
+		if (!peek) this.#speculation = undefined;
 		if (!run.armed) {
-			run.controller.abort();
+			if (!peek) run.controller.abort();
 			return undefined;
 		}
 		const settings = this.#compactionSettings;
@@ -2939,15 +2980,6 @@ export class SessionMaintenance {
 		);
 	}
 
-	#estimatePrePromptContextTokens(messages: AgentMessage[], contextWindow: number): number {
-		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: messages });
-		const localEstimate = this.#estimateStoredContextTokens(messages);
-		// Floor by the local estimate: a payload-shrinking before_provider_request
-		// hook deflates the provider-anchored breakdown, which must not suppress
-		// pre-prompt compaction (see #estimateStoredContextTokens).
-		return compactionContextTokens(breakdown?.usedTokens ?? 0, localEstimate);
-	}
-
 	/**
 	 * Local pre-compaction context for a snapcompact preparation, measured on the
 	 * exact same non-message overhead and tokenizer as
@@ -3004,17 +3036,51 @@ export class SessionMaintenance {
 		return !previousArchive || previousArchive.frames.length === 0 || previousArchive.text !== undefined;
 	}
 
-	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
+	async runPrePromptCompactionIfNeeded(
+		messages: AgentMessage[],
+		admission?: PrePromptMaintenanceAdmission,
+	): Promise<void> {
 		const model = this.#model;
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
-		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
+		const storedContextTokens = this.#estimateStoredContextTokens();
+		const pendingContextTokens = this.#tokenizer.countMessages(messages, { excludeEncryptedReasoning: true });
+		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: messages });
+		// Keep the local floor when provider-side payload transforms undercount stored history.
+		const contextTokens = compactionContextTokens(
+			breakdown?.usedTokens ?? 0,
+			storedContextTokens + pendingContextTokens,
+		);
+		const shouldCompactWithPrompt = shouldCompact(contextTokens, contextWindow, compactionSettings);
+		// The display estimate adds pending messages at its normal token price.
+		// Undo that addition before deciding whether recorded history owns the pass.
+		const recordedContextTokens = admission
+			? compactionContextTokens(
+					(breakdown?.usedTokens ?? 0) - this.#tokenizer.countMessages(messages),
+					storedContextTokens,
+				)
+			: contextTokens;
+		const candidate =
+			admission && !shouldCompact(recordedContextTokens, contextWindow, compactionSettings) ? admission : undefined;
+		if (candidate?.signal.aborted) return;
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
-		this.#midTurnDeadEndPendingPrePrompt = undefined;
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
-			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
+		if (candidate && pendingMidTurnDeadEnd) {
+			// The marker belongs to the earlier turn until this input is recorded.
+			candidate.onInputRecorded(() => {
+				if (this.#midTurnDeadEndPendingPrePrompt === pendingMidTurnDeadEnd) {
+					this.#midTurnDeadEndPendingPrePrompt = undefined;
+				}
+			});
+		} else {
+			this.#midTurnDeadEndPendingPrePrompt = undefined;
+		}
+		if (!shouldCompactWithPrompt) {
+			this.maybeStartSpeculativeCompaction(recordedContextTokens, contextWindow);
+			if (candidate && contextTokens > recordedContextTokens) {
+				this.maybeStartSpeculativeCompaction(contextTokens, contextWindow, candidate.onInputRecorded);
+			}
 			return;
 		}
 		if (pendingMidTurnDeadEnd !== undefined) {
@@ -3026,7 +3092,8 @@ export class SessionMaintenance {
 			);
 			if (
 				prep === undefined ||
-				(pendingMidTurnDeadEnd !== null && prep.firstKeptEntryId === pendingMidTurnDeadEnd)
+				(pendingMidTurnDeadEnd.firstKeptEntryId !== null &&
+					prep.firstKeptEntryId === pendingMidTurnDeadEnd.firstKeptEntryId)
 			) {
 				// The prior tool loop already attempted compaction/rescue at this
 				// exact cut point and could not make progress. Only a later
@@ -3037,7 +3104,7 @@ export class SessionMaintenance {
 		// Grace band: a live (or just-started) background speculation absorbs the
 		// blocking summarization; the user's prompt goes out immediately and the
 		// armed result is spliced in at the next boundary.
-		if (this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
+		if (this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow, candidate?.onInputRecorded)) {
 			logger.debug("Pre-prompt threshold deferred to speculative compaction", {
 				contextTokens,
 				contextWindow,
@@ -3049,7 +3116,8 @@ export class SessionMaintenance {
 		// the history at all. The post-turn threshold path already promotes before
 		// compacting; without this, the pre-prompt path would pre-empt promotion and
 		// compact (snapcompact/summary) a session that should have just been promoted.
-		if (await this.#promoteContextModel()) {
+		if (candidate && this.isRewritingHistory) return;
+		if (await this.#promoteContextModel(candidate?.signal)) {
 			logger.debug("Pre-prompt context promotion avoided compaction", {
 				contextTokens,
 				contextWindow,
@@ -3057,6 +3125,7 @@ export class SessionMaintenance {
 			});
 			return;
 		}
+		if (candidate?.signal.aborted) return;
 
 		logger.debug("Pre-prompt context maintenance triggered by pending prompt size", {
 			contextTokens,
@@ -3066,9 +3135,10 @@ export class SessionMaintenance {
 		await this.runAutoCompaction("threshold", false, {
 			autoContinue: false,
 			triggerContextTokens: contextTokens,
-			pendingContextTokens: this.#tokenizer.countMessages(messages, { excludeEncryptedReasoning: true }),
+			pendingContextTokens,
 			preparedContextTokens: this.#estimateStoredContextTokens(),
 			phase: "pre_turn",
+			candidateSignal: candidate?.signal,
 		});
 	}
 
@@ -3121,7 +3191,7 @@ export class SessionMaintenance {
 
 			if (result.automaticContinuationBlocked) {
 				this.#midTurnCompactionDeadEnds.set(activeMessages, null);
-				this.#midTurnDeadEndPendingPrePrompt = null;
+				this.#midTurnDeadEndPendingPrePrompt = { firstKeptEntryId: null };
 			}
 			if (signal?.aborted) return;
 			const compactedMessages = this.#host.agent.state.messages;
@@ -3210,7 +3280,7 @@ export class SessionMaintenance {
 						?.firstKeptEntryId ?? null)
 				: null;
 			this.#midTurnCompactionDeadEnds.set(activeMessages, deadEndFirstKeptId);
-			this.#midTurnDeadEndPendingPrePrompt = deadEndFirstKeptId;
+			this.#midTurnDeadEndPendingPrePrompt = { firstKeptEntryId: deadEndFirstKeptId };
 		}
 
 		if (signal?.aborted) return;
@@ -3825,23 +3895,30 @@ export class SessionMaintenance {
 	 * ({@link #tryContextPromotion}) and the pre-prompt threshold path
 	 * ({@link runPrePromptCompactionIfNeeded}).
 	 */
-	async #promoteContextModel(): Promise<boolean> {
+	async #promoteContextModel(signal?: AbortSignal): Promise<boolean> {
 		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
-		const targetModel = await this.resolveContextPromotionTarget(currentModel, contextWindow);
-		if (!targetModel) return false;
+		let targetModel: Model | undefined;
+		try {
+			targetModel = await this.resolveContextPromotionTarget(currentModel, contextWindow, signal);
+		} catch (error) {
+			if (signal?.aborted) return false;
+			throw error;
+		}
+		if (!targetModel || signal?.aborted) return false;
 
 		try {
-			await this.#host.setModelTemporary(targetModel, undefined, { ephemeral: true });
+			await this.#host.setModelTemporary(targetModel, undefined, { ephemeral: true, signal });
 			logger.debug("Context promotion switched model on overflow", {
 				from: `${currentModel.provider}/${currentModel.id}`,
 				to: `${targetModel.provider}/${targetModel.id}`,
 			});
 			return true;
 		} catch (error) {
+			if (signal?.aborted) return false;
 			logger.warn("Context promotion failed", {
 				from: `${currentModel.provider}/${currentModel.id}`,
 				to: `${targetModel.provider}/${targetModel.id}`,
@@ -5398,6 +5475,8 @@ export class SessionMaintenance {
 			pendingContextTokens?: number;
 			/** Stored context before pending messages, measured before preparation rewrites its representation. */
 			preparedContextTokens?: number;
+			/** Only set when the pending input, not recorded history, triggered this operation. */
+			candidateSignal?: AbortSignal;
 			suppressContinuation?: boolean;
 			phase?: CodexCompactionContext["phase"];
 			terminalTextAnswer?: boolean;
@@ -5422,6 +5501,8 @@ export class SessionMaintenance {
 			excludeMediaMethods?: boolean;
 		} = {},
 	): Promise<CompactionCheckResult> {
+		const { candidateSignal } = options;
+		if (candidateSignal && (candidateSignal.aborted || this.isRewritingHistory)) return COMPACTION_CHECK_NONE;
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
@@ -5505,9 +5586,15 @@ export class SessionMaintenance {
 		// in the background. Claiming consumes the slot either way: an in-flight
 		// run is aborted (this real pass supersedes it) and an armed result is
 		// returned only when still valid for the current branch/model/settings.
+		// A provisional prompt can borrow a valid result but must not cancel or
+		// consume an independently owned run before its own result is written.
 		// Snapcompact is local and instant, so an armed LLM summary (possible
 		// only when settings/model changed since arming) never overrides it.
-		const claimedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
+		const claimedSpec = this.#claimArmedSpeculation(
+			options.triggerContextTokens,
+			options.pendingContextTokens,
+			candidateSignal !== undefined,
+		);
 		const armedSpec = method === "snapcompact" ? undefined : claimedSpec;
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
@@ -5525,6 +5612,7 @@ export class SessionMaintenance {
 				options.triggerContextTokens,
 				suppressContinuation,
 				options.detachPostCommit === true,
+				candidateSignal,
 			);
 			if (outcome !== "fallback") return outcome;
 			return await this.runAutoCompaction(reason, willRetry, {
@@ -5547,7 +5635,21 @@ export class SessionMaintenance {
 		this.#autoCompactionAbortController?.abort();
 		const autoCompactionAbortController = new AbortController();
 		this.#autoCompactionAbortController = autoCompactionAbortController;
-		const autoCompactionSignal = autoCompactionAbortController.signal;
+		const operationSignal = autoCompactionAbortController.signal;
+		// The input owns preparation up to the write; the operation owns cleanup
+		// of any history rewrite that has already started.
+		const autoCompactionSignal = candidateSignal
+			? AbortSignal.any([operationSignal, candidateSignal])
+			: operationSignal;
+		const tryNextMethod = () => {
+			if (candidateSignal) {
+				if (autoCompactionSignal.aborted) return Promise.resolve(COMPACTION_CHECK_NONE);
+				if (this.#autoCompactionAbortController === autoCompactionAbortController) {
+					this.#autoCompactionAbortController = undefined;
+				}
+			}
+			return this.runAutoCompaction(reason, willRetry, { ...options, methodIndex: methodIndex + 1 });
+		};
 
 		let compactionCommitted = false;
 		try {
@@ -5557,7 +5659,12 @@ export class SessionMaintenance {
 			// queue, not the core steering queue (which handoff's agent.reset() would wipe).
 			const startEvent = { type: "auto_compaction_start" as const, reason, action };
 			await this.#emitLifecycleEvent(startEvent, false);
+			candidateSignal?.throwIfAborted();
 			if (armedSpec) {
+				if (candidateSignal && this.#speculation?.armed !== armedSpec) {
+					autoCompactionAbortController.abort();
+					operationSignal.throwIfAborted();
+				}
 				// A background speculation already produced this compaction's
 				// summary; splice it in instead of paying for a blocking
 				// summarization. tokensBefore reflects the live trigger size when
@@ -5599,8 +5706,10 @@ export class SessionMaintenance {
 					suppressContinuation,
 					fallbackFromShake,
 					detachPostCommit: options.detachPostCommit === true,
-					autoCompactionSignal,
+					autoCompactionSignal: operationSignal,
+					candidateSignal,
 					onCommitted: () => {
+						if (candidateSignal) this.#speculation = undefined;
 						compactionCommitted = true;
 					},
 				});
@@ -5701,6 +5810,7 @@ export class SessionMaintenance {
 						});
 					}
 				}
+				if (!rescueRewroteHistory) candidateSignal?.throwIfAborted();
 				if (!preparation) {
 					const noProgressDeadEnd = reason !== "idle" && !frameRescueCreatedHeadroom;
 					const implicatedFrames =
@@ -5778,6 +5888,7 @@ export class SessionMaintenance {
 					return rescueRewroteHistory ? { ...base, historyRewritten: true } : base;
 				}
 			}
+			candidateSignal?.throwIfAborted();
 
 			let hookCompaction: CompactionResult | undefined;
 			let fromExtension = false;
@@ -5793,6 +5904,7 @@ export class SessionMaintenance {
 					customInstructions: undefined,
 					signal: autoCompactionSignal,
 				})) as SessionBeforeCompactResult | undefined;
+				candidateSignal?.throwIfAborted();
 
 				if (hookResult?.cancel) {
 					await this.#emitLifecycleEvent(
@@ -5819,6 +5931,7 @@ export class SessionMaintenance {
 				hookCompaction,
 				autoCompactionSignal,
 			);
+			candidateSignal?.throwIfAborted();
 
 			// Handoff runs as a summary source: generate the document off the live
 			// context (cache-friendly side request), then commit it like any other
@@ -5826,10 +5939,11 @@ export class SessionMaintenance {
 			// configured preference.
 			let handoffDocument: HandoffResult | undefined;
 			if (action === "handoff" && compactionPrep.kind !== "fromHook") {
-				handoffDocument = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
-					autoTriggered: true,
-					signal: autoCompactionSignal,
-				});
+				handoffDocument = await this.#host.generateHandoffDocument(
+					AUTO_HANDOFF_THRESHOLD_FOCUS,
+					{ autoTriggered: true, signal: autoCompactionSignal },
+					candidateSignal !== undefined,
+				);
 				if (autoCompactionSignal.aborted) {
 					await this.#emitLifecycleEvent(
 						{
@@ -5858,10 +5972,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return await this.runAutoCompaction(reason, willRetry, {
-						...options,
-						methodIndex: methodIndex + 1,
-					});
+					return await tryNextMethod();
 				}
 			}
 
@@ -5927,6 +6038,7 @@ export class SessionMaintenance {
 							effectiveSettings,
 							pendingTokens,
 						);
+						candidateSignal?.throwIfAborted();
 						snapcompactResult = rendered.result;
 						const framePayloadBytes = rendered.framePayloadBytes;
 						const frameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
@@ -6064,10 +6176,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return await this.runAutoCompaction(reason, willRetry, {
-						...options,
-						methodIndex: methodIndex + 1,
-					});
+					return await tryNextMethod();
 				}
 			}
 
@@ -6118,7 +6227,12 @@ export class SessionMaintenance {
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
-					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+					const apiKey = await this.#host.modelRegistry.getApiKey(
+						candidate,
+						this.#host.sessionId(),
+						candidateSignal && { signal: autoCompactionSignal },
+					);
+					candidateSignal?.throwIfAborted();
 					if (!apiKey) continue;
 					if (
 						nativeCompactionFailure &&
@@ -6131,6 +6245,7 @@ export class SessionMaintenance {
 					let attempt = 0;
 					while (true) {
 						try {
+							candidateSignal?.throwIfAborted();
 							compactResult = await compact(
 								this.#host.obfuscatePreparationForProvider(preparation),
 								candidate,
@@ -6311,6 +6426,7 @@ export class SessionMaintenance {
 				preserveData = mergeLlmCompactionPreserveData(compactionPrep.preserveData, compactResult.preserveData);
 				providerReplayThroughEntryId = compactResult.providerReplayThroughEntryId;
 			}
+			candidateSignal?.throwIfAborted();
 
 			const liveTriggerTokensBefore =
 				options.triggerContextTokens !== undefined
@@ -6376,10 +6492,7 @@ export class SessionMaintenance {
 					options.detachPostCommit === true,
 				);
 				if (laterMethodUsable) {
-					return await this.runAutoCompaction(reason, willRetry, {
-						...options,
-						methodIndex: methodIndex + 1,
-					});
+					return await tryNextMethod();
 				}
 				return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
@@ -6409,13 +6522,14 @@ export class SessionMaintenance {
 				suppressContinuation,
 				fallbackFromShake,
 				detachPostCommit: options.detachPostCommit === true,
-				autoCompactionSignal,
+				autoCompactionSignal: operationSignal,
+				candidateSignal,
 				onCommitted: () => {
 					compactionCommitted = true;
 				},
 			});
 		} catch (error) {
-			if (autoCompactionSignal.aborted) {
+			if (operationSignal.aborted || (!compactionCommitted && candidateSignal?.aborted)) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
@@ -6451,10 +6565,7 @@ export class SessionMaintenance {
 					},
 					options.detachPostCommit === true,
 				);
-				return await this.runAutoCompaction(reason, willRetry, {
-					...options,
-					methodIndex: methodIndex + 1,
-				});
+				return await tryNextMethod();
 			}
 			await this.#emitLifecycleEvent(
 				{
@@ -6503,10 +6614,11 @@ export class SessionMaintenance {
 		fallbackFromShake: boolean;
 		detachPostCommit: boolean;
 		autoCompactionSignal: AbortSignal;
+		candidateSignal?: AbortSignal;
 		onCommitted: () => void;
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
-		if (autoCompactionSignal.aborted) {
+		if (autoCompactionSignal.aborted || args.candidateSignal?.aborted) {
 			await this.#emitLifecycleEvent(
 				{
 					type: "auto_compaction_end",
@@ -6699,16 +6811,19 @@ export class SessionMaintenance {
 		triggerContextTokens?: number,
 		suppressContinuation = false,
 		detachPostCommit = false,
+		candidateSignal?: AbortSignal,
 	): Promise<CompactionCheckResult | "fallback"> {
 		const action = "shake";
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
-		const signal = controller.signal;
+		const signal = candidateSignal ? AbortSignal.any([controller.signal, candidateSignal]) : controller.signal;
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
+			candidateSignal?.throwIfAborted();
 			const result = await this.#host.shake("elide", { config: DEFAULT_SHAKE_CONFIG, signal });
-			if (signal.aborted) {
+			const reclaimed = result.toolResultsDropped + result.blocksDropped > 0;
+			if (controller.signal.aborted || (!reclaimed && candidateSignal?.aborted)) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
@@ -6721,7 +6836,6 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			const reclaimed = result.toolResultsDropped + result.blocksDropped > 0;
 			// Detect the dead-loop reported in issues #2119/#2275: the threshold check
 			// fires, shake runs, but residual context is still above the configured
 			// threshold. The next agent_end would re-trigger shake, which has nothing

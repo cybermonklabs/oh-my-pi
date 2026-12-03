@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { Agent, AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -8,8 +9,10 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import type { CompactOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -19,8 +22,8 @@ import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { activateTodoTool, createAssistantMessage } from "./helpers/agent-session-setup";
-import { flush as flushEventLoop, until } from "./helpers/fake-clock";
+import { activateTodoTool, createAssistantMessage, sessionContextTokens } from "./helpers/agent-session-setup";
+import { drive, flush as flushEventLoop, until } from "./helpers/fake-clock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 import {
@@ -72,6 +75,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 	let sessionManager: SessionManager;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
+	let useSummaryMethod: boolean;
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("@pi-auto-compaction-queue-");
 		authStorage = await AuthStorage.create(":memory:");
@@ -82,6 +86,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 
 	beforeEach(async () => {
 		vi.useFakeTimers();
+		useSummaryMethod = false;
 
 		// Install the short-circuit extension directly. Loading a generated
 		// TypeScript file here used to compile the same fixture for every test.
@@ -98,6 +103,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 					) {
 						return { cancel: true };
 					}
+					if (useSummaryMethod) return undefined;
 					return {
 						compaction: {
 							summary: "compacted",
@@ -1739,6 +1745,145 @@ describe("AgentSession auto-compaction queue resume", () => {
 		// and double-rewrite session history.
 		expect(autoAborted).toBe(true);
 		expect(appendCompactionSpy).not.toHaveBeenCalled();
+	});
+
+	function seedPrePromptThreshold(historyOwned: boolean): string {
+		const filler = "A short sentence for the saved conversation. ".repeat(400);
+		for (let turn = 0; turn < 4; turn++) {
+			sessionManager.appendMessage({ role: "user", content: `${turn}: ${filler}`, timestamp: Date.now() });
+			sessionManager.appendMessage(createAssistantMessage(`Answer ${turn}`));
+		}
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		const prompt = "Please consider this new information. ".repeat(500);
+		const pending: AgentMessage = { role: "user", content: prompt, timestamp: Date.now() };
+		const stored = sessionContextTokens(session, session.messages);
+		const withPrompt = sessionContextTokens(session, [...session.messages, pending]);
+		const threshold = Math.floor(historyOwned ? 0.9 * stored : (stored + withPrompt) / 2);
+		expect(withPrompt).toBeGreaterThan(threshold);
+		expect(stored > threshold).toBe(historyOwned);
+		cfgCompactionThresholdTokens.set(session.settings, threshold);
+		cfgCompactionKeepRecentTokens.set(session.settings, 1);
+		cfgCompactionMethodOrder.set(session.settings, ["soft"]);
+		cfgContextPromotionEnabled.set(session.settings, false);
+		return prompt;
+	}
+
+	it.each([
+		{ name: "drops pending-only pre-prompt compaction after tagged withdrawal", historyOwned: false },
+		{ name: "finishes history-owned pre-prompt compaction after tagged withdrawal", historyOwned: true },
+	])("$name", async ({ historyOwned }) => {
+		const prompt = seedPrePromptThreshold(historyOwned);
+		const journal = [...sessionManager.getEntries()];
+		const messages = [...session.messages];
+		const summarize = vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "Saved history summary",
+			shortSummary: undefined,
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		const mainProvider = createMockModel({ provider: "anthropic", handler: { content: ["Unexpected turn"] } });
+		useSummaryMethod = true;
+		session.agent.streamFn = mainProvider.stream;
+		const gate = Promise.withResolvers<void>();
+		(globalThis as typeof globalThis & { __ompManualCompactGate?: Promise<void> }).__ompManualCompactGate =
+			gate.promise;
+		const tag = "bridge-msg-compact";
+		const sending = drive(sendSessionUserInput(session, prompt, { tag }));
+		try {
+			await Promise.race([
+				until(() => getRuntimeSignals().includes("before_compact:enter"), "pre-prompt compaction hook"),
+				sending.then(() => {
+					throw new Error("Prompt finished before the compaction hook");
+				}),
+			]);
+			expect(getRuntimeSignals()).toContain("compaction:start:threshold");
+			expect(summarize).not.toHaveBeenCalled();
+			expect(session.withdrawQueued([tag]).withdrawn).toEqual([
+				expect.objectContaining({ tag, state: "admitting" }),
+			]);
+		} finally {
+			gate.resolve();
+			await sending;
+		}
+		expect(await sending).toEqual({ handled: "withdrawn" });
+		expect(mainProvider.calls).toHaveLength(0);
+		if (historyOwned) {
+			expect(summarize).toHaveBeenCalledTimes(1);
+			expect(sessionManager.getEntries()).toContainEqual(
+				expect.objectContaining({
+					type: "compaction",
+					summary: expect.stringContaining("Saved history summary"),
+				}),
+			);
+			expect(getRuntimeSignals()).toContain("compaction:end:ok");
+		} else {
+			expect(summarize).not.toHaveBeenCalled();
+			expect(sessionManager.getEntries()).toEqual(journal);
+			expect(session.messages).toEqual(messages);
+			expect(getRuntimeSignals()).toContain("compaction:end:aborted");
+		}
+	});
+
+	it("does not promote the model after a tagged skill is withdrawn during model metadata lookup", async () => {
+		const prompt = seedPrePromptThreshold(false);
+		const target = modelRegistry.find("anthropic", "claude-opus-5-5")!;
+		const model = {
+			...session.model!,
+			contextWindow: 100_000,
+			contextPromotionTarget: `${target.provider}/${target.id}`,
+		};
+		expect(target.contextWindow).toBeGreaterThan(model.contextWindow);
+		session.agent.setModel(model);
+		cfgContextPromotionEnabled.set(session.settings, true);
+		const journal = [...sessionManager.getEntries()];
+		const mainProvider = createMockModel({ provider: "anthropic", handler: { content: ["Unexpected turn"] } });
+		session.agent.streamFn = mainProvider.stream;
+		const metadata = modelRegistry.refreshSelectedModelMetadata.bind(modelRegistry);
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async selected => {
+			const refreshed = await metadata(selected);
+			if (selected.id === target.id) {
+				reached.resolve();
+				await release.promise;
+			}
+			return refreshed;
+		});
+		const tag = "bridge-msg-promote";
+		const inputAdmission = session.admitQueuedInput(tag, "steer");
+		const sending = drive(
+			session.promptCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					attribution: "user",
+					content: prompt,
+					display: true,
+					tag,
+				},
+				{ streamingBehavior: "steer", inputAdmission },
+			),
+		);
+		try {
+			await Promise.race([
+				reached.promise,
+				sending.then(() => {
+					throw new Error("Skill finished before model promotion looked up metadata");
+				}),
+			]);
+			expect(session.withdrawQueued([tag]).withdrawn).toEqual([
+				expect.objectContaining({ tag, state: "admitting" }),
+			]);
+		} finally {
+			release.resolve();
+			await sending;
+			inputAdmission.finish();
+		}
+		expect(await sending).toBe(false);
+		expect(session.model?.id).toBe(model.id);
+		expect(sessionManager.getEntries()).toEqual(journal);
+		expect(getRuntimeSignals()).not.toContain("compaction:start:threshold");
+		expect(mainProvider.calls).toHaveLength(0);
 	});
 
 	it("runs threshold compaction for active goal turns that end with yield", async () => {

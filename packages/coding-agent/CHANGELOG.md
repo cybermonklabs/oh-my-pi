@@ -90,6 +90,7 @@
 - Withdrawing a tagged prompt while another run holds the agent no longer drops the approved plan reference. Withdrawing the only queued input for a request leaves a pending model-switch notice for the next request without starting an extra turn.
 - Tagged input that an extension withdraws during prompt setup no longer reappears in the terminal editor.
 - Withdrawing a tagged prompt while vision credentials load skips saving and describing its images. Withdrawing it while an `@file` text read is pending skips recording that file's hashline snapshot.
+- Withdrawing a tagged prompt stops pre-prompt compaction or model promotion triggered only by that prompt, without interrupting maintenance already needed by the session's recorded history.
 - The `bash` tool's `jq` builtin no longer copies input at every filter step, avoiding excessive agent memory use when `jq -s` reads large files.
 - A `/tan` clone revived from disk keeps the spawn policy it ran with before parking, so its first request retains the spawn guidance in `eval`'s description. Older records without a spawn policy still deny spawning.
 - When a resumed session rebuilds its prompt after the cache entry expires, its first request still tells the model about unmounted devices announced in the conversation, even if the rebuild removes other devices from the prompt itself.
