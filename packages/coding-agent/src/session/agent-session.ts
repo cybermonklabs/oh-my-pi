@@ -5064,6 +5064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * ends before any request with `context_overflow`. The requested model stays as it was.
 	 */
 	async #installRoute({ from, to }: { from: Model; to: Model }): Promise<AgentRouteStop | undefined> {
+		if (process.env.OMP_DIAG) ((globalThis as any).__diag ??= []).push(`install ${from.id} -> ${to.id}`);
 		const previousEditMode = this.#routeFromEditMode ?? this.#tools.resolveActiveEditMode();
 		this.#routeFromEditMode = undefined;
 		const passedOver = this.#routePassReason;
@@ -7520,6 +7521,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * the whole prompt anyway), and what came due by its time goes out at the run's next request.
 	 */
 	async #releaseWithheldPromptChangesIfDue(): Promise<void> {
+		if (process.env.OMP_DIAG) ((globalThis as any).__diag ??= []).push(`release ${this.model?.id} ${this.#tools.keepsStoredPromptBytes} ${this.#maintenance.promptCacheLapsed()}`);
 		if (!this.#tools.keepsStoredPromptBytes) return;
 		const lapsed = this.#maintenance.promptCacheLapsed();
 		try {

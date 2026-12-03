@@ -1174,12 +1174,16 @@ inventory("model-switch retry.fallbackChains", target => {
 		},
 		async drive(fixture) {
 			const { session } = fixture;
+			process.env.OMP_DIAG = "1";
+			(globalThis as any).__diag = [];
 			await session.prompt("First model stint.");
 			await changePersonality(fixture);
 			fixture.setClock(7);
 			await session.prompt("Trigger the configured fallback.");
 			fixture.setClock(70);
 			await session.prompt("Return to the primary model.");
+			delete process.env.OMP_DIAG;
+			console.error(`DIAG BEGIN ${target.name}\n${((globalThis as any).__diag ?? []).join("\n")}`);
 		},
 		assert(requests) {
 			expect(

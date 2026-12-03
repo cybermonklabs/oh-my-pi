@@ -4782,7 +4782,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				outReplies: outRepliesActive(settings, tuiTranscript),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
 				// The prompt names the model serving its requests (the route), not the requested model a child inherits.
-				model: agent?.state.model
+				model: (process.env.OMP_DIAG && ((globalThis as any).__diag ??= []).push(`render ${agent?.state.model?.id} ${new Error().stack?.split("\n").slice(2, 7).join(" | ")}`), agent?.state.model)
 					? formatModelString(agent.state.model)
 					: model
 						? formatModelString(model)

@@ -2665,6 +2665,7 @@ export class SessionTools {
 	 */
 	async syncAfterModelChange(previousEditMode: EditModeSetting, options?: { retryFallback?: boolean }): Promise<void> {
 		const currentEditMode = this.resolveActiveEditMode();
+		if (process.env.OMP_DIAG) ((globalThis as any).__diag ??= []).push(`sync ${JSON.stringify({ model: this.#host.model()?.id, previousEditMode, currentEditMode, retryFallback: options?.retryFallback, cur: this.currentPromptDigest().slice(0, 8), sent: this.#lastSentPromptDigest?.slice(0, 8), keyNow: this.#currentPromptModelKey(), keyPrompt: this.#promptModelKey })}`);
 		if (options?.retryFallback) {
 			await this.runToolRegistryMutation(async () => {
 				const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
@@ -3558,6 +3559,7 @@ export class SessionTools {
 		const promptDigest = systemPromptDigest(this.baseOfSystemPrompt(prompt));
 		const toolsDigest = this.#host.toolDefinitionsDigest();
 		this.#lastSentPromptDigest = promptDigest;
+		if (process.env.OMP_DIAG) ((globalThis as any).__diag ??= []).push(`sent ${promptDigest.slice(0, 8)} ${this.#host.model()?.id}`);
 		this.#capturedCall = {
 			digests: { prompt: promptDigest, tools: toolsDigest },
 			activeTools: this.#host.agent.state.tools,
