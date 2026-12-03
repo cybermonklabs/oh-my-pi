@@ -1258,6 +1258,23 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Whether the session left `provider`, the provider `message`'s request went to: the route now serving is
+	 * another provider's, or the requested model changed after that request went out (a person's choice during the
+	 * run, which keeps the run's route) and names another provider, which the next run goes to. A usage limit of
+	 * such a request is the old provider's: it marks no credential the session uses and spends none of its retries.
+	 */
+	#sessionLeftProvider(provider: string, message: AssistantMessage, serving: Model): boolean {
+		if (provider !== serving.provider) return true;
+		const requested = this.#host.requestedModel();
+		return (
+			requested !== undefined &&
+			requested.provider !== provider &&
+			this.#requestedChangedAt !== undefined &&
+			this.#requestedChangedAt >= message.timestamp
+		);
+	}
+
+	/**
 	 * Records a usage-limit failure before replay eligibility decides whether the
 	 * failed turn may be discarded. Returns whether credential recovery switched
 	 * the active account.
@@ -1269,7 +1286,7 @@ export class TurnRecovery {
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
-		if (requestProvider !== undefined && requestProvider !== activeModel.provider) return false;
+		if (requestProvider !== undefined && this.#sessionLeftProvider(requestProvider, message, activeModel)) return false;
 
 		let recorded = this.#usageLimitOutcomes.get(message);
 		if (!recorded) {
@@ -3617,18 +3634,11 @@ export class TurnRecovery {
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
-		// A usage limit belongs to the request's provider. It is stale for the session when the route now serving is
-		// another provider's, or when the requested model changed after the request went out (a person's choice during
-		// the run, which keeps the run's route) and names another provider: the next run goes there.
-		const requestedAfterRequest =
-			this.#requestedChangedAt !== undefined && this.#requestedChangedAt >= message.timestamp;
-		const limitOfOtherProvider = (model: Model | undefined): boolean =>
+		const oldProviderLimitFor = (model: Model | undefined): boolean =>
 			requestProvider !== undefined &&
 			model !== undefined &&
 			AIError.is(id, AIError.Flag.UsageLimit) &&
-			requestProvider !== model.provider;
-		const oldProviderLimitFor = (model: Model | undefined): boolean =>
-			limitOfOtherProvider(model) || (requestedAfterRequest && limitOfOtherProvider(this.#host.requestedModel()));
+			this.#sessionLeftProvider(requestProvider, message, model);
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
 			options?.continueCommittedText === true ||
