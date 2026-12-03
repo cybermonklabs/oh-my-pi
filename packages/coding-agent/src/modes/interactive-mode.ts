@@ -5782,6 +5782,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/**
+	 * The model the session asked for. Readers that choose a model (plan mode's entry, exit and restore, the
+	 * model plan approval executes and compacts for, a worker's inherited model) read it; readers that show what
+	 * serves read `session.model`, the route serving the session's runs.
+	 */
+	get #requestedModel(): Model | undefined {
+		return this.session.requestedModel ?? this.session.model;
+	}
+
 	#vibeParentSession(): VibeParentSession {
 		return {
 			getAgentId: () => this.session.getAgentId() ?? null,
@@ -5794,7 +5803,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			// (same as the spawn-path ToolSession), not the settings default. This is
 			// the primary fallback in resolveAgentModelPatterns, so the `good` worker's
 			// pi/task inheritance tracks the reopened session's model.
-			getActiveModelString: () => (this.session.model ? formatModelString(this.session.model) : undefined),
+			getActiveModelString: () => (this.#requestedModel ? formatModelString(this.#requestedModel) : undefined),
 		};
 	}
 
@@ -5881,7 +5890,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const resolved = this.session.resolveRoleModelWithThinking("plan");
 		if (!resolved.model) return;
 
-		const currentModel = this.session.model;
+		const currentModel = this.#requestedModel;
 		// Capture the pre-plan model so #exitPlanMode can restore it. Only the
 		// entry path records this — a mid-planning role change (below) leaves the
 		// active model on the plan role, so overwriting here would restore the old
@@ -5911,7 +5920,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#clearPendingPlanModelSwitch();
 			return;
 		}
-		await this.#applyPlanModelTransition(this.session.model, resolved);
+		await this.#applyPlanModelTransition(this.#requestedModel, resolved);
 	}
 
 	/**
@@ -6239,7 +6248,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #restorePlanPreviousModel(prev: { model: Model; thinkingLevel?: ConfiguredThinkingLevel }): Promise<void> {
-		if (modelsAreEqual(this.session.model, prev.model)) {
+		if (modelsAreEqual(this.#requestedModel, prev.model)) {
 			// Same model — only thinking level may differ. Avoid setModelTemporary()
 			// which would reset provider-side sessions and break continuity.
 			this.session.setThinkingLevel(prev.thinkingLevel);
@@ -6306,9 +6315,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const planModeState = this.session.getPlanModeState();
 		const planModeTools = this.session.getEnabledToolNames();
 		const planModeMountedTools = this.session.getMountedXdevToolNames();
-		const planModeModelState = this.session.model
+		const requestedModel = this.#requestedModel;
+		const planModeModelState = requestedModel
 			? {
-					model: this.session.model,
+					model: requestedModel,
 					thinkingLevel: this.session.configuredThinkingLevel(),
 				}
 			: undefined;
@@ -6337,7 +6347,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.session.setPlanModeState(planModeState);
 			if (
 				planModeModelState &&
-				(!modelsAreEqual(this.session.model, planModeModelState.model) ||
+				(!modelsAreEqual(this.#requestedModel, planModeModelState.model) ||
 					this.session.configuredThinkingLevel() !== planModeModelState.thinkingLevel)
 			) {
 				try {
@@ -6664,7 +6674,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#getPlanApprovalContextUsage(): ContextUsage | undefined {
-		const executionModel = this.#planModePreviousModelState?.model ?? this.session.model;
+		const executionModel = this.#planModePreviousModelState?.model ?? this.#requestedModel;
 		const contextWindow = executionModel?.contextWindow;
 		if (typeof contextWindow === "number") {
 			return this.session.getContextUsage({ contextWindow });
@@ -7011,7 +7021,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// summary toward the plan boilerplate (issue #4359). The model the
 				// transition below restores reads the summary.
 				const readerModel =
-					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.session.model;
+					options.executionModel?.model ?? this.#planModePreviousModelState?.model ?? this.#requestedModel;
 				compactOutcome = await this.handleCompactCommand(
 					undefined,
 					undefined,
