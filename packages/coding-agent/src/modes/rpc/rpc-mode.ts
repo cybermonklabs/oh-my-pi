@@ -98,6 +98,7 @@ import { claimRpcInput, readRpcInputFrames } from "./rpc-input";
 import { pageRpcMessages, RPC_MESSAGES_PAGE_BUSY_ERROR, RpcMessagesPageError } from "./rpc-messages";
 import { RpcBtwController } from "./rpc-btw";
 import { RpcGoalController } from "./rpc-goal";
+import { goalProbe } from "./goal-probe";
 import { DEFAULT_MODEL_PICKER_LIMIT, RpcModelPicker } from "./rpc-model-picker";
 import { RpcDictationBridge, type RpcDictationControllerFactory } from "./rpc-dictation";
 import { RpcLiveBridge, type RpcLiveSessionFactory } from "./rpc-live";
@@ -3278,7 +3279,22 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse> => {
 		if (!Object.hasOwn(SESSION_CHANGE_TYPES, command.type)) return handleCommandImpl(command);
-		return withSessionChange(() => handleCommandImpl(command));
+		try {
+			const response = await withSessionChange(() => handleCommandImpl(command));
+			goalProbe("rpc response", {
+				command: command.type,
+				success: response.success,
+				pending: goalController.probePending,
+			});
+			return response;
+		} catch (err) {
+			goalProbe("rpc response (error thrown to the dispatcher)", {
+				command: command.type,
+				error: err instanceof Error ? err.message : String(err),
+				pending: goalController.probePending,
+			});
+			throw err;
+		}
 	};
 
 	// Deferred shutdown (pi.shutdown() from an extension) must not kill the
