@@ -846,6 +846,57 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(instructionSectionNotices(after)).toEqual([]);
 	}, 60_000);
 
+	// After a run whose extension appended its block, `/new` starts another conversation on the same base prompt, and
+	// a `/btw` side turn asks before that conversation's first run. The block was the other conversation's: the side
+	// turn must send the prompt the agent holds, which no run of the new conversation has extended.
+	it("N11: a /btw side turn in a new conversation sends no block an earlier conversation's run added", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-new-session-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const { requests } = await runProcess(dir, undefined, async session => {
+			await session.prompt("task");
+			await session.newSession();
+			await runBtwTurn(session, {
+				question: "What is this session about?",
+				conversationKey: "btw:new-session",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			});
+		});
+
+		expect(requests).toHaveLength(2);
+		const [prompted, sideRequest] = requests;
+		// Precondition: the earlier conversation's run sent the extension's block.
+		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+		expect(withoutCacheControl(sideRequest?.system)).not.toContain(GUIDE);
+	}, 60_000);
+
+	// After a run whose extension appended its block and an idle base rebuild, a run that `agent.continue()` starts
+	// goes without the session's prompt preparation and sends the bare base (as stream guards do). A `/btw` side turn
+	// after it must send the prompt that run sent, not the block of the run before it.
+	it("N11: a /btw side turn after a run agent.continue() started sends the prompt that run sent", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-bare-continue-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const { requests } = await runProcess(dir, undefined, async session => {
+			await session.prompt("task");
+			await session.refreshBaseSystemPrompt();
+			session.agent.appendMessage({ role: "user", content: "go on", timestamp: Date.now() });
+			await session.agent.continue();
+			await runBtwTurn(session, {
+				question: "What happened on the continuation?",
+				conversationKey: "btw:bare-continue",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			});
+		});
+
+		expect(requests).toHaveLength(3);
+		const [prompted, continued, sideRequest] = requests;
+		// Preconditions: the first run sent the extension's block, and the run `agent.continue()` started did not.
+		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+		expect(withoutCacheControl(continued?.system)).not.toContain(GUIDE);
+		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(continued?.system));
+	}, 60_000);
+
 	/**
 	 * A prompt run on the gateway's `modelId`, at `thinkingLevel` where one is given, then the side request `side` sends:
 	 * the side request continues the run's request, and sends its tool_choice (none) and its thinking parameters. The
