@@ -2817,6 +2817,7 @@ const HIDDEN_NOTICE = "The workspace was recreated: files outside the repository
 async function promptsAfterEmptyReply(
 	reply: (turn: number) => Response,
 	failFirst: (session: AgentSession) => Promise<void>,
+	next: (session: AgentSession) => Promise<unknown> = session => session.prompt("next task"),
 ): Promise<MessagesRequest[]> {
 	using dir = TempDir.createSync("@pi-prefix-causes-hidden-role-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -2859,7 +2860,7 @@ async function promptsAfterEmptyReply(
 		await openProcess(manager, async session => {
 			await failFirst(session);
 			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", content: [] });
-			await session.prompt("next task");
+			await next(session);
 		});
 		const sessionFile = manager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected a persisted session to resume");
@@ -2919,6 +2920,30 @@ it("O10: a hidden message keeps its role after an empty error turn", async () =>
 			await session.prompt("task");
 			expect(session.agent.state.messages.at(-1)).toMatchObject({ stopReason: "error", errorStatus: 429 });
 		},
+	);
+	expectNoticeKeepsRole(requests);
+}, 60_000);
+
+// After that empty error turn an extension starts the next run with a hidden message of its own and no user prompt.
+// The adapter must put the left-out reply's stand-in after the first notice before it places the second one: the
+// request must still send the first notice as `system`, as the request that cached it did.
+it("O10: a hidden message keeps its role when another hidden message starts the next run", async () => {
+	const requests = await promptsAfterEmptyReply(
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+		async session => {
+			await session.prompt("task");
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ stopReason: "error", errorStatus: 429 });
+		},
+		session =>
+			session.sendCustomMessage(
+				{
+					customType: "index-notice",
+					content: "The code index was rebuilt.",
+					display: false,
+					attribution: "agent",
+				},
+				{ triggerTurn: true },
+			),
 	);
 	expectNoticeKeepsRole(requests);
 }, 60_000);
