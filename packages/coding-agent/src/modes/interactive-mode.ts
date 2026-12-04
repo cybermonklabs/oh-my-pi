@@ -150,7 +150,7 @@ import {
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
-import type { InputOrigin } from "../session/agent-session-types";
+import type { InputOrigin, RestoredQueuedMessage } from "../session/agent-session-types";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -4128,11 +4128,11 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/**
 	 * Hands back a prompt the session dropped before dispatch (an Esc abort,
-	 * usage preflight denial or the cost cap raced turn setup). The message was
+	 * usage preflight denial, the cost cap or a branch raced turn setup). The message was
 	 * never persisted, so the tree/branch selectors cannot offer it — remove the
 	 * optimistic transcript row and put the typed text back in the editor for editing.
 	 * A prompt with unsent follow-ups comes back as one `=>` list. Returns whether it was taken: by the editor,
-	 * or by a /btw inject's own retry.
+	 * ahead of a draft typed meanwhile only when a branch dropped it, or by a /btw inject's own retry.
 	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): boolean {
 		this.clearOptimisticUserMessage();
@@ -4149,14 +4149,24 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		// The rebuild drops transient notices, including the one that refused this prompt.
 		if (prompt.reason) this.showError(prompt.reason);
-		// The drop arrives asynchronously (after the abort settles); never clobber
-		// a draft the user has already started typing in the meantime.
-		const taken = !this.editor.getText().trim();
+		// The drop arrives asynchronously (after the abort settles); never clobber a draft the user has already started
+		// typing in the meantime. A prompt a branch dropped goes back ahead of that draft, as other input a branch drops
+		// does; the editor refuses any other drop.
+		const drafted = this.editor.getText().trim() !== "";
+		const taken = !drafted || prompt.branchDropped === true;
 		if (taken) {
-			this.editor.pendingImages = prompt.images ? [...prompt.images] : [];
-			this.editor.pendingImageLinks = prompt.images ? prompt.images.map(() => undefined) : [];
-			this.editor.imageLinks = this.editor.pendingImageLinks;
-			this.editor.setText(prompt.followUps ? formatQueueShorthand([prompt.text, ...prompt.followUps]) : prompt.text);
+			const text = prompt.followUps ? formatQueueShorthand([prompt.text, ...prompt.followUps]) : prompt.text;
+			const entry = { text, images: prompt.images ? [...prompt.images] : undefined };
+			if (drafted) {
+				this.#inputController.returnDroppedToEditor([entry]);
+			} else {
+				this.editor.pendingImages = prompt.images ? [...prompt.images] : [];
+				this.editor.pendingImageLinks = prompt.images ? prompt.images.map(() => undefined) : [];
+				this.editor.imageLinks = this.editor.pendingImageLinks;
+				this.editor.setText(text);
+				// Input a branch drops after this one comes back after it, not ahead of it as a draft.
+				this.#inputController.rememberHandBack(entry);
+			}
 		}
 		this.ui.requestRender();
 		return taken;
@@ -9730,6 +9740,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	restoreCompactionQueueToEditor(status?: string): void {
 		this.#inputController.restoreCompactionQueueToEditor(status);
+	}
+
+	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {
+		this.#inputController.returnDroppedToEditor(entries);
 	}
 
 	waitForSubmissionDispatches(): Promise<void> {

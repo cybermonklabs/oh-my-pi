@@ -2155,7 +2155,7 @@ export class SessionTools {
 
 	/** Serializes every registry and presentation mutation for this session. */
 	runToolRegistryMutation<T>(mutation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-		if (this.#toolRegistryMutationScope.getStore()) return untilAborted(signal, mutation);
+		if (this.inToolRegistryMutation) return untilAborted(signal, mutation);
 		const serialized = this.#toolRegistryMutationTail.then(() => {
 			signal?.throwIfAborted();
 			return this.#toolRegistryMutationScope.run(true, mutation);
@@ -2166,6 +2166,11 @@ export class SessionTools {
 			() => undefined,
 		);
 		return operation;
+	}
+
+	/** Whether the caller runs inside a {@link runToolRegistryMutation} mutation, a system-prompt rebuild included. */
+	get inToolRegistryMutation(): boolean {
+		return this.#toolRegistryMutationScope.getStore() === true;
 	}
 
 	/** Names of every registered tool. */

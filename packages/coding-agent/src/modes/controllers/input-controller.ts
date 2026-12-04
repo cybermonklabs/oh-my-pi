@@ -167,6 +167,15 @@ interface PromptImagePaste {
 	finish(): void;
 }
 
+/** The editor's draft: its text (chip tokens included), its image slots and their links. */
+interface EditorContent {
+	text: string;
+	images: readonly ImageContent[];
+	links: readonly (string | undefined)[];
+}
+
+const EMPTY_EDITOR: EditorContent = { text: "", images: [], links: [] };
+
 function hasPasteText(value: unknown): value is PasteTarget {
 	return typeof value === "object" && value !== null && typeof (value as PasteTarget).pasteText === "function";
 }
@@ -329,6 +338,11 @@ export class InputController {
 	#submissionHookOrder: Promise<void> = Promise.resolve();
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
+	/**
+	 * The last hand-back of dropped input to the editor: the entries it returned, the draft it kept after them, and
+	 * what the editor showed once it was done. Input dropped later joins it while the editor still shows that.
+	 */
+	#handBack: { entries: RestoredQueuedMessage[]; draft: EditorContent; shown: EditorContent } | undefined;
 
 	/** Return the last full editor snapshot delivered by its change contract. */
 	getDraftText(): string {
@@ -2360,6 +2374,41 @@ export class InputController {
 			...held.map(e => ({ text: e.text, images: e.images })),
 		]);
 		this.ctx.showStatus(status);
+	}
+
+	/**
+	 * Put input a branch dropped back in the editor ahead of the draft, sending nothing (see
+	 * {@link #restoreEntriesToEditor}). While the editor still shows the last hand-back unchanged, the entries go
+	 * after the ones it returned and ahead of the same draft, so the input comes back in the order it was sent.
+	 */
+	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {
+		const editor = this.ctx.editor;
+		const last = this.#handBack;
+		// Unchanged: the same text over the same image slots.
+		const joins =
+			last !== undefined &&
+			editor.getText() === last.shown.text &&
+			editor.pendingImages.length === last.shown.images.length &&
+			editor.pendingImages.every((image, i) => image === last.shown.images[i]);
+		if (joins) {
+			editor.pendingImages = [...last.draft.images];
+			editor.pendingImageLinks = [...last.draft.links];
+			editor.imageLinks = editor.pendingImageLinks;
+		}
+		const draft = joins ? last.draft : this.#editorContent();
+		const returned = joins ? [...last.entries, ...entries] : [...entries];
+		this.#restoreEntriesToEditor(returned, draft.text);
+		this.#handBack = { entries: returned, draft, shown: this.#editorContent() };
+	}
+
+	/** Note input a hand-back put in an empty editor, so that input dropped after it comes back after it. */
+	rememberHandBack(entry: RestoredQueuedMessage): void {
+		this.#handBack = { entries: [entry], draft: EMPTY_EDITOR, shown: this.#editorContent() };
+	}
+
+	#editorContent(): EditorContent {
+		const editor = this.ctx.editor;
+		return { text: editor.getText(), images: [...editor.pendingImages], links: [...editor.pendingImageLinks] };
 	}
 
 	/** A queued `/compact` whose conversation is gone (switch, tree move) goes back to the editor. */

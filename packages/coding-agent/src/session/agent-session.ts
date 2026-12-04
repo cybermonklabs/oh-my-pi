@@ -6969,8 +6969,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Detects a first-entry branch's identity swap even while the manager is still persisting the new session. */
 	#currentBranchCutoff(): number {
 		const move = this.#branchMove;
-		if (move && move.generation > this.#branchCutoff && this.sessionManager.getSessionId() !== move.fromSessionId) {
-			this.#raiseBranchCutoff(move.generation);
+		if (move && move.generation > this.#branchCutoff) {
+			this.#raiseBranchCutoffIfLeft(move.fromSessionId, move.generation);
 		}
 		return this.#branchCutoff;
 	}
@@ -6983,6 +6983,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Prompts parked behind an unrelated run see the replacement now, each checking whether it was theirs.
 		for (const wake of this.#branchCutoffWaiters) wake();
 		this.#branchCutoffWaiters.clear();
+	}
+
+	/** Raises the cutoff to `generation` once the manager has left session `fromSessionId`. */
+	#raiseBranchCutoffIfLeft(fromSessionId: string, generation = this.#branchGeneration): void {
+		if (this.sessionManager.getSessionId() !== fromSessionId) this.#raiseBranchCutoff(generation);
 	}
 
 	/**
@@ -7009,13 +7014,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether a commit barrier is closed while the caller runs inside a tool-registry mutation. A branch's memory reset
+	 * rebuilds the system prompt in such a mutation, or waits behind one, before it opens its barrier; a prompt that
+	 * the mutation sends and awaits (from the `rebuildSystemPrompt` callback) would wait on the branch while the branch
+	 * waits on it. Such a prompt is dropped before it waits.
+	 */
+	#holdsUpBranchCommit(): boolean {
+		return this.#branchCommits.size > 0 && this.#tools.inToolRegistryMutation;
+	}
+
+	/**
 	 * The fence of a claim the commit barriers cover. `check` answers in the same synchronous step as the claim:
 	 * work bound to a transcript a branch replaced is dropped, and `onBranchDrop` hears it there; work that meets a
-	 * closed barrier waits; work that an `abort()` or disposal since its stamp superseded, or whose wait its `signal`
-	 * ended, is dropped. The work keeps its client reservation and in-flight bracket while it waits, as a prompt in
-	 * setup keeps them.
+	 * closed barrier waits, unless it runs inside a tool-registry mutation (see {@link #holdsUpBranchCommit}): that
+	 * work is dropped, and `onBranchDrop` hears it too; work that an `abort()` or disposal since its stamp superseded,
+	 * or whose wait its `signal` ended, is dropped. The work keeps its client reservation and in-flight bracket while
+	 * it waits, as a prompt in setup keeps them.
+	 *
+	 * With `queuePush`, the claim is a prompt's push of a steer or follow-up onto the agent's queues. An agent run
+	 * that streams takes the message, as with no branch. A session that only looks busy, because a dispatch waits at
+	 * a closed barrier, holds it back: that dispatch's end would drain the queues onto the transcript the branch
+	 * installs.
 	 */
-	#branchClaimGate(branch: BranchStamp, signal: AbortSignal | undefined, onBranchDrop?: () => void): AgentClaimGate {
+	#branchClaimGate(
+		branch: BranchStamp,
+		signal: AbortSignal | undefined,
+		onBranchDrop?: () => void,
+		queuePush = false,
+	): AgentClaimGate {
 		// A wait at a closed barrier keeps abort and disposal checks active until the Agent takes the claim,
 		// even if a busy attempt has already passed the gate.
 		let waited = false;
@@ -7025,10 +7051,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					onBranchDrop?.();
 					return "drop";
 				}
+				// A stale stamp drops the message above even with a live run; a fresh one goes to the run that streams.
+				if (queuePush && this.agent.state.isStreaming) return "claim";
 				// An `abort()` or disposal since the work's stamp has already woken the waiters: work that meets a
 				// closed barrier after that is dropped instead of parking past their wake.
 				const superseded = this.#branchCommitWaitEpoch !== branch.waitEpoch;
 				if (waited && (superseded || this.#isDisposed || signal?.aborted)) return "drop";
+				// Work inside a tool-registry mutation is dropped rather than wait here; see #holdsUpBranchCommit.
+				if (this.#holdsUpBranchCommit()) {
+					onBranchDrop?.();
+					return "drop";
+				}
 				if (this.#branchCommits.size > 0) return superseded ? "drop" : "wait";
 				return "claim";
 			},
@@ -9841,6 +9874,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the vision-description call) so an abort() landing during them can be told apart from a
 		// fresh submission — see the drop check after them.
 		const preflightGeneration = this.#promptGeneration;
+		// A prompt sent from inside a tool-registry mutation while a branch's barrier is closed goes back before each
+		// wait it could make on that branch (see #holdsUpBranchCommit). Asides are not fenced, as below.
+		const droppedInsideBranchCommit = (): boolean => {
+			if (options?.streamingBehavior === "aside" || !this.#holdsUpBranchCommit()) return false;
+			this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped: true });
+			options?.onPromptDropped?.();
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		};
+		if (droppedInsideBranchCommit()) return true;
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
 		// does not make a prompt that asked for a turn of its own busy: it takes the next turn. The
 		// wait hands back a tick later, so a run that begins in that tick is found by the check below
@@ -9864,9 +9907,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff()) ||
 			(idleWaitSpent && this.#promptGeneration !== preflightGeneration)
 		) {
-			this.#reportDroppedPrompt(typedText, options, followUps);
 			// Any branch since submission moved the generation this drop read, whether or not it set its cutoff yet.
-			if (branch.generation < this.#branchGeneration) options?.onPromptDropped?.();
+			const branchDropped = branch.generation < this.#branchGeneration;
+			this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped });
+			if (branchDropped) options?.onPromptDropped?.();
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -9882,6 +9926,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.userInitiated ?? !options?.synthetic) this.#noteUserTurn();
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
+
+		// Set where a queue fence below drops the message for a branch, a drop inside a tool-registry mutation included.
+		let fenceDropped = false;
+		const onFenceDrop = (): void => {
+			fenceDropped = true;
+		};
 
 		// If streaming, queue via steer()/followUp()/aside based on option
 		if (this.isStreaming) {
@@ -9907,13 +9957,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
 				tag: options?.tag,
+				// A steer or follow-up waits while a dispatch is parked at a closed branch barrier; see `#branchClaimGate`.
+				fence: this.#branchClaimGate(branch, undefined, onFenceDrop, true),
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) {
-				this.#reportDroppedPrompt(typedText, options, followUps);
-				// A branch since submission moved the generation this queue read, as at the drop after image
-				// preparation below.
-				if (branch.generation < this.#branchGeneration) options?.onPromptDropped?.();
+				// A branch since submission moved the generation this queue read, or the fence dropped the message (its
+				// cutoff, or a drop inside a tool-registry mutation), as at the drop after image preparation below.
+				const branchDropped = fenceDropped || branch.generation < this.#branchGeneration;
+				this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped });
+				if (branchDropped) options?.onPromptDropped?.();
 			}
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -9947,6 +10000,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? await this.#buildImageDescriptionNotice(normalizedImages)
 			: undefined;
 
+		// As before the first wait above, a prompt inside a tool-registry mutation goes back before this one.
+		if (droppedInsideBranchCommit()) return true;
 		// An agent-started run may have begun during the awaits above, or may begin in the tick this
 		// wait hands back through: either way the check sends it back to the wait, and nothing is
 		// awaited between the last check and the claim below.
@@ -9966,9 +10021,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(!asideNow && branch.generation < this.#currentBranchCutoff())
 		) {
 			outcome.sessionClaimed = false;
-			this.#reportDroppedPrompt(typedText, options, followUps);
 			// Any branch since submission moved the generation this drop read, whether or not it set its cutoff yet.
-			if (branch.generation < this.#branchGeneration) options?.onPromptDropped?.();
+			const branchDropped = branch.generation < this.#branchGeneration;
+			this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped });
+			if (branchDropped) options?.onPromptDropped?.();
 			if (options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -10001,9 +10057,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				fence: this.#branchClaimGate(branch, undefined, onFenceDrop, true),
 			});
 			outcome.sessionClaimed = queued;
-			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
+			if (!queued) {
+				// As in the queue route above: the fence drops a message bound to a transcript a branch replaced, or
+				// one inside a tool-registry mutation.
+				const branchDropped = fenceDropped || branch.generation < this.#branchGeneration;
+				this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped });
+				if (branchDropped) options?.onPromptDropped?.();
+			}
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -10055,9 +10118,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		let turnError: unknown;
 		let dispatchResult: boolean | CostCapRefusal;
+		// Set where #promptWithMessage decides that a branch dropped the prompt (see PromptOptions.onPromptDropped),
+		// so the hand-back below can tell that drop from an abort's, a preflight denial's or the cost cap's.
+		let droppedInSetup = false;
 		try {
 			dispatchResult = await this.#promptWithMessage(message, expandedText, branch, {
 				...options,
+				onPromptDropped: () => {
+					droppedInSetup = true;
+					options?.onPromptDropped?.();
+				},
 				agentRunWait: options?.streamingBehavior ? undefined : idleWait,
 				followUpBatch: followUps,
 				images: normalizedImages,
@@ -10091,11 +10161,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome.sessionClaimed = dispatchResult === true;
 		if (dispatchResult !== true) {
 			const refusal = dispatchResult === false ? undefined : dispatchResult;
-			// An abort (Esc), preflight denial or the cost cap raced turn setup: the
-			// prompt never reached the agent or the session file. Hand it back to the
-			// host so the user can edit/resubmit instead of losing it (tree/branch
-			// can't offer a message that was never persisted).
-			this.#reportDroppedPrompt(typedText, options, followUps, refusal?.message);
+			// An abort (Esc), preflight denial, the cost cap or a branch raced turn
+			// setup: the prompt never reached the agent or the session file. Hand it
+			// back to the host so the user can edit/resubmit instead of losing it
+			// (tree/branch can't offer a message that was never persisted).
+			this.#reportDroppedPrompt(typedText, options, followUps, {
+				reason: refusal?.message,
+				branchDropped: droppedInSetup,
+			});
 			if (options?.throwOnDrop) throw new PromptDroppedError(refusal);
 		}
 		return true;
@@ -10104,9 +10177,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * @returns true when the message is (or will be) picked up by an agent turn
 	 * — queued into a running turn, or a new turn started synchronously. A drop
-	 * rejects with {@link PromptDroppedError} under `throwOnDrop`; without it,
-	 * a drop during image preparation or aside queueing resolves `true`, and a
-	 * drop during turn setup resolves `false`.
+	 * rejects with {@link PromptDroppedError} under `throwOnDrop`. Without it, a
+	 * drop a branch decides resolves `false` wherever it happens, image
+	 * preparation included, as does a drop during turn setup or at a steer or
+	 * follow-up's queue fence; an abort's drop during the waits or the image
+	 * preparation, and an aside's drop while it is queued, resolve `true`.
 	 */
 	async promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution" | "tag">,
@@ -10166,12 +10241,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Hand a custom prompt that never reached the agent back with its unsent follow-ups.
-	 * Without follow-ups a dropped custom prompt is not reported.
+	 * Without follow-ups a dropped custom prompt is not reported. `branchDropped` is set
+	 * as for {@link #reportDroppedPrompt}.
 	 */
 	#reportDroppedCustomPrompt(
 		message: Pick<CustomMessage, "content">,
 		options: { queueChipText?: string } | undefined,
 		followUps: PromptFollowUps | undefined,
+		drop: { branchDropped?: boolean } = {},
 	): void {
 		if (!followUps?.held) return;
 		const images =
@@ -10182,6 +10259,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			options?.queueChipText ?? this.#getCustomMessageTextContent(message),
 			{ images: images.length > 0 ? images : undefined },
 			followUps,
+			drop,
 		);
 	}
 
@@ -10223,6 +10301,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// while it waited is told apart from one submitted after it, as #dispatchPrompt's preflight
 		// generation is.
 		const preflightGeneration = this.#promptGeneration;
+		// As in #dispatchPrompt: a prompt sent from inside a tool-registry mutation while a branch's barrier is closed
+		// goes back before each wait it could make on that branch (see #holdsUpBranchCommit). Asides are not fenced.
+		const droppedInsideBranchCommit = (): boolean => {
+			if (options?.streamingBehavior === "aside" || !this.#holdsUpBranchCommit()) return false;
+			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped: true });
+			options?.onPromptDropped?.();
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		};
+		if (droppedInsideBranchCommit()) return false;
+		// Called where a branch drops the prompt further on (the fences of the queue routes, or the setup and claim of
+		// #promptWithMessage), so the hand-back there can tell that drop from an abort's.
+		let branchDropped = false;
+		const onBranchDrop = (): void => {
+			branchDropped = true;
+			options?.onPromptDropped?.();
+		};
 		// A client's custom prompt (a user's, such as a skill or a collab peer prompt, or one sent from outside the
 		// session) is a client prompt: a run the agent started on its own does not make it busy either, it takes the
 		// next turn, as a typed prompt does. One the agent sends itself (a goal continuation) does not wait: it gets the
@@ -10252,8 +10347,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff())
 		) {
 			outcome.sessionClaimed = false;
-			this.#reportDroppedCustomPrompt(message, options, followUps);
-			if (branch.generation < this.#branchGeneration) {
+			const branchDrop = branch.generation < this.#branchGeneration;
+			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped: branchDrop });
+			if (branchDrop) {
 				options?.onPromptDropped?.();
 				if (options?.throwOnDrop) throw new PromptDroppedError();
 				return false;
@@ -10295,11 +10391,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
-				// A queue-only prompt's enqueue is the claim a branch's commit barrier fences.
-				fence: options?.queueOnly ? this.#branchClaimGate(branch, undefined, options?.onPromptDropped) : undefined,
+				// A queue-only prompt's enqueue is the claim a branch's commit barrier fences. Any other steer or
+				// follow-up waits only while a dispatch is parked at a closed barrier with no live run.
+				fence: this.#branchClaimGate(branch, undefined, onBranchDrop, !options?.queueOnly),
 			});
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
-			this.#reportDroppedCustomPrompt(message, options, followUps);
+			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped });
 			if (!queued && options?.throwOnDrop) {
 				outcome.sessionClaimed = false;
 				throw new PromptDroppedError();
@@ -10333,11 +10430,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// description must not publish the skill or start a turn afterwards.
 		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
 			outcome.sessionClaimed = false;
-			this.#reportDroppedCustomPrompt(message, options, followUps);
 			// A branch's drop answers false, or rejects under `throwOnDrop`, as its other drops of a custom prompt do;
 			// an abort's still answers true. As in #dispatchPrompt, any branch since submission moved the generation
 			// this drop read.
-			if (branch.generation < this.#branchGeneration) {
+			const branchDrop = branch.generation < this.#branchGeneration;
+			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped: branchDrop });
+			if (branchDrop) {
 				options?.onPromptDropped?.();
 				if (options?.throwOnDrop) throw new PromptDroppedError();
 				return false;
@@ -10346,6 +10444,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
+		// As before the first wait above, a prompt inside a tool-registry mutation goes back before this one.
+		if (droppedInsideBranchCommit()) return false;
 		// Image normalization and the vision-description call suspend after the check above, so a turn
 		// can start in between: an agent-started run is waited out as it was there, and a concurrent
 		// submission's turn is queued by the re-check below with the already-prepared content, mirroring
@@ -10366,8 +10466,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			(!asideNow && branch.generation < this.#currentBranchCutoff())
 		) {
 			outcome.sessionClaimed = false;
-			this.#reportDroppedCustomPrompt(message, options, followUps);
-			if (branch.generation < this.#branchGeneration) {
+			const branchDrop = branch.generation < this.#branchGeneration;
+			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped: branchDrop });
+			if (branchDrop) {
 				options?.onPromptDropped?.();
 				if (options?.throwOnDrop) throw new PromptDroppedError();
 				return false;
@@ -10388,18 +10489,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				// As in the queue route above, for a steer or follow-up that is not queue-only.
+				fence: this.#branchClaimGate(branch, undefined, onBranchDrop, true),
 			});
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
-			this.#reportDroppedCustomPrompt(message, options, followUps);
+			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped });
 			if (!queued && options?.throwOnDrop) {
 				outcome.sessionClaimed = false;
 				throw new PromptDroppedError();
 			}
+			// The fence turned it away: a branch replaced its transcript, or abort() ended its wait.
+			if (!queued && streamingBehavior !== "aside") return false;
 			outcome.sessionClaimed = true;
 			return true;
 		}
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, branch, {
 			...options,
+			onPromptDropped: onBranchDrop,
 			// A client's turn is a client claim; one the agent sends itself is a run it started, which a client prompt
 			// waits out.
 			directCustomClient: clientPrompt,
@@ -10413,7 +10519,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		outcome.sessionClaimed = dispatchResult === true;
 		if (dispatchResult !== true) {
 			const refusal = dispatchResult === false ? undefined : dispatchResult;
-			this.#reportDroppedCustomPrompt(message, options, followUps);
+			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped });
 			if (options?.throwOnDrop) throw new PromptDroppedError(refusal);
 		}
 		return outcome.sessionClaimed;
@@ -10526,6 +10632,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Commits memory without publishing the turn's system prompt. */
 			stage(): readonly AgentMessage[] | undefined;
 			publishPolicy(): void;
+			/** Whether the policy `publishPolicy` publishes still extends the live base, as it did when staged. */
+			isPolicyCurrent(): boolean;
 		}
 	> {
 		const sessionGeneration = this.#sessionGeneration;
@@ -10535,7 +10643,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#sessionGeneration === sessionGeneration &&
 			(!this.#isDisposed || alreadyDisposing) &&
 			!signal?.aborted;
-		const cancelled = { commit: () => undefined, stage: () => undefined, publishPolicy: () => {} };
+		const cancelled = {
+			commit: () => undefined,
+			stage: () => undefined,
+			publishPolicy: () => {},
+			isPolicyCurrent: () => false,
+		};
 		if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 		const pendingMCPDiscovery = this.#pendingMCPDiscovery;
 		if (pendingMCPDiscovery) {
@@ -10552,7 +10665,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
 			await this.#memory.transition;
 			if (!isCurrent()) return cancelled;
-			const sourceBase = this.#tools.baseSystemPrompt;
+			// The live base the override answers to: the base this attempt starts from until `stage` commits, then the
+			// base that commit leaves, which carries the turn's own memory promotion.
+			let sourceBase = this.#tools.baseSystemPrompt;
 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
 			if (!isCurrent()) return cancelled;
 			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
@@ -10618,11 +10733,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// No await may separate ownership validation from committing the prepared memory.
 				if (!isCurrent() || !overrideIsCurrent()) return undefined;
 				if (basePreparation.commit?.() === false) return undefined;
+				sourceBase = this.#tools.baseSystemPrompt;
 				return messages;
 			};
 			return {
 				stage,
 				publishPolicy,
+				// A base that moves after the commit, as a branch's memory reset moves it, leaves a staged override
+				// built for the replaced transcript.
+				isPolicyCurrent: overrideIsCurrent,
 				commit: () => {
 					const staged = stage();
 					if (staged) publishPolicy();
@@ -10815,7 +10934,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			const preparation = await logger.time("prompt:prepareAgentStart", () =>
+			let preparation = await logger.time("prompt:prepareAgentStart", () =>
 				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
 			);
 			// A barrier that touched this setup defers policy publication until the Agent takes the turn.
@@ -10827,6 +10946,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			if (!publishAtClaim) ownSystemPrompt = this.agent.state.systemPrompt;
+			// The messages the preparation staged; a preparation the claim repeats replaces them in place.
+			let stagedMessages = preparedMessages;
+			// The first message pushed after them, which marks their place when a preparation staged none.
+			let afterStaged: AgentMessage | undefined;
 			messages.push(...preparedMessages);
 
 			// Auto thinking: classify this real user turn and set the effective level
@@ -10877,6 +11000,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const planMessage = this.#prewalk.applyAuto(decision);
 				if (planMessage) {
 					messages.push(planMessage);
+					afterStaged ??= planMessage;
 					// The first-turn eager todo reminder was built before this task armed. Like a configured
 					// prewalk (#10510), the plan nudge owns todo creation, so the reminder would contradict it.
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
@@ -10942,8 +11066,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let deliversPlan = planText;
 			let waitsForAgentRun = false;
 			let waitedForAgentRun = false;
+			// Set when the claim finds the staged override stale: the wait that follows prepares the turn again.
+			let policyStale = false;
+			// The preparations the claim has repeated, bounded as #prepareAgentStart bounds its own attempts.
+			let policyRetries = 0;
+			// Set when a repeated preparation was cancelled: the claim then drops the turn, as setup would.
+			let preparationCancelled = false;
+			// Prepares the turn again on the installed base, outside the synchronous claim step, and replaces the staged
+			// messages and the policy the claim publishes. Only the claim releases follow-ups or delivers the plan. No
+			// hidden notice above came from the first policy: they read the agent's live prompt, and each request
+			// derives the ones its context lacks from the prompt it carries (#missingContextMessages).
+			const prepareAgain = async (): Promise<void> => {
+				if (++policyRetries > AGENT_START_POLICY_MAX_ATTEMPTS) throw new AgentStartPolicyChangedError();
+				const next = await this.#prepareAgentStart(
+					message,
+					expandedText,
+					options?.images,
+					generation,
+					setupAbort.signal,
+					"direct",
+				);
+				const staged = next.stage();
+				if (!staged) {
+					superseded();
+					preparationCancelled = true;
+					return;
+				}
+				const first = stagedMessages[0] ?? afterStaged;
+				messages.splice(first ? messages.indexOf(first) : messages.length, stagedMessages.length, ...staged);
+				stagedMessages = staged;
+				preparation = next;
+			};
 			const claimGate: AgentClaimGate = {
 				check: () => {
+					if (preparationCancelled) return "drop";
 					const state = gate.check();
 					waitsForAgentRun = false;
 					if (state === "drop") return state;
@@ -10965,6 +11121,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					// The Agent reads the live prompt when it claims. Do not write it on a refused attempt.
 					if (publishAtClaim && !this.agent.state.isStreaming && this.agent.state.model) {
+						// A branch's memory reset may have moved the base the staged override extends while the turn
+						// waited: the turn prepares again on the installed base before it publishes or claims.
+						if (!preparation.isPolicyCurrent()) {
+							policyStale = true;
+							return "wait";
+						}
 						publishAtClaim = false;
 						preparation.publishPolicy();
 						ownSystemPrompt = this.agent.state.systemPrompt;
@@ -10980,6 +11142,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return state;
 				},
 				wait: () => {
+					if (policyStale) {
+						policyStale = false;
+						return prepareAgain();
+					}
 					// Taken only in the wait, so a claim whose budget ends it before the wait starts none.
 					if (waitsForAgentRun) {
 						waitedForAgentRun = true;
@@ -11458,6 +11624,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			/** Asked right before a steer or follow-up is pushed, in the same synchronous step; see `#branchClaimGate`. */
+			fence?: AgentClaimGate;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -11535,6 +11703,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// wakes/folds correctly once idle (see #resumeStrandedIrcAsides).
 			this.#resumeStrandedIrcAsides();
 			return true;
+		}
+		// After every wait at the fence, its last answer and the push below run in one synchronous step.
+		const fence = options?.fence;
+		if (fence) {
+			let state = fence.check();
+			while (state === "wait") {
+				await fence.wait();
+				state = fence.check();
+			}
+			if (state === "drop") return false;
 		}
 		// The session-agent notice rides via prependMessages (from prompt()),
 		// so it arrives alongside the user message in the same turn (#14093).
@@ -11619,21 +11797,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Hand a prompt that never reached the agent back to the host, with the follow-ups
-	 * that rode on it. Synthetic prompts only release their follow-ups.
+	 * that rode on it. Synthetic prompts only release their follow-ups. `branchDropped`
+	 * comes from the caller's own decision that a branch dropped the prompt, never from
+	 * a moved generation alone: an abort moves it too.
 	 */
 	#reportDroppedPrompt(
 		text: string,
 		options: Pick<PromptOptions, "images" | "synthetic"> | undefined,
 		followUps: PromptFollowUps | undefined,
-		reason?: string,
+		drop: { reason?: string; branchDropped?: boolean } = {},
 	): void {
 		const unsent = followUps?.handBack() ?? [];
 		if (options?.synthetic) return;
 		this.#promptDropped?.({
 			text,
 			images: options?.images,
-			reason,
+			reason: drop.reason,
 			followUps: unsent.length > 0 ? unsent : undefined,
+			...(drop.branchDropped && { branchDropped: true }),
 		});
 	}
 
@@ -16044,9 +16225,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#branchMove = undefined;
 				// Once the manager left the old session, even by a call that then threw, work taken before the
 				// bump belongs to the transcript it replaced.
-				if (this.sessionManager.getSessionId() !== committedFromSessionId) {
-					this.#raiseBranchCutoff(this.#branchGeneration);
-				}
+				this.#raiseBranchCutoffIfLeft(committedFromSessionId);
 			}
 			this.#clearSessionScopedToolState();
 			this.#rehydrateCheckpointRewindState();
@@ -16190,9 +16369,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 				// As in #branchIntoNewSession: a manager that left the old session makes the work taken before
 				// the bump stale. A refused leaf check moves nothing, so the work that waited runs.
-				if (this.sessionManager.getSessionId() !== committedFromSessionId) {
-					this.#raiseBranchCutoff(this.#branchGeneration);
-				}
+				this.#raiseBranchCutoffIfLeft(committedFromSessionId);
 			}
 
 			this.#clearSessionScopedToolState();

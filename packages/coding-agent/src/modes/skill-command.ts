@@ -48,7 +48,8 @@ interface InvokeSkillCommandOptions {
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
 	 * Called, in place of the editor hand-back, when a branch drops the skill before it reaches the agent and the
-	 * session hands nothing back. `handBack` puts its input back in the editor and returns whether the editor took it.
+	 * session hands nothing back. The editor hand-back puts the skill ahead of a draft typed meanwhile; `handBack`
+	 * puts its input back only in an editor that holds no draft, and returns whether it was taken.
 	 */
 	onPromptDropped?: (handBack: () => boolean) => void;
 	/**
@@ -116,12 +117,17 @@ export async function invokeSkillCommandFromText(
 			restoreUndeliveredList(ctx, text, options);
 			return false;
 		}
-		// The session restores a dropped skill with its held follow-ups. Otherwise restore it here.
+		// The session restores a dropped skill with its held follow-ups. Otherwise a branch's drop restores it here,
+		// ahead of a draft typed meanwhile as other input a branch drops goes. A caller's own `onPromptDropped` gets a
+		// hand-back that an editor holding a draft refuses, so the caller keeps the input.
 		const sessionHandsBack = !options?.queueOnly && (options?.followUps?.length ?? 0) > 0;
-		const handBack = (): boolean => ctx.restoreDroppedPrompt({ text, images: options?.images });
+		const dropped = { text, images: options?.images };
 		const onPromptDropped = sessionHandsBack
 			? undefined
-			: () => (options?.onPromptDropped ? options.onPromptDropped(handBack) : handBack());
+			: () =>
+					options?.onPromptDropped
+						? options.onPromptDropped(() => ctx.restoreDroppedPrompt(dropped))
+						: ctx.restoreDroppedPrompt({ ...dropped, branchDropped: true });
 		const promptOptions = options?.queueOnly
 			? {
 					...built.options,
