@@ -520,7 +520,7 @@ describe("client prompts without streamingBehavior during agent-started runs", (
 		expect(branched.cancelled).toBe(false);
 		runs.spend();
 		try {
-			// Over RPC, `onPromptDropped` is what reports the prompt `aborted` rather than failed busy.
+			// The prompt resolves as a drop (handed back below), not as a busy failure.
 			expect(await withTimeout(prompted, 5_000, "The prompt did not settle")).toBe(true);
 			await withTimeout(runs.nextRunStarted, 5_000, "The agent's next run did not reach the model");
 		} finally {

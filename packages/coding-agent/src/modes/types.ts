@@ -515,7 +515,8 @@ export interface InteractiveModeContext {
 	cancelPendingSubmission(): boolean;
 	/**
 	 * Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor.
-	 * Returns whether it was taken; an editor holding a draft refuses it.
+	 * Returns whether it was taken. A prompt a branch dropped goes ahead of a draft the editor holds; for any other
+	 * drop, an editor holding a draft refuses it.
 	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): boolean;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;

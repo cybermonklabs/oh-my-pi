@@ -62,7 +62,7 @@ import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { assistantMsg } from "./utilities";
 
@@ -215,14 +215,7 @@ const rejection = (promise: Promise<unknown>) =>
 
 /** Waits for a signal the session must produce under a deadline so a stuck path fails with context. */
 async function reached(signal: Promise<unknown>, what: string, timeoutMs = WINDOW_BOUND_MS): Promise<void> {
-	const bound = Promise.withResolvers<"timeout">();
-	const timer = setTimeout(() => bound.resolve("timeout"), timeoutMs);
-	try {
-		const outcome = await Promise.race([signal.then(() => "ok" as const), bound.promise]);
-		if (outcome === "timeout") throw new Error(`Timed out waiting for ${what}`);
-	} finally {
-		clearTimeout(timer);
-	}
+	await withTimeout(signal, timeoutMs, `Timed out waiting for ${what}`);
 }
 
 async function writeLocalPlan(manager: SessionManager, url: string, text: string): Promise<void> {
@@ -2697,9 +2690,8 @@ describe("AgentSession: interleavings at the branch window", () => {
 		expect(model.requests).toHaveLength(1);
 		const request = model.texts()[0] ?? [];
 		expect(request[0]).toBe(AFTER);
-		expect(request).toContain(inFlightText);
-		// An unfenced tree may also restore the old occurrence; the final one belongs after the earlier fresh drain.
-		expect(request.slice(request.indexOf(inFlightText))).toEqual([inFlightText, reusedText]);
+		// The old occurrence went out with the transcript the branch replaced; the later one follows the earlier drain.
+		expect(request).toEqual([AFTER, inFlightText, reusedText]);
 	}, 30_000);
 
 	it("branch to the first entry: a failed fresh claim restores its own input but not a stale batch", async () => {

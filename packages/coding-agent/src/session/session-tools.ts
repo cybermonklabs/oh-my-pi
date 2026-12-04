@@ -2155,7 +2155,7 @@ export class SessionTools {
 
 	/** Serializes every registry and presentation mutation for this session. */
 	runToolRegistryMutation<T>(mutation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-		if (this.#toolRegistryMutationScope.getStore()) return untilAborted(signal, mutation);
+		if (this.inToolRegistryMutation) return untilAborted(signal, mutation);
 		const serialized = this.#toolRegistryMutationTail.then(() => {
 			signal?.throwIfAborted();
 			return this.#toolRegistryMutationScope.run(true, mutation);
