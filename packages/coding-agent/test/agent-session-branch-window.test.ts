@@ -44,7 +44,7 @@ import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import * as memoryResolve from "@oh-my-pi/pi-coding-agent/memory-backend/resolve";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import type { AgentSessionConfig, DroppedPrompt } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import {
@@ -4510,6 +4510,73 @@ describe("AgentSession: with throwOnDrop, a prompt a branch drops before it reac
 		);
 		return { reached: entered.promise, release: resume.resolve };
 	}
+
+	it("a failed first-entry branch does not mark a later image-preparation abort as a branch drop", async () => {
+		const { manager, retained } = await seededSessionFile();
+		const model = recordingModel(noWindow);
+		const { session } = createTestSession({ sessionManager: manager, agent: { convertToLlm }, ...model.options });
+		const oldId = manager.getSessionId();
+		const admission = holdOneDeferredAdmission(session);
+		const dropped = vi.fn((_prompt: DroppedPrompt) => {});
+		const onPromptDropped = vi.fn();
+		session.setPromptDropped(dropped);
+		const sent = session.prompt(LATE, { images: [image], onPromptDropped });
+		const sendError = rejection(sent);
+		await reached(admission.reached, "the prompt to take its branch stamp and wait in admission");
+
+		const failure = new Error("Cannot close the old session writer");
+		const newSession = vi.spyOn(manager, "newSession").mockRejectedValueOnce(failure);
+		const branched = rejection(session.branch(retained));
+		await reached(branched, "the first-entry branch to fail");
+		expect(await branched).toBe(failure);
+		expect(newSession).toHaveBeenCalledTimes(1);
+		expect(manager.getSessionId()).toBe(oldId);
+
+		const preparing = holdFirstImageNormalization();
+		admission.release();
+		await reached(preparing.reached, "the prompt to prepare its image after the failed branch");
+		await reached(session.abort(), "the abort to settle");
+		preparing.release();
+
+		await reached(sendError, "the aborted prompt to settle");
+		expect(await sendError).toBeUndefined();
+		expect(await sent).toBe(true);
+		expect(model.requests).toEqual([]);
+		expect({
+			reports: dropped.mock.calls.map(([prompt]) => prompt.branchDropped),
+			callbacks: onPromptDropped.mock.calls.length,
+		}).toEqual({ reports: [undefined], callbacks: 0 });
+		expect(dropped).toHaveBeenCalledWith(expect.objectContaining({ text: LATE }));
+	}, 30_000);
+
+	it("a first-entry branch marks a prompt its bump drops in setup before the switch", async () => {
+		const { manager, retained } = await seededSessionFile();
+		const model = recordingModel(noWindow);
+		const { session, modelRegistry } = createTestSession({ sessionManager: manager, ...model.options });
+		const oldId = manager.getSessionId();
+		const key = holdNextKeyLookup(modelRegistry);
+		const dropped = vi.fn();
+		const onPromptDropped = vi.fn();
+		session.setPromptDropped(dropped);
+		const sent = rejection(session.prompt(LATE, { throwOnDrop: true, onPromptDropped }));
+		await reached(key.reached, "the prompt to reach its key lookup in setup");
+
+		const move = holdBeforeFirstEntryMove(manager);
+		const branched = rejection(session.branch(retained));
+		await reached(move.reached, "the branch to bump the generation before the manager switches");
+		key.release();
+
+		await reached(sent, "the prompt to drop while the manager is held");
+		expect(await sent).toBeInstanceOf(PromptDroppedError);
+		expect(manager.getSessionId()).toBe(oldId);
+		expect(dropped).toHaveBeenCalledTimes(1);
+		expect(dropped).toHaveBeenCalledWith(expect.objectContaining({ text: LATE, branchDropped: true }));
+		expect(onPromptDropped).toHaveBeenCalledTimes(1);
+		expect(model.requests).toEqual([]);
+		move.release();
+		await reached(branched, "the branch to finish");
+		expect(await branched).toBeUndefined();
+	}, 30_000);
 
 	const heldDrops: HeldDrop[] = [
 		{

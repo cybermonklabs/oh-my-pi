@@ -527,9 +527,9 @@ export interface PromptOptions {
 	 */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
-	 * Called synchronously when this prompt is dropped before it reaches the agent because a branch replaced the
-	 * transcript it was sent to, or because it was sent from inside that branch's own work (its system-prompt rebuild)
-	 * while the branch commits. A drop for any other reason, such as an abort or the cost cap, does not call it.
+	 * Called synchronously when a branch drops this prompt before it reaches the agent: the branch invalidated its
+	 * setup, replaced its transcript, or would wait on the system-prompt rebuild that sent it. An abort, usage
+	 * preflight denial or the cost cap does not call it.
 	 */
 	onPromptDropped?: () => void;
 	/**
@@ -566,8 +566,7 @@ export interface DroppedPrompt {
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
 	followUps?: string[];
 	/**
-	 * Set when a branch replaced the transcript the prompt was sent to (where {@link PromptOptions.onPromptDropped} is
-	 * called); never for an abort, a usage preflight denial or the cost cap.
+	 * Set only for a drop that calls {@link PromptOptions.onPromptDropped} when the caller provides it.
 	 */
 	branchDropped?: boolean;
 }
