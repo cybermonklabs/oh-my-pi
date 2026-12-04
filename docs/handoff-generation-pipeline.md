@@ -112,6 +112,8 @@ If text was generated and not aborted, `SessionMaintenance.handoff()` commits th
 
 The session id, session file, transcript scrollback, and provider prompt-cache key are all unchanged. Recent history from `firstKeptEntryId` onward is kept verbatim, exactly like every other compaction method; only the summarized prefix is replaced by the document.
 
+From the start of generation until the commit or a failure, a prompt waits (`waitForMaintenanceCleanup`), and so do the idle turn starters that read `waitForContextReplacement`: an extension message that asks for a turn (`triggerTurn`) or an aside, an IRC wake, and a background job's delivery. The turn each one starts sends the compacted conversation. A run that already streams when the handoff commits keeps sending the history it started with until it ends; the TUI and RPC refuse a handoff while a response streams.
+
 On LLM conversion, `method: "handoff"` selects `packages/agent/src/compaction/prompts/handoff-summary-context.md` instead of the generic compaction wrapper. This identifies the document as a prior agent instance's working context rather than fresh user instructions.
 
 ### Automatic handoff
