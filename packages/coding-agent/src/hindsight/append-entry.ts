@@ -2,14 +2,15 @@
  * The session-file records of the append mode (`hindsight.retainMode: append`): one Hindsight
  * document for each session and scope, appended to.
  *
- * Before each write the client appends a claim (`hindsight_append_pending`): the window's last
- * entry, its own transcript in parts, the document and operation ids, whether the write replaces
- * the document, and the metadata and entities it is sent with. Once the bank
- * answers, a marker (`hindsight_append`) names the window's last entry, which is the scope's
- * position (shared with `last-turn` markers, `retain-entry.ts`), the document's last operation,
- * the operations that no read has shown final yet, whether the next write must send the document
- * whole, and whether the bank refused the write. A claim with no marker of its scope after it is
- * unfinished: the next retain sends it again, the same request, under its own operation id.
+ * Before each write the client appends a claim (`hindsight_append_pending`): the window's first
+ * entry (when the write adds a window) and last entry, its own transcript in parts, the document
+ * and operation ids, whether the write replaces the document, and the metadata and entities it is
+ * sent with. Once the bank answers, a marker (`hindsight_append`) names the window's last entry,
+ * which is the scope's position (shared with `last-turn` markers, `retain-entry.ts`), the
+ * document's last operation, the operations that no read has shown final yet, whether the next
+ * write must send the document whole, and whether the bank refused the write (storing the
+ * window's first entry when it did). A claim with no marker of its scope after it is unfinished:
+ * the next retain sends it again, the same request, under its own operation id.
  *
  * A replace is built from the claims, never from the entries: the joined parts of every earlier
  * claim of the document that the bank did not refuse, followed by its own. Every field that a
@@ -49,6 +50,8 @@ export interface HindsightAppendPendingEntryData {
 	metadata: Record<string, string>;
 	/** The window's own entities; a send adds those of the document's earlier claims. */
 	entities: RetainEntity[];
+	/** UTF-16 code units of the window's first entry id; omitted when the write adds no window and on older records. */
+	firstEntryCodes?: number[];
 }
 
 /** A marker: the document's state after a write, and the scope's position. */
@@ -64,6 +67,8 @@ export interface HindsightAppendEntryData {
 	replaceNext: boolean;
 	/** The bank refused the write of the claim that `lastOperationCodes` names. */
 	refused: boolean;
+	/** UTF-16 code units of the refused window's first entry id; omitted on accepted markers and older records. */
+	firstEntryCodes?: number[];
 }
 
 function isMetadata(value: unknown): value is Record<string, string> {
@@ -108,7 +113,8 @@ export function isHindsightAppendPendingEntryData(data: unknown): data is Hindsi
 		"metadata" in data &&
 		isMetadata(data.metadata) &&
 		"entities" in data &&
-		isEntities(data.entities)
+		isEntities(data.entities) &&
+		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes))
 	);
 }
 
@@ -132,7 +138,8 @@ export function isHindsightAppendEntryData(data: unknown): data is HindsightAppe
 		"replaceNext" in data &&
 		typeof data.replaceNext === "boolean" &&
 		"refused" in data &&
-		typeof data.refused === "boolean"
+		typeof data.refused === "boolean" &&
+		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes))
 	);
 }
 

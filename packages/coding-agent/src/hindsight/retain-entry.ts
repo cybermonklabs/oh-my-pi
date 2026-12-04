@@ -24,10 +24,11 @@
  * that read only those.
  *
  * A window the bank refuses with a definitive answer is completed by a marker that says
- * `refused`, and no later window starts at or before its last entry. A fork's copy holds no
- * pending record: it gets a marker per scope naming its newest copied message at or before the
- * source's position, and a `refused` one where it holds a message of a refused window that its
- * own markers do not cover, so the copy keeps the refusal too.
+ * `refused` and stores the window's first entry, and no later window starts at or before its
+ * last entry. A fork's copy holds no pending record: it gets a marker per scope naming its
+ * newest copied message at or before the source's position, and a `refused` one (storing the
+ * first copied message of the refused window) where it holds a message of a refused window
+ * that its own markers do not cover, so the copy keeps the refusal too.
  */
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
@@ -114,6 +115,8 @@ interface HindsightRetainEntryData {
 	documentTime?: number;
 	/** The bank refused the window with a definitive answer: no later window starts at or before its last entry. */
 	refused?: boolean;
+	/** UTF-16 code units of the refused window's first entry id; omitted on accepted markers and older records. */
+	firstEntryCodes?: number[];
 }
 
 function isHindsightRetainEntryData(data: unknown): data is HindsightRetainEntryData {
@@ -129,7 +132,8 @@ function isHindsightRetainEntryData(data: unknown): data is HindsightRetainEntry
 		(!("scopeCodes" in data) || isCodes(data.scopeCodes)) &&
 		(!("lastEntryCodes" in data) || isCodes(data.lastEntryCodes)) &&
 		(!("documentTime" in data) || isFiniteNumber(data.documentTime)) &&
-		(!("refused" in data) || typeof data.refused === "boolean")
+		(!("refused" in data) || typeof data.refused === "boolean") &&
+		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes))
 	);
 }
 
@@ -215,7 +219,7 @@ export function persistRetainedThrough(
 	scope: string,
 	lastEntryId: string,
 	documentTime?: number,
-	options?: { refused?: boolean },
+	options?: { refused?: boolean; firstEntryId?: string },
 ): void {
 	const data: HindsightRetainEntryData = {
 		version: 1,
@@ -226,6 +230,7 @@ export function persistRetainedThrough(
 	};
 	if (documentTime !== undefined) data.documentTime = documentTime;
 	if (options?.refused) data.refused = true;
+	if (options?.refused && options.firstEntryId !== undefined) data.firstEntryCodes = toCodes(options.firstEntryId);
 	sessionManager.appendCustomEntry(HINDSIGHT_RETAIN_ENTRY_TYPE, data);
 }
 
@@ -278,6 +283,7 @@ export interface UnfinishedRetain {
 	documentTime: number;
 	lastEntryId: string;
 	pendingEntryId: string;
+	firstEntryId: string;
 }
 
 /** A pending record of either mode: a `last-turn` window or an append claim. */
@@ -346,6 +352,7 @@ export function unfinishedRetainOf(
 		documentTime: data.documentTime,
 		lastEntryId: entries[record.lastIndex].id,
 		pendingEntryId: entries[record.index].id,
+		firstEntryId: fromCodes(data.firstEntryCodes),
 	};
 }
 
@@ -388,10 +395,10 @@ function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
 
 /**
  * Each window of `scope` that a marker of `scope` says the bank refused, as the indexes in
- * `entries` of its first entry and of the last entry the marker names. A `last-turn` window starts
- * at its pending record's first entry, an append window after the position its claim was made at.
- * A refused marker with neither (a fork's copy holds no pending record) covers the entries after
- * the position before it.
+ * `entries` of its first entry and of the last entry the marker names. Each marker's own stored
+ * first entry is read first; only for a marker written before that field existed (or whose stored
+ * entry is absent) does it fall back to the `last-turn` pending record's first entry, the entry
+ * after the append claim's position, or the entries after the position before the marker.
  */
 function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{ first: number; last: number }> {
 	const ranges: Array<{ first: number; last: number }> = [];
@@ -409,19 +416,22 @@ function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{
 		if (named !== undefined) {
 			const last = seen.get(named);
 			if (last !== undefined && refusedPosition(entry, scope) !== undefined) {
-				let first: number | undefined;
 				const marker = markerOf(entry, scope);
-				if (marker) {
-					const record = records.findLast(
-						data =>
-							codesMatch(data.lastEntryCodes, named) &&
-							(marker.documentTime === undefined || data.documentTime === marker.documentTime),
-					);
-					first = record && seen.get(fromCodes(record.firstEntryCodes));
-				} else {
-					const appendMarker = appendMarkerOf(entry, scope);
-					const claimed = appendMarker && claimedAt.get(fromCodes(appendMarker.lastOperationCodes));
-					first = claimed === undefined ? undefined : claimed + 1;
+				const appendMarker = marker ? undefined : appendMarkerOf(entry, scope);
+				const ownFirst = marker?.firstEntryCodes ?? appendMarker?.firstEntryCodes;
+				let first = ownFirst ? seen.get(fromCodes(ownFirst)) : undefined;
+				if (first === undefined) {
+					if (marker) {
+						const record = records.findLast(
+							data =>
+								codesMatch(data.lastEntryCodes, named) &&
+								(marker.documentTime === undefined || data.documentTime === marker.documentTime),
+						);
+						first = record && seen.get(fromCodes(record.firstEntryCodes));
+					} else {
+						const claimed = appendMarker && claimedAt.get(fromCodes(appendMarker.lastOperationCodes));
+						first = claimed === undefined ? undefined : claimed + 1;
+					}
 				}
 				ranges.push({ first: Math.min(first ?? position + 1, last), last });
 			}
@@ -442,8 +452,9 @@ function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{
 /**
  * Writes into a fork's copy, per scope, a marker naming the newest copied message at or before
  * the source's position, and when the copy holds a message of a window the bank refused that its
- * own markers do not cover, a marker that says `refused` naming the newest such message (in place
- * of the first marker when both name one message, else before it), so the copy keeps the refusal.
+ * own markers do not cover, a marker that says `refused` naming the newest such message and
+ * storing the first copied message of that refused window (in place of the first marker when both
+ * name one message, else before it), so the copy keeps the refusal.
  */
 export function carryRetainPosition(
 	sessionManager: Pick<SessionManager, "getEntries" | "appendCustomEntry">,
@@ -478,11 +489,16 @@ export function carryRetainPosition(
 				inSource(refusedThrough(copyEntries, scope)) < refusedDone.index
 					? refusedDone
 					: undefined;
+			const floorRange = floor && ranges.find(range => floor.index >= range.first && floor.index <= range.last);
+			const firstEntryId = floorRange && held.find(record => record.index >= floorRange.first)?.entryId;
 			if (floor && floor !== done) {
-				persistRetainedThrough(sessionManager, scope, floor.entryId, undefined, { refused: true });
+				persistRetainedThrough(sessionManager, scope, floor.entryId, undefined, { refused: true, firstEntryId });
 			}
 			if (copyPosition < done.index) {
-				persistRetainedThrough(sessionManager, scope, done.entryId, undefined, { refused: floor === done });
+				persistRetainedThrough(sessionManager, scope, done.entryId, undefined, {
+					refused: floor === done,
+					firstEntryId,
+				});
 			}
 		} else if (hasMarker || pending) {
 			persistRetainedThrough(sessionManager, scope, "");

@@ -730,6 +730,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 						pendingEntryId,
 						lastEntryId: window.lastEntryId,
 						documentTime,
+						firstEntryId: window.firstEntryId,
 					},
 					outcome === "refused",
 				);
@@ -924,6 +925,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 					sessionIdCodes: toCodes(headerId),
 					metadata,
 					entities,
+					...(window[0] ? { firstEntryCodes: toCodes(window[0].entryId) } : {}),
 				};
 				const entryId = persistAppendClaim(sessionManager, data);
 				const claim: UnfinishedAppend = { data, entryId, lastEntryId, documentId, operationId };
@@ -1018,6 +1020,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			openOperationCodes: open.map(toCodes),
 			replaceNext,
 			refused: outcome === "refused",
+			...(outcome === "refused" && data.firstEntryCodes ? { firstEntryCodes: data.firstEntryCodes } : {}),
 		});
 		return outcome;
 	}
@@ -1246,11 +1249,14 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	#completeRetain(
 		sessionManager: SessionManager,
 		ownership: RetainOwnership,
-		pending: { pendingEntryId: string; lastEntryId: string; documentTime: number },
+		pending: { pendingEntryId: string; lastEntryId: string; documentTime: number; firstEntryId?: string },
 		refused = false,
 	): boolean {
 		if (!this.#mayComplete(sessionManager, ownership, pending.pendingEntryId, pending.lastEntryId)) return false;
-		persistRetainedThrough(sessionManager, ownership.scope, pending.lastEntryId, pending.documentTime, { refused });
+		persistRetainedThrough(sessionManager, ownership.scope, pending.lastEntryId, pending.documentTime, {
+			refused,
+			firstEntryId: pending.firstEntryId,
+		});
 		return true;
 	}
 

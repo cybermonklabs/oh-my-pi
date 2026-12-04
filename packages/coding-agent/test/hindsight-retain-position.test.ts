@@ -18,6 +18,7 @@ import { logger, type TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import {
 	APPEND_DOC_ID_RE,
+	APPEND_MARKER,
 	appendConfig,
 	arrival,
 	type BankRequest,
@@ -1190,13 +1191,58 @@ async function forkAfterRefusal(
 	};
 }
 
-/** The entry ids that the markers of the session file `file` name when they say the bank refused their window. */
+/** The entry ids that markers of either type in `file` name when they say the bank refused their window. */
 async function refusedMarkerNames(file: string): Promise<unknown[]> {
 	return jsonLines(await textOf(file)).flatMap(entry => {
-		const data = customData(entry, RETAIN_MARKER);
-		if (typeof data !== "object" || data === null || !("refused" in data) || data.refused !== true) return [];
-		return ["lastEntryId" in data ? data.lastEntryId : undefined];
+		const retain = customData(entry, RETAIN_MARKER);
+		if (typeof retain === "object" && retain !== null && "refused" in retain && retain.refused === true) {
+			return ["lastEntryId" in retain ? retain.lastEntryId : undefined];
+		}
+		const append = customData(entry, APPEND_MARKER);
+		if (typeof append === "object" && append !== null && "refused" in append && append.refused === true) {
+			return [
+				"lastEntryCodes" in append && Array.isArray(append.lastEntryCodes)
+					? String.fromCharCode(...(append.lastEntryCodes as number[]))
+					: undefined,
+			];
+		}
+		return [];
 	});
+}
+
+/** Writes two user turns with no Hindsight retain, so the session holds no marker. */
+async function unmarkedTwoTurnSession(dir: TempDir): Promise<string> {
+	const writer = new Process(newSession(dir), new FakeBank(), { autoRetain: false });
+	writer.userTurn("question 1");
+	writer.userTurn("question 2");
+	const file = sessionFileOf(writer.sessionManager);
+	await writer.exit();
+	return file;
+}
+
+/** A copy of `file` up to the message `at`, made with no Hindsight process open. */
+async function forkFile(dir: TempDir, file: string, at: string): Promise<string> {
+	const sessionManager = await reopen(dir, file);
+	const copyFile = sessionManager.createBranchedSession(entryIdOf(sessionManager, at));
+	if (!copyFile) throw new Error(`branch at "${at}" produced no session file`);
+	await sessionManager.flush();
+	await sessionManager.close();
+	return copyFile;
+}
+
+/** Runs `play` in a process on `file` with `config` and returns the message texts of each request it made. */
+async function runOnFile(
+	dir: TempDir,
+	bank: FakeBank,
+	file: string,
+	config: Partial<HindsightConfig>,
+	play: (process: Process) => Promise<void>,
+): Promise<string[][]> {
+	const from = bank.requests.length;
+	const process = new Process(await reopen(dir, file), bank, config);
+	await play(process);
+	await process.exit();
+	return bank.requests.slice(from).map(request => messageTexts(request.transcript));
 }
 
 /** In a copy: a card's turn, `/memory enqueue`, then a user turn. */
@@ -1906,6 +1952,89 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 		expect(await refusedMarkerNames(copyFile)).toEqual([]);
 		// The copy's fifth user turn starts its first retain, led by two overlap turns from before the fork.
 		expect(sent.slice(from)).toEqual([[...turn("3"), ...turn("4"), ...turn("c1")]]);
+	});
+
+	it("a fork before a scope's first append window that the bank refused keeps no refusal: its enqueue sends its window", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const dir = tempDir();
+		const file = await unmarkedTwoTurnSession(dir);
+		const bank = new FakeBank();
+		bank.refuseStatus = request => (request.transcript.includes("question 3") ? 413 : undefined);
+		const parentSent = await runOnFile(dir, bank, file, appendConfig(), async parent => {
+			parent.userTurn("question 3");
+			await parent.endTurn();
+			parent.userTurn("question 4");
+			await parent.endTurn();
+		});
+
+		const copyFile = await forkFile(dir, file, "reply to question 2");
+		const copySent = await runOnFile(dir, bank, copyFile, { retainEveryNTurns: 1, retainOverlapTurns: 0 }, copy =>
+			copy.enqueue(),
+		);
+
+		expect(parentSent.some(texts => texts.includes("question 3"))).toBe(true);
+		expect(await refusedMarkerNames(file)).toHaveLength(1);
+		expect(await refusedMarkerNames(copyFile)).toEqual([]);
+		expect(copySent).toEqual([turn("2")]);
+	});
+
+	it("a fork of a fork before a refused last-turn window keeps no refusal: its enqueue sends its window", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const config = { retainEveryNTurns: 1, retainOverlapTurns: 0 };
+		const dir = tempDir();
+		const file = await unmarkedTwoTurnSession(dir);
+		const bank = new FakeBank();
+		bank.refuseStatus = request => (request.transcript.includes("question 3") ? 413 : undefined);
+		await runOnFile(dir, bank, file, config, async parent => {
+			parent.userTurn("question 3");
+			await parent.endTurn();
+			parent.userTurn("question 4");
+			await parent.endTurn();
+		});
+
+		const copy1 = await forkFile(dir, file, "reply to question 4");
+		const copy2 = await forkFile(dir, copy1, "reply to question 2");
+		const copy2Sent = await runOnFile(dir, bank, copy2, config, copy => copy.enqueue());
+
+		expect(await refusedMarkerNames(copy1)).toHaveLength(1);
+		expect(await refusedMarkerNames(copy2)).toEqual([]);
+		expect(copy2Sent).toEqual([turn("2")]);
+	});
+
+	it("a fork of a copy made inside a refused window keeps no refusal before that window: its enqueue sends its window", async () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const config = { retainEveryNTurns: 1, retainOverlapTurns: 0 };
+		const dir = tempDir();
+		const file = await unmarkedTwoTurnSession(dir);
+		const bank = new FakeBank();
+		bank.refuseStatus = request => (request.transcript.includes("question 3") ? 413 : undefined);
+		await runOnFile(dir, bank, file, config, async parent => {
+			parent.userTurn("question 3");
+			await parent.endTurn();
+			parent.userTurn("question 4");
+			await parent.endTurn();
+		});
+
+		const copy1 = await forkFile(dir, file, "question 3");
+		const copy1Manager = await reopen(dir, copy1);
+		const q3Id = entryIdOf(copy1Manager, "question 3");
+		await copy1Manager.close();
+		const carriedFirstIds = jsonLines(await textOf(copy1)).flatMap(entry => {
+			const data = customData(entry, RETAIN_MARKER);
+			if (typeof data !== "object" || data === null || !("refused" in data) || data.refused !== true) return [];
+			return [
+				"firstEntryCodes" in data && Array.isArray(data.firstEntryCodes)
+					? String.fromCharCode(...(data.firstEntryCodes as number[]))
+					: undefined,
+			];
+		});
+		const copy2 = await forkFile(dir, copy1, "reply to question 2");
+		const copy2Sent = await runOnFile(dir, bank, copy2, config, copy => copy.enqueue());
+
+		expect(await refusedMarkerNames(copy1)).toEqual([q3Id]);
+		expect(carriedFirstIds).toEqual([q3Id]);
+		expect(await refusedMarkerNames(copy2)).toEqual([]);
+		expect(copy2Sent).toEqual([turn("2")]);
 	});
 
 	it("a window answered 500 is sent again by the next retain, under its document id", async () => {
