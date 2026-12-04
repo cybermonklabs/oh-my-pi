@@ -98,6 +98,7 @@ import type {
 	AgentLoopConfig,
 	AgentMessage,
 	AgentPreModelCallResult,
+	AgentRouteStop,
 	AgentTool,
 	AgentToolArgStream,
 	AgentToolCall,
@@ -1349,7 +1350,10 @@ async function runLoopBody(
 		}
 		// The run's route, chosen before the run dequeues, records or emits anything (so the history the host rebuilds
 		// for a new route is exactly the history the run started from) and fixed for the run: a switch inside it would
-		// change the provider state, the cache key, the tools and the system prompt under its requests.
+		// change the provider state, the cache key, the tools and the system prompt under its requests. A blocked
+		// choice (`routeStop`) ends the run where it would send its first request: after the tool calls of a resumed
+		// tail, below.
+		let routeStop: AgentRouteStop | undefined;
 		if (config.chooseRoute) {
 			let route = await config.chooseRoute(signal);
 			while ("wait" in route) {
@@ -1362,38 +1366,8 @@ async function runLoopBody(
 				route = await config.chooseRoute(signal);
 			}
 			if ("blocked" in route) {
-				// The gate stop's ending before a turn opens: the input is recorded, nothing is sent. The run's end
-				// carries the stop, so the caller that started the run reads its code (a retryable cooldown, with
-				// its route and deadline). Input queued for the run while its hook chose (a steer, a follow-up, the
-				// batch a continuation opened on) is recorded with it: no queued input waits for a run the same stop
-				// would end, and each sender reads the stop at the run's end. A tail of unpaired tool calls keeps it
-				// queued, as a run that sends keeps it until the tail's results: input between the calls and their
-				// results would break their pairing.
-				logger.debug("Agent loop stopped before the model call", { reason: route.blocked.reason });
-				const queued: AgentMessage[] = [];
-				try {
-					for (const queue of resumeTail ? [] : (["getSteeringMessages", "getFollowUpMessages"] as const)) {
-						for (;;) {
-							const batch = signal?.aborted ? [] : ((await config[queue]?.(signal)) ?? []);
-							// A batch already taken: a host whose poll does not dequeue what it returns.
-							if (batch.length === 0 || batch.every(message => queued.includes(message))) break;
-							queued.push(...dequeued(batch));
-						}
-					}
-				} catch (error) {
-					if (!signal?.aborted) {
-						emitInputMessages(stream, messagesToEmit);
-						throw error;
-					}
-				}
-				newMessages.push(...queued);
-				emitInputMessages(stream, recordedInput([...messagesToEmit, ...queued]));
-				preserveSoftRequirementState = !signal?.aborted;
-				stream.push({ ...buildAgentEndEvent(newMessages, telemetry, stepCounter.count), stop: route.blocked });
-				stream.end(newMessages);
-				return;
-			}
-			if ("history" in route && route.history) {
+				routeStop = route.blocked;
+			} else if ("history" in route && route.history) {
 				currentContext.messages = [...route.history, ...newMessages];
 				resumeTail = unpairedToolCallTail(currentContext.messages);
 				modelCallOwed = owesModelCall();
@@ -1401,14 +1375,17 @@ async function runLoopBody(
 		}
 		// Check for steering messages at start (user may have typed while waiting).
 		// Skip when the run is already externally aborted — dequeuing would strand
-		// the messages in a run that is about to die.
-		try {
-			pendingMessages = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
-		} catch (error) {
-			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
-			stream.push({ type: "turn_start" });
-			emitInputMessages(stream, messagesToEmit);
-			throw error;
+		// the messages in a run that is about to die. A run its route stop ends
+		// takes its queued input at that stop instead.
+		if (!routeStop) {
+			try {
+				pendingMessages = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
+			} catch (error) {
+				if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
+				stream.push({ type: "turn_start" });
+				emitInputMessages(stream, messagesToEmit);
+				throw error;
+			}
 		}
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
@@ -1458,7 +1435,7 @@ async function runLoopBody(
 				executionResult.additionalContext,
 			);
 			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, signal, {
-				willContinue: !isDeadlineExceeded(config.deadline),
+				willContinue: routeStop === undefined && !isDeadlineExceeded(config.deadline),
 				...(resumeContextMessage ? { additionalMessages: [resumeContextMessage] } : {}),
 			});
 			turnOpen = false;
@@ -1469,6 +1446,38 @@ async function runLoopBody(
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 				return;
 			}
+		}
+
+		if (routeStop) {
+			// The route stop's ending, where the run would send its first request: its input is recorded and nothing
+			// is sent. The run's end carries the stop, so the caller that started the run reads its code (a retryable
+			// cooldown, with its route and deadline). Input queued for the run while its hook chose (a steer, a
+			// follow-up, the batch a continuation opened on) is recorded with it: no queued input waits for a run the
+			// same stop would end, and each sender reads the stop at the run's end. A resumed tail's calls ran above,
+			// so that input follows their results, as it would in a run that sends.
+			logger.debug("Agent loop stopped before the model call", { reason: routeStop.reason });
+			const queued: AgentMessage[] = [];
+			try {
+				for (const queue of ["getSteeringMessages", "getFollowUpMessages"] as const) {
+					for (;;) {
+						const batch = signal?.aborted ? [] : ((await config[queue]?.(signal)) ?? []);
+						// A batch already taken: a host whose poll does not dequeue what it returns.
+						if (batch.length === 0 || batch.every(message => queued.includes(message))) break;
+						queued.push(...dequeued(batch));
+					}
+				}
+			} catch (error) {
+				if (!signal?.aborted) {
+					emitInputMessages(stream, messagesToEmit);
+					throw error;
+				}
+			}
+			newMessages.push(...queued);
+			emitInputMessages(stream, recordedInput([...messagesToEmit, ...queued]));
+			preserveSoftRequirementState = !signal?.aborted;
+			stream.push({ ...buildAgentEndEvent(newMessages, telemetry, stepCounter.count), stop: routeStop });
+			stream.end(newMessages);
+			return;
 		}
 
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop
