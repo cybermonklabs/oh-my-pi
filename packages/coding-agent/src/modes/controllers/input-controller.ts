@@ -343,7 +343,7 @@ export class InputController {
 	 * what the editor showed once it was done. Input dropped later joins it while the editor still shows that.
 	 */
 	#handBack: { entries: RestoredQueuedMessage[]; draft: EditorContent; shown: EditorContent } | undefined;
-	readonly #deferredHandBacks: (() => boolean | void)[] = [];
+	readonly #deferredHandBacks: (() => void)[] = [];
 	/** Replayed Enter input can still own its draft while async input handlers run. */
 	readonly #heldDraftReleases = new Set<Promise<void>>();
 
@@ -2394,31 +2394,38 @@ export class InputController {
 		this.#handBackAfterAttachments(() => this.#mergeDroppedEntries(entries));
 	}
 
-	/** Return a prompt as typed in an empty editor, or ahead of a draft if a branch dropped it. */
+	/** Return an ordinary drop only if the editor is empty when reported; a branch drop can wait and merge. */
 	restoreDroppedPrompt(entry: RestoredQueuedMessage, branchDropped: boolean): boolean {
-		return this.#handBackAfterAttachments(() => {
-			const editor = this.ctx.editor;
-			if (editor.getText().trim() !== "") {
-				if (!branchDropped) return false;
-				this.#mergeDroppedEntries([entry]);
-			} else {
-				editor.pendingImages = entry.images ? [...entry.images] : [];
-				editor.pendingImageLinks = editor.pendingImages.map(() => undefined);
-				editor.imageLinks = editor.pendingImageLinks;
-				editor.setText(entry.text);
-				this.#handBack = { entries: [entry], draft: EMPTY_EDITOR, shown: this.#editorContent() };
-			}
+		if (!branchDropped) {
+			if (this.ctx.editor.getText().trim() !== "") return false;
+			this.#restoreDroppedPromptToEmptyEditor(entry);
 			return true;
+		}
+		this.#handBackAfterAttachments(() => {
+			if (this.ctx.editor.getText().trim() !== "") this.#mergeDroppedEntries([entry]);
+			else this.#restoreDroppedPromptToEmptyEditor(entry);
 		});
+		return true;
 	}
 
-	/** Keys held behind a paste take their own draft before a hand-back reads or writes it. */
-	#handBackAfterAttachments(handBack: () => boolean | void): boolean {
+	#restoreDroppedPromptToEmptyEditor(entry: RestoredQueuedMessage): void {
+		const editor = this.ctx.editor;
+		editor.pendingImages = entry.images ? [...entry.images] : [];
+		editor.pendingImageLinks = editor.pendingImages.map(() => undefined);
+		editor.imageLinks = editor.pendingImageLinks;
+		editor.setText(entry.text);
+		this.#handBack = { entries: [entry], draft: EMPTY_EDITOR, shown: this.#editorContent() };
+	}
+
+	/** Keys held behind a paste take their own draft before a deferred hand-back reads or writes it. */
+	#handBackAfterAttachments(handBack: () => void): void {
 		const queued = this.#deferredHandBacks.length > 0;
-		if (!queued && !this.ctx.editor.pasteInFlight) return handBack() !== false;
+		if (!queued && !this.ctx.editor.pasteInFlight) {
+			handBack();
+			return;
+		}
 		this.#deferredHandBacks.push(handBack);
 		if (!queued) void this.#releaseDeferredHandBacks();
-		return true;
 	}
 
 	async #releaseDeferredHandBacks(): Promise<void> {

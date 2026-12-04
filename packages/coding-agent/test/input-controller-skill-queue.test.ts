@@ -1761,6 +1761,112 @@ describe("compaction-queued input a branch drops", () => {
 		30_000,
 	);
 
+	it.each([
+		{
+			title: "does not return an aborted prompt after Enter waits for an image",
+			imageNames: ["newer.png"],
+		},
+		{
+			title: "does not return an aborted prompt after Enter waits for two pasted images",
+			imageNames: ["first shot.png", "second shot.png"],
+		},
+	])(
+		"$title",
+		async ({ imageNames }) =>
+			withBranch(async ({ mode, session, terminal, mock, pending, releases }) => {
+				const { editor } = mode;
+				const imagePaths = imageNames.map(name => path.join(tempDir.path(), name).replaceAll("\\", "/"));
+				const png = Buffer.from(PIXEL_PNG, "base64");
+				await Promise.all(imagePaths.map(file => Bun.write(file, png)));
+
+				const releaseSetup = Promise.withResolvers<void>();
+				releases.push(() => releaseSetup.resolve());
+				const settingUp = holdTurnSetup(releaseSetup.promise);
+				const handback = vi.spyOn(mode, "restoreDroppedPrompt");
+				sendFromEditor(mode, pending);
+				await wait(settingUp, "the old prompt to reach turn setup");
+
+				const loading = Promise.withResolvers<void>();
+				const releaseImage = Promise.withResolvers<void>();
+				releases.push(() => releaseImage.resolve());
+				const loadImage = imageLoading.loadImageInput;
+				vi.spyOn(imageLoading, "loadImageInput").mockImplementation(async options => {
+					if (options.path === imagePaths.at(-1)) {
+						loading.resolve();
+						await wait(releaseImage.promise, "the last pasted image load to resume");
+					}
+					return loadImage(options);
+				});
+				editor.setDraft(`${DRAFT_TEXT} `);
+				const pasted = imagePaths.map(file => `"${file}"`).join("\n");
+				terminal.sendInput(`\x1b[200~${pasted}\x1b[201~`);
+				await wait(loading.promise, "the real editor paste to start loading its last image");
+				expect(editor.pendingImages).toHaveLength(imagePaths.length - 1);
+				terminal.sendInput("\r");
+				expect(editor.pasteInFlight).toBe(true);
+				const drained = editor.whenPasteInputDrained();
+				const draft = editor.getExpandedText();
+
+				await wait(session.abort({ reason: USER_INTERRUPT_LABEL }), "the old prompt to be aborted");
+				releaseSetup.resolve();
+				await wait(Promise.all(pending), "the old submission's dispatch to settle");
+				await wait(session.waitForAdmittedSubmissions(), "the session to report the aborted prompt");
+				expect(handback).toHaveBeenCalledTimes(1);
+				expect(handback.mock.calls[0]?.[0].text).toBe(EDITOR_PROMPT);
+				expect(handback.mock.calls[0]?.[0].branchDropped).toBeUndefined();
+				expect(editor.getExpandedText()).toBe(draft);
+				expect(mock.calls).toEqual([]);
+
+				releaseImage.resolve();
+				await wait(drained, "the paste to finish and replay Enter");
+				const sent = mode.waitForSubmissionDispatches();
+				pending.push(sent);
+				await wait(sent, "the newer submission's dispatch to settle");
+				await wait(session.waitForIdle(), "the newer submission's turn to finish");
+
+				expect(mock.calls).toHaveLength(1);
+				const messages = mock.calls[0]?.context.messages;
+				expect(messages?.findLast(message => message.role === "user")?.content).toEqual([
+					expect.objectContaining({ type: "text", text: expect.stringContaining(DRAFT_TEXT) }),
+					...imagePaths.map(() => expect.objectContaining({ type: "image", data: expect.stringMatching(/.+/) })),
+				]);
+				expect(JSON.stringify(messages)).not.toContain(EDITOR_PROMPT);
+				expect(editor.getExpandedText()).toBe("");
+				expect(editor.pendingImages).toEqual([]);
+				expect(handback.mock.results[0]?.value).toBe(false);
+			}),
+		30_000,
+	);
+
+	it(
+		"returns an aborted prompt to an empty editor when the drop is reported",
+		async () =>
+			withBranch(async ({ mode, session, mock, pending, releases }) => {
+				const releaseSetup = Promise.withResolvers<void>();
+				releases.push(() => releaseSetup.resolve());
+				const settingUp = holdTurnSetup(releaseSetup.promise);
+				const restore = mode.restoreDroppedPrompt.bind(mode);
+				const restored = Promise.withResolvers<{ accepted: boolean; text: string }>();
+				vi.spyOn(mode, "restoreDroppedPrompt").mockImplementationOnce(prompt => {
+					const accepted = restore(prompt);
+					restored.resolve({ accepted, text: mode.editor.getExpandedText() });
+					return accepted;
+				});
+				sendFromEditor(mode, pending);
+				await wait(settingUp, "the prompt to reach turn setup");
+				expect(mode.editor.getExpandedText()).toBe("");
+
+				await wait(session.abort({ reason: USER_INTERRUPT_LABEL }), "the prompt to be aborted");
+				releaseSetup.resolve();
+				expect(await wait(restored.promise, "the drop to be reported")).toEqual({
+					accepted: true,
+					text: EDITOR_PROMPT,
+				});
+				expect(mock.calls).toEqual([]);
+			}),
+		30_000,
+	);
+
 	it(
 		"keeps only the editor draft when an image-preparation abort follows a failed first-entry branch",
 		async () =>
