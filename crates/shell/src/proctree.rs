@@ -306,10 +306,13 @@ mod platform {
 		/// resolves the task (a reaped process gives `ESRCH`).
 		fn holds_identity(&self) -> bool {
 			self.same_start()
-				&& self
-					.pidfd
-					.as_ref()
-					.is_none_or(|pidfd| sys::pidfd_send_signal(pidfd.as_fd(), 0))
+				&& self.pidfd.as_ref().is_none_or(|pidfd| {
+					#[cfg(test)]
+					if tests::pidfd_probe_failure().is_some() {
+						return false;
+					}
+					sys::pidfd_send_signal(pidfd.as_fd(), 0)
+				})
 		}
 
 		/// Whether the pid still names this process, by its start time.
@@ -334,7 +337,7 @@ mod platform {
 	#[cfg(test)]
 	mod tests {
 		use std::{
-			cell::RefCell,
+			cell::{Cell, RefCell},
 			io::{BufRead as _, BufReader},
 			process::{Command, Stdio},
 		};
@@ -348,6 +351,30 @@ mod platform {
 			/// What this thread's next `group_id` runs right after `getpgid`,
 			/// before it checks the pin again.
 			static AFTER_GETPGID: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+			/// When non-zero, the pidfd identity probe fails with this errno on
+			/// this thread (e.g. `EPERM` for another user's process where the
+			/// test runs as root).
+			static PIDFD_PROBE_ERRNO: Cell<i32> = const { Cell::new(0) };
+		}
+
+		/// Makes this thread's pidfd identity probe fail with `errno` until the
+		/// guard drops (`0` restores normal syscalls).
+		fn fail_pidfd_probes(errno: i32) -> impl Drop {
+			struct Restore(i32);
+			impl Drop for Restore {
+				fn drop(&mut self) {
+					PIDFD_PROBE_ERRNO.set(self.0);
+				}
+			}
+			let prev = PIDFD_PROBE_ERRNO.replace(errno);
+			Restore(prev)
+		}
+
+		/// The errno [`fail_pidfd_probes`] makes this thread's pidfd probe fail
+		/// with, if any.
+		pub(super) fn pidfd_probe_failure() -> Option<i32> {
+			let errno = PIDFD_PROBE_ERRNO.get();
+			(errno != 0).then_some(errno)
 		}
 
 		/// Runs and clears [`AFTER_LISTING`].
@@ -556,6 +583,42 @@ mod platform {
 				assert!(probed, "errno {errno}: group_id reached getpgid");
 				assert_eq!(pgid, None, "errno {errno}: reaped process gives no group id");
 			}
+		}
+
+		/// `pidfd_send_signal(fd, 0)` returns `EPERM` when the target still
+		/// exists (running or zombie) but the caller lacks permission to signal
+		/// it, and `ESRCH` only once the task is reaped. `holds_identity` (and
+		/// so `group_id` and `holds_group`) must treat `EPERM` as still holding
+		/// and `ESRCH` as gone.
+		#[test]
+		fn pidfd_probe_eperm_still_holds_identity_and_group() {
+			let mut child = Command::new("sleep")
+				.arg("30")
+				.spawn()
+				.expect("spawn sleep");
+			let child_pid = i32::try_from(child.id()).unwrap();
+			let pinned = Process::from_pid(child_pid).expect("pin running sleep");
+			// SAFETY: plain syscall without pointer arguments.
+			let expected_pgid = unsafe { libc::getpgid(child_pid) };
+			assert!(expected_pgid > 0, "sleep has a process group");
+
+			let (group_on_eperm, holds_on_eperm) = {
+				let _eperm = fail_pidfd_probes(libc::EPERM);
+				(pinned.group_id(), pinned.holds_group(expected_pgid))
+			};
+			let (group_on_esrch, holds_on_esrch) = {
+				let _esrch = fail_pidfd_probes(libc::ESRCH);
+				(pinned.group_id(), pinned.holds_group(expected_pgid))
+			};
+
+			let _ = child.kill();
+			let _ = child.wait();
+
+			assert!(pinned.pidfd.is_some(), "test requires a working pidfd");
+			assert_eq!(group_on_eperm, Some(expected_pgid), "EPERM from pidfd probe keeps group id");
+			assert!(holds_on_eperm, "EPERM from pidfd probe holds the group");
+			assert_eq!(group_on_esrch, None, "ESRCH from pidfd probe drops group id");
+			assert!(!holds_on_esrch, "ESRCH from pidfd probe drops the group");
 		}
 	}
 }
