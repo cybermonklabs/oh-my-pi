@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { type AgentToolCall, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { Message, Model, ToolCall } from "@oh-my-pi/pi-ai";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -94,7 +94,9 @@ interface ProcessOptions {
 	agentsMd?: string;
 	systemPrompt?: string;
 	skills?: Skill[];
+	toolNames?: string[];
 	extensions?: ExtensionFactory[];
+	replaceExtensions?: boolean;
 }
 
 describe("an extension's before_agent_start system prompt at every kind of run start", () => {
@@ -148,14 +150,16 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			modelRegistry,
 			settings: Settings.isolated({ "providers.cacheRetention": "long", ...options.settings }),
 			model,
-			toolNames: ["read", "bash"],
+			toolNames: options.toolNames ?? ["read", "bash"],
 			...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
 			contextFiles: options.contextFilesFromDisk
 				? undefined
 				: [{ path: dir.join("AGENTS.md"), content: options.agentsMd ?? "Build with make." }],
 			skills: options.skills ?? [],
 			mergeDiscoveredSkillPaths: options.skills !== undefined,
-			extensions: [appendsGuide, ...(options.extensions ?? [])],
+			extensions: options.replaceExtensions
+				? (options.extensions ?? [])
+				: [appendsGuide, ...(options.extensions ?? [])],
 		});
 		try {
 			await steps(session, nextRequest);
@@ -275,6 +279,212 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(requests).toHaveLength(2);
 		const [failed, retried] = requests;
 		expectContinues(failed, retried);
+	}, 60_000);
+
+	/**
+	 * A streamed `edit` tool call whose patch preview fails against `sample.txt`, kept open after `content_block_stop`
+	 * until the streaming-edit guard's abort closes the stream, as a failing preview arrives mid-stream.
+	 */
+	function openFailingEditResponse(turn: number): Response {
+		const args = JSON.stringify({ path: "sample.txt", edits: [{ diff: "@@\n-missing\n+replacement\n" }] });
+		const events = [
+			{
+				type: "message_start",
+				message: {
+					id: `msg_${turn}`,
+					type: "message",
+					role: "assistant",
+					content: [],
+					model: "claude-opus-5-5",
+					stop_reason: null,
+					stop_sequence: null,
+					usage: {
+						input_tokens: 10,
+						output_tokens: 0,
+						cache_read_input_tokens: 0,
+						cache_creation_input_tokens: 100,
+					},
+				},
+			},
+			{
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "tool_use", id: `edit_call_${turn}`, name: "edit", input: {} },
+			},
+			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: args } },
+			{ type: "content_block_stop", index: 0 },
+		];
+		const encoder = new TextEncoder();
+		const chunk = encoder.encode(
+			events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+		);
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(chunk);
+			},
+		});
+		return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+	}
+
+	it("O1: a stream guard's direct recovery with no queued input keeps the extension's system prompt after a base rebuild", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-stream-guard-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		await Bun.write(dir.join("sample.txt"), "alpha\n");
+		let rebuildOnSecondRequest: Promise<void> | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				let call = 0;
+				// Idle delivery starts a run whose edit preview fails; its finalizer clears the turn override before
+				// the recovery run calls continueAgent() directly. Rebuilding the base during the first recovery
+				// exposes an unprepared direct recovery on the second recovery request.
+				session.agent.addBeforeModelCallHook(async () => {
+					if (++call === 2) {
+						rebuildOnSecondRequest = session.refreshBaseSystemPrompt();
+						await rebuildOnSecondRequest;
+					}
+				});
+				session.yieldQueue.register<string>("delivery", {
+					build: ([text]) => ({
+						role: "custom",
+						customType: "delivery",
+						content: text ?? "",
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					}),
+				});
+				session.yieldQueue.enqueue("delivery", "Fix sample.txt");
+				await session.waitForIdle();
+			},
+			{
+				reply: turn => (turn <= 2 ? openFailingEditResponse(turn) : answer(turn, { cacheWriteTokens: 100 })),
+				toolNames: ["read", "edit"],
+				settings: {
+					"edit.mode": "patch",
+					"edit.streamingAbort": true,
+					"todo.enabled": false,
+					"advisor.enabled": false,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": false,
+				},
+			},
+		);
+
+		expect(rebuildOnSecondRequest).toBeDefined();
+		expect(requests).toHaveLength(3);
+		expectContinues(requests[0], requests[1]);
+		expectContinues(requests[1], requests[2]);
+		expect(copiesIn(requests[2]?.system, GUIDE)).toBe(1);
+	}, 60_000);
+
+	it("O1: a run whose pending steer is taken back before delivery still keeps the extension's system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-withdrawn-steer-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				// The failed prompt's run ended; the base rebuild leaves its override behind.
+				await session.refreshBaseSystemPrompt();
+				// A steer is pending when the retry schedules, then the UI reclaims it at dequeue.
+				const pendingSteer = {
+					role: "user" as const,
+					content: [{ type: "text" as const, text: "withdrawn steer" }],
+					timestamp: Date.now(),
+				};
+				session.agent.steer(pendingSteer);
+				session.agent.queuedMessageGate = {
+					claim: (_queue, candidates) => candidates.filter(candidate => candidate === pendingSteer),
+					release: () => {},
+				};
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+			},
+			{
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(requests).toHaveLength(2);
+		const [failed, retried] = requests;
+		expectContinues(failed, retried);
+		expect(copiesIn(retried?.system, GUIDE)).toBe(1);
+	}, 60_000);
+
+	it("O1: a queued-only attempt whose follow-up is cleared during its hook does not leave a stale preparation for an agent-only batch", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-stale-prep-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let sessionRef: AgentSession | undefined;
+		let settledAssistant: Message | undefined;
+		let wakeCalls = 0;
+		let clearedDuringHook = false;
+		const freshOnEachWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				if (event.reason === "wake") {
+					wakeCalls++;
+					// Simulate the user clearing the queued follow-up (and settling the tail) while a queued drain is
+					// preparing before agent.continue(): an attempt that ends without agent_start must not leave a
+					// stale #preparedRun behind for the next agent-only batch.
+					if (!clearedDuringHook && sessionRef && sessionRef.agent.peekFollowUpQueue().length > 0) {
+						clearedDuringHook = true;
+						sessionRef.agent.clearFollowUpQueue();
+						if (settledAssistant) {
+							sessionRef.agent.replaceMessages([
+								...sessionRef.agent.state.messages.slice(0, 1),
+								settledAssistant,
+							]);
+						}
+					}
+				}
+				return { systemPrompt: [...event.systemPrompt, `${GUIDE} #${wakeCalls}`] };
+			});
+		};
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async (session, nextRequest) => {
+				sessionRef = session;
+				await session.prompt("task");
+				const unpairedToolCall: ToolCall = {
+					type: "toolCall",
+					id: "unpaired_read_1",
+					name: "read",
+					arguments: { path: "AGENTS.md" },
+				};
+				const lastAssistant = session.agent.state.messages.findLast(m => m.role === "assistant");
+				if (!lastAssistant || lastAssistant.role !== "assistant") {
+					throw new Error("Expected settled assistant reply");
+				}
+				settledAssistant = lastAssistant;
+				session.agent.replaceMessages([
+					...session.agent.state.messages.slice(0, -1),
+					{ ...lastAssistant, content: [unpairedToolCall], stopReason: "toolUse" },
+				]);
+				await session.followUp("follow-up cleared during hook");
+				await session.waitForIdle();
+				// Now settle the transcript and send an agent-only batch: it must run its own wake hook, never reuse an
+				// abandoned preparation from the earlier attempt.
+				const callsBeforeBatch = wakeCalls;
+				session.agent.replaceMessages([...session.agent.state.messages.slice(0, 1), lastAssistant]);
+				const batchSent = nextRequest();
+				await session.followUp("agent-only follow-up", undefined, { synthetic: true });
+				await batchSent;
+				await session.waitForIdle();
+				expect(wakeCalls).toBe(callsBeforeBatch + 1);
+			},
+			{
+				extensions: [freshOnEachWake],
+				replaceExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		const lastRequest = requests.at(-1);
+		expect(copiesIn(lastRequest?.system, `${GUIDE} #${wakeCalls}`)).toBe(1);
 	}, 60_000);
 
 	// The agent edits a context file in the middle of a session, then a forced rebuild (here a skills refresh) reads it
