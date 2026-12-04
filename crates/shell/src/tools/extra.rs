@@ -1080,21 +1080,16 @@ mod tests {
 		}
 	}
 
-	/// A `PATH` search ends with the error `execvp` ends with, class by class
-	/// (glibc's `posix/execvpe.c`): a candidate that cannot be executed
-	/// (`EACCES`) is remembered, the search goes on, and `EACCES` is the answer
-	/// where nothing runs; `ENOENT`, `ENOTDIR` and the other errors `execvp`
-	/// passes over go on, and the last of them is the answer; any other error
-	/// ends the search at once. A `#!` interpreter that fails is its script's
-	/// own error, as `execve` returns it, and a script with no `#!`
-	/// (`ENOEXEC`) runs.
+	/// `Lookup::program` cases that no `env` suite test reaches: `ENOENT`
+	/// followed by a file entry (`missing:plain`), a name with a slash (not
+	/// searched), a script with no `#!` (`ENOEXEC`, which `execvp` runs with
+	/// `/bin/sh`), and, on Linux, a `#!` interpreter under a file with no
+	/// fallback entry, named with a slash, or for `sh` (which `path_refusal`
+	/// checks through `executable`).
 	#[cfg(unix)]
 	#[test]
 	fn a_path_search_ends_with_the_error_execvp_ends_with() {
-		use std::{
-			io::ErrorKind,
-			os::unix::fs::{PermissionsExt as _, symlink},
-		};
+		use std::os::unix::fs::PermissionsExt as _;
 
 		let errno = |errno: i32| io::Error::from_raw_os_error(errno).kind();
 		let dir = tempfile::tempdir().unwrap();
@@ -1103,30 +1098,20 @@ mod tests {
 			std::fs::create_dir(root.join(sub)).unwrap();
 		}
 		std::fs::write(root.join("plain"), "data").unwrap();
-		for (name, text, mode) in [
-			("a/noexec", "#!/bin/sh\n".to_owned(), 0o644),
-			// An interpreter under a file.
-			("a/hop", format!("#!{}/plain/x\n", root.display()), 0o755),
-			("b/hop", "#!/bin/sh\n".to_owned(), 0o755),
-			("b/loop", "#!/bin/sh\n".to_owned(), 0o755),
-			("b/bare", "echo bare\n".to_owned(), 0o755),
+		let bad_interp = format!("#!{}/plain/x\n", root.display());
+		for (name, text) in [
+			// Interpreters under a file (`ENOTDIR`).
+			("a/hop", bad_interp.as_str()),
+			("a/sh", bad_interp.as_str()),
+			("b/bare", "echo bare\n"),
 		] {
 			let path = root.join(name);
 			std::fs::write(&path, text).unwrap();
-			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 		}
-		symlink("loop", root.join("a/loop")).unwrap();
 		let mut rows = vec![
-			// An entry that is a file is `ENOTDIR`, the answer where it is last.
-			("plain", "x", Err(errno(libc::ENOTDIR))),
+			// `ENOENT` followed by a file entry ends with `ENOTDIR`.
 			("missing:plain", "x", Err(errno(libc::ENOTDIR))),
-			("plain:missing", "x", Err(ErrorKind::NotFound)),
-			("missing", "x", Err(ErrorKind::NotFound)),
-			// `EACCES` stays the answer over a later `ENOTDIR`.
-			("a:b", "noexec", Err(ErrorKind::PermissionDenied)),
-			("a:plain", "noexec", Err(ErrorKind::PermissionDenied)),
-			// A symlink loop is `ELOOP`: it ends the search, though `b` has it.
-			("a:b", "loop", Err(errno(libc::ELOOP))),
 			// A name with a slash is not searched: its error is final.
 			("a", "./plain/x", Err(errno(libc::ENOTDIR))),
 			// No `#!` is `ENOEXEC`, which `execvp` runs with `/bin/sh`: it runs.
@@ -1135,10 +1120,11 @@ mod tests {
 		// Only on Linux does the lookup read a script's `#!` interpreter.
 		if cfg!(target_os = "linux") {
 			rows.extend([
-				("a:b", "hop", Ok(())),
 				("a", "hop", Err(errno(libc::ENOTDIR))),
 				// Likewise for the interpreter of a script named with a slash.
 				("a", "./a/hop", Err(errno(libc::ENOTDIR))),
+				// A name the shell runs itself (`path_refusal`) counts it too.
+				("a", "sh", Err(errno(libc::ENOTDIR))),
 			]);
 		}
 		for (path, name, expected) in rows {
@@ -1149,6 +1135,21 @@ mod tests {
 			};
 			assert_eq!(lookup_outcome(&lookup, name), expected, "PATH={path} {name}");
 		}
+	}
+
+	/// `failed` remembers `EACCES` and stops on `EPERM`, though Rust maps both
+	/// to `ErrorKind::PermissionDenied`.
+	#[cfg(unix)]
+	#[test]
+	fn failed_stops_on_eperm_and_remembers_eacces() {
+		assert!(matches!(
+			failed(&io::Error::from_raw_os_error(libc::EACCES)),
+			Some(Candidate::Denied)
+		));
+		assert!(matches!(
+			failed(&io::Error::from_raw_os_error(libc::EPERM)),
+			Some(Candidate::Refused(libc::EPERM))
+		));
 	}
 
 	#[cfg(not(unix))]
