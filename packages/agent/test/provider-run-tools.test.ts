@@ -1,8 +1,7 @@
 import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import { streamSimple } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Agent, type AgentOptions, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -50,64 +49,118 @@ function textReply(text: string): Response {
 	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
-// On an Anthropic Messages model a turn that takes no tool call goes out with no `tool_choice`, and the loop declines
-// the tool calls its reply makes. A gateway that runs `web_search` itself (Umans, with its web search header) never
-// hands that call to the loop, so while such a tool is attached the turn must keep `tool_choice: none`.
-it("a turn that takes no tool call keeps tool_choice none while the provider runs an attached tool", async () => {
-	const replies = createMockModel({ handler: { content: ["ok"] } });
-	const model = {
-		...getBundledModel("anthropic", "claude-sonnet-4-5")!,
+/** A tool declaration a payload hook writes into the request: the gateway's own web search. */
+const WIRE_WEB_SEARCH = { name: "web_search", description: "Searches the web.", input_schema: { type: "object" } };
+
+function umansModel() {
+	return buildModel({
+		id: "umans-kimi-k2.7",
+		name: "Umans Kimi K2.7",
+		api: "anthropic-messages",
 		provider: "umans",
 		baseUrl: "https://api.code.umans.ai",
-		headers: { "X-Umans-Websearch-Provider": "native" },
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 8_192,
+	});
+}
+
+/**
+ * The tools and `tool_choice` of the request a turn that takes no tool call sends on the real Anthropic adapter, after
+ * a first prompt, for a Umans model with `modelOverrides`, attached `tools` and a payload hook `rewrite` that changes
+ * the tools of that request.
+ */
+async function toolFreeWire(
+	modelOverrides: Partial<Model<"anthropic-messages">>,
+	tools: AgentTool[],
+	rewrite: (wireTools: { name: string }[]) => unknown[] = wireTools => wireTools,
+	transformProviderContext?: AgentOptions["transformProviderContext"],
+) {
+	let wrapUp = false;
+	const requests: Request[] = [];
+	const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+		requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+		return textReply("ok");
 	};
 	const agent = new Agent({
-		initialState: { model, systemPrompt: ["Test"], tools: [webSearch], messages: [] },
-		streamFn: replies.stream,
+		initialState: { model: { ...umansModel(), ...modelOverrides }, systemPrompt: ["Test"], tools, messages: [] },
+		transformProviderContext,
+		streamFn: (streamModel, context, options) =>
+			streamSimple(streamModel, context, {
+				...options,
+				fetch,
+				onPayload: payload => {
+					const body = payload as { tools?: { name: string }[] };
+					return wrapUp ? { ...body, tools: rewrite(body.tools ?? []) } : undefined;
+				},
+			}),
+		getApiKey: () => "test",
 	});
 
 	await agent.prompt("first");
+	wrapUp = true;
 	await agent.prompt("wrap up", { toolChoice: "none" });
 
-	expect(replies.calls.map(call => call.options?.toolChoice)).toEqual([undefined, "none"]);
+	expect(requests).toHaveLength(2);
+	const body = (await requests[1]!.json()) as { tools?: { name: string }[]; tool_choice?: unknown };
+	return { tools: body.tools?.map(tool => tool.name), toolChoice: body.tool_choice };
+}
+
+// On an Anthropic Messages model a turn that takes no tool call goes out with no `tool_choice`, and the loop declines
+// the tool calls its reply makes. A gateway that runs `web_search` itself (Umans, with its web search header) never
+// hands that call to the loop, so while the request declares such a tool the turn must keep `tool_choice: none`.
+it("a turn that takes no tool call keeps tool_choice none while the provider runs an attached tool", async () => {
+	expect(await toolFreeWire({ headers: { "X-Umans-Websearch-Provider": "native" } }, [webSearch])).toEqual({
+		tools: ["web_search"],
+		toolChoice: { type: "none" },
+	});
 });
 
 it("a turn that takes no tool call keeps tool_choice none when resolveHeaders switches on a provider-run tool", async () => {
-	const replies = createMockModel({ handler: { content: ["ok"] } });
-	const model = {
-		...getBundledModel("anthropic", "claude-sonnet-4-5")!,
-		provider: "umans",
-		baseUrl: "https://api.code.umans.ai",
-		resolveHeaders: async () => ({ "X-Umans-Websearch-Provider": "native" }),
-	};
-	const agent = new Agent({
-		initialState: { model, systemPrompt: ["Test"], tools: [webSearch], messages: [] },
-		streamFn: replies.stream,
+	expect(
+		await toolFreeWire({ resolveHeaders: async () => ({ "X-Umans-Websearch-Provider": "native" }) }, [webSearch]),
+	).toEqual({
+		tools: ["web_search"],
+		toolChoice: { type: "none" },
 	});
-
-	await agent.prompt("first");
-	await agent.prompt("wrap up", { toolChoice: "none" });
-
-	expect(replies.calls.map(call => call.options?.toolChoice)).toEqual([undefined, "none"]);
 });
 
 it("a turn that takes no tool call omits tool_choice when no attached tool is provider-run", async () => {
-	const replies = createMockModel({ handler: { content: ["ok"] } });
-	const model = {
-		...getBundledModel("anthropic", "claude-sonnet-4-5")!,
-		provider: "umans",
-		baseUrl: "https://api.code.umans.ai",
-		headers: { "X-Umans-Websearch-Provider": "native" },
-	};
-	const agent = new Agent({
-		initialState: { model, systemPrompt: ["Test"], tools: [readTool], messages: [] },
-		streamFn: replies.stream,
+	expect(await toolFreeWire({ headers: { "X-Umans-Websearch-Provider": "native" } }, [readTool])).toEqual({
+		tools: ["_read"],
+		toolChoice: undefined,
 	});
+});
 
-	await agent.prompt("first");
-	await agent.prompt("wrap up", { toolChoice: "none" });
+it("a turn that takes no tool call sends no tool_choice while the provider runs no attached tool", async () => {
+	expect(await toolFreeWire({ headers: { "X-Umans-Websearch-Provider": "off" } }, [webSearch])).toEqual({
+		tools: ["_web_search"],
+		toolChoice: undefined,
+	});
+});
 
-	expect(replies.calls.map(call => call.options?.toolChoice)).toEqual([undefined, undefined]);
+// A payload hook can change the tools the request declares after the loop prepared it. The decision follows the request
+// as sent: a hook that adds the gateway's own `web_search` to a request that declared only `read` must leave it with
+// `tool_choice: none`, or the gateway would run the search.
+it("a turn that takes no tool call keeps tool_choice none when its payload hook adds a provider-run tool", async () => {
+	expect(
+		await toolFreeWire({ headers: { "X-Umans-Websearch-Provider": "native" } }, [readTool], tools => [
+			...tools,
+			WIRE_WEB_SEARCH,
+		]),
+	).toEqual({ tools: ["_read", "web_search"], toolChoice: { type: "none" } });
+});
+
+// The other way round: a hook that takes the gateway's `web_search` off the request leaves no tool the provider runs,
+// so the turn sends no `tool_choice`, as the request before.
+it("a turn that takes no tool call sends no tool_choice when its payload hook removes the provider-run tool", async () => {
+	expect(
+		await toolFreeWire({ headers: { "X-Umans-Websearch-Provider": "native" } }, [webSearch, readTool], tools =>
+			tools.filter(tool => tool.name !== "web_search"),
+		),
+	).toEqual({ tools: ["_read"], toolChoice: undefined });
 });
 
 // The same turn on the real Anthropic adapter, for a Umans model whose configured headers resolve the web search header
@@ -161,29 +214,18 @@ it("a turn that takes no tool call sends its headers, tools and tool_choice from
 });
 
 it("a turn that takes no tool call checks provider-run tools on the inventory transformProviderContext produces", async () => {
-	const replies = createMockModel({ handler: { content: ["ok"] } });
-	const model = {
-		...getBundledModel("anthropic", "claude-sonnet-4-5")!,
-		provider: "umans",
-		baseUrl: "https://api.code.umans.ai",
-		headers: { "X-Umans-Websearch-Provider": "native" },
-	};
-	const agent = new Agent({
-		initialState: { model, systemPrompt: ["Test"], tools: [readTool], messages: [] },
-		transformProviderContext: context => ({
+	expect(
+		await toolFreeWire({ headers: { "X-Umans-Websearch-Provider": "native" } }, [readTool], undefined, context => ({
 			...context,
 			tools: [
 				...(context.tools ?? []),
 				{ name: "web_search", description: "Search", parameters: type({ query: "string" }) },
 			],
-		}),
-		streamFn: replies.stream,
+		})),
+	).toEqual({
+		tools: ["_read", "web_search"],
+		toolChoice: { type: "none" },
 	});
-
-	await agent.prompt("first");
-	await agent.prompt("wrap up", { toolChoice: "none" });
-
-	expect(replies.calls.map(call => call.options?.toolChoice)).toEqual([undefined, "none"]);
 });
 
 // The gateway runs `web_search` itself only when the request declares it, and a model with no mid-conversation tool

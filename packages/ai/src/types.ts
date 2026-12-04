@@ -911,6 +911,13 @@ export interface StreamOptions {
 	 * observes limit headers, and decides capacity waits.
 	 */
 	anthropicSlowMode?: AnthropicSlowModeHooks;
+	/**
+	 * With a `none` tool choice: the caller declines any tool call the reply makes itself, so the Anthropic Messages
+	 * adapter sends no `tool_choice` (the one the cached messages are keyed on) unless the request as sent, after
+	 * `onPayload`, declares a tool the provider runs itself, which only `tool_choice: none` stops. Other adapters send
+	 * `none` as given.
+	 */
+	toolFreeTurn?: boolean;
 }
 
 /**

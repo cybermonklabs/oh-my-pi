@@ -732,22 +732,22 @@ export function anthropicHostRunsTool(
 }
 
 /**
- * Whether the request `context` makes to `model` (its headers resolved) with the caller's `headers` declares a tool
- * for the host to run itself: the tools the request's own tool plan declares, which leaves out the inactive tools a
- * model without mid-conversation tool changes cannot declare.
+ * Whether a request's final body (after `onPayload`) declares a tool the provider runs itself, which no client that
+ * declines its call can stop: the gateway's own web search (`useUmansGatewayWebSearch`), a typed tool such as
+ * Anthropic's server `web_search_*` (a typed tool the client runs counts too, which only keeps `none`), or an MCP
+ * server the API connects to.
  */
-export function anthropicDeclaresHostRunTool(
-	model: Model<"anthropic-messages">,
-	context: Context,
-	headers?: Record<string, string>,
-): boolean {
-	const { tools } = planAnthropicToolControls(
-		context,
-		collectAnthropicControlRecords(context.messages).records,
-		anthropicKeepsToolDeclaration(model),
-		true,
+function declaresHostRunTool(params: MessageCreateParamsStreaming, useUmansGatewayWebSearch: boolean): boolean {
+	const body = params as MessageCreateParamsStreaming & { mcp_servers?: unknown };
+	if (Array.isArray(body.mcp_servers) && body.mcp_servers.length > 0) return true;
+	const tools: unknown = params.tools;
+	if (!Array.isArray(tools)) return false;
+	return tools.some(
+		tool =>
+			isRecord(tool) &&
+			((typeof tool.type === "string" && tool.type !== "custom") ||
+				(typeof tool.name === "string" && shouldUseUmansGatewayWebSearch(tool.name, useUmansGatewayWebSearch))),
 	);
-	return tools?.some(tool => anthropicHostRunsTool(model, tool.name, headers)) ?? false;
 }
 
 function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
@@ -2466,6 +2466,16 @@ const streamAnthropicOnce = (
 				if (nextParams.compaction) stripCompactionIncompatibleParams(nextParams);
 				// After `onPayload`, so a hook cannot restore a field Bedrock rejects.
 				if (!transport && model.compat.bedrockMessagesApi) fitBedrockAnthropicPayload(nextParams);
+				// A tool-free turn whose caller declines any tool call (`toolFreeTurn`) keeps `tool_choice: none` only
+				// while the request as sent, the hook's tools included, declares a tool the provider runs itself: else
+				// it sends none, the `tool_choice` the cached messages are keyed on.
+				if (
+					options?.toolFreeTurn &&
+					nextParams.tool_choice?.type === "none" &&
+					!declaresHostRunTool(nextParams, umansGatewayWebSearchHeader !== undefined)
+				) {
+					delete nextParams.tool_choice;
+				}
 				// Vertex rawPredict carries betas in the body. The binding token omp
 				// adds is decided here, from the final params after any hook; a token
 				// the hook itself put in `anthropic_beta` is left as it is.
