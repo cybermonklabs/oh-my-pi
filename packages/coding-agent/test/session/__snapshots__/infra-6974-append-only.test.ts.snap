@@ -2197,7 +2197,7 @@ exports[`compaction / claude-opus-5-5 1`] = `
     "messages": [
       "user",
     ],
-    "sha256": "e103205861a60daa777a58b6318faed4c5e56d4b582a20c9dbbb6825e81d5347",
+    "sha256": "dca3d67bc03541c05975e2089c179d3ec7d6329adea536bcff6a78e30585b26a",
     "systemBlocks": 1,
     "tools": [],
   },
@@ -2206,7 +2206,7 @@ exports[`compaction / claude-opus-5-5 1`] = `
     "messages": [
       "user",
     ],
-    "sha256": "5db709c36a9997c0f3f4dadf1605ede8efcf54dcb90635786f7e7fbd1e415650",
+    "sha256": "2e286ef693b824387b402d04d47eebeebac6ff3a712204f5a9744b8d2022aa41",
     "systemBlocks": 1,
     "tools": [],
   },
@@ -3760,7 +3760,7 @@ exports[`restart-tool-removed / claude-opus-5-5 1`] = `
     ],
   },
   {
-    "bytes": 15791,
+    "bytes": 16083,
     "messages": [
       "user",
       "assistant",
@@ -3770,11 +3770,12 @@ exports[`restart-tool-removed / claude-opus-5-5 1`] = `
       "assistant",
       "user",
     ],
-    "sha256": "ae18f89463212a0b5493bc3ef3680fc5cc540ba3c368c74813112cb84b6c24a2",
+    "sha256": "917ef97d51cd6efed51a084e7265eec761313c95fb6ff6db42965da4b0591a56",
     "systemBlocks": 2,
     "tools": [
       "read",
       "bash",
+      "lookup_record",
       "inspect_record",
     ],
   },
