@@ -29,7 +29,9 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	kPersistedSessionEntryId,
 	messageAfterLeftOutTurns,
+	type PersistedAssistantMessage,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
@@ -593,6 +595,10 @@ export function buildSessionContext(
 	const appendMessage = (entry: SessionEntry) => {
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
+			if (entry.message.role === "assistant") {
+				const assistant: PersistedAssistantMessage = entry.message;
+				assistant[kPersistedSessionEntryId] = entry.id;
+			}
 			// A failed turn automatic retry replaced carries `retryRecovery` and
 			// leaves model context (and manual Retry / resume durably records
 			// `RETRY_REPLACED_TURN_ENTRY_TYPE`); one a later turn continued from

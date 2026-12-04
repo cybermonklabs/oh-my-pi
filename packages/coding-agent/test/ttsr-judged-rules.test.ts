@@ -72,6 +72,7 @@ function setup(rules: Rule[], judge: Judge) {
 			warnings.push({ content, rules: ruleNames });
 		},
 		sessionGeneration: () => generation,
+		persistAppendedMessage: vi.fn(),
 	} satisfies TtsrCoordinatorHost;
 	return {
 		coordinator: new TtsrCoordinator(host, manager),

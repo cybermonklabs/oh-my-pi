@@ -70,6 +70,12 @@ export interface TtsrCoordinatorHost {
 	deliverRuleWarning(content: string, ruleNames: string[]): Promise<void>;
 	/** Changes when the session is replaced; verdicts from an older generation are dropped. */
 	sessionGeneration(): number;
+	/**
+	 * Stores a message appended to the agent's context without a `message_end`, in emission order. With `continuesTurn`
+	 * false it is stored without `startedTurn`: it follows a turn the live context dropped, so a rebuild does not count
+	 * it as a row that continues that turn.
+	 */
+	persistAppendedMessage(message: AgentMessage, continuesTurn: boolean): void;
 }
 
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
@@ -722,7 +728,8 @@ export class TtsrCoordinator {
 				}
 				this.#abortPending = false;
 				this.#perToolInjections.clear();
-				if (this.#manager?.getSettings().contextMode === "discard") {
+				const discarded = this.#manager?.getSettings().contextMode === "discard";
+				if (discarded) {
 					this.#host.agent.replaceMessages(this.#host.agent.state.messages.slice(0, targetAssistantIndex));
 				}
 				const injection = this.#getInjectionContent();
@@ -738,8 +745,12 @@ export class TtsrCoordinator {
 						timestamp: Date.now(),
 					};
 					this.#host.agent.appendMessage(injected);
-					this.#host.sessionManager.appendCustomMessage(injected);
-					this.#markInjected(details.rules);
+					// The session stores it as it stores every input a run takes, and records the injected rules then;
+					// in `keep` mode it continues the interrupted turn and is stored with `startedTurn`, while in
+					// `discard` mode no later live request holds that turn, so it is stored without `startedTurn` and
+					// a reopen drops the turn too.
+					this.#host.persistAppendedMessage(injected, !discarded);
+					this.#manager?.markInjectedByNames(details.rules);
 				}
 				this.#host.scheduleAgentContinue({
 					source: "ttsr-interrupt",

@@ -464,6 +464,8 @@ import {
 	type InterruptedThinkingDetails,
 	isEmptyErrorTurn,
 	isExcludedFromContext,
+	kPersistedSessionEntryId,
+	type PersistedAssistantMessage,
 	titleContextWordCount,
 	isUserAuthoredMessage,
 	isUserInterruptAbort,
@@ -1245,9 +1247,6 @@ interface PersistedMessageKeys {
 	newestBeforeCut: number;
 }
 
-const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
-type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
-
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
 
@@ -1774,7 +1773,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#postPromptTasks = new Set<Promise<unknown>>();
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
-	/** Records emitted via `#recordWithoutTurn` (not a run's input), so `#persistMessageEnd` does not mark `startedTurn`. */
+	/**
+	 * Records emitted via `#recordWithoutTurn` (not a run's input), and appended rows that do not continue the turn
+	 * before them (`#persistAppendedMessage`), so `#persistMessageEnd` does not mark `startedTurn`.
+	 */
 	readonly #withoutTurnRecords = new WeakSet<AgentMessage>();
 	#postPromptTasksAbortController = new AbortController();
 	/**
@@ -3828,6 +3830,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			ruleJudge: () => this.ruleJudge(),
 			deliverRuleWarning: (content, ruleNames) => this.#deliverRuleWarning(content, ruleNames),
 			sessionGeneration: () => this.#sessionGeneration,
+			persistAppendedMessage: (message, continuesTurn) => this.#persistAppendedMessage(message, continuesTurn),
 		};
 		this.#appendOnlyResponses = new AppendOnlyResponses(
 			this.sessionManager,
@@ -5527,12 +5530,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	};
 
+	/**
+	 * Stores a message that was appended to the agent's context without a `message_end` event, as the event would:
+	 * in emission order, through the one point that marks the messages a run takes as its input. With `continuesTurn`
+	 * false (a discard-mode rule injection, after a turn the live context dropped) it is stored without `startedTurn`,
+	 * so a rebuild does not count it as a row that continues that turn and drops the turn as the live context did.
+	 */
+	#persistAppendedMessage(message: AgentMessage, continuesTurn = true): void {
+		if (!continuesTurn) this.#withoutTurnRecords.add(message);
+		this.#queueMessageEndPersistence(message, this.#promptGeneration).catch(error => {
+			logger.warn("Persisting an appended message failed", { error: String(error) });
+		});
+	}
+
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
 		// One rule at one point: every custom message a run takes as its input (whether the run's start message
 		// or a delivered queued message) carries `startedTurn: true` synchronously for live checks and durably
 		// in `#persistMessageEnd`. Non-turn paths (`#recordWithoutTurn`, `IrcBridge.flushPending`, `excludeFromContext`)
-		// are excluded.
+		// and a row that does not continue the turn before it (`#persistAppendedMessage`) are excluded.
 		if (message.role === "custom" && !isExcludedFromContext(message) && !this.#withoutTurnRecords.has(message)) {
 			message.startedTurn = true;
 		}
