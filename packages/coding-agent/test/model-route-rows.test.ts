@@ -49,6 +49,7 @@ import {
 	seedRemoteCompaction,
 	seedTurns,
 	storedOnBranch,
+	terminalTurn,
 	turn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
@@ -359,22 +360,23 @@ describe("c-member-tests rows: a failed turn goes on on the next model of its ch
 		});
 	});
 
-	it("row (i): an error that starts no walk at sami's tip (a context overflow) ends the turn on the overflow after its request, with no cooldown and no request to the chain", async () => {
-		const { live, requests, replies } = rows.session({
+	it("row (i): an error that starts no walk at sami's tip (a context overflow) ends the turn after its one request to the session's model, the caller's result is the overflow, and nothing cools", async () => {
+		const { live, requests } = rows.session({
 			model: rows.sol,
 			chains: SOL_TO_OPUS,
 			answer: () => CONTEXT_OVERFLOW,
 		});
 
-		await turn(live, "Too long");
+		const result = await terminalTurn(live, "Too long");
 
-		expect(requests.length).toBeGreaterThan(0);
-		expect(new Set(routesOf(requests))).toEqual(new Set([SOL_ROUTE]));
+		// One request, to Sol: no same-route repeat and none to the chain.
+		expect(routesOf(requests)).toEqual([SOL_ROUTE]);
 		expect(requestText(requests[0])).toContain("Too long");
-		// The turn's last reply is the overflow: nothing answered after it.
-		expect(replies.length).toBeGreaterThan(0);
-		expect(replies.at(-1)?.stopReason).toBe("error");
-		expect(replies.at(-1)?.errorMessage).toContain("prompt is too long");
+		// What the caller reads is the overflow: the RPC prompt's result and the session's last reply.
+		expect(result.prompt.status).toBe("error");
+		expect(result.prompt.error?.message).toContain("prompt is too long");
+		expect(result.reply?.stopReason).toBe("error");
+		expect(result.reply?.errorMessage).toContain("prompt is too long");
 		expect(live.model?.id).toBe(rows.sol.id);
 		expect(rows.registry.isSelectorSuppressed(SOL_ROUTE)).toBe(false);
 		expect(rows.registry.isSelectorSuppressed(OPUS_ROUTE)).toBe(false);
