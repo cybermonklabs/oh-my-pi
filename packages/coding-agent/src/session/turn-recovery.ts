@@ -537,6 +537,15 @@ export interface TurnRecoveryOptions {
 	unexpectedStopJudgeTimeoutMs?: number;
 }
 
+/** Snapshot of active retry-fallback state for restoring after a withdrawn queued batch's model undo. */
+export interface RetryFallbackStateSnapshot {
+	activeRetryFallback: ActiveRetryFallbackState | undefined;
+	fallbackRoutedFor: string | undefined;
+	servingChange:
+		| { fromSelector: string; fromIdentity: string; reason: string | undefined; sessionId: string }
+		| undefined;
+}
+
 type PendingRetryError = {
 	entryId: string;
 	persistenceKey: string;
@@ -2616,6 +2625,22 @@ export class TurnRecovery {
 
 	#getRetryFallbackRevertPolicy(): RetryFallbackRevertPolicy {
 		return getRetryFallbackRevertPolicy(this.#host.settings);
+	}
+
+	/** Snapshot of active retry-fallback ownership so a withdrawn queued batch's model undo can restore it. */
+	snapshotRetryFallbackState(): RetryFallbackStateSnapshot {
+		return {
+			activeRetryFallback: this.#activeRetryFallback ? { ...this.#activeRetryFallback } : undefined,
+			fallbackRoutedFor: this.#fallbackRoutedFor,
+			servingChange: this.#servingChange ? { ...this.#servingChange } : undefined,
+		};
+	}
+
+	/** Restores retry-fallback ownership captured by {@link snapshotRetryFallbackState}. */
+	restoreRetryFallbackState(snapshot: RetryFallbackStateSnapshot): void {
+		this.#activeRetryFallback = snapshot.activeRetryFallback ? { ...snapshot.activeRetryFallback } : undefined;
+		this.#fallbackRoutedFor = snapshot.fallbackRoutedFor;
+		this.#servingChange = snapshot.servingChange ? { ...snapshot.servingChange } : undefined;
 	}
 
 	/**
