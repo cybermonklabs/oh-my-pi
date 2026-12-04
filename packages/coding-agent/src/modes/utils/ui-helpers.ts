@@ -1488,8 +1488,8 @@ export class UiHelpers {
 			deliveredByFlush.push(...queued);
 		};
 		let restored = false;
-		// Entries whose skill a branch dropped before any rollback: they go back to the editor, never to the
-		// compaction queue, so a rollback leaves them out.
+		// Branch-dropped entries that are headed to the editor, even if held until the first prompt settles.
+		// A rollback leaves them out, and a second drop does not return them again.
 		const returnedToEditor = new Set<CompactionQueuedMessage>();
 		// The first prompt of a normal flush is not awaited, so a branch can drop an entry delivered after it before
 		// the first prompt's own outcome is known. Such entries wait for that outcome and then go back to the editor
@@ -1504,27 +1504,24 @@ export class UiHelpers {
 		const giveBack = (message: CompactionQueuedMessage, handBack: () => boolean) => {
 			if (!handBack()) this.ctx.returnDroppedToEditor([message]);
 		};
+		const takeBranchDropped = (message: CompactionQueuedMessage, leftOut = false): boolean => {
+			if (returnedToEditor.has(message)) return false;
+			if (restored && !leftOut) {
+				// Only the restored queue can give this entry back now. If it is gone, another path owns it.
+				const queue = this.ctx.compactionQueuedMessages;
+				const at = queue.indexOf(message);
+				if (at === -1) return false;
+				// A new array: the restored queue can be the flush's own batch, which the flush still reads.
+				this.ctx.compactionQueuedMessages = queue.filter((_, index) => index !== at);
+				this.ctx.updatePendingMessagesDisplay();
+			}
+			returnedToEditor.add(message);
+			return true;
+		};
 		const onDropped = (message: CompactionQueuedMessage) => (handBack: () => boolean) => {
-			if (!restored) {
-				// A drop reported twice returns the entry once.
-				if (returnedToEditor.has(message)) return;
-				returnedToEditor.add(message);
-				if (firstPending) held.push(() => giveBack(message, handBack));
-				else giveBack(message, handBack);
-				return;
-			}
-			// After a rollback the restored queue owns the entry: it leaves the queue for the editor, in this same
-			// step. One no longer there was taken out, or sent, by another path, and is not handed back at all.
-			const queue = this.ctx.compactionQueuedMessages;
-			const at = queue.indexOf(message);
-			if (at === -1) return;
-			this.ctx.compactionQueuedMessages = queue.filter((_, index) => index !== at);
-			if (!handBack()) {
-				// The editor refused it: back where the rollback put it.
-				const current = this.ctx.compactionQueuedMessages;
-				this.ctx.compactionQueuedMessages = [...current.slice(0, at), message, ...current.slice(at)];
-			}
-			this.ctx.updatePendingMessagesDisplay();
+			if (!takeBranchDropped(message)) return;
+			if (firstPending) held.push(() => giveBack(message, handBack));
+			else giveBack(message, handBack);
 		};
 		const deliver = (message: CompactionQueuedMessage) =>
 			this.#deliverQueuedMessage(message, onDelivered, onDropped(message));
@@ -1633,11 +1630,8 @@ export class UiHelpers {
 				putFirstBack();
 				reportFailure(1, error);
 			};
-			// A skill prompt the session dropped before sending it (usage preflight, cost cap, an
-			// interrupt, a branch) resolves `false` even after admission, and the session hands no
-			// custom prompt back to the editor: the session does not own it after all, so a restore
-			// keeps it in the batch, or puts it back if one already left it out. A branch's drop
-			// before any restore has already returned it to the editor (`onFirstBranchDrop`).
+			// Other drops (such as usage preflight, cost cap or interrupt) keep the first prompt in the batch
+			// or put it back if a restore left it out. The branch callback handles its own drop first.
 			const onFirstDropped = () => {
 				firstAdmitted = undefined;
 				if (!firstLeftOut) return;
@@ -1654,12 +1648,12 @@ export class UiHelpers {
 			if (isKnownSkillCommand(this.ctx, first.text)) {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
 				if (built) {
-					// A branch dropped the skill before it reached the agent. Until a restore the flush owns it, and it
-					// goes back to the editor; after one the batch owns it, and `onFirstDropped` decides.
+					// Clear firstLeftOut so the false result cannot requeue a skill a branch has dropped.
 					const onFirstBranchDrop = () => {
-						if (!restored && !returnedToEditor.has(first)) {
-							firstAdmitted = undefined;
-							returnedToEditor.add(first);
+						const leftOut = firstLeftOut;
+						firstAdmitted = undefined;
+						firstLeftOut = false;
+						if (!firstTaken && takeBranchDropped(first, leftOut)) {
 							const { text, images } = first;
 							giveBack(first, () => this.ctx.restoreDroppedPrompt({ text, images }));
 						}

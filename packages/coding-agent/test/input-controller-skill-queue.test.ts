@@ -41,9 +41,35 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const DRAFT_TEXT = "A newer draft I want to keep";
+const DRAFT_LINK = "file:///tmp/draft-image.png";
+
 /** Waits for `pending` under a deadline, so a stuck path fails the row with what it waited for instead of hanging. */
 const wait = <T>(pending: Promise<T>, what: string) =>
 	withTimeout(pending, 10_000, new Error(`Timed out waiting for ${what}`));
+
+/** Put `text` over `images` in the editor, with `links` for their chips, as a draft typed there. */
+function setDraft(mode: InteractiveMode, text: string, images: ImageContent[], links: (string | undefined)[]) {
+	const editor = mode.editor;
+	editor.clearDraft();
+	editor.pendingImages = [...images];
+	editor.pendingImageLinks = [...links];
+	editor.imageLinks = editor.pendingImageLinks;
+	editor.setCollapsedText(text);
+}
+
+/** The text the editor shows for `draft` and its images, read through the editor itself, which it leaves empty. */
+function shownText(mode: InteractiveMode, draft: string, images: ImageContent[]): string {
+	setDraft(mode, draft, images, images.map(() => undefined));
+	const text = mode.editor.getExpandedText();
+	mode.editor.clearDraft();
+	return text;
+}
+
+/** Type a draft with `image`, whose chip opens {@link DRAFT_LINK}, as the user does while a prompt is in flight. */
+function typeDraft(mode: InteractiveMode, image: ImageContent): void {
+	setDraft(mode, `${DRAFT_TEXT} [Image #1]`, [image], [DRAFT_LINK]);
+}
 
 type StubEditor = {
 	setText: (text: string) => void;
@@ -909,7 +935,10 @@ describe("compaction skill re-invocation", () => {
 			title: "removes a skill returned to the editor after the compaction batch rolled back",
 			afterRollback: "empty",
 		},
-		{ title: "keeps a rolled-back skill queued when the editor already holds a draft", afterRollback: "draft" },
+		{
+			title: "returns a skill still in the restored queue ahead of the draft when a branch drops it",
+			afterRollback: "draft",
+		},
 		{ title: "does not return a rolled-back skill again after Alt+Up and Ctrl+Enter", afterRollback: "resend" },
 	])(
 		"$title",
@@ -988,7 +1017,7 @@ describe("compaction skill re-invocation", () => {
 				const text = "/skill:test-skill arg1 arg2";
 				const image: ImageContent = { type: "image", data: PIXEL_PNG, mimeType: "image/png" };
 				const first = { text: "/skill:test-skill first", mode: "followUp" } satisfies CompactionQueuedMessage;
-				const skillText = afterRollback === "resend" ? `${text} [Image #1]` : text;
+				const skillText = afterRollback === "empty" ? text : `${text} [Image #1]`;
 				const second = { text: skillText, mode: "followUp", images: [image] } satisfies CompactionQueuedMessage;
 				mode.compactionQueuedMessages = [first, second];
 				const oldId = manager.getSessionId();
@@ -1010,10 +1039,12 @@ describe("compaction skill re-invocation", () => {
 				pending.push(branched);
 				expect(await wait(branched, "the branch to install")).toMatchObject({ cancelled: false });
 				expect(manager.getSessionId()).not.toBe(oldId);
-				const newerDraft = afterRollback === "draft" ? "A newer draft I want to keep" : "";
+				const draftImage: ImageContent = { type: "image", data: PIXEL_PNG, mimeType: "image/png" };
+				let expectedDraft: string | undefined;
 				let resend: Promise<void> | undefined;
 				if (afterRollback === "draft") {
-					mode.editor.setDraft(newerDraft);
+					expectedDraft = shownText(mode, `${text} [Image #2]\n\n${DRAFT_TEXT} [Image #1]`, [draftImage, image]);
+					typeDraft(mode, draftImage);
 				} else if (afterRollback === "resend") {
 					expect(mock.calls).toEqual([]);
 					terminal.sendInput("\x1b[1;3A"); // Alt+Up
@@ -1055,10 +1086,12 @@ describe("compaction skill re-invocation", () => {
 					// The branch drops the late skill before it reaches the follow-up queue.
 					expect(enqueue.mock.calls.some(([message]) => message.role === "custom")).toBe(false);
 					if (afterRollback === "draft") {
-						// The editor holds a newer draft and refuses the handback, so the skill goes back in the batch.
-						expect(mode.editor.getExpandedText()).toBe(newerDraft);
-						expect(mode.editor.pendingImages).toEqual([]);
-						expect(mode.compactionQueuedMessages).toEqual([first, second]);
+						expect(mode.compactionQueuedMessages).toEqual([first]);
+						expect(mode.editor.getExpandedText()).toBe(expectedDraft);
+						expect(mode.editor.pendingImages).toHaveLength(2);
+						expect(mode.editor.pendingImages[0]).toBe(draftImage);
+						expect(mode.editor.pendingImages[1]).toBe(image);
+						expect(mode.editor.pendingImageLinks[0]).toBe(DRAFT_LINK);
 					} else {
 						expect(restore).toHaveBeenCalledTimes(1);
 						expect(mode.editor.getExpandedText()).toBe(skillText);
@@ -1207,24 +1240,6 @@ describe("compaction-queued input a branch drops", () => {
 		const queued = mode.compactionQueuedMessages.at(-1);
 		if (!queued) throw new Error("Expected the skill in the compaction queue");
 		return queued;
-	}
-
-	/** Put `text` over `images` in the editor, with `links` for their chips, as a draft typed there. */
-	function setDraft(mode: InteractiveMode, text: string, images: ImageContent[], links: (string | undefined)[]) {
-		const editor = mode.editor;
-		editor.clearDraft();
-		editor.pendingImages = [...images];
-		editor.pendingImageLinks = [...links];
-		editor.imageLinks = editor.pendingImageLinks;
-		editor.setCollapsedText(text);
-	}
-
-	/** The text the editor shows for `draft` and its images, read through the editor itself, which it leaves empty. */
-	function shownText(mode: InteractiveMode, draft: string, images: ImageContent[]): string {
-		setDraft(mode, draft, images, images.map(() => undefined));
-		const text = mode.editor.getExpandedText();
-		mode.editor.clearDraft();
-		return text;
 	}
 
 	/** The next custom prompt the session takes, once it took it (and its branch stamp), and what it answers. */
@@ -1415,13 +1430,16 @@ describe("compaction-queued input a branch drops", () => {
 		30_000,
 	);
 
-	it("keeps one copy of a first skill that a rollback put back when a branch drops it later", async () =>
+	it("returns the first skill to the editor when a branch drops it after a rollback left it out", async () =>
 		withBranch(async ({ mode, session, mock, hold, install, pending, releases }) => {
 			await hold();
 			const failLoad = Promise.withResolvers<void>();
 			releases.push(() => failLoad.resolve());
 			const later = failingSkill(mode, session, failLoad.promise);
-			const first = { text: "/skill:test-skill first", mode: "steer" } satisfies CompactionQueuedMessage;
+			const image = pngImage();
+			const draftImage = pngImage();
+			const expected = shownText(mode, `${skillInput} [Image #2]\n\n${DRAFT_TEXT} [Image #1]`, [draftImage, image]);
+			const first = queueSkill(mode, image);
 			mode.compactionQueuedMessages = [first, later];
 			const restore = vi.spyOn(mode, "restoreDroppedPrompt");
 			const showError = mode.showError.bind(mode);
@@ -1431,7 +1449,7 @@ describe("compaction-queued input a branch drops", () => {
 				rolledBack.resolve();
 			});
 			const claimed = watchClaim();
-			const firstSkill = nextCustomPrompt(session);
+			const firstSkill = nextCustomPrompt(session, true);
 			pending.push(new UiHelpers(mode).flushCompactionQueue({ willRetry: false }));
 			const { sent } = await wait(firstSkill, "the first skill to reach the session before the branch moves");
 			await wait(claimed, "the admitted first skill to wait at its claim");
@@ -1439,15 +1457,21 @@ describe("compaction-queued input a branch drops", () => {
 			await wait(rolledBack.promise, "the later skill's failure to roll the batch back");
 			// The session owns the admitted first skill: the rollback leaves it out of the batch.
 			expect(mode.compactionQueuedMessages).toEqual([later]);
+			typeDraft(mode, draftImage);
 			await install();
 			expect(await wait(sent, "the branch to drop the first skill")).toBe(false);
 			await wait(Promise.all(pending), "the compaction flush to settle");
 			await wait(session.waitForIdle(), "the branch and skill events to settle");
 
 			expect(mock.calls).toEqual([]);
-			expect(mode.compactionQueuedMessages).toEqual([first, later]);
-			expect(mode.editor.getExpandedText()).toBe("");
-			expect(restore).not.toHaveBeenCalled();
+			expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [] });
+			expect(mode.compactionQueuedMessages).toEqual([later]);
+			expect(mode.editor.getExpandedText()).toBe(expected);
+			expect(mode.editor.pendingImages).toHaveLength(2);
+			expect(mode.editor.pendingImages[0]).toBe(draftImage);
+			expect(mode.editor.pendingImages[1]).toBe(image);
+			expect(mode.editor.pendingImageLinks[0]).toBe(DRAFT_LINK);
+			expect(restore).toHaveBeenCalledTimes(1);
 		}), 30_000);
 
 	it("adds no copy of a rolled-back first skill that Alt+Up took when a branch drops it later", async () =>
@@ -1494,19 +1518,12 @@ describe("compaction-queued input a branch drops", () => {
 		}), 30_000);
 
 	const EDITOR_PROMPT = "Typed and sent from the editor";
-	const DRAFT_TEXT = "A newer draft I want to keep";
-	const DRAFT_LINK = "file:///tmp/draft-image.png";
 
 	/** Send {@link EDITOR_PROMPT} from the editor as Enter does, with `image` after its text when given. */
 	function sendFromEditor(mode: InteractiveMode, pending: Promise<unknown>[], image?: ImageContent): void {
 		mode.editor.setDraft(image ? `${EDITOR_PROMPT} [Image #1]` : EDITOR_PROMPT, image ? [image] : []);
 		mode.editor.submit();
 		pending.push(mode.waitForSubmissionDispatches());
-	}
-
-	/** Type a draft with `image`, whose chip opens {@link DRAFT_LINK}, as the user does while a prompt is in flight. */
-	function typeDraft(mode: InteractiveMode, image: ImageContent): void {
-		setDraft(mode, `${DRAFT_TEXT} [Image #1]`, [image], [DRAFT_LINK]);
 	}
 
 	/** Holds the next turn setup at its first step until `release`; resolves once it is held there. */
