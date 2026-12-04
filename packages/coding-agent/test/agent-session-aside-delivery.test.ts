@@ -1344,6 +1344,61 @@ describe("AgentSession aside delivery", () => {
 		}
 	});
 
+	it("rejects a queued custom aside with throwOnDrop when newSession replaces its transcript", async () => {
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		const modelRegistry = new ModelRegistry(authStorage);
+		const mock = createMockModel({ provider: "openai", id: "gpt-test" });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+		settings.setModelRole("default", `${mock.model.provider}/${mock.model.id}`);
+		session = new AgentSession({ agent, sessionManager, settings, modelRegistry, toolRegistry: new Map() });
+		await session.prompt("original session");
+		await session.waitForIdle();
+		await sessionManager.ensureOnDisk();
+		const originalFile = sessionManager.getSessionFile();
+		if (!originalFile) throw new Error("Expected original session file");
+
+		const marker = "DROPPED_CUSTOM_ASIDE";
+		const normalizeStarted = Promise.withResolvers<void>();
+		const releaseNormalize = Promise.withResolvers<void>();
+		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			normalizeStarted.resolve();
+			await releaseNormalize.promise;
+			return images;
+		});
+		try {
+			const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
+			const aside = session.promptCustomMessage(
+				{
+					customType: "ext-aside",
+					content: [{ type: "text", text: marker }, image],
+					display: true,
+					attribution: "agent",
+				},
+				{ streamingBehavior: "aside", queueOnly: true, throwOnDrop: true },
+			);
+			try {
+				await normalizeStarted.promise;
+				expect(await session.newSession()).toBe(true);
+			} finally {
+				releaseNormalize.resolve();
+			}
+
+			await expect(aside).rejects.toBeInstanceOf(PromptDroppedError);
+			await session.waitForIdle();
+			expect(await Bun.file(originalFile).text()).not.toContain(marker);
+			expect(JSON.stringify(sessionManager.getEntries())).not.toContain(marker);
+			expect(JSON.stringify(session.agent.state.messages)).not.toContain(marker);
+		} finally {
+			normalizeSpy.mockRestore();
+		}
+	});
+
 	it("does not wake a stranded aside into an agent disconnected by an in-flight newSession()", async () => {
 		// Regression: #disconnectFromAgent() runs at the very top of newSession(), well before
 		// #sessionGeneration bumps (which happens only after agent.reset() and
