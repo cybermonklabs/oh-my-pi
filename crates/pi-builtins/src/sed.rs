@@ -12766,6 +12766,72 @@ mod tests {
 		assert_eq!((status, shown(&out)), (0, shown(expected)), "{}", capture.err());
 	}
 
+	/// A BRE that retains a bare `[` right after a byte outside ASCII in one of
+	/// its bracket expressions has every bracket expression written with its
+	/// bare `[` kept, as before, so sed refuses it (exit 1, "unclosed character
+	/// class") instead of closing a wrong nested class: `[é[[a]]` and
+	/// `[é[\t][b[]]`, as a substitution's regex and as an address. Where no
+	/// `[` is retained, a `[` after an ASCII byte is still escaped as `\[`, so
+	/// `[x[[a]]`, `[x[\t][b[]]` and `[a[\]]` keep GNU sed 4.9's answers.
+	/// Failure mode: escaping the other `[` while leaving the retained `[`
+	/// bare turned `[é[[a]]` into `[é[\[a]]`, so `s/[é[[a]]/X/` rewrote `é` to
+	/// `X` and `é]` to `X]`, where GNU sed leaves `é` and rewrites `é]` to `X`.
+	#[test]
+	fn a_retained_open_bracket_leaves_every_open_bracket_of_its_bre_bare() {
+		let run = |args: &[&str], stdin: &str| {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+				if let Ok(value) = std::env::var(var) {
+					host.set_test_var(var, &value);
+				}
+			}
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			(status, capture.out(), capture.err())
+		};
+		let refused: [(&[&str], &str); 6] = [
+			(&["s/[é[[a]]/X/"], "é\n"),
+			(&["s/[é[[a]]/X/"], "é]\n"),
+			(&[r"s/[é[\t][b[]]/X/"], "é\n"),
+			(&[r"s/[é[\t][b[]]/X/"], "é]\n"),
+			(&[r"s/[é[\t][b[]]/X/"], "[]\n"),
+			(&["-n", "/[é[[a]]/p"], "é\n"),
+		];
+		for (args, stdin) in refused {
+			let (status, out, err) = run(args, stdin);
+			assert_eq!(
+				(status, out.as_str()),
+				(1, ""),
+				"LC_ALL=C.UTF-8 sed {args:?} on {stdin:?}: {err:?}"
+			);
+			assert!(
+				err.contains("unclosed character class"),
+				"LC_ALL=C.UTF-8 sed {args:?}: expected unclosed character class, got {err:?}"
+			);
+		}
+		// GNU sed 4.9's status and stdout, with nothing on stderr.
+		let controls: [(&[&str], &str, &str); 10] = [
+			(&["s/[x[[a]]/X/"], "a]\n", "X\n"),
+			(&["s/[x[[a]]/X/"], "é\n", "é\n"),
+			(&[r"s/[x[\t][b[]]/X/"], "[]\n", "[]\n"),
+			(&[r"s/[x[\t][b[]]/X/"], "x\n", "x\n"),
+			(&[r"s/[a[\]]/X/"], "a]\n", "X\n"),
+			(&[r"s/[a[\]]/X/"], "a\n", "a\n"),
+			(&[r"s/[a[\]]/X/"], "\\[]\n", "\\X\n"),
+			(&["-n", "/[x[[a]]/p"], "a]\n", "a]\n"),
+			(&["-n", "/[x[[a]]/p"], "é\n", ""),
+			(&["-n", "/[x[[a]]/p"], "[]\n", "[]\n"),
+		];
+		for (args, stdin, expected) in controls {
+			let (status, out, err) = run(args, stdin);
+			assert_eq!(
+				(status, out.as_str(), err.as_str()),
+				(0, expected, ""),
+				"LC_ALL=C.UTF-8 sed {args:?} on {stdin:?}"
+			);
+		}
+	}
+
 	/// GNU sed 4.9's answers, the same in the C and C.UTF-8 locales. Under `M`
 	/// a negated bracket expression holds no newline, and -z searches an `M`
 	/// regex in each NUL-ended record on its own: no match holds a NUL, `^`

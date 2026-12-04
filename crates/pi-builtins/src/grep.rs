@@ -843,10 +843,11 @@ fn utf8_alpha_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
 
 /// Whether a translated pattern holds a `\1`-`\9` back-reference that
 /// [`Backrefs`] runs. A translation writes each `\` of a bracket expression
-/// as `\\` unless [`bre::ere_to_rust`] keeps a retained `[` with a `\`
-/// verbatim; either way a bracket expression whose end the `regex` crate
-/// reads otherwise ([`bracket_end`]) holds none, so the pattern is read as
-/// before: a BRE as its own text, and an ERE refused.
+/// as `\\` unless [`bre::ere_to_rust`] copies every bracket expression of an
+/// ERE that keeps a retained `[` as written; either way a bracket expression
+/// whose end the `regex` crate reads otherwise ([`bracket_end`]) holds none,
+/// so the pattern is read as before: a BRE as its own text, and an ERE
+/// refused.
 fn has_backreference(pattern: &str) -> bool {
 	let bytes = pattern.as_bytes();
 	let (mut at, mut found) = (0, false);
@@ -874,8 +875,9 @@ fn has_backreference(pattern: &str) -> bool {
 /// `None` where the `regex` crate reads its end otherwise: it holds another
 /// `[`, which the translation copies and the `regex` crate opens as a nested
 /// set: a collating symbol or an equivalence class (`[[.a.]]`, `[[=a=]]`), or a
-/// `[` right after a byte outside ASCII; the translation writes any other `[`
-/// in it as `\[`. Where no `]` closes it, the `[` is read alone.
+/// `[` right after a byte outside ASCII, for which the translation keeps every
+/// bare `[` of the pattern as it is; elsewhere it writes any other `[` in it
+/// as `\[`. Where no `]` closes it, the `[` is read alone.
 fn bracket_end(pattern: &[u8], open: usize) -> Option<usize> {
 	let mut at = open + 1;
 	if pattern.get(at) == Some(&b'^') {
@@ -1438,8 +1440,9 @@ fn perl_bytes(pattern: &[u8]) -> String {
 /// is also a `\` in a Perl pattern's bracket expression where the locale has
 /// letters, which the engine is given as written and reads as an escape, as
 /// it reads one outside: `[\W]` as `\W`. An ERE's bracket is written with its
-/// `\` as a member ([`bre::ere_to_rust`]), as GNU grep reads it, unless a
-/// retained `[` with a `\` keeps it verbatim for the engine to refuse. In a
+/// `\` as a member ([`bre::ere_to_rust`]), as GNU grep reads it, unless the
+/// ERE keeps a retained `[`: then every bracket expression of it is kept as
+/// written for the engine to refuse. In a
 /// BRE or an ERE where the locale has letters it is also `\b`, `\B`, `\<` or
 /// `\>` in a pattern that holds a byte outside ASCII: the engine's word edges
 /// are ASCII's, where GNU grep takes the locale's letters for word characters,
@@ -6873,22 +6876,36 @@ mod tests {
 		assert!(wrong.is_empty(), "{} of {} runs:\n{}", wrong.len(), 2 * rows.len() + c_only.len(), wrong.join("\n"));
 	}
 
-	/// An ERE bracket expression that retains a bare `[` right after a byte
-	/// outside ASCII and also holds a `\` is copied verbatim rather than
-	/// doubling its `\`, so the engine refuses it (exit 2) as before instead
-	/// of closing a wrong nested class with exit 0. A `[` after an ASCII byte
-	/// is still escaped as `\[`, so `[a[\]]` still gets GNU grep 3.11's
-	/// answers. Failure mode: doubling `\` while leaving `[` bare turned
-	/// `[é[\]]` into `[é[\\]]`, which exited 0 and counted `1` on `é`.
+	/// A pattern that retains a bare `[` right after a byte outside ASCII in
+	/// one of its bracket expressions has every bracket expression written as
+	/// before, with no `[` escaped: as typed in an ERE, and with each `\`
+	/// doubled in a BRE. The engine then refuses the ERE (exit 2), and the BRE
+	/// is searched as its own text (exit 1, no match), as before, instead of
+	/// closing a wrong nested class with exit 0: where that bracket expression
+	/// holds a `\` (`[é[\]]`) or another `[` (`[é[[a]]`, `[é[[]]`), or another
+	/// bracket expression of the pattern holds a `[` (`[é[\t][b[]]`). Where no
+	/// `[` is retained, a `[` after an ASCII byte is still escaped as `\[`, so
+	/// `[a[\]]`, `[x[[a]]` and `[x[\t][b[]]` keep GNU grep 3.11's answers in
+	/// an ERE and in a BRE. Failure mode: escaping the other `[` or doubling
+	/// `\` while leaving the retained `[` bare turned `[é[[a]]` into
+	/// `[é[\[a]]` and `[é[\t][b[]]` into `[é[\t][b\[]]` in an ERE (and
+	/// `[é[\\t][b\[]]` in a BRE), each of which counted `1` on `é` with exit 0
+	/// where GNU grep counts 0.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
-	async fn a_retained_open_bracket_with_a_backslash_in_an_ere_is_refused() {
+	async fn a_retained_open_bracket_leaves_every_open_bracket_of_its_pattern_bare() {
 		let refused: &[(&str, &[u8], &[u8])] = &[
 			("C.UTF-8", "[é[\\]]".as_bytes(), "é\n".as_bytes()),
 			("C.UTF-8", "[é[\\]]".as_bytes(), "é]\n".as_bytes()),
 			("C.UTF-8", "[^é[\\]]".as_bytes(), b"x\n"),
 			("C.UTF-8", "[é[\\]x]".as_bytes(), "é\n".as_bytes()),
 			("ja_JP.SJIS", b"[\x81\x5b\\]]", b"\\\n"),
+			("C.UTF-8", "[é[[a]]".as_bytes(), "é\n".as_bytes()),
+			("C.UTF-8", "[é[[a]]".as_bytes(), "é]\n".as_bytes()),
+			("C.UTF-8", "[é[\\t][b[]]".as_bytes(), "é\n".as_bytes()),
+			("C.UTF-8", "[é[\\t][b[]]".as_bytes(), "é]\n".as_bytes()),
+			("C.UTF-8", "[é[[]]".as_bytes(), "é\n".as_bytes()),
+			("ja_JP.SJIS", b"[\x81\x5b[a]]", b"\x81\x5bb]\n"),
 		];
 		for &(locale, pattern, line) in refused {
 			let (code, out, err) = run_bytes(&[b"-cE", pattern], line, locale).await;
@@ -6912,14 +6929,49 @@ mod tests {
 		assert_eq!((code, out.as_slice()), (2, &b""[..]), "backref guard: err={err:?}");
 		assert!(!err.is_empty(), "backref guard: expected diagnostic on stderr");
 
-		// Control: `[` after an ASCII byte is escaped as `\[`, keeping GNU's
-		// answers.
-		for &(line, expected) in &[(b"a]\n".as_slice(), (0, b"1\n".as_slice())), (b"a\n", (1, b"0\n"))] {
-			let (code, out, err) = run_bytes(&[b"-cE", br"[a[\]]"], line, "C.UTF-8").await;
+		// A BRE: searched as its own text, so no line matches, as GNU grep
+		// counts these lines.
+		let unmatched: &[(&str, &str)] = &[
+			("[é[[a]]", "é\n"),
+			("[é[[a]]", "éb]\n"),
+			("[é[\\t][b[]]", "é\n"),
+			("[é[\\t][b[]]", "é]\n"),
+			("[é[\\t][b[]]", "[]\n"),
+		];
+		for &(pattern, line) in unmatched {
+			let (code, out, err) =
+				run_bytes(&[b"-c", pattern.as_bytes()], line.as_bytes(), "C.UTF-8").await;
+			assert_eq!(
+				(code, out.as_slice(), err.as_str()),
+				(1, &b"0\n"[..], ""),
+				"LC_ALL=C.UTF-8 grep -c '{pattern}' on {line:?}"
+			);
+		}
+
+		// Controls: where no `[` is retained, a `[` after an ASCII byte is
+		// escaped as `\[`, keeping GNU's answers in an ERE and in a BRE.
+		let controls: &[(&[u8], &[u8], &[u8], (i32, &[u8]))] = &[
+			(b"-cE", br"[a[\]]", b"a]\n", (0, b"1\n")),
+			(b"-cE", br"[a[\]]", b"a\n", (1, b"0\n")),
+			(b"-cE", b"[x[[a]]", b"a]\n", (0, b"1\n")),
+			(b"-cE", b"[x[[a]]", b"x\n", (1, b"0\n")),
+			(b"-cE", br"[x[\t][b[]]", b"\\[]\n", (0, b"1\n")),
+			(b"-cE", br"[x[\t][b[]]", b"x\n", (1, b"0\n")),
+			(b"-c", br"[a[\]]", b"a]\n", (0, b"1\n")),
+			(b"-c", br"[a[\]]", b"a\n", (1, b"0\n")),
+			(b"-c", b"[x[[a]]", b"a]\n", (0, b"1\n")),
+			(b"-c", b"[x[[a]]", b"x\n", (1, b"0\n")),
+			(b"-c", br"[x[\t][b[]]", b"\\[]\n", (0, b"1\n")),
+			(b"-c", br"[x[\t][b[]]", b"x\n", (1, b"0\n")),
+		];
+		for &(flag, pattern, line, expected) in controls {
+			let (code, out, err) = run_bytes(&[flag, pattern], line, "C.UTF-8").await;
 			assert_eq!(
 				(code, out.as_slice()),
 				expected,
-				"control grep -cE '[a[\\]]' on {}: err={err:?}",
+				"control grep {} '{}' on {}: err={err:?}",
+				flag.escape_ascii(),
+				pattern.escape_ascii(),
 				line.escape_ascii()
 			);
 		}
