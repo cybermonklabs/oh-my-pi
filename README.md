@@ -276,3 +276,12 @@ cybermonklabs/legion:
   Pushed with the implement App: agent-secrets GITHUB_WRITE --target cybermonklabs/legion -- sh -c 'git -c credential.helper=
   -c credential.helper="!f() { echo username=x-access-token; echo password=$GITHUB_WRITE; }; f" push ...' (the placeholder
   goes as git's password; the reviewer App has no workflows permission, so main's workflow changes need this).
+
+## #6963 to the merge (18:50Z)
+- #6963 linux-2309/fallback: 3482048d58 (comments re-cited at 164134), then caa2282a52 (Sol's fix round: refusal recorded
+  against the refused reply's provider/model; omp row expects ["weak-model"]; PRE_ROUTER_PIN gone; kubernetes.md).
+- Recorded at caa2282a: c-legion-tests (Jobs kb762, ctl 8pzh6), c-member-tests (344abdff Jobs 6dqkc, vsl9m, dgsh9, rxk5g,
+  qpmg7), c-gate (again). c-replay: subagent CReplay164134 rebuilding the gate harness under creplay/.
+- Posts: 5a4d5731 (step 1), 1860d969 (step 2), a221c1b9 (fix round, under 998d67da).
+- Next: c-replay result; Sol's verdict on caa2282a -> review via own gh App; enqueue (expectedHeadOid) + INFRA-6469 jump ask
+  with merge-tree Job (jobrunner/mergetree-6963.sh, run at main's tip).

@@ -1,0 +1,4 @@
+Member head e015127a, release commit 344abdff:
+- Rows (job 6dqkc): 191 pass, 0 fail, 0 skip, across the 30 row files.
+- List: vsl9m 1325 pass, 0 fail, 6 skip; dgsh9 1180 pass, 0 fail, 0 skip; rxk5g 767 pass, 0 fail, 13 skip; qpmg7 1347 pass, 0 fail, 298 skip, and check:types: no type errors in 5,608 files. In all 4619 pass, 0 fail; the 317 skips are tests the files themselves mark skip (skipIf on a missing host tool or key), none a row.
+- Full results, with the Jobs: dispatch://LINUX-2309/comment/1860d969-6a8f-4d41-aaac-aebc12ab1c98; the sami-base control and the H1 runs: dispatch://LINUX-2309/comment/794fa219-0c86-44a5-9458-5075416930d2.

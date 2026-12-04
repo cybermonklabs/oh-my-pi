@@ -1,0 +1,3 @@
+At main 29e7d6fb with the head's test files (job 8pzh6):
+- pi-shared 17 pass, 4 fail; pi-legion 266 pass, 28 fail; pi-envoy envoy.test.ts 101 pass, 13 fail; card-wake.test.ts 79 pass (its change is comments only); tsc exit 2 in pi-legion.
+- Go: supervise 4 of 7 fail: TestAPluginTurnRefusedForCyberPolicyFailsNothingAndTheQueuedTaskGoes, TestALateCyberPolicyReportLeavesTheLadderOfTheRacingPromptAsItIs, TestOneClassificationNamesAProviderErrorAndDecidesItsFailure, TestACyberPolicyRefusalIsSentAgainOnTheLadderWhateverItsStatus; api 1 of 1 fails: TestAnUnpromptedTurnsCyberPolicyCodeFailsNothingWhateverItsStatus.
