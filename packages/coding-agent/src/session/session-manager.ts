@@ -29,6 +29,7 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
+import { carryRetainPosition } from "../hindsight/retain-entry";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
@@ -4136,6 +4137,7 @@ export class SessionManager {
 
 	/**
 	 * Create a new session file containing only the path from root to `leafId`.
+	 * The retain position of each Hindsight scope is carried after the path, as the labels are.
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new artifact manager waits for it before allocating ids or resolving
 	 * `artifact://`, so kept references stay valid and new ids cannot collide.
@@ -4143,6 +4145,7 @@ export class SessionManager {
 	 */
 	createBranchedSession(leafId: string, options?: { copyArtifacts?: boolean }): string | undefined {
 		const sourceSessionFile = this.#sessionFile;
+		const sourceEntries = this.getEntries();
 		const branchPath = this.getBranch(leafId);
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
@@ -4209,6 +4212,7 @@ export class SessionManager {
 			this.#sessionFile = undefined;
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = false;
+			carryRetainPosition(this, sourceEntries);
 			return undefined;
 		}
 
@@ -4221,6 +4225,7 @@ export class SessionManager {
 		}
 		this.#expectedDiskSize = null;
 		this.#rewriteSynchronously();
+		carryRetainPosition(this, sourceEntries);
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
 		return newSessionFile;
 	}
