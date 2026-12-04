@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the embedded shell's `timeout` and `nohup` printing the shell's own error on Unix for an external program they cannot run, such as `bash: line 1: nosuch: command not found`, with status 126 for a script whose `#!` interpreter is missing. On Unix they now print GNU's `timeout: failed to run command 'NAME': ERROR` and `nohup: failed to run command 'NAME': ERROR` (`nohup` quoting the name as a shell word, as GNU's does), with status 127 when nothing is found and 126 otherwise; `set -x` no longer traces an external program they run a second time. On Unix `env` now also reports a program that fails only when it starts, such as a script whose `#!` interpreter path is too long, as `env: 'NAME': ERROR` instead of the shell's error ([#21429](https://github.com/can1357/oh-my-pi/pull/21429) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `env`, `xargs` and the other utilities that run a command searching `PATH` unlike `execvp`: on Linux they now go on past a script whose `#!` interpreter path runs through a file, and a search that ends at a `PATH` entry that is a file, or that meets a symlink loop, now fails with `Not a directory` or the loop's error (126 for `env`) instead of 127 or running the shell's own `sh` ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
