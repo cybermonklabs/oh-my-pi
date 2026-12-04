@@ -2948,6 +2948,90 @@ it("O10: a hidden message keeps its role when another hidden message starts the 
 	expectNoticeKeepsRole(requests);
 }, 60_000);
 
+// The user stops the first turn after its reply wrote text. A resumed process's rebuild leaves that reply out of the
+// conversation, but the reply was not empty: neither a resumed main turn nor a resumed side request (whose trailing
+// messages are all per-call, so the partial reply is not restored) may stand a turn in its place that says the turn
+// wrote nothing.
+it("O10: a reply that wrote text before the user stopped it is not described as empty after a resume", async () => {
+	using dir = TempDir.createSync("@pi-prefix-causes-partial-reply-resume-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	const streamed = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const { requests, restore } = mockGatewayFetch(turn =>
+		turn === 1
+			? heldAfterBlock(answer(turn, { cacheWriteTokens: 100 }), () => released.promise)
+			: answer(turn, { cacheWriteTokens: 100 }),
+	);
+	const authStorage = createInMemoryAuthStorage();
+	let noticed = false;
+	const noticesOnce: ExtensionFactory = pi => {
+		pi.on("before_agent_start", () => {
+			if (noticed) return undefined;
+			noticed = true;
+			return {
+				message: { customType: "workspace-notice", content: HIDDEN_NOTICE, display: false, attribution: "agent" },
+			};
+		});
+	};
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		const openProcess = async (sessionManager: SessionManager, steps: (session: AgentSession) => Promise<void>) => {
+			const { session } = await createAgentSession({
+				...gatewaySessionOptions(dir),
+				sessionManager,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({ "providers.cacheRetention": "long", "retry.enabled": false }),
+				model,
+				toolNames: ["read"],
+				contextFiles: [],
+				skills: [],
+				extensions: [noticesOnce],
+			});
+			try {
+				await steps(session);
+			} finally {
+				await session.dispose();
+			}
+		};
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		await openProcess(manager, async session => {
+			session.subscribe(event => {
+				if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+					streamed.resolve();
+				}
+			});
+			const run = session.prompt("task");
+			await streamed.promise;
+			await session.abort();
+			released.resolve();
+			await run;
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				stopReason: "aborted",
+				content: [{ type: "text", text: "seen 1" }],
+			});
+		});
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session to resume");
+		await openProcess(await SessionManager.open(sessionFile), async session => {
+			// A resumed side request with only per-call messages after the tail does not restore the left-out reply;
+			// it must still never tell the model that the partial reply produced no output.
+			await session.runEphemeralTurn({ promptText: "What happened before the restart?" });
+			await session.prompt("task after the restart");
+		});
+	} finally {
+		restore();
+		authStorage.close();
+	}
+
+	expect(requests).toHaveLength(3);
+	const [, resumedSide, resumedMain] = requests;
+	expect(textOf(resumedSide?.messages)).not.toContain("No reply recorded");
+	expect(textOf(resumedMain?.messages)).not.toContain("No reply recorded");
+}, 60_000);
+
 /** A model without per-message effort controls, where a changed thinking level changes top-level `output_config.effort`. */
 const MODEL_WITHOUT_PER_MESSAGE_EFFORT = "claude-opus-4-8";
 
