@@ -36,6 +36,12 @@
 //! `entr -r`) runs under a label of its own below the call's, so each signal
 //! reaches that command's tree alone, as one to its process group would;
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
+//!
+//! A program the lookup found whose `exec` still fails (a `#!` interpreter
+//! past `NAME_MAX`, a file busy being written) is the shell's diagnostic,
+//! unless the command asked to hear of it
+//! ([`ShellCommand::refusal_as_error`]: `env`): then the shell prints nothing
+//! and the utility gets the error, which it reports in its own words.
 
 use std::{
 	ffi::OsStr,
@@ -253,8 +259,16 @@ impl Extra {
 	}
 
 	/// `run` ended with `status`; `false` when it is not one of this call's
-	/// commands.
-	pub(super) fn on_done(&mut self, run: RunId, status: i32, signal: Option<i32>) -> bool {
+	/// commands. `refusal` is the error of its program's `exec` that failed,
+	/// for a command that asked to hear of it
+	/// ([`ShellCommand::refusal_as_error`]).
+	pub(super) fn on_done(
+		&mut self,
+		run: RunId,
+		status: i32,
+		signal: Option<i32>,
+		refusal: Option<i32>,
+	) -> bool {
 		let Some(at) = self.runs.iter().position(|r| r.id == run) else {
 			return false;
 		};
@@ -269,8 +283,9 @@ impl Extra {
 			},
 			None => CommandStatus::Exited(code),
 		};
+		let outcome = refusal.map_or(Ok(outcome), |errno| Err(io::Error::from_raw_os_error(errno)));
 		// The utility may have stopped waiting (cancelled).
-		let _ = reply.send(Ok(outcome));
+		let _ = reply.send(outcome);
 		true
 	}
 
@@ -417,6 +432,8 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	script.unexport_env = unexport_env;
 	script.source_snapshot = command.take_source_snapshot();
 	script.args = Some(args);
+	// Only the generated `exec` of a program: a builtin's failure is its own.
+	script.refusal_to_host = matches!(program, Program::Path(_)) && command.refusal_is_error();
 	// The working directory is logical, as after `cd`: `-execdir` hands over
 	// `<root>/./sub`, and the command's `$PWD` is `<root>/sub`.
 	script.cwd = command
@@ -585,7 +602,9 @@ impl Lookup {
 				None => Err(io::ErrorKind::NotFound.into()),
 			};
 		}
-		let builtin = self.builtin(name);
+		let args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
+		let defers = super::defers_to_path(args[0].as_bstr(), &args);
+		let builtin = (!defers).then(|| self.builtin(name)).flatten();
 		// What pi adds to the shell's builtins has no program of its name to
 		// match, so `PATH` never refuses it: it runs in-process.
 		if builtin == Some(Builtin::Added) {
