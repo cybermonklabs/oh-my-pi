@@ -1803,12 +1803,24 @@ export class SessionTools {
 	 */
 	#restoredTranscript: RestoredTranscript | undefined;
 	/**
-	 * The last primary model call, until its reply ends: its digests, the active tools when it captured them, the
-	 * model it went to, and whether its transport put the request on the wire ({@link markPrimaryCallDispatched}).
+	 * The last primary model call, until its reply ends: its system prompt, its digests, the active tools when it
+	 * captured them, the model it went to, and whether its transport put the request on the wire
+	 * ({@link markPrimaryCallDispatched}).
 	 */
 	#capturedCall:
-		| { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined; dispatched: boolean }
+		| {
+				prompt: string[];
+				digests: ModelCallDigests;
+				activeTools: AgentTool[];
+				model: Model | undefined;
+				dispatched: boolean;
+		  }
 		| undefined;
+	/**
+	 * The system prompt the conversation's last primary request that got a reply with provider output sent, until the
+	 * transcript is replaced ({@link clearLastPrimaryPrompt}); {@link sideRequestSystemPrompt} reads it.
+	 */
+	#lastPrimaryPrompt: string[] | undefined;
 	/** Digests of the call each primary reply (with output, or stopped after dispatch) was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
@@ -2291,18 +2303,31 @@ export class SessionTools {
 
 	/**
 	 * The system prompt a side request (`/btw`, handoff, remote compaction) sends so it reads the cached prefix of the
-	 * main loop's requests: the agent's current prompt, or, when an idle base rebuild replaced the last run's
-	 * `before_agent_start` override with a base that has the same bytes the override was built from, that override.
+	 * main loop's requests: the agent's current prompt, or the last run's `before_agent_start` override when the
+	 * conversation's last primary request that got a reply with provider output sent that override and an idle base
+	 * rebuild has since replaced it with a base that has the same bytes the override was built from.
 	 */
 	sideRequestSystemPrompt(): string[] {
 		const current = this.#host.agent.state.systemPrompt;
 		const last = this.#lastTurnSystemPromptOverride;
-		if (last && current === this.#baseSystemPrompt && sameItems(last.base, current)) {
+		if (
+			last &&
+			last.prompt === this.#lastPrimaryPrompt &&
+			current === this.#baseSystemPrompt &&
+			sameItems(last.base, current)
+		) {
 			return last.prompt;
 		}
 		return current;
 	}
 
+	/**
+	 * Forgets the prompt of the last primary request when the transcript is replaced (`/new`, a session switch, tree
+	 * navigation, context reset): an override another conversation's run sent is not the prompt of this one.
+	 */
+	clearLastPrimaryPrompt(): void {
+		this.#lastPrimaryPrompt = undefined;
+	}
 	/** Drops the active per-turn override and ends the turn's preparation; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
@@ -3797,6 +3822,7 @@ export class SessionTools {
 		const promptDigest = systemPromptDigest(this.baseOfSystemPrompt(prompt));
 		const toolsDigest = this.#host.toolDefinitionsDigest();
 		this.#capturedCall = {
+			prompt,
 			digests: { prompt: promptDigest, tools: toolsDigest },
 			activeTools: this.#host.agent.state.tools,
 			model: this.#host.model(),
@@ -3869,6 +3895,7 @@ export class SessionTools {
 		const hasOutput = reply.content.some(block => block.type !== "text" || block.text.length > 0);
 		if (hasOutput || (call.dispatched && reply.stopReason !== "error")) {
 			this.#replyCalls.set(reply, call.digests);
+			if (hasOutput) this.#lastPrimaryPrompt = call.prompt;
 		}
 	}
 

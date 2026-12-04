@@ -10442,8 +10442,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.clearDeferredToolDirectives();
 		this.#toolChoiceQueue.clear();
 		this.#tools.clearAcpPermissionDecisions();
+		// A side request reads the last main request's prompt only within the conversation that sent it.
+		this.#tools.clearLastPrimaryPrompt();
 		// A `/new`, session switch, or tree navigation reuses tool-call ids, so a
-		// still-cached background-task snapshot from the old conversation must not
 		// survive to be replayed by a focus rebuild in the reset session (#10447).
 		this.#activeToolExecutionUpdates.clear();
 		this.#toolCallRuns.clear();
