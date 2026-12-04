@@ -170,6 +170,15 @@ export function serviceTierForModel(
 	return resolveModelServiceTier(tiers, model);
 }
 
+/** Snapshot of the active thinking configuration for rolling back a withdrawn queued batch. */
+export interface ThinkingStateSnapshot {
+	thinkingLevel: ThinkingLevel | undefined;
+	autoThinking: boolean;
+	autoResolvedLevel: Effort | undefined;
+	autoBaseLevel: Effort | undefined;
+	autoBaseLevelReleased: boolean;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface ModelControlsHost {
 	agent: Agent;
@@ -857,6 +866,42 @@ export class ModelControls {
 			this.setThinkingLevel(floor);
 		}
 		return true;
+	}
+
+	/** Captures the active thinking configuration so a withdrawn queued-batch commit can roll back `applyChillax`. */
+	snapshotThinkingState(): ThinkingStateSnapshot {
+		return {
+			thinkingLevel: this.#thinkingLevel,
+			autoThinking: this.#autoThinking,
+			autoResolvedLevel: this.#autoResolvedLevel,
+			autoBaseLevel: this.#autoBaseLevel,
+			autoBaseLevelReleased: this.#autoBaseLevelReleased,
+		};
+	}
+
+	/** Restores thinking state captured by {@link snapshotThinkingState}. */
+	restoreThinkingState(snapshot: ThinkingStateSnapshot): void {
+		const changed =
+			this.#thinkingLevel !== snapshot.thinkingLevel ||
+			this.#autoThinking !== snapshot.autoThinking ||
+			this.#autoResolvedLevel !== snapshot.autoResolvedLevel;
+		this.#thinkingLevel = snapshot.thinkingLevel;
+		this.#autoThinking = snapshot.autoThinking;
+		this.#autoResolvedLevel = snapshot.autoResolvedLevel;
+		this.#autoBaseLevel = snapshot.autoBaseLevel;
+		this.#autoBaseLevelReleased = snapshot.autoBaseLevelReleased;
+		this.#applyThinkingLevelToAgent(snapshot.thinkingLevel);
+		if (changed) {
+			const configured: ConfiguredThinkingLevel | undefined = snapshot.autoThinking
+				? AUTO_THINKING
+				: snapshot.thinkingLevel;
+			this.#host.sessionManager.appendThinkingLevelChange(snapshot.thinkingLevel, configured);
+			this.#host.emit({
+				type: "thinking_level_changed",
+				thinkingLevel: snapshot.thinkingLevel,
+				...(snapshot.autoThinking ? { configured: AUTO_THINKING, resolved: snapshot.autoResolvedLevel } : {}),
+			});
+		}
 	}
 
 	/** Publish `effort` as the turn's auto resolution; the transcript records only a changed level. */
