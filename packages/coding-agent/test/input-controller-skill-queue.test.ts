@@ -1144,6 +1144,7 @@ describe("compaction-queued input a branch drops", () => {
 		session: AgentSession;
 		terminal: VirtualTerminal;
 		mock: MockModel;
+		firstEntryId: string;
 		/** Start the branch and wait until it stops before it replaces the transcript (its recorder drain). */
 		hold(): Promise<void>;
 		/** Let the held branch install its new transcript, and wait for it. */
@@ -1177,7 +1178,7 @@ describe("compaction-queued input a branch drops", () => {
 		let mountedMode: InteractiveMode | undefined;
 		try {
 			const manager = session.sessionManager;
-			manager.appendMessage({ role: "user", content: "Retained", timestamp: 1 });
+			const firstEntryId = manager.appendMessage({ role: "user", content: "Retained", timestamp: 1 });
 			const abandoned = manager.appendMessage({ role: "user", content: "Abandoned", timestamp: 2 });
 			session.agent.replaceMessages(manager.buildSessionContext().messages);
 			await wait(manager.ensureOnDisk(), "the transcript to reach disk");
@@ -1216,7 +1217,7 @@ describe("compaction-queued input a branch drops", () => {
 				expect(await wait(branched, "the branch to install")).toMatchObject({ cancelled: false });
 				expect(manager.getSessionId()).not.toBe(oldId);
 			};
-			await row({ mode, session, terminal, mock, hold, install, pending, releases });
+			await row({ mode, session, terminal, mock, firstEntryId, hold, install, pending, releases });
 		} finally {
 			for (const release of releases) release();
 			try {
@@ -1726,6 +1727,51 @@ describe("compaction-queued input a branch drops", () => {
 			}),
 		30_000,
 	);
+
+	it("keeps only the editor draft when an image-preparation abort follows a failed first-entry branch", async () =>
+		withBranch(async ({ mode, session, mock, firstEntryId, pending, releases }) => {
+			const { sessionManager: manager } = session;
+			const oldId = manager.getSessionId();
+			const admitted = Promise.withResolvers<void>();
+			const resumeAdmission = Promise.withResolvers<void>();
+			const resumeImages = Promise.withResolvers<void>();
+			releases.push(resumeAdmission.resolve, resumeImages.resolve);
+			const prompt = session.prompt.bind(session);
+			vi.spyOn(session, "prompt").mockImplementationOnce((...args) => {
+				// The editor loads deferred extensions too. Hold only the session's admission.
+				session.setDeferredExtensionLoader(async () => {
+					admitted.resolve();
+					await resumeAdmission.promise;
+				});
+				return prompt(...args);
+			});
+			sendFromEditor(mode, pending, pngImage());
+			await wait(admitted.promise, "the editor prompt to take its branch stamp and wait in admission");
+
+			const failure = new Error("Cannot close the old session writer");
+			vi.spyOn(manager, "newSession").mockRejectedValueOnce(failure);
+			const branched = session.branch(firstEntryId).catch((error: unknown) => error);
+			pending.push(branched);
+			expect(await wait(branched, "the first-entry branch to fail")).toBe(failure);
+			expect(manager.getSessionId()).toBe(oldId);
+
+			const normalizing = holdImages(resumeImages.promise);
+			resumeAdmission.resolve();
+			await wait(normalizing, "the editor prompt to prepare its image after the failed branch");
+			const draftImage = pngImage();
+			typeDraft(mode, draftImage);
+			const expected = mode.editor.getExpandedText();
+			await wait(session.abort({ reason: USER_INTERRUPT_LABEL }), "the abort to settle");
+			resumeImages.resolve();
+			await wait(Promise.all(pending), "the editor submission to settle");
+			await wait(session.waitForAdmittedSubmissions(), "the session to report the aborted prompt");
+			await wait(session.waitForIdle(), "the prompt events to settle");
+
+			expect(mock.calls).toEqual([]);
+			expect(mode.editor.getExpandedText()).toBe(expected);
+			expect(mode.editor.pendingImages).toEqual([draftImage]);
+			expect(mode.editor.pendingImageLinks).toEqual([DRAFT_LINK]);
+		}), 30_000);
 
 	// What the editor then shows is up to its failed-submission path; this row pins only that the session hands the
 	// refused prompt back without the branch mark, so an editor holding a draft refuses it.

@@ -1635,6 +1635,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * submitted or scheduled, so a later branch can tell which transcript the work was bound to.
 	 */
 	#branchGeneration = 0;
+	/** Prompt generations produced by branch bumps, even when the manager never switches. */
+	#branchPromptGenerations: Set<number> | undefined;
 	/**
 	 * {@link #branchGeneration} of the last branch whose session manager really switched. Work that took a lower one
 	 * belongs to a transcript a branch replaced; a branch that switches nothing leaves this, and its waiters, alone.
@@ -6904,6 +6906,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { generation: this.#branchGeneration, waitEpoch: this.#branchCommitWaitEpoch };
 	}
 
+	#bumpBranchGeneration(): void {
+		(this.#branchPromptGenerations ??= new Set()).add(++this.#promptGeneration);
+		this.#branchGeneration++;
+	}
+
+	/** The first bump after this snapshot invalidated the work; later bumps did not. */
+	#branchBumpedPromptGeneration(generation: number): boolean {
+		return this.#branchPromptGenerations?.has(generation + 1) === true;
+	}
+
 	/** Detects a first-entry branch's identity swap even while the manager is still persisting the new session. */
 	#currentBranchCutoff(): number {
 		const move = this.#branchMove;
@@ -9837,12 +9849,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// budget the waits above spent is dropped here too when an abort or a branch moved its generation while it
 		// waited: a drop wins over the timeout the busy check below gives it.
 		const idleWaitSpent = this.#idleWaitSpent(idleWait, 1);
-		if (
-			(options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff()) ||
-			(idleWaitSpent && this.#promptGeneration !== preflightGeneration)
-		) {
-			// Any branch since submission moved the generation this drop read, whether or not it set its cutoff yet.
-			const branchDropped = branch.generation < this.#branchGeneration;
+		const branchReplacedBeforeRouting =
+			options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff();
+		if (branchReplacedBeforeRouting || (idleWaitSpent && this.#promptGeneration !== preflightGeneration)) {
+			const branchDropped = branchReplacedBeforeRouting || this.#branchBumpedPromptGeneration(preflightGeneration);
 			this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped });
 			if (branchDropped) options?.onPromptDropped?.();
 			if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -9861,10 +9871,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 
-		// Set where a queue fence below drops the message for a branch, a drop inside a tool-registry mutation included.
-		let fenceDropped = false;
-		const onFenceDrop = (): void => {
-			fenceDropped = true;
+		// The queue's preparation check or its fence sets this where a branch drops the message.
+		let queueBranchDropped = false;
+		const onQueueBranchDrop = (): void => {
+			queueBranchDropped = true;
 		};
 
 		// If streaming, queue via steer()/followUp()/aside based on option
@@ -9891,16 +9901,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
 				tag: options?.tag,
-				// A steer or follow-up waits while a dispatch is parked at a closed branch barrier; see `#branchClaimGate`.
-				fence: this.#branchClaimGate(branch, undefined, onFenceDrop, true),
+				branch,
+				onBranchDrop: onQueueBranchDrop,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) {
-				// A branch since submission moved the generation this queue read, or the fence dropped the message (its
-				// cutoff, or a drop inside a tool-registry mutation), as at the drop after image preparation below.
-				const branchDropped = fenceDropped || branch.generation < this.#branchGeneration;
-				this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped });
-				if (branchDropped) options?.onPromptDropped?.();
+				this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped: queueBranchDropped });
+				if (queueBranchDropped) options?.onPromptDropped?.();
 			}
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -9950,13 +9957,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// generation-race checks further down.
 		// A branch can switch during these awaits, but that does not affect a prompt that routes as an aside below.
 		const asideNow = options?.streamingBehavior === "aside" && this.isStreaming;
-		if (
-			this.#promptGeneration !== preflightGeneration ||
-			(!asideNow && branch.generation < this.#currentBranchCutoff())
-		) {
+		const branchReplacedTranscript = !asideNow && branch.generation < this.#currentBranchCutoff();
+		if (this.#promptGeneration !== preflightGeneration || branchReplacedTranscript) {
 			outcome.sessionClaimed = false;
-			// Any branch since submission moved the generation this drop read, whether or not it set its cutoff yet.
-			const branchDropped = branch.generation < this.#branchGeneration;
+			const branchDropped = branchReplacedTranscript || this.#branchBumpedPromptGeneration(preflightGeneration);
 			this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped });
 			if (branchDropped) options?.onPromptDropped?.();
 			if (options?.throwOnDrop) throw new PromptDroppedError();
@@ -9991,15 +9995,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
-				fence: this.#branchClaimGate(branch, undefined, onFenceDrop, true),
+				branch,
+				onBranchDrop: onQueueBranchDrop,
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) {
-				// As in the queue route above: the fence drops a message bound to a transcript a branch replaced, or
-				// one inside a tool-registry mutation.
-				const branchDropped = fenceDropped || branch.generation < this.#branchGeneration;
-				this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped });
-				if (branchDropped) options?.onPromptDropped?.();
+				this.#reportDroppedPrompt(typedText, options, followUps, { branchDropped: queueBranchDropped });
+				if (queueBranchDropped) options?.onPromptDropped?.();
 			}
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -10276,20 +10278,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The abort stopped the run this prompt was waiting out, and this prompt with it: drop it
 		// rather than queue it or start a turn of its own. Check the cutoff here too: a branch can switch while
 		// we wait or a tick after the wait returns. An aside keeps its route until that route is decided.
-		if (
-			this.#promptGeneration !== preflightGeneration ||
-			(options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff())
-		) {
+		const branchReplacedBeforeRouting =
+			options?.streamingBehavior !== "aside" && branch.generation < this.#currentBranchCutoff();
+		if (this.#promptGeneration !== preflightGeneration || branchReplacedBeforeRouting) {
 			outcome.sessionClaimed = false;
-			const branchDrop = branch.generation < this.#branchGeneration;
+			const branchDrop = branchReplacedBeforeRouting || this.#branchBumpedPromptGeneration(preflightGeneration);
 			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped: branchDrop });
-			if (branchDrop) {
-				options?.onPromptDropped?.();
-				if (options?.throwOnDrop) throw new PromptDroppedError();
-				return false;
-			}
+			if (branchDrop) options?.onPromptDropped?.();
 			if (options?.throwOnDrop) throw new PromptDroppedError();
-			return true;
+			return !branchDrop;
 		}
 
 		let keywordNotices: CustomMessage[] = [];
@@ -10364,18 +10361,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// description must not publish the skill or start a turn afterwards.
 		if (hasSkillImages && (this.#promptGeneration !== preparationGeneration || this.#isDisposed)) {
 			outcome.sessionClaimed = false;
-			// A branch's drop answers false, or rejects under `throwOnDrop`, as its other drops of a custom prompt do;
-			// an abort's still answers true. As in #dispatchPrompt, any branch since submission moved the generation
-			// this drop read.
-			const branchDrop = branch.generation < this.#branchGeneration;
+			const asideNow = options?.streamingBehavior === "aside" && this.isStreaming;
+			const branchDrop =
+				this.#branchBumpedPromptGeneration(preparationGeneration) ||
+				(!asideNow && branch.generation < this.#currentBranchCutoff());
 			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped: branchDrop });
-			if (branchDrop) {
-				options?.onPromptDropped?.();
-				if (options?.throwOnDrop) throw new PromptDroppedError();
-				return false;
-			}
+			if (branchDrop) options?.onPromptDropped?.();
 			if (options?.throwOnDrop) throw new PromptDroppedError();
-			return true;
+			return !branchDrop;
 		}
 
 		// As before the first wait above, a prompt inside a tool-registry mutation goes back before this one.
@@ -10395,20 +10388,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A branch can switch during the image preparation or the wait, but a prompt that routes as an aside
 		// keeps that route. The ordinary abort and disposal checks still apply.
 		const asideNow = options?.streamingBehavior === "aside" && this.isStreaming;
-		if (
-			this.#promptGeneration !== preflightGeneration ||
-			(!asideNow && branch.generation < this.#currentBranchCutoff())
-		) {
+		const branchReplacedTranscript = !asideNow && branch.generation < this.#currentBranchCutoff();
+		if (this.#promptGeneration !== preflightGeneration || branchReplacedTranscript) {
 			outcome.sessionClaimed = false;
-			const branchDrop = branch.generation < this.#branchGeneration;
+			const branchDrop = branchReplacedTranscript || this.#branchBumpedPromptGeneration(preflightGeneration);
 			this.#reportDroppedCustomPrompt(message, options, followUps, { branchDropped: branchDrop });
-			if (branchDrop) {
-				options?.onPromptDropped?.();
-				if (options?.throwOnDrop) throw new PromptDroppedError();
-				return false;
-			}
+			if (branchDrop) options?.onPromptDropped?.();
 			if (options?.throwOnDrop) throw new PromptDroppedError();
-			return true;
+			return !branchDrop;
 		}
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
@@ -10737,11 +10724,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const directCustomClient = options?.directCustomClient === true;
 		if (directCustomClient) this.#directCustomPromptInFlightCount++;
 		const generation = this.#promptGeneration;
-		// True once a move of the prompt generation ended this setup. When a branch made the move, the host hears
-		// that here, where the drop is decided (see PromptOptions.onPromptDropped), even before it sets its cutoff.
+		// A generation move ends setup. Notify the host only if a branch made that move or replaced the transcript.
 		const superseded = (): boolean => {
 			if (this.#promptGeneration === generation) return false;
-			if (branch.generation < this.#branchGeneration) options?.onPromptDropped?.();
+			if (this.#branchBumpedPromptGeneration(generation) || branch.generation < this.#currentBranchCutoff()) {
+				options?.onPromptDropped?.();
+			}
 			return true;
 		};
 		this.#promptSequence++;
@@ -11565,13 +11553,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 */
 			skipIdleDrain?: boolean;
 			/**
-			 * `#promptGeneration` captured when prompt() took this submission. abort() (or a
-			 * history rewrite) bumps it; if that lands while images are being prepared, the
-			 * message is not queued, matching prompt()'s idle drop.
+			 * Prompt generation captured before queue preparation. If an abort or a history rewrite bumps it while
+			 * images are being prepared, the message is not queued, matching the idle prompt drop.
 			 */
 			promptGeneration?: number;
-			/** Asked right before a steer or follow-up is pushed, in the same synchronous step; see `#branchClaimGate`. */
-			fence?: AgentClaimGate;
+			/** Fences a steer or follow-up push; see {@link #branchClaimGate}. */
+			branch?: BranchStamp;
+			onBranchDrop?: () => void;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -11609,7 +11597,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: normalizedImages?.length
 				? await this.#buildImageDescriptionNotice(normalizedImages)
 				: undefined;
-		if (options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration) {
+		const branch = options?.branch;
+		const promptGeneration = options?.promptGeneration;
+		if (promptGeneration !== undefined && this.#promptGeneration !== promptGeneration) {
+			if (
+				this.#branchBumpedPromptGeneration(promptGeneration) ||
+				(mode !== "aside" && branch && branch.generation < this.#currentBranchCutoff())
+			) {
+				options?.onBranchDrop?.();
+			}
 			return false;
 		}
 		// `joinActiveTurn` admission: after every await above, the run that was
@@ -11651,7 +11647,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 		// After every wait at the fence, its last answer and the push below run in one synchronous step.
-		const fence = options?.fence;
+		const fence = branch && this.#branchClaimGate(branch, undefined, options?.onBranchDrop, true);
 		if (fence) {
 			let state = fence.check();
 			while (state === "wait") {
@@ -16144,8 +16140,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
-				this.#promptGeneration++;
-				this.#branchGeneration++;
+				this.#bumpBranchGeneration();
 				if (!leafId) {
 					const title = this.sessionManager.getSessionName();
 					const titleSource = this.sessionManager.titleSource;
@@ -16298,8 +16293,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				// A prompt may have been admitted during the flush/drain awaits
 				// after the idle check. It still belongs to the pre-branch context.
-				this.#promptGeneration++;
-				this.#branchGeneration++;
+				this.#bumpBranchGeneration();
 				imageDrops = recordedImageDrops(this.sessionManager.getEntries());
 				this.sessionManager.createBranchedSession(leafId);
 				this.#bash.markSessionTransition(bashTransition);
