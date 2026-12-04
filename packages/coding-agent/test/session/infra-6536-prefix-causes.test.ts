@@ -9,6 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
+import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type AgentToolCall, TERMINAL_TOOL_RESULT_ABORT_REASON, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
@@ -22,6 +23,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -3918,6 +3920,8 @@ async function withMaintenanceSession(
 		nativeCompaction?: boolean;
 		toolNames?: string[];
 		extensions?: readonly ExtensionFactory[];
+		sessionFile?: string;
+		secretsYml?: string;
 		beforeReopen?: (sessionFile: string) => Promise<void>;
 		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
 	},
@@ -3972,7 +3976,20 @@ async function withMaintenanceSession(
 				skills: [],
 				extensions: options?.extensions ? [...options.extensions] : undefined,
 			});
-		let manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		if (options?.secretsYml !== undefined) {
+			await fsPromises.mkdir(dir.join(".omp"), { recursive: true });
+			await Bun.write(dir.join(".omp", "secrets.yml"), options.secretsYml);
+		}
+		let manager: SessionManager;
+		if (options?.sessionFile) {
+			const sessionsDir = dir.join("sessions");
+			await fsPromises.mkdir(sessionsDir, { recursive: true });
+			const copyPath = dir.join("sessions", "fixture.jsonl");
+			await fsPromises.copyFile(options.sessionFile, copyPath);
+			manager = await SessionManager.open(copyPath);
+		} else {
+			manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		}
 		if (options?.seedPrompt !== undefined) {
 			const { session } = await openSession(manager);
 			try {
@@ -5177,8 +5194,337 @@ it("N8: reopened bare Resume keeps the first empty failure and replaces the one 
 	expect(controls).not.toContain('"effort":"medium"');
 }, 60_000);
 
-it("N8: reopening a legacy file does not revive the partial reply that Retry replaced past a non-turn note", async () => {
+// T7: a real markerless session file written by `c8c15548`'s own code (partial failure, `triggerTurn: false` note,
+// live Retry that succeeded — no `retry-replaced-turn` marker and no `startedTurn` field): reopening it must keep
+// the old behavior and not resurrect the replaced partial reply.
+it("N8: reopening a real c8c15548 markerless file from a triggerTurn: false Retry does not resurrect the replaced partial reply", async () => {
+	const fixture = path.join(import.meta.dir, "fixtures", "legacy-c8c15548-retry-after-custom-note.jsonl");
 	const NOTE = "Legacy model-facing note appended without starting a turn.";
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => answer(turn, { cacheWriteTokens: 100 }),
+		async (session, requests) => {
+			await session.prompt("Continue after reopening legacy T7 fixture");
+			expect(requests).toHaveLength(1);
+			const sent = requests[0]!;
+			expect(textOf(sent.messages)).toContain(NOTE);
+			expect(textOf(sent.messages)).toContain("seen 2");
+			expect(textOf(sent.messages)).not.toContain(PARTIAL_ANSWER);
+		},
+		{ sessionFile: fixture, toolNames: ["read"] },
+	);
+}, 60_000);
+
+// T8: a real markerless session file written by `c8c15548`'s own code (partial failure F1, `triggerTurn: false` note,
+// live Retry that failed again as F2, then a user prompt U2 that succeeded): reopening it must send F2 and must NOT
+// resurrect the replaced F1 past the intervening F2.
+it("N8: reopening a real c8c15548 markerless file where Retry failed again does not resurrect the first replaced reply", async () => {
+	const fixture = path.join(import.meta.dir, "fixtures", "legacy-c8c15548-retry-fails-again-after-custom-note.jsonl");
+	const FIRST_PARTIAL = "First partial answer before legacy retry";
+	const SECOND_PARTIAL = "Second partial answer from failed retry";
+	const NOTE = "Legacy model-facing note appended without starting a turn.";
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => answer(turn, { cacheWriteTokens: 100 }),
+		async (session, requests) => {
+			await session.prompt("Continue after reopening legacy T8 fixture");
+			expect(requests).toHaveLength(1);
+			const sent = requests[0]!;
+			expect(textOf(sent.messages)).toContain(NOTE);
+			expect(textOf(sent.messages)).toContain(SECOND_PARTIAL);
+			expect(textOf(sent.messages)).not.toContain(FIRST_PARTIAL);
+		},
+		{ sessionFile: fixture, toolNames: ["read"] },
+	);
+}, 60_000);
+
+// T13: an empty 429 at the tail, then bare Resume (live vs reopened) drops the empty 429 and sends the same request.
+it("N8: reopen and bare Resume after an empty 429 at the tail matches live bare Resume", async () => {
+	const captureBareResume = async (
+		reopenBeforeResume: boolean,
+	): Promise<{ request: MessagesRequest; cwd: string }> => {
+		let resumedRequest: MessagesRequest | undefined;
+		let cwd = "";
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 2 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Seed answer at high effort");
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.prompt("Prompt refused at low effort");
+				expect(requests).toHaveLength(2);
+				if (!reopenBeforeResume) {
+					session.setThinkingLevel(ThinkingLevel.High);
+					await session.resume();
+					await session.waitForIdle();
+					expect(requests).toHaveLength(3);
+					resumedRequest = requests[2];
+				}
+			},
+			reopenBeforeResume
+				? {
+						resume: async (session, requests) => {
+							session.setThinkingLevel(ThinkingLevel.High);
+							await session.resume();
+							await session.waitForIdle();
+							expect(requests).toHaveLength(3);
+							resumedRequest = requests[2];
+						},
+					}
+				: undefined,
+		);
+		if (!resumedRequest) throw new Error("Expected a bare-resume request");
+		return { request: resumedRequest, cwd };
+	};
+
+	const live = await captureBareResume(false);
+	const reopened = await captureBareResume(true);
+	const normalize = (entry: { request: MessagesRequest; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.request.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(normalize(reopened)).toEqual(normalize(live));
+	expect(JSON.stringify(reopened.request.messages)).not.toContain('"effort":"low"');
+}, 60_000);
+
+// T15: partial failure at the tail, then bare Resume: live `unansweredPrompt` stops at P and sends the continue
+// directive while keeping P; reopened bare Resume must decide from the same conversation order, send the directive,
+// and keep P.
+it("N8: reopen and bare Resume after a partial failure at the tail matches live bare Resume", async () => {
+	const captureBareResume = async (
+		reopenBeforeResume: boolean,
+	): Promise<{ request: MessagesRequest; cwd: string }> => {
+		let resumedRequest: MessagesRequest | undefined;
+		let cwd = "";
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				await session.prompt("Prompt whose answer fails partially");
+				expect(requests).toHaveLength(1);
+				if (!reopenBeforeResume) {
+					await session.resume();
+					await session.waitForIdle();
+					expect(requests).toHaveLength(2);
+					resumedRequest = requests[1];
+				}
+			},
+			reopenBeforeResume
+				? {
+						resume: async (session, requests) => {
+							await session.resume();
+							await session.waitForIdle();
+							expect(requests).toHaveLength(2);
+							resumedRequest = requests[1];
+						},
+					}
+				: undefined,
+		);
+		if (!resumedRequest) throw new Error("Expected a bare-resume request");
+		return { request: resumedRequest, cwd };
+	};
+
+	const live = await captureBareResume(false);
+	const reopened = await captureBareResume(true);
+	const normalize = (entry: { request: MessagesRequest; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.request.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(normalize(reopened)).toEqual(normalize(live));
+	expect(textOf(reopened.request.messages)).toContain(PARTIAL_ANSWER);
+	expect(reopened.request.messages.length).toBeGreaterThan(2);
+}, 60_000);
+
+// T16: P1 -> C+ (startedTurn: true) -> E2 (empty 429 at low effort), then bare Resume: live `unansweredPrompt` stops
+// at P1, keeps E2 (with its low control) and sends the continue directive. Reopened bare Resume must do the same.
+it("N8: reopen and bare Resume after P1, a startedTurn custom message, and E2 keeps E2 and sends the directive", async () => {
+	const controls = (request: MessagesRequest) =>
+		request.messages.flatMap((message, index) => (message.role === "system" ? [{ index, message }] : []));
+	const captureBareResume = async (
+		reopenBeforeResume: boolean,
+	): Promise<{ request: MessagesRequest; cwd: string }> => {
+		let resumedRequest: MessagesRequest | undefined;
+		let cwd = "";
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => {
+				if (turn === 1) return failsAfterPartialAnswer(turn);
+				if (turn === 2) return emptyRateLimit();
+				return answer(turn, { cacheWriteTokens: 100 });
+			},
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Prompt with partial failure");
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.sendCustomMessage(
+					{
+						customType: "trigger-note",
+						content: "Custom message triggering a turn at low effort.",
+						display: false,
+						attribution: "agent",
+					},
+					{ triggerTurn: true },
+				);
+				await session.waitForIdle();
+				expect(requests).toHaveLength(2);
+				if (!reopenBeforeResume) {
+					session.setThinkingLevel(ThinkingLevel.High);
+					await session.resume();
+					await session.waitForIdle();
+					expect(requests).toHaveLength(3);
+					resumedRequest = requests[2];
+				}
+			},
+			reopenBeforeResume
+				? {
+						resume: async (session, requests) => {
+							session.setThinkingLevel(ThinkingLevel.High);
+							await session.resume();
+							await session.waitForIdle();
+							expect(requests).toHaveLength(3);
+							resumedRequest = requests[2];
+						},
+					}
+				: undefined,
+		);
+		if (!resumedRequest) throw new Error("Expected a bare-resume request");
+		return { request: resumedRequest, cwd };
+	};
+
+	const live = await captureBareResume(false);
+	const reopened = await captureBareResume(true);
+	const normalize = (entry: { request: MessagesRequest; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.request.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(normalize(reopened)).toEqual(normalize(live));
+	expect(controls(reopened.request)).toEqual(controls(live.request));
+	expect(textOf(reopened.request.messages)).toContain(PARTIAL_ANSWER);
+	expect(JSON.stringify(controls(reopened.request))).toContain('"effort":"low"');
+}, 60_000);
+
+// T5: custom messages that start a turn via drained followUp or hidden next-turn triggerTurn during a failing
+// stream must persist `startedTurn: true` so reopening keeps the preceding partial failure just as live did.
+it.each([
+	["drained followUp custom message", "followUp"],
+	["hidden nextTurn triggerTurn custom message", "nextTurn"],
+] as const)(
+	"N8: keeps the preceding partial failure on reopen after a %s started a turn",
+	async (_label, deliverAs) => {
+		const CUSTOM_TEXT = `Queued ${deliverAs} custom message starting turn 2.`;
+		let releaseFailure: (() => void) | undefined;
+		const streamingStarted = Promise.withResolvers<void>();
+		const heldPartialError = (turn: number): Response => {
+			const encoder = new TextEncoder();
+			const events = [
+				{
+					type: "message_start",
+					message: {
+						id: `msg_${turn}`,
+						type: "message",
+						role: "assistant",
+						content: [],
+						model: "claude-opus-5-5",
+						stop_reason: null,
+						stop_sequence: null,
+						usage: {
+							input_tokens: 10,
+							output_tokens: 0,
+							cache_read_input_tokens: 0,
+							cache_creation_input_tokens: 100,
+						},
+					},
+				},
+				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: PARTIAL_ANSWER } },
+			];
+			const errEvent = { type: "error", error: { type: "overloaded_error", message: "Overloaded" } };
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(
+						encoder.encode(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("")),
+					);
+					streamingStarted.resolve();
+					releaseFailure = () => {
+						controller.enqueue(encoder.encode(`event: ${errEvent.type}\ndata: ${JSON.stringify(errEvent)}\n\n`));
+						controller.close();
+					};
+				},
+			});
+			return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 1 ? heldPartialError(turn) : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				const firstPrompt = session.prompt("Prompt whose stream fails");
+				await streamingStarted.promise;
+				await session.sendCustomMessage(
+					{ customType: "queued-custom-turn", content: CUSTOM_TEXT, display: false, attribution: "agent" },
+					deliverAs === "followUp" ? { deliverAs: "followUp" } : { deliverAs: "nextTurn", triggerTurn: true },
+				);
+				releaseFailure?.();
+				await firstPrompt;
+				await session.waitForIdle();
+				expect(requests).toHaveLength(2);
+				expect(textOf(requests[1]!.messages)).toContain(PARTIAL_ANSWER);
+				expect(textOf(requests[1]!.messages)).toContain(CUSTOM_TEXT);
+			},
+			{
+				resume: async (session, requests) => {
+					const before = requests[1]!;
+					await session.prompt("Continue after reopen");
+					expect(requests).toHaveLength(3);
+					expectContinues(before, requests[2]!);
+					expect(textOf(requests[2]!.messages)).toContain(PARTIAL_ANSWER);
+				},
+			},
+		);
+	},
+	60_000,
+);
+
+// T2 with eval snapshot (V): an eval runtime snapshot between a partial failure and the next prompt reaches the
+// model as runtime context without counting as a continuation boundary itself; once a real prompt follows, P goes
+// back before V and U2.
+it("N8: restores a partial failure before an intervening eval-state-context snapshot once a user prompt follows", async () => {
+	const EVAL_SNAPSHOT = "Eval runtime state: python kernel active.";
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			await session.prompt("Prompt whose answer fails");
+			await session.sendCustomMessage(
+				{ customType: EVAL_STATE_CONTEXT_TYPE, content: EVAL_SNAPSHOT, display: false, attribution: "agent" },
+				{ triggerTurn: false },
+			);
+			await session.prompt("Next user prompt after eval snapshot");
+			expect(requests).toHaveLength(2);
+			expect(textOf(requests[1]!.messages)).toContain(PARTIAL_ANSWER);
+			expect(textOf(requests[1]!.messages)).toContain(EVAL_SNAPSHOT);
+		},
+		{
+			resume: async (session, requests) => {
+				const before = requests[1]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(3);
+				expectContinues(before, requests[2]!);
+				expect(textOf(requests[2]!.messages)).toContain(PARTIAL_ANSWER);
+				expect(textOf(requests[2]!.messages)).toContain(EVAL_SNAPSHOT);
+			},
+		},
+	);
+}, 60_000);
+
+// T19: moving the `/tree` branch to a node before a `retry-replaced-turn` marker brings the failed turn back when a
+// real continuation follows on the sibling branch.
+it("N8: /tree move to a node before a retry-replaced-turn marker brings the failed reply back when a prompt follows", async () => {
+	const NOTE = "Note appended before Retry.";
 	await withMaintenanceSession(
 		{ "compaction.enabled": false },
 		"Probe result.",
@@ -5189,50 +5535,333 @@ it("N8: reopening a legacy file does not revive the partial reply that Retry rep
 				{ customType: "non-turn-note", content: NOTE, display: false, attribution: "agent" },
 				{ triggerTurn: false },
 			);
+			const preMarkerLeaf = session.sessionManager.getLeafId();
+			if (!preMarkerLeaf) throw new Error("Expected leaf id before Retry");
 			expect(await session.retry()).toBe(true);
 			await session.waitForIdle();
 			expect(requests).toHaveLength(2);
-			expect(textOf(requests[1]?.messages)).toContain(NOTE);
-			expect(textOf(requests[1]?.messages)).not.toContain(PARTIAL_ANSWER);
+			expect(textOf(requests[1]!.messages)).not.toContain(PARTIAL_ANSWER);
+
+			// Navigate to the node before the `retry-replaced-turn` marker; the sibling branch has no marker, so
+			// sending a new user prompt restores the failed partial reply.
+			const nav = await session.navigateTree(preMarkerLeaf, { summarize: false });
+			expect(nav.cancelled).toBe(false);
+			expect(
+				session.sessionManager
+					.getBranch()
+					.some(entry => entry.type === "custom" && entry.customType === "retry-replaced-turn"),
+			).toBe(false);
+			await session.prompt("Continue on the pre-Retry sibling branch");
+			expect(requests).toHaveLength(3);
+			expect(textOf(requests[2]!.messages)).toContain(PARTIAL_ANSWER);
+		},
+	);
+}, 60_000);
+
+// T1 with partial failure carrying tool calls and their paired synthetic tool results: aborting an open stream after
+// a `tool_use` block persists an `aborted` assistant turn paired with its synthetic `toolResult`. Reopening restores
+// both the aborted assistant turn and its paired tool result so the next request matches the live bytes.
+it("N8: keeps the live requests' bytes on a warm resume after a partial failure with tool calls and paired results", async () => {
+	const toolStreamed = Promise.withResolvers<void>();
+	const openToolUseStream = (turn: number): Response => {
+		const encoder = new TextEncoder();
+		const events = [
+			{
+				type: "message_start",
+				message: {
+					id: `msg_${turn}`,
+					type: "message",
+					role: "assistant",
+					content: [],
+					model: "claude-opus-5-5",
+					stop_reason: null,
+					stop_sequence: null,
+					usage: {
+						input_tokens: 10,
+						output_tokens: 0,
+						cache_read_input_tokens: 0,
+						cache_creation_input_tokens: 100,
+					},
+				},
+			},
+			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: PARTIAL_ANSWER } },
+			{ type: "content_block_stop", index: 0 },
+			{
+				type: "content_block_start",
+				index: 1,
+				content_block: { type: "tool_use", id: "toolu_failed_1", name: PROBE, input: {} },
+			},
+			{ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{}" } },
+			{ type: "content_block_stop", index: 1 },
+		];
+		const chunk = encoder.encode(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""));
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(chunk);
+			},
+		});
+		return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+	};
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? openToolUseStream(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			const unsub = session.subscribe(event => {
+				if (
+					event.type === "message_update" &&
+					event.assistantMessageEvent.type === "toolcall_end" &&
+					event.assistantMessageEvent.toolCall.id === "toolu_failed_1"
+				) {
+					toolStreamed.resolve();
+				}
+			});
+			const abortedPrompt = session.prompt("Call the probe and abort mid-stream");
+			await toolStreamed.promise;
+			await session.abort();
+			await abortedPrompt;
+			unsub();
+			expect(
+				session.agent.state.messages.some(
+					message => message.role === "assistant" && message.stopReason === "aborted",
+				),
+			).toBe(true);
+			expect(
+				session.agent.state.messages.some(
+					message => message.role === "toolResult" && message.toolCallId === "toolu_failed_1" && message.isError,
+				),
+			).toBe(true);
+			await session.prompt("Next prompt after aborted tool-call turn");
+			expect(requests).toHaveLength(2);
+			const live = requests[1]!;
+			expect(JSON.stringify(live.messages)).toContain("toolu_failed_1");
+			expect(toolResultOf(live, "toolu_failed_1")).toBeDefined();
 		},
 		{
-			beforeReopen: async file => {
-				// Older files have neither the replacement record nor a turn-start marker.
-				const entries = (await Bun.file(file).text())
-					.trimEnd()
-					.split("\n")
-					.map(line => JSON.parse(line) as Record<string, unknown>);
-				const removed = new Map<string, unknown>();
-				const kept = entries.filter(entry => {
-					if (typeof entry.parentId === "string" && removed.has(entry.parentId)) {
-						entry.parentId = removed.get(entry.parentId);
-					}
-					if (
-						entry.type === "custom" &&
-						entry.customType === "retry-replaced-turn" &&
-						typeof entry.id === "string"
-					) {
-						removed.set(entry.id, entry.parentId);
-						return false;
-					}
-					if (entry.type === "custom_message") delete entry.startedTurn;
-					return true;
-				});
-				await Bun.write(file, `${kept.map(entry => JSON.stringify(entry)).join("\n")}\n`);
-			},
 			resume: async (session, requests) => {
-				const branch = session.sessionManager.getBranch();
-				expect(branch.some(entry => entry.type === "custom" && entry.customType === "retry-replaced-turn")).toBe(
-					false,
-				);
+				// Precondition: the aborted assistant and its paired synthetic tool result stay out of agent state.
 				expect(
-					branch.some(entry => entry.type === "message" && textOf(entry.message).includes(PARTIAL_ANSWER)),
-				).toBe(true);
-				await session.prompt("Continue after reopening the legacy file");
+					session.agent.state.messages.some(
+						message => message.role === "toolResult" && message.toolCallId === "toolu_failed_1",
+					),
+				).toBe(false);
+				const before = requests[1]!;
+				await session.prompt("Continue after reopen");
 				expect(requests).toHaveLength(3);
-				expectContinues(requests[1], requests[2]);
-				expect(textOf(requests[2]?.messages)).toContain(NOTE);
-				expect(textOf(requests[2]?.messages)).not.toContain(PARTIAL_ANSWER);
+				const after = requests[2]!;
+				expectContinues(before, after);
+				expect(JSON.stringify(after.messages)).toContain("toolu_failed_1");
+				expect(toolResultOf(after, "toolu_failed_1")).toBeDefined();
+			},
+		},
+	);
+}, 60_000);
+
+// 6(a): `deobfuscateSessionContext` deobfuscates carried failed assistant replies on reopen so context hooks and
+// `/context` see the deobfuscated text (matching regular replies) while outbound bytes remain masked identically to live.
+it("N8: deobfuscates carried failed replies on reopen while keeping outbound masked request bytes identical to live", async () => {
+	const SECRET = "plain-secret-token-9876543210";
+	let capturedPlaceholder = "";
+	const hookSawOnReopen: string[] = [];
+	let isReopened = false;
+	const inspectContext: ExtensionFactory = pi => {
+		pi.on("context", event => {
+			if (isReopened) hookSawOnReopen.push(JSON.stringify(event.messages));
+			return { messages: event.messages };
+		});
+	};
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "secrets.enabled": true },
+		"Probe result.",
+		turn => {
+			if (turn === 1) {
+				const events = [
+					{
+						type: "message_start",
+						message: {
+							id: `msg_${turn}`,
+							type: "message",
+							role: "assistant",
+							content: [],
+							model: "claude-opus-5-5",
+							stop_reason: null,
+							stop_sequence: null,
+							usage: {
+								input_tokens: 10,
+								output_tokens: 0,
+								cache_read_input_tokens: 0,
+								cache_creation_input_tokens: 100,
+							},
+						},
+					},
+					{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+					{
+						type: "content_block_delta",
+						index: 0,
+						delta: { type: "text_delta", text: `Partial reply echoing ${capturedPlaceholder}` },
+					},
+					{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+				];
+				const body = events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+				return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+			}
+			return answer(turn, { cacheWriteTokens: 100 });
+		},
+		async (session, requests) => {
+			capturedPlaceholder = session.obfuscator?.obfuscate(SECRET) ?? "";
+			expect(capturedPlaceholder).not.toBe("");
+			expect(capturedPlaceholder).not.toContain(SECRET);
+			await session.prompt(`Use secret ${SECRET} and fail`);
+			await session.prompt("Next prompt after masked failure");
+			expect(requests).toHaveLength(2);
+			const liveWire = JSON.stringify(requests[1]!.messages);
+			expect(liveWire).toContain(capturedPlaceholder);
+			expect(liveWire).not.toContain(SECRET);
+		},
+		{
+			secretsYml: `- type: plain\n  content: ${SECRET}\n`,
+			extensions: [inspectContext],
+			resume: async (session, requests) => {
+				isReopened = true;
+				const before = requests[1]!;
+				await session.prompt("Continue after reopen with secrets");
+				expect(requests).toHaveLength(3);
+				const after = requests[2]!;
+				expectContinues(before, after);
+				const reopenedWire = JSON.stringify(after.messages);
+				expect(reopenedWire).toContain(capturedPlaceholder);
+				expect(reopenedWire).not.toContain(SECRET);
+				// Context hook received the deobfuscated restored partial reply, matching regular assistant turns.
+				expect(hookSawOnReopen.join("\n")).toContain(`Partial reply echoing ${SECRET}`);
+			},
+		},
+	);
+}, 60_000);
+
+// T5b (a): an idle agent-attributed custom prompt (`promptCustomMessage` -> `#promptWithMessage`) is a run input
+// and persists `startedTurn: true` at the single `#persistMessageEnd` point so reopen keeps the preceding partial reply.
+it("N8: keeps the preceding partial failure on reopen after an idle agent-attributed promptCustomMessage started a turn", async () => {
+	const CUSTOM_PROMPT = "Idle agent-attributed custom prompt continuing after failure.";
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			await session.prompt("Prompt whose answer fails");
+			await session.promptCustomMessage({
+				customType: "goal-continuation",
+				content: CUSTOM_PROMPT,
+				display: false,
+				attribution: "agent",
+			});
+			expect(requests).toHaveLength(2);
+			const live = requests[1]!;
+			expect(textOf(live.messages)).toContain(PARTIAL_ANSWER);
+			expect(textOf(live.messages)).toContain(CUSTOM_PROMPT);
+		},
+		{
+			resume: async (session, requests) => {
+				const before = requests[1]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(3);
+				const after = requests[2]!;
+				expectContinues(before, after);
+				expect(textOf(after.messages)).toContain(PARTIAL_ANSWER);
+				expect(textOf(after.messages)).toContain(CUSTOM_PROMPT);
+			},
+		},
+	);
+}, 60_000);
+
+// T5b (b): a direct `agent.steer({ role: "custom", ... })` delivered into a run after a failure persists
+// `startedTurn: true` at the single `#persistMessageEnd` point so reopen keeps the preceding partial reply.
+it("N8: keeps the preceding partial failure on reopen after a direct custom steer was delivered", async () => {
+	const STEER_TEXT = "Direct custom steer delivered after a failure.";
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			await session.prompt("Prompt whose answer fails");
+			session.agent.steer({
+				role: "custom",
+				customType: "direct-custom-steer",
+				content: STEER_TEXT,
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+			await session.agent.continue();
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			const live = requests[1]!;
+			expect(textOf(live.messages)).toContain(PARTIAL_ANSWER);
+			expect(textOf(live.messages)).toContain(STEER_TEXT);
+		},
+		{
+			resume: async (session, requests) => {
+				const before = requests[1]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(3);
+				const after = requests[2]!;
+				expectContinues(before, after);
+				expect(textOf(after.messages)).toContain(PARTIAL_ANSWER);
+				expect(textOf(after.messages)).toContain(STEER_TEXT);
+			},
+		},
+	);
+}, 60_000);
+
+// T20: a live Retry writes a `retry-replaced-turn` marker; if that Retry's own attempt fails without storing an
+// assistant entry (e.g. a content-less context overflow rejection), reopening and calling Retry reads the same
+// expanded active order as bare Resume, so it does not re-select the already-replaced turn or write a second marker.
+it("N8: reopen and Retry after a live Retry whose own attempt failed with an unpersisted overflow does not re-select the replaced reply or write a second marker", async () => {
+	const contentlessOverflow = () =>
+		Response.json(
+			{
+				type: "error",
+				error: {
+					type: "invalid_request_error",
+					message: "prompt is too long: 1000001 tokens > 1000000 maximum",
+				},
+			},
+			{ status: 400 },
+		);
+	const countMarkers = (session: AgentSession) =>
+		session.sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom" && entry.customType === "retry-replaced-turn").length;
+	let markersAfterLiveRetry = 0;
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => {
+			if (turn === 1) return failsAfterPartialAnswer(turn);
+			if (turn === 2) return contentlessOverflow();
+			return answer(turn, { cacheWriteTokens: 100 });
+		},
+		async (session, requests) => {
+			await session.prompt("Prompt whose answer fails");
+			expect(await session.retry()).toBe(true);
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			markersAfterLiveRetry = countMarkers(session);
+			expect(markersAfterLiveRetry).toBe(1);
+			// Precondition: the content-less overflow was not persisted; only Turn 1's partial reply is on disk.
+			const assistantEntries = session.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "message" && entry.message.role === "assistant");
+			expect(assistantEntries).toHaveLength(1);
+		},
+		{
+			resume: async (session, requests) => {
+				expect(countMarkers(session)).toBe(markersAfterLiveRetry);
+				// Reopened Retry sees no un-replaced failed turn in the expanded active history.
+				expect(await session.retry()).toBe(false);
+				await session.waitForIdle();
+				expect(requests).toHaveLength(2);
+				expect(countMarkers(session)).toBe(markersAfterLiveRetry);
 			},
 		},
 	);

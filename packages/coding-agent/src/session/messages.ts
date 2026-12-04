@@ -1395,12 +1395,15 @@ export function withoutLeftOutTurns<T extends AgentMessage>(message: T): T {
 
 /**
  * The first real continuation boundary after `messages[index]`; undefined when none follows.
- * Skips per-call context messages, rows excluded from model context (`excludeFromContext`), eval runtime snapshots,
- * empty/malformed custom or hook rows that never reach the model, and non-user `custom` messages that carry no
- * durable `startedTurn: true` evidence (a `triggerTurn: false` note, and a legacy custom row an older build wrote,
- * where it is ambiguous whether the row started a turn). The live context still held the turns left out after
- * `messages[index]` ({@link getLeftOutTurns}) when it sent that boundary, unless it is an assistant turn: a retry
- * drops a failed turn before asking again, and the retry's answer comes next.
+ * Skips per-call context messages, rows excluded from model context (`excludeFromContext`), eval runtime snapshots
+ * (which reach the model as runtime context but are not conversation turns), custom or hook rows with malformed
+ * content, and non-user `custom` messages that carry no durable `startedTurn: true` evidence (including
+ * `triggerTurn: false` notes and legacy custom rows written by older builds where it is ambiguous whether the row
+ * started a turn). If a skipped row itself carries a failed assistant turn (e.g. a Retry past a custom note that
+ * failed again as F2), that assistant turn is returned so the earlier failure on `messages[index]` is not restored.
+ * The live context still held the turns left out after `messages[index]` ({@link getLeftOutTurns}) when it sent that
+ * boundary, unless it is an assistant turn: a retry drops a failed turn before asking again, and the retry's answer
+ * comes next.
  */
 export function messageAfterLeftOutTurns(messages: readonly AgentMessage[], index: number): AgentMessage | undefined {
 	for (let next = index + 1; next < messages.length; next++) {
@@ -1412,6 +1415,8 @@ export function messageAfterLeftOutTurns(messages: readonly AgentMessage[], inde
 			(message.role === "custom" && !isUserAuthoredMessage(message) && message.startedTurn !== true) ||
 			isEvalStateContext(message)
 		) {
+			const interveningAssistant = getLeftOutTurns(message)?.find(turn => turn.role === "assistant");
+			if (interveningAssistant) return interveningAssistant;
 			continue;
 		}
 		return message;
