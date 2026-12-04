@@ -52,7 +52,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { AssistantMessage, ImageContent, Message, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
-import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { copyLeftOutErrorTurns, copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	ContainerPath,
 	isRecord,
@@ -808,6 +808,7 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 					timestamp: message.timestamp,
 				};
 	copyPerCallContextMessage(userMessage, message);
+	copyLeftOutErrorTurns(userMessage, message);
 	if (typeof message.content === "string") {
 		if (message.content.length === 0) return message.role === "user" ? message : userMessage;
 		return { ...userMessage, content: renderSteeringEnvelope(message.content) };
@@ -1383,6 +1384,9 @@ function convertOneCached(m: AgentMessage, interruptedNext: boolean): Message[] 
 	if (cached !== undefined && cached.interruptedNext === interruptedNext) return cached.fragment;
 	const fragment = convertOne(m, interruptedNext);
 	for (const message of fragment) copyPerCallContextMessage(message, m);
+	// The turns a rebuild left out after `m` follow its last fragment.
+	const last = fragment.at(-1);
+	if (last) copyLeftOutErrorTurns(last, m);
 	if (!isColdMessage(m)) convertCache.set(m, { interruptedNext, fragment });
 	return fragment;
 }

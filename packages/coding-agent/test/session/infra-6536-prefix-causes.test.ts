@@ -950,3 +950,48 @@ it("O4: a resume keeps the declaration of a withdrawn tool", async () => {
 		},
 	);
 }, 60_000);
+
+// The failed request at low effort stays in the live context, so the next request sends its low control before the
+// failed prompt and a high one before its own. The rebuild leaves the empty error turn out: the resumed request must
+// still send both controls where the live request sent them.
+it("O6: a warm resume after an empty 429 at another effort keeps the controls the live requests sent", async () => {
+	const controls = (request: MessagesRequest) =>
+		request.messages.flatMap((message, index) => (message.role === "system" ? [{ index, message }] : []));
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 2 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Answer at high effort");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await promptWithEmptyRateLimit(session);
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Answer at high effort again");
+
+			expect(requests).toHaveLength(3);
+			const live = requests[2]!;
+			const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
+			const highControl = { role: "system", content: [], output_config: { effort: "high" } };
+			expect(controls(live)).toEqual([
+				{ index: 2, message: lowControl },
+				{ index: 4, message: highControl },
+			]);
+			expect(textOf(live.messages[3]?.content)).toContain("Refused prompt");
+			expect(textOf(live.messages[5]?.content)).toContain("Answer at high effort again");
+		},
+		{
+			resume: async (session, requests) => {
+				expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+				const before = requests.at(-1)!;
+				await session.prompt("Continue in the resumed process");
+
+				expect(requests).toHaveLength(4);
+				const after = requests[3]!;
+				expectContinues(before, after);
+				expect(controls(after)).toEqual(controls(before));
+				expect({ ...after, messages: [] }).toEqual({ ...before, messages: [] });
+			},
+		},
+	);
+}, 60_000);
