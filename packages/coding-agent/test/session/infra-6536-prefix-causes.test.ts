@@ -906,6 +906,66 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		);
 	}, 60_000);
 
+	// A handoff on Anthropic keeps tools attached for the cache and omits `tool_choice`, except while an attached tool
+	// is one the provider runs itself (such as Umans' gateway `web_search`), where only `tool_choice: none` prevents
+	// the provider from running it.
+	it("O13: a handoff keeps tool_choice none on Anthropic while the provider runs an attached tool", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-handoff-provider-run-tool-");
+		const umansModelsYml = `providers:
+  umans:
+    baseUrl: https://api.code.umans.ai
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: umans-test-key
+    headers:
+      X-Umans-Websearch-Provider: native
+    models:
+      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text], contextWindow: 200000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`;
+		await Bun.write(dir.join("models.yml"), umansModelsYml);
+		const requests: MessagesRequest[] = [];
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (input, init) => {
+				if (String(input) !== "https://api.code.umans.ai/v1/messages") {
+					throw new Error(`Unexpected request to ${String(input)}`);
+				}
+				requests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+				return answer(requests.length, { cacheWriteTokens: 100 });
+			}),
+		);
+		const authStorage = createInMemoryAuthStorage();
+		try {
+			const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+			const model = modelRegistry.find("umans", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected the umans claude-sonnet-4-5 model");
+			const { session } = await createAgentSession({
+				...gatewaySessionOptions(dir),
+				sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({ "providers.cacheRetention": "long", "compaction.keepRecentTokens": 1 }),
+				model,
+				thinkingLevel: ThinkingLevel.High,
+				toolNames: ["read", "web_search"],
+				contextFiles: [],
+				skills: [],
+			});
+			try {
+				await session.prompt("task");
+				await session.handoff();
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			fetchSpy.mockRestore();
+			authStorage.close();
+		}
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0]?.tool_choice).toBeUndefined();
+		expect(requests[1]?.tool_choice).toEqual({ type: "none" });
+	}, 60_000);
+
 	it("N6: a side turn on a budget-thinking model sends the main loop's thinking budget", async () => {
 		// A `/btw` side turn after the run sends the run's `thinkingBudgets.low` budget, not the provider's own default.
 		await expectSideRequestReadsRun(gatewayModelsWithSonnet45Yml(), "claude-sonnet-4-5", ThinkingLevel.Low, session =>

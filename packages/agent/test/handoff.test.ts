@@ -289,6 +289,45 @@ describe("handoff helpers", () => {
 		expect(completeSimpleSpy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual([undefined, "none"]);
 	});
 
+	test("generateHandoffFromContext keeps tool_choice none on Anthropic while the provider runs an attached tool", async () => {
+		const completeSimpleSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "## Goal\nGo" }]));
+		// With its web search header the Umans gateway runs `web_search` itself: only `none` keeps that search from
+		// running, since its call never reaches a client that could drop it.
+		const umans = { ...getTestModel(), provider: "umans", baseUrl: "https://api.code.umans.ai" };
+		const webSearch = { ...createHandoffTool(), name: "web_search" };
+		const context = {
+			systemPrompt: ["Live system prompt"],
+			tools: [webSearch],
+			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
+		};
+
+		await generateHandoffFromContext(context, umans, {
+			streamOptions: { apiKey: "test-key", headers: { "X-Umans-Websearch-Provider": "native" } },
+		});
+
+		expect(completeSimpleSpy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual(["none"]);
+	});
+
+	test("generateHandoffFromContext omits tool_choice on Anthropic when no attached tool is provider-run", async () => {
+		const completeSimpleSpy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "## Goal\nGo" }]));
+		const umans = { ...getTestModel(), provider: "umans", baseUrl: "https://api.code.umans.ai" };
+		const context = {
+			systemPrompt: ["Live system prompt"],
+			tools: [createHandoffTool()],
+			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
+		};
+
+		await generateHandoffFromContext(context, umans, {
+			streamOptions: { apiKey: "test-key", headers: { "X-Umans-Websearch-Provider": "native" } },
+		});
+
+		expect(completeSimpleSpy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual([undefined]);
+	});
+
 	test("generateHandoffFromContext surfaces unrelated provider 400 without retrying", async () => {
 		const completeSimpleSpy = vi
 			.spyOn(ai, "completeSimple")

@@ -48,6 +48,7 @@ import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { providerRunsAttachedTool } from "../provider-run-tools";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
@@ -1208,8 +1209,14 @@ export async function generateHandoffFromContext(
 ): Promise<string> {
 	// Anthropic Messages keys its messages cache on `tool_choice`, and a live turn sends none, so a `none` there
 	// would write the whole conversation to the cache again: that request sends none either and keeps the live
-	// tools only for the cache. Elsewhere `none` keeps the model from calling them.
-	const toolChoice = isAnthropicMessagesModel(model) ? undefined : ("none" as const);
+	// tools only for the cache, unless one is a tool the provider runs itself, which only `none` keeps from running.
+	// Elsewhere `none` keeps the model from calling them.
+	const { headers, signal } = options.streamOptions;
+	const attachedTools = context.inactiveTools ? [...(context.tools ?? []), ...context.inactiveTools] : context.tools;
+	const toolChoice =
+		isAnthropicMessagesModel(model) && !(await providerRunsAttachedTool(model, attachedTools, headers, signal))
+			? undefined
+			: ("none" as const);
 	const requestOptions = { ...options.streamOptions, toolChoice };
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
