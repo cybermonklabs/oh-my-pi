@@ -2724,7 +2724,8 @@ describe("AgentSession retry fallback", () => {
 				await current.waitForIdle();
 				expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
 				expect(current.requestedModel?.id).toBe(primary.id);
-				expect(mock.calls[1]?.context.systemPrompt).toContain("edit:replace:1");
+				// The route's switch renders the fallback's prompt more than once (its install, then the held settings due).
+				expect(mock.calls[1]?.context.systemPrompt?.[0]).toMatch(/^edit:replace:\d+$/);
 				expect(agent.state.systemPrompt).toContain("personality:friendly");
 				expect(fallbackEvents).toHaveLength(1);
 				return;
