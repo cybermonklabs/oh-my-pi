@@ -207,10 +207,11 @@ export class ModelControls {
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
 	/**
-	 * Whether a cut came after {@link #autoResolvedLevel} was resolved: no cached conversation carries that level any
-	 * more, so the next user turn classifies again on every model ({@link applyAutoThinkingLevel}).
+	 * The level the last ordinary user turn on `auto` resolved, which the next one keeps where a level change rewrites
+	 * the cached prefix ({@link applyAutoThinkingLevel}). An `ultrathink` turn leaves it as it is; a cut (a compaction)
+	 * or a level or model change clears it.
 	 */
-	#autoLevelReleased = false;
+	#autoBaseLevel: Effort | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
 
 	constructor(
@@ -299,6 +300,7 @@ export class ModelControls {
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
 		this.#autoThinking = level === AUTO_THINKING;
 		this.#autoResolvedLevel = undefined;
+		this.#autoBaseLevel = undefined;
 		this.#thinkingLevel =
 			level === AUTO_THINKING
 				? clampThinkingLevelToCeiling(
@@ -318,6 +320,7 @@ export class ModelControls {
 		this.#thinkingLevel = level;
 		this.#autoThinking = auto;
 		this.#autoResolvedLevel = resolved;
+		this.#autoBaseLevel = undefined;
 		this.#applyThinkingLevelToAgent(level);
 	}
 
@@ -618,6 +621,7 @@ export class ModelControls {
 			const previousLevel = this.#thinkingLevel;
 			this.#autoThinking = true;
 			this.#autoResolvedLevel = undefined;
+			this.#autoBaseLevel = undefined;
 			this.#thinkingLevel = provisional;
 			if (!wasAuto) {
 				this.#host.clearInheritedProviderPromptCacheKey();
@@ -637,6 +641,7 @@ export class ModelControls {
 		const wasAuto = this.#autoThinking;
 		this.#autoThinking = false;
 		this.#autoResolvedLevel = undefined;
+		this.#autoBaseLevel = undefined;
 		const effectiveLevel = resolveThinkingLevelForModel(
 			this.#model,
 			clampThinkingLevelToCeiling(this.#model, level, this.#thinkingLevelCeiling),
@@ -714,8 +719,9 @@ export class ModelControls {
 	 * Bounded by a timeout + abort; on failure it preserves the last classified
 	 * level, or uses the provisional concrete level before the first resolution.
 	 * Where a change of level rewrites the cached prefix ({@link effortChangeKeepsPrefix}),
-	 * a level resolved since the last cut stays and the turn is not classified:
-	 * only a cut, a deliberate level or model change, or `ultrathink` moves it.
+	 * the level the last ordinary turn resolved since the last cut or level or model
+	 * change stays and the turn is not classified. `ultrathink` raises the level for
+	 * its own turn only: the next ordinary turn goes back to that level.
 	 * Never throws into the turn, and never clears `#autoThinking`.
 	 */
 	async applyAutoThinkingLevel(promptText: string, generation: number, solutionSpace?: string): Promise<void> {
@@ -726,20 +732,20 @@ export class ModelControls {
 		// nothing to pick — skip classification rather than discard its result.
 		if (getSupportedEfforts(model).length === 0) return;
 
+		const ultrathink = this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink");
 		let resolved: Effort | undefined;
-		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) {
+		if (ultrathink) {
 			// The user explicitly asked for maximum thinking; bypass the classifier
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.
 			resolved = clampAutoThinkingEffort(model, Effort.Max);
 		} else if (
-			this.#autoResolvedLevel !== undefined &&
-			!this.#autoLevelReleased &&
+			this.#autoBaseLevel !== undefined &&
 			!effortChangeKeepsPrefix(model, resolveKimiApiFormat(this.#host.settings))
 		) {
 			// The level goes out as the request's own effort, ahead of every cached message: another level would write
 			// the whole conversation to the cache again with no new content before it.
-			return;
+			resolved = this.#autoBaseLevel;
 		} else {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), ModelControls.#AUTO_THINKING_TIMEOUT_MS);
@@ -778,10 +784,12 @@ export class ModelControls {
 
 		const effort = clampThinkingLevelToCeiling(
 			model,
-			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
+			resolved ?? this.#autoBaseLevel ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
 			this.#thinkingLevelCeiling,
 		);
 		if (effort === undefined) return;
+		// The ordinary level an `ultrathink` turn leaves for the next one; a failed classification resolved none.
+		if (!ultrathink && resolved !== undefined) this.#autoBaseLevel = effort;
 		this.#resolveAutoThinkingLevel(effort);
 	}
 
@@ -790,7 +798,7 @@ export class ModelControls {
 	 * level it resolved stays ({@link applyAutoThinkingLevel}).
 	 */
 	releaseAutoThinkingLevel(): void {
-		this.#autoLevelReleased = true;
+		this.#autoBaseLevel = undefined;
 	}
 
 	/**
@@ -823,7 +831,6 @@ export class ModelControls {
 	#resolveAutoThinkingLevel(effort: Effort): void {
 		const shouldPersistResolution = this.#thinkingLevel !== effort;
 		this.#autoResolvedLevel = effort;
-		this.#autoLevelReleased = false;
 		this.#thinkingLevel = effort;
 		this.#applyThinkingLevelToAgent(effort);
 		if (shouldPersistResolution) {
