@@ -1781,11 +1781,12 @@ mod tests {
 	/// A process group id is a pid number, which a new group can take once
 	/// the last member of the group is reaped. So the hard wave of
 	/// `terminate_tree` signals the root's group only while the root or a
-	/// captured descendant, each still the process pinned, is in it. Here the
-	/// root exits on the TERM, and its one descendant ignores it in a session
-	/// of its own. `stranger` stays in the root's group though the walk never
-	/// saw it: it stands in for a group that took the id over, which a test
-	/// cannot force. The descendant gets the KILL, the stranger does not.
+	/// pinned member captured before TERM is still in it. Here the root exits
+	/// on TERM, and its one descendant ignores TERM in a session of its own.
+	/// `stranger` joins `root_pid`'s group only during the grace wait, after
+	/// the initial group members were captured and the root exited, modeling an
+	/// unrelated group taking the id over. The descendant gets the KILL, the
+	/// newcomer does not.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn the_hard_wave_signals_the_group_only_while_a_pinned_process_is_in_it() {
@@ -1793,6 +1794,7 @@ mod tests {
 			io::{BufRead as _, BufReader},
 			os::unix::process::CommandExt as _,
 			process::{Command, Stdio},
+			sync::atomic::{AtomicBool, Ordering},
 			time::Instant,
 		};
 
@@ -1813,16 +1815,6 @@ mod tests {
 				.unwrap();
 			let detached_pid: i32 = line.trim().parse().unwrap();
 			let root_pid = i32::try_from(root.id()).unwrap();
-			let mut stranger = Command::new("sh")
-				.args(["-c", "trap '' TERM; echo; exec sleep 30"])
-				.process_group(root_pid)
-				.stdout(Stdio::piped())
-				.spawn()
-				.expect("spawn the stranger");
-			// It ignores TERM once it has written its line.
-			BufReader::new(stranger.stdout.take().unwrap())
-				.read_line(&mut line)
-				.unwrap();
 			// The child leaves the root's group once `setsid` runs.
 			let deadline = Instant::now() + Duration::from_secs(5);
 			// SAFETY: plain syscall without pointer arguments.
@@ -1832,25 +1824,168 @@ mod tests {
 			let pinned = Process::from_pid(root_pid);
 			let detached = Process::from_pid(detached_pid);
 			let (Some(pinned), Some(detached)) = (pinned, detached) else {
-				let _ = stranger.kill();
-				let _ = stranger.wait();
 				let _ = root.kill();
 				let _ = root.wait();
 				panic!("errno {errno}: running processes are pinned");
 			};
-			let exited = pinned
-				.terminate_tree(true, 300, 5_000, CancelToken::default())
-				.await
-				.expect("terminate the tree");
+			let term_done = AtomicBool::new(false);
+			let (term_res, (mut stranger, spawned_before_done)) = tokio::join!(
+				async {
+					let res = pinned
+						.terminate_tree(true, 600, 5_000, CancelToken::default())
+						.await;
+					term_done.store(true, Ordering::Release);
+					res
+				},
+				async {
+					let exit_deadline = Instant::now() + Duration::from_secs(2);
+					while pinned.status() == ProcessStatus::Running && Instant::now() < exit_deadline {
+						tokio::time::sleep(Duration::from_millis(10)).await;
+					}
+					// `root` exited on TERM (still unreaped, so Linux allows joining
+					// `root_pid`'s pgid). Joining now models a newcomer reusing the
+					// group id after every pinned member of the original group
+					// exited.
+					let mut stranger = Command::new("sh")
+						.args(["-c", "trap '' TERM; echo; exec sleep 30"])
+						.process_group(root_pid)
+						.stdout(Stdio::piped())
+						.spawn()
+						.expect("spawn the newcomer");
+					let mut ready = String::new();
+					BufReader::new(stranger.stdout.take().unwrap())
+						.read_line(&mut ready)
+						.unwrap();
+					let before_done = !term_done.load(Ordering::Acquire);
+					(stranger, before_done)
+				}
+			);
+			let exited = term_res.expect("terminate the tree");
 			let stranger_runs = stranger.try_wait().unwrap().is_none();
 			let detached_status = detached.status();
 			let _ = stranger.kill();
 			let _ = stranger.wait();
 			let _ = detached.signal(KILL_SIGNAL);
 			let _ = root.wait();
+			assert!(spawned_before_done, "errno {errno}: newcomer joined during the grace wait");
 			assert!(exited, "errno {errno}: the tree exited");
 			assert_eq!(detached_status, ProcessStatus::Exited, "errno {errno}: the descendant died");
 			assert!(stranger_runs, "errno {errno}: the group's KILL spared the stranger");
+		}
+	}
+
+	/// When `group: true` targets a process group with a member reparented out
+	/// of the root's descendant tree (such as a daemon whose intermediate parent
+	/// exited before termination), `terminate_tree` must still wait for that
+	/// original group member and escalate to KILL when it ignores TERM — both
+	/// when the root has no other surviving descendants and when a detached
+	/// descendant in another session also outlives the grace period.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn terminate_tree_kills_reparented_group_members() {
+		use std::{
+			io::{BufRead as _, BufReader},
+			os::unix::process::CommandExt as _,
+			process::{Command, Stdio},
+			time::Instant,
+		};
+
+		for errno in [libc::ENOSYS, libc::EPERM, 0] {
+			let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+			for with_detached in [false, true] {
+				let script = if with_detached {
+					"trap '' TERM; setsid sleep 30 & echo \"detached $!\"; trap - TERM; (sh -c 'trap \
+					 \"\" TERM; echo ready; exec sleep 30' & echo \"daemon $!\"); wait"
+				} else {
+					"(sh -c 'trap \"\" TERM; echo ready; exec sleep 30' & echo \"daemon $!\"); exec \
+					 sleep 30"
+				};
+				let mut root = Command::new("sh")
+					.args(["-c", script])
+					.process_group(0)
+					.stdout(Stdio::piped())
+					.spawn()
+					.expect("spawn sh");
+				let root_pid = i32::try_from(root.id()).unwrap();
+				let mut reader = BufReader::new(root.stdout.take().unwrap());
+				let expected_lines = if with_detached { 3 } else { 2 };
+				let mut daemon_pid = None;
+				let mut detached_pid = None;
+				let mut ready = false;
+				for _ in 0..expected_lines {
+					let mut line = String::new();
+					reader.read_line(&mut line).unwrap();
+					let trimmed = line.trim();
+					if let Some(rest) = trimmed.strip_prefix("daemon ") {
+						daemon_pid = Some(rest.parse::<i32>().unwrap());
+					} else if let Some(rest) = trimmed.strip_prefix("detached ") {
+						detached_pid = Some(rest.parse::<i32>().unwrap());
+					} else if trimmed == "ready" {
+						ready = true;
+					}
+				}
+				assert!(ready, "errno {errno} detached={with_detached}: daemon armed TERM trap");
+				let daemon_pid = daemon_pid.expect("daemon pid");
+				let pinned = Process::from_pid(root_pid).expect("pin root");
+				let daemon = Process::from_pid(daemon_pid).expect("pin daemon");
+				let detached = detached_pid.map(|pid| Process::from_pid(pid).expect("pin detached"));
+				// Wait for the intermediate subshell to exit so `daemon` is no
+				// longer in `root`'s descendant tree, and for `detached` to leave
+				// `root_pid`'s group.
+				let deadline = Instant::now() + Duration::from_secs(5);
+				while Instant::now() < deadline {
+					let reparented = pinned
+						.live_descendants()
+						.iter()
+						.all(|d| d.pid() != daemon_pid);
+					let detached_left = detached_pid.is_none_or(|pid| {
+						// SAFETY: plain syscall without pointer arguments.
+						let pgid = unsafe { libc::getpgid(pid) };
+						pgid != root_pid
+					});
+					if reparented && detached_left {
+						break;
+					}
+					std::thread::sleep(Duration::from_millis(10));
+				}
+				assert!(
+					pinned
+						.live_descendants()
+						.iter()
+						.all(|d| d.pid() != daemon_pid),
+					"errno {errno} detached={with_detached}: daemon reparented out of root's tree"
+				);
+				assert_eq!(
+					daemon.group_id(),
+					Some(root_pid),
+					"errno {errno} detached={with_detached}: daemon stayed in root's group"
+				);
+				let exited = pinned
+					.terminate_tree(true, 100, 5_000, CancelToken::default())
+					.await
+					.expect("terminate the tree");
+				let daemon_status = daemon.status();
+				let detached_status = detached.as_ref().map(Process::status);
+				let _ = daemon.signal(KILL_SIGNAL);
+				if let Some(d) = &detached {
+					let _ = d.signal(KILL_SIGNAL);
+				}
+				let _ = root.kill();
+				let _ = root.wait();
+				assert!(exited, "errno {errno} detached={with_detached}: the tree exited");
+				if let Some(st) = detached_status {
+					assert_eq!(
+						st,
+						ProcessStatus::Exited,
+						"errno {errno} detached={with_detached}: detached descendant died"
+					);
+				}
+				assert_eq!(
+					daemon_status,
+					ProcessStatus::Exited,
+					"errno {errno} detached={with_detached}: reparented group member died"
+				);
+			}
 		}
 	}
 }
