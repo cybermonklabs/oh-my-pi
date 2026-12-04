@@ -1,0 +1,5 @@
+Head c77f4e04a (job z2qqc, every step exit 0):
+- pi-shared 53 pass, 0 fail (provider-refusal and stall-watchdog); pi-legion 336 pass, 0 fail, 0 skip (model-fallback, legion, turn-outcome, stall-abort, stall-evidence, stall-exits); pi-envoy envoy.test.ts 114 pass, 0 fail (bun's summary also prints 2 skip, for two tests of other describes that the name filter does not select, both skipped by describe.skipIf; none of the 114 named tests skips), card-wake.test.ts 79 pass, 0 fail.
+- tsc --noEmit exit 0 in pi-shared, pi-legion and pi-envoy; go build ./... exit 0; go test -run '^$' ./... exit 0.
+- Go: supervise 7 of 7 named functions pass, api 1 of 1 passes; no failure, no skip.
+- pi-legion at this head (.omp-pin on the router's release): packages/pi-legion/src keeps no cooldown deadline, sets no session's model, makes no return and has no cyber-policy ladder; its one call into Oh My Pi on a failure is models.recordFailure(route, {reason}) in src/model-fallback.ts, for a content-filter end of a settled turn, against the route the host showed (ctx.models.current() in its assistant_message, awaited while the refused reply's run still runs) for that reply.

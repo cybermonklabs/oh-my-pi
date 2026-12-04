@@ -1,0 +1,23 @@
+fix(pi-legion,pi-shared): record a refusal against its run's whole route; watch a start from its args
+
+GPT-6.1 Sol's review of #6963 at caa2282a (dispatch://LINUX-2309/comment/3905b34d-00b5-4fe0-80fe-7972e8144ff5):
+
+- The plugin rebuilt the refused reply's route from its bare provider and id, so a refusal of an
+  `@upstream` selection cooled the route without its pin and left the refusing route open. The
+  plugin now keeps the route the host shows in its `assistant_message` of a refused reply, which
+  the agent loop awaits while that reply's run still runs on its route (a run keeps one route from
+  start to end), and records the failure against that route at the run's end. A refused reply
+  whose route the host never showed is recorded nowhere, with one warning. New rows: the unit rows
+  of an `@upstream` route and of replies kept apart by time, and a real-binary row with an
+  OpenRouter model of the OpenAI API selected `@cerebras` by `--model`, whose cooldown names the
+  whole route and whose next assignment goes to the chain's next model. Shared test code: the
+  harness's `StandinProvider` takes `api: "openai-completions"` (served under `/openai`), and
+  `LegionPaneOptions.args` puts words on omp's command line in a pane's first life, since a
+  configured model role resolves within `enabledModels` to the unpinned model.
+- The stall watch read `event.input` of a `tool_execution_start`, which Oh My Pi carries under
+  `args`: a start whose `tool_call` it never saw threw and left the call unwatched.
+  `ToolExecutionStartEvent` now describes `args`, and a call opened from a start takes its
+  arguments from there. New row: an unpaired bash start with only `args` opens a watched call with
+  its deadline.
+
+Dispatch: LINUX-2309

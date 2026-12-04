@@ -285,3 +285,12 @@ cybermonklabs/legion:
 - Posts: 5a4d5731 (step 1), 1860d969 (step 2), a221c1b9 (fix round, under 998d67da).
 - Next: c-replay result; Sol's verdict on caa2282a -> review via own gh App; enqueue (expectedHeadOid) + INFRA-6469 jump ask
   with merge-tree Job (jobrunner/mergetree-6963.sh, run at main's tip).
+
+## #6963 round 3 (Sol at caa2282a) - 2026-12-04 20:10Z
+Head c77f4e04ab (tree 039be8ab, pre-run frn6m 5/5 omp rows). @upstream route: pi-legion keeps ctx.models.current()
+in its assistant_message handler per refused reply (provider/model/timestamp), records it at agent_end. Row 5 (omp):
+openrouter OpenAI-API stand-in + `--model openrouter/strong-model@cerebras` (harness: StandinProvider.api,
+LegionPaneOptions.args); fails at caa2282a (7h5kk). Stall watch reads tool_execution_start args; row fails at main (xxxkg).
+c-legion-tests z2qqc/8ktj7, c-member-tests and c-gate recorded at c77f4e04. Post 25a83c57 under 998d67da.
+c-replay v18 run 2 at c77f4e04: (a) 5gjnv as written, (b) wsqj4 variant, run 4 again 8mgzl (worker Member2309r7.CReplay164134).
+Oh My Pi gap noted to the architect: a model role with @upstream loses its pin under enabledModels (main.ts:1812-1830).
