@@ -308,6 +308,9 @@ struct ListSpec {
 	device:   Option<FileId>,
 	/// Identify the directory, for loop detection.
 	identify: bool,
+	/// Counts the traversal's directory opens by path.
+	#[cfg(test)]
+	by_path:  Arc<AtomicUsize>,
 }
 
 /// Opens and lists one directory (at absolute `abs`) into `listing`
@@ -323,7 +326,11 @@ async fn list(
 	let dir = match open {
 		Open::Opened(dir) => dir,
 		Open::Child(parent, name) => session.open_child(parent, name).await?,
-		Open::Path(path) => session.open_dir(path).await?,
+		Open::Path(path) => {
+			#[cfg(test)]
+			spec.by_path.fetch_add(1, Ordering::Relaxed);
+			session.open_dir(path).await?
+		},
 	};
 	if let Some(device) = spec.device {
 		let id = session.identify_dir(&dir).await.ok();
@@ -582,7 +589,7 @@ impl Drop for Stack {
 /// Directory handles kept open down the stack for relative child opens;
 /// deeper directories open by path, so deep trees cannot exhaust
 /// descriptors.
-const MAX_OPEN_DIRS: usize = 64;
+pub(crate) const MAX_OPEN_DIRS: usize = 64;
 
 /// Where a [`Tree`] is in its traversal.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -733,6 +740,8 @@ impl Tree {
 				held: 0,
 				exhausted: false,
 				scratch: Vec::new(),
+				#[cfg(test)]
+				by_path: Arc::default(),
 			},
 		})
 	}
@@ -757,6 +766,18 @@ impl Tree {
 			},
 			_ => {},
 		}
+	}
+
+	/// Directories the traversal opened by path so far.
+	#[cfg(test)]
+	pub(crate) fn opened_by_path(&self) -> usize {
+		self.cx.by_path.load(Ordering::Relaxed)
+	}
+
+	/// Directory handles the stack holds open.
+	#[cfg(test)]
+	pub(crate) fn open_handles(&self) -> usize {
+		self.stack.0.iter().filter(|frame| frame.dir.is_some()).count()
 	}
 
 	/// Runs the traversal to the next report.
@@ -915,6 +936,9 @@ struct Cx {
 	exhausted: bool,
 	/// Walk-relative path of a subdirectory considered for reading ahead.
 	scratch:   Vec<u8>,
+	/// Counts directory opens by path.
+	#[cfg(test)]
+	by_path:   Arc<AtomicUsize>,
 }
 
 /// `bytes` (built from encoded `OsStr` pieces) as a path.
@@ -1127,6 +1151,8 @@ impl Cx {
 			ignores: self.ignorer.as_ref().map(Ignorer::sources),
 			device,
 			identify: self.opts.follow == Follow::Always,
+			#[cfg(test)]
+			by_path: Arc::clone(&self.by_path),
 		}
 	}
 
