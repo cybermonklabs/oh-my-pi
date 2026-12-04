@@ -2115,36 +2115,33 @@ export class SessionAdvisors {
 	}
 
 	/**
-	 * Whether `advisor` passes over `model`: it cannot replay the advisor's history, refused its content, or
-	 * is a route the batch walked away from.
+	 * Whether `advisor` passes over `model`: it refused the advisor's content, or is a route the batch walked away
+	 * from. A route that cannot replay the advisor's provider-native compaction is not passed over: the batch's
+	 * maintenance gives it a history it reads ({@link #maintainAdvisorContext}).
 	 */
 	#advisorExcludes(advisor: ActiveAdvisor, model: Model): boolean {
 		const route = formatModelStringWithRouting(model);
-		return (
-			advisor.refusedRoutes.has(route) ||
-			advisor.heldRoutes.has(route) ||
-			!this.#canReplayAdvisorHistory(advisor, model)
-		);
+		return advisor.refusedRoutes.has(route) || advisor.heldRoutes.has(route);
 	}
 
-	/** The compaction method the advisor's history compacts with, or undefined while compaction is off. */
+	/**
+	 * The compaction method the advisor's history compacts with, `remote` when the configured order names it, else
+	 * `soft`; undefined when the order names no method. Automatic compaction (`compaction.enabled`) is read apart.
+	 */
 	#advisorCompactionMethod(): "remote" | "soft" | undefined {
-		const configuredCompaction = cfgCompaction.get(this.#host.settings);
-		const methods = resolveCompactionMethodOrder(configuredCompaction.methodOrder);
-		if (!configuredCompaction.enabled || methods.length === 0) return undefined;
+		const methods = resolveCompactionMethodOrder(cfgCompaction.get(this.#host.settings).methodOrder);
+		if (methods.length === 0) return undefined;
 		return methods.includes("remote") ? "remote" : "soft";
 	}
 
 	/**
 	 * Whether the advisor's history, with a batch of `batchTokens`, fits a route without compaction: its count is
 	 * under that route's compaction threshold (a route with no known window fits). The history is counted once;
-	 * each route is judged on the tool definitions it is sent and its own window and threshold.
+	 * each route is judged on the tool definitions it is sent and its own window and threshold, whether or not
+	 * automatic compaction is on, as a session's context is (`SessionMaintenance.contextFitsModel`): an oversized
+	 * request overflows either way.
 	 */
-	#advisorContextFit(
-		advisor: ActiveAdvisor,
-		batchTokens: number,
-		compactionMethod: "remote" | "soft",
-	): (model: Model) => boolean {
+	#advisorContextFit(advisor: ActiveAdvisor, batchTokens: number): (model: Model) => boolean {
 		const agent = advisor.agent;
 		// Provider usage (including cache reads and generated output) is the
 		// trustworthy anchor for accumulated context. Add only the trailing incoming
@@ -2172,11 +2169,9 @@ export class SessionAdvisors {
 							sourceRevision: this.#host.settings.revision,
 						}),
 				);
-				const settings = resolveMethodSettings(
-					resolveModelCompactionSettings(this.#host.settings, model),
-					compactionMethod,
-				);
-				fit = !shouldCompact(tokens, model.contextWindow ?? 0, settings);
+				// The threshold, which no compaction method moves, judged with automatic compaction on or off.
+				const settings = resolveMethodSettings(resolveModelCompactionSettings(this.#host.settings, model), "soft");
+				fit = !shouldCompact(tokens, model.contextWindow ?? 0, { ...settings, enabled: true });
 				fitting.set(route, fit);
 			}
 			return fit;
@@ -2231,17 +2226,15 @@ export class SessionAdvisors {
 	 * ({@link ActiveAdvisor.batchTokens}), serves only when no other open route does. The batch runs at the effort
 	 * of the candidate's spelling, else the requested effort, on the requested route too, so an advisor back on its
 	 * primary runs at its configured effort again. A cooldown past `retry.maxDelayMs` ends the run with the router's
-	 * stop, and the runtime ends the batch with it ({@link AdvisorRuntime}): nothing goes to a cooling route, no
-	 * retry resends the batch and no failure is recorded. With no route that can serve and none cooling (no key),
-	 * the requested route serves, and its own key resolution fails the batch.
+	 * stop, which ends the batch's walk, and the runtime keeps the batch to go with the next update
+	 * ({@link AdvisorRuntime}): nothing goes to a cooling route, no retry resends the batch once the cooldown ends and
+	 * no failure is recorded. With no route that can serve and none cooling (no key), the requested route serves, and
+	 * its own key resolution fails the batch.
 	 */
 	async #chooseAdvisorRoute(advisor: ActiveAdvisor, request: AgentRouteRequest): Promise<AgentRouteChoice> {
 		const router = this.#host.modelRouter();
-		const compactionMethod = this.#advisorCompactionMethod();
 		const fits =
-			compactionMethod && advisor.batchTokens !== undefined
-				? this.#advisorContextFit(advisor, advisor.batchTokens, compactionMethod)
-				: undefined;
+			advisor.batchTokens !== undefined ? this.#advisorContextFit(advisor, advisor.batchTokens) : undefined;
 		const answer = await router.choose({
 			...this.#advisorRouteRequest(advisor, fits),
 			keySessionId: advisor.providerSessionId,
@@ -2277,6 +2270,8 @@ export class SessionAdvisors {
 			case "wait":
 				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
 			case "blocked":
+				// The kept batch chooses from the requested model again, the routes it walked away from included.
+				this.#resetRecoveryBudgets(advisor);
 				return { blocked: router.stopFor(answer.cooling) };
 			case "none":
 				return serve({ model: advisor.requested.model });
@@ -2602,19 +2597,34 @@ export class SessionAdvisors {
 		}
 		const incomingTokens = agent.tokenizer.countMessage(incoming);
 		advisor.batchTokens = incomingTokens;
-		const compactionMethod = this.#advisorCompactionMethod();
-		if (!compactionMethod) return false;
-		const fits = this.#advisorContextFit(advisor, incomingTokens, compactionMethod);
-
-		let advisorModel = agent.state.model;
+		const fits = this.#advisorContextFit(advisor, incomingTokens);
+		// The history is brought to a form that the route the batch's hook will take (the router's answer now) reads
+		// and fits, before the batch's first request, as a session's history is when its run changes route
+		// (`SessionMaintenance.fitContextToRoute`); a route the agent already holds is judged as it was installed (its
+		// window fitted). The advisor keeps no history behind a provider-native compaction: a route that cannot replay
+		// one gets the batch on a fresh context at the current primary cursor (the runtime's re-prime), which every
+		// route reads.
+		const routeNow = this.#advisorRouteNow(advisor, fits);
+		const newRoute = formatModelStringWithRouting(routeNow) !== formatModelStringWithRouting(agent.state.model);
+		let advisorModel = newRoute ? routeNow : agent.state.model;
+		if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) return true;
 		if (fits(advisorModel)) return false;
-
-		// 1. Try promotion first. A promotion writes the requested model only, so the history is fitted to the
-		// route the batch's hook will take for it, not to the target alone: while the target cools a route of its
-		// chain serves, and only a window the history fits takes the batch while another such route is open.
-		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
-			advisorModel = this.#advisorRouteNow(advisor, fits);
-			if (fits(advisorModel)) return false;
+		const compactionMethod = this.#advisorCompactionMethod();
+		// A new route takes no history it does not fit, with automatic compaction off too; with no method configured
+		// to compact it, the batch goes on a fresh context.
+		if (!compactionMethod) return newRoute;
+		if (cfgCompaction.get(this.#host.settings).enabled) {
+			// 1. Try promotion first. A promotion writes the requested model only, so the history is fitted to the
+			// route the batch's hook will take for it, not to the target alone: while the target cools a route of its
+			// chain serves, and only a window the history fits takes the batch while another such route is open.
+			if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
+				advisorModel = this.#advisorRouteNow(advisor, fits);
+				if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) return true;
+				if (fits(advisorModel)) return false;
+			}
+		} else if (!newRoute) {
+			// Automatic compaction off: the route the history grew on keeps it as it is.
+			return false;
 		}
 		const compactionSettings = resolveMethodSettings(
 			resolveModelCompactionSettings(this.#host.settings, advisorModel),
@@ -2625,9 +2635,6 @@ export class SessionAdvisors {
 			(message): message is AdvisorCompactionSummaryMessage => message.role === "compactionSummary",
 		);
 		const hasNativeHistory = previousSummary?.providerPayload?.type === "openaiResponsesHistory";
-		if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) {
-			throw new NativeCompactionError(new Error("Advisor model cannot replay its native compaction history"));
-		}
 
 		// 2. Run compaction on advisor messages
 		const pathEntries: SessionEntry[] = messages.map((message, i) => {

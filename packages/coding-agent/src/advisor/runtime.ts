@@ -305,7 +305,8 @@ export class AdvisorRuntime {
 	#advisorRegexSecretValues = new SecretValueSet();
 	#pending: PendingDelta[] = [];
 	/**
-	 * Deltas captured at boundaries the review cadence skipped. Their cursor
+	 * Deltas captured at boundaries the review cadence skipped, and batches a
+	 * route stop kept (with the updates queued behind them). Their cursor
 	 * span already counts as delivered (so in-place prunes realign instead of
 	 * resetting); the next dispatch sends them ahead of its own delta.
 	 */
@@ -1448,15 +1449,27 @@ export class AdvisorRuntime {
 					this.#failing = true;
 					this.#releaseFailureWaiters();
 					if (err instanceof ModelCooldownError) {
-						// A batch its route hook stopped: no retry resends it once a cooldown ends, and the host's
-						// recovery, which reads a provider's failure, is not asked. The stop shows in the advisor's
-						// status and notice; the next batch's run chooses its route again.
+						// A batch its route hook stopped: nothing went out, so no retry resends it once a cooldown ends,
+						// and the host's recovery, which reads a provider's failure, is not asked. The batch is kept, as a
+						// blocked choice keeps the turn's prompt and messages: it and every update queued behind it wait,
+						// in order, ahead of the next dispatched update, whose run chooses its route again. The stop shows
+						// in the advisor's status and notice.
+						// Rendered first, against the value set the batch was prepared under, and detached like a
+						// cadence-held update: the primary's per-turn prune may elide these messages in place.
+						const kept: PendingDelta = {
+							text: batch(),
+							rawMessages: rawMessages.map(message => ({ ...message })),
+							renderRevision: this.#renderRevision,
+							turns: finalTurns,
+							wip,
+						};
 						this.#rollbackFailedTurn(messageSnapshot);
 						this.#consecutiveFailures = 0;
 						this.#notifyFailureOnce(err);
-						this.#notifyTurnAbandoned();
-						this.#clearSeenContext();
-						this.#backlog = Math.max(0, this.#backlog - finalTurns);
+						const queued = this.#pending.splice(0);
+						const queuedTurns = queued.reduce((sum, delta) => sum + delta.turns, 0);
+						this.#held = [kept, ...queued, ...this.#held];
+						this.#backlog = Math.max(0, this.#backlog - finalTurns - queuedTurns);
 						this.#notifyWaiters();
 						continue;
 					}
