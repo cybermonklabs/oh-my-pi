@@ -68,16 +68,16 @@ describe("c-member-tests rows: review round 9 of the member (53d7e365), stops", 
 		});
 	});
 
-	it("round 9, Kimi finding 3 (reject an extension's triggerTurn with the fail-closed no_route stop), outcome only: an extension's pi.sendMessage with triggerTurn, while a fail-closed usage policy refuses every route, sends nothing, rejects, and the host reports the failed send", async () => {
-		let probe: (() => Promise<{ delivered: boolean }>) | undefined;
-		// The extension asks for a turn and reads what its send settles with.
+	it("round 9, Kimi finding 3 (reject an extension's triggerTurn with the fail-closed no_route stop), outcome only: an extension's pi.sendMessage with triggerTurn, while a fail-closed usage policy refuses every route, sends nothing, and the host reports the failed send", async () => {
+		let probe: (() => Promise<void>) | undefined;
+		// The extension asks for a turn; how its own send settles is the member's API (round 6, finding 12: before the
+		// member it returns nothing), so this row reads only what the host reports.
 		const triggersATurn: ExtensionFactory = pi => {
 			probe = async () => {
 				try {
 					await pi.sendMessage({ customType: "probe", content: PROBE, display: false }, { triggerTurn: true });
-					return { delivered: true };
 				} catch {
-					return { delivered: false };
+					// The host reports a failed send; the row reads that report.
 				}
 			};
 		};
@@ -95,13 +95,9 @@ describe("c-member-tests rows: review round 9 of the member (53d7e365), stops", 
 		});
 		usageDepleted();
 
-		const outcome = await probe!();
+		await probe!();
 		await live.waitForIdle();
 
-		expect({ requests: routesOf(requests), delivered: outcome.delivered, reported }).toEqual({
-			requests: [],
-			delivered: false,
-			reported: ["extension_send"],
-		});
+		expect({ requests: routesOf(requests), reported }).toEqual({ requests: [], reported: ["extension_send"] });
 	});
 });
