@@ -1,5 +1,12 @@
 import { type Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model, ProviderSessionState, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from "@oh-my-pi/pi-ai";
+import type {
+	Model,
+	ProviderSessionState,
+	ServiceTier,
+	ServiceTierByFamily,
+	ServiceTierFamily,
+	SimpleStreamOptions,
+} from "@oh-my-pi/pi-ai";
 import {
 	Effort,
 	realizesPriorityServiceTier,
@@ -11,6 +18,8 @@ import {
 	clearAnthropicFastModeFallback,
 	isAnthropicFastModeFallbackDisabled,
 } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import { sendsConfigurationUpdates } from "@oh-my-pi/pi-ai/providers/openai-configuration-update";
+import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import { isFireworksFastModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -47,6 +56,7 @@ import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycl
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
+import { resolveKimiApiFormat } from "./settings-stream-fn";
 
 import {
 	cfgDefaultThinkingLevel,
@@ -61,6 +71,20 @@ import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings
 export function takesPerMessageEffort(model: Model): boolean {
 	const { compat } = model;
 	return compat !== undefined && "supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true;
+}
+
+/**
+ * Whether a change between two thinking levels other than off keeps the cached prefix of a request on `model`, read on
+ * the model the request goes out as ({@link wireModel}) in the Kimi Code API format `kimiApiFormat` (a wrapper
+ * transport's inner model, as Factory Droid's Responses route for its GPT models): Anthropic's per-message effort
+ * ({@link takesPerMessageEffort}) and an OpenAI `configuration_update`, which only the Responses and Codex providers send
+ * ({@link sendsConfigurationUpdates}), carry the new level after the newest content and keep the request's effort.
+ * Every other API (Azure Responses among them) sends the level as the request's own effort, ahead of every cached
+ * message.
+ */
+export function effortChangeKeepsPrefix(model: Model, kimiApiFormat: SimpleStreamOptions["kimiApiFormat"]): boolean {
+	const wire = wireModel(model, { kimiApiFormat });
+	return sendsConfigurationUpdates(wire) || takesPerMessageEffort(wire);
 }
 
 /**
@@ -182,6 +206,11 @@ export class ModelControls {
 	readonly #thinkingLevelCeiling: Effort | undefined;
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
+	/**
+	 * Whether a cut came after {@link #autoResolvedLevel} was resolved: no cached conversation carries that level any
+	 * more, so the next user turn classifies again on every model ({@link applyAutoThinkingLevel}).
+	 */
+	#autoLevelReleased = false;
 	#serviceTierByFamily: ServiceTierByFamily;
 
 	constructor(
@@ -684,6 +713,9 @@ export class ModelControls {
 	 * only); when non-blank it is classified instead of `promptText`.
 	 * Bounded by a timeout + abort; on failure it preserves the last classified
 	 * level, or uses the provisional concrete level before the first resolution.
+	 * Where a change of level rewrites the cached prefix ({@link effortChangeKeepsPrefix}),
+	 * a level resolved since the last cut stays and the turn is not classified:
+	 * only a cut, a deliberate level or model change, or `ultrathink` moves it.
 	 * Never throws into the turn, and never clears `#autoThinking`.
 	 */
 	async applyAutoThinkingLevel(promptText: string, generation: number, solutionSpace?: string): Promise<void> {
@@ -700,6 +732,14 @@ export class ModelControls {
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.
 			resolved = clampAutoThinkingEffort(model, Effort.Max);
+		} else if (
+			this.#autoResolvedLevel !== undefined &&
+			!this.#autoLevelReleased &&
+			!effortChangeKeepsPrefix(model, resolveKimiApiFormat(this.#host.settings))
+		) {
+			// The level goes out as the request's own effort, ahead of every cached message: another level would write
+			// the whole conversation to the cache again with no new content before it.
+			return;
 		} else {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), ModelControls.#AUTO_THINKING_TIMEOUT_MS);
@@ -746,6 +786,14 @@ export class ModelControls {
 	}
 
 	/**
+	 * A cut rewrote the cached conversation: the next user turn on `auto` classifies its level again, also where the
+	 * level it resolved stays ({@link applyAutoThinkingLevel}).
+	 */
+	releaseAutoThinkingLevel(): void {
+		this.#autoLevelReleased = true;
+	}
+
+	/**
 	 * Apply a `chillax` keyword in `promptText`: drop effort to the model's
 	 * lowest supported level from the next request on. Only models that take
 	 * per-message effort qualify — they switch effort between steps without
@@ -775,6 +823,7 @@ export class ModelControls {
 	#resolveAutoThinkingLevel(effort: Effort): void {
 		const shouldPersistResolution = this.#thinkingLevel !== effort;
 		this.#autoResolvedLevel = effort;
+		this.#autoLevelReleased = false;
 		this.#thinkingLevel = effort;
 		this.#applyThinkingLevelToAgent(effort);
 		if (shouldPersistResolution) {

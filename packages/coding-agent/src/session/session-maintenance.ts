@@ -586,7 +586,7 @@ export interface SessionMaintenanceHost {
 	 * messages before the cut. What mirrors the last request sent, the append-only log and the prompt-cache
 	 * warmer's armed request, holds them until the next request, which syncs the log from the compacted history
 	 * before it builds and arms the warmer again. The persisted-message key index and the date/cwd reminder's
-	 * turn state keep only the turns from the cut on.
+	 * turn state keep only the turns from the cut on, and the next user turn on `auto` classifies its level again.
 	 */
 	releaseBeforeCut(): void;
 	recordAnchoredHistoryRewrite(tokensRemoved: number): void;
