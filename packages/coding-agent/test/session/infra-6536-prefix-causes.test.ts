@@ -2813,11 +2813,16 @@ it("N3: a model and thinking change made in a context handler applies to the nex
 async function autoThinkingRequests(
 	modelId: string,
 	judgeId: string,
-	levels: string[],
+	levels: readonly string[],
 	{
 		settings,
 		betweenPrompts,
-	}: { settings?: Record<string, unknown>; betweenPrompts?: (session: AgentSession) => Promise<void> } = {},
+		prompts,
+	}: {
+		settings?: Record<string, unknown>;
+		betweenPrompts?: (session: AgentSession) => Promise<void>;
+		prompts?: readonly string[];
+	} = {},
 ): Promise<{ requests: MessagesRequest[]; resolved: (string | undefined)[] }> {
 	using dir = TempDir.createSync("@pi-prefix-causes-auto-thinking-");
 	await Bun.write(
@@ -2860,9 +2865,10 @@ async function autoThinkingRequests(
 		});
 		const resolved: (string | undefined)[] = [];
 		try {
-			for (const [index] of levels.entries()) {
+			const promptList = prompts ?? levels.map((_, index) => `Task ${index + 1}`);
+			for (const [index, promptText] of promptList.entries()) {
 				if (index > 0) await betweenPrompts?.(session);
-				await session.prompt(`Task ${index + 1}`);
+				await session.prompt(promptText);
 				resolved.push(session.autoResolvedThinkingLevel());
 			}
 		} finally {
@@ -2885,6 +2891,23 @@ it("O9: the automatic thinking level keeps its effort on a model with no per-mes
 	expect(resolved[0]).toBe(ThinkingLevel.Low);
 	expect(requests).toHaveLength(2);
 	expectEachContinuesWithSettings(requests);
+}, 60_000);
+
+// `ultrathink` raises the automatic level to the top effort for the prompt that names it, and only for that prompt. On
+// claude-sonnet-4-5, which takes no per-message effort, the ordinary prompt after it must go back to the level the
+// classifier gave the first prompt, even though that changes the request's thinking settings again.
+it("O9: the automatic thinking level goes back to its ordinary effort after an ultrathink prompt", async () => {
+	const { requests, resolved } = await autoThinkingRequests("claude-sonnet-4-5", "claude-opus-5-5", ["low", "high"], {
+		prompts: ["Task 1", "ultrathink Task 2", "Task 3"],
+	});
+
+	expect(requests).toHaveLength(3);
+	const [ordinary, ultrathink, next] = requests;
+	// Precondition: the `ultrathink` prompt's request thinks on another budget than the first one.
+	expect(resolved[0]).toBe(ThinkingLevel.Low);
+	expect(ultrathink?.thinking).not.toEqual(ordinary?.thinking);
+	expect(resolved[2]).toBe(ThinkingLevel.Low);
+	expect(next?.thinking).toEqual(ordinary?.thinking);
 }, 60_000);
 
 // A compaction rewrites the cached conversation, so the prompt after it on claude-sonnet-4-5 takes the judge's level.
