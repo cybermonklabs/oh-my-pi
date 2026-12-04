@@ -662,7 +662,7 @@ export class SessionMaintenance {
 	#compactionAbortController: AbortController | undefined;
 	/** Resolves after an active manual compaction has reconnected the agent subscription. */
 	#manualCompactionCleanup: Promise<void> | undefined;
-	/** Resolves after a manual handoff commits or fails; blocks prompts while its history snapshot is pending. */
+	/** Resolves after a manual handoff commits or fails; blocks prompts and idle turn starters while its history snapshot is pending. */
 	#handoffCleanup: Promise<void> | undefined;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
@@ -2348,13 +2348,15 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * The active idle or manual compaction's history-replacement barrier, if any.
-	 * Idle turn starters wait for it before reading the agent's messages; the
-	 * common path adds no await. Manual compaction resolves it after reconnecting
-	 * the persistence subscription.
+	 * The active idle compaction's, manual compaction's or manual handoff's
+	 * history-replacement barrier, if any. Idle turn starters wait for it before
+	 * reading the agent's messages; the common path adds no await. Manual
+	 * compaction resolves it after reconnecting the persistence subscription, a
+	 * manual handoff once its compaction commits or fails: a run started while the
+	 * handoff generates would keep sending the replaced history until it ends.
 	 */
 	waitForContextReplacement(): Promise<void> | undefined {
-		return this.#manualCompactionCleanup ?? this.#idleCompactionCleanup;
+		return this.#manualCompactionCleanup ?? this.#handoffCleanup ?? this.#idleCompactionCleanup;
 	}
 
 	/**

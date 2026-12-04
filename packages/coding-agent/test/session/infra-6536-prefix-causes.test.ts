@@ -26,6 +26,7 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -953,6 +954,91 @@ it("X10: after a mid-run handoff compaction, the run's next request carries the 
 			expect(wireTokens(before) - wireTokens(next)).toBeGreaterThan(8000);
 		},
 		{ seedPrompt: `${old}\n${"Earlier work and results.\n".repeat(2400)}` },
+	);
+}, 60_000);
+
+// A client's handoff (the RPC `handoff` command) generates its document while the session is idle, and a card that
+// asks for a turn arrives meanwhile. The card's run must start from the conversation the handoff commits, as a prompt
+// does: a run that starts before the commit copies the old history, keeps sending it after the commit until it ends,
+// and the next process, which rebuilds the compacted conversation, writes all of it to the provider's cache again.
+it("O14: a card that arrives while a handoff generates runs on the compacted context, and a resume continues it", async () => {
+	const old = "ARCHIVED HISTORY";
+	const card = "Push the forward merge.";
+	const handoff = "## Goal\nPush the forward merge from the handed-off state.";
+	const handoffSent = Promise.withResolvers<void>();
+	const handoffReleased = Promise.withResolvers<void>();
+	const handoffSettled = Promise.withResolvers<void>();
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": true,
+			"compaction.asyncEnabled": false,
+			"compaction.keepRecentTokens": 256,
+			"contextPromotion.enabled": false,
+		},
+		"Probe result.",
+		turn => {
+			if (turn === 2) {
+				handoffSent.resolve();
+				return heldOpen(
+					streamedAnswer(turn, { type: "text", text: "" }, [{ type: "text_delta", text: handoff }], "end_turn"),
+					handoffReleased.promise,
+				);
+			}
+			if (turn === 3) {
+				// A run already under way when the document comes back gets its tool call once the handoff committed.
+				handoffReleased.resolve();
+				return heldOpen(toolCallAnswer(turn, PROBE, {}), handoffSettled.promise);
+			}
+			return answer(turn);
+		},
+		async (session, requests) => {
+			// The card's send either starts its run at once or waits for the handoff to replace the history.
+			const waitForContextReplacement = SessionMaintenance.prototype.waitForContextReplacement;
+			const replacementSpy = vi
+				.spyOn(SessionMaintenance.prototype, "waitForContextReplacement")
+				.mockImplementation(function (this: SessionMaintenance) {
+					const barrier = waitForContextReplacement.call(this);
+					if (barrier) handoffReleased.resolve();
+					return barrier;
+				});
+			try {
+				const handedOff = session.handoff(undefined, { origin: "outside" });
+				handedOff.then(
+					() => handoffSettled.resolve(),
+					() => handoffSettled.resolve(),
+				);
+				await handoffSent.promise;
+				const cardRun = sendCard(session, card);
+				await handedOff;
+				await cardRun;
+			} finally {
+				replacementSpy.mockRestore();
+			}
+
+			const cuts = session.sessionManager.getBranch().filter(entry => entry.type === "compaction");
+			expect(cuts).toHaveLength(1);
+			expect(cuts[0]?.method).toBe("handoff");
+			expect(requests).toHaveLength(4);
+			const [, , first, next] = requests;
+			expectContinues(first, next);
+		},
+		{
+			seedPrompt: `${old}\n${"Earlier work and results.\n".repeat(2400)}`,
+			resume: async (resumed, requests) => {
+				await resumed.prompt("Go on with the task.");
+				await resumed.waitForIdle();
+				expect(requests).toHaveLength(5);
+				// The next process rebuilds the compacted conversation: it reads the card run's last request from the cache
+				// only if that request sent the compaction the session recorded.
+				const [, , , last, resumedFirst] = requests;
+				expectContinues(last, resumedFirst);
+				const lastText = textOf(last?.messages.map(message => message.content));
+				expect(lastText).toContain(handoff);
+				expect(lastText).toContain(card);
+				expect(lastText).not.toContain(old);
+				expect(textOf(toolResultOf(last, "toolu_3"))).toContain("Probe result.");
+			},
+		},
 	);
 }, 60_000);
 
