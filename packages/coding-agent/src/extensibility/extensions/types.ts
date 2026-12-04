@@ -2257,8 +2257,9 @@ export interface ExtensionAPI {
 	 *
 	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
 	 * that turn ends. Rejects when the send fails; for a turn this call started that could go to no model (every
-	 * model cooling past `retry.maxDelayMs`), with a `ModelCooldownError` (`session/model-router`) whose `stop`
-	 * has `code`, `retryable`, `route`, `reason` and, for a cooldown, `retryAtMs`. The message then stays in the
+	 * model cooling past `retry.maxDelayMs`, no model it may use, or the `fail-closed` usage reserve policy refusing
+	 * it before it starts), with a `ModelCooldownError` (`session/model-router`) whose `stop` has `code`, `retryable`,
+	 * `route`, `reason` and, for a cooldown, `retryAtMs`. The message then stays in the
 	 * session for the next turn. A stop that ended another run while this send was prepared is not its result.
 	 * The host reports a failed send too, so a caller that does not await loses nothing. A send made while
 	 * startup or `/reload-plugins` discovery runs (from a `session_start` or `resources_discover` handler) is

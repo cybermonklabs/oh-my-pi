@@ -62,7 +62,15 @@ import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { type CyberPolicyClosureApi, isRecordableCyberPolicyRefusal } from "./cyber-policy-closure";
 import { isModelCooldownHold } from "./model-cooldown-guard";
-import type { ModelRouter, RouteAnswer, RouteCandidate, RouteFailure, RouteRequest } from "./model-router";
+import {
+	ModelCooldownError,
+	type ModelRouter,
+	noRouteStop,
+	type RouteAnswer,
+	type RouteCandidate,
+	type RouteFailure,
+	type RouteRequest,
+} from "./model-router";
 import {
 	assistantTurnProducedOutput,
 	type CustomMessage,
@@ -3069,9 +3077,14 @@ export class TurnRecovery {
 
 		const reservePolicy = cfgRetryUsageReservePolicy.get(this.#host.settings);
 		if (reservePolicy === "fail-closed") {
+			// No route may take the turn: the policy spends no reserve or depleted usage, and selects no fallback for it.
+			// The turn ends with the stop the run's route hook gives when no route may serve (`no_route`).
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
-			throw new Error(
-				`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
+			throw new ModelCooldownError(
+				noRouteStop(
+					this.#host.requestedModel() ?? currentModel,
+					`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
+				),
 			);
 		}
 		if (

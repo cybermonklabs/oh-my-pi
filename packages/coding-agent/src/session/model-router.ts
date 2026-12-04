@@ -150,6 +150,16 @@ export function describeCooldown(cooling: CoolingRoute, boundMs: number): string
 	return `Every model this turn can use is cooling; the soonest, ${cooling.route}${cause}, cools until ${new Date(cooling.untilMs).toISOString()}, past retry.maxDelayMs (${boundMs}ms), so the turn ends without a request.`;
 }
 
+/**
+ * The stop of a turn no route may serve and none cooling ({@link AgentRouteStop} `no_route`): not retryable, naming
+ * `requested`, the model the turn asked for. The run's route hook ends a run with it when every candidate is above
+ * the effort cap or held back by the turn's own tests, and the usage check before a turn refuses with it under the
+ * `fail-closed` reserve policy; `reason` says which.
+ */
+export function noRouteStop(requested: Model, reason: string): AgentRouteStop {
+	return { code: "no_route", reason, retryable: false, route: formatModelStringWithRouting(requested) };
+}
+
 /** A turn no route could serve ends with this (`code`, `retryable`, the route and its deadline: {@link AgentRouteStop}). */
 export class ModelCooldownError extends Error {
 	readonly stop: AgentRouteStop;
