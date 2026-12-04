@@ -53,6 +53,8 @@ export interface MessagesRequest {
 	/** The thinking parameters, which Anthropic keys the messages cache on. */
 	thinking?: unknown;
 	output_config?: { effort?: unknown };
+	/** The tool choice, which Anthropic keys the messages cache on too. */
+	tool_choice?: unknown;
 }
 
 /** How many image blocks each of `request`'s messages sends. */

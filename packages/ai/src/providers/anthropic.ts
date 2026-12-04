@@ -2216,7 +2216,8 @@ const streamAnthropicOnce = (
 					!transport?.forceThinkingOff &&
 					isAdaptiveOnlyThinking(model) &&
 					(options?.thinkingEnabled === false ||
-						(model.compat.supportsForcedToolChoice && isForcedToolChoice(options?.toolChoice)));
+						(isForcedToolChoice(options?.toolChoice) &&
+							anthropicSendsForcedToolChoice(model, context.messages, options?.thinkingEnabled)));
 				// A resolved `effortBeta` (Factory Droid routes, whose Bedrock/Vertex
 				// upstreams gate the beta themselves) replaces the heuristic: the beta
 				// rides exactly when an output effort does. Efforts the body pins
@@ -4368,12 +4369,12 @@ function createClient(
 	return { client, isOAuthToken: oauthToken, defaultHeaders: clientOptions.defaultHeaders };
 }
 
-/** The compaction request is a standalone summary call, not a generation turn. */
+/** The compaction request is a standalone summary call, not a generation turn, and forces no tool. */
 function stripCompactionIncompatibleParams(params: MessageCreateParamsStreaming): void {
 	delete params.context_management;
 	delete params.stop_sequences;
 	if (params.tool_choice?.type === "any" || params.tool_choice?.type === "tool") {
-		params.tool_choice = { type: "auto" };
+		delete params.tool_choice;
 	}
 	if (params.output_config) {
 		delete params.output_config.format;
@@ -4383,6 +4384,23 @@ function stripCompactionIncompatibleParams(params: MessageCreateParamsStreaming)
 		}
 		if (Object.keys(params.output_config).length === 0) delete params.output_config;
 	}
+}
+
+/**
+ * Whether a request that forces a tool (`any`, or a named tool) sends that choice to `model`, with `messages` its
+ * conversation and `thinkingEnabled` its {@link AnthropicOptions.thinkingEnabled}; otherwise it sends no `tool_choice`,
+ * which Anthropic reads as `auto`, with the tools still offered, and the caller's own message asks for the tool. A
+ * model that takes no forced tool use gets none, and so does a request that thinks while it carries an earlier reply:
+ * a forced choice turns the request's thinking off, and a change of `tool_choice` or of the thinking parameters
+ * invalidates the cached messages, for this request and for the next one, which thinks again.
+ */
+export function anthropicSendsForcedToolChoice(
+	model: Model<"anthropic-messages">,
+	messages: readonly Message[],
+	thinkingEnabled: boolean | undefined,
+): boolean {
+	if (!model.compat.supportsForcedToolChoice) return false;
+	return !(thinkingEnabled && model.reasoning) || !messages.some(message => message.role === "assistant");
 }
 
 function disableThinkingIfToolChoiceForced(
@@ -5759,16 +5777,18 @@ function buildParams(
 				),
 			};
 		}
-		// Claude Fable/Mythos 5 reject forced tool use outright ("tool_choice forces
-		// tool use is not compatible with this model"). Downgrade any/tool → auto so the
-		// request succeeds; the tool stays available and the caller's prompt steers
-		// the model toward it.
+		// A model that takes no forced tool use (Claude Fable/Mythos 5, Opus/Sonnet 5.5: "tool_choice forces tool use
+		// is not compatible with this model"), a compaction request, and a request whose thinking a forced choice
+		// would turn off while it carries an earlier reply send no `tool_choice`, as every other request does, so
+		// `tool_choice` and the thinking settings stay those of the requests around it: the tool stays available and
+		// the caller's prompt steers the model toward it ({@link anthropicSendsForcedToolChoice}).
 		const choiceType = params.tool_choice?.type;
 		if (
 			(choiceType === "any" || choiceType === "tool") &&
-			(compactionRequest || !model.compat.supportsForcedToolChoice)
+			(compactionRequest ||
+				!anthropicSendsForcedToolChoice(model, context.messages, !forceThinkingOff && options.thinkingEnabled))
 		) {
-			params.tool_choice = { type: "auto" };
+			delete params.tool_choice;
 		}
 	}
 

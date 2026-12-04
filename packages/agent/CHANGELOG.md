@@ -36,6 +36,7 @@
 ### Fixed
 
 - `generateHandoffFromContext` and `generateHandoff` send no `tool_choice` to an Anthropic Messages model, as a live turn sends none, so the handoff reads the cached conversation instead of writing it again; the tools stay for the cache only, the handoff prompt says no tool runs, the reply's tool calls are dropped, and a reply that stops to call a tool is asked for once more with tool use off
+- A turn that takes no tool call (`toolChoice: "none"`, as the turn after a forced one and a subagent's budget wrap-up send it) goes out with no `tool_choice` on an Anthropic Messages model once the conversation holds an earlier reply, so it reads the cached conversation instead of writing it again: a hidden reminder in the turn's messages says tools are off, and a tool call the reply makes anyway does not run (it gets a skipped result and the run ends)
 - Native Responses compaction resolves configured request headers, including command-backed headers.
 - OpenAI remote compaction omits `configuration_update` items. Append-only models keep tool results intact between compactions.
 - A resumed session holding a tool call whose arguments nest more than 40,000 levels deep no longer fails its next prompt, turn ends, compaction and context-usage readings with `Maximum call stack size exceeded`
