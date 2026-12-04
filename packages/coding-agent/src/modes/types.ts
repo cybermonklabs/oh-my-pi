@@ -479,9 +479,9 @@ export interface InteractiveModeContext {
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
 	runYieldCompaction(): void;
-	/** Hand a queued `/compact` and the input in the compaction queue back to the editor, saying why. */
+	/** Return a queued `/compact` and its input to the editor after any submission waiting for a paste. */
 	restoreCompactionQueueToEditor(status?: string): void;
-	/** Put input a branch dropped back in the editor ahead of the draft, after an earlier hand-back left unchanged. */
+	/** Return branch-dropped input ahead of the draft, in order, after any submission waiting for a paste. */
 	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
 	waitForSubmissionDispatches(): Promise<void>;
@@ -514,9 +514,9 @@ export interface InteractiveModeContext {
 	): SubmittedUserInput;
 	cancelPendingSubmission(): boolean;
 	/**
-	 * Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor.
-	 * Returns whether it was taken. A prompt a branch dropped goes ahead of a draft the editor holds; for any other
-	 * drop, an editor holding a draft refuses it.
+	 * Return a prompt that never reached the agent (and any unsent follow-ups as one `=>` list). A branch drop goes
+	 * ahead of a draft; an occupied editor refuses other drops. Returns true if taken or if the decision is deferred
+	 * until a submission waiting for a paste takes its draft.
 	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): boolean;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;

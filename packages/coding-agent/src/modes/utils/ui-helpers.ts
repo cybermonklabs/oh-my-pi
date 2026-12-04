@@ -1383,14 +1383,13 @@ export class UiHelpers {
 
 	/**
 	 * Deliver one compaction-queued message. `onQueued` receives its session queue entries; `onDropped` decides
-	 * what happens when a branch drops its skill: `handBack` returns it to the editor and says whether the editor
-	 * took it.
+	 * when to call `handBack` to return a branch-dropped skill to the editor.
 	 * Only typed input is queued here, so each delivery is input from outside the session.
 	 */
 	async #deliverQueuedMessage(
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
-		onDropped: (handBack: () => boolean) => void,
+		onDropped: (handBack: () => void) => void,
 	): Promise<void> {
 		const builtin = await executeBuiltinSlashCommand(message.text, {
 			ctx: this.ctx,
@@ -1500,10 +1499,6 @@ export class UiHelpers {
 			firstPending = false;
 			for (const returnEntry of held.splice(0)) returnEntry();
 		};
-		/** An empty editor takes the entry as typed (`handBack`); one that holds a draft gets it ahead of the draft. */
-		const giveBack = (message: CompactionQueuedMessage, handBack: () => boolean) => {
-			if (!handBack()) this.ctx.returnDroppedToEditor([message]);
-		};
 		const takeBranchDropped = (message: CompactionQueuedMessage, leftOut = false): boolean => {
 			if (returnedToEditor.has(message)) return false;
 			if (restored && !leftOut) {
@@ -1518,10 +1513,10 @@ export class UiHelpers {
 			returnedToEditor.add(message);
 			return true;
 		};
-		const onDropped = (message: CompactionQueuedMessage) => (handBack: () => boolean) => {
+		const onDropped = (message: CompactionQueuedMessage) => (handBack: () => void) => {
 			if (!takeBranchDropped(message)) return;
-			if (firstPending) held.push(() => giveBack(message, handBack));
-			else giveBack(message, handBack);
+			if (firstPending) held.push(handBack);
+			else handBack();
 		};
 		const deliver = (message: CompactionQueuedMessage) =>
 			this.#deliverQueuedMessage(message, onDelivered, onDropped(message));
@@ -1655,7 +1650,7 @@ export class UiHelpers {
 						firstLeftOut = false;
 						if (!firstTaken && takeBranchDropped(first, leftOut)) {
 							const { text, images } = first;
-							giveBack(first, () => this.ctx.restoreDroppedPrompt({ text, images }));
+							this.ctx.restoreDroppedPrompt({ text, images, branchDropped: true });
 						}
 						releaseHeld();
 					};

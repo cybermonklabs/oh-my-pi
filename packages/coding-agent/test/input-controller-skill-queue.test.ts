@@ -1563,6 +1563,75 @@ describe("compaction-queued input a branch drops", () => {
 		}), 30_000);
 
 	it.each([
+		{ title: "sends the newer draft with its image before returning a branch-dropped prompt", oldText: EDITOR_PROMPT },
+		{ title: "sends the newer draft with its image before returning a branch-dropped skill", oldText: skillInput },
+	])(
+		"$title",
+		async ({ oldText }) =>
+			withBranch(async ({ mode, session, mock, hold, install, pending, releases }) => {
+				const { editor } = mode;
+				const imagePath = path.join(tempDir.path(), "newer.png");
+				await Bun.write(imagePath, Buffer.from(PIXEL_PNG, "base64"));
+				await hold();
+				const claimed = watchClaim();
+				editor.setDraft(oldText);
+				editor.submit();
+				pending.push(mode.waitForSubmissionDispatches());
+				await wait(claimed, "the old input to wait at its claim while the branch is held");
+
+				const loading = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				releases.push(() => release.resolve());
+				const loadImage = imageLoading.loadImageInput;
+				vi.spyOn(imageLoading, "loadImageInput").mockImplementationOnce(async options => {
+					loading.resolve();
+					await wait(release.promise, "the pasted image load to resume");
+					return loadImage(options);
+				});
+				const submitted = Promise.withResolvers<void>();
+				const submit = editor.onSubmit;
+				editor.onSubmit = text => {
+					submit?.(text);
+					submitted.resolve();
+				};
+				editor.setDraft(`${DRAFT_TEXT} `);
+				editor.handleInput(`\x1b[200~${imagePath}\x1b[201~`);
+				await wait(loading.promise, "the real editor paste to start loading its image");
+				editor.handleInput("\r");
+				expect(editor.pasteInFlight).toBe(true);
+				const draft = editor.getExpandedText();
+
+				await install();
+				await wait(Promise.all(pending), "the old input's dispatch to settle");
+				await wait(session.waitForIdle(), "the branch and drop events to settle");
+				const beforeLoad = editor.getExpandedText();
+				expect(mock.calls).toEqual([]);
+
+				release.resolve();
+				await wait(submitted.promise, "the queued Enter to submit the newer draft");
+				const sent = mode.waitForSubmissionDispatches();
+				pending.push(sent);
+				await wait(sent, "the newer submission's dispatch to settle");
+				await wait(session.waitForIdle(), "the newer submission's turn to finish");
+
+				expect(mock.calls).toHaveLength(1);
+				const messages = mock.calls[0]?.context.messages;
+				const content = messages?.findLast(message => message.role === "user")?.content;
+				expect(content).toEqual(
+					expect.arrayContaining([
+						expect.objectContaining({ type: "text", text: expect.stringContaining(DRAFT_TEXT) }),
+						expect.objectContaining({ type: "image", data: expect.stringMatching(/.+/) }),
+					]),
+				);
+				expect(JSON.stringify(messages)).not.toContain(oldText);
+				expect(beforeLoad).toBe(draft);
+				expect(editor.getExpandedText()).toBe(oldText);
+				expect(editor.pendingImages).toEqual([]);
+			}),
+		30_000,
+	);
+
+	it.each([
 		{
 			title: "returns an editor skill and its image a branch drops ahead of a draft typed meanwhile",
 			followUp: false,

@@ -343,6 +343,9 @@ export class InputController {
 	 * what the editor showed once it was done. Input dropped later joins it while the editor still shows that.
 	 */
 	#handBack: { entries: RestoredQueuedMessage[]; draft: EditorContent; shown: EditorContent } | undefined;
+	readonly #deferredHandBacks: (() => boolean | void)[] = [];
+	/** Replayed Enter input can still own its draft while async input handlers run. */
+	readonly #heldDraftReleases = new Set<Promise<void>>();
 
 	/** Return the last full editor snapshot delivered by its change contract. */
 	getDraftText(): string {
@@ -1112,7 +1115,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (text: string) => {
+		const submit = async (text: string, releaseDraft?: () => void) => {
 			const submittedText = text;
 			// The Editor resets before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
@@ -1413,6 +1416,7 @@ export class InputController {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.editor.pendingImages = [];
 				this.ctx.editor.pendingImageLinks = [];
+				releaseDraft?.();
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
@@ -1465,6 +1469,7 @@ export class InputController {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.editor.pendingImages = [];
 				this.ctx.editor.pendingImageLinks = [];
+				releaseDraft?.();
 
 				// Render user message immediately, then let session events catch up.
 				// Tag the submission as "steer": this is a normal Enter the controller
@@ -1495,6 +1500,7 @@ export class InputController {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.editor.pendingImages = [];
 				this.ctx.editor.pendingImageLinks = [];
+				releaseDraft?.();
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
@@ -1531,7 +1537,7 @@ export class InputController {
 		};
 		// A queued `/compact` waits for Enter input taken before it to reach the session (skill
 		// expansion, `/queue`, mode commands), the same as for the follow-up key.
-		this.ctx.editor.onSubmit = text => this.#trackSubmission(() => submit(text));
+		this.ctx.editor.onSubmit = text => this.#trackSubmission(releaseDraft => submit(text, releaseDraft));
 	}
 
 	/**
@@ -2369,11 +2375,14 @@ export class InputController {
 		if (!request && held.length === 0) return;
 		this.ctx.yieldCompaction = undefined;
 		this.ctx.compactionQueuedMessages = [];
-		this.#restoreEntriesToEditor([
+		const entries = [
 			...(request ? [{ text: request.text }] : []),
 			...held.map(e => ({ text: e.text, images: e.images })),
-		]);
-		this.ctx.showStatus(status);
+		];
+		this.#handBackAfterAttachments(() => {
+			this.#mergeDroppedEntries(entries);
+			this.ctx.showStatus(status);
+		});
 	}
 
 	/**
@@ -2382,6 +2391,51 @@ export class InputController {
 	 * after the ones it returned and ahead of the same draft, so the input comes back in the order it was sent.
 	 */
 	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {
+		this.#handBackAfterAttachments(() => this.#mergeDroppedEntries(entries));
+	}
+
+	/** Return a prompt as typed in an empty editor, or ahead of a draft if a branch dropped it. */
+	restoreDroppedPrompt(entry: RestoredQueuedMessage, branchDropped: boolean): boolean {
+		return this.#handBackAfterAttachments(() => {
+			const editor = this.ctx.editor;
+			if (editor.getText().trim() !== "") {
+				if (!branchDropped) return false;
+				this.#mergeDroppedEntries([entry]);
+			} else {
+				editor.pendingImages = entry.images ? [...entry.images] : [];
+				editor.pendingImageLinks = editor.pendingImages.map(() => undefined);
+				editor.imageLinks = editor.pendingImageLinks;
+				editor.setText(entry.text);
+				this.#handBack = { entries: [entry], draft: EMPTY_EDITOR, shown: this.#editorContent() };
+			}
+			return true;
+		});
+	}
+
+	/** Keys held behind a paste take their own draft before a hand-back reads or writes it. */
+	#handBackAfterAttachments(handBack: () => boolean | void): boolean {
+		const queued = this.#deferredHandBacks.length > 0;
+		if (!queued && !this.ctx.editor.pasteInFlight) return handBack() !== false;
+		this.#deferredHandBacks.push(handBack);
+		if (!queued) void this.#releaseDeferredHandBacks();
+		return true;
+	}
+
+	async #releaseDeferredHandBacks(): Promise<void> {
+		for (const handBack of this.#deferredHandBacks) {
+			while (true) {
+				const editor = this.ctx.editor;
+				if (editor.pasteInFlight) await editor.whenPasteInputDrained();
+				else if (this.#heldDraftReleases.size > 0) await Promise.all(this.#heldDraftReleases);
+				else break;
+			}
+			handBack();
+		}
+		this.#deferredHandBacks.length = 0;
+		this.ctx.ui.requestRender();
+	}
+
+	#mergeDroppedEntries(entries: readonly RestoredQueuedMessage[]): void {
 		const editor = this.ctx.editor;
 		const last = this.#handBack;
 		// Unchanged: the same text over the same image slots.
@@ -2399,11 +2453,6 @@ export class InputController {
 		const returned = joins ? [...last.entries, ...entries] : [...entries];
 		this.#restoreEntriesToEditor(returned, draft.text);
 		this.#handBack = { entries: returned, draft, shown: this.#editorContent() };
-	}
-
-	/** Note input a hand-back put in an empty editor, so that input dropped after it comes back after it. */
-	rememberHandBack(entry: RestoredQueuedMessage): void {
-		this.#handBack = { entries: [entry], draft: EMPTY_EDITOR, shown: this.#editorContent() };
 	}
 
 	#editorContent(): EditorContent {
@@ -2434,12 +2483,21 @@ export class InputController {
 	}
 
 	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
-	async #trackSubmission(dispatch: () => Promise<void>): Promise<void> {
+	async #trackSubmission(dispatch: (releaseDraft?: () => void) => Promise<void>): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
+		let releaseDraft: (() => void) | undefined;
+		if (this.#deferredHandBacks.length > 0) {
+			const released = Promise.withResolvers<void>();
+			this.#heldDraftReleases.add(released.promise);
+			releaseDraft = () => {
+				if (this.#heldDraftReleases.delete(released.promise)) released.resolve();
+			};
+		}
 		try {
-			await dispatch();
+			await dispatch(releaseDraft);
 		} finally {
+			releaseDraft?.();
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();
 		}
@@ -2486,8 +2544,11 @@ export class InputController {
 		// renumbered `[Image #N, WxH]` references back into chip tokens, and the
 		// collapse only recognizes indices within the merged pendingImages range.
 		if (queuedImages.length > 0) {
-			this.ctx.editor.pendingImages.push(...queuedImages);
-			this.ctx.editor.pendingImageLinks.push(...queuedImages.map(() => undefined));
+			this.ctx.editor.pendingImages = [...this.ctx.editor.pendingImages, ...queuedImages];
+			this.ctx.editor.pendingImageLinks = [
+				...this.ctx.editor.pendingImageLinks,
+				...queuedImages.map(() => undefined),
+			];
 			this.ctx.editor.imageLinks = this.ctx.editor.pendingImageLinks;
 		}
 		this.ctx.editor.setCollapsedText(combinedText);
