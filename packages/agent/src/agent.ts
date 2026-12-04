@@ -2383,6 +2383,7 @@ export class Agent {
 				config.pruneToolDescriptions = this.#pruneToolDescriptions;
 				// The request goes out in the Kimi Code format the declared tools read it in.
 				config.kimiApiFormat = this.#requestKimiApiFormat();
+				config.thinkingBudgets = this.#thinkingBudgets;
 			},
 			getMissingContextMessages: context => this.#missingContextMessageProvider?.(context) ?? [],
 			beforeModelCall:

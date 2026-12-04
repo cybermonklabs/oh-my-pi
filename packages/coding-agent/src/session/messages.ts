@@ -52,7 +52,14 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { AssistantMessage, ImageContent, Message, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
-import { copyLeftOutErrorTurns, copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	copyLeftOutErrorTurns,
+	copyPerCallContextMessage,
+	copyReplyLeftOut,
+	isReplyLeftOut,
+	markReplyLeftOut,
+	type ReplyLeftOutCarrier,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	ContainerPath,
 	isRecord,
@@ -1384,11 +1391,26 @@ function convertOneCached(m: AgentMessage, interruptedNext: boolean): Message[] 
 	if (cached !== undefined && cached.interruptedNext === interruptedNext) return cached.fragment;
 	const fragment = convertOne(m, interruptedNext);
 	for (const message of fragment) copyPerCallContextMessage(message, m);
-	// The turns a rebuild left out after `m` follow its last fragment.
+	// The turns a rebuild left out after `m`, and its mark of a reply left out, follow its last fragment.
 	const last = fragment.at(-1);
-	if (last) copyLeftOutErrorTurns(last, m);
+	if (last) {
+		copyLeftOutErrorTurns(last, m);
+		copyReplyLeftOut(last, m);
+	}
 	if (!isColdMessage(m)) convertCache.set(m, { interruptedNext, fragment });
 	return fragment;
+}
+
+/**
+ * Marks the developer message that ends `out` as followed by a reply the conversion left out ({@link isReplyLeftOut}),
+ * on a copy: the request that got that reply ended with it.
+ */
+function markReplyLeftOutAtEnd(out: Message[]): void {
+	const last = out.at(-1);
+	if (last?.role !== "developer" || isReplyLeftOut(last)) return;
+	const marked: Message & ReplyLeftOutCarrier = { ...last };
+	markReplyLeftOut(marked);
+	out[out.length - 1] = marked;
 }
 
 /** A turn the user wrote: a user message, or a user-initiated custom prompt (`/skill:`, collab). */
@@ -1458,6 +1480,8 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 		if (i === len - 1) prefixOutputLen = out.length;
 		const fragment = convertMessageAt(messages, i, convertOneCached);
 		for (const msg of fragment) out.push(msg);
+		// Only an empty interrupted turn converts to nothing.
+		if (fragment.length === 0 && messages[i].role === "assistant") markReplyLeftOutAtEnd(out);
 	}
 	if (len === 0) prefixOutputLen = 0;
 

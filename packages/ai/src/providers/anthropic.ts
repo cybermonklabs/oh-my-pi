@@ -90,11 +90,14 @@ import {
 	getLeftOutErrorTurns,
 	isConversationalUser,
 	isPerCallContextMessage,
+	isReplyLeftOut,
 	isSyntheticUser,
 	kConversationalUser,
 	kStreamingBlockIndex,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	markReplyLeftOut,
+	type ReplyLeftOutCarrier,
 } from "../utils/block-symbols";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -161,7 +164,13 @@ import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders, conversationSessionId } from "./inference-headers";
-import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
+import {
+	hasAnthropicMessageControls,
+	redactSensitiveCredentials,
+	shouldDropTruncatedThinkingOnlyAssistant,
+	transformMessages,
+} from "./transform-messages";
+import unsentReplyText from "./anthropic-unsent-reply.md" with { type: "text" };
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import {
 	injectedClientBaseUrl,
@@ -6012,6 +6021,31 @@ type AnthropicConversionOptions = {
 	compactionRequest?: AnthropicCompactionRequest;
 };
 
+/** The assistant turn sent in place of a reply the request leaves out ({@link isReplyLeftOut}). */
+const UNSENT_REPLY_TEXT = unsentReplyText.trim();
+
+/**
+ * `messages` with each developer message whose reply `transformMessages` drops (an empty interrupted or failed turn
+ * right after it, past any request controls) marked {@link isReplyLeftOut} on a copy, as a conversion or a session
+ * rebuild that left such a reply out marks the message before it.
+ */
+function markDroppedReplies(messages: Message[]): Message[] {
+	let marked: Message[] | undefined;
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
+		if (message.role !== "developer" || anthropicControlOf(message) || isReplyLeftOut(message)) continue;
+		let next = index + 1;
+		while (next < messages.length && anthropicControlOf(messages[next])) next++;
+		const reply = messages[next];
+		if (reply?.role !== "assistant" || !shouldDropTruncatedThinkingOnlyAssistant(reply)) continue;
+		const copy: DeveloperMessage & ReplyLeftOutCarrier = { ...message };
+		markReplyLeftOut(copy);
+		marked ??= messages.slice();
+		marked[index] = copy;
+	}
+	return marked ?? messages;
+}
+
 /**
  * Serialize omp {@link Message}s to Anthropic wire messages.
  *
@@ -6042,7 +6076,7 @@ export function convertAnthropicMessages(
 	// Indices of params emitted from agent-owned `developer` messages. After the
 	// main pass, the ones whose placement satisfies Anthropic's mid-conversation
 	// rules are upgraded from the `user` role to the authoritative `system` role.
-	const developerParams: Array<{ index: number; payload?: AnthropicMessagePayload }> = [];
+	const developerParams: Array<{ index: number; payload?: AnthropicMessagePayload; replyLeftOut: boolean }> = [];
 	const params: AnthropicMessageParam[] = [];
 	// Controls rendered from request-control markers. The assistant repairs
 	// and the developer upgrade below look through them: they were inserted
@@ -6078,7 +6112,7 @@ export function convertAnthropicMessages(
 	};
 
 	const transformedMessages = transformMessages(
-		messages,
+		markDroppedReplies(messages),
 		model,
 		id => normalizeToolCallId(id),
 		undefined,
@@ -6220,7 +6254,7 @@ export function convertAnthropicMessages(
 			// on `user` instead of gaining system authority or ending the request in
 			// place of the user's turn. Provider controls only exist on `system`.
 			if (msg.role === "developer" && (msg.attribution !== "user" || hasProviderControls)) {
-				developerParams.push({ index: params.length, payload });
+				developerParams.push({ index: params.length, payload, replyLeftOut: isReplyLeftOut(msg) });
 			}
 			const param: AnthropicMessageParam & ConversationalUserCarrier = { role: "user", content };
 			// Record that this wire `user` came from a real conversational turn, so
@@ -6464,7 +6498,11 @@ export function convertAnthropicMessages(
 	// the last entry or be followed by an `assistant` turn — never first, and
 	// never consecutive. Requiring the next param to be `assistant` (or absent)
 	// covers both the "followed by assistant / last" and "no consecutive system"
-	// constraints. Anything that does not qualify stays a `user` message.
+	// constraints. Anything that does not qualify stays a `user` message, except
+	// a message that ended a request whose reply this one leaves out (an
+	// interrupted or failed turn, `isReplyLeftOut`): that request sent it as
+	// `system`, so it keeps the role, and an assistant turn takes the reply's
+	// place before the next `user` turn.
 	// Request controls are looked through, so recording one never demotes a
 	// neighbouring developer message on a later request.
 	const skipControls = (index: number, step: 1 | -1): number => {
@@ -6485,7 +6523,16 @@ export function convertAnthropicMessages(
 					block => block.type === "text" || block.type === "tool_addition" || block.type === "tool_removal",
 				);
 			const effortOnly = developer.payload?.effort !== undefined && Array.isArray(content) && content.length === 0;
-			if (!((followsUser && lastOrBeforeAssistant && systemCompatible) || effortOnly)) continue;
+			const replyStandIn =
+				developer.replyLeftOut &&
+				followsUser &&
+				systemCompatible &&
+				!effortOnly &&
+				params[nextIndex]?.role === "user";
+			if (!((followsUser && (lastOrBeforeAssistant || replyStandIn) && systemCompatible) || effortOnly)) continue;
+			if (replyStandIn) {
+				params.splice(nextIndex, 0, { role: "assistant", content: [{ type: "text", text: UNSENT_REPLY_TEXT }] });
+			}
 
 			const turnScoped = developer.payload?.clearAt === "next_user_message" && model.compat.supportsTurnScopedSystem;
 			const hasEffort = developer.payload?.effort !== undefined && model.compat.supportsPerMessageEffort;
