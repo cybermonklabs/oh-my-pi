@@ -1236,7 +1236,7 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([SONNET]);
 	});
 
-	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
+	it("checks fail-closed usage health on the model prompt setup switches to", async () => {
 		const setupTarget = bundled("anthropic/claude-sonnet-4-6");
 		const { health, checks } = spyReserveForModel(h, setupTarget.id);
 		const created = Promise.withResolvers<AgentSession>();
@@ -1254,8 +1254,8 @@ describe("AgentSession retry fallback", () => {
 
 		await session.prompt("Change models during setup");
 
-		expect(health).toHaveBeenCalledTimes(2);
-		expect(checks).toEqual(["claude-sonnet-4-5", setupTarget.id]);
+		expect(health).toHaveBeenCalledTimes(1);
+		expect(checks).toEqual([setupTarget.id]);
 		expect(requested).toEqual([]);
 	});
 
