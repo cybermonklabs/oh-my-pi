@@ -54,10 +54,22 @@ const { session } = await createAgentSession({
 	// /goaltest-release-job), or start a turn nobody prompted (/goaltest-wake).
 	extensions: [
 		pi => {
+			pi.registerCommand("goaltest-vibe", {
+				description: "enter vibe mode",
+				handler: async () => {
+					session.setVibeModeState({ enabled: true });
+				},
+			});
 			pi.registerCommand("goaltest-new-session", {
 				description: "start a new session from an extension; any argument text is then sent as a prompt",
 				handler: async (args, ctx) => {
-					await ctx.newSession();
+					try {
+						await ctx.newSession();
+					} catch (error) {
+						const message = error instanceof Error ? error.message : String(error);
+						await Bun.write(path.join(cwd, "goaltest-new-session-error.txt"), message);
+						throw error;
+					}
 					if (args.trim()) pi.sendUserMessage(args.trim());
 				},
 			});
