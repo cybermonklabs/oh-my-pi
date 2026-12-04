@@ -9,6 +9,7 @@
  */
 
 import { USER_AGENT, truncate, tryParseJson } from "@oh-my-pi/pi-utils";
+import { endpointUrl } from "../utils/endpoint-url";
 import { isTimeoutError, withTimeoutSignal } from "../utils/fetch-timeout";
 import type { HindsightConfig } from "./config";
 
@@ -274,6 +275,20 @@ export interface HindsightClientApi {
 	getMentalModelHistory(bankId: string, mentalModelId: string): Promise<MentalModelHistoryEntry[]>;
 }
 
+/**
+ * The server `config` names, as the client reaches it ({@link endpointUrl} of `hindsight.apiUrl`): spellings that
+ * reach the same server give the same string, which names the server in a recorded recall's scope
+ * (`hindsightRecallScope`); null without `hindsight.apiUrl`.
+ */
+export function hindsightServer(config: HindsightConfig): string | null {
+	return config.hindsightApiUrl === null ? null : endpointUrl(config.hindsightApiUrl);
+}
+
+/** The API token `config` names, without surrounding whitespace: the account a recall and a running session compare. */
+export function hindsightAccountToken(config: HindsightConfig): string {
+	return (config.hindsightApiToken ?? "").trim();
+}
+
 export class HindsightApi implements HindsightClientApi {
 	#baseUrl: string;
 	#headers: Record<string, string>;
@@ -283,7 +298,7 @@ export class HindsightApi implements HindsightClientApi {
 	#requestTimeoutMs: number;
 
 	constructor(options: HindsightApiOptions) {
-		this.#baseUrl = options.baseUrl.replace(/\/+$/, "");
+		this.#baseUrl = endpointUrl(options.baseUrl);
 		this.#headers = {
 			"User-Agent": options.userAgent ?? DEFAULT_USER_AGENT,
 			"Content-Type": "application/json",

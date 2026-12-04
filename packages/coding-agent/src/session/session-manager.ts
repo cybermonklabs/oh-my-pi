@@ -61,6 +61,7 @@ import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
 	PREWALK_MODEL_CHANGE_ROLE,
 	type FileEntry,
+	type HeldChangeBase,
 	type LabelEntry,
 	type ModeChangeEntry,
 	type ModelChangeEntry,
@@ -558,6 +559,15 @@ export function conversationTip(
 }
 
 /**
+ * The id of the newest entry of `path` that is not a label, `undefined` when there is none. A copy of the path
+ * ({@link SessionManager.createBranchedSession}) re-creates every label under a new id, so a record or event that
+ * names where a branch stands for a copy to find names this entry.
+ */
+export function newestCopiedEntryId(path: readonly SessionEntry[]): string | undefined {
+	return path.findLast(entry => entry.type !== "label")?.id;
+}
+
+/**
  * Maintains the derived views over a session's entry list: id lookup, the
  * parent→children adjacency, the resolved label map, the active leaf, and the
  * running usage totals. Kept in lockstep with the manager's `#entries` so reads
@@ -958,6 +968,8 @@ export class SessionManager {
 	#titleRevision = 0;
 	/** Bumped by in-place entry updates, which a {@link SessionBodyStamp} cannot otherwise see. */
 	#bodyRevision = 0;
+	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
+	#loadRevision = 0;
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -2128,6 +2140,7 @@ export class SessionManager {
 	#applyEntries(header: SessionHeader, entries: SessionEntry[]): void {
 		this.#header = header;
 		this.#entries = entries;
+		this.#loadRevision++;
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -2810,6 +2823,7 @@ export class SessionManager {
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
 		manager.#entries = structuredClone(this.#entries);
+		manager.#loadRevision++;
 		manager.#index.rebuild(manager.#entries);
 		manager.#forceFileCreation = true;
 		await manager.#rewriteAtomically();
@@ -3395,6 +3409,18 @@ export class SessionManager {
 		return this.#bodyRevision;
 	}
 
+	/**
+	 * Bumped each time the entries are read in whole: a session file opened, resumed or read again (a `/resume` of the
+	 * session already held, a reload), copied into a new session (`forkFrom`: `omp --fork`, a resume of a session that
+	 * moved away, a `/tan` or task fork; {@link persistCopy}), a captured state restored. Records read from the entries
+	 * and kept by session (image drops, the provider's fallbacks) are read again at a new revision:
+	 * another process may have continued the session file since this one last read it, and the records a read brings
+	 * stand over what this process held before it.
+	 */
+	get loadRevision(): number {
+		return this.#loadRevision;
+	}
+
 	/** Tracks user rename requests; background title updates do not invalidate them. */
 	get titleRevision(): number {
 		return this.#titleRevision;
@@ -3718,6 +3744,7 @@ export class SessionManager {
 		compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 		isolated?: boolean;
 		workPoolYieldItems?: WorkPoolYieldItem[];
+		heldChangeBase?: HeldChangeBase;
 	}): string {
 		const entry: SessionInitEntry = { type: "session_init", ...this.#freshEntryFields(), ...init };
 		this.#recordEntry(entry);
@@ -3791,6 +3818,7 @@ export class SessionManager {
 	 * @param display Whether to show in TUI (true = styled display, false = hidden)
 	 * @param details Optional extension-specific metadata (not sent to LLM)
 	 * @param attribution Who initiated this message for billing/attribution semantics
+	 * @param tag Caller correlation id of the input the message came from
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
@@ -3799,6 +3827,7 @@ export class SessionManager {
 		details?: T,
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
+		tag?: string,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({ customType, content, display, details, attribution });
 		const fresh = this.#freshEntryFields();
@@ -3810,6 +3839,7 @@ export class SessionManager {
 			// Drop AgentSession-internal transient fields before disk persistence.
 			details: stripInternalDetailsFields(normalized.details),
 			attribution: normalized.attribution,
+			...(tag !== undefined && { tag }),
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider
@@ -3818,6 +3848,22 @@ export class SessionManager {
 		};
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/**
+	 * Append `message`, a custom message the agent was sent, as its entry ({@link appendCustomMessageEntry}). The entry
+	 * keeps the message's own timestamp: what names a turn by it (the image clamp, the date/cwd reminder) finds, after
+	 * a re-read, the same turn the model was sent.
+	 */
+	appendCustomMessage<T>(message: CustomMessage<T>): string {
+		return this.appendCustomMessageEntry(
+			message.customType,
+			message.content,
+			message.display,
+			message.details,
+			message.attribution,
+			message.timestamp,
+		);
 	}
 
 	/** Append a TTSR injection entry recording which rules were injected. */
@@ -4136,6 +4182,10 @@ export class SessionManager {
 
 	/**
 	 * Create a new session file containing only the path from root to `leafId`.
+	 * Label entries are left out and the labels of kept entries re-created after the
+	 * last one under new ids; an entry that followed a left-out label hangs from that
+	 * label's parent, so every kept entry points at one the copy holds
+	 * ({@link newestCopiedEntryId} names the newest entry kept under its own id).
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new artifact manager waits for it before allocating ids or resolving
 	 * `artifact://`, so kept references stay valid and new ids cannot collide.
@@ -4147,12 +4197,22 @@ export class SessionManager {
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
+		// An entry after a dropped label takes the label's own (kept) parent.
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
+		const droppedLabelParents = new Map<string, string | null>();
 		for (const entry of branchPath) {
-			if (entry.type === "label") continue;
-			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
+			const parentId =
+				entry.parentId !== null && droppedLabelParents.has(entry.parentId)
+					? (droppedLabelParents.get(entry.parentId) ?? null)
+					: entry.parentId;
+			if (entry.type === "label") {
+				droppedLabelParents.set(entry.id, parentId);
+				continue;
+			}
+			const kept = parentId === entry.parentId ? entry : { ...entry, parentId };
+			entriesToKeep.push(kept.activeLeafId === undefined ? kept : { ...kept, activeLeafId: undefined });
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
@@ -4341,6 +4401,7 @@ export class SessionManager {
 		manager.#titleUpdatedAt = nowIso();
 		manager.#hasTitleSlot = true;
 		manager.#entries = history;
+		manager.#loadRevision++;
 		manager.#index.rebuild(history);
 		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
 		if (options?.repairInterruptedTail) {
@@ -4789,6 +4850,8 @@ export interface PersistedSessionInit {
 	compactionThreshold?: { thresholdPercent: number; thresholdTokens: number };
 	isolated?: boolean;
 	workPoolYieldItems?: WorkPoolYieldItem[];
+	/** {@link SessionInitEntry.heldChangeBase}. */
+	heldChangeBase?: HeldChangeBase;
 }
 
 /**
@@ -4821,6 +4884,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			isolated: entry.isolated,
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
+			...(entry.heldChangeBase !== undefined ? { heldChangeBase: entry.heldChangeBase } : undefined),
 		};
 	}
 	return init;
