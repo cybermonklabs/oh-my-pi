@@ -65,8 +65,7 @@ import { cloneJsonTree, logger, sanitizeText, structuredCloneJSON, toError } fro
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
-import { providerRunsAttachedTool } from "./provider-run-tools";
-import { latestToolDeclaration } from "./sent-tool-definitions";
+import { providerRunsAttachedTool, withResolvedModelHeaders } from "./provider-run-tools";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
@@ -1515,32 +1514,17 @@ async function runLoopBody(
 							softRequirementState.escalations = 0;
 						}
 						const choice = hostToolChoice ?? softRequirementState.forcedToolChoice ?? config.toolChoice;
-						const model = config.getModel?.() ?? config.model;
 						// Anthropic Messages keys its messages cache on `tool_choice`, and the requests around a turn
 						// that takes no tool call send none. Once the conversation holds an earlier reply, that turn
-						// sends none either, so it reads the conversation they cached, and asks for no tool call in
-						// a hidden reminder instead; a tool call its reply makes anyway is paired with a skipped
-						// result (see below). A tool the provider runs itself would run all the same, so while one is
-						// attached (active or kept declared in `sentToolDefinitions`) the turn keeps `tool_choice: none`.
-						const attachedTools = currentContext.tools ?? [];
-						const inactiveTools =
-							config.sentToolDefinitions && attachedTools.length > 0
-								? config.sentToolDefinitions.inactiveFor(
-										latestToolDeclaration(currentContext.messages),
-										attachedTools,
-									)
-								: undefined;
+						// sends none either unless the provider runs an attached tool itself (decided on the prepared
+						// request below), asks for no tool call in a hidden reminder, and declines a tool call its
+						// reply makes anyway: it is paired with a skipped result, and nothing of it runs while it
+						// streams (see below).
 						toolFreeTurn =
 							choice === "none" &&
-							isAnthropicMessagesModel(model) &&
-							currentContext.messages.some(message => message.role === "assistant") &&
-							!(await providerRunsAttachedTool(
-								model,
-								inactiveTools ? [...attachedTools, ...inactiveTools] : attachedTools,
-								undefined,
-								signal,
-							));
-						turnToolChoice = toolFreeTurn ? undefined : choice;
+							isAnthropicMessagesModel(config.getModel?.() ?? config.model) &&
+							currentContext.messages.some(message => message.role === "assistant");
+						turnToolChoice = choice;
 						if (toolFreeTurn) {
 							const reminder = createAdditionalContextMessage(toolFreeTurnPrompt);
 							currentContext.messages.push(reminder);
@@ -1551,6 +1535,19 @@ async function runLoopBody(
 					}
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
+					if (toolFreeTurn && isAnthropicMessagesModel(preparedProviderCall.model)) {
+						// One header resolution decides and is sent: a tool the provider runs itself (a gateway's own
+						// web search) would run whatever the loop declines, and only `tool_choice: none` stops it.
+						const resolvedModel = await withResolvedModelHeaders(preparedProviderCall.model, signal);
+						preparedProviderCall.model = resolvedModel;
+						turnToolChoice = (await providerRunsAttachedTool(
+							resolvedModel,
+							preparedProviderCall.context,
+							config.headers,
+						))
+							? "none"
+							: undefined;
+					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
