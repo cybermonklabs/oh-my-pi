@@ -8,7 +8,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentToolCall, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -27,6 +27,10 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { readDiscardedLaunch, TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -1684,8 +1688,8 @@ function expectEachContinuesWithSettings(requests: MessagesRequest[]): void {
 }
 
 /**
- * Runs a session on the gateway's `modelId`, with `models.yml` and `thinkingLevel` given, through `run`; the gateway
- * answers with `reply` of each request's number.
+ * Runs a session on the gateway's `modelId`, with `models.yml`, `thinkingLevel` and `toolNames` given, through `run`;
+ * the gateway answers with `reply` of each request's number.
  */
 async function withForcedChoiceSession(
 	modelId: string,
@@ -1693,6 +1697,7 @@ async function withForcedChoiceSession(
 	thinkingLevel: ThinkingLevel,
 	reply: (turn: number, session: AgentSession | undefined) => Response,
 	run: (session: AgentSession, model: Model) => Promise<void>,
+	toolNames = ["read", "write"],
 ): Promise<MessagesRequest[]> {
 	using dir = TempDir.createSync("@pi-prefix-causes-forced-choice-");
 	await Bun.write(dir.join("models.yml"), modelsYml);
@@ -1711,7 +1716,7 @@ async function withForcedChoiceSession(
 			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
 			model,
 			thinkingLevel,
-			toolNames: ["read", "write"],
+			toolNames,
 			contextFiles: [],
 			skills: [],
 		}));
@@ -1748,11 +1753,63 @@ it("O7: a forced tool choice on a model that does not take it sends no tool_choi
 	expectEachContinuesWithSettings(requests);
 }, 60_000);
 
-// A staged preview asks the model to resolve it with `write`; the model calls `read` instead, so the agent loop asks for
-// `write` on the next turn. On claude-opus-5, which takes a forced choice only with thinking off, that request carries
-// the conversation the thinking requests before it cached: it must ask for `write` in its messages and keep the
-// thinking settings, and so must the request after it.
-it("O7: a required tool reminder keeps the thinking settings", async () => {
+/**
+ * The second of three `requests`, on a model that takes a forced choice while the requests around it think, forces
+ * `toolName`: it continues the prompt of the request before it, and sends the named `tool_choice` with thinking off
+ * (no `thinking`, the lowest effort), so Anthropic writes its messages to the cache again; the tools and the system
+ * prompt stay cached. The request after it continues its prompt and goes back to the settings of the request before
+ * it, so it reads the messages that request cached. A failure names the first byte at which a prompt stops, or the
+ * settings a request sent.
+ */
+function expectForcedBetweenThinkingRequests(requests: MessagesRequest[], toolName: string): void {
+	expect(requests).toHaveLength(3);
+	const [before, forced, after] = requests;
+	if (!before || !forced || !after) throw new Error("Expected three requests");
+	// Precondition: the request before the forced one thinks.
+	expect(before).toHaveProperty("output_config.effort", "high");
+	expect(before.tool_choice).toBeUndefined();
+	expectContinues(before, forced);
+	expect(messagesCacheSettings(forced)).toEqual({
+		tool_choice: { type: "tool", name: toolName },
+		thinking: undefined,
+		output_config: { effort: "low" },
+	});
+	expectContinues(forced, after);
+	expect(messagesCacheSettings(after)).toEqual(messagesCacheSettings(before));
+}
+
+// The user forces `read` for the next turn, as `/force:read` does, on claude-opus-5, which takes a forced choice only
+// with thinking off, while the session thinks and holds an earlier reply. The caller's directive comes first: the
+// forced request must send the named `tool_choice`, and the tool must run.
+it("O7: a forced tool choice on a thinking model that takes it goes out as given after an earlier reply, and its tool runs", async () => {
+	const requests = await withForcedChoiceSession(
+		FALLBACK,
+		gatewayModelsWithFallbackYml(),
+		ThinkingLevel.High,
+		turn =>
+			turn === 2
+				? toolCallAnswer(turn, "read", { path: "models.yml" }, { cacheWriteTokens: 100 })
+				: answer(turn, { cacheWriteTokens: 100 }),
+		async (session, model) => {
+			// Precondition: the model takes a forced tool choice.
+			expect(model.compat).toMatchObject({ supportsForcedToolChoice: true });
+			await session.prompt("task");
+			session.setForcedToolChoice("read");
+			await session.prompt("read the models file");
+		},
+	);
+
+	expectForcedBetweenThinkingRequests(requests, "read");
+	// The forced `read` ran: the request after it carries the file's text as its result.
+	const result = toolResultOf(requests[2], "toolu_2");
+	expect(result?.is_error).not.toBe(true);
+	expect(textOf(result?.content)).toContain(`id: ${FALLBACK},`);
+}, 60_000);
+
+// A staged preview asks the model to resolve it with `write`; the model calls `read` instead, so the agent loop forces
+// `write` on the next turn, which the loop depends on to resolve the preview. On claude-opus-5, which takes a forced
+// choice only with thinking off, that request must send the forced `write`, as a caller's forced choice goes out.
+it("O7: a required tool's escalation on a thinking model that takes a forced choice goes out forced", async () => {
 	const requests = await withForcedChoiceSession(
 		FALLBACK,
 		gatewayModelsWithFallbackYml(),
@@ -1771,11 +1828,8 @@ it("O7: a required tool reminder keeps the thinking settings", async () => {
 		},
 	);
 
-	expect(requests).toHaveLength(3);
-	// Precondition: the requests think.
-	expect(requests[0]).toHaveProperty("output_config.effort", "high");
 	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain("call the `write` tool");
-	expectEachContinuesWithSettings(requests);
+	expectForcedBetweenThinkingRequests(requests, "write");
 }, 60_000);
 
 /** The gateway's replies: a call of `read` to requests 2 to `lastRead`, a text answer to every other one. */
@@ -1833,6 +1887,98 @@ it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
 	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
 	expect(requests).toHaveLength(2);
 	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
+/** `reply`, its stream held after its content block until `gate` settles: the block streamed, the reply not ended. */
+function heldAfterBlock(reply: Response, gate: () => Promise<void>): Response {
+	const body = reply.text();
+	const encoder = new TextEncoder();
+	const stream = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			const text = await body;
+			const end = text.indexOf("event: message_delta");
+			controller.enqueue(encoder.encode(text.slice(0, end)));
+			await gate();
+			controller.enqueue(encoder.encode(text.slice(end)));
+			controller.close();
+		},
+	});
+	return new Response(stream, { status: reply.status, headers: reply.headers });
+}
+
+/** The agent the batch `task` call below names. */
+const TASK_AGENT: AgentDefinition = {
+	name: "task",
+	description: "General-purpose task agent",
+	systemPrompt: "You are a task agent.",
+	source: "bundled",
+};
+
+// A prompt that takes no tool call goes out with no `tool_choice` once the session holds a reply, so the model can still
+// stream a tool call, which never runs. A batch `task` call it streams must start no speculative work while it streams:
+// no launch session reads its items, and no subagent starts, nor is recorded as discarded when the turn ends.
+it("O7: a prompt that takes no tool call starts no speculative tool work or subagent from a tool call it streams", async () => {
+	const batch = { context: "Shared context.", tasks: [{ name: "Alpha", agent: "task", task: "Do A." }] };
+	// Each speculative launch session a streamed `task` call fed.
+	const fed: TaskLaunchSession[] = [];
+	const feed = TaskLaunchSession.prototype.update;
+	const updates = vi.spyOn(TaskLaunchSession.prototype, "update").mockImplementation(function (
+		this: TaskLaunchSession,
+		toolCall: AgentToolCall,
+		partialJson?: string,
+	) {
+		fed.push(this);
+		feed.call(this, toolCall, partialJson);
+	});
+	const discovery = vi
+		.spyOn(discoveryModule, "discoverAgents")
+		.mockResolvedValue({ agents: [TASK_AGENT], projectAgentsDir: null });
+	const subagents = vi.spyOn(executorModule, "runSubprocess").mockRejectedValue(new Error("No subagent may start"));
+	// The loop has handled the end of the streamed call.
+	const streamed = Promise.withResolvers<void>();
+	let last: unknown;
+	let discarded: string[] = [];
+	try {
+		const requests = await withForcedChoiceSession(
+			"claude-opus-5-5",
+			gatewayModelsYml(),
+			ThinkingLevel.High,
+			turn =>
+				turn === 2
+					? heldAfterBlock(toolCallAnswer(turn, "task", batch, { cacheWriteTokens: 100 }), async () => {
+							// The reply ends once every launch the streamed call scheduled has started or stopped.
+							await streamed.promise;
+							await Promise.all(fed.map(session => session.drained()));
+						})
+					: answer(turn, { cacheWriteTokens: 100 }),
+			async session => {
+				session.subscribe(event => {
+					if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") {
+						streamed.resolve();
+					}
+				});
+				await session.prompt("task");
+				await session.prompt("wrap up", { toolChoice: "none" });
+				last = session.messages.at(-1);
+				discarded = session.sessionManager.getEntries().flatMap(entry => readDiscardedLaunch(entry) ?? []);
+			},
+			["read", "task"],
+		);
+
+		// Preconditions: the turn takes no tool call, and the `task` call its reply streamed did not run.
+		expect(requests).toHaveLength(2);
+		expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+		expect(last).toMatchObject({ role: "toolResult", toolName: "task", details: { executed: false } });
+		expect({ fed: fed.length, started: subagents.mock.calls.length, discarded }).toEqual({
+			fed: 0,
+			started: 0,
+			discarded: [],
+		});
+	} finally {
+		updates.mockRestore();
+		discovery.mockRestore();
+		subagents.mockRestore();
+	}
 }, 60_000);
 
 /** A hidden notice an extension adds to a prompt's run as the agent's own words, as a workspace notice does. */

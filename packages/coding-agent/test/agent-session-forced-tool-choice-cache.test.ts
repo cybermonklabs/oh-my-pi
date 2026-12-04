@@ -3,8 +3,8 @@
  * `write` for one turn. Anthropic keys the cached messages on `tool_choice`, so on a model that takes a forced choice
  * that turn writes messages the next request, back on the default choice, does not read, and refreshes none of the
  * entry the turn before it left: the entry the session tracks (its status, what the warmer keeps warm) must stay that
- * one. A model that takes no forced choice, and a model that takes one only with thinking off on a request that thinks,
- * get the turn with no `tool_choice`, which reads and extends the entry as any turn does.
+ * one, on a request that thinks too, where the forced choice also turns thinking off. A model that takes no forced
+ * choice gets the turn with no `tool_choice`, which reads and extends the entry as any turn does.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -41,12 +41,12 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 			forced: true,
 		},
 		{
-			row: "is tracked as any turn on a model that takes a forced choice only with thinking off, while it thinks",
+			row: "keeps the entry of the turn before it on a model that takes a forced choice, while it thinks",
 			id: "claude-sonnet-4-5",
 			name: "Claude Sonnet 4.5",
 			thinkingLevel: Effort.High,
 			takesForced: true,
-			forced: false,
+			forced: true,
 		},
 		{
 			row: "is tracked as any turn on a model that takes no forced choice (claude-opus-5-5)",
