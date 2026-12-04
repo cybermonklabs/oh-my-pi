@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "../types";
+import type { AssistantMessage, ToolResultMessage } from "../types";
 
 /** Stores streamed tool-call argument JSON for live renderers and parser recovery. */
 export const kStreamingPartialJson = Symbol("provider.block.partialJson");
@@ -218,34 +218,55 @@ export function clearContextHistoryIndex(message: ContextHistoryIndexCarrier): v
 	delete message[kContextHistoryIndex];
 }
 
+/** A turn a session rebuild left out of model context: a failed assistant turn, or a tool result paired with its call. */
+export type LeftOutTurn = AssistantMessage | ToolResultMessage;
+
 /**
- * The empty error turns a session rebuild left out of model context right after a message, oldest first.
+ * The turns a session rebuild left out of model context right after a message, oldest first: error and aborted
+ * assistant turns no later turn continued from, each with the tool results paired with its calls.
  *
- * The live context keeps such a turn until a retry drops it, so the requests it sends meanwhile place their request
- * controls around it (`AssistantMessage.requestControls`); the Anthropic provider places them the same way over a
- * rebuilt context. Symbol-keyed so the turns never persist or reach the provider wire with the message.
+ * The live context keeps such a turn until a retry drops it, so each request it sends meanwhile holds the turn: its
+ * text and tool calls, where it has any, and its request controls (`AssistantMessage.requestControls`), which the
+ * provider places with the turn counted. A conversion puts the turns back where a later turn follows them
+ * ({@link messageAfterLeftOutTurns}), so a rebuilt context sends what the live one sent. Symbol-keyed so the turns
+ * never persist or reach the provider wire with the message.
  */
-export const kLeftOutErrorTurns = Symbol("agent.message.leftOutErrorTurns");
+export const kLeftOutTurns = Symbol("agent.message.leftOutTurns");
 
-/** Carries the empty error turns left out after a message without exposing a string-keyed property. */
-export type LeftOutErrorTurnsCarrier = object & { [kLeftOutErrorTurns]?: readonly AssistantMessage[] };
+/** Carries the turns left out after a message without exposing a string-keyed property. */
+export type LeftOutTurnsCarrier = object & { [kLeftOutTurns]?: readonly LeftOutTurn[] };
 
-/** The empty error turns a session rebuild left out right after `message`, oldest first. */
-export function getLeftOutErrorTurns(
-	message: LeftOutErrorTurnsCarrier | null | undefined,
-): readonly AssistantMessage[] | undefined {
-	return message?.[kLeftOutErrorTurns];
+/** The turns a session rebuild left out right after `message`, oldest first. */
+export function getLeftOutTurns(message: LeftOutTurnsCarrier | null | undefined): readonly LeftOutTurn[] | undefined {
+	return message?.[kLeftOutTurns];
 }
 
-/** Records the empty error turns a session rebuild left out right after `message`. */
-export function setLeftOutErrorTurns(message: LeftOutErrorTurnsCarrier, turns: readonly AssistantMessage[]): void {
-	message[kLeftOutErrorTurns] = turns;
+/** Records the turns a session rebuild left out right after `message`. */
+export function setLeftOutTurns(message: LeftOutTurnsCarrier, turns: readonly LeftOutTurn[]): void {
+	message[kLeftOutTurns] = turns;
 }
 
-/** Copies the empty error turns left out after `source` to its converted or projected message. */
-export function copyLeftOutErrorTurns(target: LeftOutErrorTurnsCarrier, source: LeftOutErrorTurnsCarrier): void {
-	const turns = source[kLeftOutErrorTurns];
-	if (turns !== undefined) target[kLeftOutErrorTurns] = turns;
+/** Copies the turns left out after `source` to its projected message. */
+export function copyLeftOutTurns(target: LeftOutTurnsCarrier, source: LeftOutTurnsCarrier): void {
+	const turns = source[kLeftOutTurns];
+	if (turns !== undefined) target[kLeftOutTurns] = turns;
+}
+
+/**
+ * The first message after `messages[index]` that is not per-call context ({@link isPerCallContextMessage}); undefined
+ * when none follows. The live context still held the turns left out after `messages[index]` ({@link getLeftOutTurns})
+ * when it sent that message, unless it is an assistant turn: a retry drops a failed turn before it asks again, and the
+ * retry's answer comes next.
+ */
+export function messageAfterLeftOutTurns<T extends PerCallContextMessageCarrier>(
+	messages: readonly T[],
+	index: number,
+): T | undefined {
+	for (let next = index + 1; next < messages.length; next++) {
+		const message = messages[next];
+		if (!isPerCallContextMessage(message)) return message;
+	}
+	return undefined;
 }
 
 /**

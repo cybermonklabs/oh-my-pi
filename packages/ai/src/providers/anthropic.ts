@@ -87,7 +87,6 @@ import {
 	clearStreamingPartialJson,
 	copyPerCallContextMessage,
 	type ConversationalUserCarrier,
-	getLeftOutErrorTurns,
 	isConversationalUser,
 	isPerCallContextMessage,
 	isReplyLeftOut,
@@ -4882,24 +4881,9 @@ type AnthropicControlCarrier = object & { [ANTHROPIC_CONTROL]?: AnthropicControl
  */
 type AnthropicControlRecord = { index: number; live: boolean; controls: AnthropicRequestControls };
 
-/**
- * The empty error turns a session rebuild left out, put back where the live
- * context held them ({@link withLeftOutErrorTurns}): `messages` is the request's
- * messages with them, `turns` the turns put back.
- */
-type AnthropicLeftOutTurns = { messages: Message[]; turns: ReadonlySet<Message> };
+type AnthropicControlHistory = { records: AnthropicControlRecord[]; nextIndex: number };
 
-/**
- * The request's control records and the next stored index. With `leftOut`, each
- * record's `index` and each control insert index into `leftOut.messages`.
- */
-type AnthropicControlHistory = {
-	records: AnthropicControlRecord[];
-	nextIndex: number;
-	leftOut?: AnthropicLeftOutTurns;
-};
-
-/** A control to splice in before `messages[index]` of the list the records index into. */
+/** A control to splice in before `context.messages[index]`. */
 type AnthropicControlInsert = { index: number; spec: AnthropicControlSpec };
 
 type AnthropicEffortControls = NonNullable<AnthropicRequestControls["effort"]>;
@@ -4932,54 +4916,11 @@ function isEmptyAnthropicErrorTurn(message: Pick<AssistantMessage, "stopReason" 
 }
 
 /**
- * `messages` with the empty error turns a session rebuild left out of its
- * context ({@link getLeftOutErrorTurns}) back after the message each followed,
- * or undefined when none goes back. The live context held each such turn, so
- * its requests counted and placed their controls around it; placing the
- * controls over this list puts them where those requests sent them. The turns
- * go no further than the control markers.
+ * Read controls from every assistant message, empty error turns included.
+ * Those turns do not advance the count, so a stored index holds whether a
+ * request carries such a turn or not (a session rebuild once left them out).
  */
-function withLeftOutErrorTurns(messages: readonly Message[]): AnthropicLeftOutTurns | undefined {
-	let expanded: Message[] | undefined;
-	let turns: Set<Message> | undefined;
-	for (let index = 0; index < messages.length; index++) {
-		const message = messages[index];
-		expanded?.push(message);
-		const leftOut = getLeftOutErrorTurns(message);
-		if (!leftOut?.length || !continuesAfterLeftOutTurns(messages, index)) continue;
-		expanded ??= messages.slice(0, index + 1);
-		turns ??= new Set();
-		for (const turn of leftOut) {
-			expanded.push(turn);
-			turns.add(turn);
-		}
-	}
-	return expanded && turns ? { messages: expanded, turns } : undefined;
-}
-
-/**
- * Whether the live context still held the turns left out after
- * `messages[index]` when it sent this request: the next message that is not
- * per-call context is not an assistant turn. A retry drops a failed turn from
- * the live context before it asks again, so no message or an assistant turn
- * (the retry's answer) next means the turns had gone.
- */
-function continuesAfterLeftOutTurns(messages: readonly Message[], index: number): boolean {
-	for (let next = index + 1; next < messages.length; next++) {
-		const message = messages[next];
-		if (!isPerCallContextMessage(message)) return message.role !== "assistant";
-	}
-	return false;
-}
-
-/**
- * Read controls from every assistant message, empty error turns included, and
- * from the turns a session rebuild left out ({@link withLeftOutErrorTurns}).
- * Session rebuild omits empty error turns, so do not advance the count for them.
- */
-function collectAnthropicControlRecords(context: readonly Message[]): AnthropicControlHistory {
-	const leftOut = withLeftOutErrorTurns(context);
-	const messages = leftOut?.messages ?? context;
+function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlHistory {
 	const records: AnthropicControlRecord[] = [];
 	let nextIndex = 0;
 	for (let index = 0; index < messages.length; index++) {
@@ -4996,7 +4937,7 @@ function collectAnthropicControlRecords(context: readonly Message[]): AnthropicC
 		}
 		nextIndex++;
 	}
-	return { records, nextIndex, leftOut };
+	return { records, nextIndex };
 }
 
 /**
@@ -5060,11 +5001,9 @@ function diffAnthropicActiveTools(
  * conversation) the tail control is left out: there it would sit between the
  * summarized prefix and the retained turns, where live requests never sent
  * it, and invalidate their signed thinking. The next live turn sends it.
- * `messages` is the list the records index into ({@link AnthropicControlHistory}).
  */
 function planAnthropicToolControls(
 	context: Context,
-	messages: readonly Message[],
 	records: readonly AnthropicControlRecord[],
 	enabled: boolean,
 	ownChange: boolean,
@@ -5097,7 +5036,7 @@ function planAnthropicToolControls(
 			previous = record.tools.active;
 		}
 		const toolChanges = ownChange ? diffAnthropicActiveTools(previous, activeNames, declaredSet) : [];
-		if (toolChanges.length > 0) inserts.push({ index: messages.length, spec: { toolChanges } });
+		if (toolChanges.length > 0) inserts.push({ index: context.messages.length, spec: { toolChanges } });
 	}
 
 	return {
@@ -5183,10 +5122,9 @@ export function resolveAnthropicCompactionEffort(
 	requested: Effort | undefined,
 ): Effort | undefined {
 	if (model.compat.supportsPerMessageEffort !== true) return requested;
-	const { records, leftOut } = collectAnthropicControlRecords(messages);
+	const { records } = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
-	const plan = planAnthropicEffortControls(undefined, leftOut?.messages ?? messages, records, true, undefined, false);
-	const inForce = plan.record?.tail;
+	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
 	if (!inForce) return requested && (model.thinking?.efforts.at(-1) ?? requested);
 	if (requested && mapEffortToAnthropicAdaptiveEffort(model, requested) === inForce) return requested;
 	return (
@@ -5215,15 +5153,9 @@ function effortControlsBlockDisabledThinking(
 /**
  * Splice control markers into `messages`. Inserts sharing an index come from
  * one request and merge into one control: tool changes first, then the effort.
- * The `leftOut` turns, put back only to place the controls
- * ({@link withLeftOutErrorTurns}), are taken out again.
  */
-function insertAnthropicControlMarkers(
-	messages: Message[],
-	inserts: readonly AnthropicControlInsert[],
-	leftOut?: ReadonlySet<Message>,
-): Message[] {
-	if (inserts.length === 0 && !leftOut) return messages;
+function insertAnthropicControlMarkers(messages: Message[], inserts: readonly AnthropicControlInsert[]): Message[] {
+	if (inserts.length === 0) return messages;
 	const merged = new Map<number, AnthropicControlSpec>();
 	for (const { index, spec } of inserts) {
 		const existing = merged.get(index);
@@ -5245,7 +5177,7 @@ function insertAnthropicControlMarkers(
 		marker[ANTHROPIC_CONTROL] = spec;
 		result.splice(index, 0, marker);
 	}
-	return leftOut ? result.filter(message => !leftOut.has(message)) : result;
+	return result;
 }
 
 /** Wire `tool_addition`/`tool_removal` blocks for `changes`. */
@@ -5410,7 +5342,7 @@ function buildParams(
 		dropCacheControl = false,
 		dropCacheControlOptions = false,
 		droppedThinkingBlocks,
-		controlHistory: { records, nextIndex, leftOut },
+		controlHistory: { records, nextIndex },
 		fallbacks = options?.fallbacks,
 		compactionSupported = supportsAnthropicCompaction(model),
 		forceThinkingOff,
@@ -5446,12 +5378,9 @@ function buildParams(
 	// nothing live requests lack there, so it makes no tool or effort change.
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
 	// Controls earlier requests recorded on their responses fix the declared
-	// tools, the top-level effort and every control message in between. They
-	// are placed over the messages with the turns a rebuild left out put back.
-	const controlMessages = leftOut?.messages ?? context.messages;
+	// tools, the top-level effort and every control message in between.
 	const toolPlan = planAnthropicToolControls(
 		context,
-		controlMessages,
 		records,
 		anthropicKeepsToolDeclaration(model),
 		!compactionRequest,
@@ -5492,7 +5421,7 @@ function buildParams(
 		if (
 			options?.thinkingEnabled === false &&
 			disabledThinking !== undefined &&
-			!(disabledThinking === "disabled" && effortControlsBlockDisabledThinking(model, controlMessages, records))
+			!(disabledThinking === "disabled" && effortControlsBlockDisabledThinking(model, context.messages, records))
 		) {
 			if (disabledThinking === "between-tools") {
 				thinking = { type: "between_tools" };
@@ -5637,7 +5566,7 @@ function buildParams(
 			: undefined;
 	const effortPlan = planAnthropicEffortControls(
 		minimizedEffort && minimizedEffort !== "adaptive" ? minimizedEffort : outputConfigEffort,
-		controlMessages,
+		context.messages,
 		records,
 		model.compat.supportsPerMessageEffort === true,
 		compactionReplay,
@@ -5660,7 +5589,7 @@ function buildParams(
 		compactionRequest,
 	};
 	const wireMessages = convertAnthropicMessages(
-		insertAnthropicControlMarkers(controlMessages, [...toolPlan.inserts, ...effortPlan.inserts], leftOut?.turns),
+		insertAnthropicControlMarkers(context.messages, [...toolPlan.inserts, ...effortPlan.inserts]),
 		effectiveModel,
 		isOAuthToken,
 		conversion,
