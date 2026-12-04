@@ -5,11 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import {
-	findRpcOpenSessionTarget,
-	openRpcSession,
-	type RpcOpenSessionSession,
-} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { openRpcSession, type RpcOpenSessionSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	openWithFileRemoved,
@@ -19,9 +15,9 @@ import {
 	useLiveSessions,
 } from "./helpers/removed-session-file";
 
-/** `open_session` as the RPC dispatcher runs it: find the target, then open it. */
-async function open(session: RpcOpenSessionSession, params: { sessionDir?: string; sessionId?: string }) {
-	return openRpcSession(session, await findRpcOpenSessionTarget(session, params));
+/** `open_session` as #16781's tree runs it: it takes only `sessionDir` (its tree predates the `sessionId` form). */
+async function open(session: RpcOpenSessionSession, params: { sessionDir: string }) {
+	return openRpcSession(session, params.sessionDir);
 }
 
 describe("RPC open_session", () => {
@@ -37,10 +33,7 @@ describe("RPC open_session", () => {
 	});
 	afterEach(() => temp.removeSync());
 
-	const forms = [
-		{ label: "{ sessionDir }", params: () => ({ sessionDir }) },
-		{ label: "{ sessionId }", params: (id: string) => ({ sessionId: id, sessionDir }) },
-	];
+	const forms = [{ label: "{ sessionDir }", params: () => ({ sessionDir }) }];
 
 	it.each(forms)("$label resumes the saved session", async ({ params }) => {
 		const stored = await storeSession(cwd, sessionDir);
