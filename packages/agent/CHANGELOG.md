@@ -9,6 +9,7 @@
 
 ### Added
 
+- Added `Agent.onEmptyQueuedMessageDequeue`: called when a dequeue that ran the before-dequeue hooks ends without a batch to prepare (queue cleared while hooks awaited, gate vetoed every message, or run aborted), so state left by those hooks ends with the batch
 - Added `BeforeToolCallResult.deadlineMs`, a per-call execution deadline: the loop starts its clock when the tool starts executing, stops it while the tool holds it (the new `ToolCallContext.holdDeadline`, for a wait such as an approval prompt), and when it passes aborts the call's signal, stops waiting for the tool even if the tool ignores the signal, reports one error result for the call, drops the tool's later result, updates and passive context, and makes the next model request. `ToolCallDeadline` is exported for hosts that dispatch calls outside the loop
 - Chat and judgment spans now carry `omp.gen_ai.provider.id` (the provider id before OTel normalization, such as `openai-codex`) and `omp.gen_ai.auth.kind` (`api_key`, `console_oauth`, `subscription_oauth` or `unknown`), so subscription, Console-login and API-key calls can be told apart
 - Chat and judgment spans now split cache writes into `gen_ai.usage.cache_creation.ephemeral_5m_input_tokens` and `gen_ai.usage.cache_creation.ephemeral_1h_input_tokens` when the provider reports cache lifetimes

@@ -2239,6 +2239,397 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(finalError).toContain("reserve policy is fail-closed");
 	}, 60_000);
 
+	/**
+	 * Reports every model healthy until it is asked while a steer is queued: that call clears the steer, as a
+	 * withdrawal while the dequeue hook awaits does, and reports healthy. Every later call reports the model in
+	 * reserve.
+	 */
+	function healthClearsSteerThenReserve(authStorage: AuthStorage, session: () => AgentSession | undefined): void {
+		let cleared = false;
+		vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+			const current = session();
+			let inReserve = cleared;
+			if (!cleared && current && current.agent.peekSteeringQueue().length > 0) {
+				current.agent.clearSteeringQueue();
+				cleared = true;
+				inReserve = false;
+			}
+			const report: ModelUsageHealth = {
+				state: inReserve ? "reserve" : "healthy",
+				accounts: [
+					{
+						credentialId: 1,
+						credentialType: "api_key",
+						selected: true,
+						state: inReserve ? "reserve" : "healthy",
+						remainingFraction: inReserve ? 0.05 : 0.8,
+					},
+				],
+			};
+			return report;
+		});
+	}
+
+	it("O1: a wake that throws in the admission point rolls back the model switch, thinking level and retry-fallback state its handler made", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-wake-throw-rollback-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		let sessionRef: AgentSession | undefined;
+		let attempts = 0;
+		// Every attempt switches to the other model, so the base prompt the wake was prepared from is never current
+		// when the attempt ends and the preparation throws `AgentStartPolicyChangedError` after its last attempt.
+		const switchModelEveryWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "wake" && sessionRef) {
+					attempts++;
+					const target = ctx.model?.id === "claude-sonnet-5-5" ? "claude-opus-5-5" : "claude-sonnet-5-5";
+					const model = ctx.modelRegistry.find("anthropic", target);
+					if (!model) throw new Error(`Expected ${target}`);
+					await pi.setModel(model);
+					sessionRef.setThinkingLevel(ThinkingLevel.Low);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalModelId: string | undefined;
+		let finalThinkingLevel: ThinkingLevel | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				sessionRef = session;
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("task");
+				await session.refreshBaseSystemPrompt();
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalThinkingLevel = session.thinkingLevel;
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [switchModelEveryWake],
+				replaceExtensions: true,
+				bindExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(attempts).toBe(3);
+		expect(requests).toHaveLength(1);
+		expect(finalModelId).toBe("claude-opus-5-5");
+		expect(finalThinkingLevel).toBe(ThinkingLevel.High);
+	}, 60_000);
+
+	it("O1: step 4 does not reuse a ready flag from a steer cleared while the dequeue hook awaited, in an IRC-wake run", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-irc-wake-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let sessionRef: AgentSession | undefined;
+		let finalError: string | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				sessionRef = session;
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "a steer that is cleared during the dequeue check" }],
+					timestamp: Date.now(),
+				});
+				await session.deliverIrcMessage({
+					id: "irc-cleared-steer",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+			},
+			{
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => healthClearsSteerThenReserve(authStorage, () => sessionRef),
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(finalError).toContain("reserve policy is fail-closed");
+	}, 60_000);
+
+	it("O1: step 4 does not reuse a ready flag from a steer cleared while the dequeue hook awaited, in an idle-delivery run", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-idle-delivery-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let sessionRef: AgentSession | undefined;
+		let finalError: string | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				sessionRef = session;
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "a steer that is cleared during the dequeue check" }],
+					timestamp: Date.now(),
+				});
+				const manager = session.asyncJobManager;
+				if (!manager) throw new Error("Expected the session's job manager");
+				manager.register("bash", "build", async () => "build passed", {
+					id: "job-cleared-steer",
+					ownerId: session.getAgentId() ?? MAIN_AGENT_ID,
+				});
+				await session.settleAsyncWork();
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+			},
+			{
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => healthClearsSteerThenReserve(authStorage, () => sessionRef),
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(finalError).toContain("reserve policy is fail-closed");
+	}, 60_000);
+
+	it("O1: step 4 does not reuse a ready flag from a steer cleared while the dequeue hook awaited, in a stream-guard run", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-stream-guard-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		await Bun.write(dir.join("sample.txt"), "alpha\n");
+		let sessionRef: AgentSession | undefined;
+		let queuedSteer = false;
+		let finalError: string | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				sessionRef = session;
+				session.yieldQueue.register<string>("delivery", {
+					build: ([text]) => ({
+						role: "custom",
+						customType: "delivery",
+						content: text ?? "",
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					}),
+				});
+				session.yieldQueue.enqueue("delivery", "Fix sample.txt");
+				await session.waitForIdle();
+				// The recovery run ended with its steer cleared during the dequeue check; the model is in reserve now.
+				await session.followUp("a follow-up that step 4 must refuse");
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+			},
+			{
+				reply: turn => {
+					if (turn === 2 && !queuedSteer && sessionRef) {
+						queuedSteer = true;
+						sessionRef.agent.steer({
+							role: "user",
+							content: [{ type: "text", text: "a steer that is cleared during the dequeue check" }],
+							timestamp: Date.now(),
+						});
+					}
+					return turn === 1 ? openFailingEditResponse(turn) : answer(turn, { cacheWriteTokens: 100 });
+				},
+				toolNames: ["read", "edit"],
+				settings: {
+					"edit.mode": "patch",
+					"edit.streamingAbort": true,
+					"todo.enabled": false,
+					"advisor.enabled": false,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => healthClearsSteerThenReserve(authStorage, () => sessionRef),
+			},
+		);
+
+		expect(queuedSteer).toBe(true);
+		expect(requests).toHaveLength(2);
+		expect(finalError).toContain("reserve policy is fail-closed");
+	}, 60_000);
+
+	it("O1: a withdrawal at commit brings back the retry-fallback state a handler cleared without changing the model", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-same-model-fallback-restore-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		const resetModelOnSteer: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("chillax withdrawn steer")) {
+					// Setting the model it already runs on still clears the active retry-fallback state.
+					if (ctx.model) await pi.setModel(ctx.model);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrew = false;
+		let fallbackBeforeSteer: boolean | undefined;
+		let fallbackAfterSteer: boolean | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				// Opus is in reserve: the usage fallback runs this turn on sonnet and arms the retry-fallback state.
+				await session.prompt("task");
+				fallbackBeforeSteer = session.servingModel?.isFallback;
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "chillax withdrawn steer" }],
+					timestamp: Date.now(),
+				});
+				session.subscribe(event => {
+					if (!withdrew && event.type === "thinking_level_changed" && event.thinkingLevel !== ThinkingLevel.High) {
+						withdrew = true;
+						session.agent.clearSteeringQueue();
+					}
+				});
+				await session.followUp("plain follow-up behind the withdrawn steer");
+				await session.waitForIdle();
+				fallbackAfterSteer = session.servingModel?.isFallback;
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [resetModelOnSteer],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: {
+					"retry.enabled": false,
+					"retry.modelFallback": true,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+					"retry.fallbackChains": { "anthropic/claude-opus-5-5": ["anthropic/claude-sonnet-5-5"] },
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const inReserve = opts?.modelId === "claude-opus-5-5";
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(withdrew).toBe(true);
+		expect(fallbackBeforeSteer).toBe(true);
+		expect(requests).toHaveLength(2);
+		expect((requests[1] as MessagesRequest & { model?: string }).model).toBe("claude-sonnet-5-5");
+		expect(fallbackAfterSteer).toBe(true);
+	}, 60_000);
+
+	it("O1: a mid-run follow-up's usage check reads the model the undo of a withdrawn steer restored", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-mid-run-undo-before-check-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		let sessionRef: AgentSession | undefined;
+		let queuedBatches = false;
+		const healthChecks: string[] = [];
+		const switchOnSteer: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("chillax withdrawn steer")) {
+					const sonnet = ctx.modelRegistry.find("anthropic", "claude-sonnet-5-5");
+					if (!sonnet) throw new Error("Expected claude-sonnet-5-5");
+					if (ctx.model?.id !== "claude-sonnet-5-5") await pi.setModel(sonnet);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrew = false;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				sessionRef = session;
+				session.setThinkingLevel(ThinkingLevel.High);
+				session.subscribe(event => {
+					if (!withdrew && event.type === "thinking_level_changed" && event.thinkingLevel !== ThinkingLevel.High) {
+						withdrew = true;
+						session.agent.clearSteeringQueue();
+					}
+				});
+				await session.prompt("task");
+				await session.waitForIdle();
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [switchOnSteer],
+				replaceExtensions: true,
+				bindExtensions: true,
+				// Both batches are queued while the first request streams, so the run takes them after its first request:
+				// the steer is withdrawn after its commit and the follow-up is dequeued right behind it.
+				reply: turn => {
+					if (!queuedBatches && sessionRef) {
+						queuedBatches = true;
+						sessionRef.agent.steer({
+							role: "user",
+							content: [{ type: "text", text: "chillax withdrawn steer" }],
+							timestamp: Date.now(),
+						});
+						sessionRef.agent.followUp({
+							role: "user",
+							content: [{ type: "text", text: "plain follow-up behind the withdrawn steer" }],
+							timestamp: Date.now(),
+						});
+					}
+					return answer(turn, { cacheWriteTokens: 100 });
+				},
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						healthChecks.push(opts?.modelId ?? "");
+						const report: ModelUsageHealth = {
+							state: "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: "healthy",
+									remainingFraction: 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(withdrew).toBe(true);
+		expect(requests).toHaveLength(2);
+		expect((requests[1] as MessagesRequest & { model?: string }).model).toBe("claude-opus-5-5");
+		// Every check reads the model the next request goes to: the steer's switch to sonnet never reaches a request.
+		expect(healthChecks).not.toContain("claude-sonnet-5-5");
+		expect(healthChecks.length).toBeGreaterThanOrEqual(3);
+	}, 60_000);
+
 	// The agent edits a context file in the middle of a session, then a forced rebuild (here a skills refresh) reads it
 	// again: the next request must keep the system prompt the previous one sent, and tell the file's new text at its
 	// tail, or the provider writes the system prompt and every message to its cache again.

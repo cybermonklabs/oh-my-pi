@@ -619,6 +619,12 @@ export class Agent {
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
 	/**
+	 * Called when a dequeue that ran the before-dequeue hooks ends without a batch to prepare: the queue was cleared
+	 * while the hooks awaited, the gate vetoed every message, or the run was aborted. Whatever the hooks left for that
+	 * batch ends with it.
+	 */
+	onEmptyQueuedMessageDequeue?: () => void;
+	/**
 	 * Consulted synchronously whenever queued messages are removed for delivery and
 	 * told about claimed messages that went back undelivered (see {@link QueuedMessageGate}).
 	 * Unset, batches are taken as they are.
@@ -1324,16 +1330,17 @@ export class Agent {
 		for (const hook of this.#beforeQueuedMessageDequeueHooks) await hook(signal);
 	}
 
-	async #dequeueSteeringMessagesAfterHooks(signal: AbortSignal): Promise<AgentMessage[]> {
-		if (signal.aborted || this.#steeringQueue.length === 0) return [];
+	async #dequeueQueuedMessagesAfterHooks(queue: QueuedMessageQueue, signal: AbortSignal): Promise<AgentMessage[]> {
+		const queueList = queue === "steering" ? this.#steeringQueue : this.#followUpQueue;
+		if (signal.aborted || queueList.length === 0) return [];
 		await this.#runBeforeQueuedMessageDequeueHooks(signal);
-		return signal.aborted ? [] : this.#prepareQueuedMessageBatch("steering", signal);
-	}
-
-	async #dequeueFollowUpMessagesAfterHooks(signal: AbortSignal): Promise<AgentMessage[]> {
-		if (signal.aborted || this.#followUpQueue.length === 0) return [];
-		await this.#runBeforeQueuedMessageDequeueHooks(signal);
-		return signal.aborted ? [] : this.#prepareQueuedMessageBatch("followUp", signal);
+		if (signal.aborted) {
+			this.onEmptyQueuedMessageDequeue?.();
+			return [];
+		}
+		const messages = await this.#prepareQueuedMessageBatch(queue, signal);
+		if (messages.length === 0) this.onEmptyQueuedMessageDequeue?.();
+		return messages;
 	}
 
 	async #prepareQueuedMessageBatch(queue: QueuedMessageQueue, signal: AbortSignal): Promise<AgentMessage[]> {
@@ -2138,13 +2145,13 @@ export class Agent {
 				// callers (AgentSession#scheduleQueuedMessageDrain) re-arm continue() on every
 				// microtask because hasQueuedMessages() never clears, spinning an unbounded
 				// allocation loop until OOM (issue #6344).
-				const queuedSteering = await this.#dequeueSteeringMessagesAfterHooks(dequeueSignal);
+				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop([], { dequeued: { queue: "steering", messages: queuedSteering } }, signal, true);
 					return;
 				}
-				const queuedFollowUp = await this.#dequeueFollowUpMessagesAfterHooks(dequeueSignal);
+				const queuedFollowUp = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop([], { dequeued: { queue: "followUp", messages: queuedFollowUp } }, signal, true);
@@ -2162,14 +2169,14 @@ export class Agent {
 					await this.#runLoop(undefined, undefined, signal, true);
 					return;
 				}
-				const queuedSteering = await this.#dequeueSteeringMessagesAfterHooks(dequeueSignal);
+				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
 					await this.#runLoop([], { dequeued: { queue: "steering", messages: queuedSteering } }, signal, true);
 					return;
 				}
 
-				const queuedFollowUp = await this.#dequeueFollowUpMessagesAfterHooks(dequeueSignal);
+				const queuedFollowUp = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop([], { dequeued: { queue: "followUp", messages: queuedFollowUp } }, signal, true);
@@ -2442,7 +2449,7 @@ export class Agent {
 				// The loop's first poll takes the continuation's batch. A steering batch is this
 				// boundary's whole dequeue; a follow-up batch is joined by steering queued after it.
 				if (opening?.queue === "steering") return opening.messages;
-				const steering = await this.#dequeueSteeringMessagesAfterHooks(signal ?? loopSignal);
+				const steering = await this.#dequeueQueuedMessagesAfterHooks("steering", signal ?? loopSignal);
 				return opening ? [...opening.messages, ...steering] : steering;
 			},
 			isUndeliveredQueuedMessage: message => this.#isUndeliveredQueuedMessage(message),
@@ -2458,7 +2465,7 @@ export class Agent {
 			hasIrcInterrupts: this.hasIrcInterrupts,
 			hasBackgroundCompletions: this.hasBackgroundCompletions,
 			hasQueuedAsides: this.hasQueuedAsides,
-			getFollowUpMessages: signal => this.#dequeueFollowUpMessagesAfterHooks(signal ?? loopSignal),
+			getFollowUpMessages: signal => this.#dequeueQueuedMessagesAfterHooks("followUp", signal ?? loopSignal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
