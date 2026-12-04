@@ -37,7 +37,6 @@ import { waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
-import { withInferenceDispatchReport } from "../utils/transport-fetch";
 import type {
 	AnthropicCompactionFiles,
 	AnthropicCompactionPayload,
@@ -2840,6 +2839,8 @@ const streamAnthropicOnce = (
 					...createSdkStreamRequestOptions(guardedRequestSignal, requestTimeoutMs),
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
+					// Each attempt of this request reports its send; no other request of the client does.
+					onSent: options?.onRequestSent,
 				};
 				let anthropicRequest: unknown;
 				try {
@@ -4218,7 +4219,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// Compression sits beneath the cch rewriter, which must hash the uncompressed
 	// body. Catalog rules scope it to verified hosts (official API, Copilot), so
 	// proxies pass through.
-	const baseFetch = wrapFetchForRequestCompression(withInferenceDispatchReport(args.fetch ?? fetch), model);
+	const baseFetch = wrapFetchForRequestCompression(args.fetch ?? fetch, model);
 	// Only OAuth requests inject the CC billing header; no API-key request can ever
 	// contain it, so there is no need to install the rewriter for those.
 	const cchFetch = oauthToken ? wrapFetchForCch(baseFetch) : baseFetch;

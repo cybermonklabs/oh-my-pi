@@ -161,6 +161,18 @@ export interface TurnSystemPromptSnapshot {
 	agentPrompt: string[];
 }
 
+/** A system prompt a primary model call was built from, with its base ({@link SessionTools.baseOfSystemPrompt}). */
+interface PrimaryCallPrompt {
+	prompt: string[];
+	base: string[];
+}
+
+/** The prompts a failed session switch puts back ({@link SessionTools.restoreSentPrompt}). */
+export interface SentPromptSnapshot {
+	readonly captured: PrimaryCallPrompt | undefined;
+	readonly sent: PrimaryCallPrompt | undefined;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionToolsHost {
 	agent: Agent;
@@ -1826,12 +1838,15 @@ export class SessionTools {
 				dispatched: boolean;
 		  }
 		| undefined;
+	/** The system prompt the last primary model call captured, with the base it was built from, until it is sent. */
+	#capturedPrompt: PrimaryCallPrompt | undefined;
 	/**
-	 * The system prompt the conversation's last primary request actually dispatched sent, with the base it was built
-	 * from ({@link markPrimaryCallDispatched}), until the transcript is replaced ({@link clearSentPrompt});
+	 * The system prompt of the conversation's last primary request an adapter reported sent, with the base it was built
+	 * from ({@link commitSentPrompt}), until the transcript is replaced ({@link clearSentPrompt}) or a primary reply
+	 * comes from a call whose adapter reported no send ({@link bindReplyToCapturedPrompt});
 	 * {@link sideRequestSystemPrompt} reads it.
 	 */
-	#sentPrompt: { prompt: string[]; base: string[] } | undefined;
+	#sentPrompt: PrimaryCallPrompt | undefined;
 	/** Digests of the call each primary reply (with output, or stopped after dispatch) was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
@@ -2313,10 +2328,12 @@ export class SessionTools {
 	}
 
 	/**
-	 * The system prompt a side request (`/btw`, handoff, remote compaction) sends so it reads the cached prefix of the
-	 * main loop's requests: the one the conversation's last dispatched primary model call sent, when the prompt the
-	 * agent holds is built from a base of the same bytes as that call's (an idle base rebuild, or an override prepared
-	 * for a call that never went out); else the agent's current prompt.
+	 * The system prompt a side request (a `/btw` side turn, a handoff, a provider-native compaction) sends to read the
+	 * main loop's cached prefix: the one of the conversation's last primary request an adapter reported sent, when the
+	 * prompt the agent holds is built from a base of the same bytes as that request's (a base rebuild while the session
+	 * was idle, or an override prepared for a call that was never sent); else the agent's. Sending the agent's bare
+	 * base after such a rebuild would drop the extensions' blocks the request sent, and the provider would write the
+	 * whole prompt to its cache again.
 	 */
 	sideRequestSystemPrompt(): string[] {
 		const current = this.#host.agent.state.systemPrompt;
@@ -2326,22 +2343,34 @@ export class SessionTools {
 		return sameItems(base, sent.base) ? sent.prompt : current;
 	}
 
-	/** Captures the kept prompt snapshot before a session switch so a rollback restores it. */
-	captureSentPrompt(): { prompt: string[]; base: string[] } | undefined {
-		return this.#sentPrompt;
+	/**
+	 * Called each time the adapter reports that it sent a primary model call's inference request, with the system prompt
+	 * the call was built from: the prompt and base {@link recordPrimaryModelCall} captured for it become the ones
+	 * {@link sideRequestSystemPrompt} reads. A call stopped before its request is sent, a call on an adapter that does not
+	 * report its sends, and the overrides prepared for them, change neither.
+	 */
+	commitSentPrompt(prompt: string[]): void {
+		if (this.#capturedPrompt?.prompt === prompt) this.#sentPrompt = this.#capturedPrompt;
 	}
 
-	/** Restores the kept prompt snapshot after a failed session switch. */
-	restoreSentPrompt(snapshot: { prompt: string[]; base: string[] } | undefined): void {
-		this.#sentPrompt = snapshot;
+	/** The prompts {@link clearSentPrompt} forgets, for a session switch to restore if it fails. */
+	sentPromptSnapshot(): SentPromptSnapshot {
+		return { captured: this.#capturedPrompt, sent: this.#sentPrompt };
+	}
+
+	/** Restores the prompts of a {@link sentPromptSnapshot} after a failed session switch. */
+	restoreSentPrompt(snapshot: SentPromptSnapshot): void {
+		this.#capturedPrompt = snapshot.captured;
+		this.#sentPrompt = snapshot.sent;
 	}
 
 	/**
-	 * Forgets the prompt of the last dispatched primary request when the transcript is replaced (`/new`, a session
-	 * switch, tree navigation, context reset): a prompt another conversation's run sent is not the prompt of this one.
+	 * Forgets the prompt of the last primary request when the transcript is replaced (`/new`, a session switch, tree
+	 * navigation, context reset): a prompt another conversation's run sent is not the prompt of this one.
 	 */
 	clearSentPrompt(): void {
 		this.#capturedCall = undefined;
+		this.#capturedPrompt = undefined;
 		this.#sentPrompt = undefined;
 	}
 	clearTurnSystemPromptOverride(): void {
@@ -3863,6 +3892,8 @@ export class SessionTools {
 			model: this.#host.model(),
 			dispatched: false,
 		};
+		// Kept for the side requests only once the adapter reports it sent ({@link commitSentPrompt}).
+		this.#capturedPrompt = { prompt, base };
 		if (this.#heldSettingsRebuild) return;
 		if (this.#host.model()?.thinking?.prefixBinding !== true) {
 			this.#sentDeclarations = undefined;
@@ -3875,16 +3906,9 @@ export class SessionTools {
 		this.#sentDeclarations = { promptDigest, toolsDigest, tools };
 	}
 
-	/**
-	 * Marks the captured primary model call as sent by its transport (`DispatchHold.onDispatch`), and keeps its sent
-	 * prompt and base together for {@link sideRequestSystemPrompt}. A call stopped before dispatch, and an override
-	 * prepared for it, change neither.
-	 */
+	/** Marks the captured primary model call as sent by its transport (`DispatchHold.onDispatch`). */
 	markPrimaryCallDispatched(): void {
-		const call = this.#capturedCall;
-		if (!call) return;
-		call.dispatched = true;
-		this.#sentPrompt = { prompt: call.prompt, base: call.base };
+		if (this.#capturedCall) this.#capturedCall.dispatched = true;
 	}
 	/**
 	 * Digest of the tool definitions the conversation's newest request declared, which the next request declares to
@@ -3936,6 +3960,11 @@ export class SessionTools {
 		const hasOutput = reply.content.some(block => block.type !== "text" || block.text.length > 0);
 		if (hasOutput || (call.dispatched && reply.stopReason !== "error")) {
 			this.#replyCalls.set(reply, call.digests);
+		}
+		// A reply with provider output whose call was not reported sent came from an adapter that reports no sends:
+		// drop any earlier kept prompt so side requests send the agent's prompt.
+		if (hasOutput && this.#sentPrompt !== this.#capturedPrompt) {
+			this.#sentPrompt = undefined;
 		}
 	}
 

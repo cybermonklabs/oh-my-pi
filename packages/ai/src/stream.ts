@@ -2059,6 +2059,7 @@ function mapOptionsForApi<TApi extends Api>(
 		// so the caller's hold has to travel in it; without it every ordinary
 		// Anthropic/OpenAI/Google request dispatched with `undefined`.
 		beforeDispatch: options?.beforeDispatch,
+		onRequestSent: options?.onRequestSent,
 		// And the key it was resolved with, which the chokepoint resolves again
 		// when the hold outlived it.
 		[RESOLVED_CREDENTIAL]: resolvedCredentialOf(options),

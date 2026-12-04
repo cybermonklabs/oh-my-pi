@@ -60,12 +60,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { MIN_COMPRESSED_BODY_BYTES } from "../utils/request-compression";
 import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
-import {
-	fetchAuthorizedAtWire,
-	type WireAuthorization,
-	withInferenceDispatchReport,
-	withoutDispatchHold,
-} from "../utils/transport-fetch";
+import { fetchAuthorizedAtWire, type WireAuthorization, withoutDispatchHold } from "../utils/transport-fetch";
 import {
 	CONNECT_COMPRESSED_FLAG,
 	CONNECT_END_STREAM_FLAG,
@@ -337,7 +332,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 
 			const response = await watchFirstEvent(options?.signal, signal =>
 				fetchAuthorizedAtWire(
-					withInferenceDispatchReport(fetchImpl),
+					fetchImpl,
 					chatBaseUrl + CHAT_MESSAGE_PATH,
 					{
 						method: "POST",

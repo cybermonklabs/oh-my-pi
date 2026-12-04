@@ -3835,6 +3835,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#tools.recordPrimaryModelCall(prompt);
 			this.#recordModelCallSystemPrompt(prompt);
 		});
+		// The prompt the side requests read is the one a primary call's request actually carried when it was sent.
+		this.agent.setOnModelCallSent(prompt => this.#tools.commitSentPrompt(prompt));
 		this.#obfuscator = config.obfuscator;
 		const providerBoundaryHost: SessionProviderBoundaryHost = {
 			agent: this.agent,
@@ -17223,7 +17225,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousServiceTierByFamily = this.serviceTierByFamily;
 		const previousTools = [...this.agent.state.tools];
 		const previousBasePrompt = this.#tools.basePromptState;
-		const previousSentPrompt = this.#tools.captureSentPrompt();
+		const previousSentPrompt = this.#tools.sentPromptSnapshot();
 		const previousSystemPrompt = this.agent.state.systemPrompt;
 		// state.
 		const previousMemoryTracking = this.#memory.conversationTracking();
