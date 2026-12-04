@@ -54,7 +54,8 @@ export interface SessionProviderBoundaryHost {
 	costGate?(): CostGateApi | undefined;
 	localProtocolOptions(): LocalProtocolOptions;
 	transformContext(messages: AgentMessage[], signal?: AbortSignal): AgentMessage[] | Promise<AgentMessage[]>;
-	convertToLlm(messages: AgentMessage[]): Message[] | Promise<Message[]>;
+	/** The conversion for a request to `model` (by default the serving route): its images go out as `model` reads them. */
+	convertToLlm(messages: AgentMessage[], model?: Model): Message[] | Promise<Message[]>;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
@@ -230,10 +231,10 @@ export class SessionProviderBoundary {
 		return obfuscator ? obfuscateMessages(obfuscator, converted) : converted;
 	}
 
-	/** Converts session messages using the configured pre-LLM pipeline. */
-	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal): Promise<Message[]> {
+	/** Converts session messages using the configured pre-LLM pipeline, for a request to `model` (default: serving route). */
+	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model?: Model): Promise<Message[]> {
 		const transformedMessages = await this.#host.transformContext(messages, signal);
-		return await this.#host.convertToLlm(transformedMessages);
+		return await this.#host.convertToLlm(transformedMessages, model);
 	}
 
 	/** Applies session-level stream hooks and provider defaults to a side request. */
@@ -313,19 +314,25 @@ export class SessionProviderBoundary {
 		return preparedOptions;
 	}
 
-	/** Normalizes image payloads for the active model. */
-	normalizeImagesForModel(images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		return normalizeModelContextImages(images, { model: this.#host.model() });
+	/** Normalizes image payloads for `model`, by default the serving route. */
+	normalizeImagesForModel(
+		images: ImageContent[] | undefined,
+		model = this.#host.model(),
+	): Promise<ImageContent[] | undefined> {
+		return normalizeModelContextImages(images, { model });
 	}
 
-	/** Builds a hidden vision-model description for attachments sent to a text-only model. */
+	/**
+	 * Builds a hidden vision-model description for attachments sent to a text-only model: `model`, the route the
+	 * attachments go to, by default the serving route.
+	 */
 	async buildImageDescriptionNotice(
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
+		model = this.#host.model(),
 		deferSave = false,
 		discardSignal?: AbortSignal,
 	): Promise<CustomMessage | undefined> {
-		const model = this.#host.model();
 		if (!shouldDescribeImagesForTextModel(model, this.#host.settings)) return undefined;
 
 		let blocks: TextContent[];
@@ -458,23 +465,24 @@ export class SessionProviderBoundary {
 		this.#pendingImageSaves.clear();
 	}
 
-	/** Normalizes every image embedded in an agent message. */
-	async normalizeAgentMessageImages<T extends AgentMessage>(message: T): Promise<T> {
+	/** Normalizes every image embedded in an agent message for `model`, by default the serving route. */
+	async normalizeAgentMessageImages<T extends AgentMessage>(message: T, model?: Model): Promise<T> {
 		if (!("content" in message)) return message;
 		const content = message.content;
 		if (typeof content !== "string" && !Array.isArray(content)) return message;
-		const normalized = await this.#normalizeMessageContentImages(content);
+		const normalized = await this.#normalizeMessageContentImages(content, model);
 		if (normalized === content) return message;
 		return Object.assign({}, message, { content: normalized });
 	}
 
 	async #normalizeMessageContentImages(
 		content: string | NormalizableContentBlock[],
+		model: Model | undefined,
 	): Promise<string | NormalizableContentBlock[]> {
 		if (typeof content === "string") return content;
 		const images = content.filter((part): part is ImageContent => part.type === "image");
 		if (images.length === 0) return content;
-		const normalizedImages = await this.normalizeImagesForModel(images);
+		const normalizedImages = await this.normalizeImagesForModel(images, model);
 		if (!normalizedImages) return content;
 		let imageIndex = 0;
 		return content.map(part => (part.type === "image" ? normalizedImages[imageIndex++]! : part));

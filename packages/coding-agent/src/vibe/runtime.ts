@@ -108,7 +108,7 @@ export interface VibeParentSession {
 		>;
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
-	getActiveModelString?: () => string | undefined;
+	getRequestedModelPatterns?: () => string[] | undefined;
 	getModelString?: () => string | undefined;
 }
 
@@ -375,7 +375,7 @@ export class VibeSessionRegistry {
 			settingsOverride: agentModelOverrides[agentName],
 			agentModel: agent.model,
 			settings: session.settings,
-			activeModelPattern: session.getActiveModelString?.(),
+			activeModelPattern: session.getRequestedModelPatterns?.(),
 			fallbackModelPattern: session.getModelString?.(),
 		});
 		return { agent, modelOverride: patterns, modelRole: role, modelInherited: inherited };
@@ -1340,7 +1340,7 @@ export class VibeSessionRegistry {
 			modelOverride: record.modelOverride,
 			modelRole: record.modelRole,
 			modelInherited: record.modelInherited,
-			parentActiveModelPattern: session.getActiveModelString?.(),
+			parentActiveModelPattern: session.getRequestedModelPatterns?.()?.[0],
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
 			sessionStorage: record.childStorage,

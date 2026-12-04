@@ -479,8 +479,13 @@ export interface ToolSession {
 	advertisedPerCallModels?: () => PerCallModelAdvertisement | undefined;
 	/** Get resolved model string if explicitly set for this session */
 	getModelString?: () => string | undefined;
-	/** Get the current session model string, regardless of how it was chosen */
+	/** The route serving this session's run: the tools' formats (edit variant, file display) follow it. */
 	getActiveModelString?: () => string | undefined;
+	/**
+	 * What a child that inherits this session's model asks for: the requested model with its `@upstream` pin, then
+	 * the candidates its list gave it. The child's own first run chooses its route among them.
+	 */
+	getRequestedModelPatterns?: () => string[] | undefined;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */

@@ -60,7 +60,11 @@ export interface RpcSkillCommandOptions {
 	inputAdmission?: QueuedInputAdmission;
 	/** Track a tagged invocation that started its file read without a competing run. */
 	prepareInput?: PromptOptions["prepareInput"];
-	/** `"outside"` when a person or a client sent the invocation: it ends the session's cyber-policy hold. */
+	/**
+	 * `"outside"` when a person or a client sent the invocation; the skill's prompt carries it. It changes no
+	 * behaviour: no input ends the session's cyber-policy hold, which ends only at its deadline
+	 * (`retry.cyberPolicyCooldownMs`).
+	 */
 	origin?: InputOrigin;
 }
 

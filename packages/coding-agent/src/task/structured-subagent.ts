@@ -658,14 +658,18 @@ export async function resolveEffectiveSubagentPolicy(
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
-	const parentActiveModelPattern =
-		hasPreparedSeance || perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+	// A child that inherits the parent's model asks for the parent's requested model with the candidates its list
+	// gave it, so it can serve where the parent can; the requested model alone stands in for a child model
+	// without working credentials.
+	const inheritedModelPatterns =
+		hasPreparedSeance || perCallModelGrants ? undefined : request.session.getRequestedModelPatterns?.();
+	const parentActiveModelPattern = inheritedModelPatterns?.[0];
 	const modelResolution = {
 		requestModel: preparedSeance?.modelPatterns ?? request.model,
 		settingsOverride: hasPreparedSeance ? undefined : agentModelOverrides[agentName],
 		agentModel: hasPreparedSeance ? undefined : effectiveAgent.model,
 		settings: request.session.settings,
-		activeModelPattern: parentActiveModelPattern,
+		activeModelPattern: inheritedModelPatterns,
 		fallbackModelPattern: hasPreparedSeance ? undefined : request.session.getModelString?.(),
 	};
 	// Role identity and patterns come from one call so they cannot be derived

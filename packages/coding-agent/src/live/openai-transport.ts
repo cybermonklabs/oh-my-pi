@@ -448,7 +448,7 @@ export class OpenAILiveTransport implements Pick<
 				return;
 			} catch (cause) {
 				failure = toError(cause);
-				// A held attach is not retried: the hold stands until something outside the call ends it.
+				// A held attach is not retried: the hold stands until its deadline (`retry.cyberPolicyCooldownMs`).
 				if (this.#state !== "connecting" || this.#options.holdReason?.()) throw failure;
 				if (attempt + 1 < SIDEBAND_CONNECT_ATTEMPTS) await sleepLong(200 * 2 ** attempt, this.#requestSignal);
 			}

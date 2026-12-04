@@ -98,6 +98,7 @@ import {
 	type CustomEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	MODEL_CANDIDATES_ENTRY_TYPE,
 	PREWALK_MODEL_CHANGE_ROLE,
 	type FileEntry,
 	type HeldChangeBase,
@@ -5326,6 +5327,11 @@ export class SessionManager {
 				}
 				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
 				if (fork?.seance && entry.type === "session_init") entry = SessionManager.#neutralizedSessionInit(entry);
+				// The source's list candidates belong to its requested model, not to the consult, whose own model list
+				// alone gives it candidates: an inert copy keeps the tree position, and no restore reads it.
+				if (fork?.seance && entry.type === "custom" && entry.customType === MODEL_CANDIDATES_ENTRY_TYPE) {
+					entry = { ...entry, customType: `source_${MODEL_CANDIDATES_ENTRY_TYPE}` };
+				}
 				if (
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
@@ -8169,6 +8175,19 @@ export class SessionManager {
 		await this.flush();
 	}
 
+	/**
+	 * Appends a copy of each of `entries` to the current leaf, in order, and advances the leaf: a fresh id,
+	 * parent and runtime, every other field (the timestamp included) as the original has it. Keeps entries
+	 * on the branch when the leaf moves back past an entry before them (a dropped turn), which a reload
+	 * would otherwise leave off the branch it builds.
+	 */
+	appendEntryCopies(entries: readonly SessionEntry[]): void {
+		for (const entry of entries) {
+			const { id, parentId, runtime } = this.#freshEntryFields();
+			this.#recordEntry({ ...entry, id, parentId, runtime });
+		}
+	}
+
 	/** Like branch(), but also records a branch_summary of the abandoned path. */
 	branchWithSummary(branchFromId: string | null, summary: string, details?: unknown, fromExtension?: boolean): string {
 		if (branchFromId !== null && !this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
@@ -8491,9 +8510,10 @@ export class SessionManager {
 	 *
 	 * `seance` creates a read-only consult fork instead: artifacts stay in the
 	 * source (the header's `seanceSource` points lookups at them), inherited
-	 * workspace roots are dropped, and the source's `session_init` contracts
+	 * workspace roots are dropped, the source's `session_init` contracts
 	 * become inert `source_session_init` custom entries so revival never
-	 * mistakes them for the fork's own.
+	 * mistakes them for the fork's own, and its list candidates
+	 * (`model-candidates`) inert `source_model-candidates` entries.
 	 *
 	 * `storeMasking` is the binding of the session that owns the fork ({@link setStoreMasking}).
 	 * The fork is written here, before any session binds the new manager, so it masks by its

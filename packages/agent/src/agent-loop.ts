@@ -55,7 +55,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { cloneJsonTree, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, logger, sanitizeText, sleepLong, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -100,6 +100,7 @@ import type {
 	AgentLoopConfig,
 	AgentMessage,
 	AgentPreModelCallResult,
+	AgentRouteStop,
 	AgentTool,
 	AgentToolArgStream,
 	AgentToolCall,
@@ -1589,9 +1590,11 @@ async function runLoopBody(
 	// answering; later, whether the last turn left work for another call. When an
 	// abort sends dequeued input back to its host, this decides whether the run
 	// still makes the call that ends aborted.
-	const resumeTail = unpairedToolCallTail(currentContext.messages);
-	const lastMessage = currentContext.messages.at(-1);
-	let modelCallOwed = resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
+	let resumeTail = unpairedToolCallTail(currentContext.messages);
+	let lastMessage = currentContext.messages.at(-1);
+	const owesModelCall = (): boolean =>
+		resumeTail !== undefined || (lastMessage !== undefined && lastMessage.role !== "assistant");
+	let modelCallOwed = owesModelCall();
 	const endAbortedBeforeModel = async (
 		messages: AgentMessage[],
 		turnOpen: boolean,
@@ -1638,16 +1641,47 @@ async function runLoopBody(
 			endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 			return;
 		}
+		// The run's route, chosen before the run dequeues, records or emits anything (so the history the host rebuilds
+		// for a new route is exactly the history the run started from) and fixed for the run: a switch inside it would
+		// change the provider state, the cache key, the tools and the system prompt under its requests. A blocked
+		// choice (`routeStop`) ends the run where it would send its first request: after the tool calls of a resumed
+		// tail, below.
+		let routeStop: AgentRouteStop | undefined;
+		if (config.chooseRoute) {
+			let route = await config.chooseRoute(signal);
+			while ("wait" in route) {
+				// An abort ends the wait; the run then ends aborted at its first boundary, as any aborted run does.
+				try {
+					await sleepLong(route.wait, signal);
+				} catch {
+					break;
+				}
+				route = await config.chooseRoute(signal);
+			}
+			if ("blocked" in route) {
+				routeStop = route.blocked;
+			} else if ("history" in route && route.history) {
+				currentContext.messages = [...route.history, ...newMessages];
+				resumeTail = unpairedToolCallTail(currentContext.messages);
+				lastMessage = currentContext.messages.at(-1);
+				modelCallOwed = owesModelCall();
+				// The installed route's request options replaced the run's (its cache key among them).
+				promptCacheKey = config.promptCacheKey;
+			}
+		}
 		// Check for steering messages at start (user may have typed while waiting).
 		// Skip when the run is already externally aborted — dequeuing would strand
-		// the messages in a run that is about to die.
-		try {
-			pendingMessages = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
-		} catch (error) {
-			if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
-			stream.push({ type: "turn_start" });
-			await emitRecordOnly(messagesToEmit).catch(logRecordOnlyFailure);
-			throw error;
+		// the messages in a run that is about to die. A run its route stop ends
+		// takes its queued input at that stop instead.
+		if (!routeStop) {
+			try {
+				pendingMessages = signal?.aborted ? [] : dequeued((await config.getSteeringMessages?.(signal)) || []);
+			} catch (error) {
+				if (signal?.aborted && (await endAbortedBeforeModel(messagesToEmit, false))) return;
+				stream.push({ type: "turn_start" });
+				await emitRecordOnly(messagesToEmit).catch(logRecordOnlyFailure);
+				throw error;
+			}
 		}
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
@@ -1701,16 +1735,49 @@ async function runLoopBody(
 				executionResult.additionalContext,
 			);
 			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, signal, {
-				willContinue: !isDeadlineExceeded(config.deadline),
+				willContinue: routeStop === undefined && !isDeadlineExceeded(config.deadline),
 				...(resumeContextMessage ? { additionalMessages: [resumeContextMessage] } : {}),
 			});
 			turnOpen = false;
 			// A tool hook may mark its completed result as terminal (e.g. subagent
-			// yield) — same stop-before-next-model-call rule as the main loop.
-			if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
+			// yield) — same stop-before-next-model-call rule as the main loop — and the
+			// host may end the run at this turn (`endsRunAfterTurn`).
+			if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON || config.endsRunAfterTurn?.()) {
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 				return;
 			}
+		}
+
+		if (routeStop) {
+			// The route stop's ending, where the run would send its first request: its input is recorded and nothing
+			// is sent. The run's end carries the stop, so the caller that started the run reads its code (a retryable
+			// cooldown, with its route and deadline). Input queued for the run while its hook chose (a steer, a
+			// follow-up, the batch a continuation opened on) is recorded with it: no queued input waits for a run the
+			// same stop would end, and each sender reads the stop at the run's end. A resumed tail's calls ran above,
+			// so that input follows their results, as it would in a run that sends.
+			logger.debug("Agent loop stopped before the model call", { reason: routeStop.reason });
+			const queued: AgentMessage[] = [];
+			try {
+				for (const queue of ["getSteeringMessages", "getFollowUpMessages"] as const) {
+					for (;;) {
+						const batch = signal?.aborted ? [] : ((await config[queue]?.(signal)) ?? []);
+						// A batch already taken: a host whose poll does not dequeue what it returns.
+						if (batch.length === 0 || batch.every(message => queued.includes(message))) break;
+						queued.push(...dequeued(batch));
+					}
+				}
+			} catch (error) {
+				if (!signal?.aborted) {
+					await emitRecordOnly(messagesToEmit).catch(logRecordOnlyFailure);
+					throw error;
+				}
+			}
+			newMessages.push(...queued);
+			await emitRecordOnly([...messagesToEmit, ...queued]);
+			preserveSoftRequirementState = !signal?.aborted;
+			stream.push({ ...buildAgentEndEvent(newMessages, telemetry, stepCounter.count), stop: routeStop });
+			stream.end(newMessages);
+			return;
 		}
 
 		// Outer loop: continues when queued follow-up messages arrive after agent would stop
@@ -2472,7 +2539,7 @@ async function runLoopBody(
 				});
 				turnOpen = false;
 
-				if (isDeadlineExceeded(config.deadline)) {
+				if (isDeadlineExceeded(config.deadline) || config.endsRunAfterTurn?.()) {
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 					return;
 				}

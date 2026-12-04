@@ -89,6 +89,7 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		streamMessage: read.streamMessage(session),
 		pendingToolCalls: read.pendingToolCalls(session),
 		model: read.model(session),
+		requestedModel: read.requestedModel(session),
 		servingModel: read.servingModel(session),
 		thinkingLevel: read.thinkingLevel(session),
 		sessionFile: read.sessionFile(session),

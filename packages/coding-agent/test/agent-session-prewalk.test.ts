@@ -26,7 +26,6 @@ import {
 	cfgPrewalkInto,
 	cfgRetryBaseDelayMs,
 	cfgRetryFallbackChains,
-	cfgRetryFallbackRevertPolicy,
 } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { TuiSlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
@@ -266,7 +265,6 @@ describe("AgentSession prewalk", () => {
 		cfgRetryFallbackChains.override(created.settings, {
 			[`${created.target.provider}/${created.target.id}`]: [`${fallback.provider}/${fallback.id}:high`],
 		});
-		cfgRetryFallbackRevertPolicy.override(created.settings, "cooldown-expiry");
 		let now = Date.now();
 		vi.spyOn(Date, "now").mockImplementation(() => now);
 		mockSchedulerWaitWithClock();
@@ -279,7 +277,8 @@ describe("AgentSession prewalk", () => {
 		await created.session.waitForIdle();
 		expect(created.requested.slice(retryBoundary)).toEqual([created.target.id, fallback.id]);
 		expect(created.session.model?.id).toBe(fallback.id);
-		expect(created.session.configuredThinkingLevel()).toBe(Effort.High);
+		// The fallback's `:high` applies to its runs only; the session keeps the requested target's effort.
+		expect(created.session.configuredThinkingLevel()).toBe(Effort.Low);
 
 		now += 240;
 		await created.session.prompt("continue after the primary cooldown");

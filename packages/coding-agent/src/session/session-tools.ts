@@ -1617,6 +1617,7 @@ export interface SessionToolsSnapshot {
 	readonly appliedToolSignature: string | undefined;
 	readonly modelKey: string | undefined;
 	readonly inlineDescriptors: boolean | undefined;
+	readonly appendOnly: boolean;
 	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
 	readonly unreadChanges: ReadonlyMap<AnySetting, unknown>;
 	readonly restoredTranscript: RestoredTranscript | undefined;
@@ -1826,6 +1827,8 @@ export class SessionTools {
 	#modelSwitch: Promise<void> | undefined;
 	/** Inline-descriptor decision of the model the base prompt was rendered for. */
 	#promptInlineDescriptors: boolean | undefined;
+	/** Whether the model the base prompt was rendered for uses the append-only Responses prompt layout. */
+	#promptAppendOnly = false;
 	#rebuildSystemPrompt: SessionToolsOptions["rebuildSystemPrompt"];
 	#getMcpServerInstructions: SessionToolsOptions["getMcpServerInstructions"];
 	/**
@@ -1963,6 +1966,7 @@ export class SessionTools {
 		this.#restoreTranscriptPrompt();
 		this.#promptModelKey = this.#currentPromptModelKey();
 		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+		this.#promptAppendOnly = isAppendOnlyModel(this.#host.model());
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -1991,6 +1995,7 @@ export class SessionTools {
 			appliedToolSignature: this.#lastAppliedToolSignature,
 			modelKey: this.#promptModelKey,
 			inlineDescriptors: this.#promptInlineDescriptors,
+			appendOnly: this.#promptAppendOnly,
 			settingsRead: this.#promptSettingsRead,
 			unreadChanges: this.#promptUnreadChanges,
 			restoredTranscript: this.#restoredTranscript,
@@ -2028,6 +2033,7 @@ export class SessionTools {
 		this.#lastAppliedToolSignature = state.appliedToolSignature;
 		this.#promptModelKey = state.modelKey;
 		this.#promptInlineDescriptors = state.inlineDescriptors;
+		this.#promptAppendOnly = state.appendOnly;
 		this.#promptSettingsRead = state.settingsRead;
 		this.#promptUnreadChanges = state.unreadChanges;
 		this.#restoredTranscript = state.restoredTranscript;
@@ -2674,27 +2680,33 @@ export class SessionTools {
 	 * and the provider then wrote the whole cached conversation again on every hop. It still rebuilds
 	 * when the hop changes what the request must carry for the new model: the edit-mode policy
 	 * (#11983), or the inline-descriptor decision, which also turns provider-side description pruning
-	 * on or off (#14200). The kept key makes a later switch back to the rendered model a no-op, and a
-	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes.
+	 * on or off (#14200), or the append-only Responses layout (which has no shared cached prefix with a
+	 * non-append-only model). The kept key makes a later switch back to the rendered model a no-op, and a
+	 * deliberate switch (`/model`, `setModel`) compares against the model the prompt describes. The
+	 * check runs inside the tool-registry mutation queue so any prompt refresh in flight settles on the
+	 * serving route first.
 	 */
 	async syncAfterModelChange(
 		previousEditMode: EditModeSetting,
 		options?: { retryFallback?: boolean; isCurrent?: () => boolean; preserveHeldSettings?: boolean },
 	): Promise<void> {
-		const currentEditMode = this.resolveActiveEditMode();
-		if (options?.retryFallback) {
-			const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
-			if (previousEditMode !== currentEditMode || inlineDescriptorsChanged) {
-				await this.refreshBaseSystemPrompt(options.isCurrent, options);
+		await this.runToolRegistryMutation(async () => {
+			const currentEditMode = this.resolveActiveEditMode();
+			if (options?.retryFallback) {
+				const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
+				const appendOnlyChanged = isAppendOnlyModel(this.#host.model()) !== this.#promptAppendOnly;
+				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || appendOnlyChanged) {
+					await this.refreshBaseSystemPrompt(options.isCurrent, options);
+				}
+				return;
 			}
-			return;
-		}
-		const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
-		// The system prompt selects model-specific policy even when it does not display the model id.
-		const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
-		if (editModeChanged || modelChanged) {
-			await this.refreshBaseSystemPrompt(options?.isCurrent);
-		}
+			const editModeChanged = previousEditMode !== currentEditMode && this.getActiveToolNames().includes("edit");
+			// The system prompt selects model-specific policy even when it does not display the model id.
+			const modelChanged = this.#currentPromptModelKey() !== this.#promptModelKey;
+			if (editModeChanged || modelChanged) {
+				await this.refreshBaseSystemPrompt(options?.isCurrent);
+			}
+		});
 	}
 
 	/**
@@ -3447,6 +3459,7 @@ export class SessionTools {
 				this.#recordBasePromptListing(validToolNames, rebuiltXdevCatalogNames);
 				this.#promptModelKey = this.#currentPromptModelKey();
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#promptAppendOnly = isAppendOnlyModel(this.#host.model());
 				// Publish the exact surface the prompt rendered with — never
 				// re-derive from live settings, which could diverge mid-flight.
 				this.#promptSurface = this.#committedSurface(candidateSurface ?? this.#promptSurface);
@@ -6873,7 +6886,16 @@ export class SessionTools {
 			? (this.#basePromptRoster ?? { toolNames: activeToolNames, tools: this.#toolRegistry, xdev: this.#xdev })
 			: this.#basePromptListed();
 		const candidate = this.#derivePromptSurface(listed.skills);
-		const built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
+		// Re-render if the serving route changed while the async build was in flight, so the committed prompt
+		// always matches the model key and layout stamped on commit.
+		let renderModelKey = this.#currentPromptModelKey();
+		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
+		for (let retries = 0; retries < 2; retries++) {
+			const liveModelKey = this.#currentPromptModelKey();
+			if (liveModelKey === renderModelKey || this.#host.isDisposed() || isCurrent?.() === false) break;
+			renderModelKey = liveModelKey;
+			built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
+		}
 		// A rebuild that renders the build the base stands in for again changes nothing of its own: the base keeps
 		// its bytes. Under a held settings rebuild the tool definitions keep theirs too; otherwise they follow this
 		// process's state, as its own build's would, but for `eval`'s tool names while the base is the kept restored
@@ -6937,6 +6959,7 @@ export class SessionTools {
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#promptModelKey = this.#currentPromptModelKey();
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#promptAppendOnly = isAppendOnlyModel(this.#host.model());
 				this.#lastAppliedToolSignature = signature;
 				if (!held) this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames);
 				return true;
@@ -6993,6 +7016,7 @@ export class SessionTools {
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#promptModelKey = this.#currentPromptModelKey();
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#promptAppendOnly = isAppendOnlyModel(this.#host.model());
 				return true;
 			},
 		};
