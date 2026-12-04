@@ -270,6 +270,71 @@ export function resetActiveSkillsForTests(): void {
 	activeSkills = [];
 }
 
+/** The skill list of every subagent spawned from a session with no skills: one frozen list no holder can change. */
+const NO_SKILLS: readonly Skill[] = Object.freeze([]);
+
+/**
+ * The frozen list {@link spawnedSubagentSkills} made last from each parent's list, under the hidden set that spawn
+ * passed, by the parent's list, until a spawn finds the list empty. The map does not keep the parent's list alive. A
+ * child or its reviver can still hold the copy.
+ */
+const spawnedSkillCopies = new WeakMap<readonly Skill[], readonly Skill[]>();
+
+/**
+ * The `hide: true` copy of each skill that {@link spawnedSubagentSkills} gave a child in its parent's hidden set, by
+ * the original skill: every spawn reuses the one copy, and the copy goes with its original. One copy per original is
+ * enough because a skill is not changed in place once discovery returns it: `loadSkills` makes its only writes to a
+ * skill (a collision rename, `skills.manualSkills` hiding) while it builds the list.
+ */
+const hiddenSkillCopies = new WeakMap<Skill, Skill>();
+
+/** `skill` with `hide: true`: the one copy {@link hiddenSkillCopies} keeps for it. */
+function hiddenCopy(skill: Skill): Skill {
+	let copy = hiddenSkillCopies.get(skill);
+	if (copy === undefined) {
+		copy = { ...skill, hide: true };
+		hiddenSkillCopies.set(skill, copy);
+	}
+	return copy;
+}
+
+/** The entry a child inherits for its parent's `skill` when the parent hides the skills named in `hidden`. */
+function inheritedSkill(skill: Skill, hidden: ReadonlySet<string> | undefined): Skill {
+	return hidden?.has(skill.name) && skill.hide !== true ? hiddenCopy(skill) : skill;
+}
+
+/**
+ * The skills of a subagent spawned from a session with `skills`, of which the session hides those named in `hidden`
+ * from its listing: a frozen shallow copy of the list, in which each skill named in `hidden` is its `hide: true` copy
+ * (left out of the child's listing, still loadable by name), or {@link NO_SKILLS} when there are none. A kept-alive
+ * subagent keeps the list for as long as it can be revived, so subagents spawned on one thread from the same list share
+ * one copy while the list holds the same skills in the same order and `hidden` hides the same of them; once the caller
+ * changes the list in place, or hides or shows one of its skills, the next spawn gets a fresh copy. A subagent on a
+ * worker thread still receives its own copy: the worker link clones its spawn options.
+ */
+export function spawnedSubagentSkills(
+	skills: readonly Skill[] | undefined,
+	hidden?: ReadonlySet<string>,
+): readonly Skill[] {
+	if (skills === undefined) return NO_SKILLS;
+	if (skills.length === 0) {
+		// When a spawn sees an empty list, drop the cache's reference. Earlier children or their revivers can still
+		// hold the old copy.
+		spawnedSkillCopies.delete(skills);
+		return NO_SKILLS;
+	}
+	const cached = spawnedSkillCopies.get(skills);
+	if (
+		cached?.length === skills.length &&
+		cached.every((skill, index) => skill === inheritedSkill(skills[index], hidden))
+	) {
+		return cached;
+	}
+	const copy = Object.freeze(skills.map(skill => inheritedSkill(skill, hidden)));
+	spawnedSkillCopies.set(skills, copy);
+	return copy;
+}
+
 /**
  * Whether `name` is already claimed by an active authored (non-managed) skill.
  *
@@ -302,7 +367,7 @@ export async function loadSkillPath(skillPath: string, cwd: string): Promise<Loa
 }
 
 /** `skills` plus the explicit `--skill` ones, which replace a discovered skill of the same name. */
-export function withExplicitSkills(skills: Skill[], explicit: readonly Skill[]): Skill[] {
+export function withExplicitSkills<T extends readonly Skill[]>(skills: T, explicit: readonly Skill[]): T | Skill[] {
 	if (explicit.length === 0) return skills;
 	const names = new Set(explicit.map(skill => skill.name));
 	return [...skills.filter(skill => !names.has(skill.name)), ...explicit];
