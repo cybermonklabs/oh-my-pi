@@ -4803,16 +4803,16 @@ export class ModelRegistry {
 	 * (why it cools: the text a turn that cannot wait for it ends with), and return the cooldown that stands
 	 * for it. The model router (`model-router.ts`) is the writer. `walkOnly` records a cooldown only walks read
 	 * ({@link SelectorCooldown.walkOnly}). Of two cooldowns of one selector, a running one that holds every request
-	 * stands over a walk-only one, and of two of one kind the later deadline stands, here and at the owner, which
-	 * receives every worker's write and compares it with its own record, so a shorter cooldown that arrives last
-	 * never shortens a longer one of its kind. Every thread of the process reads one record: a worker's mirror
-	 * sends every write to its owner, whatever its own record holds, and keeps the owner's answer, the cooldown
-	 * that stands there (one another thread recorded included, before the owner's change reaches the mirror), and
-	 * the owner sends each cooldown it keeps to every mirror (`cooldowns` changes), so a subagent in a worker
-	 * thread and its root see each other's cooldowns. A mirror keeps, of the owner's cooldown and its own for each
-	 * selector, the one that stands: an owner change sent before the worker's write reached the owner never hides
-	 * that write. A mirror whose link to the owner closed or timed out keeps, of its own cooldown and the write,
-	 * the one that stands.
+	 * stands over a walk-only one, of two of one kind the later deadline stands, and one that has ended replaces
+	 * none, here and at the owner, which receives every worker's write and compares it with its own record, so a
+	 * shorter cooldown that arrives last never shortens a longer one of its kind. Every thread of the process reads
+	 * one record: a worker's mirror sends every write to its owner, whatever its own record holds, and keeps the
+	 * owner's answer, the cooldown that stands there (one another thread recorded included, before the owner's change
+	 * reaches the mirror), and the owner sends each cooldown it keeps to every mirror (`cooldowns` changes), so a
+	 * subagent in a worker thread and its root see each other's cooldowns. A mirror keeps, of the owner's cooldown
+	 * and its own for each selector, the one that stands: an owner change sent before the worker's write reached the
+	 * owner never hides that write, nor drops the owner's answer to it. A mirror whose link to the owner closed or
+	 * timed out keeps, of its own cooldown and the write, the one that stands.
 	 */
 	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown {
 		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
@@ -4905,10 +4905,13 @@ export interface SelectorCooldown {
 /**
  * Whether the running cooldown `existing` stands against a new one that ends at `untilMs`: one that holds every
  * request stands over a walk-only one, whichever ends later, and of two of one kind the one that ends as late or
- * later. A cooldown that has ended stands against none.
+ * later. A cooldown that has ended stands against none, and a new one that has ended replaces none, so an owner batch
+ * older than the cooldown a mirror kept from the owner's answer never drops that cooldown.
  */
 function cooldownStands(existing: SelectorCooldown, untilMs: number, walkOnly: true | undefined): boolean {
-	if (existing.untilMs <= Date.now()) return false;
+	const now = Date.now();
+	if (existing.untilMs <= now) return false;
+	if (untilMs <= now) return true;
 	if (existing.walkOnly !== walkOnly) return existing.walkOnly !== true;
 	return existing.untilMs >= untilMs;
 }
