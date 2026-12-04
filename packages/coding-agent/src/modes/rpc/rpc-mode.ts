@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -291,6 +291,7 @@ export async function runRpcSkillCommand(
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
+	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(
@@ -301,7 +302,7 @@ export async function runRpcSkillCommand(
 			details: built.details,
 			attribution: "user",
 		},
-		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted },
+		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted, onPromptQueued },
 	);
 }
 
@@ -349,6 +350,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				built,
 				onPromptAdmitted,
 				input.images,
+				queued => input.results.queued(input.ticket, queued),
 			),
 		results: input.results,
 		onError: input.onError,
@@ -1460,6 +1462,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
+		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
+		isQueued: message =>
+			session.agent.peekSteeringQueue().includes(message) ||
+			session.agent.peekFollowUpQueue().includes(message) ||
+			session.heldQueuedMessages.has(message),
 		sessionSettled: () => settleWatcher.isSettled(),
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
@@ -2012,6 +2019,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						images,
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
+						onPromptQueued: queued => promptResults.queued(ticket, queued),
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
@@ -2084,7 +2092,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				}
 				return fitRemoveQueuedMessageResponse(
 					id,
-					session.takeQueuedMessage(command.message, command.queue),
+					promptResults.withdraw(() => session.takeQueuedMessage(command.message, command.queue)),
 					frameEncoder.maxResponseBytes,
 				);
 			}
@@ -2107,7 +2115,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				// Mirrors the TUI Esc restore: withdraw queued user input (including input the run
 				// dequeued but never recorded) before aborting, so neither the aborted turn nor
 				// abort()'s stranded-queue drain can run it.
-				const restored = session.clearQueue({ forInterrupt: true });
+				const restored = promptResults.withdraw(() => session.clearQueue({ forInterrupt: true }));
 				goalController.stopForHostAbort();
 				abortBuiltinCommands("RPC command aborted by host");
 				await session.abort({ reason: USER_INTERRUPT_LABEL });
