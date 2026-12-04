@@ -1013,6 +1013,7 @@ class AgentEndEvent:
     """Non-terminal end whose only possible resume is a background-job result."""
     telemetry: JsonObject | None = None
     coverage: JsonObject | None = None
+    stop: JsonObject | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1312,8 +1313,10 @@ class PromptError:
     provider: str | None = None
     model: str | None = None
     http_status: int | None = None
-    code: Literal["cost_cap", "session_busy", "cyber_policy"] | None = None
-    """`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again."""
+    code: Literal["cost_cap", "session_busy", "cyber_policy", "model_cooldown", "context_overflow", "no_route"] | None = None
+    """`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for)."""
+    route: str | None = None
+    retry_at_ms: int | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2447,6 +2450,7 @@ def parse_agent_end_event(value: object, path: str = "AgentEndEvent") -> AgentEn
         awaiting_async_work=optional(payload, "awaitingAsyncWork", decode_bool, path),
         telemetry=optional(payload, "telemetry", decode_json_object, path),
         coverage=optional(payload, "coverage", decode_json_object, path),
+        stop=optional(payload, "stop", decode_json_object, path),
     )
 
 
@@ -2783,7 +2787,9 @@ def parse_prompt_error(value: object, path: str = "PromptError") -> PromptError:
         provider=optional(payload, "provider", decode_str, path),
         model=optional(payload, "model", decode_str, path),
         http_status=optional(payload, "httpStatus", decode_int, path),
-        code=optional(payload, "code", cast('Decoder[Literal["cost_cap", "session_busy", "cyber_policy"]]', literal(frozenset({"cost_cap", "session_busy", "cyber_policy"}))), path),
+        code=optional(payload, "code", cast('Decoder[Literal["cost_cap", "session_busy", "cyber_policy", "model_cooldown", "context_overflow", "no_route"]]', literal(frozenset({"cost_cap", "session_busy", "cyber_policy", "model_cooldown", "context_overflow", "no_route"}))), path),
+        route=optional(payload, "route", decode_str, path),
+        retry_at_ms=optional(payload, "retryAtMs", decode_int, path),
     )
 
 
