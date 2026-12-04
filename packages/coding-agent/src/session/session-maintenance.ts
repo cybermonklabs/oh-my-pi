@@ -562,6 +562,8 @@ export interface SessionMaintenanceHost {
 	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
 	persistEvalStateContext(): void;
 	convertToLlmForSideRequest(messages: AgentMessage[]): Message[];
+	sideRequestSystemPrompt(): string[];
+	missingInstructionSectionNoticeTexts(messages: readonly AgentMessage[]): string[];
 	/** The provider context a live turn sends for `summarized` + `retained`, cut to the `summarized` range, as `model` reads it. */
 	buildLiveProviderContext(
 		summarized: AgentMessage[],
@@ -1796,12 +1798,13 @@ export class SessionMaintenance {
 						compactionAbortController.signal,
 						{
 							promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-							extraContext: compactionPrep.hookContext,
+							extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 							loadExtraContext: compactionPrep.loadMemoryContext,
 							// The prompt the live turn actually sent — a per-turn
-							// `before_agent_start` override included — so a provider-native
+							// `before_agent_start` override included, even after an idle base
+							// rebuild that kept the base's bytes — so a provider-native
 							// compaction shares the live request's cached prefix.
-							remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+							remoteSystemPrompt: this.#host.sideRequestSystemPrompt(),
 							convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 							codexCompaction,
 						},
@@ -2676,9 +2679,9 @@ export class SessionMaintenance {
 				signal,
 				{
 					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-					extraContext: compactionPrep.hookContext,
+					extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 					loadExtraContext: compactionPrep.loadMemoryContext,
-					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+					remoteSystemPrompt: this.#host.sideRequestSystemPrompt(),
 					codexCompaction,
 					// Isolate from the live turn: remote compaction transports key
 					// sticky provider sessions by sessionId, and a speculation
@@ -4105,6 +4108,23 @@ export class SessionMaintenance {
 					context ? [context] : undefined,
 				)),
 		};
+	}
+
+	/**
+	 * Compaction `extraContext`, with any untold instruction-section notices the summarized history lacks: a remote
+	 * compaction request keeps the live turn's system prompt and summarized prefix byte-identical so it reads the
+	 * cached prefix, so changed instruction sections reach it through its instructions instead.
+	 */
+	#compactionExtraContext(
+		hookContext: string[] | undefined,
+		preparation: CompactionPreparation,
+	): string[] | undefined {
+		const notices = this.#host.missingInstructionSectionNoticeTexts([
+			...preparation.messagesToSummarize,
+			...preparation.turnPrefixMessages,
+		]);
+		if (notices.length === 0) return hookContext;
+		return hookContext ? [...hookContext, ...notices] : notices;
 	}
 
 	/**
@@ -6144,9 +6164,9 @@ export class SessionMaintenance {
 								autoCompactionSignal,
 								{
 									promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-									extraContext: compactionPrep.hookContext,
+									extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 									loadExtraContext: compactionPrep.loadMemoryContext,
-									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+									remoteSystemPrompt: this.#host.sideRequestSystemPrompt(),
 									metadata: this.#host.agent.metadataForProvider(candidate.provider),
 									initiatorOverride: "agent",
 									convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),

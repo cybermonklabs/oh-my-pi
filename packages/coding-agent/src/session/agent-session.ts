@@ -4086,6 +4086,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (message) this.sessionManager.appendMessage(message);
 			},
 			convertToLlmForSideRequest: messages => this.#convertToLlmForSideRequest(messages),
+			sideRequestSystemPrompt: () => this.#tools.sideRequestSystemPrompt(),
+			missingInstructionSectionNoticeTexts: messages => this.#tools.missingInstructionSectionNoticeTexts(messages),
 			buildLiveProviderContext: async (summarized, retained, signal, model) => {
 				// compact() rebuilds the previous summary message; send the live
 				// agent's own one. Conversion caches key on message identity, so a
@@ -4104,6 +4106,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const prefixLength = (await this.convertMessagesToLlm(history, signal, model)).length;
 				const live = await this.agent.buildSideRequestContext(
 					await this.convertMessagesToLlm([...history, ...retained], signal, model),
+					this.#tools.sideRequestSystemPrompt(),
 				);
 				// Date/cwd reminder controls are the only messages the transforms
 				// insert: count past them, and leave out any at the cut, so the kept
@@ -4249,6 +4252,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
 			prepareSimpleStreamOptions: (options, provider) => this.prepareSimpleStreamOptions(options, provider),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
+			sideRequestSystemPrompt: () => this.#tools.sideRequestSystemPrompt(),
+			missingInstructionSectionNotices: messages => this.#sideInstructionSectionNotices(messages),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
 
@@ -16571,7 +16576,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages);
+		const sideContext = await this.agent.buildSideRequestContext(llmMessages, this.#tools.sideRequestSystemPrompt());
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -16790,6 +16795,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 		}
+		messages.push(...this.#sideInstructionSectionNotices(messages));
 		const reminder: AgentMessage = {
 			role: "developer",
 			content: [{ type: "text", text: sideChannelNoToolsReminder }],
@@ -16827,6 +16833,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!conversationKey || volatileSuffix) markPerCallContextMessage(sidePrompt);
 		messages.push(sidePrompt);
 		return messages;
+	}
+
+	/**
+	 * Instruction-section notices a side request (`/btw`, handoff) lacks for the messages in its snapshot, each
+	 * marked per-call so breakpoints and reminder placement treat it as part of the side request's own tail rather
+	 * than persisted history.
+	 */
+	#sideInstructionSectionNotices(messages: readonly AgentMessage[]): AgentMessage[] {
+		const notices = this.#tools.missingInstructionSectionNotices(messages);
+		for (const notice of notices) markPerCallContextMessage(notice);
+		return notices;
 	}
 
 	// =========================================================================
