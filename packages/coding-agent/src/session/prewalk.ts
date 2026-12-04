@@ -76,6 +76,7 @@ export interface PrewalkCoordinatorHost {
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
+	/** The session's requested model (not the temporary serving route), saved and restored across a hand-off. */
 	model(): Model | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
@@ -103,6 +104,12 @@ export interface PrewalkCoordinatorHost {
 	setPlanProposalHandler(handler: PlanProposalHandler | null): void;
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
 	localProtocolOptions(): LocalProtocolOptions;
+	/**
+	 * Ends the run in flight at the boundary of its current turn and continues in a new run, whose route hook installs
+	 * the hand-off target as its serving route without mutating the run that made the hand-off. `source` names the
+	 * continuation.
+	 */
+	continueInNewRun(source: string): void;
 }
 
 /** Initial state for prewalk and plan-yolo startup flows. */
@@ -404,6 +411,7 @@ export class PrewalkCoordinator {
 			display: false,
 			timestamp: Date.now(),
 		});
+		if (context.willContinue) this.#host.continueInNewRun("prewalk-handoff");
 	}
 
 	/** Drops a pending prewalk hand-off (e.g. `prewalk.enabled` turned off); no-op when none is armed. */
@@ -637,6 +645,9 @@ export class PrewalkCoordinator {
 			display: false,
 			timestamp: Date.now(),
 		});
+		// The approval runs inside the proposal tool's call: the planner's run ends at this turn, and the executor
+		// takes the implementation in a new run (as prewalk's first-write hand-off does).
+		this.#host.continueInNewRun("plan-yolo-handoff");
 		return {
 			content: [{ type: "text", text: `Plan approved. Implementing now with ${planYolo.target.id}.` }],
 			details: { planFilePath, title: resolvedTitle, planExists: true },
