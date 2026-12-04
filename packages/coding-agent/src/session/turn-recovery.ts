@@ -3290,7 +3290,10 @@ export class TurnRecovery {
 	 *   guard would refuse that retry on a cooling route, and the policy retries the failed model;
 	 * - `end`: no other route can serve and none is cooling (or there is no other candidate at all), and
 	 *   no same-model retry follows: the walk found nothing, the cooldown is recorded, and the policy ends
-	 *   the turn;
+	 *   the turn. With no other candidate at all, a usage limit (a billing cap included) records none: the
+	 *   account is the credential store's to hold until its reset, a saved reset or a top-up, and the
+	 *   session's next request on that model is sami's same-model recovery from it, which a route cooldown
+	 *   would outlast;
 	 * - `cancelled`: an abort stopped the key reads.
 	 * The failed route is the serving model's `provider/id` with its `@upstream`; a classifier refusal
 	 * cools it too (`cause: "refusal"`, the fixed 5 minutes), and keeps the refused model out of the rest
@@ -3324,7 +3327,7 @@ export class TurnRecovery {
 		const candidates = [...request.candidates];
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
 			if (options.retriesFailedRoute) return "same";
-			this.#host.modelRouter().recordFailure(serving, options.failure);
+			if (options.failure.cause !== "usage") this.#host.modelRouter().recordFailure(serving, options.failure);
 			return "end";
 		}
 		const latestAssistant = options.preserveFailedTurn
