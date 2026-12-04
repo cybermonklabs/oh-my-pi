@@ -803,6 +803,31 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
+	it("a last-turn window after a change from append mode does not send a window the append mode refused", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank, appendConfig());
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		first.userTurn("question one");
+		await first.endTurn();
+		bank.refuseStatus = request => (request.content.includes("question two") ? 413 : undefined);
+		first.userTurn("question two");
+		await first.endTurn();
+		const file = sessionFileOf(first.sessionManager);
+		await first.exit();
+
+		const from = bank.requests.length;
+		const second = new Process(await reopen(dir, file), bank, { retainOverlapTurns: 2 });
+		second.userTurn("question three");
+		await second.endTurn();
+		await second.exit();
+
+		expect(bank.requests.slice(0, from).some(request => request.content.includes("question two"))).toBe(true);
+		const lastTurn = bank.requests.slice(from).map(request => messageTexts(request.content));
+		expect(lastTurn.filter(texts => texts.includes("question two"))).toEqual([]);
+		expect(bank.documentTexts().flat()).toEqual(expect.arrayContaining(turn("three")));
+	});
+
 	it("retainOverlapTurns repeats nothing in the document", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig({ "hindsight.retainOverlapTurns": 2 }));

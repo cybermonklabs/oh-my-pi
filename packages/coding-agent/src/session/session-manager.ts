@@ -4151,7 +4151,8 @@ export class SessionManager {
 
 	/**
 	 * Create a new session file containing only the path from root to `leafId`.
-	 * The retain position of each Hindsight scope is carried after the path, as the labels are.
+	 * The retain position of each Hindsight scope is carried after the path, as the labels are,
+	 * and so is a window the bank refused that the path holds part of.
 	 * Pending Hindsight records stay with the parent, and their positions are carried.
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new artifact manager waits for it before allocating ids or resolving

@@ -1144,6 +1144,58 @@ async function copyAtPassedOverRecord(config: Partial<HindsightConfig> = {}): Pr
 		mayRepeat: turn("one"),
 	};
 }
+
+interface RefusedForkRun {
+	/** Whether a request before the fork held `question two`: the parent's refused window. */
+	refusedBeforeFork: boolean;
+	/** The message texts of each request the process on the copy made, in order. */
+	fromCopy: string[][];
+	/** The message texts of every stored document, in one list. */
+	stored: string[];
+}
+
+/**
+ * q1 answered; every request that holds q2 refused with 413; q2; q3; a copy at the message `at`;
+ * `exit()`; a process on the copy's file plays `inCopy`, then `exit()`.
+ */
+async function forkAfterRefusal(
+	at: string,
+	config: Partial<HindsightConfig>,
+	inCopy: (copy: Process) => Promise<void>,
+): Promise<RefusedForkRun> {
+	const dir = tempDir();
+	const bank = new FakeBank();
+	vi.spyOn(logger, "warn").mockImplementation(() => {});
+	const parent = new Process(newSession(dir), bank, config);
+	parent.userTurn("question one");
+	await parent.endTurn();
+	bank.refuseStatus = request => (request.transcript.includes("question two") ? 413 : undefined);
+	for (const n of ["two", "three"]) {
+		parent.userTurn(`question ${n}`);
+		await parent.endTurn();
+	}
+	const copyFile = await branchAt(parent, entryIdOf(parent.sessionManager, at));
+	const from = bank.requests.length;
+	const copy = new Process(await reopen(dir, copyFile), bank, config);
+	await inCopy(copy);
+	await copy.exit();
+	const sent = bank.requests.map(request => messageTexts(request.transcript));
+	return {
+		refusedBeforeFork: sent.slice(0, from).some(texts => texts.includes("question two")),
+		fromCopy: sent.slice(from),
+		stored: bank.documentTexts().flat(),
+	};
+}
+
+/** In a copy: a card's turn, `/memory enqueue`, then a user turn. */
+async function cardEnqueueAndTurn(copy: Process): Promise<void> {
+	copy.cardTurn("card in copy");
+	await copy.endTurn();
+	await copy.enqueue();
+	copy.userTurn("question in copy");
+	await copy.endTurn();
+}
+
 /**
  * The copy's only request sends qf under the copy's own id; the parent's resume first sends its
  * held window again under its own document id and session_id, with the text it sent before the
@@ -1717,6 +1769,93 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 			expect(logged ? named : `${named}; the warnings: ${Bun.inspect(warn.mock.calls)}`).toBe(named);
 		},
 	);
+
+	it("with retainOverlapTurns 2, a window the bank refuses is not sent again as overlap, and every later message reaches the bank", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, { retainEveryNTurns: 3, retainOverlapTurns: 2 });
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		bank.refuseStatus = request => (request.transcript.includes("question six") ? 413 : undefined);
+		const names = ["1", "2", "3", "4", "5", "six", "7", "8", "9", "10", "11", "12"];
+		for (const n of names) {
+			omp.userTurn(`question ${n}`);
+			await omp.endTurn();
+		}
+		await omp.exit();
+
+		const sent = bank.requests.map(request => messageTexts(request.transcript));
+		const refusedAt = sent.findIndex(texts => texts.includes("question six"));
+		expect(refusedAt).toBeGreaterThanOrEqual(0);
+		expect(sent.slice(refusedAt + 1).filter(texts => texts.includes("question six"))).toEqual([]);
+		const stored = bank.documentTexts().flat();
+		const passedOver = [...turn("4"), ...turn("5"), ...turn("six")];
+		const missing = names.flatMap(n => turn(n)).filter(text => !passedOver.includes(text) && !stored.includes(text));
+		expect(missing).toEqual([]);
+		expect(stored).toContain("question 7");
+		expect(stored).toContain("reply to question 7");
+	});
+
+	it("a /memory enqueue after a refused window and a card's turn sends the card's reply once", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank, { retainEveryNTurns: 1, retainOverlapTurns: 0 });
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		omp.userTurn("question one");
+		await omp.endTurn();
+		bank.refuseStatus = request => (request.transcript.includes("question two") ? 413 : undefined);
+		omp.userTurn("question two");
+		await omp.endTurn();
+		omp.cardTurn("card one");
+		await omp.endTurn();
+		await omp.enqueue();
+		omp.userTurn("question three");
+		await omp.endTurn();
+		await omp.exit();
+
+		const stored = bank.documentTexts();
+		expect(stored.flat().filter(text => text === "reply to card one")).toEqual(["reply to card one"]);
+		const sent = bank.requests.map(request => messageTexts(request.transcript));
+		const refusedAt = sent.findIndex(texts => texts.includes("question two"));
+		expect(refusedAt).toBeGreaterThanOrEqual(0);
+		expect(sent.slice(refusedAt + 1).filter(texts => texts.includes("question two"))).toEqual([]);
+		expect(stored).toContainEqual(turn("three"));
+	});
+
+	for (const at of ["reply to question two", "question two"]) {
+		it(`a fork inside a refused window keeps the refusal: its enqueue does not send that window again, when the fork is at ${at}`, async () => {
+			const run = await forkAfterRefusal(at, { retainEveryNTurns: 1, retainOverlapTurns: 0 }, cardEnqueueAndTurn);
+
+			expect(run.refusedBeforeFork).toBe(true);
+			expect(run.fromCopy.filter(texts => texts.includes("question two"))).toEqual([]);
+			expect(run.stored).toEqual(expect.arrayContaining(["reply to card in copy", ...turn("in copy")]));
+		});
+	}
+
+	it("a fork inside a refused window keeps the refusal: its overlap turns do not reach back into that window", async () => {
+		const run = await forkAfterRefusal(
+			"reply to question two",
+			{ retainEveryNTurns: 1, retainOverlapTurns: 2 },
+			async copy => {
+				copy.userTurn("question in copy");
+				await copy.endTurn();
+			},
+		);
+
+		expect(run.refusedBeforeFork).toBe(true);
+		expect(run.fromCopy.filter(texts => texts.includes("question two"))).toEqual([]);
+		expect(run.stored).toEqual(expect.arrayContaining(turn("in copy")));
+	});
+
+	it("a fork after a refused window keeps the refusal through the marker it copies", async () => {
+		// With one overlap turn, the copy's enqueue reaches back two user turns: to q2 without the floor.
+		const run = await forkAfterRefusal(
+			"reply to question three",
+			{ retainEveryNTurns: 1, retainOverlapTurns: 1 },
+			cardEnqueueAndTurn,
+		);
+
+		expect(run.refusedBeforeFork).toBe(true);
+		expect(run.fromCopy.filter(texts => texts.includes("question two"))).toEqual([]);
+		expect(run.stored).toEqual(expect.arrayContaining(["reply to card in copy", ...turn("in copy")]));
+	});
 
 	it("a window answered 500 is sent again by the next retain, under its document id", async () => {
 		const bank = new FakeBank();
