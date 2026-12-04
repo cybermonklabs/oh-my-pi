@@ -1114,8 +1114,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#observedSessionId: string | undefined;
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
-	#pendingNextTurnMessages: CustomMessage[] = [];
-	#scheduledHiddenNextTurnGeneration: number | undefined = undefined;
+	#pendingNextTurnMessagesValue: CustomMessage[] = [];
+	#scheduledHiddenNextTurnGenerationValue: number | undefined = undefined;
+	/** Resolvers woken on any change to an input that {@link queuedMessageCount} reads, or on dispose. */
+	readonly #queueDrainWaiters = new Set<() => void>();
+
+	get #pendingNextTurnMessages(): readonly CustomMessage[] {
+		return this.#pendingNextTurnMessagesValue;
+	}
+	set #pendingNextTurnMessages(messages: CustomMessage[]) {
+		this.#pendingNextTurnMessagesValue = messages;
+		this.#wakeQueueDrainWaiters();
+	}
+
+	get #scheduledHiddenNextTurnGeneration(): number | undefined {
+		return this.#scheduledHiddenNextTurnGenerationValue;
+	}
+	set #scheduledHiddenNextTurnGeneration(generation: number | undefined) {
+		if (this.#scheduledHiddenNextTurnGenerationValue === generation) return;
+		this.#scheduledHiddenNextTurnGenerationValue = generation;
+		this.#wakeQueueDrainWaiters();
+	}
+
+	#pushPendingNextTurnMessage(message: CustomMessage): void {
+		this.#pendingNextTurnMessagesValue.push(message);
+		this.#wakeQueueDrainWaiters();
+	}
+
+	#wakeQueueDrainWaiters(): void {
+		for (const wake of this.#queueDrainWaiters) wake();
+		this.#queueDrainWaiters.clear();
+	}
 	/** Queued messages a session path took out of the agent queues to put back later (follow-ups
 	 *  parked behind an IRC wake turn, a session switch's rollback snapshot), in queue order. */
 	readonly #heldQueuedMessages = new Set<AgentMessage>();
@@ -2033,7 +2062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  settle step replays it once idle — never appended into a live streamMessage. */
 	#preserveAdvisorCard(card: CustomMessage): void {
 		if (this.#abortInProgress && this.isStreaming) {
-			this.#pendingNextTurnMessages.push(card);
+			this.#pushPendingNextTurnMessage(card);
 			return;
 		}
 		this.#recordWithoutTurn([card]);
@@ -3081,7 +3110,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Always subscribe to agent events for internal handling
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
-		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#emitQueueUpdateIfChanged());
+		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
@@ -3701,6 +3730,39 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reseedCostGate(): void {
 		if (this.#ownsCostGate) this.#costGate = this.#createCostGate();
+	}
+
+	/**
+	 * Resolves once `isStreaming` is false: no agent loop runs and no prompt or continuation is in
+	 * flight. Resolves at once when it already is, and on dispose. Unlike {@link waitForIdle}, it
+	 * also waits out a prompt or continuation still in flight before (or after) its loop runs.
+	 */
+	async waitForStreamEnd(): Promise<void> {
+		while (this.isStreaming && !this.#isDisposed) {
+			// Woken at the latest when the in-flight count drains (`#endInFlight`) or is reset (`#resetInFlight`),
+			// or on dispose.
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#dispatchLiveWaiters.add(resolve);
+			try {
+				// Agent activity outside any in-flight bracket has no drain to wake on,
+				// so race agent.waitForIdle() with disposal waking #dispatchLiveWaiters.
+				await (this.#promptInFlightCount === 0 ? Promise.race([this.agent.waitForIdle(), promise]) : promise);
+			} finally {
+				this.#dispatchLiveWaiters.delete(resolve);
+			}
+		}
+	}
+
+	/**
+	 * Resolves once `queuedMessageCount` is 0: no displayable steers, follow-ups, or counted
+	 * pending next-turn messages remain. Resolves at once when it already is, and on dispose.
+	 */
+	async waitForQueueDrain(): Promise<void> {
+		while (this.queuedMessageCount > 0 && !this.#isDisposed) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			this.#queueDrainWaiters.add(resolve);
+			await promise;
+		}
 	}
 
 	/** Resolves once every currently admitted submission has dispatched, queued, or bailed. */
@@ -6469,7 +6531,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#unsubscribeAgent) return; // Already connected
 		this.#disconnectedMessageCount = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
-		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#emitQueueUpdateIfChanged());
+		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
+		this.#wakeQueueDrainWaiters();
 	}
 
 	#activeProviderSessionId(sessionId?: string): string {
@@ -6607,6 +6670,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#wakeDispatchLiveWaiters();
+		this.#wakeQueueDrainWaiters();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#modelDiscoveryAbortController.abort();
 		this.#queuedMessageDrainBlocked = false;
@@ -10300,7 +10365,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `#promptAgentWithIdleRetry` — an autonomous run's streaming never
 	 * fires it), and from `#endInFlight`/`#resetInFlight` when the count
 	 * drains without the client run ever going live (setup failure, abort,
-	 * disposal).
+	 * disposal). {@link waitForStreamEnd} parks here too, re-checking `isStreaming` on each wake, and
+	 * `beginDispose()` wakes it (a parked steer re-checks and parks again).
 	 */
 	#dispatchLiveWaiters = new Set<() => void>();
 
@@ -10529,7 +10595,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#queueHiddenNextTurnMessage(message: CustomMessage, triggerTurn: boolean): void {
-		this.#pendingNextTurnMessages.push(message);
+		this.#pushPendingNextTurnMessage(message);
 		if (!triggerTurn) return;
 		const generation = this.#promptGeneration;
 		if (this.#scheduledHiddenNextTurnGeneration === generation) {
@@ -11188,6 +11254,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#lastEmittedQueueSnapshot:
 		| { steering: readonly string[]; followUp: readonly string[]; liveSteered: number }
 		| undefined;
+
+	#handleAgentQueueChange(): void {
+		this.#wakeQueueDrainWaiters();
+		this.#emitQueueUpdateIfChanged();
+	}
 
 	#emitQueueUpdateIfChanged(): void {
 		const snapshot = this.getQueuedMessages();
