@@ -1919,6 +1919,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#yieldTerminationPending = false;
 	#synchronouslyTerminatedYieldToolCallIds = new Set<string>();
 	#providerSessionState = new Map<string, ProviderSessionState>();
+	/**
+	 * Instruction-section notices sent on earlier questions of a keyed side conversation (such as a `/btw` topic),
+	 * keyed by the topic's `sideSessionId`. Follow-ups replay each earlier turn's notices in their original position
+	 * and append new notices at the current question's boundary instead of rewriting the prefix before earlier turns.
+	 */
+	#sideConversationNotices = new Map<
+		string,
+		{
+			promptDigest: string;
+			baseLength: number;
+			baseLastMessage: AgentMessage | undefined;
+			byTurn: Map<number, CustomMessage[]>;
+		}
+	>();
 	/** The session's record of the fallbacks {@link #providerSessionState} keeps. */
 	readonly #providerFallbacks: ProviderFallbackRecord;
 	readonly #cacheWarmer: CacheWarmer | undefined;
@@ -8912,6 +8926,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		this.#providerSessionState.clear();
+		this.#sideConversationNotices.clear();
 	}
 
 	freshSession(): FreshSessionResult | undefined {
@@ -16571,14 +16586,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const history = args.history && (await this.#prepareSideHistory(args.history, args.signal));
 		assertEphemeralTurnReady();
 		const cacheSessionId = this.sessionId;
+		const sideSessionId = args.conversationKey
+			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
+			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		const snapshot = this.#buildEphemeralSnapshot(
 			args.promptText,
 			history,
 			promptImages,
 			imageDescriptionNotice,
 			args.conversationKey,
+			args.conversationKey ? sideSessionId : undefined,
 		);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal);
+		const llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal);
 		assertEphemeralTurnReady();
 		const sideContext = await this.agent.buildSideRequestContext(llmMessages, this.#tools.sideRequestSystemPrompt());
 		const toolHistory = sideContext.messages.some(
@@ -16610,9 +16629,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// inference and queueing output nobody reads. Abort the request ourselves when
 		// we stop consuming it, without touching the caller's signal.
 		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		const options = this.prepareSimpleStreamOptions(
 			{
 				apiKey: this.#modelRegistry.resolver(model, cacheSessionId),
@@ -16725,6 +16741,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!assistantMessage) {
 			throw new Error("Ephemeral turn ended without a final message");
 		}
+		if (args.conversationKey) {
+			const existing = this.#sideConversationNotices.get(sideSessionId);
+			const matchesBase =
+				existing !== undefined &&
+				existing.promptDigest === snapshot.promptDigest &&
+				existing.baseLength === snapshot.baseLength &&
+				existing.baseLastMessage === snapshot.baseLastMessage;
+			if (snapshot.newNotices.length > 0) {
+				const byTurn = matchesBase ? existing.byTurn : new Map<number, CustomMessage[]>();
+				byTurn.set(snapshot.turnIndex, structuredCloneDeep(snapshot.newNotices));
+				this.#sideConversationNotices.delete(sideSessionId);
+				this.#sideConversationNotices.set(sideSessionId, {
+					promptDigest: snapshot.promptDigest,
+					baseLength: snapshot.baseLength,
+					baseLastMessage: snapshot.baseLastMessage,
+					byTurn,
+				});
+				while (this.#sideConversationNotices.size > 64) {
+					const oldest = this.#sideConversationNotices.keys().next().value;
+					if (oldest === undefined) break;
+					this.#sideConversationNotices.delete(oldest);
+				}
+			} else if (existing && !matchesBase) {
+				this.#sideConversationNotices.delete(sideSessionId);
+			}
+		}
 		const replyText = this.#deobfuscateFromProvider(providerReplyText);
 		if (args.onTextDelta && replyText.length > emittedReplyText.length) {
 			await args.onTextDelta(replyText.slice(emittedReplyText.length));
@@ -16767,7 +16809,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		images?: ImageContent[],
 		imageDescriptionNotice?: CustomMessage,
 		conversationKey?: string,
-	): AgentMessage[] {
+		sideSessionId?: string,
+	): {
+		messages: AgentMessage[];
+		newNotices: CustomMessage[];
+		turnIndex: number;
+		promptDigest: string;
+		baseLength: number;
+		baseLastMessage: AgentMessage | undefined;
+	} {
 		const messages = [...this.messages];
 		const streaming = this.agent.state.streamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
@@ -16799,7 +16849,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 		}
-		messages.push(...this.#sideInstructionSectionNotices(messages));
+		const baseLength = messages.length;
+		const baseLastMessage = messages.at(-1);
+		const promptDigest = this.#tools.currentPromptDigest();
+		const stored = sideSessionId ? this.#sideConversationNotices.get(sideSessionId) : undefined;
+		const priorNotices =
+			stored &&
+			stored.promptDigest === promptDigest &&
+			stored.baseLength === baseLength &&
+			stored.baseLastMessage === baseLastMessage
+				? stored.byTurn
+				: undefined;
 		const reminder: AgentMessage = {
 			role: "developer",
 			content: [{ type: "text", text: sideChannelNoToolsReminder }],
@@ -16811,17 +16871,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A regenerated vision description can change between keyed follow-ups.
 		// No breakpoint after it can be read by the next request.
 		let volatileSuffix = false;
+		let turnIndex = 0;
 		if (history?.length) {
 			// Detach before the conversion pipeline can await or mutate caller-owned messages; the copy keeps what
 			// `structuredClone` keeps (a tool call's `Date`, a result's `Map`), as deep as a transcript line holds.
 			const detachedHistory = structuredCloneDeep(history);
+			let pendingTurnNotice = true;
 			for (const message of detachedHistory) {
+				const startsTurn =
+					message.role === "user" ||
+					(message.role === "custom" && message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE);
+				if (startsTurn && pendingTurnNotice) {
+					const saved = priorNotices?.get(turnIndex);
+					if (saved?.length) {
+						for (const notice of structuredCloneDeep(saved)) {
+							if (!conversationKey || volatileSuffix) markPerCallContextMessage(notice);
+							messages.push(notice);
+						}
+					}
+					pendingTurnNotice = false;
+				}
 				if (message.role === "custom" && message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE) {
 					volatileSuffix = true;
 				}
 				if (!conversationKey || volatileSuffix) markPerCallContextMessage(message);
+				messages.push(message);
+				if (message.role === "user") {
+					turnIndex++;
+					pendingTurnNotice = true;
+				}
 			}
-			messages.push(...detachedHistory);
+		}
+		const newNotices = this.#tools.missingInstructionSectionNotices(messages);
+		for (const notice of newNotices) {
+			if (!conversationKey || volatileSuffix) markPerCallContextMessage(notice);
+			messages.push(notice);
 		}
 		if (imageDescriptionNotice) {
 			markPerCallContextMessage(imageDescriptionNotice);
@@ -16836,7 +16920,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (!conversationKey || volatileSuffix) markPerCallContextMessage(sidePrompt);
 		messages.push(sidePrompt);
-		return messages;
+		return { messages, newNotices, turnIndex, promptDigest, baseLength, baseLastMessage };
 	}
 
 	/**
