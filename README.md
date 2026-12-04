@@ -263,3 +263,7 @@ cybermonklabs/legion:
 - run-omp-tests.sh takes PATCH_B64 (a diff applied in the Job, never pushed) and BUN_TEST_FILTER (bun test -t).
   The W1/W5/T1 control patches and the H1 pre-run patches are in notes/r18/.
 - Not changed (outside the allowed files): src comments that say an outside input ends the hold (listed in the reply).
+- 16:40Z: legion/LINUX-2309-v6 = e015127a78 (plain push over 3465ba01): 12 comments say no input ends the cyber-policy
+  hold and that origin changes no behaviour (comments only; check:types 0, Job zff79).
+  Reply: dispatch://LINUX-2309/comment/1f85df9c-9785-4568-9155-dc91b6bf66d4. Stale test comments left (tests off-limits):
+  test/compaction-lifecycle.test.ts:135, test/agent-session-remote-compaction-cyber-policy.test.ts:17.
