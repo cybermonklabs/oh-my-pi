@@ -13950,7 +13950,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// the advisor reset above included. That reset still runs first, while the agent is detached, as on the
 				// normal path: it can change the agent's queues (extractQueuedAdvisorCards). Reconnect only when this
 				// transition still owns the disconnect and the session has not been disposed.
-				if (sessionTransitioned && agentDisconnected) this.#reconnectToAgent(disconnectGeneration);
+				// WIP red: the finally recovery reconnect removed, to show which test reaches it.
+				void agentDisconnected;
 			}
 		}
 	}
