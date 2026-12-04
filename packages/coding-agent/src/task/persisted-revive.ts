@@ -66,7 +66,7 @@ import {
 	type ParentPolicy,
 	parentPolicy,
 } from "./revive-parent-inputs";
-import { cfgTaskMaxRuntimeMs, taskEffortCeiling } from "./settings";
+import { cfgTaskMaxEffort, cfgTaskMaxRuntimeMs, taskEffortCeiling } from "./settings";
 import {
 	jsonValue,
 	mayReviveUseParentModel,
@@ -326,7 +326,7 @@ export async function prepareColdRevive(
 	const guard = subagentDispatchAssertion(allowedProvider, undefined);
 	const perCall = isPerCallRecord(parts, init);
 	// The live ceiling holds a per-call worker; a record of any other spawn gets none.
-	const ceiling = perCall ? taskEffortCeiling(settingsParent) : undefined;
+	const ceiling = perCall ? cfgTaskMaxEffort.get(settingsParent) : undefined;
 	let model: ExplicitBuildModel | undefined;
 	let grants: PerCallGrantInputs | undefined;
 	if (perCall) {
@@ -533,12 +533,12 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		customTools: [...prepared.customTools],
 		// The main session whose tree the revived agent joins: the one its record names, else the live root's.
 		rootSessionId: spec.rootSessionId,
-		thinkingLevelCeiling: spawnSpec.perCallModel ? taskEffortCeiling(settingsParent) : undefined,
+		thinkingLevelCeiling: spawnSpec.perCallModel ? cfgTaskMaxEffort.get(settingsParent) : undefined,
 		// Offline mode holds every request to the live parent's provider; a per-call model is held to the
 		// operator's grants as they are now, and to the live effort ceiling.
 		assertDispatchModel: subagentDispatchAssertion(
 			prepared.allowedProvider,
-			approve ? perCallModelAssertion(approve, () => taskEffortCeiling(settingsParent)) : undefined,
+			approve ? perCallModelAssertion(approve, () => cfgTaskMaxEffort.get(settingsParent)) : undefined,
 		),
 	};
 	const model = await coldReviveModel(spec, init, { spec: spawnSpec, live, sessionManager: reopened });
