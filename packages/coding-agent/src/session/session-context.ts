@@ -12,6 +12,7 @@ import {
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
+import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	getLeftOutTurns,
 	kLeftOutTurns,
@@ -973,7 +974,9 @@ export function buildSessionContext(
 			const previous = messages[i - 1];
 			if (previous) {
 				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
-				markReplyLeftOut(carrier);
+				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
+				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
+				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);
 				const turns = [...(getLeftOutTurns(previous) ?? []), ...removed.flatMap(withTurnsLeftOutAfter)];
 				setLeftOutTurns(carrier, turnsHeldBefore(turns, messages[i]));
 				messages[i - 1] = carrier;
