@@ -477,9 +477,9 @@ const TASK_AGENT_NOTICE_MESSAGE_TYPE = "task-agent-notice";
 const PER_CALL_MODEL_NOTICE_MESSAGE_TYPE = "per-call-model-notice";
 const SETTINGS_NOTICE_MESSAGE_TYPE = "settings-notice";
 /**
- * Hidden notice of an instruction section (a section of the appended text, a context file, the skills list) whose live
- * text differs from what the request's system prompt and the newest notice of that section in its context give: one
- * message per section, at the request's tail ({@link SessionTools.missingContextNotices}).
+ * Hidden notice of an instruction section (a section of the appended text, a context file, the skills list, a rules
+ * block) whose live text differs from what the request's system prompt and the newest notice of that section in its
+ * context give: one message per section, at the request's tail ({@link SessionTools.missingContextNotices}).
  */
 const INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE = "instruction-section-notice";
 
@@ -1157,6 +1157,7 @@ function instructionSectionNotice(
 			ordinal: ordinal > 1 ? ordinal : undefined,
 			file: kind === "file" ? name : undefined,
 			skills: kind === "skills",
+			tag: kind === "tag" ? name : undefined,
 			added: change === "added",
 			removed: change === "removed",
 			reverted: change === "reverted",
@@ -1575,9 +1576,12 @@ interface BaseStandIn {
 	readonly settingsRead: ReadonlyMap<AnySetting, unknown>;
 }
 
-/** This process's own build a release kept the stored bytes in place of ({@link SessionTools.#releasedBuild}). */
+/**
+ * This process's own build the base keeps other bytes in place of: after a release that kept the stored bytes, or a
+ * rebuild on a bound prompt that changed instruction texts alone ({@link SessionTools.#releasedBuild}).
+ */
 interface ReleasedBuild {
-	/** The stored bytes the release kept as the base. */
+	/** The bytes kept as the base: the stored prompt's, or the bound prompt's. */
 	readonly base: readonly string[];
 	readonly build: readonly string[];
 }
@@ -1713,11 +1717,14 @@ export class SessionTools {
 	 */
 	#basePromptRestored = false;
 	/**
-	 * This process's own build that a release kept the stored prompt's bytes in place of, the stored prompt's held
-	 * settings all set back ({@link replaceRestoredPromptIfDue}): the stand-in ends there, and the stored bytes stay the
-	 * base, which differs from this build only in what the build changed since they were stored, the instruction texts
-	 * among it. Spent once a rebuild replaces its `base`; a lapse of the cache entry, a compaction included, rebuilds the
-	 * base from the live texts ({@link keepsStoredPromptBytes}).
+	 * This process's own build that the base keeps other bytes in place of: the build a release kept the stored
+	 * prompt's bytes in place of, the stored prompt's held settings all set back ({@link replaceRestoredPromptIfDue}),
+	 * where the stand-in ends and the stored bytes stay the base, which differs from this build only in what the build
+	 * changed since they were stored, the instruction texts among it; or the render of a rebuild on a bound prompt that
+	 * differs from it in the texts of instruction sections alone (a context file edited in the middle of the session,
+	 * {@link #prepareBaseSystemPrompt}), where the prompt the requests sent stays the base. The instruction-section
+	 * notices tell its live texts. Spent once a rebuild replaces its `base`; a lapse of the cache entry, a compaction
+	 * included, rebuilds the base from the live texts ({@link keepsStoredPromptBytes}).
 	 */
 	#releasedBuild: ReleasedBuild | undefined;
 	/** {@link SessionToolsOptions.livePromptBuild}. */
@@ -4084,9 +4091,10 @@ export class SessionTools {
 	 * (the record names the settings that build read, each at its live value)
 	 * withholds only what its own build changes in the instruction texts, and
 	 * each changed instruction section (of the appended text, a context file,
-	 * the skills list) reaches the model as an instruction-section notice at
-	 * the first request's tail ({@link missingContextNotices}): the change is
-	 * told in full ({@link WithheldChange.toldInFull}), so no age releases it,
+	 * the skills list, a rules block) reaches the model as an
+	 * instruction-section notice at the first request's tail
+	 * ({@link missingContextNotices}): the change is told in full
+	 * ({@link WithheldChange.toldInFull}), so no age releases it,
 	 * and the stored prompt is kept until a lapse, a compaction, a change of
 	 * the model or a move to another transcript, a later restart's included
 	 * (its hold record carries the mark), through a prompt rebuild that
@@ -4299,17 +4307,19 @@ export class SessionTools {
 
 	/**
 	 * Records `build`, which read `settingsRead`, a render of this process's own build that leaves the base its bytes
-	 * (it has them, a held roster keeps them, or it differs from the kept restored transcript prompt in told instruction
-	 * sections alone, {@link #prepareBaseSystemPrompt}), as the live build the base keeps its bytes in place of
+	 * (it has them, a held roster keeps them, or it differs from the base in told instruction sections alone,
+	 * {@link #prepareBaseSystemPrompt}), as the live build the base keeps its bytes in place of
 	 * ({@link #liveBuild}), so the instruction texts are told as the render gives them: the build the kept restored
-	 * transcript prompt stands in for ({@link #baseStandIn}), or, after a release that kept the stored bytes, the build
-	 * that release saved ({@link #releasedBuild}), which a render of the base's own bytes ends.
+	 * transcript prompt stands in for ({@link #baseStandIn}), or, while no restored transcript prompt is kept or after a
+	 * release that kept the stored bytes, the build beside the base ({@link #releasedBuild}), which a render of the base's
+	 * own bytes ends.
 	 */
 	#recordOwnBuild(build: string[], settingsRead: ReadonlyMap<AnySetting, unknown> | undefined): void {
 		const base = this.#baseSystemPrompt;
-		if (this.#keptRestoredPrompt() && this.#baseStandIn?.base === base) {
+		const restored = this.#keptRestoredPrompt();
+		if (restored && this.#baseStandIn?.base === base) {
 			this.#baseStandIn = { base, build, settingsRead: settingsRead ?? NO_SETTINGS };
-		} else if (this.#releasedBuild?.base === base) {
+		} else if (!restored || this.#releasedBuild?.base === base) {
 			this.#releasedBuild = sameItems(build, base) ? undefined : { base, build };
 		}
 	}
@@ -4324,9 +4334,9 @@ export class SessionTools {
 
 	/**
 	 * Whether the base keeps bytes for the cached prefix that a lapse of the prompt cache entry gives up (a compaction,
-	 * another model included): it withholds a change ({@link withholdsPromptChange}), or a release kept the stored bytes
-	 * in place of this process's own build ({@link #releasedBuild}). The first request after such a lapse rebuilds it
-	 * from the live state ({@link replaceRestoredPromptIfDue}).
+	 * another model included): it withholds a change ({@link withholdsPromptChange}), or it keeps its bytes in place of
+	 * this process's own build after a release or a rebuild on a bound prompt ({@link #releasedBuild}). The first
+	 * request after such a lapse rebuilds it from the live state ({@link replaceRestoredPromptIfDue}).
 	 */
 	get keepsStoredPromptBytes(): boolean {
 		if (isAppendOnlyModel(this.#host.model())) return false;
@@ -4468,7 +4478,7 @@ export class SessionTools {
 		});
 	}
 
-	/** Whether the base is the stored bytes a release kept in place of this process's own build ({@link #releasedBuild}). */
+	/** Whether the base keeps its bytes in place of this process's own build ({@link #releasedBuild}). */
 	#keepsReleasedBuild(): boolean {
 		return this.#releasedBuild?.base === this.#baseSystemPrompt;
 	}
@@ -4706,13 +4716,13 @@ export class SessionTools {
 	}
 
 	/**
-	 * This process's live build of the base prompt where the base keeps other bytes in place of it: the build a release
-	 * kept the stored bytes in place of ({@link #releasedBuild}); in a `/tan` clone whose base has the bytes of its
-	 * parent's, the parent's live build ({@link SessionToolsOptions.livePromptBuild}), since the clone's fixed prompt is a
-	 * copy of what the parent sends; while the restored transcript prompt is kept, the build it stands in for
-	 * ({@link #baseStandIn}, which a rebuild that renders this process's own build moves to its render, and one that
-	 * renders the base's bytes again records, {@link #recordOwnBuild}). Undefined where the base is this process's own
-	 * build.
+	 * This process's live build of the base prompt where the base keeps other bytes in place of it: the build a release,
+	 * or a rebuild on a bound prompt, kept the base's bytes in place of ({@link #releasedBuild}); in a `/tan` clone
+	 * whose base has the bytes of its parent's, the parent's live build ({@link SessionToolsOptions.livePromptBuild}),
+	 * since the clone's fixed prompt is a copy of what the parent sends; while the restored transcript prompt is kept,
+	 * the build it stands in for ({@link #baseStandIn}, which a rebuild that renders this process's own build moves to
+	 * its render, and one that renders the base's bytes again records, {@link #recordOwnBuild}). Undefined where the
+	 * base is this process's own build.
 	 */
 	#liveBuild(): readonly string[] | undefined {
 		const base = this.#baseSystemPrompt;
@@ -4759,14 +4769,14 @@ export class SessionTools {
 
 	/**
 	 * The instruction-section notices a request lacks, given those its context holds (`told`). For each instruction
-	 * section (a section of the appended text, a context file, the `<skills>` list), the model was last told its text in
-	 * the system prompt the request sends, overlaid by the newest notice of that section in the context, of that
-	 * prompt's digest (a request leaves out the others, {@link withoutReleasedSectionNotices}). Where that differs from
-	 * the section's live text ({@link #liveSections}, else the base's own), one notice gives the live text (`changed`,
-	 * `added`, `removed`), or tells the section `reverted` where the live text is the prompt's own; where it is the same,
-	 * none. Only that state counts: no release (its bytes kept or not), rebuild, set back, restart, `/tree` move or
-	 * `/tan` clone (which reads its parent's live build) leaves a mark the rule reads, and each request gets the notices
-	 * its context lacks, at the tail, which keeps the prefix.
+	 * section (a section of the appended text, a context file, the `<skills>` list, a rules block), the model was last
+	 * told its text in the system prompt the request sends, overlaid by the newest notice of that section in the
+	 * context, of that prompt's digest (a request leaves out the others, {@link withoutReleasedSectionNotices}). Where
+	 * that differs from the section's live text ({@link #liveSections}, else the base's own), one notice gives the live
+	 * text (`changed`, `added`, `removed`), or tells the section `reverted` where the live text is the prompt's own;
+	 * where it is the same, none. Only that state counts: no release (its bytes kept or not), rebuild, set back,
+	 * restart, `/tree` move or `/tan` clone (which reads its parent's live build) leaves a mark the rule reads, and each
+	 * request gets the notices its context lacks, at the tail, which keeps the prefix.
 	 */
 	#instructionSectionNotices(told: readonly AgentMessage[]): CustomMessage<InstructionSectionNoticeDetails>[] {
 		const live = this.#liveSections();
@@ -5978,9 +5988,12 @@ export class SessionTools {
 	 * renders the build the base stands in for again, {@link #baseStandIn})
 	 * keeps the base and the hold, and so does one whose render differs from
 	 * the kept restored transcript prompt in instruction sections alone while
-	 * that prompt's change is told in full: the render is the build the
-	 * instruction-section notices tell from then on (a skill an extension's
-	 * startup `resources_discover` adds, {@link #prepareBaseSystemPrompt}).
+	 * that prompt's change is told in full, or from a bound prompt that
+	 * withholds no change (a context file edited in the middle of the
+	 * session): the render is the build the instruction-section notices tell
+	 * from then on (a skill an extension's startup `resources_discover` adds,
+	 * {@link #prepareBaseSystemPrompt}), and a bound prompt's goes out at the
+	 * first request after a lapse of the cache entry, a compaction's included.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -6896,7 +6909,11 @@ export class SessionTools {
 	 * ({@link WithheldChange.toldInFull}), a render that differs from the base in the texts of instruction sections
 	 * alone ({@link differsInSectionsAlone}) keeps the base: the commit records the render as this process's own build
 	 * ({@link #recordOwnBuild}), whose changed sections the instruction-section notices tell, as they tell the build the
-	 * restore kept the stored prompt in place of. A render that differs anywhere else commits as without it.
+	 * restore kept the stored prompt in place of. So does such a render on a bound prompt that withholds no change (a
+	 * context file edited in the middle of the session): the prompt the requests sent stays the base, the render is the
+	 * build beside it ({@link #releasedBuild}), and the first request after a lapse of the cache entry, a compaction's
+	 * included, sends the render ({@link replaceRestoredPromptIfDue}). A render that differs anywhere else commits as
+	 * without it.
 	 */
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
@@ -6949,6 +6966,16 @@ export class SessionTools {
 			) {
 				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
 			}
+		}
+		if (
+			keepsToldSections &&
+			this.#promptBound &&
+			!isAppendOnlyModel(this.#host.model()) &&
+			!this.withholdsPromptChange &&
+			!sameItems(built.systemPrompt, previousBaseSystemPrompt) &&
+			differsInSectionsAlone(previousBaseSystemPrompt, built.systemPrompt)
+		) {
+			return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
 		}
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))

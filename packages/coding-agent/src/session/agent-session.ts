@@ -4171,9 +4171,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.settleModelSwitch()));
 		// A held settings rebuild, and a kept restored transcript prompt, give way to this process's live build at the
 		// first request after the prompt cache entry lapses or can no longer be read, or five minutes after the change
-		// they withhold, whichever comes first ({@link #releaseWithheldPromptChangesIfDue}); so does a stored prompt a
-		// release kept in place of that build, at the lapse. The lapse check carries the release at a compaction: the
-		// `compaction` entry it writes leaves the entry unreadable.
+		// they withhold, whichever comes first ({@link #releaseWithheldPromptChangesIfDue}); so does a base kept in place
+		// of that build (a stored prompt a release kept, or a bound prompt a rebuild that changed instruction texts alone
+		// kept), at the lapse. The lapse check carries the release at a compaction: the `compaction` entry it writes
+		// leaves the entry unreadable.
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook(() => {
 				if (this.#promptSentWithheldChanges) {
@@ -7282,10 +7283,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * rebuild ({@link SessionTools.absorbHeldSettingsRebuild}), each at the first request after the prompt cache entry
 	 * it reads has lapsed or can no longer be read (a compaction's `compaction` entry leaves it unreadable), or five
 	 * minutes after the change it withholds, whichever comes first, however warm requests kept the entry meanwhile; and
-	 * a stored prompt a release kept in place of this process's own build, at that lapse. Called before a
-	 * user prompt takes its hidden notices, and before every main request; the first of the run that prompt starts
-	 * carries those notices, so it calls this only when the entry lapsed since they were written (the request writes
-	 * the whole prompt anyway), and what came due by its time goes out at the run's next request.
+	 * a base kept in place of this process's own build (a stored prompt a release kept, or a bound prompt a rebuild that
+	 * changed instruction texts alone kept), at that lapse. Called before a user prompt takes its hidden notices, and
+	 * before every main request; the first of the run that prompt starts carries those notices, so it calls this only
+	 * when the entry lapsed since they were written (the request writes the whole prompt anyway), and what came due by
+	 * its time goes out at the run's next request.
 	 */
 	async #releaseWithheldPromptChangesIfDue(): Promise<void> {
 		if (!this.#tools.keepsStoredPromptBytes) return;
