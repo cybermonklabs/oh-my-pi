@@ -2318,6 +2318,16 @@ export class SessionTools {
 		return sameItems(base, sent.base) ? sent.prompt : current;
 	}
 
+	/** Captures the kept prompt snapshot before a session switch so a rollback restores it. */
+	captureSentPrompt(): { prompt: string[]; base: string[] } | undefined {
+		return this.#sentPrompt;
+	}
+
+	/** Restores the kept prompt snapshot after a failed session switch. */
+	restoreSentPrompt(snapshot: { prompt: string[]; base: string[] } | undefined): void {
+		this.#sentPrompt = snapshot;
+	}
+
 	/**
 	 * Forgets the prompt of the last dispatched primary request when the transcript is replaced (`/new`, a session
 	 * switch, tree navigation, context reset): a prompt another conversation's run sent is not the prompt of this one.
@@ -2325,7 +2335,6 @@ export class SessionTools {
 	clearSentPrompt(): void {
 		this.#sentPrompt = undefined;
 	}
-	/** Drops the active per-turn override and ends the turn's preparation; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
 		this.#turnPromptPrepared = false;

@@ -4163,3 +4163,122 @@ it("O9: the automatic thinking level follows each prompt on a model with a per-m
 	const highControl = { role: "system", content: [], output_config: { effort: "high" } };
 	expect(requests[1]?.messages.filter(message => message.role === "system")).toEqual([highControl]);
 }, 60_000);
+
+// A session switch that rolls back (for instance when `onModelFallback` throws) must restore both the kept prompt for
+// side requests and the ordinary `auto` thinking baseline, rather than dropping them for the still-live session.
+it("N11/O9: a rolled-back session switch restores the kept prompt and ordinary auto thinking baseline", async () => {
+	using dir = TempDir.createSync("@pi-prefix-causes-switch-rollback-");
+	await Bun.write(
+		dir.join("models.yml"),
+		`${gatewayModelsYml()}      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`,
+	);
+	const rollbackGuide = "Keep rollback state intact across failed session switches.";
+	const answers: Array<string | null> = ["low", "high"];
+	const { requests, restore } = mockGatewayFetch(turn => {
+		const sent = requests[turn - 1];
+		if (sent && "model" in sent && sent.model === "claude-opus-5-5") {
+			const nextLevel = answers.shift();
+			return streamedAnswer(
+				turn,
+				{ type: "text", text: "" },
+				[{ type: "text_delta", text: nextLevel ?? "high" }],
+				"end_turn",
+			);
+		}
+		return answer(turn, { cacheWriteTokens: 100 });
+	});
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const sessionsDir = dir.join("sessions");
+		const targetSessionFile = dir.join("target-rollback.jsonl");
+		const savedAt = "2026-06-01T00:00:00.000Z";
+		await Bun.write(
+			targetSessionFile,
+			`${[
+				{ type: "session", version: 3, id: "saved-rollback-target", timestamp: savedAt, cwd: dir.path() },
+				{
+					type: "model_change",
+					id: "model",
+					parentId: null,
+					timestamp: savedAt,
+					model: "anthropic/missing-model-for-rollback",
+					role: "default",
+				},
+				{
+					type: "message",
+					id: "user",
+					parentId: "model",
+					timestamp: savedAt,
+					message: { role: "user", content: "Target session prompt", timestamp: Date.parse(savedAt) },
+				},
+			]
+				.map(entry => JSON.stringify(entry))
+				.join("\n")}\n`,
+		);
+
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5");
+		const addsGuide: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({
+				systemPrompt: [...event.systemPrompt, rollbackGuide],
+			}));
+		};
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), sessionsDir),
+			authStorage,
+			modelRegistry,
+			hasUI: true,
+			allowSessionModelFallback: true,
+			settings: Settings.isolated({
+				"providers.cacheRetention": "long",
+				"retry.modelFallback": true,
+				modelRoles: { judge: "anthropic/claude-opus-5-5" },
+			}),
+			model,
+			thinkingLevel: AUTO_THINKING,
+			toolNames: ["read"],
+			contextFiles: [],
+			skills: [],
+			extensions: [addsGuide],
+		});
+		try {
+			await session.prompt("Task 1");
+			expect(session.autoResolvedThinkingLevel()).toBe(ThinkingLevel.Low);
+
+			await expect(
+				session.switchSession(targetSessionFile, {
+					onModelFallback: () => {
+						throw new Error("fallback callback failed");
+					},
+				}),
+			).rejects.toThrow("fallback callback failed");
+
+			// Idle base rebuild followed by `/btw` must still send the kept prompt from Task 1.
+			await session.refreshBaseSystemPrompt();
+			await runBtwTurn(session, {
+				question: "Which guide is in effect?",
+				conversationKey: "btw:switch-rollback",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			});
+
+			// Ordinary turn after rollback must still keep the `low` auto baseline on claude-sonnet-4-5.
+			await session.prompt("Task 2");
+			expect(session.autoResolvedThinkingLevel()).toBe(ThinkingLevel.Low);
+		} finally {
+			await session.dispose();
+		}
+
+		const sonnetRequests = requests.filter(request => "model" in request && request.model === "claude-sonnet-4-5");
+		expect(sonnetRequests).toHaveLength(3);
+		const [first, sideRequest, second] = sonnetRequests;
+		expect(withoutCacheControl(first?.system)).toContain(rollbackGuide);
+		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(first?.system));
+		expect(second?.thinking).toEqual(first?.thinking);
+	} finally {
+		restore();
+		authStorage.close();
+	}
+}, 60_000);

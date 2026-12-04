@@ -318,16 +318,38 @@ export class ModelControls {
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
 	}
 
-	/** Restores an exact thinking snapshot after a failed session switch. */
-	restoreThinkingSnapshot(level: ThinkingLevel | undefined, auto: boolean, resolved: Effort | undefined): void {
-		this.#thinkingLevel = level;
-		this.#autoThinking = auto;
-		this.#autoResolvedLevel = resolved;
-		this.#autoBaseLevel = undefined;
-		this.#autoBaseLevelReleased = false;
-		this.#applyThinkingLevelToAgent(level);
+	/** Captures an exact thinking snapshot before a session switch so rollback restores it whole. */
+	captureThinkingSnapshot(): {
+		level: ThinkingLevel | undefined;
+		auto: boolean;
+		resolved: Effort | undefined;
+		baseLevel: Effort | undefined;
+		baseLevelReleased: boolean;
+	} {
+		return {
+			level: this.#thinkingLevel,
+			auto: this.#autoThinking,
+			resolved: this.#autoResolvedLevel,
+			baseLevel: this.#autoBaseLevel,
+			baseLevelReleased: this.#autoBaseLevelReleased,
+		};
 	}
 
+	/** Restores an exact thinking snapshot after a failed session switch. */
+	restoreThinkingSnapshot(snapshot: {
+		level: ThinkingLevel | undefined;
+		auto: boolean;
+		resolved: Effort | undefined;
+		baseLevel: Effort | undefined;
+		baseLevelReleased: boolean;
+	}): void {
+		this.#thinkingLevel = snapshot.level;
+		this.#autoThinking = snapshot.auto;
+		this.#autoResolvedLevel = snapshot.resolved;
+		this.#autoBaseLevel = snapshot.baseLevel;
+		this.#autoBaseLevelReleased = snapshot.baseLevelReleased;
+		this.#applyThinkingLevelToAgent(snapshot.level);
+	}
 	/** Restores service tiers without persisting a duplicate transcript entry. */
 	restoreServiceTiers(tiers: ServiceTierByFamily): void {
 		this.#serviceTierByFamily = tiers;
