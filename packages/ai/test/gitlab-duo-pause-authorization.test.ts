@@ -114,6 +114,25 @@ describe("GitLab Duo direct_access token under a dispatch hold", () => {
 		expect(mints).toBe(1);
 		expect(sent).toEqual(["Bearer token-1"]);
 	});
+
+	// The token request waits on the caller's hold like the request it authorizes, but it carries no conversation: a
+	// caller that reads `DispatchHold.onDispatch` as "the provider can have seen the model request" hears it once.
+	it("reports one dispatch for a Messages request, not one more for its token request", async () => {
+		const model = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-sonnet-4-5")!;
+		const posts: string[] = [];
+		let dispatches = 0;
+		const hold: DispatchHold = Object.assign(() => {}, { onDispatch: () => void dispatches++ });
+		const fetch: FetchImpl = async input => {
+			posts.push(String(input).includes("/direct_access") ? "token" : "messages");
+			if (String(input).includes("/direct_access")) return Response.json({ token: "token-1", headers: {} });
+			return Response.json({ error: { message: "stop after the request is seen" } }, { status: 400 });
+		};
+
+		await streamSimple(model, context, { apiKey: "gitlab", fetch, beforeDispatch: hold }).result();
+
+		expect(posts).toEqual(["token", "messages"]);
+		expect(dispatches).toBe(1);
+	});
 });
 
 describe("GitLab Duo Workflow token under a dispatch hold", () => {

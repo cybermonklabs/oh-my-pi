@@ -91,6 +91,27 @@ async function sendCard(session: AgentSession, text: string): Promise<void> {
 	await session.waitForIdle();
 }
 
+/** The reply a provider stream replacement (an adapter that reports no sends) answers with. */
+function hookedReply(model: Model, text: string): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 10,
+			output: 3,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 13,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+}
+
 /** How a gateway process of the suite below runs; see its `runProcess`. */
 interface ProcessOptions {
 	reply?: (turn: number) => Response;
@@ -2197,23 +2218,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				const streamSpy = vi.spyOn(anthropicProvider, "streamAnthropic").mockImplementation((model, context) => {
 					hooked.push(context.systemPrompt ?? []);
 					const stream = new AssistantMessageEventStream();
-					const message: AssistantMessage = {
-						role: "assistant",
-						content: [{ type: "text", text: "seen" }],
-						api: model.api,
-						provider: model.provider,
-						model: model.id,
-						usage: {
-							input: 10,
-							output: 3,
-							cacheRead: 0,
-							cacheWrite: 0,
-							totalTokens: 13,
-							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-						},
-						stopReason: "stop",
-						timestamp: Date.now(),
-					};
+					const message = hookedReply(model, "seen");
 					queueMicrotask(() => {
 						stream.push({ type: "done", reason: "stop", message });
 					});
@@ -2249,6 +2254,152 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const [unreported, sideRequest] = hooked;
 		expect(unreported).toContain(otherGuide);
 		expect(sideRequest).toEqual(agentPrompt);
+	}, 60_000);
+
+	// The same while the hook's reply streams: a `/btw` side turn asked after the reply's first output, before the reply
+	// ends, must send the prompt the agent holds, not the one the first run sent.
+	it("N11: a /btw side turn during a reply from an adapter that reports no sends sends the agent's prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-streaming-non-reporting-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const otherGuide = "Run the focused test file after each change.";
+		let runs = 0;
+		const switchesGuide: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				runs++;
+				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
+			});
+		};
+		const hooked: string[][] = [];
+		const released = Promise.withResolvers<void>();
+		let agentPrompt: string[] = [];
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				const streamSpy = vi.spyOn(anthropicProvider, "streamAnthropic").mockImplementation((model, context) => {
+					hooked.push(context.systemPrompt ?? []);
+					const holds = hooked.length === 1;
+					const stream = new AssistantMessageEventStream();
+					const message = hookedReply(model, "seen");
+					void (async () => {
+						if (holds) {
+							stream.push({ type: "start", partial: message });
+							stream.push({ type: "text_delta", contentIndex: 0, delta: "seen", partial: message });
+							await released.promise;
+						}
+						stream.push({ type: "done", reason: "stop", message });
+					})();
+					return stream;
+				});
+				const streamed = Promise.withResolvers<void>();
+				const unsubscribe = session.subscribe(event => {
+					if (event.type === "message_update") streamed.resolve();
+				});
+				try {
+					const run = session.prompt("next task");
+					await streamed.promise;
+					agentPrompt = session.agent.state.systemPrompt;
+					await runBtwTurn(session, {
+						question: "Which prompt does the side turn send?",
+						conversationKey: "btw:streaming-non-reporting-adapter",
+						onTextDelta: () => {},
+						signal: new AbortController().signal,
+					});
+					released.resolve();
+					await run;
+				} finally {
+					unsubscribe();
+					released.resolve();
+					streamSpy.mockRestore();
+				}
+			},
+			{
+				extensions: [switchesGuide],
+				replaceExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		// Preconditions: run 1 went through the real Anthropic adapter with GUIDE; run 2, still streaming, and the side
+		// turn went through the non-reporting adapter, so the side turn sends the prompt run 2 holds, not run 1's GUIDE.
+		expect(runs).toBe(2);
+		expect(requests).toHaveLength(1);
+		expect(withoutCacheControl(requests[0]?.system)).toContain(GUIDE);
+		expect(hooked).toHaveLength(2);
+		const [streaming, sideRequest] = hooked;
+		expect(streaming).toContain(otherGuide);
+		expect(sideRequest).toEqual(agentPrompt);
+	}, 60_000);
+
+	// The second run is stopped in its payload hook, so its request never goes out, but its call arms the prompt-cache
+	// warmer, whose one-token replay later sends that run's prompt to keep the entry warm. The replay is no main request:
+	// after an idle base rebuild, a `/btw` side turn must send the prompt the first run sent, not the one the second run
+	// prepared.
+	it("N11: a /btw side turn after a warm refresh of a run stopped before its request went out sends the prompt the run before it sent", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-warm-refresh-");
+		// A prompt cache lifetime of 11 seconds has the warmer refresh the entry one second after the request.
+		await Bun.write(
+			dir.join("models.yml"),
+			gatewayModelsYml().replace(
+				"{id: claude-opus-5-5, ",
+				"{id: claude-opus-5-5, promptCache: {short: 11, long: 11}, ",
+			),
+		);
+		const otherGuide = "Run the focused test file after each change.";
+		let runs = 0;
+		const held = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const holdsPayload: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				runs++;
+				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
+			});
+			pi.on("before_provider_request", async () => {
+				if (runs !== 2) return undefined;
+				held.resolve();
+				await released.promise;
+				return undefined;
+			});
+			pi.on("cache_warming_decision", () => ({ action: "warm" }));
+		};
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				const refreshed = Promise.withResolvers<void>();
+				const unsubscribe = session.subscribe(event => {
+					if (event.type === "cache_warming_end") refreshed.resolve();
+				});
+				try {
+					const run = session.prompt("next task");
+					await held.promise;
+					const stopped = session.abort();
+					released.resolve();
+					await stopped;
+					await run;
+					await refreshed.promise;
+				} finally {
+					unsubscribe();
+				}
+				await session.refreshBaseSystemPrompt();
+				await runBtwTurn(session, {
+					question: "Which guide was actually sent?",
+					conversationKey: "btw:warm-refresh",
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+			},
+			{ extensions: [holdsPayload], replaceExtensions: true },
+		);
+
+		// Preconditions: the second run's request never reached the endpoint, and the warmer's replay sent its block.
+		expect(runs).toBe(2);
+		expect(requests).toHaveLength(3);
+		const [prompted, replay, sideRequest] = requests;
+		expect(withoutCacheControl(replay?.system)).toContain(otherGuide);
+		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
 	}, 60_000);
 
 	/**

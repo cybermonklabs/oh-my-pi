@@ -6154,6 +6154,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			event.message.completedAt = Date.now();
 			this.#tools.bindReplyToCapturedPrompt(event.message);
+		} else if (event.type === "message_update" && event.message.role === "assistant") {
+			// From a reply's first output on, a side request reads no prompt its call's adapter did not report sent.
+			this.#tools.observePrimaryReply(event.message);
 		}
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
@@ -7972,8 +7975,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...options,
 			cacheRetention: options.cacheRetention ?? (retentionSetting === "auto" ? undefined : retentionSetting),
 			// The loop's dispatch hook records what its own request sent (its per-call messages); a refresh is no main
-			// request and leaves that record as the main requests left it.
+			// request and leaves that record as the main requests left it. Its replay reports no send either.
 			beforeDispatch: undefined,
+			onRequestSent: undefined,
 		};
 		const dispatched = warmer.start({ model, context, options: warmingOptions }, () =>
 			this.#promptCacheChange(arm.shape, arm.messages),
