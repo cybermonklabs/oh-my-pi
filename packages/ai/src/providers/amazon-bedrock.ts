@@ -50,7 +50,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
-import { fetchAuthorizedAtWire, withoutDispatchHold } from "../utils/transport-fetch";
+import { fetchAuthorizedAtWire, withInferenceDispatchReport, withoutDispatchHold } from "../utils/transport-fetch";
 import { invalidateAwsCredentialCache, resolveAwsCredentials } from "./aws-credentials";
 import { decodeEventStream } from "./aws-eventstream";
 import { type AwsCredentials, signRequest } from "./aws-sigv4";
@@ -282,7 +282,7 @@ async function sendBedrockRequest(
 	}
 	const body = new TextEncoder().encode(JSON.stringify(input));
 	const bearerToken = resolveBearerToken(options);
-	const wireFetch = options.fetch ?? (globalThis.fetch as FetchImpl);
+	const wireFetch = withInferenceDispatchReport(options.fetch ?? (globalThis.fetch as FetchImpl));
 	let sendFetch: FetchImpl;
 	let requestHeaders: Record<string, string>;
 	if (bearerToken) {

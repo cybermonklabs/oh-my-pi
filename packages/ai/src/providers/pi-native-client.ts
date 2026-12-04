@@ -36,6 +36,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { withInferenceDispatchReport } from "../utils/transport-fetch";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
@@ -182,7 +183,7 @@ export function streamPiNative<TApi extends Api>(
 
 		try {
 			const url = resolveStreamUrl(model as Model<Api>);
-			const fetchImpl = options?.fetch ?? globalThis.fetch;
+			const fetchImpl = withInferenceDispatchReport(options?.fetch ?? globalThis.fetch);
 			const headers = buildHeaders(
 				model as Model<Api>,
 				typeof options?.apiKey === "string" ? options.apiKey : undefined,

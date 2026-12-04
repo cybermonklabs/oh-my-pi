@@ -51,6 +51,7 @@ import { getProxyForUrl } from "../utils/proxy";
 import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
+import { withInferenceDispatchReport } from "../utils/transport-fetch";
 import { waitForRetry } from "../utils/retry-wait";
 import { findStrictToolSchemaViolation } from "../utils/schema";
 import { stripSchemaPatterns } from "../utils/schema/wire";
@@ -1050,7 +1051,7 @@ const streamOpenAIResponsesOnce = (
 						body: requestParams,
 						signal: guardedRequestSignal,
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							wrapFetchForRequestCompression(withInferenceDispatchReport(options?.fetch ?? fetch), model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,
