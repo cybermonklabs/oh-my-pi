@@ -7853,16 +7853,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Starts the prompt cache entry's lifetime for the request armed with `context` (see
-	 * {@link CacheWarmer.start}). The session streamFn calls it from `onPayload`, as the provider
-	 * sends the request, past any wait for an in-flight slot.
+	 * {@link CacheWarmer.start}). The session streamFn calls it when the transport puts the request on the wire,
+	 * past any wait for an in-flight slot, payload hook or dispatch hold.
 	 */
 	markPromptCacheDispatched(context: Context): void {
 		this.#promptCacheDispatch.get(context)?.();
 	}
 
-	/** Marks the captured primary call dispatched and keeps the first system prompt on each append-only model. */
-	recordDispatchedSystemPrompt(model: Model, context: Context): void {
+	/** Marks the captured primary model call as sent by its transport. */
+	markPrimaryCallDispatched(): void {
 		this.#tools.markPrimaryCallDispatched();
+	}
+
+	/** Keeps the first system prompt dispatched on each append-only model. */
+	recordDispatchedSystemPrompt(model: Model, context: Context): void {
 		if (isAppendOnlyModel(model)) this.#tools.appendOnlyPrompt.record(model, context.systemPrompt ?? []);
 	}
 

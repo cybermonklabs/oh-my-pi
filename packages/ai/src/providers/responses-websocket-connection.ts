@@ -1,7 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { assertModelCallAllowed } from "../model-call-guard";
 import type { Api, DispatchHold, Model, RawSseEvent } from "../types";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { notifyRawSseEvent } from "../utils/sse-debug";
 import {
@@ -460,6 +460,7 @@ export class ResponsesWebSocketConnection {
 					assertModelCallAllowed(model);
 					onOwned?.();
 					this.sendControl(frame);
+					reportDispatch(exchange.hold);
 				});
 			}
 			let sawFirstEvent = false;
