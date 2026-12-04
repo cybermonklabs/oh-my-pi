@@ -398,6 +398,97 @@ describe("handoff helpers", () => {
 		);
 	});
 
+	test("generateHandoffFromContext asks a reply that stopped for a tool call again with the same tools and tool_choice none", async () => {
+		// `none` forbids every call. The tools stay as they were: taking them off would change the cached prefix from
+		// its first block, and a request whose history holds tool calls and results but declares no tools can be refused.
+		const requests: Request[] = [];
+		const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+			requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+			const turn = requests.length;
+			const events =
+				turn === 1
+					? [
+							{
+								type: "message_start",
+								message: {
+									id: "msg_1",
+									type: "message",
+									role: "assistant",
+									content: [],
+									model: "claude",
+									stop_reason: null,
+									stop_sequence: null,
+									usage: { input_tokens: 10, output_tokens: 0 },
+								},
+							},
+							{
+								type: "content_block_start",
+								index: 0,
+								content_block: { type: "tool_use", id: "toolu_1", name: "handoff_probe", input: {} },
+							},
+							{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } },
+							{ type: "content_block_stop", index: 0 },
+							{
+								type: "message_delta",
+								delta: { stop_reason: "tool_use", stop_sequence: null },
+								usage: { output_tokens: 3 },
+							},
+							{ type: "message_stop" },
+						]
+					: [
+							{
+								type: "message_start",
+								message: {
+									id: "msg_2",
+									type: "message",
+									role: "assistant",
+									content: [],
+									model: "claude",
+									stop_reason: null,
+									stop_sequence: null,
+									usage: { input_tokens: 10, output_tokens: 0 },
+								},
+							},
+							{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+							{
+								type: "content_block_delta",
+								index: 0,
+								delta: { type: "text_delta", text: "## Goal\nGo on without tools" },
+							},
+							{ type: "content_block_stop", index: 0 },
+							{
+								type: "message_delta",
+								delta: { stop_reason: "end_turn", stop_sequence: null },
+								usage: { output_tokens: 3 },
+							},
+							{ type: "message_stop" },
+						];
+			const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+		const context = {
+			systemPrompt: ["Live system prompt"],
+			tools: [createHandoffTool()],
+			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
+		};
+
+		const document = await generateHandoffFromContext(context, getTestModel(), {
+			streamOptions: { apiKey: "test", fetch },
+		});
+
+		expect(requests).toHaveLength(2);
+		const [first, retry] = (await Promise.all(requests.map(request => request.json()))) as Array<{
+			tools?: { name: string }[];
+			tool_choice?: unknown;
+		}>;
+		expect(first?.tool_choice).toBeUndefined();
+		expect({ tools: retry?.tools, toolChoice: retry?.tool_choice }).toEqual({
+			tools: first?.tools,
+			toolChoice: { type: "none" },
+		});
+		expect(document).toBe("## Goal\nGo on without tools");
+	});
+
 	test("generateHandoffFromContext surfaces unrelated provider 400 without retrying", async () => {
 		const completeSimpleSpy = vi
 			.spyOn(ai, "completeSimple")
