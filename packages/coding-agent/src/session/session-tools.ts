@@ -888,34 +888,39 @@ function toolDefinitionsOfEntry(entry: SessionEntry): readonly Tool[] | undefine
 
 /** The newest record of one kind a branch view holds, and how much of the view was scanned for it. */
 interface NewestRecordScan {
-	branch: readonly SessionEntry[];
 	scanned: number;
 	value: string | undefined;
 }
 
 /**
- * Folds `branch` into `scan` for the newest value `read` finds (`null`: the entry is no such record). The session
+ * Folds `branch` into `scans` for the newest value `read` finds (`null`: the entry is no such record). The session
  * manager's memoized view only grows in place, so a later read of the same array scans just the appended entries;
- * another array is scanned back from its end. Returns the scan to keep.
+ * another array is scanned back from its end, and keying by `WeakMap` lets replaced branch views be collected.
  */
 function scanNewestRecord(
-	scan: NewestRecordScan | undefined,
+	scans: WeakMap<readonly SessionEntry[], NewestRecordScan>,
 	branch: readonly SessionEntry[],
 	read: (entry: SessionEntry) => string | undefined | null,
-): NewestRecordScan {
-	if (scan?.branch === branch) {
-		for (let index = scan.scanned; index < branch.length; index++) {
+): string | undefined {
+	const existing = scans.get(branch);
+	if (existing) {
+		for (let index = existing.scanned; index < branch.length; index++) {
 			const value = read(branch[index]);
-			if (value !== null) scan.value = value;
+			if (value !== null) existing.value = value;
 		}
-		scan.scanned = branch.length;
-		return scan;
+		existing.scanned = branch.length;
+		return existing.value;
 	}
+	let value: string | undefined;
 	for (let index = branch.length - 1; index >= 0; index--) {
-		const value = read(branch[index]);
-		if (value !== null) return { branch, scanned: branch.length, value };
+		const candidate = read(branch[index]);
+		if (candidate !== null) {
+			value = candidate;
+			break;
+		}
 	}
-	return { branch, scanned: branch.length, value: undefined };
+	scans.set(branch, { scanned: branch.length, value });
+	return value;
 }
 
 /**
@@ -1751,9 +1756,9 @@ export class SessionTools {
 	/** Digests of the call each primary reply (with output, or stopped after dispatch) was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
-	#recordedDigestScan: NewestRecordScan | undefined;
+	#recordedDigestScans = new WeakMap<readonly SessionEntry[], NewestRecordScan>();
 	/** Newest {@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
-	#recordedToolsDigestScan: NewestRecordScan | undefined;
+	#recordedToolsDigestScans = new WeakMap<readonly SessionEntry[], NewestRecordScan>();
 	/** {@link currentPromptDigest} for the base prompt array it hashed. */
 	#currentPromptDigest: { base: readonly string[]; digest: string } | undefined;
 	/** {@link SessionToolsOptions.operatorPromptDigest}. */
@@ -1817,17 +1822,16 @@ export class SessionTools {
 	 * ({@link #prepareBaseSystemPrompt}).
 	 */
 	#baseStandIn: BaseStandIn | undefined;
-	/** Newest prompt a branch view stores for each digest, and how much of it was scanned (as {@link #recordedDigestScan}). */
-	#storedPromptScan:
-		| { branch: readonly SessionEntry[]; scanned: number; prompts: Map<string, StoredSystemPrompt> }
-		| undefined;
+	/** Newest prompt a branch view stores for each digest, and how much of it was scanned (as {@link #recordedDigestScans}). */
+	#storedPromptScans = new WeakMap<
+		readonly SessionEntry[],
+		{ scanned: number; prompts: Map<string, StoredSystemPrompt> }
+	>();
 	/**
 	 * Newest definition a branch view stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}), and how much of
-	 * it was scanned (as {@link #storedPromptScan}).
+	 * it was scanned (as {@link #storedPromptScans}).
 	 */
-	#storedToolDefinitionsScan:
-		| { branch: readonly SessionEntry[]; scanned: number; tools: Map<string, Tool> }
-		| undefined;
+	#storedToolDefinitionsScans = new WeakMap<readonly SessionEntry[], { scanned: number; tools: Map<string, Tool> }>();
 	/**
 	 * What the session's startup prompt listed: the top-level tools and `xd://` devices it was constructed with. A
 	 * per-turn `before_agent_start` override stands in for that prompt ({@link #promptListing}).
@@ -3681,15 +3685,13 @@ export class SessionTools {
 	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
 	recordedPromptDigest(): string | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
-		this.#recordedDigestScan = scanNewestRecord(this.#recordedDigestScan, branch, promptDigestOfEntry);
-		return this.#recordedDigestScan.value;
+		return scanNewestRecord(this.#recordedDigestScans, branch, promptDigestOfEntry);
 	}
 
 	/** Digest of the tool definitions the current branch's newest reply with provider output was produced under. */
 	recordedToolsDigest(): string | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
-		this.#recordedToolsDigestScan = scanNewestRecord(this.#recordedToolsDigestScan, branch, toolsDigestOfEntry);
-		return this.#recordedToolsDigestScan.value;
+		return scanNewestRecord(this.#recordedToolsDigestScans, branch, toolsDigestOfEntry);
 	}
 
 	/** Digest of the agent's current base prompt, comparable with the digests recorded on the branch. */
@@ -3903,10 +3905,10 @@ export class SessionTools {
 	/** The newest definition the current branch stores for each tool name ({@link TOOL_DEFINITIONS_CUSTOM_TYPE}). */
 	#storedToolDefinitions(): ReadonlyMap<string, Tool> {
 		const branch = this.#host.sessionManager.getBranchView();
-		let scan = this.#storedToolDefinitionsScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, tools: new Map() };
-			this.#storedToolDefinitionsScan = scan;
+		let scan = this.#storedToolDefinitionsScans.get(branch);
+		if (!scan) {
+			scan = { scanned: 0, tools: new Map() };
+			this.#storedToolDefinitionsScans.set(branch, scan);
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
 			for (const tool of toolDefinitionsOfEntry(branch[scan.scanned]) ?? []) scan.tools.set(tool.name, tool);
@@ -3965,10 +3967,10 @@ export class SessionTools {
 	/** The newest prompt the current branch stores for `digest`. */
 	#storedPrompt(digest: string): StoredSystemPrompt | undefined {
 		const branch = this.#host.sessionManager.getBranchView();
-		let scan = this.#storedPromptScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, prompts: new Map() };
-			this.#storedPromptScan = scan;
+		let scan = this.#storedPromptScans.get(branch);
+		if (!scan) {
+			scan = { scanned: 0, prompts: new Map() };
+			this.#storedPromptScans.set(branch, scan);
 		}
 		for (; scan.scanned < branch.length; scan.scanned++) {
 			const stored = storedPromptOfEntry(branch[scan.scanned]);
@@ -4629,10 +4631,10 @@ export class SessionTools {
 	/** Drops retained transcript references when the session is disposed. */
 	releaseRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
-		this.#recordedDigestScan = undefined;
-		this.#recordedToolsDigestScan = undefined;
-		this.#storedPromptScan = undefined;
-		this.#storedToolDefinitionsScan = undefined;
+		this.#recordedDigestScans = new WeakMap();
+		this.#recordedToolsDigestScans = new WeakMap();
+		this.#storedPromptScans = new WeakMap();
+		this.#storedToolDefinitionsScans = new WeakMap();
 		this.appendOnlyPrompt.clear();
 	}
 
