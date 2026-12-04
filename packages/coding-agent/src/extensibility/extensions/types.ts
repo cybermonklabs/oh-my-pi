@@ -584,7 +584,7 @@ export interface CompactOptions {
 export interface ExtensionModelQuery {
 	/** Authenticated models available this session (the same set `--model` selection sees). */
 	list(): Model[];
-	/** The current session model, if one is set. */
+	/** The route serving the session now (it can differ from the requested model while that model cools). */
 	current(): Model | undefined;
 	/**
 	 * Resolve a model string (`provider/id`, bare id) or role alias (`@slow`, a
@@ -599,6 +599,33 @@ export interface ExtensionModelQuery {
 	 * identity. Compare it; do not persist it (the vocabulary tracks new releases).
 	 */
 	family(model: Model): string;
+	/**
+	 * Records a failure of `model` that Oh My Pi did not classify itself (for example a content filter
+	 * that ended a reply after it sent text), and makes no switch: the model's route (its
+	 * `provider/id` with its `@upstream`) cools until `options.untilMs`, else for the backoff
+	 * `options.reason` reads as (5 minutes when it names no known limit), and a longer cooldown the
+	 * route already has stands. The session's next run chooses its route by the one rule: the next
+	 * model of its chain that is not cooling, and its own model again once that cooldown ends. The
+	 * record is the session's (shared with its subagents and written to its transcript), so an
+	 * extension keeps no clock of its own. Returns the cooldown's end (epoch ms).
+	 */
+	recordFailure(model: Model, options: ExtensionModelFailure): number;
+	/**
+	 * When the cooldown of `model` ends (epoch ms), or undefined while none runs: the cooldown its
+	 * route has, and for an OpenAI model (or one whose family the catalog cannot tell) the session
+	 * tree's `cyber_policy` hold, whichever ends later. No run sends a request to `model` before then.
+	 * A walk-only cooldown (a usage limit of a model that has no other candidate) is not one: a session
+	 * that asks for the model still sends to it.
+	 */
+	cooldownUntil(model: Model): number | undefined;
+}
+
+/** What {@link ExtensionModelQuery.recordFailure} records beyond the model that failed. */
+export interface ExtensionModelFailure {
+	/** Why the model failed: its error text, or the extension's own classification of the reply. */
+	reason: string;
+	/** When the cooldown ends (epoch ms); without it, the backoff `reason` reads as. */
+	untilMs?: number;
 }
 
 /** Runtime host mode exposed to Pi-compatible extensions. */
@@ -2229,6 +2256,16 @@ export interface ExtensionAPI {
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
 	 * harness on their behalf); only such a message ends the session's cyber-policy closure. Unset, the
 	 * message counts as made inside the session. An omp without the option ignores it.
+	 *
+	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
+	 * that turn ends. Rejects when the send fails; for a turn this call started that could go to no model (every
+	 * model cooling past `retry.maxDelayMs`, no model it may use, or the `fail-closed` usage reserve policy refusing
+	 * it before it starts), with a `ModelCooldownError` (`session/model-router`) whose `stop` has `code`, `retryable`,
+	 * `route`, `reason` and, for a cooldown, `retryAtMs`. The message then stays in the
+	 * session for the next turn. A stop that ended another run while this send was prepared is not its result.
+	 * The host reports a failed send too, so a caller that does not await loses nothing. A send made while
+	 * startup or `/reload-plugins` discovery runs (from a `session_start` or `resources_discover` handler) is
+	 * held until those handlers return, so it resolves once accepted; only the host reports how it ends.
 	 */
 	sendMessage<T = unknown>(
 		message: CustomMessagePayload<T>,
@@ -2237,7 +2274,7 @@ export interface ExtensionAPI {
 			deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
 			origin?: InputOrigin;
 		},
-	): void;
+	): Promise<void>;
 
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
@@ -2477,6 +2514,10 @@ export interface ExtensionShortcut {
 
 type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
+/**
+ * A host's {@link ExtensionAPI.sendMessage}: returns the send, which settles as that method says (the TUI, RPC,
+ * print and ACP hosts do). A handler that returns nothing gives the extension a promise that resolves at once.
+ */
 export type SendMessageHandler = <T = unknown>(
 	message: CustomMessagePayload<T>,
 	/**
@@ -2488,7 +2529,7 @@ export type SendMessageHandler = <T = unknown>(
 	 * interrupt suppression folds into context unless `triggerTurn` is set and no user interrupt came after the send).
 	 */
 	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside"; origin?: InputOrigin },
-) => void;
+) => Promise<void> | void;
 
 /** `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
  *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn. */
