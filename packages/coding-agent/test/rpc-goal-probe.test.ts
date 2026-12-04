@@ -1,21 +1,23 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 // Probe only: the order of goal-loop events after a switch_session that stops a continuation turn and then fails to
-// load, and after one turn nobody prompted. The child writes its events to GOAL_RPC_PROBE_FILE; this test adds its own
-// and prints both, each stamped with process.hrtime.bigint() of its own process.
+// load, and after one turn nobody prompted. The child writes its events to GOAL_RPC_PROBE_FILE; this test prints its
+// own as they happen, then every event of both sides sorted by stamp (process.hrtime.bigint() of each process).
 // A real wait on purpose: the probe records whether a continuation turn starts within this bound, which no event signals.
 const BOUND_MS = 3000;
+// Each awaited request gets this long; a request that takes longer is recorded as timed out and the probe goes on.
+const STEP_MS = 8000;
 
 let client: RpcClient | undefined;
 let directory: string | undefined;
 
 afterEach(async () => {
-	await client?.stop();
+	await client?.stop().catch(() => undefined);
 	client = undefined;
 	if (directory) await removeWithRetries(directory);
 	directory = undefined;
@@ -27,7 +29,39 @@ test("probe: goal-loop events after a failed switch_session, then after an unpro
 	const own: string[] = [];
 	let phase = "setup";
 	const note = (event: string, data: Record<string, unknown> = {}) => {
-		own.push(JSON.stringify({ t: process.hrtime.bigint().toString(), side: "test", phase, event, ...data }));
+		const line = JSON.stringify({ t: process.hrtime.bigint().toString(), side: "test", phase, event, ...data });
+		own.push(line);
+		console.log(`PROBE-LIVE ${line}`);
+	};
+	// Races one request against STEP_MS; a timeout is recorded, not thrown, so the trace is always printed.
+	const step = async <T>(label: string, request: Promise<T>): Promise<T | undefined> => {
+		const timer = Promise.withResolvers<"timeout">();
+		const handle = setTimeout(() => timer.resolve("timeout"), STEP_MS);
+		try {
+			const outcome = await Promise.race([
+				request.then(
+					value => ({ value }),
+					(error: unknown) => ({ error }),
+				),
+				timer.promise,
+			]);
+			if (outcome === "timeout") {
+				note(`${label}: no answer within ${STEP_MS} ms`);
+				return undefined;
+			}
+			if ("error" in outcome) {
+				note(`${label}: rejected`, { error: outcome.error instanceof Error ? outcome.error.message : String(outcome.error) });
+				return undefined;
+			}
+			note(`${label}: answered`);
+			return outcome.value;
+		} finally {
+			clearTimeout(handle);
+		}
+	};
+	const continuationMessages = async () => {
+		const messages = await step("get_messages", rpc.getMessages());
+		return messages?.filter(m => m.role === "custom" && m.customType === "goal-continuation").length;
 	};
 	const rpc = new RpcClient({
 		command: [process.execPath, path.join(import.meta.dir, "fixtures", "goal-rpc-agent.ts")],
@@ -44,49 +78,58 @@ test("probe: goal-loop events after a failed switch_session, then after an unpro
 		},
 	});
 	client = rpc;
-	await rpc.start();
-	const continuations = async () =>
-		(await rpc.getMessages()).filter(m => m.role === "custom" && m.customType === "goal-continuation").length;
-	rpc.onEvent(event => {
-		if (event.type === "agent_start" || event.type === "agent_end") note(`rpc frame ${event.type}`);
-	});
-	rpc.onSessionSettled(() => note("rpc frame session_settled"));
-	const started = Promise.withResolvers<void>();
-	const offStarted = rpc.onEvent(event => {
-		if (event.type === "agent_start") started.resolve();
-	});
-	await rpc.goal("create", { objective: "long task" });
-	await withTimeout(started.promise, 10_000, "Continuation turn never started");
-	offStarted();
-	const broken = path.join(directory, "not-a-session.jsonl");
-	await Bun.write(broken, "not a session\n");
+	try {
+		await step("start", rpc.start());
+		rpc.onEvent(event => {
+			if (event.type === "agent_start" || event.type === "agent_end") note(`rpc frame ${event.type}`);
+			if (event.type === "message_start") {
+				const message = event.message;
+				note("rpc frame message_start", {
+					role: message.role,
+					customType: "customType" in message ? message.customType : undefined,
+				});
+			}
+		});
+		rpc.onSessionSettled(() => note("rpc frame session_settled"));
+		rpc.onPromptResult(result => note("rpc frame prompt_result", { id: result.id, status: result.status }));
+		const started = Promise.withResolvers<void>();
+		const offStarted = rpc.onEvent(event => {
+			if (event.type === "agent_start") started.resolve();
+		});
+		await step("goal create", rpc.goal("create", { objective: "long task" }));
+		await step("first continuation turn's agent_start", started.promise);
+		offStarted();
+		const broken = path.join(directory, "not-a-session.jsonl");
+		await Bun.write(broken, "not a session\n");
 
-	phase = "switch";
-	note("test sends switch_session");
-	const failure = await rpc.switchSession({ sessionPath: broken }).then(
-		() => undefined,
-		(error: unknown) => error,
-	);
-	note("test gets the switch_session response", {
-		error: failure instanceof Error ? failure.message : String(failure),
-	});
-	await Bun.sleep(BOUND_MS);
-	note(`test: ${BOUND_MS} ms bound after the response ends`, { continuationMessages: await continuations() });
+		phase = "switch";
+		note("test sends switch_session");
+		await step("switch_session", rpc.switchSession({ sessionPath: broken }));
+		await Bun.sleep(BOUND_MS);
+		note(`test: ${BOUND_MS} ms bound after the switch_session answer ends`, {
+			continuationMessages: await continuationMessages(),
+		});
 
-	phase = "wake";
-	note("test sends /goaltest-wake");
-	await rpc.promptAndWait("/goaltest-wake");
-	note("test gets the /goaltest-wake result");
-	await Bun.sleep(BOUND_MS);
-	note(`test: ${BOUND_MS} ms bound after the wake result ends`, { continuationMessages: await continuations() });
-
-	const child = (await Bun.file(probeFile).text()).split("\n").filter(line => line.length > 0);
-	const events = [...own, ...child].map(line => JSON.parse(line) as { t: string } & Record<string, unknown>);
-	events.sort((a, b) => (BigInt(a.t) < BigInt(b.t) ? -1 : BigInt(a.t) > BigInt(b.t) ? 1 : 0));
-	const t0 = BigInt(events[0].t);
-	for (const { t, ...rest } of events) {
-		const ms = Number(BigInt(t) - t0) / 1e6;
-		console.log(`PROBE t=${t} +${ms.toFixed(3)}ms ${JSON.stringify(rest)}`);
+		phase = "wake";
+		note("test sends /goaltest-wake");
+		await step("/goaltest-wake prompt", rpc.promptAndWait("/goaltest-wake", undefined, STEP_MS));
+		await Bun.sleep(BOUND_MS);
+		note(`test: ${BOUND_MS} ms bound after the wake answer ends`, {
+			continuationMessages: await continuationMessages(),
+		});
+	} finally {
+		const child = await Bun.file(probeFile)
+			.text()
+			.then(
+				text => text.split("\n").filter(line => line.length > 0),
+				() => [] as string[],
+			);
+		const events = [...own, ...child].map(line => JSON.parse(line) as { t: string } & Record<string, unknown>);
+		events.sort((a, b) => (BigInt(a.t) < BigInt(b.t) ? -1 : BigInt(a.t) > BigInt(b.t) ? 1 : 0));
+		const t0 = events.length > 0 ? BigInt(events[0].t) : 0n;
+		console.log(`PROBE ${child.length} child events, ${own.length} test events`);
+		for (const { t, ...rest } of events) {
+			console.log(`PROBE t=${t} +${(Number(BigInt(t) - t0) / 1e6).toFixed(3)}ms ${JSON.stringify(rest)}`);
+		}
 	}
-	expect(child.length).toBeGreaterThan(0);
-}, 30_000);
+}, 60_000);
