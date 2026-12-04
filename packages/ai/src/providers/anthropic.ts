@@ -6421,29 +6421,43 @@ export function convertAnthropicMessages(
 		return next;
 	};
 	if (developerParams.length > 0 && model.compat.supportsMidConversationSystem) {
+		const isSystemCompatible = (content: AnthropicMessageParam["content"]): boolean =>
+			typeof content === "string" ||
+			content.every(
+				block => block.type === "text" || block.type === "tool_addition" || block.type === "tool_removal",
+			);
+		const isEffortOnly = (developer: (typeof developerParams)[number], content: AnthropicMessageParam["content"]) =>
+			developer.payload?.effort !== undefined && Array.isArray(content) && content.length === 0;
+		// The assistant turns in left-out replies' places go in first, while every developer param still has its
+		// provisional `user` role: a hidden message that follows a left-out reply then follows that turn, and the
+		// upgrade below cannot make it the `system` message after the one whose reply was left out.
+		let standIns = 0;
+		for (const developer of developerParams) {
+			developer.index += standIns;
+			if (!developer.replyLeftOut) continue;
+			const idx = developer.index;
+			const nextIndex = skipControls(idx, 1);
+			const content = params[idx].content;
+			if (
+				params[skipControls(idx, -1)]?.role !== "user" ||
+				params[nextIndex]?.role !== "user" ||
+				!isSystemCompatible(content) ||
+				isEffortOnly(developer, content)
+			) {
+				continue;
+			}
+			params.splice(nextIndex, 0, { role: "assistant", content: [{ type: "text", text: UNSENT_REPLY_TEXT }] });
+			standIns++;
+		}
 		for (const developer of developerParams.toReversed()) {
 			const idx = developer.index;
 			const followsUser = params[skipControls(idx, -1)]?.role === "user";
 			const nextIndex = skipControls(idx, 1);
 			const lastOrBeforeAssistant = nextIndex >= params.length || params[nextIndex]?.role === "assistant";
 			const content = params[idx].content;
-			const systemCompatible =
-				typeof content === "string" ||
-				content.every(
-					block => block.type === "text" || block.type === "tool_addition" || block.type === "tool_removal",
-				);
-			const effortOnly = developer.payload?.effort !== undefined && Array.isArray(content) && content.length === 0;
-			const replyStandIn =
-				developer.replyLeftOut &&
-				followsUser &&
-				systemCompatible &&
-				!effortOnly &&
-				params[nextIndex]?.role === "user";
-			if (!((followsUser && (lastOrBeforeAssistant || replyStandIn) && systemCompatible) || effortOnly)) continue;
-			if (replyStandIn) {
-				params.splice(nextIndex, 0, { role: "assistant", content: [{ type: "text", text: UNSENT_REPLY_TEXT }] });
-			}
-
+			const systemCompatible = isSystemCompatible(content);
+			const effortOnly = isEffortOnly(developer, content);
+			if (!((followsUser && lastOrBeforeAssistant && systemCompatible) || effortOnly)) continue;
 			const turnScoped = developer.payload?.clearAt === "next_user_message" && model.compat.supportsTurnScopedSystem;
 			const hasEffort = developer.payload?.effort !== undefined && model.compat.supportsPerMessageEffort;
 			const hasToolChanges = (developer.payload?.toolChanges?.length ?? 0) > 0;
