@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resuming a session after a reply that stopped at its output limit and was retried no longer makes the provider write the cached conversation again: the retry's hidden reminder is now saved with the session
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
