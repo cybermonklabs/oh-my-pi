@@ -1424,7 +1424,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 		},
 	);
 
-	it("H1: only a deliberate input admitted to the queue releases an advisor's held batch", async () => {
+	it("H1: no input admitted to the queue, withdrawn or deliberate, ends the cyber_policy hold or sends the advisor's batch it holds", async () => {
 		const live = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
 		const normalizing = Promise.withResolvers<void>();
@@ -1465,8 +1465,8 @@ describe("AgentSession tagged queue withdrawal", () => {
 		const imageBoundary = spyOn(imageLoading, "normalizeModelContextImages");
 		try {
 			await withTimeout(live.promise, 2_000, "the existing primary run did not start");
+			// R3: the hold cools OpenAI's routes, so the advisor's route hook stopped its first batch and sent nothing.
 			const held = session.getAdvisorStatusOverview().advisors[0]?.backlog;
-			expect(held).toBeGreaterThan(0);
 			imageBoundary.mockImplementationOnce(async (images, options) => {
 				const result = await normalizeImages(images, options);
 				normalizing.resolve();
@@ -1488,12 +1488,16 @@ describe("AgentSession tagged queue withdrawal", () => {
 			expect(await sendSessionUserInput(session, OTHER, { tag: OTHER_TAG, origin: "outside" })).toEqual({
 				handled: "prompt",
 			});
-			expect(session.cyberPolicyClosure.active).toBe(false);
-			await withTimeout(advisorStarted.promise, 2_000, "deliberate input did not release the advisor's batch");
-			expect(JSON.stringify(advisor.calls[0]?.context.messages)).toContain("first reply held for review");
+			// No input ends a cooldown (R3): the deliberate input leaves the hold, and the advisor's batch, as they were.
+			expect(session.cyberPolicyClosure.active).toBe(true);
+			expect(session.getAdvisorStatusOverview().advisors[0]?.backlog).toBe(held);
+			expect(advisor.calls).toHaveLength(0);
 			finish.resolve();
 			await running;
 			await session.waitForIdle();
+			// The run's later turns end while the hold still cools the advisor's route: it sends nothing.
+			expect(session.cyberPolicyClosure.active).toBe(true);
+			expect(advisor.calls).toHaveLength(0);
 			expect(persistedTranscript(manager).map(item => item.tag)).toContain(OTHER_TAG);
 			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
 			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(TARGET);
