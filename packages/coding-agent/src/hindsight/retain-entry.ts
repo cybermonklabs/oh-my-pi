@@ -387,6 +387,59 @@ function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
 }
 
 /**
+ * Each window of `scope` that a marker of `scope` says the bank refused, as the indexes in
+ * `entries` of its first entry and of the last entry the marker names. A `last-turn` window starts
+ * at its pending record's first entry, an append window after the position its claim was made at.
+ * A refused marker with neither (a fork's copy holds no pending record) covers the entries after
+ * the position before it.
+ */
+function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{ first: number; last: number }> {
+	const ranges: Array<{ first: number; last: number }> = [];
+	// Each entry's index, for the entries before the current one.
+	const seen = new Map<string, number>();
+	// The index of the entry the newest marker of `scope` names; -1 for none or a start marker.
+	let position = -1;
+	// The `last-turn` pending records of `scope` since its newest marker.
+	const records: HindsightRetainPendingEntryData[] = [];
+	// The position each append claim of `scope` was made at, by its operation id.
+	const claimedAt = new Map<string, number>();
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		const named = markerPosition(entry, scope);
+		if (named !== undefined) {
+			const last = seen.get(named);
+			if (last !== undefined && refusedPosition(entry, scope) !== undefined) {
+				let first: number | undefined;
+				const marker = markerOf(entry, scope);
+				if (marker) {
+					const record = records.findLast(
+						data =>
+							codesMatch(data.lastEntryCodes, named) &&
+							(marker.documentTime === undefined || data.documentTime === marker.documentTime),
+					);
+					first = record && seen.get(fromCodes(record.firstEntryCodes));
+				} else {
+					const appendMarker = appendMarkerOf(entry, scope);
+					const claimed = appendMarker && claimedAt.get(fromCodes(appendMarker.lastOperationCodes));
+					first = claimed === undefined ? undefined : claimed + 1;
+				}
+				ranges.push({ first: Math.min(first ?? position + 1, last), last });
+			}
+			position = named === "" ? -1 : (last ?? position);
+			records.length = 0;
+		} else if (entry.type === "custom" && entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE) {
+			const data = entry.data;
+			if (isHindsightRetainPendingEntryData(data) && codesMatch(data.scopeCodes, scope)) records.push(data);
+		} else {
+			const claim = appendClaimOf(entry, scope);
+			if (claim) claimedAt.set(fromCodes(claim.operationCodes), position);
+		}
+		seen.set(entry.id, index);
+	}
+	return ranges;
+}
+
+/**
  * Writes into a fork's copy, per scope, a marker naming the newest copied message at or before
  * the source's position, and when the copy holds a message of a window the bank refused that its
  * own markers do not cover, a marker that says `refused` naming the newest such message (in place
@@ -413,10 +466,12 @@ export function carryRetainPosition(
 		const done = held.findLast(record => record.index <= furthest);
 		if (done) {
 			const copyPosition = inSource(findRetainedThrough(copyEntries, scope));
-			// The newest copied message at or before the source's refusal floor: the copy needs that
-			// floor when its own markers do not cover the message.
-			const refusedAt = refusedThrough(sourceEntries, scope);
-			const refusedDone = refusedAt === -1 ? undefined : held.findLast(record => record.index <= refusedAt);
+			// The newest copied message of a window the bank refused: the copy needs a refused marker
+			// for it when its own markers do not cover it. A message before every such window needs none.
+			const ranges = refusedRanges(sourceEntries, scope);
+			const refusedDone = held.findLast(record =>
+				ranges.some(range => record.index >= range.first && record.index <= range.last),
+			);
 			const floor =
 				refusedDone &&
 				refusedDone.index > copyPosition &&

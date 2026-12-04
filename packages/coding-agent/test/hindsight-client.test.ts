@@ -105,7 +105,7 @@ describe("HindsightApi request bodies for the append mode and recall references"
 		});
 	});
 
-	it("retain without an operation id, an update mode or entities sends no operation_id, and no update_mode or entities on its item", async () => {
+	it("retain without async, an operation id, an update mode or entities sends no async or operation_id, and no update_mode or entities on its item", async () => {
 		const requests = captureRequestBodies();
 		const client = new HindsightApi({ baseUrl: "http://hindsight.local" });
 
@@ -113,6 +113,7 @@ describe("HindsightApi request bodies for the append mode and recall references"
 
 		const body: unknown = JSON.parse(requests[0]?.body ?? "{}");
 		expect(body).toMatchObject({ items: [{ content: "acme widget notes", document_id: "acme-doc-1" }] });
+		expect(body).not.toHaveProperty("async");
 		expect(body).not.toHaveProperty("operation_id");
 		expect(body).not.toHaveProperty("items.0.update_mode");
 		expect(body).not.toHaveProperty("items.0.entities");

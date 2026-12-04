@@ -1152,6 +1152,8 @@ interface RefusedForkRun {
 	fromCopy: string[][];
 	/** The message texts of every stored document, in one list. */
 	stored: string[];
+	/** The copy's file, after the process on it exited. */
+	copyFile: string;
 }
 
 /**
@@ -1184,7 +1186,17 @@ async function forkAfterRefusal(
 		refusedBeforeFork: sent.slice(0, from).some(texts => texts.includes("question two")),
 		fromCopy: sent.slice(from),
 		stored: bank.documentTexts().flat(),
+		copyFile,
 	};
+}
+
+/** The entry ids that the markers of the session file `file` name when they say the bank refused their window. */
+async function refusedMarkerNames(file: string): Promise<unknown[]> {
+	return jsonLines(await textOf(file)).flatMap(entry => {
+		const data = customData(entry, RETAIN_MARKER);
+		if (typeof data !== "object" || data === null || !("refused" in data) || data.refused !== true) return [];
+		return ["lastEntryId" in data ? data.lastEntryId : undefined];
+	});
 }
 
 /** In a copy: a card's turn, `/memory enqueue`, then a user turn. */
@@ -1855,6 +1867,45 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 		expect(run.refusedBeforeFork).toBe(true);
 		expect(run.fromCopy.filter(texts => texts.includes("question two"))).toEqual([]);
 		expect(run.stored).toEqual(expect.arrayContaining(["reply to card in copy", ...turn("in copy")]));
+	});
+
+	it("a fork before a refused window keeps no refusal: its enqueue still sends its window", async () => {
+		// The copy ends at r1, before the refused [q2, r2]: its enqueue sends its own last turn again.
+		const run = await forkAfterRefusal(
+			"reply to question one",
+			{ retainEveryNTurns: 1, retainOverlapTurns: 0 },
+			copy => copy.enqueue(),
+		);
+
+		expect(run.refusedBeforeFork).toBe(true);
+		expect(await refusedMarkerNames(run.copyFile)).toEqual([]);
+		expect(run.fromCopy).toEqual([turn("one")]);
+	});
+
+	it("a fork before a refused window keeps no refusal: its overlap turns are not cut", async () => {
+		const config = { retainEveryNTurns: 3, retainOverlapTurns: 2 };
+		const dir = tempDir();
+		const bank = new FakeBank();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		bank.refuseStatus = request => (request.transcript.includes("question 9") ? 413 : undefined);
+		const parent = new Process(newSession(dir), bank, config);
+		for (let n = 1; n <= 9; n++) {
+			parent.userTurn(`question ${n}`);
+			await parent.endTurn();
+		}
+		// The parent's windows: [q1..r3] and [q2..r6] answered, [q5..r9] refused. The copy ends at r4, before q5.
+		const copyFile = await branchAt(parent, entryIdOf(parent.sessionManager, "reply to question 4"));
+		const from = bank.requests.length;
+		const copy = new Process(await reopen(dir, copyFile), bank, config);
+		copy.userTurn("question c1");
+		await copy.endTurn();
+		await copy.exit();
+
+		const sent = bank.requests.map(request => messageTexts(request.transcript));
+		expect(sent.slice(0, from).some(texts => texts.includes("question 9"))).toBe(true);
+		expect(await refusedMarkerNames(copyFile)).toEqual([]);
+		// The copy's fifth user turn starts its first retain, led by two overlap turns from before the fork.
+		expect(sent.slice(from)).toEqual([[...turn("3"), ...turn("4"), ...turn("c1")]]);
 	});
 
 	it("a window answered 500 is sent again by the next retain, under its document id", async () => {
