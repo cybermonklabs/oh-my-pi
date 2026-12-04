@@ -3133,12 +3133,16 @@ describe("AgentSession retry fallback", () => {
 			await session.prompt("review after primary cooldown expires");
 			await session.waitForIdle();
 
-			expect(requestedModels).toEqual([
-				primarySelector,
-				fallbackSelector,
-				compatible ? primarySelector : fallbackSelector,
-			]);
-			expect(advisor.state.model.id).toBe(compatible ? primary.id : fallback.id);
+			// The first batch after the requested model's cooldown goes back to it (R3), a foreign one too: it gets a
+			// context it reads, without the native history it cannot replay; a compatible one replays that history.
+			expect(requestedModels).toEqual([primarySelector, fallbackSelector, primarySelector]);
+			expect(advisor.state.model.id).toBe(primary.id);
+			if (!compatible) {
+				const sent = JSON.stringify(advisorMock.calls.at(-1)!.context.messages);
+				expect(sent).not.toContain("native-advisor-transition-state");
+				expect(sent).toContain("review after primary cooldown expires");
+				return;
+			}
 			const wire = JSON.stringify(
 				buildParams(
 					advisor.state.model as Model<"openai-responses">,
