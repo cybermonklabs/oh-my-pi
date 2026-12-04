@@ -1153,3 +1153,185 @@ it("O6: a warm resume after an empty 429 at another effort keeps the controls th
 		},
 	);
 }, 60_000);
+
+/** What Anthropic keys the cached messages on besides the prompt: the tool choice and the thinking settings. */
+function messagesCacheSettings(
+	request: MessagesRequest,
+): Pick<MessagesRequest, "tool_choice" | "thinking" | "output_config"> {
+	return { tool_choice: request.tool_choice, thinking: request.thinking, output_config: request.output_config };
+}
+
+/**
+ * Each request after the first reads all of the one before it from the cache: it continues that request's prompt and
+ * sends its tool choice (none, as the first) and its thinking settings. A failure names the request, the first byte at
+ * which its prompt stops, and the settings it sent.
+ */
+function expectEachContinuesWithSettings(requests: MessagesRequest[]): void {
+	expect(requests[0]?.tool_choice).toBeUndefined();
+	for (const [index, earlier] of requests.slice(0, -1).entries()) {
+		const later = requests[index + 1]!;
+		expect({
+			request: index + 2,
+			continues: continuesCachedPrompt(earlier, later),
+			difference: firstPromptDifference(earlier, later),
+			settings: messagesCacheSettings(later),
+		}).toEqual({
+			request: index + 2,
+			continues: true,
+			difference: undefined,
+			settings: messagesCacheSettings(earlier),
+		});
+	}
+}
+
+/**
+ * Runs a session on the gateway's `modelId`, with `models.yml` and `thinkingLevel` given, through `run`; the gateway
+ * answers with `reply` of each request's number.
+ */
+async function withForcedChoiceSession(
+	modelId: string,
+	modelsYml: string,
+	thinkingLevel: ThinkingLevel,
+	reply: (turn: number, session: AgentSession | undefined) => Response,
+	run: (session: AgentSession, model: Model) => Promise<void>,
+): Promise<MessagesRequest[]> {
+	using dir = TempDir.createSync("@pi-prefix-causes-forced-choice-");
+	await Bun.write(dir.join("models.yml"), modelsYml);
+	let session: AgentSession | undefined;
+	const { requests, restore } = mockGatewayFetch(turn => reply(turn, session));
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", modelId);
+		if (!model) throw new Error(`Expected the gateway's ${modelId}`);
+		({ session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			model,
+			thinkingLevel,
+			toolNames: ["read", "write"],
+			contextFiles: [],
+			skills: [],
+		}));
+		try {
+			await run(session, model);
+		} finally {
+			await session.dispose();
+		}
+		return requests;
+	} finally {
+		restore();
+		authStorage.close();
+	}
+}
+
+// The user forces `read` for the next turn, as `/force:read` does, on claude-opus-5-5, which takes no forced choice: the
+// forced request must send no `tool_choice`, as the requests before it, not an `auto` of its own.
+it("O7: a forced tool choice on a model that does not take it sends no tool_choice", async () => {
+	const requests = await withForcedChoiceSession(
+		"claude-opus-5-5",
+		gatewayModelsYml(),
+		ThinkingLevel.High,
+		turn => answer(turn, { cacheWriteTokens: 100 }),
+		async (session, model) => {
+			// Precondition: the model takes no forced tool choice.
+			expect(model.compat).toMatchObject({ supportsForcedToolChoice: false });
+			await session.prompt("task");
+			session.setForcedToolChoice("read");
+			await session.prompt("read the README");
+		},
+	);
+
+	expect(requests).toHaveLength(2);
+	expectEachContinuesWithSettings(requests);
+}, 60_000);
+
+// A staged preview asks the model to resolve it with `write`; the model calls `read` instead, so the agent loop asks for
+// `write` on the next turn. On claude-opus-5, which takes a forced choice only with thinking off, that request carries
+// the conversation the thinking requests before it cached: it must ask for `write` in its messages and keep the
+// thinking settings, and so must the request after it.
+it("O7: a required tool reminder keeps the thinking settings", async () => {
+	const requests = await withForcedChoiceSession(
+		FALLBACK,
+		gatewayModelsWithFallbackYml(),
+		ThinkingLevel.High,
+		(turn, session) => {
+			if (turn === 1) return toolCallAnswer(turn, "read", { path: "README.md" }, { cacheWriteTokens: 100 });
+			// The preview is resolved meanwhile, so the request after this one has no tool to ask for.
+			if (turn === 2) session?.toolChoiceQueue.clearPendingInvokers();
+			return answer(turn, { cacheWriteTokens: 100 });
+		},
+		async (session, model) => {
+			// Precondition: the model takes a forced tool choice.
+			expect(model.compat).toMatchObject({ supportsForcedToolChoice: true });
+			session.toolChoiceQueue.registerPendingInvoker("preview-1", "ast_edit", () => "applied");
+			await session.prompt("apply the staged edit");
+		},
+	);
+
+	expect(requests).toHaveLength(3);
+	// Precondition: the requests think.
+	expect(requests[0]).toHaveProperty("output_config.effort", "high");
+	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain("call the `write` tool");
+	expectEachContinuesWithSettings(requests);
+}, 60_000);
+
+/** The gateway's replies: a call of `read` to requests 2 to `lastRead`, a text answer to every other one. */
+function readsUpTo(lastRead: number): (turn: number) => Response {
+	const usage = { cacheWriteTokens: 100 };
+	return turn =>
+		turn >= 2 && turn <= lastRead ? toolCallAnswer(turn, "read", { path: "README.md" }, usage) : answer(turn, usage);
+}
+
+/** The hidden reminder's own words: the request asks for no tool call in its messages. */
+const NO_TOOL_REMINDER = "Tools disabled for this reply";
+
+// `/force:read` forces `read` for one turn and takes no tool call in the turn after it, which went out with
+// `tool_choice: none`. That turn holds the forced turn's reply: it must send no `tool_choice`, as the requests before
+// it, ask for no tool call in its messages instead, and run no tool call its reply makes anyway, so the run ends there.
+it("O7: the turn after a forced turn sends no tool_choice", async () => {
+	let last: unknown;
+	const requests = await withForcedChoiceSession(
+		"claude-opus-5-5",
+		gatewayModelsYml(),
+		ThinkingLevel.High,
+		readsUpTo(3),
+		async session => {
+			await session.prompt("task");
+			session.setForcedToolChoice("read");
+			await session.prompt("read the README");
+			last = session.messages.at(-1);
+		},
+	);
+
+	expectEachContinuesWithSettings(requests);
+	expect(textOf(requests[2]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	// The forced turn's `read` ran; the next turn's did not, and no request followed it.
+	expect(requests).toHaveLength(3);
+	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
+// A prompt that takes no tool call (`toolChoice: "none"`), as a subagent's wrap-up after its request budget is spent
+// sends it, holds the earlier replies of the session: the same rule holds for it.
+it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
+	let last: unknown;
+	const requests = await withForcedChoiceSession(
+		"claude-opus-5-5",
+		gatewayModelsYml(),
+		ThinkingLevel.High,
+		readsUpTo(2),
+		async session => {
+			await session.prompt("task");
+			await session.prompt("wrap up", { toolChoice: "none" });
+			last = session.messages.at(-1);
+		},
+	);
+
+	expectEachContinuesWithSettings(requests);
+	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	expect(requests).toHaveLength(2);
+	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);

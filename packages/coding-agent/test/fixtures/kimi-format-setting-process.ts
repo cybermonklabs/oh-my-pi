@@ -2,8 +2,8 @@
  * One omp process of `agent-session-kimi-format-setting-wire.test.ts`: a session on Kimi Code's K3 whose API format
  * `providers.kimiApiFormat` overrides the one the model's catalog row resolves. The test imports
  * {@link runKimiSession} under default settings and runs this file as `bun <this file> <input JSON>` with
- * `PI_NO_STRICT` set, which the providers read once, when they load. A session sends a prompt, then one with a forced
- * tool choice, against a stand-in of Kimi Code's endpoints.
+ * `PI_NO_STRICT` set, which the providers read once, when they load. A session sends a prompt with a forced tool choice,
+ * then one without, against a stand-in of Kimi Code's endpoints.
  */
 import { vi } from "bun:test";
 import * as path from "node:path";
@@ -63,7 +63,9 @@ export async function runKimiSession(input: KimiProcessInput): Promise<KimiProce
 	// Kimi Code's catalog rows are chat completions rows whose compat names the API format a request goes out in.
 	const k3 = getBundledModel<"openai-completions">("kimi-code", "k3");
 	// K3 in the catalog's format, behind a chat completions host that takes no forced tool choice: a request sends a
-	// forced choice as given on Anthropic's API and as `auto` on chat completions.
+	// forced choice as given on Anthropic's API and as `auto` on chat completions. The forced prompt comes first: K3
+	// thinks, and Anthropic's API takes a forced choice from a request that thinks only before the conversation holds
+	// a reply.
 	const model: Model<"openai-completions"> = {
 		...k3,
 		compat: { ...k3.compat, kimiApiFormat: input.catalog, supportsForcedToolChoice: false },
@@ -100,15 +102,15 @@ export async function runKimiSession(input: KimiProcessInput): Promise<KimiProce
 			skills: [],
 		});
 		try {
-			await session.prompt("first");
-			await session.prompt("second", { toolChoice: { type: "tool", name: "read" } });
-			const [first, forced] = requests;
-			if (!first || !forced) throw new Error("Expected a request for each prompt");
+			await session.prompt("first", { toolChoice: { type: "tool", name: "read" } });
+			await session.prompt("second");
+			const [forced] = requests;
+			if (!forced || requests.length !== 2) throw new Error("Expected a request for each prompt");
 			return {
 				formats,
-				tools: first.tools,
+				tools: forced.tools,
 				forcedToolChoice: forced.tool_choice,
-				armedForced: warmerStarts.mock.results.at(-1)?.value !== undefined,
+				armedForced: warmerStarts.mock.results[0]?.value !== undefined,
 				fingerprint: session.agent.declaredToolsFingerprint(session.model),
 			};
 		} finally {

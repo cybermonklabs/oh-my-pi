@@ -38,6 +38,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { bedrockSendsForcedToolChoice } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { anthropicSendsForcedToolChoice } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { openAICompletionsSendsNonDefaultToolChoice } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { mapOpenAIResponsesToolChoiceForTools } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { isOpenAIToolsModel, openAIToolsApi } from "@oh-my-pi/pi-ai/providers/openai-tool-strict";
@@ -241,11 +242,13 @@ function isApiModel<TApi extends Api>(model: Model<Api>, api: TApi): model is Mo
  * wrapper transport's inner model, as Factory Droid's route sends it) and on the API it goes out on (an `openrouter`
  * model's on Responses, or on chat completions, as {@link openAIToolsApi} routes it). Bedrock sends `auto` for a model
  * that takes no forced tool use and for a prefix-bound line thinking on the request
- * ({@link bedrockSendsForcedToolChoice}); chat completions and Responses send no `tool_choice` to a host that takes
- * none, and `auto` for a forced choice a host does not take, chat completions under the compat it resolves for the
- * request, the `whenThinking` view with thinking on ({@link openAICompletionsSendsNonDefaultToolChoice},
- * {@link mapOpenAIResponsesToolChoiceForTools}); elsewhere a forced choice goes out as `auto` where the compat says
- * `supportsForcedToolChoice` is off. A forced choice Anthropic sends also drops thinking.
+ * ({@link bedrockSendsForcedToolChoice}); Anthropic sends no `tool_choice` for a model that takes no forced tool use
+ * and for a request thinking while it carries an earlier reply ({@link anthropicSendsForcedToolChoice}); chat
+ * completions and Responses send no `tool_choice` to a host that takes none, and `auto` for a forced choice a host
+ * does not take, chat completions under the compat it resolves for the request, the `whenThinking` view with thinking
+ * on ({@link openAICompletionsSendsNonDefaultToolChoice}, {@link mapOpenAIResponsesToolChoiceForTools}); elsewhere a
+ * forced choice goes out as `auto` where the compat says `supportsForcedToolChoice` is off. A forced choice Anthropic
+ * sends also drops thinking.
  */
 export function sendsNonDefaultToolChoice(request: Pick<CacheWarmRequest, "model" | "context" | "options">): boolean {
 	const { context, options } = request;
@@ -271,10 +274,11 @@ export function sendsNonDefaultToolChoice(request: Pick<CacheWarmRequest, "model
 		return sent !== undefined && sent !== "auto";
 	}
 	if (!isForcedToolChoice(toolChoice)) return true;
-	if (isApiModel(model, "bedrock-converse-stream")) {
-		// The reasoning the stream hands the provider: none once the request turns it off.
-		const reasoning = options.disableReasoning || options.forceReasoningOff ? undefined : options.reasoning;
-		return bedrockSendsForcedToolChoice(model, reasoning);
+	// The reasoning the stream hands the provider: none once the request turns it off.
+	const reasoning = options.disableReasoning || options.forceReasoningOff ? undefined : options.reasoning;
+	if (isApiModel(model, "bedrock-converse-stream")) return bedrockSendsForcedToolChoice(model, reasoning);
+	if (isApiModel(model, "anthropic-messages")) {
+		return anthropicSendsForcedToolChoice(model, context.messages, reasoning !== undefined);
 	}
 	const { compat } = model;
 	return !(compat !== undefined && "supportsForcedToolChoice" in compat && !compat.supportsForcedToolChoice);
