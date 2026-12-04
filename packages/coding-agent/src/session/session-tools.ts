@@ -2333,6 +2333,7 @@ export class SessionTools {
 	 * switch, tree navigation, context reset): a prompt another conversation's run sent is not the prompt of this one.
 	 */
 	clearSentPrompt(): void {
+		this.#capturedCall = undefined;
 		this.#sentPrompt = undefined;
 	}
 	clearTurnSystemPromptOverride(): void {
@@ -3909,8 +3910,6 @@ export class SessionTools {
 		const hasOutput = reply.content.some(block => block.type !== "text" || block.text.length > 0);
 		if (hasOutput || (call.dispatched && reply.stopReason !== "error")) {
 			this.#replyCalls.set(reply, call.digests);
-			// Direct unit-test sessions without the SDK transport dispatch hook still settle `#sentPrompt` on output.
-			if (hasOutput && !call.dispatched) this.#sentPrompt = { prompt: call.prompt, base: call.base };
 		}
 	}
 

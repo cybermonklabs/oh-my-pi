@@ -8,9 +8,12 @@
 import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
+import { scheduler } from "node:timers/promises";
 import { type AgentToolCall, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Message, Model, ModelUsageHealth, ToolCall } from "@oh-my-pi/pi-ai";
+import { clearGitLabDuoDirectAccessCache, getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -1448,6 +1451,204 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		);
 
 		// Preconditions: the second run prepared its prompt, and only the first run's request and the side turn went out.
+		expect(runs).toBe(2);
+		expect(requests).toHaveLength(2);
+		const [prompted, sideRequest] = requests;
+		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
+	}, 60_000);
+
+	// The same when the second run gets as far as its provider request: the user stops it (`session.abort()`) while an
+	// extension's `before_provider_request` hook holds the payload, so the request never reaches fetch. The `/btw` side
+	// turn must send the prompt the first run sent, not the one the second run prepared.
+	it("N11: a /btw side turn after a run stopped in its payload hook sends the prompt the run before it sent", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-stopped-in-payload-hook-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const otherGuide = "Run the focused test file after each change.";
+		let runs = 0;
+		const held = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const holdsPayload: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				runs++;
+				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
+			});
+			pi.on("before_provider_request", async () => {
+				if (runs !== 2) return undefined;
+				held.resolve();
+				await released.promise;
+				return undefined;
+			});
+		};
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				const run = session.prompt("next task");
+				await held.promise;
+				// The user's stop: it aborts the run at once, then waits for the run, so the hook is let go after it.
+				const stopped = session.abort();
+				released.resolve();
+				await stopped;
+				await run;
+				await runBtwTurn(session, {
+					question: "Which guide was actually sent?",
+					conversationKey: "btw:stopped-in-payload-hook",
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+			},
+			{ extensions: [holdsPayload], replaceExtensions: true },
+		);
+
+		// Preconditions: the second run reached its payload hook, and its request never reached the endpoint.
+		expect(runs).toBe(2);
+		expect(requests).toHaveLength(2);
+		const [prompted, sideRequest] = requests;
+		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
+	}, 60_000);
+
+	// A setup POST (GitLab Duo's `/direct_access` token exchange) that fails on run B after run A sent override A must
+	// never report an inference dispatch or overwrite the kept prompt: the next side request still sends override A.
+	it("N11: a /btw side turn after a failing setup POST sends the prompt the run before it sent", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-failing-setup-post-");
+		const otherGuide = "Run the focused test file after each change.";
+		clearGitLabDuoDirectAccessCache();
+		const duoModel = getGitLabDuoModels().find(candidate => candidate.api === "anthropic-messages");
+		if (!duoModel) throw new Error("Expected a GitLab Duo Anthropic model");
+
+		let runs = 0;
+		let directAccessCalls = 0;
+		const inferenceRequests: MessagesRequest[] = [];
+		const originalFetch = globalThis.fetch;
+		const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url.includes("/api/v4/ai/third_party_agents/direct_access")) {
+				directAccessCalls++;
+				if (directAccessCalls === 2) {
+					return new Response("direct_access denied", { status: 403 });
+				}
+				return Response.json({
+					token: `duo-token-${directAccessCalls}`,
+					headers: { "X-Gitlab-Instance-Id": "test-instance" },
+				});
+			}
+			const bodyText = requestBodyText(init);
+			inferenceRequests.push(JSON.parse(bodyText ?? "{}") as MessagesRequest);
+			return answer(inferenceRequests.length, { cacheWriteTokens: 100 });
+		};
+		globalThis.fetch = Object.assign(fakeFetch, { preconnect: originalFetch.preconnect }) as typeof fetch;
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("gitlab-duo", "glpat-test-token");
+		try {
+			const modelRegistry = new ModelRegistry(authStorage);
+			const switchesGuide: ExtensionFactory = pi => {
+				pi.on("before_agent_start", event => {
+					runs++;
+					return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
+				});
+			};
+			const { session } = await createAgentSession({
+				...gatewaySessionOptions(dir),
+				sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({
+					"providers.cacheRetention": "long",
+					"retry.enabled": false,
+					"retry.usageAwareFallback": false,
+				}),
+				model: duoModel,
+				toolNames: ["read"],
+				contextFiles: [],
+				skills: [],
+				extensions: [switchesGuide],
+			});
+			try {
+				await session.prompt("first task");
+				clearGitLabDuoDirectAccessCache();
+				await session.prompt("second task whose setup POST fails");
+				clearGitLabDuoDirectAccessCache();
+				await runBtwTurn(session, {
+					question: "Which guide was actually sent?",
+					conversationKey: "btw:failing-setup-post",
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+			} finally {
+				await session.dispose();
+			}
+
+			// Preconditions: run B failed at `/direct_access` and never sent an inference request.
+			expect(runs).toBe(2);
+			expect(directAccessCalls).toBe(3);
+			expect(inferenceRequests).toHaveLength(2);
+			const [prompted, sideRequest] = inferenceRequests;
+			const normalizeCch = (system: MessagesRequest["system"]) =>
+				withoutCacheControl(system).replace(/cch=[0-9a-f]+;/, "cch=<hash>;");
+			expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+			expect(withoutCacheControl(sideRequest?.system)).not.toContain(otherGuide);
+			expect(normalizeCch(sideRequest?.system)).toBe(normalizeCch(prompted?.system));
+		} finally {
+			globalThis.fetch = originalFetch;
+			clearGitLabDuoDirectAccessCache();
+			authStorage.close();
+		}
+	}, 60_000);
+
+	// With `PI_REQ_DEBUG=1`, a failing request-log write aborts the attempt before dispatch reporting and before the
+	// underlying fetch is called: the prepared override B is never kept, and the next `/btw` still sends override A.
+	it("N11: a /btw side turn after a failed PI_REQ_DEBUG request-log write sends the prompt the run before it sent", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-debug-log-fail-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const otherGuide = "Run the focused test file after each change.";
+		let runs = 0;
+		const switchesGuide: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				runs++;
+				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
+			});
+		};
+		const previousDebug = Bun.env.PI_REQ_DEBUG;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				const originalOpen = fsPromises.open.bind(fsPromises);
+				const openSpy = vi.spyOn(fsPromises, "open").mockImplementation((pathArg, ...rest) => {
+					if (typeof pathArg === "string" && pathArg.startsWith("rr-session-")) {
+						return Promise.reject(Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }));
+					}
+					return originalOpen(pathArg, ...rest);
+				});
+				const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+				Bun.env.PI_REQ_DEBUG = "1";
+				try {
+					await session.prompt("next task whose debug log fails");
+				} finally {
+					waitSpy.mockRestore();
+					openSpy.mockRestore();
+					if (previousDebug === undefined) delete Bun.env.PI_REQ_DEBUG;
+					else Bun.env.PI_REQ_DEBUG = previousDebug;
+				}
+				await runBtwTurn(session, {
+					question: "Which guide was actually sent?",
+					conversationKey: "btw:debug-log-fail",
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+			},
+			{
+				extensions: [switchesGuide],
+				replaceExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		// Preconditions: run B failed before calling fetch; only run A and `/btw` reached the endpoint.
 		expect(runs).toBe(2);
 		expect(requests).toHaveLength(2);
 		const [prompted, sideRequest] = requests;

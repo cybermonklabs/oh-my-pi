@@ -24,6 +24,7 @@ import {
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { mapToOpenAIResponsesToolChoice } from "../utils/tool-choice";
+import { withInferenceDispatchReport } from "../utils/transport-fetch";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import {
 	applyOpenAIReasoningEffortFallback,
@@ -178,7 +179,7 @@ const streamAzureOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: params,
 						signal: guardedRequestSignal,
-						fetch: options?.fetch,
+						fetch: withInferenceDispatchReport(options?.fetch ?? fetch),
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the guard above covers every attempt and backoff sleep with one
 						// budget, so retries cannot extend the caller's deadline.

@@ -78,7 +78,7 @@ import {
 import { getProxyForUrl } from "../utils/proxy";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
-import { fetchAuthorizedAtWire, type WireAuthorization } from "../utils/transport-fetch";
+import { fetchAuthorizedAtWire, type WireAuthorization, withInferenceDispatchReport } from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { compactGrammarDefinition } from "./grammar";
 import {
@@ -1951,7 +1951,7 @@ async function openCodexSseTransport(
 			options?.codexSseMaxAttempts,
 			event => options?.onSseEvent?.(event, model),
 			wrapFetchForRequestCompression(
-				withCodexAttestationAtWire(options?.fetch ?? fetch, requestContext.accountId),
+				withCodexAttestationAtWire(withInferenceDispatchReport(options?.fetch ?? fetch), requestContext.accountId),
 				model,
 			),
 		);

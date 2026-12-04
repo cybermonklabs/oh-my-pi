@@ -35,12 +35,11 @@ interface TransportFetchStamp {
 	 */
 	unheld?: FetchImpl;
 	/**
-	 * The same transport keeping its dispatch holds and wrappers, but not
-	 * reporting POSTs as model dispatches, built once on demand for held setup
-	 * traffic whose inference request leaves on another transport (e.g. a
-	 * WebSocket frame).
+	 * The same transport with {@link DispatchHold.onDispatch} reporting enabled
+	 * for inference requests, built once on demand by
+	 * {@link withInferenceDispatchReport}.
 	 */
-	unreported?: FetchImpl;
+	reporting?: FetchImpl;
 }
 
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -65,9 +64,10 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * are awaited in order and then probed together in the same synchronous step
  * that calls `fetchImpl` ({@link dispatchWhenOpen}): a request never goes out
  * while a hold that carries a probe reads closed. A hold without one is only
- * awaited. As the POST is handed to `fetchImpl`, in that same step, each hold
- * is told it goes out ({@link DispatchHold.onDispatch}).
- *
+ * awaited. For a request whose adapter opted into inference dispatch reporting
+ * ({@link withInferenceDispatchReport}), in that same step, each hold is told
+ * it goes out ({@link DispatchHold.onDispatch}); requests that do not opt in
+ * (setup, credential, auth, polling, prewarm, keepalive) never report.
  * `wrap` is the caller's `wrapTransport`: a wrapper around the built fetch,
  * for a caller that must *see* each attempt and its response — the only way
  * to answer a provider SDK's own HTTP retry loop, whose budget is a
@@ -154,26 +154,39 @@ export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
 }
 
 /**
- * The same transport with the caller's dispatch holds and wrappers still in
- * force, but without firing {@link DispatchHold.onDispatch} on POST requests.
- * Used for held setup traffic (such as GitLab Duo Workflow's `/direct_access`
- * and workflow-creation POSTs) that must pause under a hold yet carries no
- * conversation: the provider reports model dispatch when the model frame
- * itself goes out.
+ * Marks requests made through `fetchImpl` as inference dispatches so
+ * {@link transportFetch} reports {@link DispatchHold.onDispatch} when the
+ * request reaches the underlying fetch (after every preparation await —
+ * including `PI_REQ_DEBUG` request logging — and the final abort/hold check
+ * inside {@link dispatchWhenOpen}).
+ *
+ * Adapters opt in only on their inference request fetch; setup, auth,
+ * credential, polling, prewarm, keepalive and teardown requests never opt in
+ * and therefore never report a dispatch. Works both directly on a stamped
+ * transport fetch and outside wrapper fetches (such as Vertex, Bedrock Mantle,
+ * GitLab Duo, or Copilot fallbacks) that forward `init` via object spread into
+ * the underlying transport fetch.
  */
-export function withoutDispatchReport(fetchImpl: FetchImpl): FetchImpl {
+export function withInferenceDispatchReport(fetchImpl: FetchImpl): FetchImpl {
 	const stamp = (fetchImpl as TransportFetch)[TRANSPORT_FETCH];
-	if (!stamp) return fetchImpl;
-	if (!stamp.unreported) {
-		const unreported: TransportFetch = (input, init) => {
-			const tagged: TransportRequestInit = { ...init, [SKIP_DISPATCH_REPORT]: true };
-			return fetchImpl(input, tagged);
-		};
-		if (fetchImpl.preconnect) unreported.preconnect = fetchImpl.preconnect;
-		unreported[TRANSPORT_FETCH] = stamp;
-		stamp.unreported = unreported;
+	if (stamp) {
+		if (!stamp.reporting) {
+			const reporting: TransportFetch = (input, init) => {
+				const tagged: TransportRequestInit = { ...init, [REPORT_DISPATCH]: true };
+				return fetchImpl(input, tagged);
+			};
+			if (fetchImpl.preconnect) reporting.preconnect = fetchImpl.preconnect;
+			reporting[TRANSPORT_FETCH] = stamp;
+			stamp.reporting = reporting;
+		}
+		return stamp.reporting;
 	}
-	return stamp.unreported;
+	const reporting: FetchImpl = (input, init) => {
+		const tagged: TransportRequestInit = { ...init, [REPORT_DISPATCH]: true };
+		return fetchImpl(input, tagged);
+	};
+	if (fetchImpl.preconnect) reporting.preconnect = fetchImpl.preconnect;
+	return reporting;
 }
 
 /**
@@ -183,11 +196,11 @@ export function withoutDispatchReport(fetchImpl: FetchImpl): FetchImpl {
 export type WireAuthorization = (init: RequestInit) => Promise<RequestInit>;
 
 const WIRE_AUTHORIZATION = Symbol("omp.wireAuthorization");
-const SKIP_DISPATCH_REPORT = Symbol("omp.skipDispatchReport");
+const REPORT_DISPATCH = Symbol("omp.reportDispatch");
 
 type TransportRequestInit = RequestInit & {
 	[WIRE_AUTHORIZATION]?: WireAuthorization;
-	[SKIP_DISPATCH_REPORT]?: boolean;
+	[REPORT_DISPATCH]?: boolean;
 };
 
 /**
@@ -233,7 +246,7 @@ function buildTransportFetch(
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
-		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
+		const reportDispatchOnSend = (init as TransportRequestInit | undefined)?.[REPORT_DISPATCH] === true;
 		// A pre-response budget bounds the provider's latency, so its clock must
 		// not run while we prepare the request or hold it: a hold a human
 		// releases would otherwise fail the resumed request with `TimeoutError`
@@ -267,12 +280,12 @@ function buildTransportFetch(
 				// hold still gates or an abort cancelled.
 				if (method === "POST") recordDispatchOrigin(model, input);
 				deadline?.resume();
-				// Each hold hears of the request it held going out (`DispatchHold.onDispatch`), and of no request
-				// the step above stopped: nothing between this and the call can still stop it. Told as the
-				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
-				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
-				// after the send, not ours.
-				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
+				// Each hold hears of an opted-in inference request going out (`DispatchHold.onDispatch`), and of no
+				// request the preparation (including `PI_REQ_DEBUG` logging) or step above stopped: nothing between
+				// this and the call can still stop it. Told as the request is handed to the fetch, not once the call
+				// returns: a fetch answers asynchronously, and whatever it runs before it returns (a gateway that
+				// answers in the call) is the provider's time, after the send, not ours.
+				if (reportDispatchOnSend) reportDispatch(holds);
 				return base(input, wireInit);
 			},
 			// Authorized after the last wait, so what goes out was authorized

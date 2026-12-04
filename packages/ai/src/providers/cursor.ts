@@ -235,7 +235,7 @@ import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
 import { createRequestDebugSession, isRequestDebugEnabled, type RequestDebugResponseLog } from "../utils/request-debug";
 import { waitForRetry } from "../utils/retry-wait";
 import { sanitizeSchemaForCursor, toolWireSchema } from "../utils/schema";
-import { transportFetch } from "../utils/transport-fetch";
+import { transportFetch, withInferenceDispatchReport } from "../utils/transport-fetch";
 import { formatConnectEndStreamError, hasRetryableCursorErrorDetail } from "./connect-error-detail";
 import { CONNECT_END_STREAM_FLAG, ConnectFrameDecoder, frameConnectMessage } from "./connect-frame";
 import mcpExternalHandoffMessage from "./cursor-external-tool-handoff.md" with { type: "text" };
@@ -996,7 +996,7 @@ function createHttp1RunTransport(options: CursorHttp1RunTransportOptions): Curso
 
 	const run = async (): Promise<void> => {
 		try {
-			const response = await fetchImpl(new URL(CURSOR_RUN_SSE_PATH, options.baseUrl), {
+			const response = await withInferenceDispatchReport(fetchImpl)(new URL(CURSOR_RUN_SSE_PATH, options.baseUrl), {
 				method: "POST",
 				headers: options.headers,
 				body: frameConnectMessage(toBinary(BidiRequestIdSchema, requestId)),
