@@ -17,6 +17,7 @@ import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-me
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
@@ -3815,6 +3816,7 @@ async function withMaintenanceSession(
 		nativeCompaction?: boolean;
 		toolNames?: string[];
 		extensions?: readonly ExtensionFactory[];
+		rules?: readonly Rule[];
 		sessionFile?: string;
 		secretsYml?: string;
 		beforeReopen?: (sessionFile: string) => Promise<void>;
@@ -3870,6 +3872,7 @@ async function withMaintenanceSession(
 				contextFiles: [],
 				skills: [],
 				extensions: options?.extensions ? [...options.extensions] : undefined,
+				rules: options?.rules ? [...options.rules] : undefined,
 			});
 		if (options?.secretsYml !== undefined) {
 			await fsPromises.mkdir(dir.join(".omp"), { recursive: true });
@@ -5761,6 +5764,433 @@ it("N8: reopen and Retry after a live Retry whose own attempt failed with an unp
 		},
 	);
 }, 60_000);
+
+function messageStart(turn: number) {
+	return {
+		type: "message_start",
+		message: {
+			id: `msg_${turn}`,
+			type: "message",
+			role: "assistant",
+			content: [],
+			model: "claude-opus-5-5",
+			stop_reason: null,
+			stop_sequence: null,
+			usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100 },
+		},
+	};
+}
+
+function eventStream(events: { type: string; [key: string]: unknown }[]): Response {
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/** A reply with a text block and one finished `tool_use` block, left open so that only an abort ends it. */
+function openToolUseStream(turn: number, toolName: string, toolCallId: string, text: string): Response {
+	const events = [
+		messageStart(turn),
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+		{ type: "content_block_stop", index: 0 },
+		{
+			type: "content_block_start",
+			index: 1,
+			content_block: { type: "tool_use", id: toolCallId, name: toolName, input: {} },
+		},
+		{ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{}" } },
+		{ type: "content_block_stop", index: 1 },
+	];
+	const chunk = new TextEncoder().encode(
+		events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+	);
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			controller.enqueue(chunk);
+		},
+	});
+	return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+// T23: a tool batch whose results all failed, then a failed turn with tool calls of its own (aborted, with its
+// synthetic result). A live Retry sees that turn at the tail and asks the model again; a reopened Retry must decide
+// the tool replay from the same order, with the carried turn in place, and not run the failed batch again.
+it("N8: reopen and Retry after a failed tool batch and a failed turn with tool calls chooses what a live Retry chooses", async () => {
+	const capture = async (
+		reopenBeforeRetry: boolean,
+	): Promise<{ messages: MessagesRequest["messages"]; cwd: string; toolRuns: number; markers: number }> => {
+		let retried: MessagesRequest | undefined;
+		let cwd = "";
+		let toolRuns = 0;
+		let markers = 0;
+		const toolStreamed = Promise.withResolvers<void>();
+		const retryOnce = async (session: AgentSession, requests: MessagesRequest[]) => {
+			const unsub = session.subscribe(event => {
+				if (event.type === "tool_execution_start") toolRuns++;
+			});
+			expect(await session.retry()).toBe(true);
+			await session.waitForIdle();
+			unsub();
+			markers = session.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "custom" && entry.customType === "retry-replaced-turn").length;
+			retried = requests.at(-1);
+		};
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"unused",
+			turn => {
+				if (turn === 1) {
+					return streamedAnswer(
+						turn,
+						{ type: "tool_use", id: "toolu_read_1", name: "read", input: {} },
+						[{ type: "input_json_delta", partial_json: JSON.stringify({ path: "missing-file.txt" }) }],
+						"tool_use",
+					);
+				}
+				if (turn === 2) return openToolUseStream(turn, "read", "toolu_failed_2", PARTIAL_ANSWER);
+				return answer(turn, { cacheWriteTokens: 100 });
+			},
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				const unsub = session.subscribe(event => {
+					if (
+						event.type === "message_update" &&
+						event.assistantMessageEvent.type === "toolcall_end" &&
+						event.assistantMessageEvent.toolCall.id === "toolu_failed_2"
+					) {
+						toolStreamed.resolve();
+					}
+				});
+				const prompted = session.prompt("Read the missing file");
+				await toolStreamed.promise;
+				await session.abort();
+				await prompted;
+				unsub();
+				expect(requests).toHaveLength(2);
+				if (!reopenBeforeRetry) await retryOnce(session, requests);
+			},
+			{
+				toolNames: ["read"],
+				...(reopenBeforeRetry ? { resume: retryOnce } : {}),
+			},
+		);
+		if (!retried) throw new Error("Expected a retried request");
+		return { messages: retried.messages, cwd, toolRuns, markers };
+	};
+
+	const live = await capture(false);
+	const resumed = await capture(true);
+	const normalize = (entry: { messages: MessagesRequest["messages"]; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(live.toolRuns).toBe(0);
+	expect(resumed.toolRuns).toBe(live.toolRuns);
+	expect(resumed.markers).toBe(live.markers);
+	expect(normalize(resumed)).toEqual(normalize(live));
+}, 60_000);
+
+// T24: the stream dies after committed text. The turn is kept and a reminder continues it. The reminder is stored with
+// the turn, so a reopen restores the failed turn before it and the model gets the same reminder the live request sent.
+it("N8: keeps the failed turn and the reminder that continued it on reopen after a stream stall", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "retry.enabled": true, "retry.maxRetries": 2, "retry.baseDelayMs": 1 },
+		"Probe result.",
+		turn =>
+			turn === 1
+				? eventStream([
+						messageStart(turn),
+						{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+						{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: PARTIAL_ANSWER } },
+					])
+				: answer(turn, { cacheWriteTokens: 100 }),
+		async (session, requests) => {
+			await session.prompt("Prompt whose stream stalls");
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(textOf(requests[1]!.messages)).toContain(PARTIAL_ANSWER);
+			expect(textOf(requests[1]!.messages)).toContain("The provider connection dropped mid-response");
+			await session.prompt("Next prompt after the stall");
+			expect(requests).toHaveLength(3);
+		},
+		{
+			resume: async (session, requests) => {
+				const before = requests[2]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(4);
+				const after = requests[3]!;
+				expectContinues(before, after);
+				expect(textOf(after.messages)).toContain(PARTIAL_ANSWER);
+				expect(textOf(after.messages)).toContain("The provider connection dropped mid-response");
+			},
+		},
+	);
+}, 60_000);
+
+// T25: with secrets on, the text of a carried failed turn is unmasked while its stored entry is masked. A reopened
+// Retry finds the entry by id, so it writes the retry-replaced-turn entry a live Retry writes.
+it("N8: reopen and Retry of a carried failed reply that holds a masked secret writes the retry-replaced-turn entry", async () => {
+	const SECRET = "plain-secret-token-9876543210";
+	let capturedPlaceholder = "";
+	const markerCount = (session: AgentSession): number =>
+		session.sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom" && entry.customType === "retry-replaced-turn").length;
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "secrets.enabled": true },
+		"Probe result.",
+		turn =>
+			turn === 1
+				? eventStream([
+						messageStart(turn),
+						{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+						{
+							type: "content_block_delta",
+							index: 0,
+							delta: { type: "text_delta", text: `Partial reply echoing ${capturedPlaceholder}` },
+						},
+						{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+					])
+				: answer(turn, { cacheWriteTokens: 100 }),
+		async session => {
+			capturedPlaceholder = session.obfuscator?.obfuscate(SECRET) ?? "";
+			expect(capturedPlaceholder).not.toBe("");
+			await session.prompt(`Use secret ${SECRET} and fail`);
+			expect(markerCount(session)).toBe(0);
+		},
+		{
+			secretsYml: `- type: plain\n  content: ${SECRET}\n`,
+			resume: async (session, requests) => {
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+				expect(requests).toHaveLength(2);
+				expect(markerCount(session)).toBe(1);
+				expect(textOf(requests[1]!.messages)).not.toContain("Partial reply echoing");
+			},
+		},
+	);
+}, 60_000);
+
+// T26: an auto-retry that keeps the failed turn (its unexecuted tool calls are replay-safe) sends the turn and its
+// synthetic results on every later request, so a reopen keeps it inline as well.
+it("N8: keeps a failed turn that an auto-retry kept, with its results, on reopen", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "retry.enabled": true, "retry.maxRetries": 2, "retry.baseDelayMs": 1 },
+		"Probe result.",
+		turn =>
+			turn === 1
+				? eventStream([
+						messageStart(turn),
+						{
+							type: "content_block_start",
+							index: 0,
+							content_block: { type: "tool_use", id: "toolu_kept_1", name: PROBE, input: {} },
+						},
+						{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: "{}" } },
+						{ type: "content_block_stop", index: 0 },
+						{
+							type: "message_delta",
+							delta: { stop_reason: "tool_use", stop_sequence: null },
+							usage: { output_tokens: 3 },
+						},
+						{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+					])
+				: answer(turn, { cacheWriteTokens: 100 }),
+		async (session, requests) => {
+			await session.prompt("Prompt whose tool turn fails");
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(JSON.stringify(requests[1]!.messages)).toContain("toolu_kept_1");
+			await session.prompt("Next prompt after the kept turn");
+			expect(requests).toHaveLength(3);
+			expect(toolResultOf(requests[2]!, "toolu_kept_1")).toBeDefined();
+		},
+		{
+			resume: async (session, requests) => {
+				const before = requests[2]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(4);
+				const after = requests[3]!;
+				expectContinues(before, after);
+				expect(JSON.stringify(after.messages)).toContain("toolu_kept_1");
+				expect(toolResultOf(after, "toolu_kept_1")).toBeDefined();
+			},
+		},
+	);
+}, 60_000);
+
+/** A rule that interrupts a reply as soon as it says FORBIDDEN. */
+const NO_FORBIDDEN_RULE: Rule = {
+	name: "no-forbidden",
+	path: "rules/no-forbidden.md",
+	content: "Do not say FORBIDDEN.",
+	condition: ["FORBIDDEN"],
+	_source: { provider: "test", providerName: "test", path: "rules/no-forbidden.md", level: "project" },
+};
+
+/** The text of the reply {@link NO_FORBIDDEN_RULE} interrupts. */
+const RULE_BREAKING_TEXT = "Partial FORBIDDEN answer";
+
+/** The gateway's `turn`th reply: the first streams {@link RULE_BREAKING_TEXT}, each later one answers. */
+function breaksRuleOnFirstTurn(turn: number): Response {
+	if (turn !== 1) return answer(turn, { cacheWriteTokens: 100 });
+	return eventStream([
+		messageStart(turn),
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: RULE_BREAKING_TEXT } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: " continues" } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } },
+		{ type: "message_stop" },
+	]);
+}
+
+// T27: a rule's interrupt in `keep` mode keeps the interrupted turn and adds an injection the run takes as input. The
+// injection is stored with `startedTurn` at the one point every run input is, so a reopen restores the interrupted turn.
+it("N8: keeps the interrupted turn on reopen after a keep-mode rule interrupt and its injection", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "ttsr.enabled": true, "ttsr.contextMode": "keep", "ttsr.interruptMode": "always" },
+		"Probe result.",
+		breaksRuleOnFirstTurn,
+		async (session, requests) => {
+			await session.prompt("Prompt whose answer breaks a rule");
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(textOf(requests[1]!.messages)).toContain(RULE_BREAKING_TEXT);
+			expect(textOf(requests[1]!.messages)).toContain("violated user-defined rule");
+			await session.prompt("Next prompt after the interrupt");
+			expect(requests).toHaveLength(3);
+		},
+		{
+			rules: [NO_FORBIDDEN_RULE],
+			resume: async (session, requests) => {
+				const before = requests[2]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(4);
+				const after = requests[3]!;
+				expectContinues(before, after);
+				expect(textOf(after.messages)).toContain(RULE_BREAKING_TEXT);
+				expect(textOf(after.messages)).toContain("violated user-defined rule");
+			},
+		},
+	);
+}, 60_000);
+
+// T27d: in `discard` mode, the default, a rule's interrupt drops the interrupted turn before it adds the injection, so
+// no live request after it holds that turn. The injection does not continue the dropped turn, so a reopen drops it too.
+it("N8: drops the interrupted turn on reopen after a discard-mode rule interrupt, as the live session did", async () => {
+	// The injection quotes the matched text; only an assistant turn holds the interrupted reply.
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": false,
+			"ttsr.enabled": true,
+			"ttsr.contextMode": "discard",
+			"ttsr.interruptMode": "always",
+		},
+		"Probe result.",
+		breaksRuleOnFirstTurn,
+		async (session, requests) => {
+			await session.prompt("Prompt whose answer breaks a rule");
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(textOf(requests[1]!.messages.filter(message => message.role === "assistant"))).not.toContain(
+				RULE_BREAKING_TEXT,
+			);
+			expect(textOf(requests[1]!.messages)).toContain("violated user-defined rule");
+			await session.prompt("Next prompt after the interrupt");
+			expect(requests).toHaveLength(3);
+		},
+		{
+			rules: [NO_FORBIDDEN_RULE],
+			resume: async (session, requests) => {
+				const before = requests[2]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(4);
+				const after = requests[3]!;
+				expectContinues(before, after);
+				expect(textOf(after.messages.filter(message => message.role === "assistant"))).not.toContain(
+					RULE_BREAKING_TEXT,
+				);
+				expect(textOf(after.messages)).toContain("violated user-defined rule");
+			},
+		},
+	);
+}, 60_000);
+
+// T28 (guard): a failed turn at the open tail goes through a native compaction, a handoff and /btw the way it does
+// live. A side request converts the history the session holds, so a reopened session sends the same messages.
+it.each(["native compaction", "handoff", "/btw"] as const)(
+	"N8: sends the same messages in %s after an open-tail failed turn as the live session",
+	async side => {
+		const nativeCompaction = side === "native compaction";
+		const capture = async (
+			reopenBeforeSide: boolean,
+		): Promise<{ messages: MessagesRequest["messages"]; cwd: string }> => {
+			let captured: MessagesRequest | undefined;
+			let cwd = "";
+			const act = async (session: AgentSession, requests: MessagesRequest[]) => {
+				switch (side) {
+					case "native compaction":
+						await session.compact(undefined, { suppressContinuation: true });
+						break;
+					case "handoff":
+						await session.handoff();
+						break;
+					case "/btw":
+						await runBtwTurn(session, {
+							question: "What was the last answer?",
+							conversationKey: "btw:open-tail",
+							onTextDelta: () => {},
+							signal: new AbortController().signal,
+						});
+						break;
+				}
+				expect(requests).toHaveLength(2);
+				captured = requests[1];
+			};
+			await withMaintenanceSession(
+				{ "compaction.enabled": false, "compaction.methodOrder": ["remote"], "compaction.keepRecentTokens": 1 },
+				"Probe result.",
+				turn => {
+					if (turn === 1) return failsAfterPartialAnswer(turn);
+					if (nativeCompaction && turn === 2) {
+						return streamedAnswer(
+							turn,
+							{ type: "compaction", content: "Summary", signature: "sig" },
+							[],
+							"compaction",
+						);
+					}
+					if (side === "handoff" && turn === 2) {
+						return streamedAnswer(
+							turn,
+							{ type: "text", text: "" },
+							[{ type: "text_delta", text: "## Goal\nAnswer using the conversation." }],
+							"end_turn",
+						);
+					}
+					return answer(turn, { cacheWriteTokens: 100 });
+				},
+				async (session, requests) => {
+					cwd = session.sessionManager.getCwd();
+					await session.prompt("Prompt whose answer fails");
+					expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
+					if (!reopenBeforeSide) await act(session, requests);
+				},
+				{ nativeCompaction, ...(reopenBeforeSide ? { resume: act } : {}) },
+			);
+			if (!captured) throw new Error("Expected a side request");
+			return { messages: captured.messages, cwd };
+		};
+
+		const live = await capture(false);
+		const resumed = await capture(true);
+		const normalize = (entry: { messages: MessagesRequest["messages"]; cwd: string }) =>
+			JSON.parse(withoutCacheControl(entry.messages).replaceAll(entry.cwd, "<cwd>"));
+		expect(normalize(resumed)).toEqual(normalize(live));
+		if (!nativeCompaction) expect(textOf(live.messages)).toContain(PARTIAL_ANSWER);
+	},
+	60_000,
+);
 
 /** What Anthropic keys the cached messages on besides the prompt: the tool choice and the thinking settings. */
 function messagesCacheSettings(

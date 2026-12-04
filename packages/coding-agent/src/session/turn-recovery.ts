@@ -229,6 +229,20 @@ function expandCarriedTurnsForResume(messages: readonly AgentMessage[]): AgentMe
 	return expanded;
 }
 
+/**
+ * The index in `messages` of the message at `target` once the turns they carry are expanded in place
+ * ({@link expandCarriedTurnsForResume}); undefined when `target` is one of the carried turns.
+ */
+function activeIndexOfExpanded(messages: readonly AgentMessage[], target: number): number | undefined {
+	let position = 0;
+	for (let index = 0; index < messages.length; index++) {
+		if (position === target) return index;
+		position += 1 + (getLeftOutTurns(messages[index])?.length ?? 0);
+		if (position > target) return undefined;
+	}
+	return undefined;
+}
+
 /** `auto_retry_end.kind` for a failed retry: the error's `AIError` label, absent when the message carries no error id. */
 function retryFailureKind(errorId: number | undefined): string | undefined {
 	return errorId ? AIError.stringify(errorId) : undefined;
@@ -396,9 +410,14 @@ function retryDecision(
 	const expanded = expandCarriedTurnsForResume(messages);
 	const expandedTurnEnd = expanded ? retryableAssistantTurnEnd(expanded) : undefined;
 	if (expandedTurnEnd === undefined) return undefined;
+	// The failed turns a rebuild carried count as part of the conversation here too: a tool replay is only
+	// right when the intact failed batch is the tail of that order, as it is for a live Retry.
+	const expandedReplayStart = toolReplayStart(expanded!);
+	const replayStart =
+		expandedReplayStart === undefined ? undefined : activeIndexOfExpanded(messages, expandedReplayStart);
 	return {
 		turnEnd: undefined,
-		replayStart: toolReplayStart(messages),
+		replayStart,
 		selected: expanded![expandedTurnEnd - 1] as AssistantMessage,
 	};
 }
@@ -4995,14 +5014,28 @@ export class TurnRecovery {
 		this.#appendRetryReplacedEntry(message);
 	}
 
-	#appendRetryReplacedEntry(message: AssistantMessage): void {
-		const branch = this.#host.sessionManager.getBranchView();
-		const entry = branch.findLast(
-			candidate =>
-				candidate.type === "message" &&
-				candidate.message.role === "assistant" &&
-				this.#isSameAssistantMessage(candidate.message, message),
+	#assistantBranchEntry(branch: readonly SessionEntry[], message: AssistantMessage): SessionEntry | undefined {
+		const persistedEntryId = this.#host.persistedAssistantEntryId(message);
+		return (
+			(persistedEntryId === undefined
+				? undefined
+				: branch.find(
+						candidate =>
+							candidate.id === persistedEntryId &&
+							candidate.type === "message" &&
+							candidate.message.role === "assistant",
+					)) ??
+			branch.findLast(
+				candidate =>
+					candidate.type === "message" &&
+					candidate.message.role === "assistant" &&
+					this.#isSameAssistantMessage(candidate.message as AssistantMessage, message),
+			)
 		);
+	}
+
+	#appendRetryReplacedEntry(message: AssistantMessage): void {
+		const entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
 		if (entry) {
 			this.#host.sessionManager.appendCustomEntry(RETRY_REPLACED_TURN_ENTRY_TYPE, { entryId: entry.id });
 		}
@@ -5066,21 +5099,7 @@ export class TurnRecovery {
 			}
 		}
 		const anchor = messages[replayStart - 1] as AssistantMessage;
-		const branch = this.#host.sessionManager.getBranchView();
-		const persistedEntryId = this.#host.persistedAssistantEntryId(anchor);
-		const anchorEntry =
-			(persistedEntryId === undefined
-				? undefined
-				: branch.find(
-						entry =>
-							entry.id === persistedEntryId && entry.type === "message" && entry.message.role === "assistant",
-					)) ??
-			branch.findLast(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, anchor),
-			);
+		const anchorEntry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), anchor);
 		if (anchorEntry) {
 			this.#host.withBashBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);

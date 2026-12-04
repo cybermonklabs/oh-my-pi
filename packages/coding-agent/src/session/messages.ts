@@ -1371,6 +1371,16 @@ function convertMessageAt(
 /** Custom session entry type durably recording `{ entryId }` of a failed assistant turn that Retry or resume replaced. */
 export const RETRY_REPLACED_TURN_ENTRY_TYPE = "retry-replaced-turn";
 
+/**
+ * The id of the session entry that stores an assistant message. A live reply gets it when it is persisted and a
+ * restored one when the session is rebuilt, so a later Retry or resume finds the entry by id: the content a rebuild
+ * hands out can differ from the stored text (secrets are unmasked), and a content match would then miss.
+ */
+export const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
+
+/** An assistant message that knows the session entry storing it ({@link kPersistedSessionEntryId}). */
+export type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
+
 /** True when a message is kept out of model context (e.g. `!!` bash or `$$` python runs). */
 export function isExcludedFromContext(message: AgentMessage): boolean {
 	return "excludeFromContext" in message && message.excludeFromContext === true;

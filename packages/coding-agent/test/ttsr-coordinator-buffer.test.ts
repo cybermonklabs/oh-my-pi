@@ -56,6 +56,7 @@ function makeHost(): CoordinatorHostBundle {
 		schedulePostPromptTask: vi.fn(),
 		scheduleAgentContinue,
 		promptGeneration: () => 0,
+		persistAppendedMessage: vi.fn(),
 	} as unknown as TtsrCoordinatorHost;
 	return { host, emitSessionEvent, followUp, hasQueuedMessages, scheduleAgentContinue };
 }
