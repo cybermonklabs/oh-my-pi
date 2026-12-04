@@ -1385,6 +1385,49 @@ async fn deep_walks_open_every_directory_relative_to_its_parent() {
 	}
 }
 
+/// A provider subdirectory replaced by a symlink while the walk is below its
+/// parent, past the window, is not walked as the original: below 64 levels of
+/// `c`, `p` holds `a`, 70 levels deep, which the walk enters first, and
+/// `z/kept`. At `a`'s `leaf`, `z` becomes a link to `mem://swap/outside`.
+/// Opening `p`'s subdirectories by their full path once `p` gave its path up
+/// walked the link's `secret` as `p/z/secret`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_subdirectory_replaced_by_a_link_past_the_window_is_not_walked() {
+	let q = ["c"; 64].join("/");
+	let p = format!("mem://swap/dir/{q}/p");
+	let paths = [
+		format!("{p}/a/{}/leaf", ["d"; 70].join("/")),
+		format!("{p}/z/kept"),
+		format!("mem://swap/dir/{q}/r/kept"),
+		"mem://swap/outside/secret".to_owned(),
+	];
+	let files: Vec<_> = paths.iter().map(|path| (path.as_str(), "")).collect();
+	let (mem, blocking) = MemFs::with_files(&files);
+	let fs = Fs::Provider(blocking);
+	let mut cursor = Tree::new(&fs, Path::new("mem://swap/dir"), &TreeOptions::default())
+		.await
+		.expect("tree");
+	let (mut seen, mut errors) = (Vec::new(), Vec::new());
+	while let Some(event) = cursor.next().await {
+		match event {
+			Event::Entry(entry) => {
+				let path = String::from_utf8_lossy(entry.path).into_owned();
+				if path.ends_with("/leaf") {
+					mem.add_symlink(&format!("{p}/z"), "mem://swap/outside");
+				}
+				seen.push(path);
+			},
+			Event::Error(error) => {
+				errors.push(format!("{}: {}", error.path.display(), error.error));
+			},
+		}
+	}
+	let z = format!("{q}/p/z/");
+	let walked: Vec<_> = seen.iter().filter(|path| path.starts_with(&z)).collect();
+	assert!(walked.is_empty(), "walked the link's target as p/z: {walked:?}; errors {errors:?}");
+	assert!(seen.contains(&format!("{q}/r/kept")), "{errors:?}");
+}
+
 /// Below 64 levels of `c` from the root, past the handles a walk once kept
 /// open for its shallowest directories, `q` holds `p` and then `r/kept`.
 /// `p` holds `a`, 70 levels deep with `leaf` at the bottom, so that `p`
