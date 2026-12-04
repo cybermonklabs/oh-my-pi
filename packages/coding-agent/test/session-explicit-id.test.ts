@@ -83,11 +83,11 @@ async function launchRacedBySavedSession(fork: string | undefined): Promise<{ re
 		const header = { type: "session", version: 3, id: ID, timestamp: new Date().toISOString(), cwd };
 		fs.writeFileSync(winnerFile, `${JSON.stringify(header)}\n`);
 	};
-	const create = SessionManager.create.bind(SessionManager);
+	const createWithSessionId = SessionManager.createWithSessionId.bind(SessionManager);
 	const forkFrom = SessionManager.forkFrom.bind(SessionManager);
-	vi.spyOn(SessionManager, "create").mockImplementation((createCwd, dir, storage, options) => {
-		if (options?.sessionId === ID) saveWinner();
-		return create(createCwd, dir, storage, options);
+	vi.spyOn(SessionManager, "createWithSessionId").mockImplementation((createCwd, dir, id, storage) => {
+		if (id === ID) saveWinner();
+		return createWithSessionId(createCwd, dir, id, storage);
 	});
 	vi.spyOn(SessionManager, "forkFrom").mockImplementation((sourcePath, forkCwd, dir, storage, options) => {
 		if (options?.sessionId === ID) saveWinner();
@@ -236,7 +236,7 @@ describe("--session-id project lookup", () => {
 	});
 });
 
-describe("--session-id refused by a session saved after the check, in a terminal", () => {
+describe("caller-chosen session ids and the terminal's breadcrumb", () => {
 	useTempAgentDir("omp-explicit-id-crumb-");
 	const paneBefore = process.env.ZELLIJ_PANE_ID;
 	beforeEach(() => {
@@ -284,6 +284,22 @@ describe("--session-id refused by a session saved after the check, in a terminal
 			breadcrumbSession: last,
 			resumedSession: { sessionFile: last, entries: 1 },
 		});
+	});
+
+	it("writes the breadcrumb of a session created under a caller-chosen id, so --continue in its terminal resumes it", async () => {
+		expect(getTerminalId()).not.toBeNull();
+		const manager = SessionManager.create(cwd, sessionDir, undefined, { sessionId: ID });
+		const file = manager.getSessionFile();
+		const named = (await readTerminalBreadcrumbEntry())?.sessionFile;
+		await persistAndClose(manager);
+		// A newer session saved in another terminal: without this terminal's breadcrumb, --continue would resume it.
+		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb-other";
+		await persistAndClose(SessionManager.create(cwd, sessionDir));
+		process.env.ZELLIJ_PANE_ID = "omp-explicit-id-crumb";
+		const resumed = await SessionManager.continueRecent(cwd, sessionDir);
+		const resumedSession = { sessionFile: resumed.getSessionFile(), entries: resumed.getEntries().length };
+		await resumed.close();
+		expect({ named, resumedSession }).toEqual({ named: file, resumedSession: { sessionFile: file, entries: 1 } });
 	});
 });
 
