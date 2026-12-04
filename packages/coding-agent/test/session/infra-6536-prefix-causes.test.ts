@@ -13,6 +13,7 @@ import { scheduler } from "node:timers/promises";
 import { type AgentToolCall, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Message, Model, ModelUsageHealth, ToolCall } from "@oh-my-pi/pi-ai";
+import * as anthropicProvider from "@oh-my-pi/pi-ai/providers/anthropic";
 import { clearGitLabDuoDirectAccessCache, getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -2169,6 +2170,85 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const [prompted, sideRequest] = requests;
 		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
 		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
+	}, 60_000);
+
+	// After a run on an adapter that reports sends (Anthropic), a second run goes out through an adapter that reports
+	// no sends (here a provider stream replacement) with another block on the same base. Once that run produces
+	// provider output, the session must drop the older kept prompt so a `/btw` side turn after an idle base rebuild
+	// sends the prompt the agent holds, not the first run's block.
+	it("N11: a /btw side turn after a run on an adapter that reports no sends sends the agent's prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-non-reporting-adapter-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const otherGuide = "Run the focused test file after each change.";
+		let runs = 0;
+		const switchesGuide: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				runs++;
+				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
+			});
+		};
+		const hooked: string[][] = [];
+		let agentPrompt: string[] = [];
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				const streamSpy = vi.spyOn(anthropicProvider, "streamAnthropic").mockImplementation((model, context) => {
+					hooked.push(context.systemPrompt ?? []);
+					const stream = new AssistantMessageEventStream();
+					const message: AssistantMessage = {
+						role: "assistant",
+						content: [{ type: "text", text: "seen" }],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 10,
+							output: 3,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 13,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "stop",
+						timestamp: Date.now(),
+					};
+					queueMicrotask(() => {
+						stream.push({ type: "done", reason: "stop", message });
+					});
+					return stream;
+				});
+				try {
+					await session.prompt("next task");
+					await session.refreshBaseSystemPrompt();
+					agentPrompt = session.agent.state.systemPrompt;
+					await runBtwTurn(session, {
+						question: "Which prompt does the side turn send?",
+						conversationKey: "btw:non-reporting-adapter",
+						onTextDelta: () => {},
+						signal: new AbortController().signal,
+					});
+				} finally {
+					streamSpy.mockRestore();
+				}
+			},
+			{
+				extensions: [switchesGuide],
+				replaceExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		// Preconditions: run 1 went through the real Anthropic adapter with GUIDE; run 2 and /btw went through the
+		// non-reporting adapter, so /btw must send the agent's rebuilt prompt rather than run 1's GUIDE.
+		expect(runs).toBe(2);
+		expect(requests).toHaveLength(1);
+		expect(withoutCacheControl(requests[0]?.system)).toContain(GUIDE);
+		expect(hooked).toHaveLength(2);
+		const [unreported, sideRequest] = hooked;
+		expect(unreported).toContain(otherGuide);
+		expect(sideRequest).toEqual(agentPrompt);
 	}, 60_000);
 
 	/**

@@ -34,7 +34,6 @@ import {
 	StreamMarkupHealing,
 	type StreamMarkupHealingEvent,
 } from "../utils/stream-markup-healing";
-import { withInferenceDispatchReport } from "../utils/transport-fetch";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
 
@@ -621,7 +620,7 @@ const streamOllamaOnce = (
 					signal: watchdog.signal,
 					defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
 					shouldRetryResponse: shouldRetryOllamaResponse,
-					fetch: withInferenceDispatchReport(options.fetch ?? fetch),
+					fetch: options.fetch,
 					timeout: false,
 				});
 			} finally {

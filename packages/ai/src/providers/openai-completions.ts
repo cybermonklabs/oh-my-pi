@@ -51,7 +51,6 @@ import {
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
-import { withInferenceDispatchReport } from "../utils/transport-fetch";
 import { findStrictToolSchemaViolation, normalizeSchemaForMoonshot, sanitizeSchemaForGrammar } from "../utils/schema";
 import {
 	type HealedToolCall,
@@ -953,7 +952,7 @@ const streamOpenAICompletionsOnce = (
 						signal: guardedRequestSignal,
 						maxAttempts: options?.maxHttpAttempts,
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(withInferenceDispatchReport(options?.fetch ?? fetch), model),
+							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,

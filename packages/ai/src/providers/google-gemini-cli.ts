@@ -36,7 +36,6 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { extractGoogleValidationUrl, formatGoogleValidationRequiredMessage } from "../utils/google-validation";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import { armPreResponseTimeout, getStreamFirstEventTimeoutMs, iterateWithIdleTimeout } from "../utils/idle-iterator";
-import { withInferenceDispatchReport } from "../utils/transport-fetch";
 // Refresh is the sole responsibility of AuthStorage (broker-aware, single-flighted);
 // the stream provider trusts the access token threaded through `options.apiKey`.
 import { normalizeSchemaForCCA } from "../utils/schema";
@@ -985,7 +984,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 								maxAttempts: isLastEndpoint ? MAX_RETRIES + 1 : 1,
 								defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
 								maxDelayMs: options?.maxRetryDelayMs ?? RATE_LIMIT_BUDGET_MS,
-								fetch: withInferenceDispatchReport(options?.fetch ?? fetch),
+								fetch: options?.fetch,
 								timeout: false,
 							},
 						);
@@ -1057,10 +1056,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 								timeout: false,
 							};
 							try {
-								currentResponse = await withInferenceDispatchReport(options?.fetch ?? fetch)(
-									requestUrl,
-									replayInit,
-								);
+								currentResponse = await (options?.fetch ?? fetch)(requestUrl, replayInit);
 							} finally {
 								replayWatchdog.clear();
 							}
