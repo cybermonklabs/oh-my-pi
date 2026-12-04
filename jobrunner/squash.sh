@@ -97,7 +97,7 @@ part "docs: the one fallback rule, route stops, recordFailure and compaction the
 	'docs/*' 'packages/coding-agent/CHANGELOG.md'
 EXCLUDE='packages/coding-agent/test/*model-route-rows*' part "test: existing tests follow the requested model and the run's route" \
 	'packages/agent/test/*' 'packages/coding-agent/test/*'
-part "test(router): c-member-tests rows (a)-(g), (i), (j), the spike's open items, review rounds 3 to 8, and the round-7 rows outside R3" \
+part "test(router): c-member-tests rows (a)-(g), (i), (j), the spike's open items, review rounds 3 to 9, and the round-7 rows outside R3" \
 	'packages/coding-agent/test/*'
 left=$(git diff --name-only HEAD "$green")
 if [ -n "$left" ]; then

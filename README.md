@@ -232,3 +232,12 @@ cybermonklabs/legion:
 - Controls legion/LINUX-2309-v8-ctl2-<base> (notes/r11/ctls11.txt), Jobs r11ctl-<base>: ba43 44/133, 7f9a 53/124, d7d6 53/124, 756d 65/112,
   9aa5 95/82, e23d 113/64, 87d7 153/24; round-8 rows (23) all fail at 87d725fd; row (i) passes at each.
 - Reply: dispatch://LINUX-2309/comment/dced561f-6c20-4675-818b-60b6aeee1d46 (notes/round8-reply.md). Running Jobs: none.
+
+## Round 9 done (reviews dcb78ee4 Sol, 44983280 Kimi of 53d7e365; Main's ac7d6096), 12:55Z
+- legion/LINUX-2309-v6 = d1e04905bd0112180c1fa4ea4dd9a612b49a8882 (12 commits on ba438879; tree dab186352f = legion/LINUX-2309-v9-int b35a0ff562), lease over 53d7e365.
+- Slices: legion/LINUX-2309-v9-{cooldowns 8903349326 (Sol 1), recovery e848e1bfd0 (Kimi 1 walk-only, written on gemini-4-neon by the gateway's
+  fallback per the harness), advisor 331fd20d7b (Kimi 2), stops 1427128e42 (Kimi 3)}. All 4 fixed; Kimi 1 per spec v15 (walk-only cooldown).
+- Head runs: rows 29 files 190/0 (9vzsf); list 271 files (notes/r12/list-0*) 3,765/0/96, types 0; rest 2,306 files (notes/r12/rest-*) 30,792/12/1,964:
+  9 known + 3 timeouts (replication-shrink, parked-subagent-session-release fail alone at 53d7e365 as often; rpc-client.start passes alone 4/4).
+- Controls legion/LINUX-2309-v9-ctl3-<base> (notes/r12/ctls12.txt), 8 bases incl. 53d7e365 179/11. Gap B row (round 8) is timing-flaky at ba438879.
+- Reply: dispatch://LINUX-2309/comment/15ac3b13-3ca3-4ea7-a678-0d70e139982f (notes/round9-reply.md). Running Jobs: none.
