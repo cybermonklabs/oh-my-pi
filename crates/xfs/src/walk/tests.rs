@@ -1385,6 +1385,33 @@ async fn deep_walks_open_every_directory_relative_to_its_parent() {
 	}
 }
 
+/// A provider walk keeps at most [`tree::MAX_OPEN_DIRS`] of its directories,
+/// which are their full paths, on the stack, as a host walk keeps at most that
+/// many handles: 100 levels of `d`. Keeping every provider directory down the
+/// whole walk held a path per level, memory growing with the square of the
+/// depth.
+#[tokio::test(flavor = "multi_thread")]
+async fn deep_provider_walks_keep_a_window_of_directories() {
+	const DEPTH: usize = 100;
+	let leaf = format!("mem://deep-provider/dir/{}/leaf", ["d"; DEPTH].join("/"));
+	let (_mem, blocking) = MemFs::with_files(&[(leaf.as_str(), "")]);
+	let fs = Fs::Provider(blocking);
+	let mut cursor = Tree::new(&fs, Path::new("mem://deep-provider/dir"), &TreeOptions::default())
+		.await
+		.expect("tree");
+	let (mut entries, mut errors, mut most_open) = (0, Vec::new(), 0);
+	while let Some(event) = cursor.next().await {
+		match event {
+			Event::Entry(_) => entries += 1,
+			Event::Error(error) => errors.push(error.error.to_string()),
+		}
+		most_open = most_open.max(cursor.open_handles());
+	}
+	assert!(errors.is_empty(), "{errors:?}");
+	assert_eq!(entries, DEPTH + 1);
+	assert!(most_open <= tree::MAX_OPEN_DIRS, "{most_open} provider directories kept");
+}
+
 /// Below 64 levels of `c` from the root, past the handles a walk once kept
 /// open for its shallowest directories, `q` holds `p` and then `r/kept`.
 /// `p` holds `a`, 70 levels deep with `leaf` at the bottom, so that `p`
