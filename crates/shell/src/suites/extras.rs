@@ -784,7 +784,9 @@ async fn timeout_and_nohup_treat_deferred_builtins_as_programs() {
 /// already-detached lineage) resolves to `PATH` when runnable, so `nohup`
 /// classifies it as a program: `set -x` does not trace the hidden shell
 /// command a second time, and a refused start reports GNU's message rather
-/// than the shell's. A shell function of the same name still runs as a
+/// than the shell's: a `PATH` entry that is a file is no reason to fall back
+/// to the engine's own shell, as a missing `sh` is, so `nohup` reports its
+/// `ENOTDIR` (126). A shell function of the same name still runs as a
 /// function, and non-detached `timeout 5 sh -c …` still runs in-engine.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -832,6 +834,14 @@ async fn nohup_treats_detached_self_shell_as_program() {
 		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
 		(126, "", "nohup: failed to run command 'sh': Permission denied\n"),
 		"nohup denied PATH entry"
+	);
+
+	let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", "/etc/passwd")]);
+	let ran = run(&mut s, "nohup sh -c :").await;
+	assert_eq!(
+		(ran.status, ran.stdout.as_str(), ran.stderr.as_str()),
+		(126, "", "nohup: failed to run command 'sh': Not a directory\n"),
+		"nohup PATH entry that is a file"
 	);
 
 	let mut s = session_in(p, &[("LC_ALL", "C")]);
