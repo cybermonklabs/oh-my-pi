@@ -1843,7 +1843,7 @@ export class SessionTools {
 	/**
 	 * The system prompt of the conversation's last primary request an adapter reported sent, with the base it was built
 	 * from ({@link commitSentPrompt}), until the transcript is replaced ({@link clearSentPrompt}) or a primary reply
-	 * comes from a call whose adapter reported no send ({@link bindReplyToCapturedPrompt});
+	 * comes from a call whose adapter reported no send ({@link observePrimaryReply});
 	 * {@link sideRequestSystemPrompt} reads it.
 	 */
 	#sentPrompt: PrimaryCallPrompt | undefined;
@@ -3946,6 +3946,19 @@ export class SessionTools {
 	}
 
 	/**
+	 * Called as a primary reply streams and when it ends. A reply with provider output whose call was not reported sent
+	 * came from an adapter that reports no sends: from its first output on, the session keeps no prompt for that
+	 * request and drops the older one it kept, so the side requests send the agent's prompt. A call on such an adapter
+	 * whose request went out but whose reply has no output cannot be told from one never sent, and keeps it.
+	 */
+	observePrimaryReply(reply: AgentMessage): void {
+		const kept = this.#sentPrompt;
+		if (kept === undefined || kept === this.#capturedPrompt || this.#capturedCall === undefined) return;
+		if (reply.role !== "assistant") return;
+		if (reply.content.some(block => block.type !== "text" || block.text.length > 0)) this.#sentPrompt = undefined;
+	}
+
+	/**
 	 * Called synchronously when a primary reply ends. A reply carrying provider
 	 * output, or stopped after the request reached the provider (`dispatched`,
 	 * not a provider error such as 429 which caches nothing), binds the last
@@ -3954,17 +3967,13 @@ export class SessionTools {
 	 * credential lookup) binds nothing, so earlier replies keep their prompt.
 	 */
 	bindReplyToCapturedPrompt(reply: AgentMessage): void {
+		this.observePrimaryReply(reply);
 		const call = this.#capturedCall;
 		this.#capturedCall = undefined;
 		if (call === undefined || reply.role !== "assistant") return;
 		const hasOutput = reply.content.some(block => block.type !== "text" || block.text.length > 0);
 		if (hasOutput || (call.dispatched && reply.stopReason !== "error")) {
 			this.#replyCalls.set(reply, call.digests);
-		}
-		// A reply with provider output whose call was not reported sent came from an adapter that reports no sends:
-		// drop any earlier kept prompt so side requests send the agent's prompt.
-		if (hasOutput && this.#sentPrompt !== this.#capturedPrompt) {
-			this.#sentPrompt = undefined;
 		}
 	}
 

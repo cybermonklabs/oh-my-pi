@@ -624,7 +624,8 @@ export interface StreamOptions {
 	 * Called each time an adapter that reports its sends hands its inference request to the underlying fetch: the
 	 * Anthropic Messages adapter, for each HTTP attempt, once the request is prepared (its `PI_REQ_DEBUG` log included)
 	 * and the caller has not aborted (`withInferenceSend`). A request stopped before that point is not reported, nor is
-	 * any other request (setup, credentials, keepalive); an adapter that does not report never calls it.
+	 * any other request (setup, credentials, keepalive); an adapter that does not report never calls it. A caller that
+	 * sends a request of its own to keep a cache warm passes no `onRequestSent` with it.
 	 */
 	onRequestSent?: () => void;
 	/**
