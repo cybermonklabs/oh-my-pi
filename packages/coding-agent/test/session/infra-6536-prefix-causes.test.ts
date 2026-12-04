@@ -750,6 +750,521 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(history).not.toContain(NATIVE_STATE);
 	}, 60_000);
 
+	it("O1: a scheduled continuation on an account in reserve whose wake selects a healthy model goes out on the healthy model", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-wake-reserve-to-healthy-");
+		await Bun.write(
+			dir.join("models.yml"),
+			`providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+`,
+		);
+		let sonnetInReserve = false;
+		const switchToHealthyOnWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "wake") {
+					const healthy = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
+					if (!healthy) throw new Error("Expected claude-opus-5-5");
+					await pi.setModel(healthy);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				// Sonnet enters reserve before the scheduled retry; the scheduler must not refuse before the wake
+				// handler has a chance to switch to healthy Opus.
+				sonnetInReserve = true;
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+			},
+			{
+				provider: "anthropic",
+				model: "claude-sonnet-4-6",
+				extensions: [switchToHealthyOnWake],
+				replaceExtensions: true,
+				bindExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const inReserve = sonnetInReserve && opts?.modelId === "claude-sonnet-4-6";
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(2);
+		const retried = requests[1];
+		expect(retried?.model).toBe("claude-opus-5-5");
+		expect(copiesIn(retried?.system, GUIDE)).toBe(1);
+		expect(JSON.stringify(retried?.messages)).toContain("task");
+	}, 60_000);
+
+	it("O1: a usage fallback across a compaction boundary preserves a delivered batch staged for the request", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-fallback-staged-batch-");
+		await Bun.write(
+			dir.join("models.yml"),
+			`providers:
+  openai:
+    baseUrl: ${GATEWAY}
+    api: openai-responses
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: gpt-5.4, name: GPT-5.4, reasoning: true, input: [text], contextWindow: 400000, maxTokens: 128000, cost: {input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0}}
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+`,
+		);
+		const FACT = "COMPACTED-FACT: preserve staged batch across fallback.";
+		const PLACEHOLDER = "Remote compaction preserved provider-native history for this session.";
+		const NATIVE_STATE = "opaque-native-state";
+		const STAGED_BATCH = "Staged follow-up batch that must reach the request.";
+		const gptAssistant = (content: AssistantMessage["content"]): AssistantMessage => ({
+			role: "assistant",
+			content,
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5.4",
+			usage: {
+				input: 100,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 110,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		const seedManager = SessionManager.create(dir.path(), dir.join("sessions"));
+		seedManager.appendMessage({ role: "user", content: FACT, timestamp: Date.now() });
+		const compactedId = seedManager.appendMessage(gptAssistant([{ type: "text", text: "Noted fact." }]));
+		const compactionItem = { type: "compaction", encrypted_content: NATIVE_STATE };
+		seedManager.appendCompaction(PLACEHOLDER, "Remote compaction", compactedId, 800, {
+			method: "remote",
+			preserveData: {
+				openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+			},
+		});
+		seedManager.appendMessage({ role: "user", content: "After compaction.", timestamp: Date.now() });
+		seedManager.appendMessage(gptAssistant([{ type: "text", text: "Post-compaction reply." }]));
+		await seedManager.flush();
+		const sessionFile = seedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted seed session");
+
+		// Early dequeue preflight passes on healthy Claude; the batch's `before_agent_start` switches to reserve
+		// `gpt-5.4`; request-time usage preflight then falls back to Claude across the compaction boundary while the
+		// delivered follow-up is staged in `context.messages` and not yet persisted.
+		const switchToReserveGptOnBatch: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes(STAGED_BATCH)) {
+					const gpt = ctx.modelRegistry.find("openai", "gpt-5.4");
+					if (!gpt) throw new Error("Expected openai/gpt-5.4");
+					await pi.setModel(gpt);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		const { requests } = await runProcess(
+			dir,
+			sessionFile,
+			async (session, nextRequest) => {
+				const sent = nextRequest();
+				await session.followUp(STAGED_BATCH);
+				await sent;
+				await session.waitForIdle();
+			},
+			{
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				extensions: [switchToReserveGptOnBatch],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: {
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"retry.modelFallback": true,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+					"retry.fallbackChains": { "openai/gpt-5.4": ["anthropic/claude-opus-5-5"] },
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const inReserve = opts?.modelId === "gpt-5.4";
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(1);
+		const sent = requests[0];
+		expect(sent?.model).toBe("claude-opus-5-5");
+		expect(copiesIn(sent?.system, GUIDE)).toBe(1);
+		const history = JSON.stringify(sent?.messages);
+		expect(history).toContain(FACT);
+		expect(history).toContain("Post-compaction reply.");
+		expect(history).toContain(STAGED_BATCH);
+		expect(history).not.toContain(PLACEHOLDER);
+		expect(history).not.toContain(NATIVE_STATE);
+	}, 60_000);
+
+	it("O1: a steer withdrawn after its preparation committed still gives the continuing run the wake's system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-steer-post-commit-withdraw-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const STEER_OVERRIDE = "WITHDRAWN-STEER-OVERRIDE-MUST-NOT-BE-SENT";
+		const WAKE_GUIDE = "WAKE-PROMPT-FOR-CONTINUING-RUN";
+		const separateSteerAndWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				if (event.reason === "prompt" && event.prompt.includes("chillax withdrawn steer")) {
+					return { systemPrompt: [...event.systemPrompt, STEER_OVERRIDE] };
+				}
+				if (event.reason === "wake") {
+					return { systemPrompt: [...event.systemPrompt, WAKE_GUIDE] };
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrew = false;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await session.refreshBaseSystemPrompt();
+				session.setThinkingLevel(ThinkingLevel.High);
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "chillax withdrawn steer" }],
+					timestamp: Date.now(),
+				});
+				// Withdraw the claimed steer synchronously when `applyChillax` fires inside `commit()`.
+				session.subscribe(event => {
+					if (!withdrew && event.type === "thinking_level_changed") {
+						withdrew = true;
+						session.clearQueue();
+					}
+				});
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+			},
+			{
+				extensions: [separateSteerAndWake],
+				replaceExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(withdrew).toBe(true);
+		expect(requests).toHaveLength(2);
+		const retried = requests[1]!;
+		expect(JSON.stringify(retried.messages)).not.toContain("chillax withdrawn steer");
+		expect(copiesIn(retried.system, STEER_OVERRIDE)).toBe(0);
+		expect(copiesIn(retried.system, WAKE_GUIDE)).toBe(1);
+	}, 60_000);
+
+	it("O1: a dropped steer under a reserve account whose wake selects a healthy model goes out on the healthy model", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-dropped-steer-reserve-");
+		await Bun.write(
+			dir.join("models.yml"),
+			`providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+`,
+		);
+		let sonnetInReserve = false;
+		const switchToHealthyOnWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "wake") {
+					const healthy = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
+					if (!healthy) throw new Error("Expected claude-opus-5-5");
+					await pi.setModel(healthy);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				// Sonnet enters reserve before retry, while a pending steer sits in the steering queue and is vetoed
+				// at dequeue by the gate. The dequeue hook must not refuse on pre-wake Sonnet before the wake runs.
+				sonnetInReserve = true;
+				const pendingSteer = {
+					role: "user" as const,
+					content: [{ type: "text" as const, text: "dropped steer" }],
+					timestamp: Date.now(),
+				};
+				session.agent.steer(pendingSteer);
+				session.agent.queuedMessageGate = {
+					claim: (_queue, candidates) => candidates.filter(candidate => candidate === pendingSteer),
+					release: () => {},
+				};
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+			},
+			{
+				provider: "anthropic",
+				model: "claude-sonnet-4-6",
+				extensions: [switchToHealthyOnWake],
+				replaceExtensions: true,
+				bindExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const inReserve = sonnetInReserve && opts?.modelId === "claude-sonnet-4-6";
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(2);
+		const retried = requests[1];
+		expect(retried?.model).toBe("claude-opus-5-5");
+		expect(copiesIn(retried?.system, GUIDE)).toBe(1);
+		expect(JSON.stringify(retried?.messages)).not.toContain("dropped steer");
+	}, 60_000);
+
+	it("O1: a withdrawn steer's thinking level and model switch are rolled back before the continuing request", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-steer-rollback-model-thinking-");
+		await Bun.write(
+			dir.join("models.yml"),
+			`providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+      - {id: claude-sonnet-5-5, name: Claude Sonnet 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`,
+		);
+		const STEER_OVERRIDE = "WITHDRAWN-STEER-OVERRIDE";
+		const WAKE_GUIDE = "WAKE-GUIDE-ON-ORIGINAL-MODEL";
+		const switchModelOnSteer: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("chillax withdrawn steer")) {
+					const sonnet = ctx.modelRegistry.find("anthropic", "claude-sonnet-5-5");
+					if (!sonnet) throw new Error("Expected claude-sonnet-5-5");
+					await pi.setModel(sonnet);
+					return { systemPrompt: [...event.systemPrompt, STEER_OVERRIDE] };
+				}
+				if (event.reason === "wake") {
+					return { systemPrompt: [...event.systemPrompt, WAKE_GUIDE] };
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrew = false;
+		let finalThinkingLevel: ThinkingLevel | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("task");
+				await session.refreshBaseSystemPrompt();
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "chillax withdrawn steer" }],
+					timestamp: Date.now(),
+				});
+				// Withdraw the steer synchronously when `applyChillax` lowers thinking inside `commit()`.
+				session.subscribe(event => {
+					if (!withdrew && event.type === "thinking_level_changed") {
+						withdrew = true;
+						session.clearQueue();
+					}
+				});
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+				finalThinkingLevel = session.thinkingLevel;
+			},
+			{
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				extensions: [switchModelOnSteer],
+				replaceExtensions: true,
+				bindExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(withdrew).toBe(true);
+		expect(requests).toHaveLength(2);
+		const retried = requests[1];
+		expect(retried?.model).toBe("claude-opus-5-5");
+		expect(finalThinkingLevel).toBe(ThinkingLevel.High);
+		expect(retried?.output_config?.effort).toBe("high");
+		expect(JSON.stringify(retried?.messages)).not.toContain("chillax withdrawn steer");
+		expect(copiesIn(retried?.system, STEER_OVERRIDE)).toBe(0);
+		expect(copiesIn(retried?.system, WAKE_GUIDE)).toBe(1);
+	}, 60_000);
+
+	it("O1: disposing the session during wake preparation ends the attempt with no request and no preparation left", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-dispose-during-wake-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let sessionRef: AgentSession | undefined;
+		let disposedInWake = false;
+		const disposeOnWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				if (event.reason === "wake" && !disposedInWake && sessionRef) {
+					disposedInWake = true;
+					// beginDispose() flips `#isDisposed` without aborting `agent`'s signal first.
+					sessionRef.beginDispose();
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let systemPromptAfter: string[] = [];
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				sessionRef = session;
+				await session.prompt("task");
+				await session.refreshBaseSystemPrompt();
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+				systemPromptAfter = [...session.systemPrompt];
+			},
+			{
+				extensions: [disposeOnWake],
+				replaceExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(disposedInWake).toBe(true);
+		expect(requests).toHaveLength(1);
+		expect(copiesIn(systemPromptAfter, GUIDE)).toBe(0);
+	}, 60_000);
+
+	it("O1: an automatic retry scheduled inside an open prompt turn keeps the prompt's override and gets no wake", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-open-turn-auto-retry-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const PROMPT_OVERRIDE = "OPEN-PROMPT-TURN-OVERRIDE";
+		const WAKE_OVERRIDE = "UNEXPECTED-WAKE-OVERRIDE";
+		const reasons: string[] = [];
+		const trackReasons: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				reasons.push(event.reason);
+				const block = event.reason === "wake" ? WAKE_OVERRIDE : PROMPT_OVERRIDE;
+				return { systemPrompt: [...event.systemPrompt, block] };
+			});
+		};
+		const retryableRateLimit = () =>
+			Response.json(
+				{ type: "error", error: { type: "rate_limit_error", message: "Transient rate limit" } },
+				{ status: 429, headers: { "retry-after-ms": "1" } },
+			);
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				let call = 0;
+				session.agent.addBeforeModelCallHook(async () => {
+					if (++call === 2) await session.refreshBaseSystemPrompt();
+				});
+				await session.prompt("task");
+				await session.waitForIdle();
+			},
+			{
+				extensions: [trackReasons],
+				replaceExtensions: true,
+				reply: turn => (turn === 1 ? retryableRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: {
+					"retry.enabled": true,
+					"retry.maxRetries": 1,
+					"retry.baseDelayMs": 1,
+					"retry.usageAwareFallback": false,
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(2);
+		expect(reasons).toEqual(["prompt"]);
+		expect(copiesIn(requests[0]?.system, PROMPT_OVERRIDE)).toBe(1);
+		expect(copiesIn(requests[1]?.system, PROMPT_OVERRIDE)).toBe(1);
+		expect(copiesIn(requests[1]?.system, WAKE_OVERRIDE)).toBe(0);
+	}, 60_000);
+
 	// The agent edits a context file in the middle of a session, then a forced rebuild (here a skills refresh) reads it
 	// again: the next request must keep the system prompt the previous one sent, and tell the file's new text at its
 	// tail, or the provider writes the system prompt and every message to its cache again.

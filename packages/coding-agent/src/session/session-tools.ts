@@ -153,6 +153,14 @@ import {
 	cfgToolsXdevNotices,
 } from "../tools/settings";
 
+/** Snapshot of the active turn-prompt override state for rolling back a withdrawn queued batch. */
+export interface TurnSystemPromptSnapshot {
+	override: string[] | undefined;
+	lastOverride: { prompt: string[]; base: string[] } | undefined;
+	prepared: boolean;
+	agentPrompt: string[];
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionToolsHost {
 	agent: Agent;
@@ -2339,6 +2347,24 @@ export class SessionTools {
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
 		this.#turnPromptPrepared = false;
+	}
+
+	/** Captures the active turn-prompt state so a withdrawn queued-batch commit can roll it back cleanly. */
+	snapshotTurnSystemPrompt(): TurnSystemPromptSnapshot {
+		return {
+			override: this.#turnSystemPromptOverride,
+			lastOverride: this.#lastTurnSystemPromptOverride,
+			prepared: this.#turnPromptPrepared,
+			agentPrompt: this.#host.agent.state.systemPrompt,
+		};
+	}
+
+	/** Restores turn-prompt state captured by {@link snapshotTurnSystemPrompt}. */
+	restoreTurnSystemPrompt(snapshot: TurnSystemPromptSnapshot): void {
+		this.#turnSystemPromptOverride = snapshot.override;
+		this.#lastTurnSystemPromptOverride = snapshot.lastOverride;
+		this.#turnPromptPrepared = snapshot.prepared;
+		this.#host.agent.setSystemPrompt(snapshot.agentPrompt);
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
