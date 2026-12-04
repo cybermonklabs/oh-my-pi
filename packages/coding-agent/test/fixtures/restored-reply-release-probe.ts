@@ -74,7 +74,7 @@ function newSession(sessionManager: SessionManager): AgentSession {
 		agent,
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false }),
-		modelRegistry: { getApiKey: async () => "test-key" } as never,
+		modelRegistry: { getApiKey: async () => "test-key", selectorSuppression: () => undefined } as never,
 		toolRegistry,
 		builtInToolNames: ["read", "bash"],
 		rebuildSystemPrompt: async toolNames => ({ systemPrompt: [`tools:${toolNames.join(",")}`] }),

@@ -1,10 +1,8 @@
 /**
- * Contract: with `retry.fallbackRevertPolicy: "cooldown-expiry"`, a session
- * that starts on a fallback returns to its primary only once the model the
- * recorded primary resolves to is out of cooldown, also when that primary is
- * an alias such as `pi/slow`. Startup records the configured string, and a
- * cooldown is keyed by the model that failed, never by the alias. A regression
- * restores the primary while it is in cooldown and sends it the next request.
+ * Contract: a session whose requested model is the model its default role's alias (`pi/slow`) resolves to is
+ * served by that role's fallback while the requested model cools, and returns to it once the cooldown ends.
+ * A cooldown is keyed by the model that failed, never by the alias: a router that read only the alias string
+ * would send the cooling model the first request.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -37,7 +35,7 @@ async function runTurn(session: AgentSession, text: string): Promise<void> {
 	await withTimeout(session.waitForIdle(), WAIT_MS, "The session did not settle");
 }
 
-describe("cooldown-expiry restore of a startup fallback", () => {
+describe("the return of a session to its requested model, named through an alias, once its cooldown ends", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let session: AgentSession | undefined;
@@ -61,19 +59,16 @@ describe("cooldown-expiry restore of a startup fallback", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("stays on the fallback while the model its alias primary resolves to is in cooldown, and restores that model once the cooldown ends", async () => {
-		// The default role is the alias `pi/slow`, which resolves to the primary.
-		// Startup chose the fallback and recorded that configured string as the
-		// primary to restore, which `initialRetryFallback` carries into the
-		// session. The primary is in cooldown under its own `provider/id`, the
-		// key `noteRetryFallbackCooldown` writes after a failure on it. The check
-		// before each prompt reads the cooldown: a session that read only the
-		// alias string would answer the first turn from the primary.
+	it("serves on the fallback while the model its alias primary resolves to is in cooldown, and returns to that model once the cooldown ends", async () => {
+		// The default role is the alias `pi/slow`, which resolves to the primary, the session's requested model.
+		// The primary is in cooldown under its own `provider/id`, the key the router records after a failure on
+		// it. The run's route choice reads that cooldown: one that read only the alias string would answer the
+		// first turn from the primary.
 		const requestedModels: string[] = [];
 		const mock = createMockModel({ handler: { content: ["answered"] } });
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model: FALLBACK, systemPrompt: ["Test"], tools: [], messages: [] },
+			initialState: { model: PRIMARY, systemPrompt: ["Test"], tools: [], messages: [] },
 			streamFn: (model, context, options) => {
 				requestedModels.push(formatModelString(model));
 				return mock.stream(model, context, options);
@@ -82,7 +77,6 @@ describe("cooldown-expiry restore of a startup fallback", () => {
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"retry.fallbackChains": { default: [formatModelString(FALLBACK)] },
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("slow", formatModelString(PRIMARY));
 		settings.setModelRole("default", "pi/slow");
@@ -94,13 +88,13 @@ describe("cooldown-expiry restore of a startup fallback", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry,
-			initialRetryFallback: { role: "default", originalSelector: "pi/slow", originalThinkingLevel: undefined },
 		});
 		session = started;
 
 		await runTurn(started, "Answer while the primary is in cooldown");
 		expect(requestedModels).toEqual([formatModelString(FALLBACK)]);
 		expect(started.model).toMatchObject({ provider: FALLBACK.provider, id: FALLBACK.id });
+		expect(started.requestedModel).toMatchObject({ provider: PRIMARY.provider, id: PRIMARY.id });
 
 		now += COOLDOWN_MS + 1;
 		await runTurn(started, "Answer after the cooldown");

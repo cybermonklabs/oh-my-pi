@@ -65,7 +65,7 @@ describe("AgentSession turn started by a triggered custom message or a backgroun
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry: { getApiKey: async () => "test-key" } as never,
+			modelRegistry: { getApiKey: async () => "test-key", selectorSuppression: () => undefined } as never,
 			extensionRunner: {
 				emitBeforeAgentStart: async (
 					_prompt: string,
