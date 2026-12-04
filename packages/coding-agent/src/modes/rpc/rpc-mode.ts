@@ -2067,7 +2067,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
 					// detached the run only if it stopped it: a refusal throws while the turn still streams.
 					await goalController.endSessionChange({
-						detachedRun: detachesRun && (result ? !result.cancelled : !session.isStreaming),
+						detachedRun: detachesRun && (result ? !result.cancelled : false),
 					});
 					if (result && !result.cancelled) {
 						// As for the host's new/switch commands: a detached run never yields, so
@@ -2509,7 +2509,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					// turn still streams, and that turn's agent_end still comes; a switch whose load fails aborted it first.
 					const detaches = command.type !== "branch" && command.type !== "fork";
 					await goalController.endSessionChange({
-						detachedRun: detaches && (result ? !result.data.cancelled : !session.isStreaming),
+						detachedRun: detaches && (result ? !result.data.cancelled : false),
 					});
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
