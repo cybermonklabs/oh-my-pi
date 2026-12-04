@@ -2422,6 +2422,7 @@ export async function compact(
 					),
 					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
 					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+					disableReasoning: summaryOptions.thinkingLevel === ThinkingLevel.Off,
 				},
 				signal,
 				{

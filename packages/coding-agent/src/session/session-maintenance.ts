@@ -66,7 +66,6 @@ import type {
 	Model,
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
-import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -750,6 +749,23 @@ export class SessionMaintenance {
 
 	get #model(): Model | undefined {
 		return this.#host.model();
+	}
+
+	/**
+	 * The transport each summarization request of a compaction goes out on, manual or automatic: the session's side
+	 * stream, as the session's other requests outside the agent loop. It brackets the request with the provider
+	 * concurrency cap that brackets the live turn (e.g. `providers.ollama-cloud.maxConcurrency`; chatgpt-codex review
+	 * on #3751) and adds the main loop's thinking budgets and Kimi Code API format, on which a summary request that
+	 * sends the main request's prefix reads its cache. `journal` sees each provider attempt, so a retried or failed one
+	 * is billed too.
+	 */
+	#summaryCompletion(journal: CompletionJournal | undefined): NonNullable<SummaryOptions["completeImpl"]> {
+		return async (requestModel, requestContext, requestOptions) => {
+			const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+			const message = await stream.result();
+			journal?.(message);
+			return message;
+		};
 	}
 
 	/**
@@ -4224,21 +4240,7 @@ export class SessionMaintenance {
 							? (payload, model, signal) =>
 									this.#host.extensionRunner?.emitBeforeProviderRequest(payload, model, signal)
 							: undefined,
-						// Route every summarization HTTP request through the
-						// session's side-stream transport so the provider
-						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
-						// brackets compaction the same way it brackets the live
-						// agent turn — without this, multiple ollama-cloud
-						// subagents auto/manually compacting issued uncapped
-						// summary requests in parallel (chatgpt-codex review on
-						// #3751).
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							const message = await stream.result();
-							// One call per provider attempt, so a retried or failed one is billed too.
-							journal?.(message);
-							return message;
-						},
+						completeImpl: this.#summaryCompletion(journal),
 						onRemoteUsage: journal,
 					},
 				);
@@ -6504,12 +6506,7 @@ export class SessionMaintenance {
 									// prefix does not repeat a successful history request. Other fallbacks and
 									// errors deferred by the inner policy remain owned by this outer loop.
 									oneshotRetry: summaryRetry,
-									// The default transport, wrapped so every provider attempt is journaled.
-									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const message = await completeSimple(requestModel, requestContext, requestOptions);
-										journal?.(message);
-										return message;
-									},
+									completeImpl: this.#summaryCompletion(journal),
 									onRemoteUsage: journal,
 								},
 							);
