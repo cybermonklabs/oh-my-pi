@@ -12,7 +12,9 @@ import type {
 	CreateMentalModelResponse,
 	DocumentResponse,
 	GetMentalModelOptions,
+	HindsightBankConfig,
 	HindsightClientApi,
+	HindsightOperationStatus,
 	ListDocumentsOptions,
 	ListDocumentsResponse,
 	ListMemoriesOptions,
@@ -133,6 +135,14 @@ export class RemoteHindsightClient implements HindsightClientApi {
 
 	getMentalModelHistory(bankId: string, mentalModelId: string): Promise<MentalModelHistoryEntry[]> {
 		return this.#remote.call("getMentalModelHistory", bankId, mentalModelId);
+	}
+
+	getOperation(bankId: string, operationId: string): Promise<HindsightOperationStatus> {
+		return this.#remote.call("getOperation", bankId, operationId);
+	}
+
+	getBankConfig(bankId: string): Promise<HindsightBankConfig> {
+		return this.#remote.call("getBankConfig", bankId);
 	}
 }
 

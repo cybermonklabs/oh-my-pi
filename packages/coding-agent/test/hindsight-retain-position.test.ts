@@ -11,13 +11,16 @@
  * under the same document id, which the bank replaces, and no message lands in two documents.
  */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import {
-	type BankRequest,
+	APPEND_DOC_ID_RE,
+	appendConfig,
 	arrival,
+	type BankRequest,
 	branchAt,
 	type CopyTurn,
 	cleanUp,
@@ -41,7 +44,7 @@ import {
 	markersIn,
 	messageTexts,
 	messageTextsOf,
-	newestPending,
+	newestAnyPendingId,
 	newSession,
 	onCopy,
 	otherSession,
@@ -83,9 +86,9 @@ interface Lifecycle {
 }
 
 /** Same process: three turns, each retained at its end. */
-async function sameProcess(): Promise<Lifecycle> {
+async function sameProcess(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const bank = new FakeBank();
-	const omp = new Process(newSession(tempDir()), bank);
+	const omp = new Process(newSession(tempDir()), bank, config);
 	for (const n of ["one", "two", "three"]) {
 		omp.userTurn(`question ${n}`);
 		await omp.endTurn();
@@ -95,26 +98,26 @@ async function sameProcess(): Promise<Lifecycle> {
 }
 
 /** A new process: a card's turn after the last retain is sent by the process that resumes the session. */
-async function newProcess(): Promise<Lifecycle> {
+async function newProcess(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	first.cardTurn("card one");
 	await first.endTurn();
 	const file = sessionFileOf(first.sessionManager);
 	await first.exit();
-	const second = new Process(await reopen(dir, file), bank);
+	const second = new Process(await reopen(dir, file), bank, config);
 	await second.endTurn();
 	await second.exit();
 	return { bank, mustHold: [...turn("one"), "reply to card one"], mayRepeat: [] };
 }
 
 /** `/clear`, then a card's turn and a user turn. */
-async function afterClear(): Promise<Lifecycle> {
+async function afterClear(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const bank = new FakeBank();
-	const omp = new Process(newSession(tempDir()), bank);
+	const omp = new Process(newSession(tempDir()), bank, config);
 	omp.userTurn("question one");
 	await omp.endTurn();
 	omp.clear("provider-after-clear");
@@ -127,10 +130,10 @@ async function afterClear(): Promise<Lifecycle> {
 }
 
 /** A fork (`SessionManager.fork()`), in this process and the next. */
-async function afterFork(): Promise<Lifecycle> {
+async function afterFork(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const omp = new Process(newSession(dir), bank);
+	const omp = new Process(newSession(dir), bank, config);
 	omp.userTurn("question one");
 	await omp.endTurn();
 	const forked = await omp.sessionManager.fork();
@@ -140,7 +143,7 @@ async function afterFork(): Promise<Lifecycle> {
 	omp.cardTurn("card in fork");
 	await omp.endTurn();
 	await omp.exit();
-	const resumed = new Process(await reopen(dir, forked.newSessionFile), bank);
+	const resumed = new Process(await reopen(dir, forked.newSessionFile), bank, config);
 	resumed.cardTurn("second card in fork");
 	await resumed.endTurn();
 	await resumed.exit();
@@ -152,15 +155,15 @@ async function afterFork(): Promise<Lifecycle> {
 }
 
 /** A session switch to another session and back. */
-async function afterSwitch(): Promise<Lifecycle> {
+async function afterSwitch(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const other = new Process(newSession(dir), bank);
+	const other = new Process(newSession(dir), bank, config);
 	other.userTurn("other question");
 	await other.endTurn();
 	const otherFile = sessionFileOf(other.sessionManager);
 	await other.exit();
-	const omp = new Process(newSession(dir), bank);
+	const omp = new Process(newSession(dir), bank, config);
 	omp.userTurn("question one");
 	await omp.endTurn();
 	const firstFile = sessionFileOf(omp.sessionManager);
@@ -229,9 +232,9 @@ async function withOverlap(): Promise<Lifecycle> {
 }
 
 /** A card's turn, which no user message started, then a user turn. */
-async function afterCardTurn(): Promise<Lifecycle> {
+async function afterCardTurn(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const bank = new FakeBank();
-	const omp = new Process(newSession(tempDir()), bank);
+	const omp = new Process(newSession(tempDir()), bank, config);
 	omp.userTurn("question one");
 	await omp.endTurn();
 	omp.cardTurn("card one");
@@ -243,7 +246,7 @@ async function afterCardTurn(): Promise<Lifecycle> {
 }
 
 /** No marker: a session written before markers existed sends today's window once, and not `old question one`. */
-async function withoutMarker(): Promise<Lifecycle> {
+async function withoutMarker(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const dir = tempDir();
 	const legacy = newSession(dir);
 	const writer = new Process(legacy, new FakeBank(), { autoRetain: false });
@@ -253,7 +256,7 @@ async function withoutMarker(): Promise<Lifecycle> {
 	const file = sessionFileOf(legacy);
 	await writer.exit();
 	const bank = new FakeBank();
-	const omp = new Process(await reopen(dir, file), bank);
+	const omp = new Process(await reopen(dir, file), bank, config);
 	await omp.endTurn();
 	await omp.exit();
 	return { bank, mustHold: ["old question two", "reply to old question two", "reply to old card"], mayRepeat: [] };
@@ -269,15 +272,15 @@ interface StopRun extends Lifecycle {
 }
 
 /** q1 answered; q2's retain held as `mode` says, and the process stopped; a new process reopens the file; q3. */
-async function stopAfterSend(mode: HoldMode): Promise<StopRun> {
+async function stopAfterSend(mode: HoldMode, config: Partial<HindsightConfig> = {}): Promise<StopRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	const { request: held, file } = await holdAndStop(first, "question two", mode);
 	const resumedFrom = bank.requests.length;
-	const second = new Process(await reopen(dir, file), bank);
+	const second = new Process(await reopen(dir, file), bank, config);
 	second.userTurn("question three");
 	await second.endTurn();
 	await second.exit();
@@ -292,17 +295,17 @@ async function stopAfterSend(mode: HoldMode): Promise<StopRun> {
 }
 
 /** q1 and q2 answered; a stop; a new process reopens the file; q3. */
-async function stopAfterAnswer(): Promise<Lifecycle> {
+async function stopAfterAnswer(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	first.userTurn("question two");
 	await first.endTurn();
 	const file = sessionFileOf(first.sessionManager);
 	await first.stop();
-	const second = new Process(await reopen(dir, file), bank);
+	const second = new Process(await reopen(dir, file), bank, config);
 	second.userTurn("question three");
 	await second.endTurn();
 	await second.exit();
@@ -319,9 +322,9 @@ interface FailedFlushRun extends Lifecycle {
 }
 
 /** q1 answered; the session's flush fails once during q2's turn end; q3. */
-async function failedFlush(): Promise<FailedFlushRun> {
+async function failedFlush(config: Partial<HindsightConfig> = {}): Promise<FailedFlushRun> {
 	const bank = new FakeBank();
-	const omp = new Process(newSession(tempDir()), bank);
+	const omp = new Process(newSession(tempDir()), bank, config);
 	omp.userTurn("question one");
 	await omp.endTurn();
 	const flush = vi.spyOn(omp.sessionManager, "flush").mockRejectedValueOnce(new Error("disk"));
@@ -418,16 +421,16 @@ interface SecondStateRun extends Lifecycle {
 }
 
 /** q1; q2 held by state A; a second state B on the same session manager (a backend rebuild); q3 on B; A answered late; q4 on B. */
-async function secondState(): Promise<SecondStateRun> {
+async function secondState(config: Partial<HindsightConfig> = {}): Promise<SecondStateRun> {
 	const bank = new FakeBank();
-	const a = new Process(newSession(tempDir()), bank);
+	const a = new Process(newSession(tempDir()), bank, config);
 	a.userTurn("question one");
 	await a.endTurn();
 	const held = bank.next("store-and-hold");
 	a.userTurn("question two");
 	a.emitEnd();
 	await arrival(held, "state A's retain of question two");
-	const b = new Process(a.sessionManager, bank);
+	const b = new Process(a.sessionManager, bank, config);
 	b.userTurn("question three");
 	await b.endTurn();
 	const markersAtRelease = markersIn(a.sessionManager);
@@ -489,22 +492,24 @@ async function markerWithDocumentTime(): Promise<Lifecycle> {
 }
 
 /** q1 answered; a card's turn (no retain); exit; a process holds the card reply's retain and stops; a third process. */
-async function stopAfterOneMessage(): Promise<Lifecycle & { held: BankRequest; last: BankRequest | undefined }> {
+async function stopAfterOneMessage(
+	config: Partial<HindsightConfig> = {},
+): Promise<Lifecycle & { held: BankRequest; last: BankRequest | undefined }> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	first.cardTurn("card one");
 	await first.endTurn();
 	const file = sessionFileOf(first.sessionManager);
 	await first.exit();
-	const second = new Process(await reopen(dir, file), bank);
+	const second = new Process(await reopen(dir, file), bank, config);
 	const held = bank.next("store-and-hold");
 	second.emitEnd();
 	await arrival(held, "the retain of card one's reply");
 	await second.stop();
-	const third = new Process(await reopen(dir, file), bank);
+	const third = new Process(await reopen(dir, file), bank, config);
 	await third.endTurn();
 	await third.exit();
 	return {
@@ -554,16 +559,17 @@ interface TwoStatesRun extends Lifecycle {
  */
 async function twoStatesResend(
 	checkHeld?: (held: BankRequest, a: BankRequest, b: BankRequest) => void,
+	config: Partial<HindsightConfig> = {},
 ): Promise<TwoStatesRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	const { request: held, file } = await holdAndStop(first, "question two");
 	const sessionManager = await reopen(dir, file);
-	const a = new Process(sessionManager, bank);
-	const b = new Process(sessionManager, bank);
+	const a = new Process(sessionManager, bank, config);
+	const b = new Process(sessionManager, bank, config);
 	try {
 		a.userTurn("question three");
 		const aHeld = bank.next("store-and-hold");
@@ -596,14 +602,16 @@ async function twoStatesResend(
 }
 
 /** q1; q2 held and stopped; reopen; q2's reply rewritten in place under its id; q3. */
-async function rewriteWhilePending(): Promise<Lifecycle & { held: BankRequest; resend: BankRequest | undefined }> {
+async function rewriteWhilePending(
+	config: Partial<HindsightConfig> = {},
+): Promise<Lifecycle & { held: BankRequest; resend: BankRequest | undefined }> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	const { request: held, file } = await holdAndStop(first, "question two");
-	const second = new Process(await reopen(dir, file), bank);
+	const second = new Process(await reopen(dir, file), bank, config);
 	rewriteReply(second.sessionManager, "reply to question two", "reply to question two, rewritten");
 	await second.sessionManager.rewriteEntries();
 	const resumedFrom = bank.requests.length;
@@ -693,10 +701,10 @@ interface BranchBackRun extends Lifecycle {
 }
 
 /** q1 and q2 answered; the leaf moved back to q1's reply and at once `/memory enqueue`, held and stopped; reopen; q3. */
-async function enqueueAfterBranchBack(): Promise<BranchBackRun> {
+async function enqueueAfterBranchBack(config: Partial<HindsightConfig> = {}): Promise<BranchBackRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	first.userTurn("question two");
@@ -716,7 +724,7 @@ async function enqueueAfterBranchBack(): Promise<BranchBackRun> {
 	const file = sessionFileOf(sessionManager);
 	await first.stop();
 	const resumedFrom = bank.requests.length;
-	const second = new Process(await reopen(dir, file), bank);
+	const second = new Process(await reopen(dir, file), bank, config);
 	second.userTurn("question three");
 	await second.endTurn();
 	await second.exit();
@@ -742,10 +750,10 @@ interface ClearRun extends Lifecycle {
 }
 
 /** q1 answered; a `/clear` during the flush before q2's first send (a new provider id); q2 held and stopped; reopen; q3. */
-async function clearDuringFlush(): Promise<ClearRun> {
+async function clearDuringFlush(config: Partial<HindsightConfig> = {}): Promise<ClearRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	const before = first.state.sessionId;
@@ -757,7 +765,7 @@ async function clearDuringFlush(): Promise<ClearRun> {
 	});
 	const { request: sent, file } = await holdAndStop(first, "question two");
 	const resumedFrom = bank.requests.length;
-	const second = new Process(await reopen(dir, file), bank);
+	const second = new Process(await reopen(dir, file), bank, config);
 	second.userTurn("question three");
 	await second.endTurn();
 	await second.exit();
@@ -777,30 +785,42 @@ interface ForkAtRun extends Lifecycle, CopyTurn {
 }
 
 /** q1 and q2 answered; a copy at the message `text`; `exit()`; a process on the copy's file; qf. */
-async function forkAfterRetains(text: string): Promise<ForkAtRun> {
+async function forkAfterRetains(text: string, config: Partial<HindsightConfig> = {}): Promise<ForkAtRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const parent = new Process(newSession(dir), bank);
+	const parent = new Process(newSession(dir), bank, config);
 	for (const n of ["one", "two"]) {
 		parent.userTurn(`question ${n}`);
 		await parent.endTurn();
 	}
 	const forkedAt = entryIdOf(parent.sessionManager, text);
-	const copy = await onCopy(dir, bank, await branchAt(parent, forkedAt), omp => omp.userTurn("question in fork"));
+	const copy = await onCopy(
+		dir,
+		bank,
+		await branchAt(parent, forkedAt),
+		omp => omp.userTurn("question in fork"),
+		config,
+	);
 	return { bank, forkedAt, ...copy, mustHold: [...turn("one"), ...turn("two"), ...turn("in fork")], mayRepeat: [] };
 }
 
 /** q1 answered; `resetLeaf()`, so q2, with no turn end, starts a new root; a copy at r2, which holds neither q1, r1 nor q1's marker; qf. */
-async function forkAfterLeafReset(): Promise<ForkAtRun> {
+async function forkAfterLeafReset(config: Partial<HindsightConfig> = {}): Promise<ForkAtRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const parent = new Process(newSession(dir), bank);
+	const parent = new Process(newSession(dir), bank, config);
 	parent.userTurn("question one");
 	await parent.endTurn();
 	parent.sessionManager.resetLeaf();
 	parent.userTurn("question two");
 	const forkedAt = entryIdOf(parent.sessionManager, "reply to question two");
-	const copy = await onCopy(dir, bank, await branchAt(parent, forkedAt), omp => omp.userTurn("question in fork"));
+	const copy = await onCopy(
+		dir,
+		bank,
+		await branchAt(parent, forkedAt),
+		omp => omp.userTurn("question in fork"),
+		config,
+	);
 	return { bank, forkedAt, ...copy, mustHold: [...turn("one"), ...turn("two"), ...turn("in fork")], mayRepeat: [] };
 }
 
@@ -823,14 +843,15 @@ async function copyOfStoppedParent(
 	bank: FakeBank,
 	stopped: { request: BankRequest; file: string },
 	forkAt: (sessionManager: SessionManager) => string,
+	config: Partial<HindsightConfig> = {},
 ): Promise<ResendRun> {
-	const parent = new Process(await reopen(dir, stopped.file), bank);
+	const parent = new Process(await reopen(dir, stopped.file), bank, config);
 	const sessionManager = parent.sessionManager;
 	const at = forkAt(sessionManager);
 	const questionTwo = entryIdOf(sessionManager, "question two");
 	const replyTwo = entryIdOf(sessionManager, "reply to question two");
-	const copy = await onCopy(dir, bank, await branchAt(parent, at), omp => omp.userTurn("question in fork"));
-	const parentResumed = await resumeParent(dir, bank, stopped.file);
+	const copy = await onCopy(dir, bank, await branchAt(parent, at), omp => omp.userTurn("question in fork"), config);
+	const parentResumed = await resumeParent(dir, bank, stopped.file, config);
 	return {
 		bank,
 		held: stopped.request,
@@ -844,42 +865,57 @@ async function copyOfStoppedParent(
 }
 
 /** A process resumes the parent's `file` and ends a turn with no new message: the requests it made. */
-async function resumeParent(dir: TempDir, bank: FakeBank, file: string): Promise<BankRequest[]> {
+async function resumeParent(
+	dir: TempDir,
+	bank: FakeBank,
+	file: string,
+	config: Partial<HindsightConfig> = {},
+): Promise<BankRequest[]> {
 	const from = bank.requests.length;
-	const parent = new Process(await reopen(dir, file), bank);
+	const parent = new Process(await reopen(dir, file), bank, config);
 	await parent.endTurn();
 	await parent.exit();
 	return bank.requests.slice(from);
 }
 
 /** q1 answered; q2's retain held as `mode` says and stopped; a copy of the parent's file at the message `text`; qf. */
-async function forkInsideHeldWindow(text: string, mode: HoldMode): Promise<ResendRun> {
+async function forkInsideHeldWindow(
+	text: string,
+	mode: HoldMode,
+	config: Partial<HindsightConfig> = {},
+): Promise<ResendRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	const stopped = await holdAndStop(first, "question two", mode);
-	return copyOfStoppedParent(dir, bank, stopped, sessionManager => entryIdOf(sessionManager, text));
+	return copyOfStoppedParent(dir, bank, stopped, sessionManager => entryIdOf(sessionManager, text), config);
 }
 
 /**
  * q1 answered; the leaf moved back to r1, so q1's marker is off the path of what follows; q2's
  * retain held (stored) and stopped; a copy of the parent's file at its leaf; qf.
  */
-async function copyWithMarkerOffPath(): Promise<ResendRun> {
+async function copyWithMarkerOffPath(config: Partial<HindsightConfig> = {}): Promise<ResendRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	first.sessionManager.branch(entryIdOf(first.sessionManager, "reply to question one"));
 	const stopped = await holdAndStop(first, "question two");
-	return copyOfStoppedParent(dir, bank, stopped, sessionManager => {
-		const leaf = sessionManager.getLeafId();
-		if (!leaf) throw new Error("the parent's file has no leaf");
-		return leaf;
-	});
+	return copyOfStoppedParent(
+		dir,
+		bank,
+		stopped,
+		sessionManager => {
+			const leaf = sessionManager.getLeafId();
+			if (!leaf) throw new Error("the parent's file has no leaf");
+			return leaf;
+		},
+		config,
+	);
 }
 
 /**
@@ -887,10 +923,10 @@ async function copyWithMarkerOffPath(): Promise<ResendRun> {
  * r2 at the file's end, held as `mode` says and stopped; a copy of the parent's file at q2's
  * pending record where the file holds one, else at q2; qf.
  */
-async function copyWithoutWindowEnd(mode: HoldMode): Promise<ResendRun> {
+async function copyWithoutWindowEnd(mode: HoldMode, config: Partial<HindsightConfig> = {}): Promise<ResendRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	await first.endTurn();
 	first.userTurn("question two");
@@ -904,10 +940,10 @@ async function copyWithoutWindowEnd(mode: HoldMode): Promise<ResendRun> {
 		dir,
 		bank,
 		{ request: heldRequest(held), file },
-		sessionManager => newestPending(sessionManager.getEntries())?.id ?? entryIdOf(sessionManager, "question two"),
+		sessionManager => newestAnyPendingId(sessionManager.getEntries()) ?? entryIdOf(sessionManager, "question two"),
+		config,
 	);
 }
-
 /** A held retain the bank stored and one it did not, with the ending of each case's row name. */
 const HELD_WINDOW_CASES: [mode: HoldMode, ending: string][] = [
 	["store-and-hold", ", when the bank had stored it"],
@@ -933,10 +969,13 @@ interface FirstWindowRun extends Lifecycle, CopyTurn {
  * `end` says; a process reopens the parent's file with no turn and makes a copy at r1; on the
  * copy, qf, or a card's turn where the window was answered.
  */
-async function forkBeforeFirstWindow(end: FirstWindowEnd): Promise<FirstWindowRun> {
+async function forkBeforeFirstWindow(
+	end: FirstWindowEnd,
+	config: Partial<HindsightConfig> = {},
+): Promise<FirstWindowRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	let file: string;
 	if (end === "answered") {
@@ -947,11 +986,15 @@ async function forkBeforeFirstWindow(end: FirstWindowEnd): Promise<FirstWindowRu
 	} else {
 		file = (await holdAndStop(first, "question two", end)).file;
 	}
-	const parent = new Process(await reopen(dir, file), bank);
+	const parent = new Process(await reopen(dir, file), bank, config);
 	const replyOne = entryIdOf(parent.sessionManager, "reply to question one");
 	const answered = end === "answered";
-	const copy = await onCopy(dir, bank, await branchAt(parent, replyOne), omp =>
-		answered ? omp.cardTurn("card one") : omp.userTurn("question in fork"),
+	const copy = await onCopy(
+		dir,
+		bank,
+		await branchAt(parent, replyOne),
+		omp => (answered ? omp.cardTurn("card one") : omp.userTurn("question in fork")),
+		config,
 	);
 	return {
 		bank,
@@ -983,10 +1026,10 @@ interface ForkOfForkRun extends Lifecycle, CopyTurn {
  * copy one's file, with no turn, makes copy two at r1; card two's turn on copy two; then a
  * process resumes the parent's file and ends a turn with no new message.
  */
-async function forkOfForkBeforeResend(): Promise<ForkOfForkRun> {
+async function forkOfForkBeforeResend(config: Partial<HindsightConfig> = {}): Promise<ForkOfForkRun> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const first = new Process(newSession(dir), bank);
+	const first = new Process(newSession(dir), bank, config);
 	first.userTurn("question one");
 	first.userTurn("question two");
 	first.sessionManager.branch(entryIdOf(first.sessionManager, "reply to question one"));
@@ -996,14 +1039,20 @@ async function forkOfForkBeforeResend(): Promise<ForkOfForkRun> {
 	await arrival(held, "the retain of question two and card one's reply");
 	const file = sessionFileOf(first.sessionManager);
 	await first.stop();
-	const parent = new Process(await reopen(dir, file), bank);
-	const pending = newestPending(parent.sessionManager.getEntries());
+	const parent = new Process(await reopen(dir, file), bank, config);
+	const pendingId = newestAnyPendingId(parent.sessionManager.getEntries());
 	const replyOne = entryIdOf(parent.sessionManager, "reply to question one");
 	const cardReply = entryIdOf(parent.sessionManager, "reply to card one");
-	const onCopyOne = new Process(await reopen(dir, await branchAt(parent, pending?.id ?? cardReply)), bank);
+	const onCopyOne = new Process(await reopen(dir, await branchAt(parent, pendingId ?? cardReply)), bank, config);
 	const copyOne = onCopyOne.sessionManager.getEntries();
-	const copyTwo = await onCopy(dir, bank, await branchAt(onCopyOne, replyOne), omp => omp.cardTurn("card two"));
-	const parentResumed = await resumeParent(dir, bank, file);
+	const copyTwo = await onCopy(
+		dir,
+		bank,
+		await branchAt(onCopyOne, replyOne),
+		omp => omp.cardTurn("card two"),
+		config,
+	);
+	const parentResumed = await resumeParent(dir, bank, file, config);
 	return {
 		bank,
 		held: heldRequest(held),
@@ -1025,8 +1074,9 @@ async function forkOfForkBeforeResend(): Promise<ForkOfForkRun> {
 async function enqueueAtMovedLeafAndStop(
 	dir: TempDir,
 	bank: FakeBank,
+	config: Partial<HindsightConfig> = {},
 ): Promise<{ file: string; secondPendingId: string | undefined }> {
-	const omp = new Process(newSession(dir), bank);
+	const omp = new Process(newSession(dir), bank, config);
 	omp.userTurn("question one");
 	await omp.endTurn();
 	bank.blocking = true;
@@ -1044,23 +1094,23 @@ async function enqueueAtMovedLeafAndStop(
 	void omp.enqueue();
 	await arrival(held, "the second enqueue");
 	const file = sessionFileOf(omp.sessionManager);
-	const secondPendingId = newestPending(omp.sessionManager.getEntries())?.id;
+	const secondPendingId = newestAnyPendingId(omp.sessionManager.getEntries());
 	await omp.stop();
 	return { file, secondPendingId };
 }
 
 /** Stop from {@link enqueueAtMovedLeafAndStop}, resume with q3, fork at q3's parent, then two new turns in the copy. */
-async function forkToEditAfterMovedEnqueue(): Promise<Lifecycle> {
+async function forkToEditAfterMovedEnqueue(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const { file } = await enqueueAtMovedLeafAndStop(dir, bank);
-	const resumed = new Process(await reopen(dir, file), bank);
+	const { file } = await enqueueAtMovedLeafAndStop(dir, bank, config);
+	const resumed = new Process(await reopen(dir, file), bank, config);
 	resumed.userTurn("question three");
 	await resumed.endTurn();
 	const q3 = resumed.sessionManager.getEntry(entryIdOf(resumed.sessionManager, "question three"));
 	if (!q3?.parentId) throw new Error("question three had no parent");
 	const copyFile = await branchAt(resumed, q3.parentId);
-	const fork = new Process(await reopen(dir, copyFile), bank);
+	const fork = new Process(await reopen(dir, copyFile), bank, config);
 	for (const text of ["question edited", "question after edit"]) {
 		fork.userTurn(text);
 		await fork.endTurn();
@@ -1074,15 +1124,15 @@ async function forkToEditAfterMovedEnqueue(): Promise<Lifecycle> {
 }
 
 /** Stop from {@link enqueueAtMovedLeafAndStop}, fork directly at the second record, then two new turns in the copy. */
-async function copyAtPassedOverRecord(): Promise<Lifecycle> {
+async function copyAtPassedOverRecord(config: Partial<HindsightConfig> = {}): Promise<Lifecycle> {
 	const dir = tempDir();
 	const bank = new FakeBank();
-	const { file, secondPendingId } = await enqueueAtMovedLeafAndStop(dir, bank);
-	const parent = new Process(await reopen(dir, file), bank);
+	const { file, secondPendingId } = await enqueueAtMovedLeafAndStop(dir, bank, config);
+	const parent = new Process(await reopen(dir, file), bank, config);
 	const forkAt = secondPendingId ?? parent.sessionManager.getLeafId();
 	if (!forkAt) throw new Error("the parent's file has no leaf");
 	const copyFile = await branchAt(parent, forkAt);
-	const fork = new Process(await reopen(dir, copyFile), bank);
+	const fork = new Process(await reopen(dir, copyFile), bank, config);
 	for (const text of ["question fork", "question fork two"]) {
 		fork.userTurn(text);
 		await fork.endTurn();
@@ -1094,7 +1144,6 @@ async function copyAtPassedOverRecord(): Promise<Lifecycle> {
 		mayRepeat: turn("one"),
 	};
 }
-
 /**
  * The copy's only request sends qf under the copy's own id; the parent's resume first sends its
  * held window again under its own document id and session_id, with the text it sent before the
@@ -2192,7 +2241,7 @@ interface SqlStopRun extends Lifecycle {
  * In `backend`: q1 answered; when q2's request arrives, a second client reads the session
  * through `SessionManager.open`; q2 held and stopped; a new storage resumes the session; q3.
  */
-async function sqlStoreStop(backend: SqlBackend): Promise<SqlStopRun> {
+async function sqlStoreStop(backend: SqlBackend, config: Partial<HindsightConfig> = {}): Promise<SqlStopRun> {
 	const dir = tempDir();
 	const table = `omp_retain_stop_${process.pid}_${Math.floor(Math.random() * 1e9)}`;
 	const connect = () => new SQL(backend.url ?? `sqlite://${dir.join("sessions.db")}`);
@@ -2201,7 +2250,7 @@ async function sqlStoreStop(backend: SqlBackend): Promise<SqlStopRun> {
 	try {
 		const firstClient = connect();
 		const firstStorage = await SqlSessionStorage.create({ client: firstClient, table });
-		const first = new Process(SessionManager.create(dir.path(), sessionDir, firstStorage), bank);
+		const first = new Process(SessionManager.create(dir.path(), sessionDir, firstStorage), bank, config);
 		first.userTurn("question one");
 		// A new SQL-stored session's first write lands asynchronously; wait for it, as the round trip does.
 		await first.sessionManager.flush();
@@ -2230,7 +2279,7 @@ async function sqlStoreStop(backend: SqlBackend): Promise<SqlStopRun> {
 
 		const secondClient = connect();
 		const secondStorage = await SqlSessionStorage.create({ client: secondClient, table });
-		const second = new Process(await SessionManager.open(file, sessionDir, secondStorage), bank);
+		const second = new Process(await SessionManager.open(file, sessionDir, secondStorage), bank, config);
 		second.userTurn("question three");
 		await second.endTurn();
 		await second.exit();
@@ -2321,81 +2370,120 @@ describe("Hindsight retain: every way a session goes on sends each message", () 
 	beforeEach(startClock);
 	afterEach(stopClock);
 
-	/** Each way a session goes on, as the scenario that its own row also runs. */
-	const LIFECYCLES: [name: string, scenario: () => Promise<Lifecycle>][] = [
-		["same process", sameProcess],
-		["a new process", newProcess],
-		["/clear", afterClear],
-		["a fork", afterFork],
-		["a fork at a reply after its retain", () => forkAfterRetains("reply to question two")],
-		["a fork at a message inside a retained window", () => forkAfterRetains("question two")],
+	type InventoryMode = "last-turn" | "append";
+	const BOTH: readonly InventoryMode[] = ["last-turn", "append"];
+	const LAST_TURN_ONLY: readonly InventoryMode[] = ["last-turn"];
+	const configFor = (mode: InventoryMode): Partial<HindsightConfig> => (mode === "append" ? appendConfig() : {});
+
+	/** Each way a session goes on, as the scenario that its own row also runs, with the modes it runs in. */
+	const LIFECYCLES: [
+		name: string,
+		modes: readonly InventoryMode[],
+		scenario: (config: Partial<HindsightConfig>) => Promise<Lifecycle>,
+	][] = [
+		["same process", BOTH, sameProcess],
+		["a new process", BOTH, newProcess],
+		["/clear", BOTH, afterClear],
+		["a fork", BOTH, afterFork],
+		["a fork at a reply after its retain", BOTH, config => forkAfterRetains("reply to question two", config)],
+		["a fork at a message inside a retained window", BOTH, config => forkAfterRetains("question two", config)],
 		[
 			"a fork at a reply whose window's record is off the copied path, then the parent's resume",
-			() => forkInsideHeldWindow("reply to question two", "store-and-hold"),
+			BOTH,
+			config => forkInsideHeldWindow("reply to question two", "store-and-hold", config),
 		],
 		[
 			"a fork at a message inside an unfinished window, then the parent's resume, when the bank had stored it",
-			() => forkInsideHeldWindow("question two", "store-and-hold"),
+			BOTH,
+			config => forkInsideHeldWindow("question two", "store-and-hold", config),
 		],
 		[
 			"a fork at a message inside an unfinished window, then the parent's resume, when the bank had not stored it",
-			() => forkInsideHeldWindow("question two", "drop-and-hold"),
+			BOTH,
+			config => forkInsideHeldWindow("question two", "drop-and-hold", config),
 		],
 		[
 			"a copy that holds an unfinished window whose older marker is off its path, then the parent's resume",
+			BOTH,
 			copyWithMarkerOffPath,
 		],
 		[
 			"a copy that holds an unfinished window's first messages but not its last entry, then the parent's resume, when the bank had stored it",
-			() => copyWithoutWindowEnd("store-and-hold"),
+			BOTH,
+			config => copyWithoutWindowEnd("store-and-hold", config),
 		],
 		[
 			"a copy that holds an unfinished window's first messages but not its last entry, then the parent's resume, when the bank had not stored it",
-			() => copyWithoutWindowEnd("drop-and-hold"),
+			BOTH,
+			config => copyWithoutWindowEnd("drop-and-hold", config),
 		],
 		[
 			"a fork before a session's first window, when the bank had stored that window",
-			() => forkBeforeFirstWindow("store-and-hold"),
+			BOTH,
+			config => forkBeforeFirstWindow("store-and-hold", config),
 		],
 		[
 			"a fork before a session's first window, when the bank had not stored that window",
-			() => forkBeforeFirstWindow("drop-and-hold"),
+			BOTH,
+			config => forkBeforeFirstWindow("drop-and-hold", config),
 		],
 		[
 			"a fork before a session's first window, when that window was answered",
-			() => forkBeforeFirstWindow("answered"),
+			BOTH,
+			config => forkBeforeFirstWindow("answered", config),
 		],
-		["a fork whose copy holds no message at or before the parent's position", forkAfterLeafReset],
-		["a fork of a fork made before the resend, then the parent's resume", forkOfForkBeforeResend],
-		["a session switch", afterSwitch],
-		["/memory enqueue", afterEnqueue],
-		["retainOverlapTurns: 1", withOverlap],
-		["a card's turn", afterCardTurn],
-		["no marker", withoutMarker],
-		["a stop after a stored send", () => stopAfterSend("store-and-hold")],
-		["a stop after a stored send of one message (a card's reply)", stopAfterOneMessage],
-		["a stop after a send not stored", () => stopAfterSend("drop-and-hold")],
-		["a stop after an answer", stopAfterAnswer],
-		["a failed flush", failedFlush],
-		["a pending record whose parent is gone", pendingRecordGone],
-		["a second state on the session", secondState],
-		["two states that send one unfinished window again", () => twoStatesResend()],
-		["an entry's text rewritten in place while its window is pending", rewriteWhilePending],
-		["a clock that repeats or goes back", clockRepeatsOrGoesBack],
-		["a marker with a documentTime", markerWithDocumentTime],
-		["the SQLite store, with a stop", () => sqlStoreStop(SQLITE)],
-		["an enqueue after a branch move back", enqueueAfterBranchBack],
-		["a /clear during a send's flush", clearDuringFlush],
-		["a fork that edits a message again after an enqueue at a moved leaf", forkToEditAfterMovedEnqueue],
-		["a copy whose newest record lost its window's last entry", copyAtPassedOverRecord],
+		["a fork whose copy holds no message at or before the parent's position", BOTH, forkAfterLeafReset],
+		["a fork of a fork made before the resend, then the parent's resume", BOTH, forkOfForkBeforeResend],
+		["a session switch", BOTH, afterSwitch],
+		["/memory enqueue", LAST_TURN_ONLY, () => afterEnqueue()],
+		["retainOverlapTurns: 1", LAST_TURN_ONLY, () => withOverlap()],
+		["a card's turn", BOTH, afterCardTurn],
+		["no marker", BOTH, withoutMarker],
+		["a stop after a stored send", BOTH, config => stopAfterSend("store-and-hold", config)],
+		["a stop after a stored send of one message (a card's reply)", BOTH, stopAfterOneMessage],
+		["a stop after a send not stored", BOTH, config => stopAfterSend("drop-and-hold", config)],
+		["a stop after an answer", BOTH, stopAfterAnswer],
+		["a failed flush", BOTH, failedFlush],
+		["a pending record whose parent is gone", LAST_TURN_ONLY, () => pendingRecordGone()],
+		["a second state on the session", BOTH, secondState],
+		["two states that send one unfinished window again", BOTH, config => twoStatesResend(undefined, config)],
+		["an entry's text rewritten in place while its window is pending", BOTH, rewriteWhilePending],
+		["a clock that repeats or goes back", LAST_TURN_ONLY, () => clockRepeatsOrGoesBack()],
+		["a marker with a documentTime", LAST_TURN_ONLY, () => markerWithDocumentTime()],
+		["the SQLite store, with a stop", BOTH, config => sqlStoreStop(SQLITE, config)],
+		["an enqueue after a branch move back", BOTH, enqueueAfterBranchBack],
+		["a /clear during a send's flush", BOTH, clearDuringFlush],
+		["a fork that edits a message again after an enqueue at a moved leaf", BOTH, forkToEditAfterMovedEnqueue],
+		["a copy whose newest record lost its window's last entry", BOTH, copyAtPassedOverRecord],
 	];
 
-	it.each(LIFECYCLES)(
-		"%s: the bank holds the messages this way must send, each in one document unless it resends them on purpose",
-		async (_name, scenario) => {
-			const { bank, mustHold, mayRepeat } = await scenario();
+	const LIFECYCLE_RUNS: [
+		name: string,
+		mode: InventoryMode,
+		scenario: (config: Partial<HindsightConfig>) => Promise<Lifecycle>,
+	][] = LIFECYCLES.flatMap(([name, modes, scenario]) => modes.map(mode => [name, mode, scenario] as const));
+
+	it.each(LIFECYCLE_RUNS)(
+		"%s [%s]: the bank holds the messages this way must send, each in one document unless it resends them on purpose",
+		async (_name, mode, scenario) => {
+			const { bank, mustHold, mayRepeat } = await scenario(configFor(mode));
 
 			const documents = bank.documentTexts();
+			if (mode === "append") {
+				const docIds = [...bank.documents.keys()];
+				expect(docIds.length).toBeGreaterThan(0);
+				const sessionPrefixes: string[] = [];
+				for (const docId of docIds) {
+					const match = APPEND_DOC_ID_RE.exec(docId);
+					expect(match).not.toBeNull();
+					if (match) sessionPrefixes.push(match[1]!);
+				}
+				// One document per session in this scope.
+				expect(new Set(sessionPrefixes).size).toBe(sessionPrefixes.length);
+				// Every message appears exactly once across (and within) the session documents.
+				expect(documents.flat().sort()).toEqual([...mustHold].sort());
+				return;
+			}
 			const held = [...new Set(documents.flat())];
 			expect([...held].sort()).toEqual([...new Set(mustHold)].sort());
 			const repeated = held.filter(

@@ -57,11 +57,25 @@ export interface RecallResult {
 	text: string;
 	type?: string | null;
 	mentioned_at?: string | null;
+	/** The metadata of the document the memory came from; `null` when it was retained without any. */
+	metadata?: Record<string, unknown> | null;
+	/** For an observation, the ids of the facts it was consolidated from (keys of {@link RecallResponse.source_facts}). */
+	source_fact_ids?: string[] | null;
+	[key: string]: unknown;
+}
+
+/** One source fact of a recall answer asked for with `include.source_facts`. */
+export interface RecallSourceFact {
+	metadata?: Record<string, unknown> | null;
 	[key: string]: unknown;
 }
 
 export interface RecallResponse {
 	results: RecallResult[];
+	/** Source facts by id, with `include.source_facts`; `null` when none were returned. */
+	source_facts?: Record<string, RecallSourceFact> | null;
+	/** True when the source-fact budget left some referenced facts out. */
+	source_facts_truncated?: boolean;
 	[key: string]: unknown;
 }
 
@@ -90,6 +104,29 @@ export interface ListDocumentsResponse {
 	[key: string]: unknown;
 }
 
+/** `GET /v1/default/banks/{bank_id}/operations/{operation_id}`; an unknown id answers 200 with `status: "not_found"`. */
+export interface HindsightOperationStatus {
+	operation_id?: string;
+	/** `pending`, `processing`, `completed`, `failed`, `cancelled` or `not_found`. */
+	status?: string;
+	error_message?: string | null;
+	[key: string]: unknown;
+}
+
+/** `GET /v1/default/banks/{bank_id}/config`: the bank's resolved config and its own overrides. */
+export interface HindsightBankConfig {
+	bank_id?: string;
+	config?: { store_document_text?: boolean; [key: string]: unknown };
+	overrides?: Record<string, unknown>;
+	[key: string]: unknown;
+}
+
+/** An entity a retained item names, as Hindsight's `EntityInput`. */
+export interface RetainEntity {
+	text: string;
+	type: string;
+}
+
 /** Mirrors the shape accepted by `POST /v1/default/banks/{bank_id}/memories`. */
 export interface MemoryItemInput {
 	content: string;
@@ -103,6 +140,7 @@ export interface MemoryItemInput {
 	/** Per-item extraction strategy override. */
 	strategy?: string;
 	updateMode?: UpdateMode;
+	entities?: RetainEntity[];
 }
 
 export interface RetainOptions extends HindsightRequestOptions {
@@ -113,6 +151,9 @@ export interface RetainOptions extends HindsightRequestOptions {
 	async?: boolean;
 	tags?: string[];
 	updateMode?: UpdateMode;
+	/** Async retains only: the request's idempotency key; a replay of the same id answers the original operation. */
+	operationId?: string;
+	entities?: RetainEntity[];
 }
 
 export interface RetainBatchOptions extends HindsightRequestOptions {
@@ -129,6 +170,12 @@ export interface RecallOptions extends HindsightRequestOptions {
 	budget?: Budget;
 	tags?: string[];
 	tagsMatch?: TagsMatch;
+	include?: RecallIncludeOptions;
+}
+
+/** `include` of a recall request; `source_facts.max_tokens: -1` lifts the source-fact budget. */
+export interface RecallIncludeOptions {
+	source_facts?: { max_tokens?: number };
 }
 
 export interface ReflectOptions extends HindsightRequestOptions {
@@ -274,6 +321,8 @@ export interface HindsightClientApi {
 	refreshMentalModel(bankId: string, mentalModelId: string): Promise<RefreshMentalModelResponse>;
 	deleteMentalModel(bankId: string, mentalModelId: string): Promise<boolean>;
 	getMentalModelHistory(bankId: string, mentalModelId: string): Promise<MentalModelHistoryEntry[]>;
+	getOperation(bankId: string, operationId: string): Promise<HindsightOperationStatus>;
+	getBankConfig(bankId: string): Promise<HindsightBankConfig>;
 }
 
 export class HindsightApi implements HindsightClientApi {
@@ -309,6 +358,7 @@ export class HindsightApi implements HindsightClientApi {
 			documentId: options?.documentId,
 			tags: options?.tags,
 			updateMode: options?.updateMode,
+			entities: options?.entities,
 		});
 
 		return this.#request<RetainResponse>(
@@ -316,7 +366,7 @@ export class HindsightApi implements HindsightClientApi {
 			`/v1/default/banks/${encodeURIComponent(bankId)}/memories`,
 			"retain",
 			{
-				body: { items: [item], async: options?.async },
+				body: { items: [item], async: options?.async, operation_id: options?.operationId },
 				signal: options?.signal,
 				timeoutMs: this.#retainTimeoutMs,
 			},
@@ -368,6 +418,7 @@ export class HindsightApi implements HindsightClientApi {
 					budget: options?.budget ?? "mid",
 					tags: options?.tags,
 					tags_match: options?.tagsMatch,
+					include: options?.include,
 				},
 				signal: options?.signal,
 				timeoutMs: this.#recallTimeoutMs,
@@ -580,6 +631,26 @@ export class HindsightApi implements HindsightClientApi {
 		return response.items ?? [];
 	}
 
+	/** Status of an async operation; an id the bank does not know answers `status: "not_found"`. */
+	async getOperation(bankId: string, operationId: string): Promise<HindsightOperationStatus> {
+		return this.#request<HindsightOperationStatus>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/operations/${encodeURIComponent(operationId)}`,
+			"getOperation",
+			{},
+		);
+	}
+
+	/** The bank's resolved config (`config`) and its own overrides (`overrides`). */
+	async getBankConfig(bankId: string): Promise<HindsightBankConfig> {
+		return this.#request<HindsightBankConfig>(
+			"GET",
+			`/v1/default/banks/${encodeURIComponent(bankId)}/config`,
+			"getBankConfig",
+			{},
+		);
+	}
+
 	async #request<T>(method: string, path: string, operation: string, opts?: RequestOptions): Promise<T> {
 		let url = `${this.#baseUrl}${path}`;
 		if (opts?.query) {
@@ -644,6 +715,7 @@ interface BuiltMemoryItem {
 	observation_scopes?: "per_tag" | "combined" | "all_combinations" | string[][];
 	strategy?: string;
 	update_mode?: UpdateMode;
+	entities?: RetainEntity[];
 }
 
 function buildMemoryItem(item: MemoryItemInput): BuiltMemoryItem {
@@ -658,6 +730,7 @@ function buildMemoryItem(item: MemoryItemInput): BuiltMemoryItem {
 	if (item.observationScopes !== undefined) out.observation_scopes = item.observationScopes;
 	if (item.strategy !== undefined) out.strategy = item.strategy;
 	if (item.updateMode !== undefined) out.update_mode = item.updateMode;
+	if (item.entities !== undefined) out.entities = item.entities;
 	return out;
 }
 

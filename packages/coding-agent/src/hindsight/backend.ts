@@ -387,9 +387,24 @@ function hindsightConfigsEqual(a: HindsightConfig, b: HindsightConfig): boolean 
 			if (!Array.isArray(left) || !Array.isArray(right) || !stringArraysEqual(left, right)) return false;
 			continue;
 		}
+		if (isStringRecord(left) || isStringRecord(right)) {
+			if (!isStringRecord(left) || !isStringRecord(right) || !stringRecordsEqual(left, right)) return false;
+			continue;
+		}
 		if (left !== right) return false;
 	}
 	return true;
+}
+
+function isStringRecord(value: unknown): value is Readonly<Record<string, string>> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Record equality by entries: `loadHindsightConfig` builds a new record on every read. */
+function stringRecordsEqual(a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>): boolean {
+	const keys = Object.keys(a);
+	if (keys.length !== Object.keys(b).length) return false;
+	return keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);
 }
 
 /** Tag-array equality: order matters because we never reorder on the way in. */

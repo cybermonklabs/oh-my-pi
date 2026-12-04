@@ -1,5 +1,5 @@
 /**
- * Keeps the position of a session's last `last-turn` transcript retain with the session.
+ * Keeps the position of a session's last transcript retain with the session.
  *
  * Each successful retain appends a custom entry naming the bank scope it wrote to and the
  * id of the last session entry it sent. The next retain sends from the entry after that one,
@@ -7,20 +7,33 @@
  * and a turn that no user message started (a custom message such as a notification) is not
  * skipped. Entries are read in the session file's order (`getEntries()`), as the transcript
  * is extracted, so the marker is found across a `/clear` reset boundary and in a copy of the
- * file that keeps entry ids (a fork).
+ * file that keeps entry ids (a fork). The `last-turn` marker (`hindsight_retain`) and the
+ * append mode's marker (`hindsight_append`, `append-entry.ts`) share one position per scope:
+ * the newest marker of either type names it.
  *
  * Before a retain sends a window, it appends a pending record of it: the transcript it sends,
  * the parts of its document id and the window's first and last entries. A process can stop
  * between the send and the marker; the next retain then finds the record with no marker of
  * its scope after it and sends that transcript again under the same document id, which the
  * bank replaces, so no message lands in two documents. A record ends when a marker of its
- * scope is written after it, and a record whose last entry the file no longer holds is passed
- * over. Every field that a reader matches on or builds an id from is a number or a list of
- * UTF-16 code units, since a masked session store rewrites the strings of a custom entry's
- * data; a marker keeps its strings too, for clients that read only those.
+ * scope, of either type, is written after it, and a record whose last entry the file no longer
+ * holds is passed over. Only the newest record of a scope can be unfinished, whichever mode
+ * wrote it; each is finished by its own mode's resend. Every field that a reader matches on or
+ * builds an id from is a number or a list of UTF-16 code units, since a masked session store
+ * rewrites the strings of a custom entry's data; a marker keeps its strings too, for clients
+ * that read only those.
  */
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
+import {
+	appendClaimOf,
+	appendMarkerOf,
+	HINDSIGHT_APPEND_ENTRY_TYPE,
+	HINDSIGHT_APPEND_PENDING_ENTRY_TYPE,
+	type HindsightAppendPendingEntryData,
+	isHindsightAppendEntryData,
+	isHindsightAppendPendingEntryData,
+} from "./append-entry";
 import type { HindsightMessage } from "./content";
 import { extractMessageEntries } from "./transcript";
 
@@ -73,14 +86,14 @@ export function joinParts(parts: readonly string[]): string {
 	return parts.join("");
 }
 
-function isCodes(value: unknown): value is number[] {
+export function isCodes(value: unknown): value is number[] {
 	return Array.isArray(value) && value.every(code => Number.isInteger(code) && code >= 0 && code <= 0xffff);
 }
 
-function isFiniteNumber(value: unknown): value is number {
+export function isFiniteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
 }
-function isStrings(value: unknown): value is string[] {
+export function isStrings(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(part => typeof part === "string");
 }
 
@@ -121,11 +134,22 @@ function markerOf(entry: SessionEntry, scope: string): HindsightRetainEntryData 
 	return matches ? data : undefined;
 }
 
-function retainedPosition(entries: readonly SessionEntry[], scope: string): { index: number; start: boolean } {
+/** The entry a marker of `scope` names, of either type; undefined for any other entry. */
+function markerPosition(entry: SessionEntry, scope: string): string | undefined {
+	const marker = markerOf(entry, scope);
+	if (marker) return marker.lastEntryCodes ? fromCodes(marker.lastEntryCodes) : marker.lastEntryId;
+	const appendMarker = appendMarkerOf(entry, scope);
+	return appendMarker ? fromCodes(appendMarker.lastEntryCodes) : undefined;
+}
+
+/**
+ * The position of `scope` in `entries`: the entry that the newest marker of `scope` whose entry
+ * is still in `entries` names, or `start` when a start marker (`""`) comes first.
+ */
+export function retainedPosition(entries: readonly SessionEntry[], scope: string): { index: number; start: boolean } {
 	for (let index = entries.length - 1; index >= 0; index--) {
-		const marker = markerOf(entries[index], scope);
-		if (!marker) continue;
-		const lastEntryId = marker.lastEntryCodes ? fromCodes(marker.lastEntryCodes) : marker.lastEntryId;
+		const lastEntryId = markerPosition(entries[index], scope);
+		if (lastEntryId === undefined) continue;
 		if (lastEntryId === "") return { index: -1, start: true };
 		const position = entries.findIndex(candidate => candidate.id === lastEntryId);
 		if (position !== -1) return { index: position, start: false };
@@ -220,6 +244,11 @@ export interface UnfinishedRetain {
 	pendingEntryId: string;
 }
 
+/** A pending record of either mode: a `last-turn` window or an append claim. */
+export type PendingRecord =
+	| { kind: "retain"; data: HindsightRetainPendingEntryData }
+	| { kind: "append"; data: HindsightAppendPendingEntryData };
+
 /**
  * A pending record of `scope` counts only while the session still holds its window's last entry.
  * Finding the unfinished window and completing a record both read it, so they cannot disagree.
@@ -228,38 +257,48 @@ function countedPending(
 	entry: SessionEntry,
 	entries: readonly SessionEntry[],
 	scope: string,
-): { data: HindsightRetainPendingEntryData; lastIndex: number } | undefined {
-	if (entry.type !== "custom" || entry.customType !== HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE) return undefined;
-	const data = entry.data;
-	if (!isHindsightRetainPendingEntryData(data) || !codesMatch(data.scopeCodes, scope)) return undefined;
-	const lastEntryId = fromCodes(data.lastEntryCodes);
+): (PendingRecord & { lastIndex: number }) | undefined {
+	let record: PendingRecord | undefined;
+	if (entry.type === "custom" && entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE) {
+		const data = entry.data;
+		if (isHindsightRetainPendingEntryData(data) && codesMatch(data.scopeCodes, scope))
+			record = { kind: "retain", data };
+	} else {
+		const data = appendClaimOf(entry, scope);
+		if (data) record = { kind: "append", data };
+	}
+	if (!record) return undefined;
+	const lastEntryId = fromCodes(record.data.lastEntryCodes);
 	const lastIndex = entries.findIndex(candidate => candidate.id === lastEntryId);
-	return lastIndex === -1 ? undefined : { data, lastIndex };
+	return lastIndex === -1 ? undefined : { ...record, lastIndex };
 }
 
-function unfinishedRecord(
+/** The newest counted pending record of `scope`, of either mode, when no marker of `scope` follows it. */
+export function findUnfinishedRecord(
 	entries: readonly SessionEntry[],
 	scope: string,
-): { index: number; data: HindsightRetainPendingEntryData; lastIndex: number } | undefined {
+): (PendingRecord & { index: number; lastIndex: number }) | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
-		if (markerOf(entry, scope)) return undefined;
+		if (markerPosition(entry, scope) !== undefined) return undefined;
 		const pending = countedPending(entry, entries, scope);
 		if (pending) return { index, ...pending };
 	}
 	return undefined;
 }
 
-export function newestRetainPending(entries: readonly SessionEntry[], scope: string): string | undefined {
+/** The id of the newest counted pending record of `scope`, of either mode. */
+export function newestPendingRecord(entries: readonly SessionEntry[], scope: string): string | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		if (countedPending(entries[index], entries, scope)) return entries[index].id;
 	}
 	return undefined;
 }
 
+/** The unfinished record of `scope` when it is a `last-turn` window ({@link findUnfinishedRecord}). */
 export function findUnfinishedRetain(entries: readonly SessionEntry[], scope: string): UnfinishedRetain | undefined {
-	const record = unfinishedRecord(entries, scope);
-	if (!record) return undefined;
+	const record = findUnfinishedRecord(entries, scope);
+	if (record?.kind !== "retain") return undefined;
 	const { data } = record;
 	const sessionId = fromCodes(data.sessionIdCodes);
 	return {
@@ -290,6 +329,7 @@ export function nextDocumentTime(entries: readonly SessionEntry[], now: number):
 	return time;
 }
 
+/** Each scope that a marker or a pending record of either mode names, and whether a marker names it. */
 function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
 	const scopes = new Map<string, boolean>();
 	for (const entry of entries) {
@@ -297,7 +337,12 @@ function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
 		const data = entry.data;
 		if (entry.customType === HINDSIGHT_RETAIN_ENTRY_TYPE && isHindsightRetainEntryData(data)) {
 			scopes.set(data.scopeCodes ? fromCodes(data.scopeCodes) : data.scope, true);
-		} else if (entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE && isHindsightRetainPendingEntryData(data)) {
+		} else if (entry.customType === HINDSIGHT_APPEND_ENTRY_TYPE && isHindsightAppendEntryData(data)) {
+			scopes.set(fromCodes(data.scopeCodes), true);
+		} else if (
+			(entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE && isHindsightRetainPendingEntryData(data)) ||
+			(entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE && isHindsightAppendPendingEntryData(data))
+		) {
 			const scope = fromCodes(data.scopeCodes);
 			if (!scopes.has(scope)) scopes.set(scope, false);
 		}
@@ -314,9 +359,12 @@ export function carryRetainPosition(
 	const copyEntries = sessionManager.getEntries();
 	const copyIds = new Set(copyEntries.map(entry => entry.id));
 	const sourceIndex = new Map(sourceEntries.map((entry, index) => [entry.id, index]));
-	const held = extractMessageEntries(sourceEntries).filter(record => copyIds.has(record.entryId));
+	// Every copied message entry, a tool call's included: the append mode's window counts each one.
+	const held = sourceEntries.flatMap((entry, index) =>
+		entry.type === "message" && copyIds.has(entry.id) ? [{ entryId: entry.id, index }] : [],
+	);
 	for (const [scope, hasMarker] of scopes) {
-		const pending = unfinishedRecord(sourceEntries, scope);
+		const pending = findUnfinishedRecord(sourceEntries, scope);
 		const furthest = Math.max(findRetainedThrough(sourceEntries, scope), pending?.lastIndex ?? -1);
 		const done = held.findLast(record => record.index <= furthest);
 		if (done) {

@@ -5,20 +5,39 @@
  * and pending records. A row file calls {@link cleanUp} after each row.
  */
 import { expect, setSystemTime, vi } from "bun:test";
+import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
 	BankProfileResponse,
 	CreateBankOptions,
+	RecallOptions,
+	RecallResponse,
+	RecallResult,
 	RetainOptions,
 	RetainResponse,
+	UpdateMode,
 } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { HindsightApi, HindsightError } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
+import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
+import bankConfigFixture from "./fixtures/hindsight-1.2.0/bank_config.json";
+import bankConfigNoTextFixture from "./fixtures/hindsight-1.2.0/bank_config_no_text.json";
+import bankConfigUnknownFixture from "./fixtures/hindsight-1.2.0/bank_config_unknown.json";
+import bankCreateAlphaFixture from "./fixtures/hindsight-1.2.0/bank_create_alpha.json";
+import operationDoneFixture from "./fixtures/hindsight-1.2.0/operation_done.json";
+import operationNotFoundFixture from "./fixtures/hindsight-1.2.0/operation_not_found.json";
+import operationPendingFixture from "./fixtures/hindsight-1.2.0/operation_pending.json";
+import recallSourceFactsFixture from "./fixtures/hindsight-1.2.0/recall_source_facts.json";
+import recallSourceFactsTruncatedFixture from "./fixtures/hindsight-1.2.0/recall_source_facts_truncated.json";
+import retainAppendNoText400Fixture from "./fixtures/hindsight-1.2.0/retain_append_no_text_400.json";
+import retainAsyncAnswerFixture from "./fixtures/hindsight-1.2.0/retain_async_answer.json";
+import retainConflictOtherBankFixture from "./fixtures/hindsight-1.2.0/retain_conflict_other_bank.json";
+import retainReplaySameFixture from "./fixtures/hindsight-1.2.0/retain_replay_same.json";
 
 /** `hindsight.recallCooldownMs`, spread so that a config type without the field still accepts it. */
 const RECALL_COOLDOWN = { recallCooldownMs: 60_000 };
@@ -56,11 +75,57 @@ export const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightC
 	...overrides,
 });
 
+/** Isolated settings configured for append mode; settings or values unknown to an older revision fall back cleanly (decision 19). */
+export function appendSettings(overrides: Readonly<Record<string, unknown>> = {}): Settings {
+	const requested: Record<string, unknown> = {
+		"memory.backend": "hindsight",
+		"hindsight.apiUrl": "http://localhost:8888",
+		"hindsight.scoping": "global",
+		"hindsight.autoRecall": false,
+		"hindsight.autoRetain": true,
+		"hindsight.retainMode": "append",
+		"hindsight.retainEveryNTurns": 1,
+		"hindsight.retainOverlapTurns": 0,
+		"hindsight.retainContext": "omp",
+		"hindsight.recallBudget": "mid",
+		"hindsight.recallMaxTokens": 1024,
+		"hindsight.recallTypes": [],
+		"hindsight.recallContextTurns": 1,
+		"hindsight.recallMaxQueryChars": 800,
+		"hindsight.mentalModelsEnabled": false,
+		"hindsight.mentalModelAutoSeed": false,
+		...overrides,
+	};
+	// Settings.isolated validates keys and enum values via assertKnownSettingPaths/assertWritable;
+	// drop any key or value the revision under test does not register yet so loadHindsightConfig
+	// falls back to defaults (e.g. full-session) and rows fail on assertions rather than setup throws.
+	const accepted: Record<string, unknown> = {};
+	for (const [id, value] of Object.entries(requested)) {
+		const setting = lookupSetting(id);
+		if (!setting || !setting.accepts(value)) continue;
+		accepted[id] = value;
+	}
+	return Settings.isolated(accepted);
+}
+
+/** Resolved Hindsight config loaded through {@link loadHindsightConfig} and {@link Settings.isolated}. */
+export function appendConfig(overrides: Readonly<Record<string, unknown>> = {}): HindsightConfig {
+	return loadHindsightConfig(appendSettings(overrides));
+}
+
 /** The custom entry a retain appends after the bank answers. */
 export const RETAIN_MARKER = "hindsight_retain";
 /** The custom entry a retain appends before it sends: the window it is about to send. */
 export const RETAIN_PENDING = "hindsight_retain_pending";
+/** The custom entry an append-mode retain appends after the bank answers. */
+export const APPEND_MARKER = "hindsight_append";
+/** The custom entry an append-mode retain appends before it sends: the claim for one write. */
+export const APPEND_PENDING = "hindsight_append_pending";
 
+/** Matches a UUID string (any version/variant). */
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Matches an append-mode document id: `<header id>-a-<32 hex>`. */
+export const APPEND_DOC_ID_RE = /^(.+)-a-([0-9a-f]{32})$/;
 /** The instant each row of a block with the controlled clock starts at. */
 export const T0 = Date.UTC(2026, 10, 30, 12, 0, 0);
 /** Whether the harness moves the clock on before a call that can start a retain; off in a row that sets the clock itself. */
@@ -89,21 +154,110 @@ function tick(): void {
 	if (clockTicks) setSystemTime(new Date(Date.now() + 1000));
 }
 
+/** One entity attached to a retain item. */
+export interface BankEntity {
+	text: string;
+	type: string;
+}
+
+/** Retain options extended with commit-5 fields without requiring them on the revision's `RetainOptions`. */
+type ExtendedRetainOptions = RetainOptions & {
+	operationId?: string;
+	entities?: BankEntity[];
+};
+
+/** Recall options extended with commit-5 `include` without requiring it on the revision's `RecallOptions`. */
+type ExtendedRecallOptions = RecallOptions & {
+	include?: {
+		source_facts?: { max_tokens?: number };
+		[key: string]: unknown;
+	};
+};
+
 /** One `retain` call as the bank received it. */
 export interface BankRequest {
+	seq: number;
+	bankId: string;
 	documentId?: string;
 	transcript: string;
+	content: string;
 	context?: string;
 	timestamp?: Date | string;
+	updateMode?: UpdateMode;
+	operationId?: string;
+	async?: boolean;
 	tags?: string[];
 	metadata?: Record<string, string>;
+	entities?: BankEntity[];
+}
+
+/** One `recall` call as the bank received it. */
+export interface BankRecallRequest {
+	seq: number;
+	bankId: string;
+	query: string;
+	types?: string[];
+	maxTokens?: number;
+	budget?: string;
+	tags?: string[];
+	tagsMatch?: string;
+	include?: {
+		source_facts?: { max_tokens?: number };
+		[key: string]: unknown;
+	};
+}
+
+/** State of a tracked async operation in {@link FakeBank}. */
+export type BankOperationState = "pending" | "processing" | "completed" | "failed" | "cancelled";
+
+/** One logged `getOperation` call. */
+export interface BankOperationRead {
+	seq: number;
+	bankId: string;
+	operationId: string;
+	status: BankOperationState | "not_found";
+}
+
+/** One logged `getBankConfig` call. */
+export interface BankConfigRead {
+	seq: number;
+	bankId: string;
+	status: number;
+	storeDocumentText?: boolean;
+}
+
+/** One logged `createBank` call. */
+export interface BankCreateCall {
+	seq: number;
+	bankId: string;
+}
+
+/** Source fact returned inside `RecallResponse.source_facts`. */
+export interface FakeSourceFact {
+	id: string;
+	text: string;
+	type?: string | null;
+	mentioned_at?: string | null;
+	document_id?: string | null;
+	metadata?: Record<string, unknown> | null;
+	[key: string]: unknown;
+}
+
+/** Recall answer configured on {@link FakeBank.recallResponse}. */
+export interface FakeRecallAnswer {
+	results: (RecallResult & {
+		metadata?: Record<string, unknown> | null;
+		source_fact_ids?: string[] | null;
+	})[];
+	source_facts?: Record<string, FakeSourceFact> | null;
+	source_facts_truncated?: boolean;
 }
 
 /** What the bank does with a held call before it waits: keep the document, or lose it. */
 export type HoldMode = "store-and-hold" | "drop-and-hold";
 
-/** What the bank does with one coming retain call: hold it as {@link HoldMode} says, or refuse it at once with that HTTP status. */
-export type NextMode = HoldMode | `status:${number}`;
+/** What the bank does with one coming retain call. */
+export type NextMode = HoldMode | "answer" | "fail-later" | "pending-retry" | `status:${number}`;
 
 /**
  * A retain call that {@link FakeBank.next} names: held until it is released (a row that models
@@ -125,7 +279,9 @@ export class HeldRetain implements HeldCall {
 
 	/** `status`: the HTTP status the bank refuses this call with, at once; undefined for a held call. */
 	constructor(
+		readonly mode: NextMode,
 		readonly stores: boolean,
+		readonly holds: boolean,
 		readonly status?: number,
 	) {}
 
@@ -150,20 +306,44 @@ export class HeldRetain implements HeldCall {
 	}
 }
 
+interface TrackedOperation {
+	id: string;
+	bankId: string;
+	status: BankOperationState;
+	request: BankRequest;
+	applied: boolean;
+}
+
 /**
  * The bank: logs each retain call on arrival, stores its transcript under its document id (a
- * second store under one id replaces the first, as Hindsight does), and can fail, hold each
- * retain until released, or hold or refuse one call as {@link next} says.
+ * second store under one id replaces the first unless `update_mode: append` adds to it, as
+ * Hindsight 1.2.0 does), tracks async operations (replay, 409 conflict, fail-later, pending-retry),
+ * serves bank config and recall source facts from the captured Hindsight 1.2.0 fixtures, and can
+ * fail, hold or refuse calls as {@link next} says.
  */
 export class FakeBank extends HindsightApi {
 	/** Each answered retain, after its gate. */
 	retains: { transcript: string; options?: RetainOptions }[] = [];
 	/** Each retain call, logged on arrival: before its gate and before its outcome. */
 	readonly requests: BankRequest[] = [];
+	/** Each `recall` call, logged on arrival. */
+	readonly recallRequests: BankRecallRequest[] = [];
+	/** Each `getOperation` call, logged on arrival. */
+	readonly operationReads: BankOperationRead[] = [];
+	/** Each `getBankConfig` call, logged on arrival. */
+	readonly bankConfigReads: BankConfigRead[] = [];
+	/** Each `createBank` call, logged on arrival. */
+	readonly bankCreates: BankCreateCall[] = [];
 	/** The last transcript stored under each document id, in the order the ids were first stored. */
 	readonly documents = new Map<string, string>();
 	/** The metadata of the last store under each document id. */
 	readonly documentMetadata = new Map<string, Record<string, string> | undefined>();
+	/** The entities of the last store under each document id. */
+	readonly documentEntities = new Map<string, BankEntity[] | undefined>();
+	/** Default resolved `config.store_document_text` for banks without a per-bank override. */
+	storeDocumentText = true;
+	/** Configured answer for {@link recall}. */
+	recallResponse: FakeRecallAnswer | undefined;
 	/** Awaited at the start of each retain call. */
 	onRequest: ((request: BankRequest) => void | Promise<void>) | undefined;
 	/** When set, any retain call for which this returns an HTTP status throws {@link HindsightError} with it. */
@@ -175,23 +355,43 @@ export class FakeBank extends HindsightApi {
 	#gates: PromiseWithResolvers<void>[] = [];
 	readonly #holds: HeldRetain[] = [];
 	#nextHold = 0;
+	#seq = 0;
+	readonly #createdBanks = new Set<string>();
+	readonly #storeDocumentTextByBank = new Map<string, boolean>();
+	readonly #operations = new Map<string, TrackedOperation>();
 
 	constructor() {
 		super({ baseUrl: "http://localhost" });
+		// Attach commit-5 client methods dynamically so `FakeBank` passes `noImplicitOverride` both
+		// before and after `HindsightApi` declares `getOperation` and `getBankConfig`.
+		Reflect.set(this, "getOperation", (bankId: string, operationId: string) =>
+			this.#getOperation(bankId, operationId),
+		);
+		Reflect.set(this, "getBankConfig", (bankId: string) => this.#getBankConfig(bankId));
 	}
 
-	override async createBank(_bankId: string, _options?: CreateBankOptions): Promise<BankProfileResponse> {
-		return {};
+	override async createBank(bankId: string, _options?: CreateBankOptions): Promise<BankProfileResponse> {
+		this.bankCreates.push({ seq: ++this.#seq, bankId });
+		this.#createdBanks.add(bankId);
+		return { ...bankCreateAlphaFixture.response, bank_id: bankId, name: bankId };
 	}
 
-	override async retain(_bankId: string, transcript: string, options?: RetainOptions): Promise<RetainResponse> {
+	override async retain(bankId: string, transcript: string, options?: RetainOptions): Promise<RetainResponse> {
+		const ext = options as ExtendedRetainOptions | undefined;
 		const request: BankRequest = {
+			seq: ++this.#seq,
+			bankId,
 			documentId: options?.documentId,
 			transcript,
+			content: transcript,
 			context: options?.context,
 			timestamp: options?.timestamp,
+			updateMode: options?.updateMode,
+			operationId: ext?.operationId,
+			async: options?.async,
 			tags: options?.tags,
 			metadata: options?.metadata,
+			entities: ext?.entities,
 		};
 		this.requests.push(request);
 		await this.onRequest?.(request);
@@ -200,43 +400,257 @@ export class FakeBank extends HindsightApi {
 		if (hold) this.#nextHold++;
 		if (hold?.status !== undefined) {
 			hold.arrive(request);
+			if (hold.status === 409) {
+				const detail = retainConflictOtherBankFixture.response.detail.replace(
+					"11111111-1111-4111-8111-111111111111",
+					request.operationId ?? "unknown",
+				);
+				throw new HindsightError(detail, retainConflictOtherBankFixture.status);
+			}
 			throw new HindsightError(`retain failed: HTTP ${hold.status}`, hold.status);
 		}
 		const refusedStatus = this.refuseStatus?.(request);
 		if (refusedStatus !== undefined) {
+			hold?.arrive(request);
 			throw new HindsightError(`retain failed: HTTP ${refusedStatus}`, refusedStatus);
+		}
+		// Hindsight 1.2.0 validates `update_mode: append` against `store_document_text` before any replay lookup.
+		if (request.updateMode === "append" && !this.getStoreDocumentText(bankId)) {
+			hold?.arrive(request);
+			throw new HindsightError(retainAppendNoText400Fixture.response.detail, retainAppendNoText400Fixture.status);
+		}
+		// Async operation replay / cross-bank 409 check (sync requests ignore `operation_id`).
+		if (request.async === true && request.operationId !== undefined) {
+			const existing = this.#operations.get(request.operationId);
+			if (existing) {
+				if (existing.bankId !== bankId) {
+					hold?.arrive(request);
+					const detail = retainConflictOtherBankFixture.response.detail.replace(
+						"11111111-1111-4111-8111-111111111111",
+						request.operationId,
+					);
+					throw new HindsightError(detail, retainConflictOtherBankFixture.status);
+				}
+				this.inFlight++;
+				this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
+				try {
+					if (hold?.holds) {
+						await hold.hold(request);
+					} else {
+						hold?.arrive(request);
+						if (this.blocking && hold?.mode !== "answer") {
+							const gate = Promise.withResolvers<void>();
+							this.#gates.push(gate);
+							await gate.promise;
+						}
+					}
+					this.retains.push({ transcript, options });
+					return {
+						...retainReplaySameFixture.response,
+						bank_id: bankId,
+						items_count: 1,
+						async: true,
+						operation_id: request.operationId,
+					};
+				} finally {
+					this.inFlight--;
+				}
+			}
 		}
 		this.inFlight++;
 		this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
 		try {
-			if (hold) {
-				if (hold.stores) this.#keep(request);
+			const trackOp = (status: BankOperationState, applied: boolean) => {
+				if (request.async === true && request.operationId !== undefined) {
+					this.#operations.set(request.operationId, {
+						id: request.operationId,
+						bankId,
+						status,
+						request,
+						applied,
+					});
+				}
+			};
+			if (hold?.mode === "fail-later" || hold?.mode === "pending-retry") {
+				trackOp("pending", false);
+				if (hold.holds) {
+					await hold.hold(request);
+				} else {
+					hold.arrive(request);
+				}
+			} else if (hold?.holds) {
+				if (hold.stores) {
+					this.#keep(request);
+					trackOp("completed", true);
+				}
 				await hold.hold(request);
 			} else {
-				if (this.blocking) {
+				hold?.arrive(request);
+				if (this.blocking && hold?.mode !== "answer") {
 					const gate = Promise.withResolvers<void>();
 					this.#gates.push(gate);
 					await gate.promise;
 				}
 				this.#keep(request);
+				trackOp("completed", true);
 			}
 			this.retains.push({ transcript, options });
+			if (request.async === true && request.operationId !== undefined) {
+				return {
+					...retainAsyncAnswerFixture.response,
+					bank_id: bankId,
+					items_count: 1,
+					async: true,
+					operation_id: request.operationId,
+				};
+			}
 			return {};
 		} finally {
 			this.inFlight--;
 		}
 	}
 
+	override async recall(bankId: string, query: string, options?: RecallOptions): Promise<RecallResponse> {
+		const ext = options as ExtendedRecallOptions | undefined;
+		const request: BankRecallRequest = {
+			seq: ++this.#seq,
+			bankId,
+			query,
+			types: options?.types,
+			maxTokens: options?.maxTokens,
+			budget: options?.budget,
+			tags: options?.tags,
+			tagsMatch: options?.tagsMatch,
+			include: ext?.include,
+		};
+		this.recallRequests.push(request);
+		if (!this.recallResponse) {
+			return {
+				...recallSourceFactsFixture.response,
+				results: [],
+				source_facts: null,
+				source_facts_truncated: false,
+			};
+		}
+		const wantsSourceFacts = Boolean(ext?.include && "source_facts" in ext.include && ext.include.source_facts);
+		if (!wantsSourceFacts) {
+			return {
+				...recallSourceFactsFixture.response,
+				results: this.recallResponse.results,
+				source_facts: null,
+				source_facts_truncated: false,
+			};
+		}
+		const maxTokens = ext?.include?.source_facts?.max_tokens ?? 4096;
+		let sourceFacts = this.recallResponse.source_facts ?? null;
+		let truncated = this.recallResponse.source_facts_truncated ?? false;
+		if (!truncated && maxTokens !== -1 && sourceFacts) {
+			const kept: Record<string, FakeSourceFact> = {};
+			let usedTokens = 0;
+			for (const [id, fact] of Object.entries(sourceFacts)) {
+				const tokens = Math.max(1, Math.ceil((fact.text?.length ?? 0) / 4));
+				if (usedTokens + tokens > maxTokens) {
+					truncated = true;
+					continue;
+				}
+				usedTokens += tokens;
+				kept[id] = fact;
+			}
+			sourceFacts = Object.keys(kept).length > 0 ? kept : null;
+		}
+		const base = truncated ? recallSourceFactsTruncatedFixture.response : recallSourceFactsFixture.response;
+		return {
+			...base,
+			results: this.recallResponse.results,
+			source_facts: sourceFacts,
+			source_facts_truncated: truncated,
+		};
+	}
+
 	/**
 	 * The coming retain calls, one for each `next`, are held or refused as `mode` says; each later
 	 * call is answered. `status:<code>` throws the client's {@link HindsightError} with that
-	 * `statusCode`, as the client does for that HTTP answer, and stores nothing.
+	 * `statusCode`, as the client does for that HTTP answer, and stores nothing. Pass `{ hold: true }`
+	 * with `fail-later` or `pending-retry` to hold the answer after storing the pending operation.
 	 */
-	next(mode: NextMode): HeldCall {
+	next(mode: NextMode, options?: { hold?: boolean }): HeldCall {
 		const status = mode.startsWith("status:") ? Number(mode.slice("status:".length)) : undefined;
-		const hold = new HeldRetain(mode === "store-and-hold", status);
+		const holds = mode === "store-and-hold" || mode === "drop-and-hold" || options?.hold === true;
+		const hold = new HeldRetain(mode, mode === "store-and-hold", holds, status);
 		this.#holds.push(hold);
 		return hold;
+	}
+
+	/** Marks a stored operation `failed` without applying its text to the document. */
+	failOperation(operationId: string): void {
+		const op = this.#operations.get(operationId);
+		if (!op) throw new Error(`FakeBank has no operation ${operationId}`);
+		op.status = "failed";
+	}
+
+	/** Runs a `pending-retry` operation now, applying its item to the document after any later writes, and marks it `completed`. */
+	runOperation(operationId: string): void {
+		const op = this.#operations.get(operationId);
+		if (!op) throw new Error(`FakeBank has no operation ${operationId}`);
+		if (!op.applied) {
+			this.#keep(op.request);
+			op.applied = true;
+		}
+		op.status = "completed";
+	}
+
+	/** Whether the bank has recorded an async operation with `operationId`. */
+	hasOperation(operationId: string): boolean {
+		return this.#operations.has(operationId);
+	}
+
+	/** Sets per-bank `store_document_text`. */
+	setBankStoreDocumentText(bankId: string, value: boolean): void {
+		this.#storeDocumentTextByBank.set(bankId, value);
+	}
+
+	getStoreDocumentText(bankId: string): boolean {
+		return this.#storeDocumentTextByBank.get(bankId) ?? this.storeDocumentText;
+	}
+
+	async #getOperation(bankId: string, operationId: string): Promise<Record<string, unknown>> {
+		const op = this.#operations.get(operationId);
+		if (!op || op.bankId !== bankId) {
+			this.operationReads.push({ seq: ++this.#seq, bankId, operationId, status: "not_found" });
+			return { ...operationNotFoundFixture.response, operation_id: operationId, id: operationId };
+		}
+		this.operationReads.push({ seq: ++this.#seq, bankId, operationId, status: op.status });
+		if (op.status === "completed") {
+			return { ...operationDoneFixture.response, operation_id: operationId, id: operationId, status: "completed" };
+		}
+		if (op.status === "pending" || op.status === "processing") {
+			return { ...operationPendingFixture.response, operation_id: operationId, id: operationId, status: op.status };
+		}
+		return {
+			...operationDoneFixture.response,
+			operation_id: operationId,
+			id: operationId,
+			status: op.status,
+			completed_at: null,
+			error_message: op.status === "failed" ? "retain failed" : null,
+		};
+	}
+
+	async #getBankConfig(bankId: string): Promise<Record<string, unknown>> {
+		if (!this.#createdBanks.has(bankId)) {
+			this.bankConfigReads.push({ seq: ++this.#seq, bankId, status: bankConfigUnknownFixture.status });
+			const detail = bankConfigUnknownFixture.response.detail.replace("delta-unknown", bankId);
+			throw new HindsightError(detail, bankConfigUnknownFixture.status);
+		}
+		const storeText = this.getStoreDocumentText(bankId);
+		this.bankConfigReads.push({ seq: ++this.#seq, bankId, status: 200, storeDocumentText: storeText });
+		const base = storeText ? bankConfigFixture.response : bankConfigNoTextFixture.response;
+		return {
+			...base,
+			bank_id: bankId,
+			config: { ...base.config, store_document_text: storeText },
+			overrides: storeText ? {} : { store_document_text: false },
+		};
 	}
 
 	/** Resolves when the next held call arrives (at once when every held call has). */
@@ -253,9 +667,10 @@ export class FakeBank extends HindsightApi {
 	}
 
 	/** Stores `transcript` under `documentId`, replacing what that id held. */
-	store(documentId: string, transcript: string, metadata?: Record<string, string>): void {
+	store(documentId: string, transcript: string, metadata?: Record<string, string>, entities?: BankEntity[]): void {
 		this.documents.set(documentId, transcript);
 		this.documentMetadata.set(documentId, metadata);
+		this.documentEntities.set(documentId, entities);
 	}
 
 	/** The message texts of each retain, in order. */
@@ -270,7 +685,13 @@ export class FakeBank extends HindsightApi {
 
 	#keep(request: BankRequest): void {
 		const documentId = request.documentId ?? `no document id ${this.requests.indexOf(request)}`;
-		this.store(documentId, request.transcript, request.metadata);
+		if (request.updateMode === "append" && this.documents.has(documentId)) {
+			const existing = this.documents.get(documentId) ?? "";
+			const next = existing ? `${existing}\n${request.transcript}` : request.transcript;
+			this.store(documentId, next, request.metadata, request.entities);
+			return;
+		}
+		this.store(documentId, request.transcript, request.metadata, request.entities);
 	}
 }
 
@@ -294,6 +715,14 @@ interface AgentEndRetain {
 	maybeRetainOnAgentEnd?(): Promise<void>;
 }
 
+/** Optional routing and settings overrides for {@link Process}. */
+export interface ProcessOptions {
+	bankId?: string;
+	retainTags?: string[];
+	recallTags?: string[];
+	settings?: Settings;
+}
+
 /** One omp process's Hindsight state over `sessionManager`, with its listener on turn ends. */
 export class Process {
 	readonly state: HindsightSessionState;
@@ -303,9 +732,11 @@ export class Process {
 		readonly sessionManager: SessionManager,
 		readonly bank: FakeBank,
 		config: Partial<HindsightConfig> = {},
+		options: ProcessOptions = {},
 	) {
 		const session = {
 			sessionManager,
+			settings: options.settings ?? Settings.isolated(),
 			subscribe: (listener: (event: AgentSessionEvent) => void) => {
 				this.#listeners.add(listener);
 				return () => this.#listeners.delete(listener);
@@ -315,7 +746,9 @@ export class Process {
 		this.state = new HindsightSessionState({
 			sessionId: sessionManager.getSessionId(),
 			client: bank,
-			bankId: "bank",
+			bankId: options.bankId ?? "bank",
+			retainTags: options.retainTags,
+			recallTags: options.recallTags,
 			config: makeConfig(config),
 			session,
 			banksSet: new Set<string>(),
@@ -445,10 +878,21 @@ export function heldRequest(call: HeldCall): BankRequest {
 
 const dirs: TempDir[] = [];
 
-/** After each row: restores every spy and removes the row's temporary directories. */
+/** After each row: restores every spy and timer and removes the row's temporary directories. */
 export async function cleanUp(): Promise<void> {
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	for (const dir of dirs.splice(0)) await dir.remove();
+}
+/** The id of the newest pending record of either mode (`hindsight_retain_pending` or `hindsight_append_pending`). */
+export function newestAnyPendingId(entries: readonly StoredEntry[]): string | undefined {
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (customData(entry, RETAIN_PENDING) !== undefined || customData(entry, APPEND_PENDING) !== undefined) {
+			return entry.id;
+		}
+	}
+	return undefined;
 }
 
 export function tempDir(): TempDir {
@@ -642,9 +1086,10 @@ export function jsonLines(text: string): unknown[] {
 export async function holdAndStop(
 	omp: Process,
 	question: string,
-	mode: HoldMode = "store-and-hold",
+	mode: NextMode = "store-and-hold",
+	options?: { hold?: boolean },
 ): Promise<{ request: BankRequest; file: string }> {
-	const held = omp.bank.next(mode);
+	const held = omp.bank.next(mode, options);
 	omp.userTurn(question);
 	omp.emitEnd();
 	await arrival(held, `the retain of ${question}`);
@@ -654,8 +1099,8 @@ export async function holdAndStop(
 }
 
 /** Another session in `dir`, with one answered turn, written and closed. Its own bank keeps it out of the row's. */
-export async function otherSession(dir: TempDir): Promise<string> {
-	const other = new Process(newSession(dir), new FakeBank());
+export async function otherSession(dir: TempDir, config: Partial<HindsightConfig> = {}): Promise<string> {
+	const other = new Process(newSession(dir), new FakeBank(), config);
 	other.userTurn("other question");
 	await other.endTurn();
 	const file = sessionFileOf(other.sessionManager);
@@ -797,8 +1242,9 @@ export async function onCopy(
 	bank: FakeBank,
 	copyFile: string,
 	play: (omp: Process) => void,
+	config: Partial<HindsightConfig> = {},
 ): Promise<CopyTurn> {
-	const omp = new Process(await reopen(dir, copyFile), bank);
+	const omp = new Process(await reopen(dir, copyFile), bank, config);
 	const copied = omp.sessionManager.getEntries();
 	const from = bank.requests.length;
 	play(omp);
