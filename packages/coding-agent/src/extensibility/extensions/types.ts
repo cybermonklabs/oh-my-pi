@@ -614,6 +614,8 @@ export interface ExtensionModelQuery {
 	 * When the cooldown of `model` ends (epoch ms), or undefined while none runs: the cooldown its
 	 * route has, and for an OpenAI model (or one whose family the catalog cannot tell) the session
 	 * tree's `cyber_policy` hold, whichever ends later. No run sends a request to `model` before then.
+	 * A walk-only cooldown (a usage limit of a model that has no other candidate) is not one: a session
+	 * that asks for the model still sends to it.
 	 */
 	cooldownUntil(model: Model): number | undefined;
 }

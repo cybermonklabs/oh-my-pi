@@ -2077,7 +2077,8 @@ export class SessionAdvisors {
 	 * The routes an advisor's batch may go to, in order: its requested model at its requested effort (the
 	 * primary's live effort for an `auto` advisor), then the models of its chain (`advisor` role hint, the
 	 * chain of the model and the chain that owns it), each at the effort its entry names, once per route.
-	 * With retries or model fallback off, the requested model alone.
+	 * With retries or model fallback off, the requested model alone. While a fallback serves the advisor, its
+	 * requested model is a return (`returning`): a walk-only cooldown holds it.
 	 */
 	#advisorRouteCandidates(advisor: ActiveAdvisor): RouteCandidate[] {
 		const { model: requested, autoThinking } = advisor.requested;
@@ -2085,9 +2086,14 @@ export class SessionAdvisors {
 			? automaticThinkingLevel(requested, this.#autoAdvisorThinkingLevel())
 			: advisor.requested.thinkingLevel;
 		const selector = formatRetryFallbackSelector(requested, requestedLevel);
-		const candidates: RouteCandidate[] = [
-			{ model: requested, spelling: selector, thinkingLevel: requestedLevel, requested: true },
-		];
+		const first: RouteCandidate = {
+			model: requested,
+			spelling: selector,
+			thinkingLevel: requestedLevel,
+			requested: true,
+		};
+		if (advisor.routedFallback) first.returning = true;
+		const candidates: RouteCandidate[] = [first];
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return candidates;
 		const routes = new Set([formatModelStringWithRouting(requested)]);
@@ -2210,7 +2216,7 @@ export class SessionAdvisors {
 			anotherKeeps ??= candidates.some(
 				candidate =>
 					!excluded(candidate.model) &&
-					router.cooldown(candidate.model, candidate.spelling) === undefined &&
+					router.cooldownOf(candidate) === undefined &&
 					keeps(candidate.model),
 			);
 			return anotherKeeps;
