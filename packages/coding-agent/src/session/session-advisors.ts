@@ -1,6 +1,7 @@
 import { scheduler } from "node:timers/promises";
 import {
 	Agent,
+	agentPauseGate,
 	type AgentMessage,
 	type AgentTool,
 	type AgentToolContext,
@@ -112,6 +113,7 @@ import {
 	type RetryFallbackSelector,
 	retryFallbackAdmits,
 } from "./retry-fallback-chains";
+import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -526,8 +528,12 @@ export interface SessionAdvisorsHost {
 		currentSelector: string,
 		currentModel?: Model | null,
 	): RetryFallbackSelector[];
-	isRetryFallbackSelectorSuppressed(selector: RetryFallbackSelector): boolean;
+	isRetryFallbackEntrySuppressed(selector: RetryFallbackSelector, model: Model): boolean;
 	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void;
+	/** Records a `cyber_policy` refusal in the session tree's closure (`cyber-policy-closure.ts`). */
+	recordCyberPolicyRefusal(failure: unknown): void;
+	/** The session tree's cyber-policy closure: an advisor sends no batch to a route it closes. */
+	cyberPolicyClosure(): CyberPolicyClosureApi;
 	createCodexCompactionContext(options: {
 		trigger: CodexCompactionContext["trigger"];
 		reason: CodexCompactionContext["reason"];
@@ -926,6 +932,11 @@ export class SessionAdvisors {
 	 */
 	refreshProviderIdentity(): void {
 		for (const advisor of this.#advisors) this.#refreshAdvisorProviderIdentity(advisor);
+	}
+
+	/** Sends the batches advisors held for a closed route once a person's prompt ends the closure. */
+	resumeAfterClosedRoute(): void {
+		for (const advisor of this.#advisors) advisor.runtime.resumeAfterClosedRoute();
 	}
 
 	/**
@@ -1432,6 +1443,9 @@ export class SessionAdvisors {
 				// Not gated on a tool grant: reading what a server advertises is
 				// not the same permission as calling one of its tools.
 				mcpResources: this.#advisorMcpResources,
+				// The advisor's own agent, resolved per frame: this bridge is built before it.
+				// Work a frame starts is the advisor's, never the primary's call of the same id.
+				getExecutionOwner: () => advisorAgent,
 			});
 			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
 			const advisorStreamFn: StreamFn = (requestModel, context, streamOptions) => {
@@ -1512,6 +1526,8 @@ export class SessionAdvisors {
 				serviceTierResolver: advisorServiceTierResolver,
 			});
 			advisorAgent.setDisableReasoning(shouldDisableReasoning(advisorThinkingLevel));
+			// An advisor's runs are this tree's model calls: in its scope, as the primary agent's are.
+			advisorAgent.modelCallScope = this.#host.agent.modelCallScope;
 			advisorAgent.setModelResolver(model => this.#host.modelRegistry.fitContextWindow(model, this.#host.settings));
 			let advisorLoopGuardStopped = false;
 			// The advisor's own loop needs the same repeated-tool-call bound the
@@ -1585,7 +1601,8 @@ export class SessionAdvisors {
 
 			// Persist this advisor's turns to `<session>/__advisor[.<slug>].jsonl`
 			// (resolved lazily so it follows session switches) for stats attribution
-			// and Agent Hub observability, without registering it as a peer.
+			// and Agent Hub observability, without registering it as a peer. It goes
+			// to the session's own storage, beside the rest of its transcript tree.
 			const recorder = new AdvisorTranscriptRecorder(
 				() => this.#host.sessionManager.getSessionFile(),
 				() => this.#host.sessionManager.getCwd(),
@@ -1595,7 +1612,10 @@ export class SessionAdvisors {
 				this.#advisorCostSnapshotBarrier
 					? Promise.all([this.#advisorRecorderClosed, this.#advisorCostSnapshotBarrier])
 					: this.#advisorRecorderClosed,
+				this.#host.sessionManager.getStorage(),
 			);
+			// Masks the transcript exactly as the session's own manager masks the session file.
+			recorder.setStoreMasking(this.#host.sessionManager.storeMasking);
 			const runtime = new AdvisorRuntime(advisorAgentFacade, {
 				snapshotMessages: () => this.#host.agent.state.messages,
 				maintainContext: (incoming, signal) => this.#maintainAdvisorContext(advisorRef, incoming, signal),
@@ -1615,6 +1635,8 @@ export class SessionAdvisors {
 						advisorRef.pendingCoveredTurn,
 					);
 				},
+				ensureOpenRoute: signal => this.#ensureAdvisorOpenRoute(advisorRef, signal),
+				isRouteClosed: () => this.#host.cyberPolicyClosure().isClosed(advisorRef.agent.state.model),
 				onTurnError: (error, failedMessages, signal) =>
 					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
 				onTurnSuccess: async () => {
@@ -2045,13 +2067,12 @@ export class SessionAdvisors {
 		}
 		const currentSelector = formatRetryFallbackSelector(advisor.agent.state.model, advisor.thinkingLevel);
 		if (currentSelector === originalSelector.raw) {
-			if (!this.#host.isRetryFallbackSelectorSuppressed(originalSelector)) {
+			if (!this.#host.isRetryFallbackEntrySuppressed(originalSelector, advisor.agent.state.model)) {
 				advisor.retryFallback = undefined;
 				advisor.retryFallbackPendingSuccess = false;
 			}
 			return;
 		}
-		if (this.#host.isRetryFallbackSelectorSuppressed(originalSelector)) return;
 
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],
@@ -2060,7 +2081,9 @@ export class SessionAdvisors {
 		);
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (!primaryModel || !this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
+		if (!primaryModel) return;
+		if (this.#host.isRetryFallbackEntrySuppressed(originalSelector, primaryModel)) return;
+		if (!this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
 		if (!apiKey) return;
 		signal.throwIfAborted();
@@ -2104,6 +2127,7 @@ export class SessionAdvisors {
 					errorId: assistantFailure.errorId,
 					errorMessage: message,
 					errorStatus: assistantFailure.errorStatus,
+					errorRetryAfterMs: assistantFailure.errorRetryAfterMs,
 				})
 			: AIError.classify(error, currentModel.api);
 		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
@@ -2116,21 +2140,29 @@ export class SessionAdvisors {
 		if (overflowVeto) {
 			return false;
 		}
+		// A cyber-policy refusal closes every OpenAI route to the walk below (and to the main agent and
+		// every other advisor) until a person's next prompt; it is not an account policy, so no
+		// credential rotation either.
+		this.#host.recordCyberPolicyRefusal(assistantFailure ?? error);
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
 		if (accountPolicyDenial) {
 			const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 				currentModel.provider,
 				advisor.providerSessionId,
-				{ error: message, modelId: currentModel.id, signal },
+				{ error: message, retryAfterMs: assistantFailure?.errorRetryAfterMs, modelId: currentModel.id, signal },
 			);
 			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
 		}
 
-		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message);
+		const retryAfterMs = extractProviderRetryHint(
+			currentModel.provider,
+			message,
+			assistantFailure?.errorRetryAfterMs,
+		);
 		const usageLimit =
 			AIError.is(errorId, AIError.Flag.UsageLimit) ||
-			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
+			isUsageLimitOutcome(extractHttpStatusFromError(error), message, assistantFailure?.errorRetryAfterMs);
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;
@@ -2207,17 +2239,40 @@ export class SessionAdvisors {
 
 		// A refusal by the advisor's primary judges this context, not the model's health:
 		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
+		// A cyber-policy refusal is not pinned: the closure keeps OpenAI's routes out of the walk
+		// and the restore exactly as long as it does for the main agent.
 		const primaryRefused =
 			assistantFailure !== undefined &&
 			isClassifierRefusal(assistantFailure) &&
+			!AIError.isCyberPolicyRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
 		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+		if (
+			await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
+				pinned: primaryRefused,
+				reason: `Advisor request failed: ${message}`,
+			})
+		) {
+			return true;
+		}
+		return waitOrDecline();
+	}
+
+	/** Switches the advisor to the first usable, open candidate of `chainKeys`; false when none. */
+	async #switchAdvisorToFallback(
+		advisor: ActiveAdvisor,
+		chainKeys: readonly string[],
+		currentSelector: string,
+		currentModel: Model,
+		signal: AbortSignal,
+		options: { pinned: boolean; reason: string },
+	): Promise<boolean> {
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
+				if (this.#host.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
 				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
 				if (!apiKey) continue;
@@ -2233,7 +2288,7 @@ export class SessionAdvisors {
 				if (advisor.retryFallback) {
 					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
 					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
-					advisor.retryFallback.pinned ||= primaryRefused;
+					advisor.retryFallback.pinned ||= options.pinned;
 				} else {
 					advisor.retryFallback = {
 						role,
@@ -2241,7 +2296,7 @@ export class SessionAdvisors {
 						originalThinkingLevel,
 						lastAppliedThinkingLevel: nextThinkingLevel,
 						autoThinking: selector.thinkingLevel === AUTO_THINKING,
-						pinned: primaryRefused,
+						pinned: options.pinned,
 					};
 				}
 				advisor.retryFallbackPendingSuccess = true;
@@ -2251,12 +2306,32 @@ export class SessionAdvisors {
 					from: currentSelector,
 					to: selector.raw,
 					role,
-					reason: `Advisor request failed: ${message}`,
+					reason: options.reason,
 				});
 				return true;
 			}
 		}
-		return waitOrDecline();
+		return false;
+	}
+
+	/**
+	 * Before a batch is sent: an advisor on a route a cyber-policy refusal closed walks to an open
+	 * fallback, or returns false so the runtime holds the batch until a person's next prompt.
+	 */
+	async #ensureAdvisorOpenRoute(advisor: ActiveAdvisor, signal: AbortSignal): Promise<boolean> {
+		const currentModel = advisor.agent.state.model;
+		if (!this.#host.cyberPolicyClosure().isClosed(currentModel)) return true;
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
+		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
+		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
+			pinnedRole: advisor.retryFallback?.role,
+			roleHint: "advisor",
+		});
+		return this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
+			pinned: false,
+			reason: "OpenAI refused this turn's content (cyber_policy)",
+		});
 	}
 
 	/**
@@ -2419,8 +2494,11 @@ export class SessionAdvisors {
 		// Provider usage (including cache reads and generated output) is the
 		// trustworthy anchor for accumulated context. Add only the trailing incoming
 		// delta to that arm. Floor it by a full local estimate — fixed advisor system
-		// prompt, tool schemas, stored messages, and incoming delta — so provider
-		// under-reporting or payload transforms cannot suppress maintenance.
+		// prompt, the tool definitions the request declares (a tool taken off the
+		// roster that a kept declaration still sends included, counted again only
+		// when its sent definition changes), stored messages, and incoming delta —
+		// so provider under-reporting or payload transforms cannot suppress
+		// maintenance.
 		// Schema overhead depends on the model, so promotion re-evaluates the
 		// local arm against the promoted model's schema policy.
 		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + incomingTokens;
@@ -2429,9 +2507,8 @@ export class SessionAdvisors {
 			compactionContextTokens(
 				providerContextTokens,
 				fixedPromptTokens +
-					estimateContextToolSchemaTokens(agent.state.tools, agent.tokenizer, model, {
+					estimateContextToolSchemaTokens(agent, agent.tokenizer, model, {
 						sourceRevision: this.#host.settings.revision,
-						pruneDescriptions: agent.prunesToolDescriptions(model),
 					}) +
 					storedConversationTokens +
 					incomingTokens,
@@ -2602,6 +2679,9 @@ export class SessionAdvisors {
 						preferWebsockets: this.#host.preferWebsockets(candidate),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
+						// The advisor's loop holds its own turns at `/pause`, but this
+						// one-shot bypasses it: hold every request the pass sends.
+						beforeDispatch: agentPauseGate.dispatchHold(signal),
 					},
 				);
 				break;

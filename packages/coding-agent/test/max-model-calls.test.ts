@@ -7,6 +7,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { parseToolCallArguments } from "@oh-my-pi/pi-ai/utils/tool-call-arguments";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { runCli } from "@oh-my-pi/pi-coding-agent/cli";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -52,6 +53,7 @@ function createSession(
 		judge?: Model;
 		persistent?: boolean;
 		waitForTool?: () => Promise<void>;
+		jobs?: AsyncJobManager;
 		extensionRunner?: (manager: SessionManager, registry: ModelRegistry) => ExtensionRunner;
 	} = {},
 ) {
@@ -93,6 +95,8 @@ function createSession(
 		settings,
 		modelRegistry: registry,
 		sessionManager,
+		agentId: options.jobs ? "Main" : undefined,
+		ownedAsyncJobManager: options.jobs,
 		extensionRunner: options.extensionRunner?.(sessionManager, registry),
 	});
 	const events: AgentSessionEvent[] = [];
@@ -312,6 +316,68 @@ async function expectQueuedFollowUpRefusal(
 
 it("(c) drains and refuses a queued RPC follow-up, then settles the session", async () => {
 	await expectQueuedFollowUpRefusal(makeSettings(1), "model_call_cap");
+});
+
+it("drains and refuses a queued RPC follow-up while an owned job is still running", async () => {
+	const toolStarted = Promise.withResolvers<void>();
+	const finishTool = Promise.withResolvers<void>();
+	const finishJob = Promise.withResolvers<string>();
+	const jobs = new AsyncJobManager({});
+	await using harness = createSession([callTool("first"), answer], makeSettings(1), {
+		jobs,
+		waitForTool: () => {
+			toolStarted.resolve();
+			return finishTool.promise;
+		},
+	});
+	const { session, provider, frames, rpc, events } = harness;
+	const jobId = jobs.register("bash", "Held background job", () => finishJob.promise, { ownerId: "Main" });
+	const repeatedDrain = Promise.withResolvers<void>();
+	let starts = 0;
+	session.subscribe(event => {
+		if (event.type === "agent_start" && ++starts === 3) repeatedDrain.resolve();
+	});
+	const firstTicket = rpc.begin("first");
+	const first = session.prompt("Run a tool").then(() => rpc.settle(firstTicket));
+	const followUp = "Keep this follow-up in the transcript";
+	try {
+		try {
+			await withTimeout(toolStarted.promise, 1000, "Tool did not start");
+			const ticket = rpc.begin("follow-up");
+			expect(await session.prompt(followUp, { streamingBehavior: "followUp" })).toBe(true);
+			rpc.settle(ticket);
+			expect(session.queuedMessageCount).toBe(1);
+		} finally {
+			finishTool.resolve();
+		}
+		await withTimeout(first, 1000, "Original RPC prompt did not finish");
+		await withTimeout(Promise.race([session.waitForIdle(), repeatedDrain.promise]), 1000, "Follow-up did not drain");
+		expect(starts).toBe(2);
+		expect(session.queuedMessageCount).toBe(0);
+		expect(session.buildDisplaySessionContext().messages).toContainEqual(
+			expect.objectContaining({ role: "user", content: [{ type: "text", text: followUp }] }),
+		);
+		expect(events.find(event => event.type === "agent_end")).toMatchObject({
+			isTerminal: false,
+			awaitingAsyncWork: true,
+		});
+		const flush = Promise.withResolvers<void>();
+		setImmediate(flush.resolve);
+		await flush.promise;
+		expect(frames.filter(frame => frame.id === "follow-up")).toEqual([
+			expect.objectContaining({
+				status: "error",
+				agentInvoked: true,
+				sessionSettled: false,
+				error: expect.objectContaining({ code: "model_call_cap", retryable: false }),
+			}),
+		]);
+		expect(jobs.getJob(jobId)?.status).toBe("running");
+		expect(provider.calls).toHaveLength(1);
+	} finally {
+		jobs.acknowledgeDeliveries([jobId]);
+		finishJob.resolve("Background result");
+	}
 });
 
 it("drains and refuses a queued RPC follow-up after the cost cap stops a tool round", async () => {
