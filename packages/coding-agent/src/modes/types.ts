@@ -32,7 +32,7 @@ import type { Skill } from "../extensibility/skills";
 import type { MCPManager } from "../mcp";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
-import type { DroppedPrompt, InputOrigin } from "../session/agent-session-types";
+import type { DroppedPrompt, InputOrigin, RestoredQueuedMessage } from "../session/agent-session-types";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -481,6 +481,8 @@ export interface InteractiveModeContext {
 	runYieldCompaction(): void;
 	/** Hand a queued `/compact` and the input in the compaction queue back to the editor, saying why. */
 	restoreCompactionQueueToEditor(status?: string): void;
+	/** Put input a branch dropped back in the editor ahead of the draft, after an earlier hand-back left unchanged. */
+	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
 	waitForSubmissionDispatches(): Promise<void>;
 	/** True while a foreground submission is accepted but not yet handed to the session. */
@@ -513,7 +515,8 @@ export interface InteractiveModeContext {
 	cancelPendingSubmission(): boolean;
 	/**
 	 * Put a prompt that never reached the agent (and its unsent follow-ups, as one `=>` list) back in an empty editor.
-	 * Returns whether it was taken; an editor holding a draft refuses it.
+	 * Returns whether it was taken. A prompt a branch dropped goes ahead of a draft the editor holds; for any other
+	 * drop, an editor holding a draft refuses it.
 	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): boolean;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;
