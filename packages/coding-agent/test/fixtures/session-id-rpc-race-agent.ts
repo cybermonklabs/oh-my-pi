@@ -11,10 +11,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SttCallbacks, SttState, SttTarget } from "@oh-my-pi/pi-coding-agent/stt";
 
-// Real RPC dispatch with a session persisted under `./sessions` and a scripted model, for the RPC `new_session` race in
-// `session-explicit-id-rpc-race.test.ts`. A side question streams "Thinking" and runs until it is cancelled (scripted
-// at `runEphemeralTurn`, as in `btw-rpc-agent.ts`). A dictation capture records "hello" until it is stopped, which
-// commits "hello world" (a scripted controller, as in `live-rpc-agent.ts`).
+// Real RPC dispatch with a session persisted under `./sessions` and a scripted model, for the RPC session-change race
+// in `session-explicit-id-rpc-race.test.ts`. A side question streams "Thinking" and runs until it is cancelled
+// (scripted at `runEphemeralTurn`, as in `btw-rpc-agent.ts`). A dictation capture records "hello" until it is stopped,
+// which commits "hello world" (a scripted controller, as in `live-rpc-agent.ts`).
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");

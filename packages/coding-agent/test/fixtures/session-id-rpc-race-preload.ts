@@ -1,5 +1,5 @@
 /**
- * Preload for the RPC `new_session` race in `session-explicit-id-rpc-race.test.ts`: it pauses a process between its
+ * Preload for the RPC session-change race in `session-explicit-id-rpc-race.test.ts`: it pauses a process between its
  * check and its claim of `OMP_RACE_SESSION_ID`, so that another process can act in between. With
  * `OMP_RACE_ROLE=loser` (an RPC process) it pauses just after the RPC handler's check of the id. With
  * `OMP_RACE_ROLE=winner` (a CLI launch) it pauses just after `SessionManager.create` claimed the id, before anything is

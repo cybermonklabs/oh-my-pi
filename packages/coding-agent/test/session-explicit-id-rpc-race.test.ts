@@ -1,7 +1,8 @@
 /**
- * RPC `new_session` with a caller-chosen id, raced by a CLI launch that claims the same new id first: the RPC host's
- * request is refused as the id check refuses it, rather than opening a session under a random id, and the refusal
- * changes nothing: the host keeps its current session, its running side question and its dictation capture.
+ * RPC `new_session` and `open_session` with a caller-chosen id, raced by a CLI launch that claims the same new id
+ * first: the RPC host's request is refused as the id check refuses it, rather than opening a session under a random
+ * id, and the refusal changes nothing: the host keeps its current session, its running side question and its
+ * dictation capture.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -126,10 +127,10 @@ async function startModel(agentDir: string): Promise<{ requests: number; [Symbol
 }
 
 interface RaceResult {
-	/** The RPC host's session before `new_session`. */
+	/** The RPC host's session before the session change. */
 	before: { sessionId: string; sessionFile: string | undefined };
 	/**
-	 * Once `new_session` settled: the message it was refused with (undefined when it opened a session), the host's
+	 * Once the change settled: the message it was refused with (undefined when it opened a session), the host's
 	 * current session, whether the session it had still holds its lease and its file is unchanged, the session files in
 	 * the host's session directory, the side question's status, and what stopping the dictation capture returned.
 	 */
@@ -149,12 +150,17 @@ interface RaceResult {
 }
 
 /**
- * An RPC `new_session` with the new id `sessionId`, raced by a CLI launch `-p hello --session-id <sessionId>`. The RPC
- * host has a stored session, a running side question and a recording dictation capture. It passes the RPC handler's
- * id check first and pauses; the launch then starts in `sessionDir`, finds the id unused, claims it, and pauses before
- * writing; then the host goes on, and prompts once `new_session` settled. Each process has its own home.
+ * An RPC session change to the new id `sessionId` (`change`, `new_session` or `open_session`), raced by a CLI launch
+ * `-p hello --session-id <sessionId>`. The RPC host has a stored session, a running side question and a recording
+ * dictation capture. It passes the RPC handler's id check first and pauses; the launch then starts in `sessionDir`,
+ * finds the id unused, claims it, and pauses before writing; then the host goes on, and prompts once the change
+ * settled. Each process has its own home.
  */
-async function raceRpcNewSession(sessionDir: string, sessionId: string): Promise<RaceResult> {
+async function raceRpcSessionChange(
+	sessionDir: string,
+	sessionId: string,
+	change: (rpc: RpcClient, sessionId: string) => Promise<unknown>,
+): Promise<RaceResult> {
 	using loserHome = TempDir.createSync("@omp-rpc-session-id-race-loser-");
 	using winnerHome = TempDir.createSync("@omp-rpc-session-id-race-winner-");
 	using signals = TempDir.createSync("@omp-rpc-session-id-race-signals-");
@@ -181,7 +187,7 @@ async function raceRpcNewSession(sessionDir: string, sessionId: string): Promise
 		const before = await loser.getState();
 		const formerFile = before.sessionFile!;
 		const formerText = await Bun.file(formerFile).text();
-		const opened = loser.newSession({ sessionId }).then(
+		const opened = change(loser, sessionId).then(
 			() => undefined,
 			(err: unknown) => (err instanceof Error ? err.message : String(err)),
 		);
@@ -249,30 +255,37 @@ async function raceRpcNewSession(sessionDir: string, sessionId: string): Promise
 	}
 }
 
-describe("RPC new_session raced by another launch", () => {
-	it("refuses an RPC new_session whose new id a CLI launch claimed first and changes nothing", async () => {
-		using dir = TempDir.createSync("@omp-rpc-session-id-race-");
-		const id = crypto.randomUUID();
-		const { before, settled, prompted, winner } = await raceRpcNewSession(dir.path(), id);
-		expect(winner.exitCode, winner.stderr).toBe(0);
-		expect(winner.modelRequests).toBeGreaterThan(0);
-		// Refused before anything changed: the same session with its lease and its file, nothing new written, and the
-		// side question and the dictation capture still running.
-		expect(settled).toEqual({
-			refusal: expect.stringContaining(`Session id ${id} is already in use.`),
-			sessionId: before.sessionId,
-			sessionFile: before.sessionFile,
-			formerLeaseHeld: true,
-			formerFileUnchanged: true,
-			storedSessionIds: [before.sessionId],
-			sideQuestion: "running",
-			dictation: { text: "hello world" },
-		});
-		// The next prompt goes to that session.
-		expect(prompted).toEqual({
-			sessionId: before.sessionId,
-			sessionFile: before.sessionFile,
-			formerFileUserTexts: ["first", "hello"],
-		});
-	}, 120_000);
+describe("RPC session change raced by another launch", () => {
+	it.each([
+		{ command: "new_session", change: (rpc: RpcClient, id: string) => rpc.newSession({ sessionId: id }) },
+		{ command: "open_session", change: (rpc: RpcClient, id: string) => rpc.openSession({ sessionId: id }) },
+	])(
+		"refuses an RPC $command whose new id a CLI launch claimed first and changes nothing",
+		async ({ change }) => {
+			using dir = TempDir.createSync("@omp-rpc-session-id-race-");
+			const id = crypto.randomUUID();
+			const { before, settled, prompted, winner } = await raceRpcSessionChange(dir.path(), id, change);
+			expect(winner.exitCode, winner.stderr).toBe(0);
+			expect(winner.modelRequests).toBeGreaterThan(0);
+			// Refused before anything changed: the same session with its lease and its file, nothing new written, and the
+			// side question and the dictation capture still running.
+			expect(settled).toEqual({
+				refusal: expect.stringContaining(`Session id ${id} is already in use.`),
+				sessionId: before.sessionId,
+				sessionFile: before.sessionFile,
+				formerLeaseHeld: true,
+				formerFileUnchanged: true,
+				storedSessionIds: [before.sessionId],
+				sideQuestion: "running",
+				dictation: { text: "hello world" },
+			});
+			// The next prompt goes to that session.
+			expect(prompted).toEqual({
+				sessionId: before.sessionId,
+				sessionFile: before.sessionFile,
+				formerFileUserTexts: ["first", "hello"],
+			});
+		},
+		120_000,
+	);
 });
