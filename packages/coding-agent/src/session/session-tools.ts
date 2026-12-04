@@ -1804,13 +1804,14 @@ export class SessionTools {
 	 */
 	#restoredTranscript: RestoredTranscript | undefined;
 	/**
-	 * The last primary model call, until its reply ends: its system prompt, its digests, the active tools when it
-	 * captured them, the model it went to, and whether its transport put the request on the wire
-	 * ({@link markPrimaryCallDispatched}).
+	 * The last primary model call, until its reply ends: its system prompt, the base prompt it was built from, its
+	 * digests, the active tools when it captured them, the model it went to, and whether its transport put the request
+	 * on the wire ({@link markPrimaryCallDispatched}).
 	 */
 	#capturedCall:
 		| {
 				prompt: string[];
+				base: string[];
 				digests: ModelCallDigests;
 				activeTools: AgentTool[];
 				model: Model | undefined;
@@ -1818,10 +1819,11 @@ export class SessionTools {
 		  }
 		| undefined;
 	/**
-	 * The system prompt the conversation's last primary request that got a reply with provider output sent, until the
-	 * transcript is replaced ({@link clearLastPrimaryPrompt}); {@link sideRequestSystemPrompt} reads it.
+	 * The system prompt the conversation's last primary request actually dispatched sent, with the base it was built
+	 * from ({@link markPrimaryCallDispatched}), until the transcript is replaced ({@link clearSentPrompt});
+	 * {@link sideRequestSystemPrompt} reads it.
 	 */
-	#lastPrimaryPrompt: string[] | undefined;
+	#sentPrompt: { prompt: string[]; base: string[] } | undefined;
 	/** Digests of the call each primary reply (with output, or stopped after dispatch) was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
@@ -2304,30 +2306,24 @@ export class SessionTools {
 
 	/**
 	 * The system prompt a side request (`/btw`, handoff, remote compaction) sends so it reads the cached prefix of the
-	 * main loop's requests: the agent's current prompt, or the last run's `before_agent_start` override when the
-	 * conversation's last primary request that got a reply with provider output sent that override and an idle base
-	 * rebuild has since replaced it with a base that has the same bytes the override was built from.
+	 * main loop's requests: the one the conversation's last dispatched primary model call sent, when the prompt the
+	 * agent holds is built from a base of the same bytes as that call's (an idle base rebuild, or an override prepared
+	 * for a call that never went out); else the agent's current prompt.
 	 */
 	sideRequestSystemPrompt(): string[] {
 		const current = this.#host.agent.state.systemPrompt;
-		const last = this.#lastTurnSystemPromptOverride;
-		if (
-			last &&
-			last.prompt === this.#lastPrimaryPrompt &&
-			current === this.#baseSystemPrompt &&
-			sameItems(last.base, current)
-		) {
-			return last.prompt;
-		}
-		return current;
+		const sent = this.#sentPrompt;
+		if (!sent || sent.prompt === current) return current;
+		const base = this.baseOfSystemPrompt(current);
+		return sameItems(base, sent.base) ? sent.prompt : current;
 	}
 
 	/**
-	 * Forgets the prompt of the last primary request when the transcript is replaced (`/new`, a session switch, tree
-	 * navigation, context reset): an override another conversation's run sent is not the prompt of this one.
+	 * Forgets the prompt of the last dispatched primary request when the transcript is replaced (`/new`, a session
+	 * switch, tree navigation, context reset): a prompt another conversation's run sent is not the prompt of this one.
 	 */
-	clearLastPrimaryPrompt(): void {
-		this.#lastPrimaryPrompt = undefined;
+	clearSentPrompt(): void {
+		this.#sentPrompt = undefined;
 	}
 	/** Drops the active per-turn override and ends the turn's preparation; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
@@ -3820,10 +3816,12 @@ export class SessionTools {
 		// What the previous request declared, while the conversation continues from it.
 		const previous = this.#sentDeclarations;
 		const continued = previous?.toolsDigest === this.#boundToolsDigest() ? previous : undefined;
-		const promptDigest = systemPromptDigest(this.baseOfSystemPrompt(prompt));
+		const base = this.baseOfSystemPrompt(prompt);
+		const promptDigest = systemPromptDigest(base);
 		const toolsDigest = this.#host.toolDefinitionsDigest();
 		this.#capturedCall = {
 			prompt,
+			base,
 			digests: { prompt: promptDigest, tools: toolsDigest },
 			activeTools: this.#host.agent.state.tools,
 			model: this.#host.model(),
@@ -3841,11 +3839,17 @@ export class SessionTools {
 		this.#sentDeclarations = { promptDigest, toolsDigest, tools };
 	}
 
-	/** Marks the captured primary model call as sent by its transport (`DispatchHold.onDispatch`). */
+	/**
+	 * Marks the captured primary model call as sent by its transport (`DispatchHold.onDispatch`), and keeps its sent
+	 * prompt and base together for {@link sideRequestSystemPrompt}. A call stopped before dispatch, and an override
+	 * prepared for it, change neither.
+	 */
 	markPrimaryCallDispatched(): void {
-		if (this.#capturedCall) this.#capturedCall.dispatched = true;
+		const call = this.#capturedCall;
+		if (!call) return;
+		call.dispatched = true;
+		this.#sentPrompt = { prompt: call.prompt, base: call.base };
 	}
-
 	/**
 	 * Digest of the tool definitions the conversation's newest request declared, which the next request declares to
 	 * read the cache entry it left: the call in flight's, else that of the call the newest reply was produced by, as
@@ -3896,7 +3900,8 @@ export class SessionTools {
 		const hasOutput = reply.content.some(block => block.type !== "text" || block.text.length > 0);
 		if (hasOutput || (call.dispatched && reply.stopReason !== "error")) {
 			this.#replyCalls.set(reply, call.digests);
-			if (hasOutput) this.#lastPrimaryPrompt = call.prompt;
+			// Direct unit-test sessions without the SDK transport dispatch hook still settle `#sentPrompt` on output.
+			if (hasOutput && !call.dispatched) this.#sentPrompt = { prompt: call.prompt, base: call.base };
 		}
 	}
 
