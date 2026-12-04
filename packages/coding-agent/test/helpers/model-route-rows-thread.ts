@@ -19,11 +19,11 @@ export interface RowHarness {
 /**
  * A worker thread's mirror of `owner`: built from the owner's construction inputs over its AuthStorage, it
  * applies the owner's snapshot, then each change batch the owner sends (`subscribeMirror`), and it calls
- * the owner through `RemoteModelRegistryOwner`, so a cooldown it records goes to the owner as a
- * `suppressSelector` notification. Each message waits on the link (`toWorker`, `toOwner`), in order, until
- * the row delivers it, so a row orders the two directions. The owner puts a batch on the link when its
- * mirror flush (a microtask) runs. A cooldown change crosses the wire as it is (`toWireMirrorBatch`
- * converts only provider registrations).
+ * the owner through `RemoteModelRegistryOwner`, so a cooldown it records goes to the owner (a sync call where
+ * the commit makes it one, answered at once as main answers a worker's sync call, else a notification). Each
+ * other message waits on the link (`toWorker`, `toOwner`), in order, until the row delivers it, so a row orders
+ * the two directions. The owner puts a batch on the link when its mirror flush (a microtask) runs. A cooldown
+ * change crosses the wire as it is (`toWireMirrorBatch` converts only provider registrations).
  */
 export function joinWorker(rows: RowHarness, owner: ModelRegistry) {
 	const toWorker: ModelRegistryMirrorBatch[] = [];

@@ -121,7 +121,7 @@ describe("LINUX-2309 c-member-tests: review round 6, the advisor", () => {
 		expect(live.getAdvisorStatusOverview().advisors[0]?.status).toBe("running");
 	});
 
-	it("round 6, writers (the advisor's context promotion writes its live model directly): a promotion writes the requested model only: while the promoted model cools the router keeps the batch on the route that serves, with no move announced from a model that never served, and the batch after its cooldown goes to the promoted model", async () => {
+	it("round 6, writers (the advisor's context promotion writes its live model directly): a promotion writes the requested model only: while the promoted model cools the router sends the batch to a route of its chain whose window the batch fits, with no move announced from the promoted model, which never served, and the batch after its cooldown goes to the promoted model", async () => {
 		const promotedUntil = Date.now() + 10 * MINUTE_MS;
 		rows.registry.suppressSelector(OPUS_ROUTE, promotedUntil, OUTAGE);
 		const { live, requests, calls } = rows.session({
@@ -145,22 +145,25 @@ describe("LINUX-2309 c-member-tests: review round 6, the advisor", () => {
 		expect(live.setAdvisorEnabled(true)).toBe(true);
 
 		// The batch overflows Opus 4.5, so maintenance promotes the advisor to Opus 5.5, which cools: the batch's
-		// route hook passes over it and keeps the advisor's role model, the route that already serves.
+		// route hook passes over it, and over Opus 4.5, whose window the batch does not fit while Gemini's does
+		// (round 7, verdict finding S4: no request larger than its route's window).
 		await advisorBatch(live, "The first batch, promoted while the promoted model cools");
 
-		expect(advisorRoutes(requests)).toEqual([OPUS_4_5_ROUTE]);
+		expect(advisorRoutes(requests)).toEqual([GEMINI_ROUTE]);
 		expect(calls.filter(route => route === OPUS_ROUTE)).toEqual([]);
 		let serving = live.getAdvisorStats().model;
-		expect(serving && routeOf(serving)).toBe(OPUS_4_5_ROUTE);
-		expect(moves).toEqual([]);
+		expect(serving && routeOf(serving)).toBe(GEMINI_ROUTE);
+		// The one move is the advisor's own, from the route it held to Gemini; none comes from the promoted model.
+		expect(moves.map(move => move.to)).toEqual([GEMINI_ROUTE]);
+		expect(moves.filter(move => move.from.startsWith(OPUS_ROUTE))).toEqual([]);
 
 		// The promoted model is the requested one: once its cooldown ends, the batch goes to it.
 		clockAt(promotedUntil + MINUTE_MS);
 		await advisorBatch(live, "The second batch, after the promoted model's cooldown");
 
-		expect(advisorRoutes(requests)).toEqual([OPUS_4_5_ROUTE, OPUS_ROUTE]);
+		expect(advisorRoutes(requests)).toEqual([GEMINI_ROUTE, OPUS_ROUTE]);
 		serving = live.getAdvisorStats().model;
 		expect(serving && routeOf(serving)).toBe(OPUS_ROUTE);
-		expect(moves).toEqual([]);
+		expect(moves.map(move => move.to)).toEqual([GEMINI_ROUTE]);
 	});
 });
