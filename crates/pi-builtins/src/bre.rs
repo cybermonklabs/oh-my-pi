@@ -899,6 +899,12 @@ struct Bracket {
 	/// Whether it holds a range, such as `a-z`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep reads it"))]
 	range:                    bool,
+	/// Whether `normalize` kept a bare `[` right after a byte outside ASCII.
+	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep reads it"))]
+	retained_open:            bool,
+	/// Whether the bracket holds a `\` member.
+	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep reads it"))]
+	has_backslash:            bool,
 }
 
 /// Consume a bracket expression, returning its body without the outer `[]`.
@@ -918,7 +924,8 @@ struct Bracket {
 /// bracket or an `x`.
 ///
 /// Without it the body is copied verbatim, for a caller that only reads it,
-/// such as [`check_brackets`].
+/// such as [`check_brackets`], or when [`ere_to_rust`] falls back to the
+/// verbatim bracket.
 fn take_bracket_expression(
 	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
 	normalize: bool,
@@ -943,6 +950,7 @@ fn take_bracket_expression(
 	let (mut colon_last, mut other, mut structured) = (false, false, false);
 	let (mut folds_backwards, mut folds_backwards_in_ascii, mut backwards, mut range) =
 		(false, false, false, false);
+	let (mut retained_open, mut has_backslash) = (false, false);
 	// The character the last member stands for, where it may start a range,
 	// and the start of a range whose `-` has been read.
 	let mut endpoint = leading_close.then_some(']');
@@ -964,6 +972,8 @@ fn take_bracket_expression(
 					folds_backwards_in_ascii,
 					backwards,
 					range,
+					retained_open,
+					has_backslash,
 				});
 			},
 			'-' if range_start.is_none()
@@ -978,6 +988,7 @@ fn take_bracket_expression(
 			},
 			// `\` is an ordinary character here; keep it one.
 			'\\' => {
+				has_backslash = true;
 				body.push_str(if normalize { r"\\" } else { "\\" });
 				Some(c)
 			},
@@ -1017,7 +1028,12 @@ fn take_bracket_expression(
 			// `[` can be the second byte of a character, and this writer reads
 			// bytes, not the locale's characters.
 			'[' => {
-				body.push_str(if normalize && !follows_non_ascii { r"\[" } else { "[" });
+				if normalize && !follows_non_ascii {
+					body.push_str(r"\[");
+				} else {
+					retained_open |= normalize;
+					body.push('[');
+				}
 				Some(c)
 			},
 			_ => {
@@ -1560,7 +1576,10 @@ enum Operand {
 ///
 /// A bracket expression is written so the engine reads it as POSIX does: a
 /// `\` in it is a member, and so is a `]` first in it
-/// ([`take_bracket_expression`]).
+/// ([`take_bracket_expression`]). When a bracket expression holds both a `[`
+/// retained after a byte outside ASCII and a `\`, it is copied verbatim
+/// instead so the engine refuses it as before rather than closing a nested
+/// class.
 #[cfg(feature = "util.grep")]
 pub(crate) fn ere_to_rust(
 	pattern: &str,
@@ -1670,7 +1689,14 @@ pub(crate) fn ere_to_rust(
 				},
 			},
 			'[' => {
+				let saved = chars.clone();
 				let bracket = take_bracket_expression(&mut chars, true)?;
+				let bracket = if bracket.retained_open && bracket.has_backslash {
+					chars = saved;
+					take_bracket_expression(&mut chars, false)?
+				} else {
+					bracket
+				};
 				result.push('[');
 				result.push_str(&bracket.body);
 				operand = Operand::Atom;

@@ -843,9 +843,10 @@ fn utf8_alpha_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
 
 /// Whether a translated pattern holds a `\1`-`\9` back-reference that
 /// [`Backrefs`] runs. A translation writes each `\` of a bracket expression
-/// as `\\`, so none reads as one. A pattern with a bracket expression whose
-/// end the `regex` crate reads otherwise ([`bracket_end`]) holds none, so it
-/// is read as before: a BRE as its own text, and an ERE refused.
+/// as `\\` unless [`bre::ere_to_rust`] keeps a retained `[` with a `\`
+/// verbatim; either way a bracket expression whose end the `regex` crate
+/// reads otherwise ([`bracket_end`]) holds none, so the pattern is read as
+/// before: a BRE as its own text, and an ERE refused.
 fn has_backreference(pattern: &str) -> bool {
 	let bytes = pattern.as_bytes();
 	let (mut at, mut found) = (0, false);
@@ -1437,7 +1438,8 @@ fn perl_bytes(pattern: &[u8]) -> String {
 /// is also a `\` in a Perl pattern's bracket expression where the locale has
 /// letters, which the engine is given as written and reads as an escape, as
 /// it reads one outside: `[\W]` as `\W`. An ERE's bracket is written with its
-/// `\` as a member ([`bre::ere_to_rust`]), as GNU grep reads it. In a
+/// `\` as a member ([`bre::ere_to_rust`]), as GNU grep reads it, unless a
+/// retained `[` with a `\` keeps it verbatim for the engine to refuse. In a
 /// BRE or an ERE where the locale has letters it is also `\b`, `\B`, `\<` or
 /// `\>` in a pattern that holds a byte outside ASCII: the engine's word edges
 /// are ASCII's, where GNU grep takes the locale's letters for word characters,
@@ -6869,6 +6871,58 @@ mod tests {
 			}
 		}
 		assert!(wrong.is_empty(), "{} of {} runs:\n{}", wrong.len(), 2 * rows.len() + c_only.len(), wrong.join("\n"));
+	}
+
+	/// An ERE bracket expression that retains a bare `[` right after a byte
+	/// outside ASCII and also holds a `\` is copied verbatim rather than
+	/// doubling its `\`, so the engine refuses it (exit 2) as before instead
+	/// of closing a wrong nested class with exit 0. A `[` after an ASCII byte
+	/// is still escaped as `\[`, so `[a[\]]` still gets GNU grep 3.11's
+	/// answers. Failure mode: doubling `\` while leaving `[` bare turned
+	/// `[é[\]]` into `[é[\\]]`, which exited 0 and counted `1` on `é`.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_retained_open_bracket_with_a_backslash_in_an_ere_is_refused() {
+		let refused: &[(&str, &[u8], &[u8])] = &[
+			("C.UTF-8", "[é[\\]]".as_bytes(), "é\n".as_bytes()),
+			("C.UTF-8", "[é[\\]]".as_bytes(), "é]\n".as_bytes()),
+			("C.UTF-8", "[^é[\\]]".as_bytes(), b"x\n"),
+			("C.UTF-8", "[é[\\]x]".as_bytes(), "é\n".as_bytes()),
+			("ja_JP.SJIS", b"[\x81\x5b\\]]", b"\\\n"),
+		];
+		for &(locale, pattern, line) in refused {
+			let (code, out, err) = run_bytes(&[b"-cE", pattern], line, locale).await;
+			assert_eq!(
+				(code, out.as_slice()),
+				(2, &b""[..]),
+				"LC_ALL={locale} grep -cE '{}' on {}: err={err:?}",
+				pattern.escape_ascii(),
+				line.escape_ascii()
+			);
+			assert!(
+				err.contains("unclosed character class"),
+				"LC_ALL={locale} grep -cE '{}': expected unclosed character class, got {err:?}",
+				pattern.escape_ascii()
+			);
+		}
+
+		// Back-reference guard: refused, exit 2, never searched as exit 0.
+		let (code, out, err) =
+			run_bytes(&[b"-cE", "([é[\\]])\\1".as_bytes()], "é\n".as_bytes(), "C.UTF-8").await;
+		assert_eq!((code, out.as_slice()), (2, &b""[..]), "backref guard: err={err:?}");
+		assert!(!err.is_empty(), "backref guard: expected diagnostic on stderr");
+
+		// Control: `[` after an ASCII byte is escaped as `\[`, keeping GNU's
+		// answers.
+		for &(line, expected) in &[(b"a]\n".as_slice(), (0, b"1\n".as_slice())), (b"a\n", (1, b"0\n"))] {
+			let (code, out, err) = run_bytes(&[b"-cE", br"[a[\]]"], line, "C.UTF-8").await;
+			assert_eq!(
+				(code, out.as_slice()),
+				expected,
+				"control grep -cE '[a[\\]]' on {}: err={err:?}",
+				line.escape_ascii()
+			);
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
