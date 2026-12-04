@@ -3,12 +3,16 @@
  * the window reaches, so an older body the session keeps out of memory is not read back in.
  * Over many generated sessions it sends what the window read forward over every entry sends,
  * and reads no message before the window (without a marker, before the user turn ahead of it).
+ * The unfinished window a stopped retain left is found as a forward reading finds it, reading
+ * no message and no record before it.
  */
 import { describe, expect, it } from "bun:test";
 import type { HindsightMessage } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import {
 	findRetainedThrough,
+	findUnfinishedRetain,
 	HINDSIGHT_RETAIN_ENTRY_TYPE,
+	HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE,
 	nextRetainWindow,
 	type RetainWindowOptions,
 } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
@@ -54,6 +58,7 @@ function forwardWindow(entries: readonly SessionEntry[], options: RetainWindowOp
 	} else {
 		let firstNew = records.findIndex(record => record.index > retainedThrough);
 		if (firstNew === -1) firstNew = records.length;
+		if (!options.forced && firstNew >= records.length) return undefined;
 		start = startOfLastUserTurns(records, options.overlapTurns, firstNew);
 		if (options.forced) start = Math.min(start, lastTurnsStart);
 	}
@@ -81,13 +86,48 @@ function generatedMessage(roll: number, index: number): Record<string, unknown> 
 	return { role: "toolResult", content: [], timestamp: index };
 }
 
+/** UTF-16 code units of `text`, the form in which a marker or a pending record keeps a scope or an entry id. */
+function codesOf(text: string): number[] {
+	const codes: number[] = [];
+	for (let index = 0; index < text.length; index++) codes.push(text.charCodeAt(index));
+	return codes;
+}
+
+/** A custom entry whose each read of `data` records `index` in `reads`. */
+function customEntry(
+	id: string,
+	parentId: string | null,
+	customType: string,
+	data: Record<string, unknown>,
+	index: number,
+	reads: number[],
+): SessionEntry {
+	const entry = { type: "custom", id, parentId, timestamp: TIMESTAMP, customType } as Record<string, unknown>;
+	Object.defineProperty(entry, "data", {
+		enumerable: true,
+		get() {
+			reads.push(index);
+			return data;
+		},
+	});
+	return entry as unknown as SessionEntry;
+}
+
 /**
  * A session of `length` entries: user and assistant messages with and without text, tool
- * results, other custom entries, compactions, and retain markers of this scope and another,
- * each naming an earlier entry or one the file no longer holds. Each read of a message entry's
- * body records its index in `reads`.
+ * results, other custom entries, compactions, retain markers of this scope and another, each
+ * naming an earlier entry or one the file no longer holds (some with their scope and entry as
+ * code units and a document time, their strings sometimes masked), and pending records of this
+ * scope and another, each window ending at an earlier entry or at one the file no longer holds.
+ * Each read of a message entry's body records its index in `reads`, each read of a custom
+ * entry's data in `customReads`.
  */
-function generateSession(next: () => number, length: number, reads: number[]): SessionEntry[] {
+function generateSession(
+	next: () => number,
+	length: number,
+	reads: number[],
+	customReads: number[] = [],
+): SessionEntry[] {
 	const entries: SessionEntry[] = [];
 	for (let index = 0; index < length; index++) {
 		const id = `e${index}`;
@@ -104,16 +144,34 @@ function generateSession(next: () => number, length: number, reads: number[]): S
 				},
 			});
 			entries.push(entry as unknown as SessionEntry);
-		} else if (kind < 0.8 && index > 0) {
+		} else if (kind < 0.7 && index > 0) {
 			const lastEntryId = next() < 0.1 ? `gone-${index}` : `e${Math.floor(next() * index)}`;
-			entries.push({
-				type: "custom",
-				id,
-				parentId,
-				timestamp: TIMESTAMP,
-				customType: HINDSIGHT_RETAIN_ENTRY_TYPE,
-				data: { version: 1, scope: next() < 0.75 ? SCOPE : "scope-b", lastEntryId },
-			} as unknown as SessionEntry);
+			const scope = next() < 0.75 ? SCOPE : "scope-b";
+			const data: Record<string, unknown> = { version: 1, scope, lastEntryId };
+			if (next() < 0.5) {
+				data.scopeCodes = codesOf(scope);
+				data.lastEntryCodes = codesOf(lastEntryId);
+				data.documentTime = index;
+				if (next() < 0.3) {
+					data.scope = "[masked]";
+					data.lastEntryId = "[masked]";
+				}
+			}
+			entries.push(customEntry(id, parentId, HINDSIGHT_RETAIN_ENTRY_TYPE, data, index, customReads));
+		} else if (kind < 0.8 && index > 0) {
+			const first = Math.floor(next() * index);
+			const lastEntryId = next() < 0.2 ? `gone-${index}` : `e${first + Math.floor(next() * (index - first))}`;
+			const data = {
+				version: 1,
+				scopeCodes: codesOf(next() < 0.75 ? SCOPE : "scope-b"),
+				firstEntryCodes: codesOf(`e${first}`),
+				lastEntryCodes: codesOf(lastEntryId),
+				transcriptParts: [`transcript ${index}`, ` part ${index}`],
+				documentTime: 1000 + index,
+				sourceTime: index,
+				sessionIdCodes: codesOf(`session-${index % 3}`),
+			};
+			entries.push(customEntry(id, parentId, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE, data, index, customReads));
 		} else if (kind < 0.9) {
 			entries.push({
 				type: "custom",
@@ -136,6 +194,73 @@ function generateSession(next: () => number, length: number, reads: number[]): S
 		}
 	}
 	return entries;
+}
+
+/** A generated pending record's data. */
+interface GeneratedPending {
+	scopeCodes: number[];
+	lastEntryCodes: number[];
+	transcriptParts: string[];
+	documentTime: number;
+	sourceTime: number;
+	sessionIdCodes: number[];
+}
+
+/** A generated marker's data: its scope as code units where it has them, else as its string. */
+function generatedMarkerScope(data: { scope: string; scopeCodes?: number[] }): string {
+	return data.scopeCodes ? String.fromCharCode(...data.scopeCodes) : data.scope;
+}
+
+/**
+ * The unfinished window read forward over every entry, by the rules `findUnfinishedRetain` reads
+ * back by: the newest pending record of this scope with no marker of this scope after it, whose
+ * last entry the file holds. `stop` is the entry a reading back stops at: that record, else the
+ * newest marker of this scope, else -1. `passedOver` tells whether a newer record of this scope,
+ * whose last entry the file no longer holds, comes before it in a reading back.
+ */
+function forwardUnfinished(entries: readonly SessionEntry[]) {
+	const ids = new Set(entries.map(entry => entry.id));
+	let found: { index: number; data: GeneratedPending } | undefined;
+	let stop = -1;
+	let passedOver = false;
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		if (entry.type !== "custom") continue;
+		if (entry.customType === HINDSIGHT_RETAIN_ENTRY_TYPE) {
+			if (generatedMarkerScope(entry.data as { scope: string; scopeCodes?: number[] }) !== SCOPE) continue;
+			found = undefined;
+			stop = index;
+			passedOver = false;
+		} else if (entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE) {
+			const data = entry.data as GeneratedPending;
+			if (String.fromCharCode(...data.scopeCodes) !== SCOPE) continue;
+			if (ids.has(String.fromCharCode(...data.lastEntryCodes))) {
+				found = { index, data };
+				stop = index;
+				passedOver = false;
+			} else {
+				passedOver = true;
+			}
+		}
+	}
+	if (!found) return { unfinished: undefined, stop, passedOver };
+	const { data } = found;
+	const sessionId = String.fromCharCode(...data.sessionIdCodes);
+	const lastEntryId = String.fromCharCode(...data.lastEntryCodes);
+	return {
+		unfinished: {
+			documentId: `${sessionId}-r-${data.documentTime}`,
+			sessionId,
+			transcript: data.transcriptParts.join(""),
+			sourceTime: data.sourceTime,
+			documentTime: data.documentTime,
+			lastIndex: entries.findIndex(entry => entry.id === lastEntryId),
+			lastEntryId,
+			pendingEntryId: entries[found.index]!.id,
+		},
+		stop,
+		passedOver,
+	};
 }
 
 describe("Hindsight last-turn retain window read back from the newest entry", () => {
@@ -170,6 +295,7 @@ describe("Hindsight last-turn retain window read back from the newest entry", ()
 			defined++;
 			expect(window, label).toEqual({
 				messages: reference.records.slice(reference.start).map(record => record.message),
+				firstEntryId: reference.records[reference.start]!.entryId,
 				lastEntryId: reference.records.at(-1)!.entryId,
 			});
 			if (reference.start === 0) continue;
@@ -188,5 +314,37 @@ describe("Hindsight last-turn retain window read back from the newest entry", ()
 		// The generated cases cover windows of every kind, so the comparisons above ran.
 		expect(defined).toBeGreaterThan(1000);
 		expect(bounded).toBeGreaterThan(300);
+	});
+
+	it("finds the unfinished window that the forward reading finds, reading no message before it", () => {
+		const next = random(0x2390);
+		let found = 0;
+		let stopped = 0;
+		let passedOver = 0;
+		for (let run = 0; run < 4000; run++) {
+			const reads: number[] = [];
+			const customReads: number[] = [];
+			const entries = generateSession(next, Math.floor(next() * 16), reads, customReads);
+			const label = JSON.stringify({ run, entries });
+			// The label read every body and every record; count only what the reading back reads.
+			reads.length = 0;
+			customReads.length = 0;
+			const unfinished = findUnfinishedRetain(entries, SCOPE);
+			const messageReads = reads.splice(0);
+			const recordReads = customReads.splice(0);
+			const reference = forwardUnfinished(entries);
+			expect(unfinished, label).toEqual(reference.unfinished);
+			expect(messageReads, label).toEqual([]);
+			if (reference.passedOver) passedOver++;
+			if (reference.stop === -1) continue;
+			// The reading back stops at the unfinished window's record, or at the marker that ends every older one.
+			expect(Math.min(...recordReads), label).toBeGreaterThanOrEqual(reference.stop);
+			if (reference.unfinished) found++;
+			else stopped++;
+		}
+		// The generated cases cover a window found, a marker that ends the reading and a record passed over.
+		expect(found).toBeGreaterThan(300);
+		expect(stopped).toBeGreaterThan(300);
+		expect(passedOver).toBeGreaterThan(100);
 	});
 });
