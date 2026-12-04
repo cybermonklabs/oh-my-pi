@@ -499,6 +499,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#onModelCallSent?: (systemPrompt: string[]) => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -1274,6 +1275,15 @@ export class Agent {
 	/** Called with the exact system prompt each model call is built from, after before-model-call hooks. */
 	setOnModelCallSystemPrompt(fn: ((systemPrompt: string[]) => void) | undefined): void {
 		this.#onModelCallSystemPrompt = fn;
+	}
+
+	/**
+	 * Called with the system prompt of each model call each time the adapter reports that it sent the call's inference
+	 * request (`onRequestSent`); a call stopped before its request is sent (a gate, a provider slot wait, a payload hook,
+	 * a failed setup request, an abort), and a call on an adapter that does not report its sends, are not reported.
+	 */
+	setOnModelCallSent(fn: ((systemPrompt: string[]) => void) | undefined): void {
+		this.#onModelCallSent = fn;
 	}
 
 	/**
@@ -2164,6 +2174,7 @@ export class Agent {
 			onToolChoiceRejected: () => {
 				if (claimedToolChoice !== undefined) this.#deferredToolChoice = claimedToolChoice;
 			},
+			onModelCallSent: systemPrompt => this.#onModelCallSent?.(systemPrompt),
 			getModel: () => {
 				requestModel = this.#state.model ?? model;
 				return requestModel;

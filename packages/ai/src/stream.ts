@@ -1426,6 +1426,7 @@ function mapOptionsForApi<TApi extends Api>(
 		liveSteering: options?.liveSteering,
 		maxInFlightRequests: options?.maxInFlightRequests,
 		beforeDispatch: options?.beforeDispatch,
+		onRequestSent: options?.onRequestSent,
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onSseEvent: options?.onSseEvent,

@@ -3165,6 +3165,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#tools.recordPrimaryModelCall(prompt);
 			this.#recordModelCallSystemPrompt(prompt);
 		});
+		// The prompt the side requests read is the one a primary call's request actually carried when it was sent.
+		this.agent.setOnModelCallSent(prompt => this.#tools.commitSentPrompt(prompt));
 		this.#secrets =
 			config.secrets ??
 			new SessionSecrets(
@@ -3451,6 +3453,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			convertToLlmForSideRequest: (messages, reader, options) =>
 				this.#providerBoundary.convertToLlmForSideRequest(messages, reader, options),
+			sideRequestSystemPrompt: () => this.#tools.sideRequestSystemPrompt(),
 			imageDescriptionModel: reader => this.#providerBoundary.imageDescriptionModel(reader),
 			prepareImageDescriptions: (messages, model, signal) =>
 				this.#providerBoundary.prepareImageDescriptions(messages, model, signal),
@@ -3472,7 +3475,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const prefixLength = (await this.convertMessagesToLlm(history, signal, model)).length;
 				const live = await this.agent.buildSideRequestContext(
 					await this.convertMessagesToLlm([...history, ...retained], signal, model),
-					undefined,
+					this.#tools.sideRequestSystemPrompt(),
 					signal,
 				);
 				// Date/cwd reminder controls are the only messages the transforms
@@ -3557,6 +3560,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscator: () => this.#obfuscator,
 			sessionId: () => this.sessionId,
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
+			sideRequestSystemPrompt: () => this.#tools.sideRequestSystemPrompt(),
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
 			prepareSimpleStreamOptions: (options, provider) => this.prepareSimpleStreamOptions(options, provider),
@@ -5509,6 +5513,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			event.message.completedAt = Date.now();
 			this.#tools.bindReplyToCapturedPrompt(event.message);
+		} else if (event.type === "message_update" && event.message.role === "assistant") {
+			// From a reply's first output on, a side request reads no prompt its call's adapter did not report sent.
+			this.#tools.observePrimaryReply(event.message);
 		}
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
@@ -6960,8 +6967,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const armMessages = this.messages.slice();
 		const armRevision = historyRevision(armMessages, armMessages.length);
 		const retentionSetting = cfgProvidersCacheRetention.get(this.settings);
+		// A warm refresh (a pre-warm or a one-token replay) is no main-loop request: it reports no send.
+		const { onRequestSent: _mainRequestSent, ...refreshOptions } = options;
 		const warmingOptions = {
-			...options,
+			...refreshOptions,
 			cacheRetention: options.cacheRetention ?? (retentionSetting === "auto" ? undefined : retentionSetting),
 		};
 		const armShape = this.#promptCacheShape(model);
@@ -9306,6 +9315,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.clearAcpPermissionDecisions();
 		this.#tools.resetAnnouncedMounts();
 		this.#tools.clearEvalPreludeCalls();
+		// A side request reads the last main request's prompt only within the conversation that sent it.
+		this.#tools.clearSentPrompt();
 		// Extension skill hides belong to the session id: a reload of the same session keeps them.
 		if (options?.sameSession !== true) this.#tools.clearHiddenSkills();
 		// A `/new`, session switch, or tree navigation reuses tool-call ids, so a
@@ -15378,7 +15389,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+		const sideContext = await this.agent.buildSideRequestContext(
+			llmMessages,
+			this.#tools.sideRequestSystemPrompt(),
+			args.signal,
+		);
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -15720,6 +15735,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
 		const previousSystemPromptSources = this.#tools.systemPromptSources;
 		const previousSystemPrompt = this.agent.state.systemPrompt;
+		const previousSentPrompt = this.#tools.sentPromptSnapshot();
 		const previousBaseSystemPromptBeforeMemoryPromotion = this.#memory.promotionSnapshot;
 		const previousFreshProviderSessionId = this.#freshProviderSessionId;
 		const previousInheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
@@ -15995,6 +16011,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
 			this.#memory.restorePromotionSnapshot(previousBaseSystemPromptBeforeMemoryPromotion);
 			this.agent.setSystemPrompt(previousSystemPrompt);
+			this.#tools.restoreSentPrompt(previousSentPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
 			this.agent.replaceQueues(
 				this.#releaseHeldQueuedMessages(previousSteeringMessages),

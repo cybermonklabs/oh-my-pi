@@ -5,10 +5,15 @@
  * (a plain-HTTP base URL, so requests go through `globalThis.fetch`) and checks that a later request continues an
  * earlier one, naming the first byte where it stops on failure.
  */
+import * as fs from "node:fs";
+import { scheduler } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { clearGitLabDuoDirectAccessCache, getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
@@ -24,7 +29,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { withOfficialAnthropicEndpoint } from "../helpers/anthropic-endpoint";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import { LEAN_STARTUP } from "../helpers/sdk-lean-session";
@@ -181,7 +186,7 @@ function expectEachContinuesWithSettings(requests: MessagesRequest[]): void {
 }
 
 interface ProcessOptions extends Omit<Partial<CreateAgentSessionOptions>, "settings"> {
-	/** The gateway's model the session runs on; claude-opus-5-5 unless given. */
+	/** The gateway's model the session runs on; claude-opus-5-5 unless given, or unless `model` names another one. */
 	modelId?: string;
 	/** Compat flags over the gateway model's own. */
 	compat?: Partial<Model<"anthropic-messages">["compat"]>;
@@ -201,6 +206,8 @@ async function runProcess(
 	await Bun.write(dir.join("models.yml"), MODELS_YML);
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("anthropic", "test-key");
+	// A model of another provider runs on the same test key.
+	if (options.model) authStorage.keys.setRuntime(options.model.provider, "test-key");
 	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	const model = modelRegistry.find("anthropic", modelId);
 	if (!model) throw new Error(`Expected the gateway's ${modelId}`);
@@ -1056,4 +1063,544 @@ it("an automatic compaction on a budget-thinking model sends the main loop's thi
 	expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
 	expectContinues(prompted, compaction);
 	expect(compaction?.thinking).toEqual(prompted?.thinking);
+}, 60_000);
+
+/**
+ * A run whose extension appends {@link GUIDE} to the system prompt, then a base rebuild while the session is idle (an
+ * MCP, skill or memory refresh that changes nothing), then the side request `side` sends: the side request must send
+ * the system prompt the run sent, the block included, so it reads the run's cached prompt. `options` go to
+ * {@link runProcess}. Returns every request.
+ */
+async function expectSideRequestAfterIdleRebuildReadsRun(
+	side: (session: AgentSession) => Promise<unknown>,
+	reply: (turn: number) => Response = answer,
+	options: ProcessOptions = {},
+): Promise<MessagesRequest[]> {
+	using dir = TempDir.createSync("@pi-prompt-cache-idle-rebuild-side-");
+	const requests = mockMessagesFetch(reply);
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await session.prompt("task");
+			await session.refreshBaseSystemPrompt();
+			await side(session);
+		},
+		{
+			...options,
+			settings: { "compaction.autoContinue": false, "compaction.keepRecentTokens": 1, ...options.settings },
+			extensions: [
+				pi => {
+					pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+				},
+			],
+		},
+	);
+
+	const [prompted, sideRequest] = requests;
+	// Precondition: the run sent the extension's block.
+	expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+	expectContinues(prompted, sideRequest);
+	return requests;
+}
+
+it("a /btw side turn after an idle base rebuild sends the last run's system prompt", async () => {
+	await expectSideRequestAfterIdleRebuildReadsRun(btw);
+}, 60_000);
+
+it("a handoff after an idle base rebuild sends the last run's system prompt", async () => {
+	await expectSideRequestAfterIdleRebuildReadsRun(
+		session => session.compact(undefined, { mode: "handoff" }),
+		turn =>
+			turn === 2
+				? streamedAnswer(
+						turn,
+						{ type: "text", text: "" },
+						[{ type: "text_delta", text: "## Goal\nGo on." }],
+						"end_turn",
+					)
+				: answer(turn),
+	);
+}, 60_000);
+
+// A provider-native compaction sends the summarized prefix as the run sent it, its system prompt included.
+it("a remote compaction after an idle base rebuild sends the last run's system prompt", async () => {
+	const requests = await expectSideRequestAfterIdleRebuildReadsRun(
+		session => session.compact(undefined, { suppressContinuation: true }),
+		turn =>
+			turn === 2
+				? streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction")
+				: answer(turn),
+		{
+			compat: { supportsServerCompaction: true, bedrockMessagesApi: true },
+			settings: { "compaction.enabled": false, "compaction.methodOrder": ["remote"] },
+		},
+	);
+	// Precondition: the second request is the provider-native compaction.
+	expect(requests[1]).toMatchObject({ compaction: { type: "summarize" } });
+}, 60_000);
+
+type Extension = NonNullable<ProcessOptions["extensions"]>[number];
+
+/** An extension that appends {@link GUIDE} to the system prompt of each run it prepares. */
+const appendsGuide: Extension = pi => {
+	pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+};
+
+/**
+ * Runs `steps` on a session with `extension` and `settings` against an endpoint that answers with `reply`; returns its
+ * requests.
+ */
+async function runWithGuide(
+	steps: (session: AgentSession) => Promise<void>,
+	reply: (turn: number) => Response = answer,
+	extension: Extension = appendsGuide,
+	settings?: Record<string, unknown>,
+): Promise<MessagesRequest[]> {
+	using dir = TempDir.createSync("@pi-prompt-cache-guide-");
+	const requests = mockMessagesFetch(reply);
+	await runProcess(dir, undefined, steps, { extensions: [extension], settings });
+	return requests;
+}
+
+// After a run whose extension appended its block, `/new` starts another conversation on the same base prompt, and a
+// `/btw` side turn asks before that conversation's first run. The block was the other conversation's: the side turn
+// must send the prompt the agent holds, which no run of the new conversation has extended.
+it("a /btw side turn in a new conversation sends no block an earlier conversation's run added", async () => {
+	const requests = await runWithGuide(async session => {
+		await session.prompt("task");
+		await session.newSession();
+		await btw(session);
+	});
+
+	expect(requests).toHaveLength(2);
+	const [prompted, sideRequest] = requests;
+	// Precondition: the run sent the extension's block.
+	expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+	expect(withoutCacheControl(sideRequest?.system)).not.toContain(GUIDE);
+}, 60_000);
+
+// After a run whose extension appended its block and an idle base rebuild, a run that `agent.continue()` starts goes
+// without the session's prompt preparation and sends the bare base. A `/btw` side turn after it must send the prompt
+// that run sent, not the block of the run before it.
+it("a /btw side turn after a run agent.continue() started sends the prompt that run sent", async () => {
+	const requests = await runWithGuide(async session => {
+		await session.prompt("task");
+		await session.refreshBaseSystemPrompt();
+		session.agent.appendMessage({ role: "user", content: "go on", timestamp: Date.now() });
+		await session.agent.continue();
+		await btw(session);
+	});
+
+	expect(requests).toHaveLength(3);
+	const [prompted, continued, sideRequest] = requests;
+	// Preconditions: the first run sent the extension's block, and the run `agent.continue()` started did not.
+	expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+	expect(withoutCacheControl(continued?.system)).not.toContain(GUIDE);
+	expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(continued?.system));
+}, 60_000);
+
+// The same when the user stops the run `agent.continue()` started after its request went out and before any of its
+// reply came back: that request sent the bare base, so the `/btw` side turn must send it too.
+it("a /btw side turn after a run stopped before any reply came sends the prompt that run sent", async () => {
+	const sent = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const requests = await runWithGuide(
+		async session => {
+			await session.prompt("task");
+			await session.refreshBaseSystemPrompt();
+			session.agent.appendMessage({ role: "user", content: "go on", timestamp: Date.now() });
+			const run = session.agent.continue();
+			await sent.promise;
+			session.agent.abort();
+			released.resolve();
+			await run;
+			await btw(session);
+		},
+		turn => {
+			if (turn !== 2) return answer(turn);
+			sent.resolve();
+			return heldOpen(answer(turn), released.promise);
+		},
+	);
+
+	expect(requests).toHaveLength(3);
+	const [prompted, stopped, sideRequest] = requests;
+	// Preconditions: the first run sent the extension's block, and the stopped run did not.
+	expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+	expect(withoutCacheControl(stopped?.system)).not.toContain(GUIDE);
+	expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(stopped?.system));
+}, 60_000);
+
+/** The block the extension below appends instead of {@link GUIDE} to the second run it prepares. */
+const OTHER_GUIDE = "Run the focused test file after each change.";
+
+// The extension appends its block to the first run's prompt and another block to the second run's, and the second run
+// stops in its `context` hook, before its request goes out. After an idle base rebuild, a `/btw` side turn must send
+// the prompt the first run sent: the second run's prompt never reached the provider.
+it("a /btw side turn after a run stopped before its request went out sends the prompt the run before it sent", async () => {
+	let runs = 0;
+	let stop: (() => void) | undefined;
+	const requests = await runWithGuide(
+		async session => {
+			stop = () => session.agent.abort();
+			await session.prompt("task");
+			await session.prompt("next task");
+			await session.refreshBaseSystemPrompt();
+			await btw(session);
+		},
+		answer,
+		pi => {
+			pi.on("before_agent_start", event => {
+				runs++;
+				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : OTHER_GUIDE] };
+			});
+			pi.on("context", () => {
+				if (runs === 2) stop?.();
+				return undefined;
+			});
+		},
+	);
+
+	// Preconditions: the second run prepared its prompt, and only the first run's request and the side turn went out.
+	expect(runs).toBe(2);
+	expect(requests).toHaveLength(2);
+	const [prompted, sideRequest] = requests;
+	expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+	expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
+}, 60_000);
+
+// The same when the second run gets as far as its provider request: the user stops it while an extension's
+// `before_provider_request` hook holds the payload, so the request is never sent. The `/btw` side turn must send the
+// prompt the first run sent, not the one the second run prepared.
+it("a /btw side turn after a run stopped in its payload hook sends the prompt the run before it sent", async () => {
+	let runs = 0;
+	const held = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const requests = await runWithGuide(
+		async session => {
+			await session.prompt("task");
+			const run = session.prompt("next task");
+			await held.promise;
+			// The user's stop: it aborts the run at once, then waits for the run, so the hook is let go after it.
+			const stopped = session.abort();
+			released.resolve();
+			await stopped;
+			await run;
+			await btw(session);
+		},
+		answer,
+		pi => {
+			pi.on("before_agent_start", event => {
+				runs++;
+				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : OTHER_GUIDE] };
+			});
+			pi.on("before_provider_request", async () => {
+				if (runs !== 2) return undefined;
+				held.resolve();
+				await released.promise;
+				return undefined;
+			});
+		},
+	);
+
+	// Preconditions: the second run reached its payload hook, and its request never reached the endpoint.
+	expect(runs).toBe(2);
+	expect(requests).toHaveLength(2);
+	const [prompted, sideRequest] = requests;
+	expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+	expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
+}, 60_000);
+
+/** An extension that appends {@link GUIDE} to the first run's prompt and {@link OTHER_GUIDE} to each later one's. */
+function guideThenOther(onRun: () => number): Extension {
+	return pi => {
+		pi.on("before_agent_start", event => ({
+			systemPrompt: [...event.systemPrompt, onRun() === 1 ? GUIDE : OTHER_GUIDE],
+		}));
+	};
+}
+
+// `PI_REQ_DEBUG=1` logs each request to the working directory before it goes out. The second run's log cannot be
+// written, so its request is never sent, however often the adapter retries it: after an idle base rebuild, a `/btw`
+// side turn must send the prompt the first run sent, not the one the second run prepared.
+it("a /btw side turn after a run whose request log failed sends the prompt the run before it sent", async () => {
+	let runs = 0;
+	using logDir = TempDir.createSync("@pi-prompt-cache-request-log-");
+	const requests = await runWithGuide(
+		async session => {
+			await session.prompt("task");
+			const cwd = process.cwd();
+			const debug = Bun.env.PI_REQ_DEBUG;
+			fs.chmodSync(logDir.path(), 0o500);
+			process.chdir(logDir.path());
+			Bun.env.PI_REQ_DEBUG = "1";
+			// The adapter's retries back off for a minute in all; the row skips the waits.
+			const retryWait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+			try {
+				await session.prompt("next task");
+			} finally {
+				retryWait.mockRestore();
+				if (debug === undefined) delete Bun.env.PI_REQ_DEBUG;
+				else Bun.env.PI_REQ_DEBUG = debug;
+				process.chdir(cwd);
+				fs.chmodSync(logDir.path(), 0o700);
+			}
+			await session.refreshBaseSystemPrompt();
+			await btw(session);
+		},
+		answer,
+		guideThenOther(() => ++runs),
+		{ "retry.enabled": false },
+	);
+
+	// Preconditions: the second run prepared its prompt, its request never reached the endpoint, and no log was written.
+	expect(runs).toBe(2);
+	expect(requests).toHaveLength(2);
+	expect(fs.readdirSync(logDir.path())).toEqual([]);
+	const [prompted, sideRequest] = requests;
+	expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+	expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
+}, 60_000);
+
+const GITLAB_DIRECT_ACCESS_URL = "https://gitlab.com/api/v4/ai/third_party_agents/direct_access";
+const GITLAB_ANTHROPIC_PROXY_URL = "https://cloud.gitlab.com/ai/v1/proxy/anthropic/";
+
+// GitLab Duo asks for a direct access token before a run's Messages request, and only the Messages request reports
+// its send. The second run's token request fails, so its Messages request is never sent: after an idle base rebuild, a
+// `/btw` side turn must send the prompt the first run sent, not the one the second run prepared.
+it("a /btw side turn after a run whose setup request failed sends the prompt the run before it sent", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-failed-setup-");
+	const model = getGitLabDuoModels().find(candidate => candidate.id === "duo-chat-sonnet-4-6");
+	if (!model) throw new Error("Expected GitLab Duo's duo-chat-sonnet-4-6");
+	let failSetup = false;
+	let setupRequests = 0;
+	const requests: MessagesRequest[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (input, init) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url === GITLAB_DIRECT_ACCESS_URL) {
+				setupRequests++;
+				if (failSetup) return new Response("Duo is not enabled for this account", { status: 403 });
+				return Response.json({ token: "direct-access-token", headers: {} });
+			}
+			if (!url.startsWith(GITLAB_ANTHROPIC_PROXY_URL)) throw new Error(`Unexpected request to ${url}`);
+			requests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+			return answer(requests.length);
+		}),
+	);
+	let runs = 0;
+	clearGitLabDuoDirectAccessCache();
+	try {
+		await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				// The token is kept for later runs; the second run asks for a new one once it is gone.
+				clearGitLabDuoDirectAccessCache();
+				failSetup = true;
+				await session.prompt("next task");
+				failSetup = false;
+				await session.refreshBaseSystemPrompt();
+				await btw(session);
+			},
+			{ model, settings: { "retry.enabled": false }, extensions: [guideThenOther(() => ++runs)] },
+		);
+	} finally {
+		clearGitLabDuoDirectAccessCache();
+	}
+
+	// Preconditions: the second run prepared its prompt, and its token request failed, so only the first run's Messages
+	// request and the side turn's went out. Each request's billing header differs, so the row compares the blocks.
+	expect(runs).toBe(2);
+	expect(setupRequests).toBe(3);
+	expect(requests).toHaveLength(2);
+	const [prompted, sideRequest] = requests;
+	expect(textOf(prompted?.system)).toContain(GUIDE);
+	expect(textOf(sideRequest?.system)).toContain(GUIDE);
+	expect(textOf(sideRequest?.system)).not.toContain(OTHER_GUIDE);
+}, 60_000);
+
+// An embedder's provider hook takes the model's requests over after the first run and reports no sends. The second run
+// goes out through it with another block on the same base, so after an idle base rebuild a `/btw` side turn must send
+// the prompt the agent holds, not the one the first run sent: the session knows no prompt of the last main request.
+it("a /btw side turn after a run on an adapter that reports no sends sends the agent's prompt", async () => {
+	let runs = 0;
+	const hooked: string[][] = [];
+	let agentPrompt: string[] = [];
+	const requests = await runWithGuide(
+		async session => {
+			await session.prompt("task");
+			setProviderHooks("anthropic", {
+				stream: (_model, context) => {
+					hooked.push(context.systemPrompt ?? []);
+					const stream = new AssistantMessageEventStream();
+					queueMicrotask(() => {
+						stream.push({ type: "done", reason: "stop", message: createAssistantMessage("seen") });
+					});
+					return stream;
+				},
+			});
+			try {
+				await session.prompt("next task");
+				await session.refreshBaseSystemPrompt();
+				agentPrompt = session.agent.state.systemPrompt;
+				await btw(session);
+			} finally {
+				setProviderHooks("anthropic", undefined);
+			}
+		},
+		answer,
+		guideThenOther(() => ++runs),
+	);
+
+	// Preconditions: the first run's request went to the endpoint with its block, and the second run's, with its own
+	// block, and the side turn's went through the hook.
+	expect(runs).toBe(2);
+	expect(requests).toHaveLength(1);
+	expect(withoutCacheControl(requests[0]?.system)).toContain(GUIDE);
+	expect(hooked).toHaveLength(2);
+	const [unreported, sideRequest] = hooked;
+	expect(unreported).toContain(OTHER_GUIDE);
+	expect(sideRequest).toEqual(agentPrompt);
+}, 60_000);
+
+// The same while the hook's reply streams: a `/btw` side turn asked after its first output, before the reply ends,
+// must send the prompt the agent holds, not the one the first run sent.
+it("a /btw side turn during a reply from an adapter that reports no sends sends the agent's prompt", async () => {
+	let runs = 0;
+	const hooked: string[][] = [];
+	const released = Promise.withResolvers<void>();
+	let agentPrompt: string[] = [];
+	await runWithGuide(
+		async session => {
+			await session.prompt("task");
+			setProviderHooks("anthropic", {
+				stream: (_model, context) => {
+					hooked.push(context.systemPrompt ?? []);
+					const holds = hooked.length === 1;
+					const stream = new AssistantMessageEventStream();
+					const message = createAssistantMessage("seen");
+					void (async () => {
+						if (holds) {
+							stream.push({ type: "text_delta", contentIndex: 0, delta: "seen", partial: message });
+							await released.promise;
+						}
+						stream.push({ type: "done", reason: "stop", message });
+					})();
+					return stream;
+				},
+			});
+			const streamed = Promise.withResolvers<void>();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "message_update") streamed.resolve();
+			});
+			try {
+				const run = session.prompt("next task");
+				await streamed.promise;
+				agentPrompt = session.agent.state.systemPrompt;
+				await btw(session);
+				released.resolve();
+				await run;
+			} finally {
+				unsubscribe();
+				released.resolve();
+				setProviderHooks("anthropic", undefined);
+			}
+		},
+		answer,
+		guideThenOther(() => ++runs),
+	);
+
+	// Preconditions: the second run's request, with its own block, and the side turn's went through the hook.
+	expect(hooked).toHaveLength(2);
+	const [streaming, sideRequest] = hooked;
+	expect(streaming).toContain(OTHER_GUIDE);
+	expect(sideRequest).toEqual(agentPrompt);
+}, 60_000);
+
+// The second run is stopped in its payload hook, so its request never goes out, but its call arms the prompt-cache
+// warmer, whose one-token replay later sends that run's prompt to keep the entry warm. The replay is no main request:
+// after an idle base rebuild, a `/btw` side turn must send the prompt the first run sent, not the one the second run
+// prepared.
+it("a /btw side turn after a warm refresh of a run stopped before its request went out sends the prompt the run before it sent", async () => {
+	let runs = 0;
+	let holds = true;
+	const held = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const requests = await runWithGuide(
+		async session => {
+			await session.prompt("task");
+			const refreshed = Promise.withResolvers<void>();
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "cache_warming_end") refreshed.resolve();
+			});
+			// The warmer refreshes the entry minutes after the send; the row has the timers it sets for the second run
+			// fire after a second instead.
+			const realSetTimeout = globalThis.setTimeout;
+			const shortened = (...[handler, timeout, ...args]: Parameters<typeof setTimeout>) =>
+				realSetTimeout(handler, (timeout ?? 0) >= 200_000 ? 1_000 : timeout, ...args);
+			const warmTimers = vi.spyOn(globalThis, "setTimeout").mockImplementation(shortened as typeof setTimeout);
+			try {
+				const run = session.prompt("next task");
+				await held.promise;
+				warmTimers.mockRestore();
+				const stopped = session.abort();
+				released.resolve();
+				await stopped;
+				await run;
+				await refreshed.promise;
+			} finally {
+				warmTimers.mockRestore();
+				unsubscribe();
+			}
+			await session.refreshBaseSystemPrompt();
+			await btw(session);
+		},
+		answer,
+		pi => {
+			guideThenOther(() => ++runs)(pi);
+			pi.on("before_provider_request", async () => {
+				if (runs !== 2 || !holds) return undefined;
+				holds = false;
+				held.resolve();
+				await released.promise;
+				return undefined;
+			});
+			pi.on("cache_warming_decision", () => ({ action: "warm" }));
+		},
+	);
+
+	// Preconditions: the second run's request never reached the endpoint, and the warmer's replay sent its block.
+	expect(runs).toBe(2);
+	expect(requests).toHaveLength(3);
+	const [prompted, replay, sideRequest] = requests;
+	expect(withoutCacheControl(replay?.system)).toContain(OTHER_GUIDE);
+	expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
+}, 60_000);
+
+// A switch to another session fails and rolls back, after it forgot the conversation's last main request. After an idle
+// base rebuild, a `/btw` side turn must still send the prompt the run before the switch sent, its extension's block
+// included: the conversation is the same one.
+it("a /btw side turn after a session switch that rolled back sends the prompt the last run sent", async () => {
+	using dir = TempDir.createSync("@pi-prompt-cache-failed-switch-");
+	const requests = mockMessagesFetch();
+	await runProcess(
+		dir,
+		undefined,
+		async session => {
+			await session.prompt("task");
+			await failedSwitch(session, await sessionOnUnavailableModel(dir));
+			await session.refreshBaseSystemPrompt();
+			await btw(session);
+		},
+		{ hasUI: true, extensions: [appendsGuide] },
+	);
+
+	expect(requests).toHaveLength(2);
+	const [prompted, sideRequest] = requests;
+	// Precondition: the run sent the extension's block.
+	expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+	expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
 }, 60_000);

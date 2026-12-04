@@ -89,6 +89,7 @@ const OPTION_TIERS = {
 	liveSteering: "server",
 	maxInFlightRequests: "server",
 	beforeDispatch: "server",
+	onRequestSent: "server",
 	waitForTerminalDrain: "server",
 	onPayload: "server",
 	onResponse: "server",

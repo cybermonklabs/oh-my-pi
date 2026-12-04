@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { withOfficialAnthropicEndpoint } from "./helpers";
 import { captureFetch, modelFixture } from "./helpers/uai9";
 
@@ -60,6 +61,21 @@ describe("Anthropic prompt-cache pre-warm", () => {
 		expect(message.stopReason).toBe("length");
 		expect(message.usage).toMatchObject({ input: 3, output: 0, cacheRead: 90_000, cacheWrite: 0 });
 		expect(message.usage.cost.total).toBeGreaterThan(0);
+	});
+
+	it("reports no send: a pre-warm is no inference request", async () => {
+		const { fetch, requests } = prewarmProbe();
+		const model = makeModel("claude-sonnet-5");
+		let reports = 0;
+		await streamAnthropic(model, CONTEXT, {
+			apiKey: "test",
+			prewarm: true,
+			fetch: transportFetch(model, fetch),
+			onRequestSent: () => reports++,
+		}).result();
+
+		expect(requests).toHaveLength(1);
+		expect(reports).toBe(0);
 	});
 
 	it("refuses budget thinking and forced tool choice before sending", async () => {

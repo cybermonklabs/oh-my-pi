@@ -6,6 +6,10 @@
 
 - `HandoffFromContextOptions.thinkingLevel` is removed: `generateHandoffFromContext` sends the thinking settings of `streamOptions` as given, so pass the live turn's `reasoning` and `disableReasoning` there
 
+### Added
+
+- `Agent.setOnModelCallSent()` (and `AgentLoopConfig.onModelCallSent`): called with a model call's system prompt each time the adapter reports that it sent the call's inference request (`onRequestSent`); a call stopped before its request is sent (a gate, a provider slot wait, a payload hook, a failed setup request, an abort), and a call on an adapter that does not report its sends, are not reported
+
 ### Fixed
 
 - A `transformContext` hook that switches the model and its thinking level together no longer sends the old model with the new thinking settings: the request keeps the settings of the model it was bound to, and the switch applies to the next request as a whole

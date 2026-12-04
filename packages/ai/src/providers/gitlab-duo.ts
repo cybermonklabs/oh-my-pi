@@ -170,6 +170,8 @@ export function streamGitLabDuo(
 								onResponse: options.onResponse,
 								onSseEvent: options.onSseEvent,
 								fetch: options.fetch,
+								// The Messages request reports its send; the direct access request before it does not.
+								onRequestSent: options.onRequestSent,
 								thinkingEnabled: Boolean(anthropicReasoningEffort) && model.reasoning,
 								thinkingBudgetTokens: anthropicReasoningEffort
 									? (options.thinkingBudgets?.[anthropicReasoningEffort] ??

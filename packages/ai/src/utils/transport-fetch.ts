@@ -3,13 +3,12 @@ import type * as CoworkFetchModule from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 
 // Lazy loader: keeps cowork-fetch (node:https, internal:http, node:tls, node:zlib)
-// off CLI startup until an Anthropic Messages request actually runs.
+// off CLI startup until an Anthropic Messages request actually runs. `lazyCoworkFetch`
+// selects that route; `transportFetch` resolves the module first (`loadCoworkFetch`),
+// so its last abort check and the send report come after the import.
 let coworkFetchPromise: Promise<typeof CoworkFetchModule.coworkFetch> | undefined;
-const lazyCoworkFetch: FetchImpl = async (input, init) => {
-	coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch);
-	const fn = await coworkFetchPromise;
-	return fn(input, init);
-};
+const loadCoworkFetch = () => (coworkFetchPromise ??= import("../providers/cowork-fetch").then(m => m.coworkFetch));
+const lazyCoworkFetch: FetchImpl = async (input, init) => (await loadCoworkFetch())(input, init);
 import type { Api, FetchImpl, Model } from "../types";
 import { getProxyForProvider, withProxyInit } from "./proxy";
 import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request-debug";
@@ -18,6 +17,20 @@ import { createFetchRequestDebugSession, isRequestDebugEnabled } from "./request
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
 
 type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
+
+/** Carries, on a request's `init`, the send report of an adapter's inference request ({@link withInferenceSend}). */
+const INFERENCE_SENT = Symbol("omp.inferenceSent");
+
+type InferenceRequestInit = RequestInit & { [INFERENCE_SENT]?: () => void };
+
+/**
+ * `init` marked as an adapter's inference request: {@link transportFetch} calls `onSent` as it hands the request to the
+ * underlying fetch (`StreamOptions.onRequestSent`). A request without the mark (setup, credentials, keepalive) reports
+ * nothing. A wrapper between the adapter and the transport keeps the mark when it spreads `init` into the one it passes.
+ */
+export function withInferenceSend<T extends RequestInit>(init: T, onSent: (() => void) | undefined): T {
+	return onSent ? { ...init, [INFERENCE_SENT]: onSent } : init;
+}
 
 /**
  * The one fetch every inference request goes through. Per call it applies, in
@@ -29,6 +42,9 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: true };
  * as `fetch` refuses it, before `beforeDispatch` and without calling
  * `fetchImpl`. `beforeDispatch` runs for every other HTTP attempt, including
  * retries, before dispatch bookkeeping; a thrown refusal prevents that attempt.
+ * A request an adapter marked as its inference request ({@link withInferenceSend})
+ * reports its send after `PI_REQ_DEBUG` recording and a last abort check, as it
+ * goes to `fetchImpl`.
  *
  * Idempotent: the built fetch is stamped and returned as-is on later passes.
  * `streamSimple` re-enters `stream`, and `streamSimpleRequest` re-enters itself
@@ -55,6 +71,7 @@ export function transportFetch(
 		const signal = init?.signal !== undefined ? init.signal : input instanceof Request ? input.signal : undefined;
 		signal?.throwIfAborted();
 		beforeDispatch?.();
+		const onSent = (init as InferenceRequestInit | undefined)?.[INFERENCE_SENT];
 		if ((init?.method ?? (input instanceof Request ? input.method : "GET")) === "POST") {
 			recordDispatchOrigin(model, input);
 		}
@@ -62,9 +79,16 @@ export function transportFetch(
 		const extraCa = resolveExtraCa();
 		if (extraCa) init = withExtraCaInit(init, extraCa);
 		if (proxyUrl || proxyFallback) init = withProxyInit(input, init, proxyUrl, proxyFallback);
-		if (!isRequestDebugEnabled()) return base(input, init);
-		const session = await createFetchRequestDebugSession(input, init);
-		return session.wrapResponse(await base(input, init));
+		const session = isRequestDebugEnabled() ? await createFetchRequestDebugSession(input, init) : undefined;
+		// The underlying fetch first (a first Anthropic request loads it), so the abort check and the report follow it.
+		const send = base === lazyCoworkFetch ? await loadCoworkFetch() : base;
+		if (onSent) {
+			// Every await of the preparation is done: the request goes to the fetch now, unless the caller aborted.
+			signal?.throwIfAborted();
+			onSent();
+		}
+		if (!session) return send(input, init);
+		return session.wrapResponse(await send(input, init));
 	};
 	if (base.preconnect) fetch.preconnect = base.preconnect;
 	fetch[TRANSPORT_FETCH] = true;

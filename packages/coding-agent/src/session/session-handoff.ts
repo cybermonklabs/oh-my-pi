@@ -54,6 +54,8 @@ export interface SessionHandoffHost {
 	obfuscator(): SecretObfuscator | undefined;
 	sessionId(): string;
 	getPromptCacheKeyForModel(model: Model): string | undefined;
+	/** The system prompt that reads the live requests' cached prefix ({@link SessionTools.sideRequestSystemPrompt}). */
+	sideRequestSystemPrompt(): string[];
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
@@ -121,9 +123,13 @@ export class SessionHandoff {
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
-			// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
-			// live turn sent, so the request reads the turn's cached system prompt and conversation.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal);
+			// The system prompt the live turn sent, a per-turn `before_agent_start` override included, even after an
+			// idle base rebuild of the same bytes: the request reads the turn's cached system prompt and conversation.
+			const handoffContext = await this.#host.agent.buildSideRequestContext(
+				handoffLlmMessages,
+				this.#host.sideRequestSystemPrompt(),
+				signal,
+			);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),

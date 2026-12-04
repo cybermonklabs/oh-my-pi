@@ -28,6 +28,7 @@ export { AnthropicApiError, AnthropicConnectionError, AnthropicConnectionTimeout
 
 import type { FetchImpl } from "../types";
 import { getShouldRetryFromHeaders } from "../utils/retry-after";
+import { withInferenceSend } from "../utils/transport-fetch";
 import type { MessageCreateParams } from "./anthropic-wire";
 
 /** Default pre-response timeout, matching the SDK's 10-minute default. */
@@ -54,6 +55,11 @@ export interface AnthropicRequestOptions {
 	maxRetryDelayMs?: number;
 	/** Per-request headers merged after client defaults. */
 	headers?: Record<string, string>;
+	/**
+	 * Called as each attempt of this request goes to the underlying fetch ({@link withInferenceSend}): the adapter sets
+	 * it on its inference request only (`StreamOptions.onRequestSent`).
+	 */
+	onSent?: () => void;
 }
 
 /**
@@ -263,6 +269,7 @@ export class AnthropicHttpClient {
 		const opts = this.#options;
 		const fetchFn: FetchImpl = opts.fetch ?? fetch;
 		const callerSignal = options?.signal;
+		const onSent = options?.onSent;
 		const timeoutMs = options?.timeout ?? opts.timeout ?? DEFAULT_TIMEOUT_MS;
 		const maxRetries = Math.max(0, options?.maxRetries ?? opts.maxRetries ?? DEFAULT_MAX_RETRIES);
 		const maxRetryDelayMs = options?.maxRetryDelayMs ?? opts.maxRetryDelayMs ?? 60_000;
@@ -275,7 +282,7 @@ export class AnthropicHttpClient {
 
 			let response: Response;
 			try {
-				response = await this.#fetchOnce(fetchFn, url, method, headers, body, timeoutMs, callerSignal);
+				response = await this.#fetchOnce(fetchFn, url, method, headers, body, timeoutMs, callerSignal, onSent);
 			} catch (error) {
 				if (callerSignal?.aborted) throw createAbortError();
 				if (attempt < maxRetries) {
@@ -314,6 +321,7 @@ export class AnthropicHttpClient {
 		body: string | undefined,
 		timeoutMs: number,
 		callerSignal: AbortSignal | undefined,
+		onSent: (() => void) | undefined,
 	): Promise<Response> {
 		const controller = new AbortController();
 		let timedOut = false;
@@ -324,13 +332,19 @@ export class AnthropicHttpClient {
 		const onAbort = () => controller.abort();
 		callerSignal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			return await fetchFn(url, {
-				...this.#options.fetchOptions,
-				method,
-				headers,
-				body,
-				signal: controller.signal,
-			});
+			return await fetchFn(
+				url,
+				withInferenceSend(
+					{
+						...this.#options.fetchOptions,
+						method,
+						headers,
+						body,
+						signal: controller.signal,
+					},
+					onSent,
+				),
+			);
 		} catch (error) {
 			if (timedOut && !callerSignal?.aborted) throw new AIError.AnthropicConnectionTimeoutError();
 			throw error;

@@ -5,6 +5,8 @@
 ### Added
 
 - `anthropicDeclaresHostRunTool()` in `providers/anthropic`: whether an Anthropic request declares a tool the host runs itself, from the tools the request's own tool plan declares
+- `StreamOptions.onRequestSent`: called each time the Anthropic Messages adapter hands an attempt of its inference request to the underlying fetch, once the request is prepared (its `PI_REQ_DEBUG` log included), the underlying fetch is loaded and the caller has not aborted; a pre-warm (`prewarm`), setup, credential and `cache_touch` keepalive requests, and adapters that do not report their sends, never call it
+- `withInferenceSend()` in `utils/transport-fetch`: marks a request's `init` as an adapter's inference request, whose send `transportFetch` reports
 
 ### Fixed
 

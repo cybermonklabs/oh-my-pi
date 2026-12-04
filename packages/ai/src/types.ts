@@ -731,6 +731,15 @@ export interface StreamOptions {
 	maxInFlightRequests?: Record<string, number>;
 	/** Called after the provider slot is acquired, before each model dispatch; throwing refuses that attempt. */
 	beforeDispatch?: () => void;
+	/**
+	 * Called each time an adapter that reports its sends hands an inference request to the underlying fetch: the
+	 * Anthropic Messages adapter, for each HTTP attempt of a request that is not a pre-warm (`prewarm`), once the request
+	 * is prepared (its `PI_REQ_DEBUG` log included), the underlying fetch is loaded and the caller has not aborted
+	 * (`withInferenceSend`). A request stopped before that point is not reported, nor is a pre-warm or any other request
+	 * (setup, credentials, the `cache_touch` keepalive); an adapter that does not report never calls it. A caller that
+	 * sends a request of its own to keep a cache warm passes no `onRequestSent` with it.
+	 */
+	onRequestSent?: () => void;
 	/** @internal Keep the in-flight permit until a provider's bounded terminal drain finishes. */
 	waitForTerminalDrain?: boolean;
 	/**

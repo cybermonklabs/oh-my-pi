@@ -2164,6 +2164,9 @@ const streamAnthropicOnce = (
 					// The provider loop owns retries.
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
+					// Each attempt of this inference request reports its send; a pre-warm and the client's other
+					// requests do not.
+					onSent: options?.prewarm ? undefined : options?.onRequestSent,
 				};
 				const createMessage = (body: MessageCreateParams): unknown =>
 					isOAuthToken && client.beta

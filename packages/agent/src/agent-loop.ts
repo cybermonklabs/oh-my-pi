@@ -2439,6 +2439,15 @@ async function streamAssistantResponse(
 				config.cursorExecHandlers = await config.loadCursorExecHandlers();
 			}
 			onProviderStart?.();
+			// The call's system prompt, reported each time the adapter sends its inference request: a stop before that (a
+			// host gate, a provider slot wait, a payload hook, a failed setup request, an abort) reports nothing.
+			const sentPrompt = context.systemPrompt;
+			const onRequestSent = config.onModelCallSent
+				? () => {
+						config.onRequestSent?.();
+						config.onModelCallSent?.(sentPrompt);
+					}
+				: config.onRequestSent;
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,
@@ -2451,6 +2460,7 @@ async function streamAssistantResponse(
 				cwd: effectiveCwd,
 				signal: finalRequestSignal,
 				onResponse: captureOnResponse,
+				onRequestSent,
 				cursorOnToolResult: collectCursorToolResult,
 				liveSteering: providerCall.liveSteering,
 			});
