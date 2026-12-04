@@ -2168,6 +2168,11 @@ export class SessionTools {
 		return operation;
 	}
 
+	/** Whether the caller runs inside a {@link runToolRegistryMutation} mutation, a system-prompt rebuild included. */
+	get inToolRegistryMutation(): boolean {
+		return this.#toolRegistryMutationScope.getStore() === true;
+	}
+
 	/** Names of every registered tool. */
 	getAllToolNames(): string[] {
 		return Array.from(this.#toolRegistry.keys());

@@ -33,12 +33,14 @@ import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
 import {
 	convertToLlm,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -172,6 +174,7 @@ const SUMMARY = "Summary of the transcript the branch replaces";
 const QUEUED = "Queued while the branch replaces the transcript";
 const AFTER = "Typed after the branch returned";
 const CUSTOM = "Direct custom prompt waiting at the branch";
+const FROM_REBUILD = "Sent from the system-prompt rebuild";
 const EDGE_WAITERS = ["plain prompt", "custom prompt", "hidden turn", "queue-only steer"] as const;
 type EdgeWaiter = (typeof EDGE_WAITERS)[number];
 
@@ -861,6 +864,60 @@ function recordClaim(agent: Agent, via: string, call: () => Promise<void>): Prom
 			throw error;
 		},
 	);
+}
+
+/**
+ * A session whose `rebuildSystemPrompt` callback, once armed, sends one prompt of `kind` and awaits it before it
+ * returns, as a callback that asks the agent something while the prompt is rebuilt would. `sent` settles to that
+ * prompt's result, or to its rejection reason.
+ */
+function sessionPromptingFromRebuild(
+	manager: SessionManager,
+	model: RecordingModel,
+	kind: "plain prompt" | "custom prompt",
+	throwOnDrop = false,
+) {
+	const sent = Promise.withResolvers<unknown>();
+	const onPromptDropped = vi.fn();
+	let armed = false;
+	const rebuildSystemPrompt = async () => {
+		if (armed) {
+			armed = false;
+			const { session } = fixture;
+			const prompt =
+				kind === "plain prompt"
+					? session.prompt(FROM_REBUILD, { throwOnDrop, onPromptDropped })
+					: session.promptCustomMessage(
+							{ customType: "collab-prompt", content: FROM_REBUILD, display: true, attribution: "user" },
+							{ throwOnDrop, onPromptDropped },
+						);
+			sent.resolve(await prompt.catch((error: unknown) => error));
+		}
+		return { systemPrompt: ["Test"] };
+	};
+	const fixture = createTestSession({
+		sessionManager: manager,
+		agent: { convertToLlm },
+		config: { rebuildSystemPrompt },
+		...model.options,
+	});
+	const dropped: string[] = [];
+	fixture.session.setPromptDropped(prompt => dropped.push(prompt.text));
+	const arm = (): void => {
+		armed = true;
+	};
+	/** Arms the callback as the next memory reset starts, and makes that reset rebuild the system prompt. */
+	const armAtMemoryReset = (): void => {
+		vi.spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementationOnce(
+			async function (this: SessionMemory) {
+				// A memory promotion on the transcript being replaced: the reset puts the base prompt back and rebuilds it.
+				this.capturePromotionSnapshot(fixture.session.baseSystemPrompt);
+				arm();
+				return realMemoryReset.call(this);
+			},
+		);
+	};
+	return { ...fixture, sent: sent.promise, onPromptDropped, dropped, arm, armAtMemoryReset };
 }
 
 beforeEach(() => {
@@ -4362,6 +4419,562 @@ describe("AgentSession: a run that is live at the commit", () => {
 			console.log("live run at the commit:", JSON.stringify(record));
 
 			expect(model.requests.length).toBeGreaterThan(0);
+		},
+		30_000,
+	);
+});
+
+describe("AgentSession: with throwOnDrop, a prompt a branch drops before it reaches the agent rejects", () => {
+	const image = { type: "image" as const, data: PIXEL_PNG, mimeType: "image/png" };
+	const collabPrompt = (content: string) => ({
+		customType: "collab-prompt",
+		content,
+		display: true,
+		attribution: "user" as const,
+	});
+
+	/** The options each row sends its prompt with. */
+	interface DropOptions {
+		throwOnDrop: true;
+		onPromptDropped: () => void;
+	}
+
+	/** A prompt that stops before one of its branch-drop exits while a whole branch runs. */
+	interface HeldDrop {
+		title: string;
+		/** The text of the prompt the branch drops. */
+		text: string;
+		/** Stops the prompt before the exit until `release()`. */
+		hold: (session: AgentSession, modelRegistry: ModelRegistry) => { reached: Promise<void>; release: () => void };
+		send: (session: AgentSession, options: DropOptions) => Promise<boolean>;
+	}
+
+	/** Holds the first image normalization until `release()`, then lets the real one run. */
+	function holdFirstImageNormalization() {
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		holds.push(resume.resolve);
+		const normalize = imageLoading.normalizeModelContextImages;
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementationOnce(async (images, options) => {
+			entered.resolve();
+			await resume.promise;
+			return normalize(images, options);
+		});
+		return { reached: entered.promise, release: resume.resolve };
+	}
+
+	/**
+	 * Holds the first prompt's wait for maintenance cleanup until `release()`, then lets the real wait run. It is the
+	 * last wait before the prompt's first branch check, and the prompt already holds its follow-ups there.
+	 */
+	function holdFirstMaintenanceWait() {
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		holds.push(resume.resolve);
+		const wait = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementationOnce(
+			async function (this: SessionMaintenance) {
+				entered.resolve();
+				await resume.promise;
+				return wait.call(this);
+			},
+		);
+		return { reached: entered.promise, release: resume.resolve };
+	}
+
+	const heldDrops: HeldDrop[] = [
+		{
+			title: "a custom prompt held in admission rejects at its first branch check",
+			text: CUSTOM,
+			hold: session => holdOneDeferredAdmission(session),
+			send: (session, options) => session.promptCustomMessage(collabPrompt(CUSTOM), options),
+		},
+		{
+			title: "a queue-only steer rejects when the fence of its enqueue drops it after its image preparation",
+			text: QUEUED,
+			hold: () => holdFirstImageNormalization(),
+			send: (session, options) =>
+				session.promptCustomMessage(
+					{ ...collabPrompt(QUEUED), content: [{ type: "text", text: QUEUED }, image] },
+					{ ...options, queueOnly: true, streamingBehavior: "steer" },
+				),
+		},
+		{
+			title: "a skill prompt with an image rejects at the branch check after its image preparation",
+			text: CUSTOM,
+			hold: () => holdFirstImageNormalization(),
+			send: (session, options) =>
+				session.promptCustomMessage(
+					{
+						customType: SKILL_PROMPT_MESSAGE_TYPE,
+						content: [{ type: "text", text: CUSTOM }, image],
+						display: true,
+						attribution: "user",
+					},
+					options,
+				),
+		},
+		{
+			title: "a custom prompt held in turn setup rejects when its setup resumes",
+			text: CUSTOM,
+			hold: (_session, modelRegistry) => holdNextKeyLookup(modelRegistry),
+			send: (session, options) => session.promptCustomMessage(collabPrompt(CUSTOM), options),
+		},
+		{
+			title: "a custom prompt with follow-ups rejects when the branch drops it in its maintenance wait",
+			text: CUSTOM,
+			hold: () => holdFirstMaintenanceWait(),
+			send: (session, options) =>
+				session.promptCustomMessage(collabPrompt(CUSTOM), { ...options, followUps: ["The unsent follow-up"] }),
+		},
+		{
+			title: "a plain prompt with an image rejects at the branch check after its image preparation",
+			text: LATE,
+			hold: () => holdFirstImageNormalization(),
+			send: (session, options) => session.prompt(LATE, { ...options, images: [image] }),
+		},
+	];
+
+	it.each(heldDrops)(
+		"branch: $title",
+		async ({ text, hold, send }) => {
+			const { manager, abandoned } = await seededSessionFile();
+			const model = recordingModel(noWindow);
+			const { session, modelRegistry } = createTestSession({
+				sessionManager: manager,
+				agent: { convertToLlm },
+				...model.options,
+			});
+			const held = hold(session, modelRegistry);
+			const onPromptDropped = vi.fn();
+			const sent = rejection(send(session, { throwOnDrop: true, onPromptDropped }));
+			await reached(held.reached, "the prompt to stop before its exit");
+			const branched = session.branch(abandoned);
+			await reached(branched, "the branch to replace the transcript while the prompt is held");
+			expect((await branched).cancelled).toBe(false);
+			expect(onPromptDropped).not.toHaveBeenCalled();
+			held.release();
+
+			await reached(sent, "the dropped prompt to settle");
+			await reached(session.waitForIdle(), "the session to go idle");
+			expect(await sent).toBeInstanceOf(PromptDroppedError);
+			expect(onPromptDropped).toHaveBeenCalledTimes(1);
+			expect(claims).toEqual([]);
+			expect(model.requests).toEqual([]);
+			expect(JSON.stringify(session.getQueuedMessages())).not.toContain(text);
+			expect(JSON.stringify(session.messages)).not.toContain(text);
+		},
+		30_000,
+	);
+
+	it("branch: a custom prompt waiting at the closed window rejects when its claim drops it", async () => {
+		const { manager, abandoned } = await seededSessionFile();
+		const window = holdDrainWindow();
+		const model = recordingModel(window);
+		const { session } = createTestSession({ sessionManager: manager, agent: { convertToLlm }, ...model.options });
+		const atClaim = Promise.withResolvers<void>();
+		observeClaimPreparation(() => atClaim.resolve());
+		const transitioned = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to reach its recorder drain");
+
+		const onPromptDropped = vi.fn();
+		const sent = rejection(session.promptCustomMessage(collabPrompt(LATE), { throwOnDrop: true, onPromptDropped }));
+		await reached(atClaim.promise, "the custom prompt to reach its claim while the window is open");
+		await watchWindow(model);
+		expectNoRunInWindow(session, model);
+		expect(onPromptDropped).not.toHaveBeenCalled();
+		window.release();
+
+		await reached(transitioned, "the branch to settle");
+		await reached(sent, "the dropped custom prompt to settle");
+		await reached(session.waitForIdle(), "the session to go idle");
+		expectNoClaimsInWindow(model);
+		expect(await transitioned).toBeUndefined();
+		expect(await sent).toBeInstanceOf(PromptDroppedError);
+		expect(onPromptDropped).toHaveBeenCalledTimes(1);
+		expect(model.requests).toEqual([]);
+	}, 30_000);
+
+	it("branch: a plain prompt rejects when the branch drops it in its maintenance wait", async () => {
+		const { manager, abandoned } = await seededSessionFile();
+		const model = recordingModel(noWindow);
+		const { session } = createTestSession({ sessionManager: manager, agent: { convertToLlm }, ...model.options });
+		const held = holdFirstMaintenanceWait();
+		const onPromptDropped = vi.fn();
+		const sent = rejection(session.prompt(LATE, { throwOnDrop: true, onPromptDropped }));
+		await reached(held.reached, "the prompt to wait for maintenance cleanup");
+		const branched = session.branch(abandoned);
+		await reached(branched, "the branch to replace the transcript while the prompt is held");
+		expect((await branched).cancelled).toBe(false);
+		held.release();
+
+		await reached(sent, "the dropped prompt to settle");
+		await reached(session.waitForIdle(), "the session to go idle");
+		expect(await sent).toBeInstanceOf(PromptDroppedError);
+		expect(onPromptDropped).toHaveBeenCalledTimes(1);
+		expect(claims).toEqual([]);
+		expect(model.requests).toEqual([]);
+	}, 30_000);
+
+	it("branch: a steer with an image rejects when the branch drops it while queued behind a live run", async () => {
+		const { manager, abandoned } = await seededSessionFile();
+		const liveText = "A run that streams across the branch";
+		const model = recordingModel(noWindow, ["Live done"]);
+		const live = holdReply(model, liveText);
+		const { session } = createTestSession({ sessionManager: manager, agent: { convertToLlm }, mock: live.mock });
+		const running = rejection(session.agent.prompt(userAgentMessage(liveText)));
+		await reached(live.reached, "the live run to reach the model before the branch");
+		// Behind a live run a steer prepares its image while it queues, after the prompt's own branch check.
+		const preparing = holdFirstImageNormalization();
+		const onPromptDropped = vi.fn();
+		const steer = rejection(
+			session.prompt(LATE, { images: [image], streamingBehavior: "steer", throwOnDrop: true, onPromptDropped }),
+		);
+		await reached(preparing.reached, "the steer to prepare its image behind the live run");
+		const branched = session.branch(abandoned);
+		await reached(branched, "the branch to replace the transcript while the run streams");
+		expect((await branched).cancelled).toBe(false);
+		expect(session.isStreaming).toBe(true);
+		preparing.release();
+
+		await reached(steer, "the dropped steer to settle");
+		expect(await steer).toBeInstanceOf(PromptDroppedError);
+		expect(onPromptDropped).toHaveBeenCalledTimes(1);
+		expect(session.getQueuedMessages().steering).toEqual([]);
+		live.release();
+		await reached(running, "the live run to finish");
+		await reached(session.waitForIdle(), "the session to go idle");
+		expect(JSON.stringify(model.texts())).not.toContain(LATE);
+	}, 30_000);
+
+	it.each(["the cost cap refuses", "an abort drops"] as const)(
+		"without a branch: a custom prompt %s in setup rejects as every drop does, and reports no branch drop",
+		async cause => {
+			const { manager } = await seededSessionFile();
+			const model = recordingModel(noWindow);
+			// Spend past the cap: the turn setup refuses the prompt before any model request.
+			const costGate =
+				cause === "the cost cap refuses"
+					? new CostGate(Settings.isolated({ "session.maxCost": 1 }), 2, () => {})
+					: undefined;
+			const { session, modelRegistry } = createTestSession({
+				sessionManager: manager,
+				agent: { convertToLlm },
+				...model.options,
+				config: costGate ? { costGate } : undefined,
+			});
+			const key = cause === "an abort drops" ? holdNextKeyLookup(modelRegistry) : undefined;
+			const onPromptDropped = vi.fn();
+			const sent = session.promptCustomMessage(collabPrompt(CUSTOM), { throwOnDrop: true, onPromptDropped });
+			const error = rejection(sent);
+			if (key) {
+				await reached(key.reached, "the custom prompt to reach its API key in setup");
+				await reached(session.abort(), "the abort to settle");
+				key.release();
+			}
+
+			await reached(error, "the dropped custom prompt to settle");
+			// Under throwOnDrop a drop that is not a branch's rejects too; the cost cap's carries its refusal.
+			const dropped = await error;
+			expect(dropped).toBeInstanceOf(PromptDroppedError);
+			expect((dropped as PromptDroppedError).refusal).toEqual(
+				cause === "the cost cap refuses" ? expect.objectContaining({ spent: 2, cap: 1 }) : undefined,
+			);
+			expect(onPromptDropped).not.toHaveBeenCalled();
+			expect(model.requests).toEqual([]);
+		},
+		30_000,
+	);
+
+	/** A user-invoked skill prompt carrying an image, as a `/skill:` command sends it. */
+	const skillWithImage = {
+		customType: SKILL_PROMPT_MESSAGE_TYPE,
+		content: [{ type: "text" as const, text: CUSTOM }, image],
+		display: true,
+		attribution: "user" as const,
+	};
+
+	/** Holds a branch in its window while a plain prompt waits at its claim; no agent run streams. */
+	async function parkedPromptAtWindow() {
+		const { manager, abandoned } = await seededSessionFile();
+		const window = holdDrainWindow();
+		const model = recordingModel(window);
+		const { session } = createTestSession({ sessionManager: manager, agent: { convertToLlm }, ...model.options });
+		const atClaim = Promise.withResolvers<void>();
+		observeClaimPreparation(() => atClaim.resolve());
+		const transitioned = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to reach its recorder drain");
+		const parked = rejection(session.prompt(LATE));
+		await reached(atClaim.promise, "the plain prompt to reach its claim while the window is open");
+		// The session looks busy only because of the parked prompt.
+		expect(session.isStreaming).toBe(true);
+		expect(session.agent.state.isStreaming).toBe(false);
+		return { session, model, window, transitioned, parked };
+	}
+
+	/** A steer or follow-up a client sends while the session is busy. */
+	interface QueuedSend {
+		title: string;
+		send: (session: AgentSession, options: DropOptions) => Promise<boolean>;
+	}
+
+	const sendsBehindParkedPrompt: QueuedSend[] = [
+		{
+			title: "a steer",
+			send: (session, options) => session.prompt(QUEUED, { ...options, streamingBehavior: "steer" }),
+		},
+		{
+			title: "a follow-up",
+			send: (session, options) => session.prompt(QUEUED, { ...options, streamingBehavior: "followUp" }),
+		},
+		{
+			title: "a user custom steer",
+			send: (session, options) =>
+				session.promptCustomMessage(collabPrompt(QUEUED), { ...options, streamingBehavior: "steer" }),
+		},
+	];
+
+	it.each(sendsBehindParkedPrompt)(
+		"branch: $title sent while a plain prompt waits at the closed window rejects, and no run delivers it",
+		async ({ send }) => {
+			const { session, model, window, transitioned, parked } = await parkedPromptAtWindow();
+			const onPromptDropped = vi.fn();
+			const sent = rejection(send(session, { throwOnDrop: true, onPromptDropped }));
+			await watchWindow(model);
+			const inWindow = session.getQueuedMessages();
+			window.release();
+
+			await reached(transitioned, "the branch to settle");
+			await reached(parked, "the parked prompt to settle");
+			await reached(sent, "the steer or follow-up to settle");
+			await reached(session.waitForIdle(), "the session to go idle");
+			expect(await transitioned).toBeUndefined();
+			// One record: where the message waited in the window, and every request that reached the model.
+			expect({
+				queuedInWindow: [...inWindow.steering, ...inWindow.followUp],
+				requests: model.texts(),
+				sent: await sent,
+				onPromptDropped: onPromptDropped.mock.calls.length,
+			}).toEqual({ queuedInWindow: [], requests: [], sent: expect.any(PromptDroppedError), onPromptDropped: 1 });
+			expect(session.agent.peekSteeringQueue()).toEqual([]);
+			expect(session.agent.peekFollowUpQueue()).toEqual([]);
+		},
+		30_000,
+	);
+
+	it("branch: a skill steer whose image preparation spans the branch behind a live run rejects", async () => {
+		const { manager, abandoned } = await seededSessionFile();
+		const liveText = "A run that streams across the branch";
+		const model = recordingModel(noWindow, ["Live done"]);
+		const live = holdReply(model, liveText);
+		const { session } = createTestSession({ sessionManager: manager, agent: { convertToLlm }, mock: live.mock });
+		const running = rejection(session.agent.prompt(userAgentMessage(liveText)));
+		await reached(live.reached, "the live run to reach the model before the branch");
+		// Not queue-only: behind a live run the steer prepares its image in its queue helper, after its branch checks.
+		const preparing = holdFirstImageNormalization();
+		const onPromptDropped = vi.fn();
+		const steer = rejection(
+			session.promptCustomMessage(skillWithImage, {
+				streamingBehavior: "steer",
+				throwOnDrop: true,
+				onPromptDropped,
+			}),
+		);
+		await reached(preparing.reached, "the skill steer to prepare its image behind the live run");
+		const branched = session.branch(abandoned);
+		await reached(branched, "the branch to replace the transcript while the run streams");
+		expect((await branched).cancelled).toBe(false);
+		expect(session.agent.state.isStreaming).toBe(true);
+		preparing.release();
+
+		await reached(steer, "the skill steer to settle");
+		expect({
+			steering: session.getQueuedMessages().steering,
+			sent: await steer,
+			onPromptDropped: onPromptDropped.mock.calls.length,
+		}).toEqual({ steering: [], sent: expect.any(PromptDroppedError), onPromptDropped: 1 });
+		live.release();
+		await reached(running, "the live run to finish");
+		await reached(session.waitForIdle(), "the session to go idle");
+		expect(JSON.stringify(model.texts())).not.toContain(CUSTOM);
+	}, 30_000);
+
+	it("branch: a steer sent behind a live run while the window is closed is queued into that run", async () => {
+		const { manager, abandoned } = await seededSessionFile();
+		const window = holdDrainWindow();
+		const liveText = "A run that streams across the branch";
+		const model = recordingModel(window, ["Live done"]);
+		const live = holdReply(model, liveText);
+		const { session } = createTestSession({ sessionManager: manager, agent: { convertToLlm }, mock: live.mock });
+		const running = rejection(session.agent.prompt(userAgentMessage(liveText)));
+		await reached(live.reached, "the live run to reach the model before the branch");
+		const transitioned = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to reach its recorder drain");
+
+		// Sent before the branch moves the generation, so no branch has replaced the transcript it was sent to.
+		const onPromptDropped = vi.fn();
+		const sent = session.prompt(QUEUED, { streamingBehavior: "steer", throwOnDrop: true, onPromptDropped });
+		await reached(sent, "the steer to queue while the window is closed");
+		expect(await sent).toBe(true);
+		expect(window.isOpen()).toBe(true);
+		expect(session.agent.state.isStreaming).toBe(true);
+		expect(session.getQueuedMessages().steering).toEqual([QUEUED]);
+		window.release();
+
+		await reached(transitioned, "the branch to settle");
+		live.release();
+		await reached(running, "the live run to finish");
+		await reached(session.waitForIdle(), "the session to go idle");
+		expect(await transitioned).toBeUndefined();
+		expect(onPromptDropped).not.toHaveBeenCalled();
+		expect(JSON.stringify(model.texts())).toContain(QUEUED);
+	}, 30_000);
+
+	it("without a branch: abort() during a skill steer's image preparation behind a live run keeps it", async () => {
+		const { manager } = await seededSessionFile();
+		const liveText = "A run the abort stops";
+		const model = recordingModel(noWindow, ["Steer done"]);
+		const streaming = Promise.withResolvers<void>();
+		const { session } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			mock: {
+				handler: (context: Context): MockResponse => {
+					const response = model.answer(context);
+					if (messageTexts(context.messages).at(-1) !== liveText) return response;
+					streaming.resolve();
+					// Streams until the abort ends it.
+					return { ...response, delayMs: 60_000 };
+				},
+			},
+		});
+		const running = rejection(session.agent.prompt(userAgentMessage(liveText)));
+		await reached(streaming.promise, "the live run to reach the model");
+		const preparing = holdFirstImageNormalization();
+		const onPromptDropped = vi.fn();
+		const outcome = session
+			.promptCustomMessage(skillWithImage, { streamingBehavior: "steer", throwOnDrop: true, onPromptDropped })
+			.then(
+				value => ({ value }),
+				(error: unknown) => ({ error }),
+			);
+		await reached(preparing.reached, "the skill steer to prepare its image behind the live run");
+		await reached(session.abort(), "the abort to settle");
+		preparing.release();
+
+		await reached(outcome, "the skill steer to settle");
+		await reached(running, "the aborted run to settle");
+		await reached(session.waitForIdle(), "the session to go idle");
+		expect({
+			outcome: await outcome,
+			onPromptDropped: onPromptDropped.mock.calls.length,
+			delivered: JSON.stringify(model.texts()).includes(CUSTOM),
+		}).toEqual({ outcome: { value: true }, onPromptDropped: 0, delivered: true });
+	}, 30_000);
+
+	it("branch: an aside sent while a plain prompt waits at the closed window is admitted at once", async () => {
+		const { session, window, transitioned, parked } = await parkedPromptAtWindow();
+		const asideText = "An aside sent while the branch replaces the transcript";
+		const onPromptDropped = vi.fn();
+		const onPromptAdmitted = vi.fn();
+		const aside = session.prompt(asideText, {
+			streamingBehavior: "aside",
+			throwOnDrop: true,
+			onPromptDropped,
+			onPromptAdmitted,
+		});
+		await reached(aside, "the aside to be admitted while the window is closed");
+		expect(await aside).toBe(true);
+		expect(window.isOpen()).toBe(true);
+		expect(onPromptAdmitted).toHaveBeenCalledTimes(1);
+		expect(session.agent.peekSteeringQueue()).toEqual([]);
+		expect(session.agent.peekFollowUpQueue()).toEqual([]);
+		window.release();
+
+		await reached(transitioned, "the branch to settle");
+		await reached(parked, "the parked prompt to settle");
+		await reached(session.waitForIdle(), "the session to go idle");
+		expect(onPromptDropped).not.toHaveBeenCalled();
+	}, 30_000);
+});
+
+describe("AgentSession: a prompt sent from the system-prompt rebuild of a branch's memory reset", () => {
+	it.each([
+		{ transition: "branch", kind: "plain prompt" },
+		{ transition: "branch", kind: "custom prompt" },
+		{ transition: "branchFromBtw", kind: "plain prompt" },
+		{ transition: "branchFromBtw", kind: "custom prompt" },
+	] as const)(
+		"$transition: a $kind sent from the memory reset's system-prompt rebuild is dropped, and the branch settles",
+		async ({ transition, kind }) => {
+			const { manager, abandoned } = await seededSessionFile();
+			const model = recordingModel(noWindow);
+			const fixture = sessionPromptingFromRebuild(manager, model, kind);
+			const { session } = fixture;
+			fixture.armAtMemoryReset();
+
+			const transitioned = rejection(startTransition(transition, session, abandoned));
+			await reached(transitioned, "the branch to settle while its rebuild sends a prompt");
+			await reached(fixture.sent, "the prompt sent from the rebuild to settle");
+			await reached(session.waitForIdle(), "the session to go idle");
+
+			expect(await transitioned).toBeUndefined();
+			expect(await fixture.sent).toBe(kind === "plain prompt");
+			expect(fixture.onPromptDropped).toHaveBeenCalledTimes(1);
+			expect(fixture.dropped).toEqual(kind === "plain prompt" ? [FROM_REBUILD] : []);
+			expect(claims).toEqual([]);
+			expect(model.requests).toEqual([]);
+			await reached(manager.flush(), "the session to flush");
+			expect(await sessionFilesText()).not.toContain(FROM_REBUILD);
+		},
+		30_000,
+	);
+
+	it("branch: a plain prompt from the reset's rebuild drops before waiting out a parked hidden turn", async () => {
+		const { manager, abandoned } = await seededSessionFile();
+		const window = holdDrainWindow();
+		const model = recordingModel(window);
+		const fixture = sessionPromptingFromRebuild(manager, model, "plain prompt", true);
+		const { session, modelRegistry } = fixture;
+		fixture.armAtMemoryReset();
+		const transitioned = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to reach its recorder drain");
+		// The hidden drain holds an in-flight bracket at the barrier: a plain prompt would wait for it to end first.
+		await parkHiddenTurn(session, model, modelRegistry);
+		window.release();
+
+		await reached(transitioned, "the branch to settle while its rebuild sends a prompt");
+		await reached(fixture.sent, "the prompt sent from the rebuild to settle");
+		await reached(session.waitForIdle(), "the session to go idle");
+
+		expectNoClaimsInWindow(model);
+		expect(await transitioned).toBeUndefined();
+		expect(await fixture.sent).toBeInstanceOf(PromptDroppedError);
+		expect(fixture.onPromptDropped).toHaveBeenCalledTimes(1);
+		expect(fixture.dropped).toEqual([FROM_REBUILD]);
+		expect(model.requests).toEqual([]);
+		await reached(manager.flush(), "the session to flush");
+		expect(await sessionFilesText()).not.toContain(FROM_REBUILD);
+	}, 30_000);
+
+	it.each(["plain prompt", "custom prompt"] as const)(
+		"without a branch: a %s sent from a system-prompt rebuild runs",
+		async kind => {
+			const { manager } = await seededSessionFile();
+			const model = recordingModel(noWindow);
+			const fixture = sessionPromptingFromRebuild(manager, model, kind);
+			const { session } = fixture;
+			fixture.arm();
+
+			await reached(session.refreshBaseSystemPrompt(), "the rebuild and the prompt it sends to finish");
+			await reached(fixture.sent, "the prompt sent from the rebuild to settle");
+			await reached(session.waitForIdle(), "the session to go idle");
+
+			expect(await fixture.sent).toBe(true);
+			expect(fixture.onPromptDropped).not.toHaveBeenCalled();
+			expect(fixture.dropped).toEqual([]);
+			expect(claims).toEqual(["prompt"]);
+			expect(model.texts()).toEqual([["Retained", "Abandoned", expect.stringContaining(FROM_REBUILD)]]);
 		},
 		30_000,
 	);

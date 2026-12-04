@@ -6946,13 +6946,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether a commit barrier is closed while the caller runs inside a tool-registry mutation. A branch's memory reset
+	 * rebuilds the system prompt in such a mutation, or waits behind one, before it opens its barrier; a prompt that
+	 * the mutation sends and awaits (from the `rebuildSystemPrompt` callback) would wait on the branch while the branch
+	 * waits on it. Such a prompt is dropped before it waits.
+	 */
+	#holdsUpBranchCommit(): boolean {
+		return this.#branchCommits.size > 0 && this.#tools.inToolRegistryMutation;
+	}
+
+	/**
 	 * The fence of a claim the commit barriers cover. `check` answers in the same synchronous step as the claim:
 	 * work bound to a transcript a branch replaced is dropped, and `onBranchDrop` hears it there; work that meets a
-	 * closed barrier waits; work that an `abort()` or disposal since its stamp superseded, or whose wait its `signal`
-	 * ended, is dropped. The work keeps its client reservation and in-flight bracket while it waits, as a prompt in
-	 * setup keeps them.
+	 * closed barrier waits, unless it runs inside a tool-registry mutation (see {@link #holdsUpBranchCommit}): that
+	 * work is dropped, and `onBranchDrop` hears it too; work that an `abort()` or disposal since its stamp superseded,
+	 * or whose wait its `signal` ended, is dropped. The work keeps its client reservation and in-flight bracket while
+	 * it waits, as a prompt in setup keeps them.
+	 *
+	 * With `queuePush`, the claim is a prompt's push of a steer or follow-up onto the agent's queues. An agent run
+	 * that streams takes the message, as with no branch. A session that only looks busy, because a dispatch waits at
+	 * a closed barrier, holds it back: that dispatch's end would drain the queues onto the transcript the branch
+	 * installs.
 	 */
-	#branchClaimGate(branch: BranchStamp, signal: AbortSignal | undefined, onBranchDrop?: () => void): AgentClaimGate {
+	#branchClaimGate(
+		branch: BranchStamp,
+		signal: AbortSignal | undefined,
+		onBranchDrop?: () => void,
+		queuePush = false,
+	): AgentClaimGate {
 		// A wait at a closed barrier keeps abort and disposal checks active until the Agent takes the claim,
 		// even if a busy attempt has already passed the gate.
 		let waited = false;
@@ -6962,10 +6983,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					onBranchDrop?.();
 					return "drop";
 				}
+				// A stale stamp drops the message above even with a live run; a fresh one goes to the run that streams.
+				if (queuePush && this.agent.state.isStreaming) return "claim";
 				// An `abort()` or disposal since the work's stamp has already woken the waiters: work that meets a
 				// closed barrier after that is dropped instead of parking past their wake.
 				const superseded = this.#branchCommitWaitEpoch !== branch.waitEpoch;
 				if (waited && (superseded || this.#isDisposed || signal?.aborted)) return "drop";
+				// Work inside a tool-registry mutation is dropped rather than wait here; see #holdsUpBranchCommit.
+				if (this.#holdsUpBranchCommit()) {
+					onBranchDrop?.();
+					return "drop";
+				}
 				if (this.#branchCommits.size > 0) return superseded ? "drop" : "wait";
 				return "claim";
 			},
@@ -9775,6 +9803,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the vision-description call) so an abort() landing during them can be told apart from a
 		// fresh submission — see the drop check after them.
 		const preflightGeneration = this.#promptGeneration;
+		// A prompt sent from inside a tool-registry mutation while a branch's barrier is closed goes back before each
+		// wait it could make on that branch (see #holdsUpBranchCommit). Asides are not fenced, as below.
+		const droppedInsideBranchCommit = (): boolean => {
+			if (options?.streamingBehavior === "aside" || !this.#holdsUpBranchCommit()) return false;
+			this.#reportDroppedPrompt(typedText, options, followUps);
+			options?.onPromptDropped?.();
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		};
+		if (droppedInsideBranchCommit()) return true;
 		// A turn the agent started on its own (an IRC wake, a background delivery, a continuation)
 		// does not make a prompt that asked for a turn of its own busy: it takes the next turn. The
 		// wait hands back a tick later, so a run that begins in that tick is found by the check below
@@ -9817,6 +9855,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
 
+		// Set where a queue fence below drops the message for a branch, a drop inside a tool-registry mutation included.
+		let fenceDropped = false;
+		const onFenceDrop = (): void => {
+			fenceDropped = true;
+		};
+
 		// If streaming, queue via steer()/followUp()/aside based on option
 		if (this.isStreaming) {
 			const streamingBehavior = options?.streamingBehavior;
@@ -9841,13 +9885,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				promptGeneration: queueGeneration,
 				tag: options?.tag,
+				// A steer or follow-up waits while a dispatch is parked at a closed branch barrier; see `#branchClaimGate`.
+				fence: this.#branchClaimGate(branch, undefined, onFenceDrop, true),
 			});
 			outcome.sessionClaimed = queued;
 			if (!queued) {
 				this.#reportDroppedPrompt(typedText, options, followUps);
-				// A branch since submission moved the generation this queue read, as at the drop after image
-				// preparation below.
-				if (branch.generation < this.#branchGeneration) options?.onPromptDropped?.();
+				// A branch since submission moved the generation this queue read, or the fence dropped the message (its
+				// cutoff, or a drop inside a tool-registry mutation), as at the drop after image preparation below.
+				if (fenceDropped || branch.generation < this.#branchGeneration) options?.onPromptDropped?.();
 			}
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
@@ -9881,6 +9927,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? await this.#buildImageDescriptionNotice(normalizedImages)
 			: undefined;
 
+		// As before the first wait above, a prompt inside a tool-registry mutation goes back before this one.
+		if (droppedInsideBranchCommit()) return true;
 		// An agent-started run may have begun during the awaits above, or may begin in the tick this
 		// wait hands back through: either way the check sends it back to the wait, and nothing is
 		// awaited between the last check and the claim below.
@@ -9935,9 +9983,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				},
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				fence: this.#branchClaimGate(branch, undefined, onFenceDrop, true),
 			});
 			outcome.sessionClaimed = queued;
-			if (!queued) this.#reportDroppedPrompt(typedText, options, followUps);
+			if (!queued) {
+				this.#reportDroppedPrompt(typedText, options, followUps);
+				// As in the queue route above: the fence drops a message bound to a transcript a branch replaced, or
+				// one inside a tool-registry mutation.
+				if (fenceDropped || branch.generation < this.#branchGeneration) options?.onPromptDropped?.();
+			}
 			if (!queued && options?.throwOnDrop) throw new PromptDroppedError();
 			return true;
 		}
@@ -10157,6 +10211,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// while it waited is told apart from one submitted after it, as #dispatchPrompt's preflight
 		// generation is.
 		const preflightGeneration = this.#promptGeneration;
+		// As in #dispatchPrompt: a prompt sent from inside a tool-registry mutation while a branch's barrier is closed
+		// goes back before each wait it could make on that branch (see #holdsUpBranchCommit). Asides are not fenced.
+		const droppedInsideBranchCommit = (): boolean => {
+			if (options?.streamingBehavior === "aside" || !this.#holdsUpBranchCommit()) return false;
+			this.#reportDroppedCustomPrompt(message, options, followUps);
+			options?.onPromptDropped?.();
+			if (options?.throwOnDrop) throw new PromptDroppedError();
+			return true;
+		};
+		if (droppedInsideBranchCommit()) return false;
 		// A client's custom prompt (a user's, such as a skill or a collab peer prompt, or one sent from outside the
 		// session) is a client prompt: a run the agent started on its own does not make it busy either, it takes the
 		// next turn, as a typed prompt does. One the agent sends itself (a goal continuation) does not wait: it gets the
@@ -10229,8 +10293,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
-				// A queue-only prompt's enqueue is the claim a branch's commit barrier fences.
-				fence: options?.queueOnly ? this.#branchClaimGate(branch, undefined, options?.onPromptDropped) : undefined,
+				// A queue-only prompt's enqueue is the claim a branch's commit barrier fences. Any other steer or
+				// follow-up waits only while a dispatch is parked at a closed barrier with no live run.
+				fence: this.#branchClaimGate(branch, undefined, options?.onPromptDropped, !options?.queueOnly),
 			});
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
@@ -10280,6 +10345,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
+		// As before the first wait above, a prompt inside a tool-registry mutation goes back before this one.
+		if (droppedInsideBranchCommit()) return false;
 		// Image normalization and the vision-description call suspend after the check above, so a turn
 		// can start in between: an agent-started run is waited out as it was there, and a concurrent
 		// submission's turn is queued by the re-check below with the already-prepared content, mirroring
@@ -10322,6 +10389,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: queuedNotices,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				// As in the queue route above, for a steer or follow-up that is not queue-only.
+				fence: this.#branchClaimGate(branch, undefined, options?.onPromptDropped, true),
 			});
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
 			this.#reportDroppedCustomPrompt(message, options, followUps);
@@ -10329,6 +10398,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = false;
 				throw new PromptDroppedError();
 			}
+			// The fence turned it away: a branch replaced its transcript, or abort() ended its wait.
+			if (!queued && streamingBehavior !== "aside") return false;
 			outcome.sessionClaimed = true;
 			return true;
 		}
@@ -11392,6 +11463,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			/** Asked right before a steer or follow-up is pushed, in the same synchronous step; see `#branchClaimGate`. */
+			fence?: AgentClaimGate;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -11469,6 +11542,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// wakes/folds correctly once idle (see #resumeStrandedIrcAsides).
 			this.#resumeStrandedIrcAsides();
 			return true;
+		}
+		// After every wait at the fence, its last answer and the push below run in one synchronous step.
+		const fence = options?.fence;
+		if (fence) {
+			let state = fence.check();
+			while (state === "wait") {
+				await fence.wait();
+				state = fence.check();
+			}
+			if (state === "drop") return false;
 		}
 		// The session-agent notice rides via prependMessages (from prompt()),
 		// so it arrives alongside the user message in the same turn (#14093).
