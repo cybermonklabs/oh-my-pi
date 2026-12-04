@@ -703,9 +703,10 @@ export class TurnRecovery {
 	 */
 	#routedFallback: { role: string; served: boolean } | undefined;
 	/**
-	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from, and each it held
-	 * for a signer retry or a refusal credit. Every run of the saga passes over them (`routeRequest`). Cleared
-	 * when the saga ends, with the refusal walk.
+	 * Routes the saga's walk held back (`#routeAfterFailure`): each fallback it walked away from (never the
+	 * requested model, which its cooldown alone passes over), and each route it held for a signer retry or a
+	 * refusal credit. Every run of the saga passes over them (`routeRequest`). Cleared when the saga ends, with
+	 * the refusal walk.
 	 */
 	readonly #heldRoutes = new Set<string>();
 	/** Why the session last left a route: the failure the record site recorded, for the move's notice and event. */
@@ -3282,35 +3283,44 @@ export class TurnRecovery {
 	 *   is recorded and the next run's hook waits for the soonest cooldown within `retry.maxDelayMs`, or
 	 *   ends the turn with the retryable `model_cooldown` stop past it. Like a switch, it takes no
 	 *   same-model retry budget: the wait bound and the cooldowns end a saga whose models keep failing;
-	 * - `same`: none can serve now and a same-model retry is worth taking: nothing is recorded, and the
-	 *   policy retries the failed model as before;
-	 * - `end`: none can serve and none is cooling: nothing is recorded (no route to go around) and the policy ends the turn;
+	 * - `same`: none can serve now and sami's rule retries the failed model: rather than wait for a
+	 *   cooling one (`sameModelRetry`), or when no other route can serve at all (`retriesFailedRoute`,
+	 *   also for a rate limit that `retry.rateLimitWalksChain` walks): nothing is recorded, since the
+	 *   guard would refuse that retry on a cooling route, and the policy retries the failed model;
+	 * - `end`: no other route can serve and none is cooling (or there is no other candidate at all), and
+	 *   no same-model retry follows: the walk found nothing, the cooldown is recorded, and the policy ends
+	 *   the turn;
 	 * - `cancelled`: an abort stopped the key reads.
-	 * The failed route is the serving model's `provider/id` with its `@upstream`. A classifier refusal
-	 * records no cooldown (`failure` undefined): it keeps the refused model out of the rest of the saga.
-	 * With no other candidate at all nothing is recorded: there is no route to go around it to. While the
-	 * signer of the latest reply's thinking is retried, or a live refusal credit can be redeemed, a
-	 * same-provider Anthropic model that cannot read that thinking is held back for the saga
-	 * (`#heldRoutes`), and a switch to a credit target queues the credit's redemption.
+	 * The failed route is the serving model's `provider/id` with its `@upstream`; a classifier refusal
+	 * cools it too (`cause: "refusal"`, the fixed 5 minutes), and keeps the refused model out of the rest
+	 * of the saga besides. A fallback the walk leaves is held back for the saga (`#heldRoutes`), so a
+	 * turn whose fallbacks keep failing ends; the requested model is not: its cooldown alone passes it
+	 * over, and the first run after that cooldown ends goes back to it. While the signer of the latest
+	 * reply's thinking is retried, or a live refusal credit can be redeemed, a same-provider Anthropic
+	 * model that cannot read that thinking is held back for the saga too, and a switch to a credit
+	 * target queues the credit's redemption.
 	 */
 	async #routeAfterFailure(
 		failed: AssistantMessage,
 		serving: Model,
 		options: {
+			/** sami's rule takes another attempt on the failed route rather than wait for a cooling one. */
 			sameModelRetry: boolean;
-			failure: RouteFailure | undefined;
+			/** sami's rule takes another attempt on the failed route when no other route can serve. */
+			retriesFailedRoute: boolean;
+			failure: RouteFailure;
 			refusalWalk: boolean;
 			preserveFailedTurn: boolean;
 		},
 	): Promise<RouteAfterFailure> {
 		const failedRoute = formatModelStringWithRouting(serving);
-		const request = this.routeRequest(
-			this.#host.requestedModel() ?? serving,
-			options.preserveFailedTurn ? undefined : failed,
-		);
+		const requested = this.#host.requestedModel();
+		const request = this.routeRequest(requested ?? serving, options.preserveFailedTurn ? undefined : failed);
 		const candidates = [...request.candidates];
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
-			return options.sameModelRetry ? "same" : "end";
+			if (options.retriesFailedRoute) return "same";
+			this.#host.modelRouter().recordFailure(serving, options.failure);
+			return "end";
 		}
 		const latestAssistant = options.preserveFailedTurn
 			? failed
@@ -3397,17 +3407,21 @@ export class TurnRecovery {
 				? "switch"
 				: options.sameModelRetry
 					? "same"
-					: answer.kind === "none"
-						? "end"
-						: "await";
-		// With no route to go to, nothing is routed around: `end` records no cooldown, so whatever the retry policy
-		// does next (end the turn, or retry the same model by its own rule) is not held by one.
-		if (outcome === "same" || outcome === "end") return outcome;
-		if (options.failure) this.#host.modelRouter().recordFailure(serving, options.failure);
+					: answer.kind !== "none"
+						? "await"
+						: options.retriesFailedRoute
+							? "same"
+							: "end";
+		// sami's same-model retry comes first: a route it retries next takes no cooldown, which the guard would hold it
+		// by. Every other walk cools the failed route, also one that found no route to go to.
+		if (outcome === "same") return outcome;
+		this.#host.modelRouter().recordFailure(serving, options.failure);
+		if (outcome === "end") return outcome;
 		this.#lastFailureReason = `Request failed: ${failed.errorMessage ?? "provider returned an error without details"}`;
-		// The saga does not go back to the route it walked away from, even once that route's cooldown ends: a turn
-		// whose models keep failing ends. A later turn's first run returns to it.
-		this.#heldRoutes.add(failedRoute);
+		// The saga does not go back to a fallback it walked away from, even once that route's cooldown ends: a turn
+		// whose fallbacks keep failing ends. The requested model is held by its cooldown alone, so the first run after
+		// that cooldown ends goes back to it, in this saga too.
+		if (!requested || failedRoute !== formatModelStringWithRouting(requested)) this.#heldRoutes.add(failedRoute);
 		for (const candidate of candidates) {
 			if (held(candidate.model)) this.#heldRoutes.add(formatModelStringWithRouting(candidate.model));
 		}
@@ -4089,9 +4103,10 @@ export class TurnRecovery {
 				const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
 				routeAfterFailure = await this.#routeAfterFailure(message, currentModel, {
 					sameModelRetry: deferToSameModel && !retryBudgetExhausted,
-					// A classifier refusal judges the content, not the model: it cools nothing.
+					retriesFailedRoute: sameModelRetryAvailable,
+					// A classifier refusal cools the refused route like any failure that walks, for the fixed time.
 					failure: classifierRefusal
-						? undefined
+						? { cause: "refusal", errorMessage }
 						: {
 								cause: AIError.is(id, AIError.Flag.UsageLimit) ? "usage" : "error",
 								retryAfterMs: usageCooldownMs ?? parsedRetryAfterMs,
