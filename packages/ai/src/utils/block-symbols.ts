@@ -1,3 +1,5 @@
+import type { AssistantMessage } from "../types";
+
 /** Stores streamed tool-call argument JSON for live renderers and parser recovery. */
 export const kStreamingPartialJson = Symbol("provider.block.partialJson");
 
@@ -214,4 +216,34 @@ export function setContextHistoryIndex(message: ContextHistoryIndexCarrier, inde
 /** Removes context-history tracking before provider conversion. */
 export function clearContextHistoryIndex(message: ContextHistoryIndexCarrier): void {
 	delete message[kContextHistoryIndex];
+}
+
+/**
+ * The empty error turns a session rebuild left out of model context right after a message, oldest first.
+ *
+ * The live context keeps such a turn until a retry drops it, so the requests it sends meanwhile place their request
+ * controls around it (`AssistantMessage.requestControls`); the Anthropic provider places them the same way over a
+ * rebuilt context. Symbol-keyed so the turns never persist or reach the provider wire with the message.
+ */
+export const kLeftOutErrorTurns = Symbol("agent.message.leftOutErrorTurns");
+
+/** Carries the empty error turns left out after a message without exposing a string-keyed property. */
+export type LeftOutErrorTurnsCarrier = object & { [kLeftOutErrorTurns]?: readonly AssistantMessage[] };
+
+/** The empty error turns a session rebuild left out right after `message`, oldest first. */
+export function getLeftOutErrorTurns(
+	message: LeftOutErrorTurnsCarrier | null | undefined,
+): readonly AssistantMessage[] | undefined {
+	return message?.[kLeftOutErrorTurns];
+}
+
+/** Records the empty error turns a session rebuild left out right after `message`. */
+export function setLeftOutErrorTurns(message: LeftOutErrorTurnsCarrier, turns: readonly AssistantMessage[]): void {
+	message[kLeftOutErrorTurns] = turns;
+}
+
+/** Copies the empty error turns left out after `source` to its converted or projected message. */
+export function copyLeftOutErrorTurns(target: LeftOutErrorTurnsCarrier, source: LeftOutErrorTurnsCarrier): void {
+	const turns = source[kLeftOutErrorTurns];
+	if (turns !== undefined) target[kLeftOutErrorTurns] = turns;
 }

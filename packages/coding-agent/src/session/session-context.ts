@@ -7,11 +7,17 @@ import {
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
+	type AssistantMessage,
 	coerceServiceTierByFamily,
 	type Model,
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
+import {
+	getLeftOutErrorTurns,
+	type LeftOutErrorTurnsCarrier,
+	setLeftOutErrorTurns,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import {
@@ -502,6 +508,21 @@ export function buildSessionContext(
 	// Whether the latest assistant entry was left out of model context: the
 	// continue reminder recorded right after a turn goes with it.
 	let turnLeftOut = false;
+	// Empty error turns left out since the last message kept. The live context
+	// keeps such a turn until a retry drops it, and the requests it sends
+	// meanwhile place their controls around it, so the turns ride on the message
+	// before them (`getLeftOutErrorTurns`) for the provider to place the controls
+	// again. An assistant turn right after them answered a retry sent without them.
+	let leftOutTurns: AssistantMessage[] = [];
+	const keepLeftOutTurns = () => {
+		const previous = messages.at(-1);
+		if (previous && leftOutTurns.length > 0) {
+			const carrier: AgentMessage & LeftOutErrorTurnsCarrier = { ...previous };
+			setLeftOutErrorTurns(carrier, [...(getLeftOutErrorTurns(previous) ?? []), ...leftOutTurns]);
+			messages[messages.length - 1] = carrier;
+		}
+		leftOutTurns = [];
+	};
 	const appendMessage = (entry: SessionEntry) => {
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
@@ -511,11 +532,19 @@ export function buildSessionContext(
 			// the continuation succeeded) stays, as it does in the live context.
 			if (!options?.transcript && entry.message.role === "assistant") {
 				const { retryRecovery, continued } = entry.message;
-				turnLeftOut = (Boolean(retryRecovery) && continued !== true) || isEmptyErrorTurn(entry.message);
-				if (turnLeftOut) return;
+				const retried = Boolean(retryRecovery) && continued !== true;
+				leftOutTurns = [];
+				turnLeftOut = retried || isEmptyErrorTurn(entry.message);
+				if (turnLeftOut) {
+					if (!retried && entry.message.requestControls) leftOutTurns.push(entry.message);
+					return;
+				}
+			} else {
+				keepLeftOutTurns();
 			}
 			pushMessage(entry.message);
 		} else if (entry.type === "custom_message") {
+			keepLeftOutTurns();
 			if (
 				!options?.transcript &&
 				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
@@ -527,6 +556,7 @@ export function buildSessionContext(
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
 		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
+			keepLeftOutTurns();
 			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
 		}
 	};
@@ -744,6 +774,10 @@ export function buildSessionContext(
 			appendMessage(entry);
 		}
 	}
+
+	// Turns left out at the end ride on the last message too: the provider puts
+	// them back once a request goes out after them.
+	keepLeftOutTurns();
 
 	if (!options?.transcript) {
 		const notes = getContextNotes(path);

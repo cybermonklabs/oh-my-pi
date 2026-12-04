@@ -1254,6 +1254,9 @@ export interface AnthropicMessagePayload {
  * Controls an Anthropic request declared, recorded on its response so later
  * requests over the same transcript replay a byte-identical prefix.
  * Written by the Anthropic provider; read by it and by the Agent's inactive-tool lookup.
+ * An empty error turn's controls are replayed too: a session rebuild that leaves
+ * the turn out of its context hands it on with the message before it
+ * (`getLeftOutErrorTurns` in `utils/block-symbols`).
  */
 export interface AnthropicRequestControls {
 	/**
