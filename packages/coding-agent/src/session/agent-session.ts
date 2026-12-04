@@ -476,6 +476,7 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
+	replaceLiveMessages,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { effortChangeKeepsPrefix, ModelControls, type ModelControlsHost } from "./model-controls";
@@ -3412,7 +3413,48 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// waits until it admits more: a backend that falls behind slows the turn, and the loop's abort signal ends
 		// the wait.
 		this.addDisposer(this.agent.addBeforeModelCallHook(signal => this.sessionManager.waitForAppendAdmission(signal)));
-		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
+		// Registered BEFORE usage preflight so a `before_agent_start` wake handler that switches models has its
+		// final model checked by usage preflight (including `fail-closed`) and its rebuilt history reconciled into
+		// the loop's live `context.messages` before the first request is built.
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook(async (signal, context) => {
+				if (!this.#continueNeedsWakePreparation) return;
+				this.#continueNeedsWakePreparation = false;
+				const tail = context.messages.at(-1);
+				if (!tail) return;
+				const modelBefore = this.model;
+				// A run that `agent.continue()` starts with no governing preparation (neither a still-open turn's
+				// preparation nor a batch dequeued before this first call) applies the extensions' system prompt as a
+				// wake. Checked here rather than before `continue()` so a pending steer taken back before delivery still
+				// gets a wake, and an attempt that starts no run never commits a stale preparation.
+				try {
+					for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
+						if (this.#tools.turnPromptPrepared || signal?.aborted || this.#isDisposed) return;
+						const preparation = await this.#prepareAgentStart(
+							tail,
+							"",
+							undefined,
+							this.#promptGeneration,
+							signal,
+							"direct",
+							"wake",
+						);
+						if (this.#tools.turnPromptPrepared) return;
+						if (preparation.commit() !== undefined) return;
+						if (signal?.aborted || this.#isDisposed) {
+							signal?.throwIfAborted();
+							return;
+						}
+					}
+					throw new AgentStartPolicyChangedError();
+				} finally {
+					if (this.model !== modelBefore && this.#providerBoundary.readsOtherCompaction(modelBefore, this.model)) {
+						replaceLiveMessages(context.messages, this.agent.state.messages);
+					}
+				}
+			}),
+		);
+		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async (signal, context) => {
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
 				const checkedModel = this.#usagePreflightReadyModel;
@@ -3420,42 +3462,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#usagePreflightReadyModel = undefined;
 				if (checkedModel === this.model) return;
 			}
+			const modelBefore = this.model;
 			if (!(await this.#runUsageAwarePreflight(signal))) {
 				signal?.throwIfAborted();
 				throw new DOMException("Usage preflight cancelled", "AbortError");
 			}
+			if (this.model !== modelBefore && this.#providerBoundary.readsOtherCompaction(modelBefore, this.model)) {
+				replaceLiveMessages(context.messages, this.agent.state.messages);
+			}
 		});
-		this.addDisposer(
-			this.agent.addBeforeModelCallHook(async (signal, context) => {
-				if (!this.#continueNeedsWakePreparation) return;
-				this.#continueNeedsWakePreparation = false;
-				const tail = context.messages.at(-1);
-				if (!tail) return;
-				// A run that `agent.continue()` starts with no governing preparation (neither a still-open turn's
-				// preparation nor a batch dequeued before this first call) applies the extensions' system prompt as a
-				// wake. Checked here rather than before `continue()` so a pending steer taken back before delivery still
-				// gets a wake, and an attempt that starts no run never commits a stale preparation.
-				for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
-					if (this.#tools.turnPromptPrepared || signal?.aborted || this.#isDisposed) return;
-					const preparation = await this.#prepareAgentStart(
-						tail,
-						"",
-						undefined,
-						this.#promptGeneration,
-						signal,
-						"direct",
-						"wake",
-					);
-					if (this.#tools.turnPromptPrepared) return;
-					if (preparation.commit() !== undefined) return;
-					if (signal?.aborted || this.#isDisposed) {
-						signal?.throwIfAborted();
-						return;
-					}
-				}
-				throw new AgentStartPolicyChangedError();
-			}),
-		);
 		const statsHost: SessionStatsTrackerHost = {
 			session: this,
 			agent: this.agent,
