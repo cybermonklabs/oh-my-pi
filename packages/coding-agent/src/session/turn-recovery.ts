@@ -2602,11 +2602,22 @@ export class TurnRecovery {
 	 * configured auth, each with the spelling that named it and the effort that spelling names, and after
 	 * them the models of each named model's own chain, so a chain is reachable from the end of another.
 	 * A route appears once (routes compare as strings, `@upstream` included). With model fallback off (or
-	 * disabled for the session), `requested` and its Standard model alone.
+	 * disabled for the session), `requested` and its Standard model alone. While the session serves on a
+	 * fallback of `requested`, its requested model, that candidate is a return (`returning`): a walk-only
+	 * cooldown holds it.
 	 */
 	routeCandidates(requested: Model): RouteCandidate[] {
 		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
-		const candidates: RouteCandidate[] = [{ model: requested, spelling: requestedSelector, requested: true }];
+		const first: RouteCandidate = { model: requested, spelling: requestedSelector, requested: true };
+		const sessionRequested = this.#host.requestedModel();
+		if (
+			this.#fallbackRouted &&
+			sessionRequested !== undefined &&
+			formatModelStringWithRouting(sessionRequested) === formatModelStringWithRouting(requested)
+		) {
+			first.returning = true;
+		}
+		const candidates: RouteCandidate[] = [first];
 		const routes = new Set([formatModelStringWithRouting(requested)]);
 		const add = (candidate: RouteCandidate): boolean => {
 			const route = formatModelStringWithRouting(candidate.model);
@@ -2717,7 +2728,7 @@ export class TurnRecovery {
 					(failed === undefined ||
 						candidate.model.provider !== failed.provider ||
 						candidate.model.id !== failed.model) &&
-					router.cooldown(candidate.model, candidate.spelling) === undefined &&
+					router.cooldownOf(candidate) === undefined &&
 					fits(candidate.model),
 			);
 			return anotherFits;
@@ -3290,10 +3301,10 @@ export class TurnRecovery {
 	 *   guard would refuse that retry on a cooling route, and the policy retries the failed model;
 	 * - `end`: no other route can serve and none is cooling (or there is no other candidate at all), and
 	 *   no same-model retry follows: the walk found nothing, the cooldown is recorded, and the policy ends
-	 *   the turn. With no other candidate at all, a usage limit (a billing cap included) records none: the
-	 *   account is the credential store's to hold until its reset, a saved reset or a top-up, and the
-	 *   session's next request on that model is sami's same-model recovery from it, which a route cooldown
-	 *   would outlast;
+	 *   the turn. With no other candidate at all, a usage limit (a billing cap included) records a walk-only
+	 *   cooldown (`RouteFailure.walkOnly`): the account is the credential store's to hold until its reset, a
+	 *   saved reset or a top-up, and the session's next request on that model is sami's same-model recovery
+	 *   from it, which the record does not hold; other sessions' walks pass the model over until the record ends;
 	 * - `cancelled`: an abort stopped the key reads.
 	 * The failed route is the serving model's `provider/id` with its `@upstream`; a classifier refusal
 	 * cools it too (`cause: "refusal"`, the fixed 5 minutes), and keeps the refused model out of the rest
@@ -3327,7 +3338,10 @@ export class TurnRecovery {
 		const candidates = [...request.candidates];
 		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
 			if (options.retriesFailedRoute) return "same";
-			if (options.failure.cause !== "usage") this.#host.modelRouter().recordFailure(serving, options.failure);
+			const { failure } = options;
+			this.#host
+				.modelRouter()
+				.recordFailure(serving, failure.cause === "usage" ? { ...failure, walkOnly: true } : failure);
 			return "end";
 		}
 		const latestAssistant = options.preserveFailedTurn

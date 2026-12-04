@@ -21,6 +21,14 @@
  * `cyber-policy-closure.ts`). A cooldown ends at its deadline and only then: no prompt, message,
  * daemon prompt, compaction, person's choice or other input ends one.
  *
+ * One record is walk-only (`RouteFailure.walkOnly`): a usage limit of a model that has no other candidate.
+ * Nothing walks from that failure, and the account is the credential store's to hold until its reset, a saved
+ * reset or a top-up, so the record holds no request of the session that asks for that model and serves on it:
+ * its next prompt, and its resume, go to the model. Every other choice reads the record as a cooldown
+ * ({@link ModelRouter.cooldownOf}): a walk passes the model over as a fallback of another model, and a session
+ * or advisor that serves on a fallback of it does not go back to it before the record ends. A cooldown that
+ * holds every request stands over a walk-only one of the same route.
+ *
  * What it answers. {@link ModelRouter.choose} takes the candidates in their order (the requested
  * model, then its chain) and answers the first that a host's test does not pass over (`excludes`),
  * whose effort fits the cap, that is not cooling, passes the host's own test (`admits`) and has a key,
@@ -72,6 +80,8 @@ export interface RouteFailure {
 	untilMs?: number;
 	retryAfterMs?: number;
 	errorMessage?: string;
+	/** Only walks read the cooldown: see the module's doc comment. */
+	walkOnly?: true;
 }
 
 /** A model a run may go to, the spelling (a chain entry) that named it, and the effort that spelling names. */
@@ -83,6 +93,11 @@ export interface RouteCandidate {
 	autoThinking?: boolean;
 	/** The requested model itself: a host's test may hold it apart (the session's context-fit test asks it first). */
 	requested?: boolean;
+	/**
+	 * The asker serves on a fallback of this, its requested model, so taking it is a return to it: a walk-only
+	 * cooldown holds a return as it holds a walk.
+	 */
+	returning?: true;
 }
 
 /** A running cooldown: its route, its end (epoch ms) and its cause. */
@@ -126,6 +141,8 @@ export interface RecordedCooldown {
 	route: string;
 	untilMs: number;
 	cause?: string;
+	/** Only walks read it ({@link RouteFailure.walkOnly}). */
+	walkOnly?: true;
 }
 
 /**
@@ -206,16 +223,17 @@ export class ModelRouter {
 	 * Cools `route` (a model, or the spelling that named it) after a failure and returns the cooldown's
 	 * end: `failure.untilMs`, else `retryAfterMs` from now, else 5 minutes for a refusal, else the backoff
 	 * the error text reads as (5 minutes for a text that names no known limit), and never before a
-	 * deadline the route has already. The `onRecord` listener hears the deadline that holds the route, the
-	 * one the registry keeps (`ModelRegistry.suppressSelector`), an earlier record's when that one ends later
-	 * (another session's, another thread's, a provider's longer hint): the transcript of the session that
-	 * records keeps the route cooling as long, resumed alone in a new process too.
+	 * deadline the route has already. A `walkOnly` failure records a cooldown only walks read; one that holds
+	 * every request, which the route has already, stands over it. The `onRecord` listener hears the cooldown that
+	 * holds the route, the one the registry keeps (`ModelRegistry.suppressSelector`), an earlier record's when
+	 * that one stands (another session's, another thread's, a provider's longer hint): the transcript of the
+	 * session that records keeps the route cooling as long, resumed alone in a new process too.
 	 */
 	recordFailure(route: Model | string, failure: RouteFailure): number {
 		const key = typeof route === "string" ? route : formatModelStringWithRouting(route);
 		const untilMs = failure.untilMs ?? Date.now() + this.#cooldownMs(failure);
-		const kept = this.#registry.suppressSelector(key, untilMs, this.#describeCause(failure));
-		this.#onRecord?.({ route: key, untilMs: kept.untilMs, cause: kept.cause });
+		const kept = this.#registry.suppressSelector(key, untilMs, this.#describeCause(failure), failure.walkOnly);
+		this.#onRecord?.({ route: key, ...kept });
 		return kept.untilMs;
 	}
 
@@ -232,16 +250,18 @@ export class ModelRouter {
 	}
 
 	/**
-	 * The running cooldown of `model` (and of `spelling`, a chain entry that names it): the later of the
-	 * registry's deadline for either key and, while the cyber_policy hold closes `model`, the hold's end.
-	 * Undefined while none runs.
+	 * The running cooldown of `model` (and of `spelling`, a chain entry that names it) that holds every request to
+	 * it: the later of the registry's deadline for either key and, while the cyber_policy hold closes `model`, the
+	 * hold's end. With `walk`, a walk-only record of either key counts too: what a choice reads for a candidate it
+	 * walks to ({@link cooldownOf}). Undefined while none runs.
 	 */
-	cooldown(model: Model, spelling?: string): CoolingRoute | undefined {
+	cooldown(model: Model, spelling?: string, walk = false): CoolingRoute | undefined {
 		const route = formatModelStringWithRouting(model);
 		let cooling: CoolingRoute | undefined;
 		for (const key of spelling !== undefined && spelling !== route ? [route, spelling] : [route]) {
 			const suppression = this.#registry.selectorSuppression(key);
-			if (suppression && (!cooling || suppression.untilMs > cooling.untilMs)) {
+			if (!suppression || (suppression.walkOnly && !walk)) continue;
+			if (!cooling || suppression.untilMs > cooling.untilMs) {
 				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
 			}
 		}
@@ -254,7 +274,17 @@ export class ModelRouter {
 		return cooling;
 	}
 
-	/** When the cooldown of `model` ends (epoch ms), or undefined while none runs. */
+	/**
+	 * The running cooldown that passes `candidate` over in a choice: {@link cooldown} of its model and spelling,
+	 * a walk-only record included unless the candidate is the asker's requested model and the asker does not
+	 * serve on a fallback of it (`requested` without `returning`).
+	 */
+	cooldownOf(candidate: RouteCandidate): CoolingRoute | undefined {
+		const own = candidate.requested === true && candidate.returning !== true;
+		return this.cooldown(candidate.model, candidate.spelling, !own);
+	}
+
+	/** When the cooldown of `model` that holds every request to it ends (epoch ms), or undefined while none runs. */
 	cooldownUntil(model: Model, spelling?: string): number | undefined {
 		return this.cooldown(model, spelling)?.untilMs;
 	}
@@ -293,7 +323,7 @@ export class ModelRouter {
 			passedOver ??= reason;
 		};
 		const cooling = (candidate: T): boolean => {
-			const found = this.cooldown(candidate.model, candidate.spelling);
+			const found = this.cooldownOf(candidate);
 			if (!found) return false;
 			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
 			passOver(found.cause ? `${found.route} cools (${found.cause})` : `${found.route} cools`);
@@ -363,7 +393,7 @@ export class ModelRouter {
 		let soonest: CoolingRoute | undefined;
 		for (const candidate of request.candidates) {
 			if (!this.#eligible(request, candidate)) continue;
-			const found = this.cooldown(candidate.model, candidate.spelling);
+			const found = this.cooldownOf(candidate);
 			if (!found) return { kind: "model", candidate, apiKey: undefined };
 			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
 		}

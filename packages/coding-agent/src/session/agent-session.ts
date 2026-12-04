@@ -746,6 +746,8 @@ interface ModelCooldownEntryData {
 	route?: string;
 	untilMs: number;
 	cause?: string;
+	/** Only walks read the route's cooldown (`RouteFailure.walkOnly`); absent for one that holds every request. */
+	walkOnly?: true;
 	/** The session tree's hold on every OpenAI route after OpenAI's refusal, until `untilMs` (the closure names its cause). */
 	openAiHold?: true;
 }
@@ -5362,6 +5364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Writes a cooldown the router recorded to the transcript, so a session resumed in a new process keeps it. */
 	#recordCooldownEntry(cooldown: RecordedCooldown): void {
 		const data: ModelCooldownEntryData = { route: cooldown.route, untilMs: cooldown.untilMs, cause: cooldown.cause };
+		if (cooldown.walkOnly) data.walkOnly = true;
 		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
 	}
 
@@ -5379,9 +5382,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Reads the cooldowns the session's transcript records (`model-cooldown` entries) and keeps each that
-	 * still runs: a route's in the registry, the cyber_policy hold in the closure this session owns. So a
-	 * session resumed after a restart sends no request to a route whose cooldown still runs, OpenAI's after a
-	 * `cyber_policy` refusal included.
+	 * still runs: a route's in the registry, with its kind, the cyber_policy hold in the closure this session owns.
+	 * So a session resumed after a restart sends no request to a route whose cooldown still runs, OpenAI's after a
+	 * `cyber_policy` refusal included; a walk-only cooldown holds its walks and not its own model's prompt.
 	 */
 	#restoreRecordedCooldowns(): void {
 		const now = Date.now();
@@ -5394,7 +5397,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordedCyberPolicyEnd = data.untilMs;
 				this.#ownedCyberPolicyClosure.restore(data.untilMs);
 			} else if (data.route) {
-				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause);
+				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause, data.walkOnly);
 			}
 		}
 	}

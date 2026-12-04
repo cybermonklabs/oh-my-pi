@@ -534,8 +534,8 @@ export class ModelRegistry {
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
-	/** Each cooling route's deadline (epoch ms) and why it cools; the model router writes them (`model-router.ts`). */
-	#suppressedSelectors: Map<string, { untilMs: number; cause?: string }> = new Map();
+	/** Each cooling route's cooldown ({@link SelectorCooldown}); the model router writes them (`model-router.ts`). */
+	#suppressedSelectors: Map<string, SelectorCooldown> = new Map();
 	#backgroundRefresh?: Promise<void>;
 	/** Whether the first background discovery has settled; latches once so a late-armed waiter still resolves. */
 	#initialRefreshSettled = false;
@@ -894,9 +894,9 @@ export class ModelRegistry {
 				else this.#invalidateLocalProviderCommandConfigs(change.provider);
 				return;
 			case "cooldowns":
-				// The owner's deadlines beside this mirror's own: one this mirror recorded that has not reached the
-				// owner yet stands until a later deadline of the owner's replaces it.
-				for (const [key, entry] of change.entries) this.#keepLaterCooldown(key, entry.untilMs, entry.cause);
+				// The owner's cooldowns beside this mirror's own: one this mirror recorded that has not reached the
+				// owner yet stands until a cooldown of the owner's replaces it.
+				for (const [key, entry] of change.entries) this.#adoptOwnerCooldown(key, entry);
 				return;
 			case "clearCooldowns":
 				this.#suppressedSelectors.clear();
@@ -4801,31 +4801,34 @@ export class ModelRegistry {
 	/**
 	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp, for `cause`
 	 * (why it cools: the text a turn that cannot wait for it ends with), and return the cooldown that stands
-	 * for it. The model router (`model-router.ts`) is the writer. Of two deadlines of one selector the later
-	 * stands, here and at the owner, which receives every worker's write and compares it with its own record,
-	 * so a shorter cooldown that arrives last never shortens a longer one. Every thread of the process reads
-	 * one record: a worker's mirror sends the write to its owner and keeps the owner's answer, the deadline
-	 * that stands there (a later one another thread recorded included, before the owner's change reaches the
-	 * mirror), and the owner sends each deadline it keeps to every mirror (`cooldowns` changes), so a subagent
-	 * in a worker thread and its root see each other's cooldowns. A mirror keeps the later of the owner's
-	 * deadline and its own for each selector: an owner change sent before the worker's write reached the owner
-	 * never hides that write.
+	 * for it. The model router (`model-router.ts`) is the writer. `walkOnly` records a cooldown only walks read
+	 * ({@link SelectorCooldown.walkOnly}). Of two cooldowns of one selector, a running one that holds every request
+	 * stands over a walk-only one, and of two of one kind the later deadline stands, here and at the owner, which
+	 * receives every worker's write and compares it with its own record, so a shorter cooldown that arrives last
+	 * never shortens a longer one of its kind. Every thread of the process reads one record: a worker's mirror
+	 * sends the write to its owner and keeps the owner's answer, the cooldown that stands there (one another
+	 * thread recorded included, before the owner's change reaches the mirror), and the owner sends each cooldown
+	 * it keeps to every mirror (`cooldowns` changes), so a subagent in a worker thread and its root see each
+	 * other's cooldowns. A mirror keeps, of the owner's cooldown and its own for each selector, the one that
+	 * stands: an owner change sent before the worker's write reached the owner never hides that write.
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string): { untilMs: number; cause?: string } {
+	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown {
 		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
 		const existing = this.#suppressedSelectors.get(key);
-		if (existing && existing.untilMs >= untilMs && existing.untilMs > Date.now()) return existing;
-		const cooldown = this.#owner?.suppressSelector(key, untilMs, cause) ?? { untilMs, cause };
+		if (existing && cooldownStands(existing, untilMs, walkOnly)) return existing;
+		const cooldown =
+			this.#owner?.suppressSelector(key, untilMs, cause, walkOnly) ??
+			(walkOnly ? { untilMs, cause, walkOnly } : { untilMs, cause });
 		this.#suppressedSelectors.set(key, cooldown);
 		this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, cooldown]] });
 		return cooldown;
 	}
 
-	/** Records the owner's cooldown of `key` unless a running one here ends as late or later. */
-	#keepLaterCooldown(key: string, untilMs: number, cause: string | undefined): void {
+	/** Records the owner's cooldown of `key` unless a running one here stands against it ({@link cooldownStands}). */
+	#adoptOwnerCooldown(key: string, cooldown: SelectorCooldown): void {
 		const existing = this.#suppressedSelectors.get(key);
-		if (existing && existing.untilMs >= untilMs && existing.untilMs > Date.now()) return;
-		this.#suppressedSelectors.set(key, { untilMs, cause });
+		if (existing && cooldownStands(existing, cooldown.untilMs, cooldown.walkOnly)) return;
+		this.#suppressedSelectors.set(key, cooldown);
 	}
 
 	/**
@@ -4843,8 +4846,8 @@ export class ModelRegistry {
 		return this.selectorSuppression(selector)?.untilMs;
 	}
 
-	/** The running cooldown of a selector, its deadline and cause, or undefined when none runs. */
-	selectorSuppression(selector: string): { untilMs: number; cause?: string } | undefined {
+	/** The running cooldown of a selector (its deadline, cause and kind), or undefined when none runs. */
+	selectorSuppression(selector: string): SelectorCooldown | undefined {
 		const normalizedSelector = normalizeSuppressedSelector(
 			selector,
 			(provider, id) => this.find(provider, id) !== undefined,
@@ -4882,6 +4885,32 @@ export class ModelRegistry {
 	}
 }
 
+/** A selector's cooldown, as {@link ModelRegistry.suppressSelector} records it. */
+export interface SelectorCooldown {
+	/** When it ends (epoch ms). */
+	readonly untilMs: number;
+	/** Why the selector cools. */
+	readonly cause?: string;
+	/**
+	 * Only walks read it: a choice passes the selector over as a fallback of another model, and a session that
+	 * serves on a fallback of it does not go back to it, but a session that asks for the selector's model and
+	 * serves on it still sends to it, and the process's model-call guard refuses no request by it. The model
+	 * router records one for a usage limit of a model that has no other candidate (`model-router.ts`).
+	 */
+	readonly walkOnly?: true;
+}
+
+/**
+ * Whether the running cooldown `existing` stands against a new one that ends at `untilMs`: one that holds every
+ * request stands over a walk-only one, whichever ends later, and of two of one kind the one that ends as late or
+ * later. A cooldown that has ended stands against none.
+ */
+function cooldownStands(existing: SelectorCooldown, untilMs: number, walkOnly: true | undefined): boolean {
+	if (existing.untilMs <= Date.now()) return false;
+	if (existing.walkOnly !== walkOnly) return existing.walkOnly !== true;
+	return existing.untilMs >= untilMs;
+}
+
 /**
  * The registry a mirror reflects (on another thread), as the mirror sees it:
  * it owns the shared AuthStorage's key config and runs every discovery and
@@ -4894,7 +4923,7 @@ export interface ModelRegistryOwner {
 	 * {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. Answers with the
 	 * cooldown that stands there, or undefined when the owner could not answer (its link closed or timed out).
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string): { untilMs: number; cause?: string } | undefined;
+	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown | undefined;
 	/** {@link ModelRegistry.clearSuppressedSelectors} on the owner. */
 	clearSuppressedSelectors(): void;
 	/** {@link ModelRegistry.commandKeyRetryAfterMs} on the owner. */
@@ -4953,11 +4982,8 @@ type ModelRegistryMirrorChangeInput =
 	| { readonly kind: "reload" }
 	/** Owner dropped cached `!command` results (one provider's, or all when `provider` is undefined). */
 	| { readonly kind: "invalidateCommands"; readonly provider: string | undefined }
-	/** Deadlines of the owner's cooldown record (`suppressSelector`): a mirror keeps the later one of each selector. */
-	| {
-			readonly kind: "cooldowns";
-			readonly entries: readonly (readonly [string, { readonly untilMs: number; readonly cause?: string }])[];
-	  }
+	/** Cooldowns of the owner's record (`suppressSelector`): a mirror keeps the one that stands for each selector. */
+	| { readonly kind: "cooldowns"; readonly entries: readonly (readonly [string, SelectorCooldown])[] }
 	/** The owner cleared its cooldown record (`clearSuppressedSelectors`): every mirror clears its own. */
 	| { readonly kind: "clearCooldowns" };
 

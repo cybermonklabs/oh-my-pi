@@ -25,10 +25,11 @@ const installed = new WeakMap<ModelRegistry, Map<object, InstalledGuard>>();
  * Refuses, at the process's model-call checkpoint (`addModelCallGuard` in pi-ai), every request to a route
  * `registry` cools (`ModelRegistry.suppressSelector`, which the model router writes): the call ends with
  * {@link modelCooldownHoldMessage} and no request is sent, whichever caller makes it — a session's run,
- * its side requests and advisors, a task subagent, the role models' direct `completeSimple` calls. The
- * route is the model's `provider/id` with its `@upstream`. `scope` is the session tree's model-call
- * scope, as `installCyberPolicyGuard` takes it. One guard per registry and scope, however many sessions
- * hold it; returns the release.
+ * its side requests and advisors, a task subagent, the role models' direct `completeSimple` calls. A
+ * walk-only cooldown (`SelectorCooldown.walkOnly`) refuses none: only the router's choices read it, and the
+ * session that asks for the route's model still sends to it. The route is the model's `provider/id` with its
+ * `@upstream`. `scope` is the session tree's model-call scope, as `installCyberPolicyGuard` takes it. One
+ * guard per registry and scope, however many sessions hold it; returns the release.
  */
 export function installModelCooldownGuard(registry: ModelRegistry, scope: object): () => void {
 	let byScope = installed.get(registry);
@@ -43,7 +44,9 @@ export function installModelCooldownGuard(registry: ModelRegistry, scope: object
 				refuse: (model: Model) => {
 					const route = formatModelStringWithRouting(model);
 					const cooling = registry.selectorSuppression(route);
-					return cooling ? modelCooldownHoldMessage(route, cooling.untilMs, cooling.cause) : undefined;
+					return cooling && !cooling.walkOnly
+						? modelCooldownHoldMessage(route, cooling.untilMs, cooling.cause)
+						: undefined;
 				},
 			},
 			scope,
