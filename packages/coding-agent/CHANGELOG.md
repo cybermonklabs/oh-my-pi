@@ -7,6 +7,7 @@
 - Hindsight `last-turn` auto-retain keeps the position of its last retain in the session as a custom entry, so a session resumed in a new process, cleared with `/clear`, forked or switched to no longer sends again what an earlier retain sent, and the reply to a turn that a custom message starts (no user message) goes in the next retain instead of being skipped. Transcript retains are single-flight per session, and `/memory enqueue` sends from the earlier of its own window and the first message no retain sent
 - Fixed Hindsight sending a transcript window again in a new document when the process stopped between the retain's send and its record
 - Fixed Hindsight sending already retained messages again after a fork at a message
+- Fixed Hindsight cutting a stored retain window over 500,000 characters, stalling on a refused window, and copying a parent's unsent window into a fork
 
 ## [18.18.6] - 2026-11-09
 

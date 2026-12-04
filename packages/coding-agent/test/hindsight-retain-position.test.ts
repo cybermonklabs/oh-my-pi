@@ -11,644 +11,67 @@
  * under the same document id, which the bank replaces, and no message lands in two documents.
  */
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
-import type {
-	BankProfileResponse,
-	CreateBankOptions,
-	RetainOptions,
-	RetainResponse,
-} from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
-import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
+import { logger, type TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-
-/** `hindsight.recallCooldownMs`, spread so that a config type without the field still accepts it. */
-const RECALL_COOLDOWN = { recallCooldownMs: 60_000 };
-
-const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig => ({
-	hindsightApiUrl: "http://localhost:8888",
-	hindsightApiToken: null,
-	bankId: null,
-	bankIdPrefix: "",
-	scoping: "global",
-	globalScope: false,
-	bankMission: "",
-	retainMission: null,
-	autoRecall: false,
-	autoRetain: true,
-	retainMode: "last-turn",
-	retainEveryNTurns: 1,
-	retainOverlapTurns: 0,
-	retainContext: "omp",
-	recallBudget: "mid",
-	recallMaxTokens: 1024,
-	recallTypes: [],
-	recallContextTurns: 1,
-	recallMaxQueryChars: 800,
-	recallPromptPreamble: "preamble",
-	debug: false,
-	requestTimeoutMs: 30_000,
-	reflectTimeoutMs: 30_000,
-	recallTimeoutMs: 30_000,
-	retainTimeoutMs: 30_000,
-	mentalModelsEnabled: false,
-	mentalModelAutoSeed: false,
-	mentalModelMaxRenderChars: 16_000,
-	...RECALL_COOLDOWN,
-	...overrides,
-});
-
-/** The custom entry a retain appends after the bank answers. */
-const RETAIN_MARKER = "hindsight_retain";
-/** The custom entry a retain appends before it sends: the window it is about to send. */
-const RETAIN_PENDING = "hindsight_retain_pending";
-
-/** The instant each row of a block with the controlled clock starts at. */
-const T0 = Date.UTC(2026, 10, 30, 12, 0, 0);
-/** Whether the harness moves the clock on before a call that can start a retain; off in a row that sets the clock itself. */
-let clockTicks = true;
-
-function startClock(): void {
-	clockTicks = true;
-	setSystemTime(new Date(T0));
-}
-
-function stopClock(): void {
-	clockTicks = true;
-	setSystemTime();
-}
-
-/**
- * One second on, before each call that can start a retain, so each send reads its own
- * millisecond: a document id built from the clock alone would otherwise repeat in a row.
- */
-function tick(): void {
-	if (clockTicks) setSystemTime(new Date(Date.now() + 1000));
-}
-
-/** One `retain` call as the bank received it. */
-interface BankRequest {
-	documentId?: string;
-	transcript: string;
-	context?: string;
-	timestamp?: Date | string;
-	tags?: string[];
-	metadata?: Record<string, string>;
-}
-
-/** What the bank does with a held call before it waits: keep the document, or lose it. */
-type HoldMode = "store-and-hold" | "drop-and-hold";
-
-/** A retain call the bank holds until it is released; a row that models a stop never releases it. */
-interface HeldCall {
-	/** Resolves when the call arrives. */
-	readonly received: Promise<void>;
-	/** The call, once it arrived. */
-	readonly request: BankRequest | undefined;
-	/** Answers this call alone. */
-	release(): void;
-}
-
-class HeldRetain implements HeldCall {
-	request: BankRequest | undefined;
-	readonly #arrival = Promise.withResolvers<void>();
-	readonly #gate = Promise.withResolvers<void>();
-
-	constructor(readonly stores: boolean) {}
-
-	get received(): Promise<void> {
-		return this.#arrival.promise;
-	}
-
-	release(): void {
-		this.#gate.resolve();
-	}
-
-	/** The call arrived: resolves {@link received}, then waits for {@link release}. */
-	hold(request: BankRequest): Promise<void> {
-		this.request = request;
-		this.#arrival.resolve();
-		return this.#gate.promise;
-	}
-}
-
-/**
- * The bank: logs each retain call on arrival, stores its transcript under its document id (a
- * second store under one id replaces the first, as Hindsight does), and can fail, hold each
- * retain until released, or hold one call as {@link next} says.
- */
-class FakeBank extends HindsightApi {
-	/** Each answered retain, after its gate. */
-	retains: { transcript: string; options?: RetainOptions }[] = [];
-	/** Each retain call, logged on arrival: before its gate and before its outcome. */
-	readonly requests: BankRequest[] = [];
-	/** The last transcript stored under each document id, in the order the ids were first stored. */
-	readonly documents = new Map<string, string>();
-	/** The metadata of the last store under each document id. */
-	readonly documentMetadata = new Map<string, Record<string, string> | undefined>();
-	/** Awaited at the start of each retain call. */
-	onRequest: ((request: BankRequest) => void | Promise<void>) | undefined;
-	failing = false;
-	blocking = false;
-	inFlight = 0;
-	maxInFlight = 0;
-	#gates: PromiseWithResolvers<void>[] = [];
-	readonly #holds: HeldRetain[] = [];
-	#nextHold = 0;
-
-	constructor() {
-		super({ baseUrl: "http://localhost" });
-	}
-
-	override async createBank(_bankId: string, _options?: CreateBankOptions): Promise<BankProfileResponse> {
-		return {};
-	}
-
-	override async retain(_bankId: string, transcript: string, options?: RetainOptions): Promise<RetainResponse> {
-		const request: BankRequest = {
-			documentId: options?.documentId,
-			transcript,
-			context: options?.context,
-			timestamp: options?.timestamp,
-			tags: options?.tags,
-			metadata: options?.metadata,
-		};
-		this.requests.push(request);
-		await this.onRequest?.(request);
-		if (this.failing) throw new Error("bank unavailable");
-		const hold = this.#holds.at(this.#nextHold);
-		if (hold) this.#nextHold++;
-		this.inFlight++;
-		this.maxInFlight = Math.max(this.maxInFlight, this.inFlight);
-		try {
-			if (hold) {
-				if (hold.stores) this.#keep(request);
-				await hold.hold(request);
-			} else {
-				if (this.blocking) {
-					const gate = Promise.withResolvers<void>();
-					this.#gates.push(gate);
-					await gate.promise;
-				}
-				this.#keep(request);
-			}
-			this.retains.push({ transcript, options });
-			return {};
-		} finally {
-			this.inFlight--;
-		}
-	}
-
-	/** The coming retain calls, one for each `next`, are held; each later call is answered. */
-	next(mode: HoldMode): HeldCall {
-		const hold = new HeldRetain(mode === "store-and-hold");
-		this.#holds.push(hold);
-		return hold;
-	}
-
-	/** Resolves when the next held call arrives (at once when every held call has). */
-	get received(): Promise<void> {
-		const hold = this.#holds.find(candidate => candidate.request === undefined) ?? this.#holds.at(-1);
-		if (!hold) throw new Error("no retain is held");
-		return hold.received;
-	}
-
-	/** Opens every gate: the blocked retains and every held call. */
-	release(): void {
-		for (const gate of this.#gates.splice(0)) gate.resolve();
-		for (const hold of this.#holds) hold.release();
-	}
-
-	/** Stores `transcript` under `documentId`, replacing what that id held. */
-	store(documentId: string, transcript: string, metadata?: Record<string, string>): void {
-		this.documents.set(documentId, transcript);
-		this.documentMetadata.set(documentId, metadata);
-	}
-
-	/** The message texts of each retain, in order. */
-	sent(): string[][] {
-		return this.retains.map(retain => messageTexts(retain.transcript));
-	}
-
-	/** The message texts of each stored document, in the order its id was first stored. */
-	documentTexts(): string[][] {
-		return [...this.documents.values()].map(messageTexts);
-	}
-
-	#keep(request: BankRequest): void {
-		const documentId = request.documentId ?? `no document id ${this.requests.indexOf(request)}`;
-		this.store(documentId, request.transcript, request.metadata);
-	}
-}
-
-/** The message texts a retained transcript holds (`[role: x]`, optional timestamp line, text, `[x:end]`). */
-function messageTexts(transcript: string): string[] {
-	const texts: string[] = [];
-	for (const match of transcript.matchAll(/\[role: (\w+)\]\n(?:\[timestamp: [^\]\n]*\]\n)?([\s\S]*?)\n\[\1:end\]/g)) {
-		texts.push(match[2]);
-	}
-	return texts;
-}
-
-/** A transcript in the client's format, for a document a row puts in the bank by hand. */
-function transcriptOf(messages: [role: string, text: string][]): string {
-	return messages.map(([role, text]) => `[role: ${role}]\n${text}\n[${role}:end]`).join("\n\n");
-}
-
-/** The state's `maybeRetainOnAgentEnd()`, the call its `agent_end` listener makes, where the state has one. */
-interface AgentEndRetain {
-	readonly sessionId: string;
-	maybeRetainOnAgentEnd?(): Promise<void>;
-}
-
-/** One omp process's Hindsight state over `sessionManager`, with its listener on turn ends. */
-class Process {
-	readonly state: HindsightSessionState;
-	readonly #listeners = new Set<(event: AgentSessionEvent) => void>();
-
-	constructor(
-		readonly sessionManager: SessionManager,
-		readonly bank: FakeBank,
-		config: Partial<HindsightConfig> = {},
-	) {
-		const session = {
-			sessionManager,
-			subscribe: (listener: (event: AgentSessionEvent) => void) => {
-				this.#listeners.add(listener);
-				return () => this.#listeners.delete(listener);
-			},
-			emitNotice: () => {},
-		} as object as AgentSession;
-		this.state = new HindsightSessionState({
-			sessionId: sessionManager.getSessionId(),
-			client: bank,
-			bankId: "bank",
-			config: makeConfig(config),
-			session,
-			banksSet: new Set<string>(),
-		});
-		// Tool retains are not under test; keep their queue off the bank.
-		this.state.retainQueue.flush = async () => {};
-		this.state.attachSessionListeners();
-	}
-
-	userTurn(text: string): void {
-		this.sessionManager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
-		this.reply(`reply to ${text}`);
-	}
-
-	/** A turn a notification card starts: a custom message, no user message, then the reply. */
-	cardTurn(card: string): void {
-		this.sessionManager.appendCustomMessageEntry("notification-card", card, true);
-		this.reply(`reply to ${card}`);
-	}
-
-	reply(text: string): void {
-		this.sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "test",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
-	}
-
-	/**
-	 * The run's `agent_end`, and the retain it starts run to completion: the state's own
-	 * agent-end retain where it has one, so a retain that awaits the session's flush has ended.
-	 */
-	async endTurn(): Promise<void> {
-		tick();
-		const state: AgentEndRetain = this.state;
-		if (state.maybeRetainOnAgentEnd) {
-			await state.maybeRetainOnAgentEnd();
-			return;
-		}
-		this.#emitEnd();
-		await settle();
-	}
-
-	/** The run's `agent_end` alone: the retain it starts goes on while the caller does not wait. */
-	emitEnd(): void {
-		tick();
-		this.#emitEnd();
-	}
-
-	/** Waits for the retain in flight and the one queued behind it. */
-	async retainsSettled(): Promise<void> {
-		tick();
-		const state: AgentEndRetain = this.state;
-		if (state.maybeRetainOnAgentEnd) await state.maybeRetainOnAgentEnd();
-		else await settle();
-	}
-
-	/** `/memory enqueue`. */
-	enqueue(): Promise<void> {
-		tick();
-		return this.state.forceRetainCurrentSession();
-	}
-
-	/** What the session does on `/clear`: a new provider session id, reset counters, a reset boundary. */
-	clear(providerSessionId: string): void {
-		this.state.setSessionId(providerSessionId);
-		this.state.resetConversationTracking();
-		this.sessionManager.appendResetBoundary();
-	}
-
-	/** Ends the process: the session file is written and closed. */
-	async exit(): Promise<void> {
-		this.state.dispose();
-		await this.sessionManager.flush();
-		await this.sessionManager.close();
-	}
-
-	/** Ends the process as SIGTERM does while a retain is held: the held call is never answered. */
-	async stop(): Promise<void> {
-		this.state.dispose();
-		await this.sessionManager.close();
-	}
-
-	#emitEnd(): void {
-		for (const listener of this.#listeners) listener({ type: "agent_end", messages: [] });
-	}
-}
-
-/**
- * Listeners start retains without exposing a promise; each `Bun.sleep(0)` drains every
- * microtask the fake bank chains, and five bound the wait.
- */
-async function settle(): Promise<void> {
-	for (let i = 0; i < 5; i++) await Bun.sleep(0);
-}
-
-/** How long a row waits for a held call: a tree without the change may never make it. */
-const ARRIVAL_BOUND_MS = 2_000;
-
-/**
- * Waits for `call` to arrive, bounded, so that a call that never comes fails the row on an
- * assertion. The bound is real time: the call comes from the state's own async work, which no
- * fake clock drives, and the row ends as soon as the call arrives.
- */
-async function arrival(call: HeldCall, what: string): Promise<void> {
-	const arrived = await Promise.race([call.received.then(() => true), Bun.sleep(ARRIVAL_BOUND_MS).then(() => false)]);
-	expect(arrived ? what : `${what} never arrived`).toBe(what);
-}
-
-/** The request `call` held; the row waited for its {@link arrival} first. */
-function heldRequest(call: HeldCall): BankRequest {
-	if (!call.request) throw new Error("the held retain never arrived");
-	return call.request;
-}
-
-const dirs: TempDir[] = [];
-afterEach(async () => {
-	vi.restoreAllMocks();
-	for (const dir of dirs.splice(0)) await dir.remove();
-});
-
-function tempDir(): TempDir {
-	const dir = TempDir.createSync("@hindsight-retain-position-");
-	dirs.push(dir);
-	return dir;
-}
-
-function newSession(dir: TempDir): SessionManager {
-	return SessionManager.create(dir.path(), dir.join("sessions"));
-}
-
-async function reopen(dir: TempDir, sessionFile: string): Promise<SessionManager> {
-	return SessionManager.open(sessionFile, dir.join("sessions"));
-}
-
-function sessionFileOf(sessionManager: SessionManager): string {
-	const file = sessionManager.getSessionFile();
-	if (!file) throw new Error("session was not persisted");
-	return file;
-}
-
-/** The messages of the user turn `question <n>`: the question and its reply. */
-function turn(n: string): string[] {
-	return [`question ${n}`, `reply to question ${n}`];
-}
-
-/** Each of `messages` is in exactly one of the bank's documents, and the bank holds no other message. */
-function expectEachOnce(bank: FakeBank, messages: string[]): void {
-	expect(bank.documentTexts().flat().sort()).toEqual([...messages].sort());
-}
-
-/** UTF-16 code units of `text`, the form in which a pending record keeps an id or a scope. */
-function codesOf(text: string): number[] {
-	const codes: number[] = [];
-	for (let index = 0; index < text.length; index++) codes.push(text.charCodeAt(index));
-	return codes;
-}
-
-/** A pending record's `data`, as the session file holds it. */
-interface PendingRecord {
-	version: number;
-	scopeCodes: number[];
-	firstEntryCodes: number[];
-	lastEntryCodes: number[];
-	transcript: string;
-	documentTime: number;
-	sourceTime: number;
-	sessionIdCodes: number[];
-}
-
-function isCodes(value: unknown): value is number[] {
-	return Array.isArray(value) && value.every(code => typeof code === "number");
-}
-
-function isPendingRecord(data: unknown): data is PendingRecord {
-	return (
-		typeof data === "object" &&
-		data !== null &&
-		"version" in data &&
-		typeof data.version === "number" &&
-		"scopeCodes" in data &&
-		isCodes(data.scopeCodes) &&
-		"firstEntryCodes" in data &&
-		isCodes(data.firstEntryCodes) &&
-		"lastEntryCodes" in data &&
-		isCodes(data.lastEntryCodes) &&
-		"transcript" in data &&
-		typeof data.transcript === "string" &&
-		"documentTime" in data &&
-		typeof data.documentTime === "number" &&
-		"sourceTime" in data &&
-		typeof data.sourceTime === "number" &&
-		"sessionIdCodes" in data &&
-		isCodes(data.sessionIdCodes)
-	);
-}
-
-/** The document id a pending record's numbers and code units give. */
-function documentIdOf(record: PendingRecord): string {
-	return `${String.fromCharCode(...record.sessionIdCodes)}-r-${record.documentTime}`;
-}
-
-/** The `data` of `entry` when it is a custom entry of `customType`; undefined otherwise. */
-function customData(entry: unknown, customType: string): unknown {
-	if (typeof entry !== "object" || entry === null) return undefined;
-	if (!("type" in entry) || entry.type !== "custom") return undefined;
-	if (!("customType" in entry) || entry.customType !== customType) return undefined;
-	return "data" in entry ? entry.data : undefined;
-}
-
-/** The pending records among `entries`, in file order. */
-function pendingRecords(entries: readonly unknown[]): PendingRecord[] {
-	return entries.flatMap(entry => {
-		const data = customData(entry, RETAIN_PENDING);
-		return isPendingRecord(data) ? [data] : [];
-	});
-}
-
-/** The `documentTime` of a marker's or a record's `data`, if it has one. */
-function documentTimeOf(data: unknown): number | undefined {
-	return typeof data === "object" && data !== null && "documentTime" in data && typeof data.documentTime === "number"
-		? data.documentTime
-		: undefined;
-}
-
-/** The number of markers the session holds. */
-function markersIn(sessionManager: SessionManager): number {
-	return sessionManager.getEntries().filter(entry => customData(entry, RETAIN_MARKER) !== undefined).length;
-}
-
-/** The scope string of the newest marker the state wrote. */
-function markerScope(sessionManager: SessionManager): string {
-	for (const entry of sessionManager.getEntries().reverse()) {
-		const data = customData(entry, RETAIN_MARKER);
-		if (typeof data === "object" && data !== null && "scope" in data && typeof data.scope === "string") {
-			return data.scope;
-		}
-	}
-	throw new Error("the session holds no marker");
-}
-
-/** The scope a state of {@link Process} with `config` retains to, built as the member's `#retainScope()` builds it. */
-function retainScope(config: Partial<HindsightConfig> = {}): string {
-	return JSON.stringify(["hindsight", makeConfig(config).hindsightApiUrl, "bank", []]);
-}
-
-/** The number that ends a document id (`<session>-r-<n>`, or `<session>-<n>` from a release without the change). */
-function documentNumber(documentId: string | undefined): number | undefined {
-	const match = documentId === undefined ? null : /-(\d+)$/.exec(documentId);
-	return match ? Number(match[1]) : undefined;
-}
-
-/** Whether `documentId` has the shape of a new window's id: `<session>-r-<number>`. */
-function isWindowId(sessionId: string, documentId: string | undefined): boolean {
-	const prefix = `${sessionId}-r-`;
-	return documentId !== undefined && documentId.startsWith(prefix) && /^\d+$/.test(documentId.slice(prefix.length));
-}
-
-/** Id of the message entry whose text is `text`. */
-function entryIdOf(sessionManager: SessionManager, text: string): string {
-	for (const entry of sessionManager.getEntries()) {
-		if (entry.type !== "message") continue;
-		const { message } = entry;
-		if (message.role === "user" && message.content === text) return entry.id;
-		if (message.role === "assistant" && message.content.some(block => block.type === "text" && block.text === text)) {
-			return entry.id;
-		}
-	}
-	throw new Error(`no message entry holds "${text}"`);
-}
-
-/** Changes the text of the reply `from` to `to` in place, under the same entry id, as a pass that rewrites entries does. */
-function rewriteReply(sessionManager: SessionManager, from: string, to: string): void {
-	for (const entry of sessionManager.getEntries()) {
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		for (const block of entry.message.content) {
-			if (block.type === "text" && block.text === from) block.text = to;
-		}
-	}
-}
-
-/** The text of `file`, or "" when nothing wrote it yet. */
-async function textOf(file: string): Promise<string> {
-	try {
-		return await Bun.file(file).text();
-	} catch (err) {
-		if (isEnoent(err)) return "";
-		throw err;
-	}
-}
-
-/** The entries of a session file's text: one JSON value on each line. */
-function jsonLines(text: string): unknown[] {
-	return text
-		.split("\n")
-		.filter(line => line.trim() !== "")
-		.map((line): unknown => JSON.parse(line));
-}
-
-/** `question`'s turn, its retain held as `mode` says, then a stop: the bank received the call and never answers. */
-async function holdAndStop(
-	omp: Process,
-	question: string,
-	mode: HoldMode = "store-and-hold",
-): Promise<{ request: BankRequest; file: string }> {
-	const held = omp.bank.next(mode);
-	omp.userTurn(question);
-	omp.emitEnd();
-	await arrival(held, `the retain of ${question}`);
-	const file = sessionFileOf(omp.sessionManager);
-	await omp.stop();
-	return { request: heldRequest(held), file };
-}
-
-/** Another session in `dir`, with one answered turn, written and closed. Its own bank keeps it out of the row's. */
-async function otherSession(dir: TempDir): Promise<string> {
-	const other = new Process(newSession(dir), new FakeBank());
-	other.userTurn("other question");
-	await other.endTurn();
-	const file = sessionFileOf(other.sessionManager);
-	await other.exit();
-	return file;
-}
-
-/** The next flush of `sessionManager` flushes, then switches it to `otherFile`: a session switch during that flush. */
-function switchDuringNextFlush(sessionManager: SessionManager, otherFile: string): void {
-	const flush = sessionManager.flush.bind(sessionManager);
-	vi.spyOn(sessionManager, "flush").mockImplementationOnce(async () => {
-		await flush();
-		await sessionManager.setSessionFile(otherFile);
-	});
-}
-
-/** A session switch to `file`: flush, switch, and the state takes the session's id and resets its counters. */
-async function switchTo(omp: Process, file: string): Promise<void> {
-	await omp.sessionManager.flush();
-	await omp.sessionManager.setSessionFile(file);
-	omp.state.setSessionId(omp.sessionManager.getSessionId());
-	omp.state.resetConversationTracking();
-}
-
-/** The requests made while `sessionManager` points at `otherFile`. */
-function requestsWhileOn(bank: FakeBank, sessionManager: SessionManager, otherFile: string): BankRequest[] {
-	const requests: BankRequest[] = [];
-	bank.onRequest = request => {
-		if (sessionManager.getSessionFile() === otherFile) requests.push(request);
-	};
-	return requests;
-}
+import {
+	type BankRequest,
+	arrival,
+	branchAt,
+	type CopyTurn,
+	cleanUp,
+	codesOf,
+	customData,
+	documentIdOf,
+	documentNumber,
+	documentTimeOf,
+	entriesAfter,
+	entryIdOf,
+	expectEachOnce,
+	FakeBank,
+	type HoldMode,
+	heldRequest,
+	holdAndStop,
+	isPendingRecord,
+	isWindowId,
+	jsonLines,
+	markerForms,
+	markerScope,
+	markersIn,
+	messageTexts,
+	messageTextsOf,
+	newestPending,
+	newSession,
+	onCopy,
+	otherSession,
+	type PendingRecord,
+	Process,
+	pendingEntryIds,
+	pendingRecords,
+	RETAIN_MARKER,
+	RETAIN_PENDING,
+	reopen,
+	requestsWhileOn,
+	retainScope,
+	retainViews,
+	rewriteReply,
+	type StoredEntry,
+	sessionFileOf,
+	settle,
+	startClock,
+	stopClock,
+	stopTicking,
+	switchDuringNextFlush,
+	switchTo,
+	T0,
+	tempDir,
+	textOf,
+	transcriptOf,
+	turn,
+} from "./hindsight-retain-harness";
+
+afterEach(cleanUp);
 
 /** How a way of going on ends: the bank, the messages it must hold, and those it may hold twice. */
 interface Lifecycle {
@@ -1211,7 +634,7 @@ interface ClockRun extends Lifecycle {
  * reopened at `T - 2000` (a clock that went back); q4.
  */
 async function clockRepeatsOrGoesBack(): Promise<ClockRun> {
-	clockTicks = false;
+	stopTicking();
 	const T = T0;
 	setSystemTime(new Date(T));
 	const dir = tempDir();
@@ -1348,130 +771,6 @@ async function clearDuringFlush(): Promise<ClearRun> {
 	};
 }
 
-/** A session entry as a row reads it back: its id and its type. */
-interface StoredEntry {
-	readonly id: string;
-	readonly type: string;
-}
-
-/** The entries after the entry `id`, in file order. */
-function entriesAfter(entries: readonly StoredEntry[], id: string): StoredEntry[] {
-	const index = entries.findIndex(entry => entry.id === id);
-	if (index === -1) throw new Error(`the session holds no entry ${id}`);
-	return entries.slice(index + 1);
-}
-
-/** The newest pending record among `entries`, with the id of its entry. */
-function newestPending(entries: readonly StoredEntry[]): { id: string; record: PendingRecord } | undefined {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		const data = customData(entry, RETAIN_PENDING);
-		if (isPendingRecord(data)) return { id: entry.id, record: data };
-	}
-	return undefined;
-}
-
-/** The scope a marker's `data` names, read as the client reads it: its code units where it has them, else its string. */
-function scopeOf(data: object): string | undefined {
-	if ("scopeCodes" in data && isCodes(data.scopeCodes)) return String.fromCharCode(...data.scopeCodes);
-	return "scope" in data && typeof data.scope === "string" ? data.scope : undefined;
-}
-
-/** The entry a marker's `data` names, read as the client reads it: its code units where it has them, else its string. */
-function namedEntryOf(data: object): string | undefined {
-	if ("lastEntryCodes" in data && isCodes(data.lastEntryCodes)) return String.fromCharCode(...data.lastEntryCodes);
-	return "lastEntryId" in data && typeof data.lastEntryId === "string" ? data.lastEntryId : undefined;
-}
-
-/** A marker by its scope and the entry it names, a pending record by its scope and its window's bounds, any other entry by its type. */
-type RetainView =
-	| { marker: string | undefined; names: string | undefined }
-	| { pending: string; first: string; last: string }
-	| { entry: string };
-
-/** What each of `entries` says about the retain position, its code units decoded. */
-function retainViews(entries: readonly StoredEntry[]): RetainView[] {
-	return entries.map((entry): RetainView => {
-		const marker = customData(entry, RETAIN_MARKER);
-		if (typeof marker === "object" && marker !== null)
-			return { marker: scopeOf(marker), names: namedEntryOf(marker) };
-		const record = customData(entry, RETAIN_PENDING);
-		if (isPendingRecord(record)) {
-			return {
-				pending: String.fromCharCode(...record.scopeCodes),
-				first: String.fromCharCode(...record.firstEntryCodes),
-				last: String.fromCharCode(...record.lastEntryCodes),
-			};
-		}
-		return { entry: entry.type };
-	});
-}
-
-/** How each marker among `entries` names its scope and its last entry, in both forms, as the file holds them. */
-function markerForms(
-	entries: readonly StoredEntry[],
-): Record<"scope" | "scopeCodes" | "lastEntryId" | "lastEntryCodes", unknown>[] {
-	return entries.flatMap(entry => {
-		const data = customData(entry, RETAIN_MARKER);
-		if (typeof data !== "object" || data === null) return [];
-		return [
-			{
-				scope: "scope" in data ? data.scope : undefined,
-				scopeCodes: "scopeCodes" in data ? data.scopeCodes : undefined,
-				lastEntryId: "lastEntryId" in data ? data.lastEntryId : undefined,
-				lastEntryCodes: "lastEntryCodes" in data ? data.lastEntryCodes : undefined,
-			},
-		];
-	});
-}
-
-/** `record` as a fork carries it: each field as the record has it, its window's bounds set to the entries `first` and `last`. */
-function carried(record: PendingRecord | undefined, first: string, last: string): Partial<PendingRecord> {
-	return { ...record, firstEntryCodes: codesOf(first), lastEntryCodes: codesOf(last) };
-}
-
-/** The entry named by the first marker in `after` that follows the newest pending record of `before`: the marker that completed it. */
-function completingMarker(before: readonly StoredEntry[], after: readonly StoredEntry[]): string | undefined {
-	const pending = newestPending(before);
-	if (!pending) return undefined;
-	for (const view of retainViews(entriesAfter(after, pending.id))) {
-		if ("marker" in view) return view.names;
-	}
-	return undefined;
-}
-
-/** `createBranchedSession(entryId)` on `omp`'s session manager, which makes the copy its current session, then `exit()`: the copy's file. */
-async function branchAt(omp: Process, entryId: string): Promise<string> {
-	const copyFile = omp.sessionManager.createBranchedSession(entryId);
-	if (!copyFile) throw new Error("the branch made no file");
-	await omp.exit();
-	return copyFile;
-}
-
-/** A process on a copy's file: what the copy held when it opened, what it sent, and what it held when it ended. */
-interface CopyTurn {
-	/** The copy's entries when the process opened its file, before its turn. */
-	copied: StoredEntry[];
-	/** The copy's entries when the process ended. */
-	copiedAtEnd: StoredEntry[];
-	/** The requests the process made, in order. */
-	fromCopy: BankRequest[];
-	/** The session id the process sends under. */
-	copySessionId: string;
-}
-
-/** A process on `copyFile`: `play`, the turn's end, then `exit()`. */
-async function onCopy(dir: TempDir, bank: FakeBank, copyFile: string, play: (omp: Process) => void): Promise<CopyTurn> {
-	const omp = new Process(await reopen(dir, copyFile), bank);
-	const copied = omp.sessionManager.getEntries();
-	const from = bank.requests.length;
-	play(omp);
-	await omp.endTurn();
-	const copiedAtEnd = omp.sessionManager.getEntries();
-	await omp.exit();
-	return { copied, copiedAtEnd, fromCopy: bank.requests.slice(from), copySessionId: omp.state.sessionId };
-}
-
 interface ForkAtRun extends Lifecycle, CopyTurn {
 	/** The entry the copy was made at. */
 	forkedAt: string;
@@ -1508,17 +807,16 @@ async function forkAfterLeafReset(): Promise<ForkAtRun> {
 interface ResendRun extends Lifecycle, CopyTurn {
 	/** q2's request, which the bank held when the parent stopped. */
 	held: BankRequest;
-	/** The newest pending record of the parent's file, where it holds one. */
-	parentRecord: PendingRecord | undefined;
-	/** The ids of the path the copy was made from. */
-	path: string[];
+	/** The requests of the process that resumed the parent's file after the copy's turn. */
+	parentResumed: BankRequest[];
 	questionTwo: string;
 	replyTwo: string;
 }
 
 /**
  * The parent stopped while the bank held q2's retain; a process reopens its file with no turn
- * and makes a copy at the entry `forkAt` picks; `exit()`; a process on the copy's file; qf.
+ * and makes a copy at the entry `forkAt` picks; `exit()`; a process on the copy's file; qf;
+ * then a process resumes the parent's file and ends a turn with no new message.
  */
 async function copyOfStoppedParent(
 	dir: TempDir,
@@ -1529,22 +827,29 @@ async function copyOfStoppedParent(
 	const parent = new Process(await reopen(dir, stopped.file), bank);
 	const sessionManager = parent.sessionManager;
 	const at = forkAt(sessionManager);
-	const parentRecord = newestPending(sessionManager.getEntries())?.record;
-	const path = sessionManager.getBranch(at).map(entry => entry.id);
 	const questionTwo = entryIdOf(sessionManager, "question two");
 	const replyTwo = entryIdOf(sessionManager, "reply to question two");
 	const copy = await onCopy(dir, bank, await branchAt(parent, at), omp => omp.userTurn("question in fork"));
+	const parentResumed = await resumeParent(dir, bank, stopped.file);
 	return {
 		bank,
 		held: stopped.request,
-		parentRecord,
-		path,
+		parentResumed,
 		questionTwo,
 		replyTwo,
 		...copy,
 		mustHold: [...turn("one"), ...turn("two"), ...turn("in fork")],
 		mayRepeat: [],
 	};
+}
+
+/** A process resumes the parent's `file` and ends a turn with no new message: the requests it made. */
+async function resumeParent(dir: TempDir, bank: FakeBank, file: string): Promise<BankRequest[]> {
+	const from = bank.requests.length;
+	const parent = new Process(await reopen(dir, file), bank);
+	await parent.endTurn();
+	await parent.exit();
+	return bank.requests.slice(from);
 }
 
 /** q1 answered; q2's retain held as `mode` says and stopped; a copy of the parent's file at the message `text`; qf. */
@@ -1661,8 +966,10 @@ async function forkBeforeFirstWindow(end: FirstWindowEnd): Promise<FirstWindowRu
 }
 
 interface ForkOfForkRun extends Lifecycle, CopyTurn {
-	/** The newest pending record of the parent's file, where it holds one. */
-	parentRecord: PendingRecord | undefined;
+	/** The request of the parent's retain, which the bank held when the parent stopped. */
+	held: BankRequest;
+	/** The requests of the process that resumed the parent's file after copy two's turn. */
+	parentResumed: BankRequest[];
 	/** Copy one's entries, as a process on its file opened them. */
 	copyOne: StoredEntry[];
 	replyOne: string;
@@ -1673,7 +980,8 @@ interface ForkOfForkRun extends Lifecycle, CopyTurn {
  * q1 and q2 with no turn end and no marker; the leaf moved back to r1; card one's turn; the
  * retain of [q2, r2, card one's reply] held (stored) and stopped; copy one at that retain's
  * pending record where the parent's file holds one, else at card one's reply; a process on
- * copy one's file, with no turn, makes copy two at r1; card two's turn on copy two.
+ * copy one's file, with no turn, makes copy two at r1; card two's turn on copy two; then a
+ * process resumes the parent's file and ends a turn with no new message.
  */
 async function forkOfForkBeforeResend(): Promise<ForkOfForkRun> {
 	const dir = tempDir();
@@ -1695,9 +1003,11 @@ async function forkOfForkBeforeResend(): Promise<ForkOfForkRun> {
 	const onCopyOne = new Process(await reopen(dir, await branchAt(parent, pending?.id ?? cardReply)), bank);
 	const copyOne = onCopyOne.sessionManager.getEntries();
 	const copyTwo = await onCopy(dir, bank, await branchAt(onCopyOne, replyOne), omp => omp.cardTurn("card two"));
+	const parentResumed = await resumeParent(dir, bank, file);
 	return {
 		bank,
-		parentRecord: pending?.record,
+		held: heldRequest(held),
+		parentResumed,
 		copyOne,
 		replyOne,
 		cardReply,
@@ -1706,6 +1016,7 @@ async function forkOfForkBeforeResend(): Promise<ForkOfForkRun> {
 		mayRepeat: [],
 	};
 }
+
 /**
  * q1 answered; `/memory enqueue` in flight while a card's turn is appended (the card message
  * hangs from enqueue's record); the leaf moved back to that record, a second `/memory enqueue`
@@ -1784,14 +1095,19 @@ async function copyAtPassedOverRecord(): Promise<Lifecycle> {
 	};
 }
 
-/** The copy's first request goes under the held request's id and session_id, its second sends qf under the copy's own id, and each message is in one document. */
-function expectResendThenFork(run: ResendRun): void {
-	const [resend, next] = run.fromCopy;
+/**
+ * The copy's only request sends qf under the copy's own id; the parent's resume first sends its
+ * held window again under its own document id and session_id, with the text it sent before the
+ * stop; each message is in one document.
+ */
+function expectForkThenParentResend(run: ResendRun): void {
+	expect(run.fromCopy.map(request => messageTexts(request.transcript))).toEqual([turn("in fork")]);
+	expect(run.fromCopy.at(0)?.documentId?.startsWith(`${run.copySessionId}-`)).toBe(true);
+	const resend = run.parentResumed.at(0);
 	expect(resend?.documentId).toBe(run.held.documentId);
 	expect(resend?.metadata?.session_id).toBe(run.held.metadata?.session_id);
-	expect(messageTexts(next?.transcript ?? "")).toEqual(turn("in fork"));
-	expect(next?.documentId?.startsWith(`${run.copySessionId}-`)).toBe(true);
-	expect(run.bank.documentTexts()).toEqual([turn("one"), turn("two"), turn("in fork")]);
+	expect(resend?.transcript).toBe(run.held.transcript);
+	expectEachOnce(run.bank, run.mustHold);
 }
 
 describe("Hindsight last-turn retain position", () => {
@@ -2152,6 +1468,32 @@ describe("Hindsight last-turn retain position", () => {
 		expect(scopes[0]).toBe(scopes[1]);
 	});
 
+	it("the marker's server drops its userinfo and every trailing slash, so the position counts when the URL gains a slash", async () => {
+		// Two URLs of one server that differ only by userinfo and by trailing slashes.
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank, { hindsightApiUrl: "http://localhost:8888" });
+		first.userTurn("question one");
+		await first.endTurn();
+		first.cardTurn("card one");
+		await first.endTurn();
+		const file = sessionFileOf(first.sessionManager);
+		await first.exit();
+		const second = new Process(await reopen(dir, file), bank, {
+			hindsightApiUrl: "http://user:pass@localhost:8888///",
+		});
+		await second.endTurn();
+		const forms = markerForms(second.sessionManager.getEntries());
+		await second.exit();
+
+		expect(bank.sent()).toEqual([turn("one"), ["reply to card one"]]);
+		const scope = retainScope({ hindsightApiUrl: "http://localhost:8888" });
+		expect(forms.map(form => [form.scope, form.scopeCodes])).toEqual([
+			[scope, codesOf(scope)],
+			[scope, codesOf(scope)],
+		]);
+	});
+
 	it("a marker of the earlier scope format (with a token hash) reads as none: today's window once, then the new marker", async () => {
 		const dir = tempDir();
 		const token = "hsk-first-account-token";
@@ -2250,6 +1592,125 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 		expect(new Set(ids).size).toBe(ids.length);
 	});
 
+	it("a stop after the bank stored a window of more than 500,000 characters sends it again whole, with the first send's text", async () => {
+		const long = "0123456789".repeat(60_000);
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank);
+		first.userTurn("question one");
+		await first.endTurn();
+		const held = bank.next("store-and-hold");
+		first.sessionManager.appendMessage({ role: "user", content: long, timestamp: Date.now() });
+		first.reply("reply to the long question");
+		first.emitEnd();
+		await arrival(held, "the retain of the long question");
+		const file = sessionFileOf(first.sessionManager);
+		await first.stop();
+		const resumedFrom = bank.requests.length;
+		const second = new Process(await reopen(dir, file), bank);
+		second.userTurn("question three");
+		await second.endTurn();
+		await second.exit();
+
+		const sent = heldRequest(held);
+		const resend = bank.requests.at(resumedFrom);
+		expect(sent.transcript.length).toBeGreaterThan(600_000);
+		expect(resend?.documentId).toBe(sent.documentId);
+		// Lengths first: a failure then prints two numbers, not two texts of 600,000 characters.
+		expect(resend?.transcript.length).toBe(sent.transcript.length);
+		expect(resend?.transcript === sent.transcript).toBe(true);
+		// The long text whole by name, any other text cut to 100 characters.
+		const documents = bank
+			.documentTexts()
+			.map(document => document.map(text => (text === long ? "the long question, whole" : text.slice(0, 100))));
+		expect(documents).toEqual([
+			turn("one"),
+			["the long question, whole", "reply to the long question"],
+			turn("three"),
+		]);
+	});
+
+	it.each([400, 413, 422])(
+		"a window the bank refuses with %d is logged and passed over, and the next turn reaches the bank",
+		async status => {
+			const dir = tempDir();
+			const bank = new FakeBank();
+			const first = new Process(newSession(dir), bank);
+			first.userTurn("question one");
+			await first.endTurn();
+			const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+			const refused = bank.next(`status:${status}`);
+			first.userTurn("question two");
+			await first.endTurn();
+			await arrival(refused, "the retain of question two");
+			const refusedFrom = bank.requests.length;
+			bank.refuseStatus = request => (request.transcript.includes("question two") ? status : undefined);
+			first.userTurn("question three");
+			await first.endTurn();
+			const file = sessionFileOf(first.sessionManager);
+			await first.exit();
+			const second = new Process(await reopen(dir, file), bank);
+			second.userTurn("question four");
+			await second.endTurn();
+			await second.exit();
+
+			expect(bank.documentTexts()).toEqual([turn("one"), turn("three"), turn("four")]);
+			expect(bank.requests.slice(refusedFrom).map(request => messageTexts(request.transcript))).toEqual([
+				turn("three"),
+				turn("four"),
+			]);
+			const documentId = heldRequest(refused).documentId;
+			const logged = warn.mock.calls.some(([, context]) => {
+				const values = typeof context === "object" && context !== null ? Object.values(context) : [];
+				return values.includes(documentId) && (values.includes(status) || values.includes(String(status)));
+			});
+			const named = "a warning names the status and the document id";
+			expect(logged ? named : `${named}; the warnings: ${Bun.inspect(warn.mock.calls)}`).toBe(named);
+		},
+	);
+
+	it("a window answered 500 is sent again by the next retain, under its document id", async () => {
+		const bank = new FakeBank();
+		const omp = new Process(newSession(tempDir()), bank);
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const failed = bank.next("status:500");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(failed, "the retain of question two");
+		const failedFrom = bank.requests.length;
+		omp.userTurn("question three");
+		await omp.endTurn();
+		await omp.exit();
+
+		const after = bank.requests.slice(failedFrom);
+		expect(after.at(0)?.documentId).toBe(heldRequest(failed).documentId);
+		expect(after.map(request => messageTexts(request.transcript))).toEqual([turn("two"), turn("three")]);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
+	});
+
+	it("with retainOverlapTurns 2, a resend leaves no document of overlap turns alone", async () => {
+		const overlap = { retainOverlapTurns: 2 };
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank, overlap);
+		first.userTurn("question one");
+		await first.endTurn();
+		const { request: held, file } = await holdAndStop(first, "question two");
+		const resumedFrom = bank.requests.length;
+		const second = new Process(await reopen(dir, file), bank, overlap);
+		await second.endTurn();
+		await second.exit();
+
+		const documents = bank.documentTexts();
+		const overlapAlone = documents.filter((document, index) =>
+			document.every(text => documents.slice(0, index).some(earlier => earlier.includes(text))),
+		);
+		expect(overlapAlone).toEqual([]);
+		expect(bank.requests.slice(resumedFrom).map(request => request.documentId)).toEqual([held.documentId]);
+		expect(documents).toEqual([turn("one"), [...turn("one"), ...turn("two")]]);
+	});
+
 	it("the pending record is in the session file before the bank receives the retain", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank);
@@ -2333,6 +1794,39 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 		expect(next?.documentId?.startsWith(`${run.forkSessionId}-`)).toBe(true);
 		expect(next?.metadata?.session_id).toBe(run.forkSessionId);
 		expect(messageTexts(next?.transcript ?? "")).toEqual(turn("in fork"));
+	});
+
+	it("a whole-file fork during a send's flush sends nothing in the new file, and each message stays in one document", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank);
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const parentFile = sessionFileOf(omp.sessionManager);
+		const flush = omp.sessionManager.flush.bind(omp.sessionManager);
+		vi.spyOn(omp.sessionManager, "flush").mockImplementationOnce(async () => {
+			await flush();
+			await omp.sessionManager.fork();
+		});
+		const from = bank.requests.length;
+		omp.userTurn("question two");
+		await omp.endTurn();
+		const duringFork = bank.requests.slice(from);
+		const forkFile = sessionFileOf(omp.sessionManager);
+		const forkMarkers = markersIn(omp.sessionManager);
+		// What the session does after a fork: the state takes the fork's id and resets its counters.
+		omp.state.setSessionId(omp.sessionManager.getSessionId());
+		omp.state.resetConversationTracking();
+		omp.userTurn("question three");
+		await omp.endTurn();
+		await omp.exit();
+		await resumeParent(dir, bank, parentFile);
+
+		expect(forkFile).not.toBe(parentFile);
+		expect(duringFork).toEqual([]);
+		// q1's marker, copied; none of q2's send.
+		expect(forkMarkers).toBe(1);
+		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
 	it("a pending record whose last entry the file no longer holds is passed over, and nothing after the marker is skipped", async () => {
@@ -2533,47 +2027,49 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 		expect(run.bank.documentTexts().filter(document => document.includes("question two"))).toEqual([turn("two")]);
 	});
 
-	it("a fork at a reply whose window's record lies off the copied path sends that window again under the parent's id", async () => {
+	it("a fork at a reply whose window's record lies off the copied path counts that window as done, and the parent's resume sends it", async () => {
 		const run = await forkInsideHeldWindow("reply to question two", "store-and-hold");
 
-		expect<unknown[]>(pendingRecords(entriesAfter(run.copied, run.replyTwo))).toEqual([
-			carried(run.parentRecord, run.questionTwo, run.replyTwo),
+		expect(pendingEntryIds(run.copied)).toEqual([]);
+		expect(retainViews(entriesAfter(run.copied, run.replyTwo))).toEqual([
+			{ marker: retainScope(), names: run.replyTwo },
 		]);
-		expectResendThenFork(run);
+		expectForkThenParentResend(run);
 	});
 
 	for (const [mode, ending] of HELD_WINDOW_CASES) {
-		it(`a fork at a message inside an unfinished window sends that window again under the parent's id${ending}`, async () => {
+		it(`a fork at a message inside an unfinished window holds none of its text, sends only its own turn, and the parent's resume sends the window${ending}`, async () => {
 			const run = await forkInsideHeldWindow("question two", mode);
 
-			expect<unknown[]>(pendingRecords(entriesAfter(run.copied, run.questionTwo))).toEqual([
-				carried(run.parentRecord, run.questionTwo, run.questionTwo),
+			// r2 is the parent's text that lies off the copy's path.
+			expect(await textOf(run.copyFile)).not.toContain("reply to question two");
+			expect(pendingEntryIds(run.copied)).toEqual([]);
+			expect(retainViews(entriesAfter(run.copied, run.questionTwo))).toEqual([
+				{ marker: retainScope(), names: run.questionTwo },
 			]);
-			expect(run.fromCopy.at(0)?.transcript).toBe(run.held.transcript);
-			expect(completingMarker(run.copied, run.copiedAtEnd)).toBe(run.questionTwo);
-			expectResendThenFork(run);
+			expectForkThenParentResend(run);
 		});
 	}
 
-	it("a copy that holds an unfinished window, whose older marker is off its path, sends that window again under the parent's id", async () => {
+	it("a copy that holds an unfinished window, whose older marker is off its path, counts the copied messages as done and sends only what follows", async () => {
 		const run = await copyWithMarkerOffPath();
 
-		expect(run.copied.map(entry => entry.id)).toEqual(run.path);
-		expectResendThenFork(run);
+		expect(pendingEntryIds(run.copied)).toEqual([]);
+		expect(retainViews(entriesAfter(run.copied, run.replyTwo))).toEqual([
+			{ marker: retainScope(), names: run.replyTwo },
+		]);
+		expectForkThenParentResend(run);
 	});
 
 	for (const [mode, ending] of HELD_WINDOW_CASES) {
-		it(`a copy that holds an unfinished record and not its window's last entry sends that window again under the parent's id${ending}`, async () => {
+		it(`a copy that holds an unfinished window's first messages but not its last entry counts them as done and sends only what follows${ending}`, async () => {
 			const run = await copyWithoutWindowEnd(mode);
 
-			// q1's own completed record lies on the copied path before q2; the row reads what follows q2.
-			expect<unknown[]>(pendingRecords(entriesAfter(run.copied, run.questionTwo))).toEqual([
-				run.parentRecord,
-				carried(run.parentRecord, run.questionTwo, run.questionTwo),
+			expect(pendingEntryIds(run.copied)).toEqual([]);
+			expect(retainViews(entriesAfter(run.copied, run.questionTwo))).toEqual([
+				{ marker: retainScope(), names: run.questionTwo },
 			]);
-			expect(run.fromCopy.at(0)?.transcript).toBe(run.held.transcript);
-			expect(completingMarker(run.copied, run.copiedAtEnd)).toBe(run.questionTwo);
-			expectResendThenFork(run);
+			expectForkThenParentResend(run);
 		});
 	}
 
@@ -2602,16 +2098,53 @@ describe("Hindsight retain stopped between its send and its marker", () => {
 	it("a fork of a fork made before the resend treats the messages before the pending window as done", async () => {
 		const run = await forkOfForkBeforeResend();
 
-		expect<unknown[]>(pendingRecords(run.copyOne)).toEqual([
-			run.parentRecord,
-			carried(run.parentRecord, run.cardReply, run.cardReply),
+		expect(pendingEntryIds(run.copyOne)).toEqual([]);
+		// Copy one holds the pending window's last message, card one's reply, and counts it as done.
+		expect(retainViews(entriesAfter(run.copyOne, run.cardReply))).toEqual([
+			{ marker: retainScope(), names: run.cardReply },
 		]);
 		expect(retainViews(entriesAfter(run.copied, run.replyOne))).toEqual([
 			{ marker: retainScope(), names: run.replyOne },
 		]);
 		expect(run.fromCopy.map(request => messageTexts(request.transcript))).toEqual([["reply to card two"]]);
 		expect(run.fromCopy.at(0)?.documentId?.startsWith(`${run.copySessionId}-`)).toBe(true);
+		const resend = run.parentResumed.at(0);
+		expect(resend?.documentId).toBe(run.held.documentId);
+		expect(resend?.transcript).toBe(run.held.transcript);
 	});
+
+	it("a fork at a message after a pending record keeps every copied message on the copy's branch, and a fork of that copy keeps them too", async () => {
+		const dir = tempDir();
+		const bank = new FakeBank();
+		const first = new Process(newSession(dir), bank);
+		first.userTurn("question one");
+		await first.endTurn();
+		const { file } = await holdAndStop(first, "question two");
+		// q3 hangs from q2's unfinished record, and q2's turn from q1's completed one.
+		const parent = new Process(await reopen(dir, file), bank);
+		parent.userTurn("question three");
+		const replyThree = entryIdOf(parent.sessionManager, "reply to question three");
+		const copyOne = await reopen(dir, await branchAt(parent, replyThree));
+		const copyOneEntries = copyOne.getEntries();
+		const copyOneBranch = copyOne.getBranch();
+		const copyTwoFile = copyOne.createBranchedSession(replyThree);
+		if (!copyTwoFile) throw new Error("the branch made no file");
+		const copyTwoBranch = copyOne.getBranch();
+		await copyOne.flush();
+		await copyOne.close();
+		const copyTwo = await reopen(dir, copyTwoFile);
+		const copyTwoEntries = copyTwo.getEntries();
+		const copyTwoBranchReopened = copyTwo.getBranch();
+		await copyTwo.close();
+
+		const messages = [...turn("one"), ...turn("two"), ...turn("three")];
+		expect(pendingEntryIds(copyOneEntries)).toEqual([]);
+		expect(pendingEntryIds(copyTwoEntries)).toEqual([]);
+		expect(messageTextsOf(copyOneBranch)).toEqual(messages);
+		expect(messageTextsOf(copyTwoBranch)).toEqual(messages);
+		expect(messageTextsOf(copyTwoBranchReopened)).toEqual(messages);
+	});
+
 	it("a fork that edits a message again after an enqueue at a moved leaf retains its new turns", async () => {
 		const run = await forkToEditAfterMovedEnqueue();
 
@@ -2797,24 +2330,27 @@ describe("Hindsight retain: every way a session goes on sends each message", () 
 		["a fork at a reply after its retain", () => forkAfterRetains("reply to question two")],
 		["a fork at a message inside a retained window", () => forkAfterRetains("question two")],
 		[
-			"a fork at a reply whose window's record is off the copied path",
+			"a fork at a reply whose window's record is off the copied path, then the parent's resume",
 			() => forkInsideHeldWindow("reply to question two", "store-and-hold"),
 		],
 		[
-			"a fork at a message inside an unfinished window, when the bank had stored it",
+			"a fork at a message inside an unfinished window, then the parent's resume, when the bank had stored it",
 			() => forkInsideHeldWindow("question two", "store-and-hold"),
 		],
 		[
-			"a fork at a message inside an unfinished window, when the bank had not stored it",
+			"a fork at a message inside an unfinished window, then the parent's resume, when the bank had not stored it",
 			() => forkInsideHeldWindow("question two", "drop-and-hold"),
 		],
-		["a copy that holds a pending record whose older marker is off its path", copyWithMarkerOffPath],
 		[
-			"a copy that holds a pending record and not its window's last entry, when the bank had stored it",
+			"a copy that holds an unfinished window whose older marker is off its path, then the parent's resume",
+			copyWithMarkerOffPath,
+		],
+		[
+			"a copy that holds an unfinished window's first messages but not its last entry, then the parent's resume, when the bank had stored it",
 			() => copyWithoutWindowEnd("store-and-hold"),
 		],
 		[
-			"a copy that holds a pending record and not its window's last entry, when the bank had not stored it",
+			"a copy that holds an unfinished window's first messages but not its last entry, then the parent's resume, when the bank had not stored it",
 			() => copyWithoutWindowEnd("drop-and-hold"),
 		],
 		[
@@ -2830,7 +2366,7 @@ describe("Hindsight retain: every way a session goes on sends each message", () 
 			() => forkBeforeFirstWindow("answered"),
 		],
 		["a fork whose copy holds no message at or before the parent's position", forkAfterLeafReset],
-		["a fork of a fork made before the resend", forkOfForkBeforeResend],
+		["a fork of a fork made before the resend, then the parent's resume", forkOfForkBeforeResend],
 		["a session switch", afterSwitch],
 		["/memory enqueue", afterEnqueue],
 		["retainOverlapTurns: 1", withOverlap],

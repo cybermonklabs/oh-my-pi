@@ -29,7 +29,7 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
-import { carryRetainPosition } from "../hindsight/retain-entry";
+import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
@@ -4138,6 +4138,7 @@ export class SessionManager {
 	/**
 	 * Create a new session file containing only the path from root to `leafId`.
 	 * The retain position of each Hindsight scope is carried after the path, as the labels are.
+	 * Pending Hindsight records stay with the parent, and their positions are carried.
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new artifact manager waits for it before allocating ids or resolving
 	 * `artifact://`, so kept references stay valid and new ids cannot collide.
@@ -4150,12 +4151,33 @@ export class SessionManager {
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
+		// Pending Hindsight records stay with the parent; carryRetainPosition writes
+		// their positions below. Re-parent kept entries past any dropped ancestor so
+		// the copied branch stays linked.
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
+		const reparented = new Map<string, string | null>();
 		for (const entry of branchPath) {
-			if (entry.type === "label") continue;
-			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
+			const parentId =
+				entry.parentId !== null && reparented.has(entry.parentId)
+					? (reparented.get(entry.parentId) ?? null)
+					: entry.parentId;
+			if (
+				entry.type === "label" ||
+				(entry.type === "custom" &&
+					(entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE ||
+						entry.customType === "hindsight_append_pending"))
+			) {
+				reparented.set(entry.id, parentId);
+				continue;
+			}
+			const needsClone = entry.activeLeafId !== undefined || parentId !== entry.parentId;
+			entriesToKeep.push(
+				needsClone
+					? { ...entry, parentId, ...(entry.activeLeafId !== undefined ? { activeLeafId: undefined } : {}) }
+					: entry,
+			);
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];

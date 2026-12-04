@@ -22,6 +22,8 @@ const DEFAULT_RETAIN_TIMEOUT_MS = 60_000;
 const MENTAL_MODEL_PAGE_SIZE = 1000;
 /** Cap on server-supplied error text copied into `HindsightError.message` (logged unconditionally). */
 const MAX_ERROR_DETAIL_CHARS = 2000;
+/** Statuses that refuse the request body itself; every other failure is retried. */
+export const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
 
 export type Budget = "low" | "mid" | "high" | string;
 export type TagsMatch = "any" | "all" | "any_strict" | "all_strict";
@@ -706,6 +708,21 @@ function pruneUndefined(obj: Record<string, unknown>): Record<string, unknown> {
 		if (v !== undefined) out[k] = v;
 	}
 	return out;
+}
+/**
+ * Canonical server URL for persisted session markers: drops credentials, query, fragment, and
+ * every trailing slash so no credential lands in a session file and trailing slashes do not
+ * split a session's retain scope.
+ */
+export function hindsightRecordedServer(config: HindsightConfig): string | null {
+	if (!config.hindsightApiUrl) return null;
+	const url = URL.parse(config.hindsightApiUrl);
+	if (!url) return null;
+	url.username = "";
+	url.password = "";
+	url.search = "";
+	url.hash = "";
+	return url.href.replace(/\/+$/, "");
 }
 
 export function createHindsightClient(config: HindsightConfig & { hindsightApiUrl: string }): HindsightApi {

@@ -27,6 +27,11 @@ import { extractMessageEntries } from "./transcript";
 export const HINDSIGHT_RETAIN_ENTRY_TYPE = "hindsight_retain";
 
 export const HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE = "hindsight_retain_pending";
+/**
+ * Maximum UTF-16 code units per stored transcript part: stays below session persistence's
+ * 500,000-character string cap even after a store mask lengthens masked values.
+ */
+const MAX_STORED_PART_CHARS = 200_000;
 
 export function toCodes(text: string): number[] {
 	const codes: number[] = [];
@@ -45,6 +50,28 @@ export function codesMatch(codes: readonly number[], text: string): boolean {
 	}
 	return true;
 }
+export function cutParts(text: string): string[] {
+	if (text.length <= MAX_STORED_PART_CHARS) return [text];
+	const parts: string[] = [];
+	let start = 0;
+	while (start < text.length) {
+		let end = Math.min(start + MAX_STORED_PART_CHARS, text.length);
+		if (end < text.length) {
+			const prev = text.charCodeAt(end - 1);
+			const next = text.charCodeAt(end);
+			if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+				end -= 1;
+			}
+		}
+		parts.push(text.slice(start, end));
+		start = end;
+	}
+	return parts;
+}
+
+export function joinParts(parts: readonly string[]): string {
+	return parts.join("");
+}
 
 function isCodes(value: unknown): value is number[] {
 	return Array.isArray(value) && value.every(code => Number.isInteger(code) && code >= 0 && code <= 0xffff);
@@ -52,6 +79,9 @@ function isCodes(value: unknown): value is number[] {
 
 function isFiniteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
+}
+function isStrings(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every(part => typeof part === "string");
 }
 
 interface HindsightRetainEntryData {
@@ -63,6 +93,7 @@ interface HindsightRetainEntryData {
 	scopeCodes?: number[];
 	lastEntryCodes?: number[];
 	documentTime?: number;
+	refused?: boolean;
 }
 
 function isHindsightRetainEntryData(data: unknown): data is HindsightRetainEntryData {
@@ -77,7 +108,8 @@ function isHindsightRetainEntryData(data: unknown): data is HindsightRetainEntry
 		typeof data.lastEntryId === "string" &&
 		(!("scopeCodes" in data) || isCodes(data.scopeCodes)) &&
 		(!("lastEntryCodes" in data) || isCodes(data.lastEntryCodes)) &&
-		(!("documentTime" in data) || isFiniteNumber(data.documentTime))
+		(!("documentTime" in data) || isFiniteNumber(data.documentTime)) &&
+		(!("refused" in data) || typeof data.refused === "boolean")
 	);
 }
 
@@ -122,6 +154,7 @@ export function persistRetainedThrough(
 	scope: string,
 	lastEntryId: string,
 	documentTime?: number,
+	options?: { refused?: boolean },
 ): void {
 	const data: HindsightRetainEntryData = {
 		version: 1,
@@ -131,6 +164,7 @@ export function persistRetainedThrough(
 		lastEntryCodes: toCodes(lastEntryId),
 	};
 	if (documentTime !== undefined) data.documentTime = documentTime;
+	if (options?.refused) data.refused = true;
 	sessionManager.appendCustomEntry(HINDSIGHT_RETAIN_ENTRY_TYPE, data);
 }
 
@@ -139,7 +173,7 @@ export interface HindsightRetainPendingEntryData {
 	scopeCodes: number[];
 	firstEntryCodes: number[];
 	lastEntryCodes: number[];
-	transcript: string;
+	transcriptParts: string[];
 	documentTime: number;
 	sourceTime: number;
 	sessionIdCodes: number[];
@@ -157,8 +191,8 @@ function isHindsightRetainPendingEntryData(data: unknown): data is HindsightReta
 		isCodes(data.firstEntryCodes) &&
 		"lastEntryCodes" in data &&
 		isCodes(data.lastEntryCodes) &&
-		"transcript" in data &&
-		typeof data.transcript === "string" &&
+		"transcriptParts" in data &&
+		isStrings(data.transcriptParts) &&
 		"documentTime" in data &&
 		isFiniteNumber(data.documentTime) &&
 		"sourceTime" in data &&
@@ -231,7 +265,7 @@ export function findUnfinishedRetain(entries: readonly SessionEntry[], scope: st
 	return {
 		documentId: `${sessionId}-r-${data.documentTime}`,
 		sessionId,
-		transcript: data.transcript,
+		transcript: joinParts(data.transcriptParts),
 		sourceTime: data.sourceTime,
 		documentTime: data.documentTime,
 		lastIndex: record.lastIndex,
@@ -283,19 +317,8 @@ export function carryRetainPosition(
 	const held = extractMessageEntries(sourceEntries).filter(record => copyIds.has(record.entryId));
 	for (const [scope, hasMarker] of scopes) {
 		const pending = unfinishedRecord(sourceEntries, scope);
-		const firstIndex = pending ? (sourceIndex.get(fromCodes(pending.data.firstEntryCodes)) ?? -1) : -1;
-		const doneThrough = Math.max(findRetainedThrough(sourceEntries, scope), firstIndex - 1);
-		if (pending && copyIds.has(sourceEntries[pending.index].id) && copyIds.has(sourceEntries[pending.lastIndex].id)) {
-			if (firstIndex === -1 || !copyIds.has(sourceEntries[firstIndex].id)) {
-				const windowStart = firstIndex === -1 ? doneThrough + 1 : firstIndex;
-				const oldest = held.find(record => record.index >= windowStart && record.index <= pending.lastIndex);
-				if (oldest) {
-					persistRetainPending(sessionManager, { ...pending.data, firstEntryCodes: toCodes(oldest.entryId) });
-				}
-			}
-			continue;
-		}
-		const done = held.findLast(record => record.index <= doneThrough);
+		const furthest = Math.max(findRetainedThrough(sourceEntries, scope), pending?.lastIndex ?? -1);
+		const done = held.findLast(record => record.index <= furthest);
 		if (done) {
 			const copyAt = findRetainedThrough(copyEntries, scope);
 			const copyPosition = copyAt === -1 ? -1 : (sourceIndex.get(copyEntries[copyAt].id) ?? -1);
@@ -303,14 +326,6 @@ export function carryRetainPosition(
 		} else if (hasMarker || pending) {
 			persistRetainedThrough(sessionManager, scope, "");
 		}
-		if (!pending) continue;
-		const window = held.filter(record => record.index > doneThrough && record.index <= pending.lastIndex);
-		if (window.length === 0) continue;
-		persistRetainPending(sessionManager, {
-			...pending.data,
-			firstEntryCodes: toCodes(window[0].entryId),
-			lastEntryCodes: toCodes(window[window.length - 1].entryId),
-		});
 	}
 }
 
@@ -357,6 +372,7 @@ export function nextRetainWindow(
 	} else {
 		let firstNew = records.findIndex(record => record.index > retained.index);
 		if (firstNew === -1) firstNew = records.length;
+		if (!options.forced && firstNew >= records.length) return undefined;
 		start = startOfLastUserTurns(records, options.overlapTurns, firstNew);
 		if (options.forced) start = Math.min(start, lastTurnsStart);
 	}
