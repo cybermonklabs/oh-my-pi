@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:
 import * as path from "node:path";
 import { Agent, type AgentOptions } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -41,6 +41,9 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+/** Waits for `pending` under a deadline, so a stuck path fails the row with what it waited for instead of hanging. */
+const wait = <T>(pending: Promise<T>, what: string) =>
+	withTimeout(pending, 10_000, new Error(`Timed out waiting for ${what}`));
 
 type StubEditor = {
 	setText: (text: string) => void;
@@ -451,8 +454,6 @@ describe("InputController optimistic skill row (#8895)", () => {
 	])(
 		"$title",
 		async ({ followUp }) => {
-			const wait = <T>(pending: Promise<T>, what: string) =>
-				withTimeout(pending, 10_000, new Error(`Timed out waiting for ${what}`));
 			const mock = createMockModel({ handler: { content: ["Done"] } });
 			const fixture = await wait(
 				createRealSession({
@@ -544,17 +545,11 @@ describe("InputController optimistic skill row (#8895)", () => {
 				editor.setDraft(draft, [image]);
 				editor.submit();
 
-				const claimed = await wait(setup.promise, "the editor skill to reach the final claim");
+				expect(await wait(setup.promise, "the editor skill to reach the final claim")).toBe(false);
 				expect(painted).toHaveBeenCalledTimes(1);
-				if (claimed) {
-					// Without a branch fence, let the old-transcript claim finish before the branch moves.
-					expect(await wait(dispatch, "the already-claimed skill to finish")).toBeUndefined();
-					await wait(session.waitForIdle(), "the old-transcript model requests to settle");
-				} else {
-					expect(mock.calls).toEqual([]);
-					expect(mode.optimisticSkillMessagePending).toBe(true);
-					expect(mode.chatContainer.render(120).join("\n")).toContain("test-skill");
-				}
+				expect(mock.calls).toEqual([]);
+				expect(mode.optimisticSkillMessagePending).toBe(true);
+				expect(mode.chatContainer.render(120).join("\n")).toContain("test-skill");
 				expect(manager.getSessionId()).toBe(oldId);
 				releaseDrain.resolve();
 				expect(await wait(branched, "the branch to install")).toMatchObject({ cancelled: false });
@@ -564,28 +559,14 @@ describe("InputController optimistic skill row (#8895)", () => {
 				expect(literalPrompt).not.toHaveBeenCalled();
 				expect(mode.optimisticSkillMessagePending).toBe(false);
 
-				if (claimed) {
-					const inputs = mock.calls.map(call =>
-						call.context.messages.findLast(message => message.role === "user"),
-					);
-					const texts = inputs.map(message =>
-						typeof message?.content === "string"
-							? message.content
-							: message?.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join(""),
-					);
-					expect(texts).toEqual([expect.stringContaining("Do the thing."), ...(followUp ? [followUpText] : [])]);
-					expect(texts[0]).toContain("arg1 arg2");
-					expect(inputs[0]?.content).toContainEqual(
-						expect.objectContaining({ type: "image", data: expect.any(String) }),
-					);
-					expect(handback).not.toHaveBeenCalled();
-				} else {
-					expect(mock.calls).toEqual([]);
-					expect(mode.chatContainer.render(120).join("\n")).not.toContain("test-skill");
-					expect(editor.getExpandedText()).toBe(draft);
-					expect(editor.pendingImages).toEqual([image]);
-					expect(session.getQueuedMessages().followUp).toEqual([]);
-					if (followUp) expect(handback).toHaveBeenCalledTimes(1);
+				expect(mock.calls).toEqual([]);
+				expect(mode.chatContainer.render(120).join("\n")).not.toContain("test-skill");
+				expect(editor.getExpandedText()).toBe(draft);
+				expect(editor.pendingImages).toEqual([image]);
+				expect(session.getQueuedMessages().followUp).toEqual([]);
+				if (followUp) {
+					expect(handback).toHaveBeenCalledTimes(1);
+					expect(handback.mock.calls[0]?.[0].followUps).toEqual([followUpText]);
 				}
 			} finally {
 				releaseDrain.resolve();
@@ -700,13 +681,14 @@ describe("compaction skill re-invocation", () => {
 		expect(renderedText.text).toContain("arg1 arg2");
 		expect(message.content[1]).toEqual(image);
 		expect(message.details).toMatchObject({ name: "test-skill", args: "arg1 arg2", lineCount: 1 });
-		// The flush also passes its own admission callbacks; the skill prompt is sent, not queue-only, and as a
-		// person typed it, from outside the session.
+		// The flush also passes its own admission and drop callbacks; the skill prompt is sent, not queue-only, and as
+		// a person typed it, from outside the session.
 		expect(options).toEqual({
 			streamingBehavior: "followUp",
 			queueChipText: "/skill:test-skill arg1 arg2",
 			onPromptQueued: expect.any(Function),
 			onPromptAdmitted: expect.any(Function),
+			onPromptDropped: expect.any(Function),
 			origin: "outside",
 		});
 		expect(prompt).not.toHaveBeenCalled();
@@ -742,12 +724,9 @@ describe("compaction skill re-invocation", () => {
 	});
 
 	it("keeps a compaction-queued skill and its image when a branch drops its enqueue", async () => {
-		const wait = <T>(pending: Promise<T>, what: string) =>
-			withTimeout(pending, 10_000, new Error(`Timed out waiting for ${what}`));
 		const fixture = await wait(createRealSession(), "the real session to start");
 		const normalizing = Promise.withResolvers<void>();
 		const releaseImage = Promise.withResolvers<void>();
-		const normalized = Promise.withResolvers<ImageContent[]>();
 		const pending: Promise<unknown>[] = [];
 		try {
 			const { session } = fixture;
@@ -762,9 +741,7 @@ describe("compaction skill re-invocation", () => {
 				.mockImplementationOnce(async (...args) => {
 					normalizing.resolve();
 					await wait(releaseImage.promise, "the skill image to be released for normalization");
-					const images = await wait(normalizeImages(...args), "the real image normalization to finish");
-					normalized.resolve(images ?? []);
-					return images;
+					return await wait(normalizeImages(...args), "the real image normalization to finish");
 				});
 			const text = "/skill:test-skill inspect this";
 			const image: ImageContent = {
@@ -799,23 +776,12 @@ describe("compaction skill re-invocation", () => {
 			for (const literalDispatch of [prompt, steer, followUp]) expect(literalDispatch).not.toHaveBeenCalled();
 			expect(normalization.mock.calls[0]?.[0]).toEqual([image]);
 			expect(ctx.compactionQueuedMessages).toEqual([]);
-			const queuedSkill = session.agent
-				.peekFollowUpQueue()
-				.find(message => message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE);
-			const queuedImages =
-				queuedSkill?.role === "custom" && Array.isArray(queuedSkill.content)
-					? queuedSkill.content.filter(part => part.type === "image")
-					: [];
-			const queuedText = session.getQueuedMessages().followUp[0] ?? "";
-			expect([queuedText, editor.getExpandedText()]).toContain(text);
-			if (queuedText === text) {
-				// A provider queue carries normalized images; the editor must get the original attachment.
-				const expectedImages = await wait(normalized.promise, "the normalized skill image to settle");
-				expect(expectedImages).toHaveLength(1);
-				expect(queuedImages).toEqual(expectedImages);
-			} else {
-				expect(editor.pendingImages).toEqual([image]);
-			}
+			// The fence dropped the stale enqueue: nothing is queued for the new transcript, and the editor holds the
+			// skill with its original attachment.
+			expect(session.agent.peekFollowUpQueue()).toEqual([]);
+			expect(session.getQueuedMessages().followUp).toEqual([]);
+			expect(editor.getExpandedText()).toBe(text);
+			expect(editor.pendingImages).toEqual([image]);
 		} finally {
 			releaseImage.resolve();
 			try {
@@ -832,8 +798,6 @@ describe("compaction skill re-invocation", () => {
 	}, 30_000);
 
 	it("does not roll back a compaction-queued skill already returned to the editor", async () => {
-		const wait = <T>(pending: Promise<T>, what: string) =>
-			withTimeout(pending, 10_000, new Error(`Timed out waiting for ${what}`));
 		const mock = createMockModel({ handler: { content: ["Done"] } });
 		const fixture = await wait(
 			createRealSession({
@@ -913,24 +877,16 @@ describe("compaction skill re-invocation", () => {
 			releaseImage.resolve();
 			await wait(flushed, "the compaction flush to roll back");
 
-			const delivered = await wait(queuedAtFailure.promise, "the later skill's load attempt");
+			// The branch dropped the first skill, so nothing was queued when the later skill failed to load.
+			expect(await wait(queuedAtFailure.promise, "the later skill's load attempt")).toEqual([]);
 			expect(showError).toHaveBeenCalledTimes(1);
 			expect(showError).toHaveBeenCalledWith(expect.stringContaining(`${failedName}.md`));
 			expect(mock.calls).toEqual([]);
 			expect(session.getQueuedMessages().followUp).toEqual([]);
-			if (delivered.length > 0) {
-				// Without the fence the first skill was only queued. Rollback puts it back in the batch.
-				expect(delivered).toEqual([text]);
-				expect(restore).not.toHaveBeenCalled();
-				expect(mode.editor.getExpandedText()).toBe("");
-				expect(mode.editor.pendingImages).toEqual([]);
-				expect(mode.compactionQueuedMessages).toEqual([first, later]);
-			} else {
-				expect(restore).toHaveBeenCalledTimes(1);
-				expect(mode.editor.getExpandedText()).toBe(text);
-				expect(mode.editor.pendingImages).toEqual([image]);
-				expect(mode.compactionQueuedMessages).toEqual([later]);
-			}
+			expect(restore).toHaveBeenCalledTimes(1);
+			expect(mode.editor.getExpandedText()).toBe(text);
+			expect(mode.editor.pendingImages).toEqual([image]);
+			expect(mode.compactionQueuedMessages).toEqual([later]);
 		} finally {
 			releaseImage.resolve();
 			try {
@@ -958,8 +914,6 @@ describe("compaction skill re-invocation", () => {
 	])(
 		"$title",
 		async ({ afterRollback }) => {
-			const wait = <T>(pending: Promise<T>, what: string) =>
-				withTimeout(pending, 10_000, new Error(`Timed out waiting for ${what}`));
 			const resendReachedModel = Promise.withResolvers<void>();
 			const finishResend = Promise.withResolvers<void>();
 			const mock = createMockModel({
@@ -1098,10 +1052,10 @@ describe("compaction skill re-invocation", () => {
 					expect(restore).not.toHaveBeenCalled();
 				} else {
 					expect(mock.calls).toEqual([]);
-					const queuedWithoutFence = enqueue.mock.calls.some(([message]) => message.role === "custom");
-					if (queuedWithoutFence || afterRollback === "draft") {
-						// An enqueue rolled back, or a handback refused by the editor, belongs back in the batch.
-						if (queuedWithoutFence) expect(restore).not.toHaveBeenCalled();
+					// The branch drops the late skill before it reaches the follow-up queue.
+					expect(enqueue.mock.calls.some(([message]) => message.role === "custom")).toBe(false);
+					if (afterRollback === "draft") {
+						// The editor holds a newer draft and refuses the handback, so the skill goes back in the batch.
 						expect(mode.editor.getExpandedText()).toBe(newerDraft);
 						expect(mode.editor.pendingImages).toEqual([]);
 						expect(mode.compactionQueuedMessages).toEqual([first, second]);
@@ -1132,6 +1086,584 @@ describe("compaction skill re-invocation", () => {
 		},
 		30_000,
 	);
+});
+
+describe("compaction-queued input a branch drops", () => {
+	const skillInput = "/skill:test-skill arg1 arg2";
+	const failedName = "queued-failure-skill";
+	const pngImage = (): ImageContent => ({ type: "image", data: PIXEL_PNG, mimeType: "image/png" });
+	let tempDir: TempDir;
+	let skillCommands: Map<string, Skill>;
+
+	beforeEach(async () => {
+		tempDir = TempDir.createSync("@pi-skill-branch-drop-");
+		const skill = await writeSkillFile(tempDir.path(), "test-skill", "Do the thing.");
+		skillCommands = new Map<string, Skill>([["skill:test-skill", skill]]);
+	});
+
+	afterEach(() => {
+		tempDir.removeSync();
+		vi.restoreAllMocks();
+	});
+
+	interface BranchRow {
+		mode: InteractiveMode;
+		session: AgentSession;
+		terminal: VirtualTerminal;
+		mock: MockModel;
+		/** Start the branch and wait until it stops before it replaces the transcript (its recorder drain). */
+		hold(): Promise<void>;
+		/** Let the held branch install its new transcript, and wait for it. */
+		install(): Promise<void>;
+		/** Work the row starts; it settles before the session is disposed. */
+		pending: Promise<unknown>[];
+		/** Holds the row takes; each is let go when the row ends, whatever its outcome. */
+		releases: (() => void)[];
+	}
+
+	/** Run `row` on a real TUI and session whose transcript a branch replaces, set up as the editor rows above. */
+	async function withBranch(row: (t: BranchRow) => Promise<void>): Promise<void> {
+		const mock = createMockModel({ handler: { content: ["Done"] } });
+		const fixture = await wait(
+			createRealSession({
+				agent: { convertToLlm, streamFn: mock.stream, getApiKey: () => "test-key" },
+				persisted: true,
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"spelling.autocomplete": "off",
+					"todo.enabled": false,
+				}),
+			}),
+			"the real session to start",
+		);
+		const { session } = fixture;
+		const releaseDrain = Promise.withResolvers<void>();
+		const pending: Promise<unknown>[] = [];
+		const releases: (() => void)[] = [() => releaseDrain.resolve()];
+		let mountedMode: InteractiveMode | undefined;
+		try {
+			const manager = session.sessionManager;
+			manager.appendMessage({ role: "user", content: "Retained", timestamp: 1 });
+			const abandoned = manager.appendMessage({ role: "user", content: "Abandoned", timestamp: 2 });
+			session.agent.replaceMessages(manager.buildSessionContext().messages);
+			await wait(manager.ensureOnDisk(), "the transcript to reach disk");
+			resetSettingsForTest();
+			await wait(Settings.init({ inMemory: true, cwd: fixture.tempDir.path() }), "the test settings to load");
+			const theme = await wait(getThemeByName("dark"), "the terminal theme to load");
+			if (!theme) throw new Error("Expected the dark terminal theme");
+			setThemeInstance(theme);
+			const terminal = new VirtualTerminal(120, 32);
+			const composer = new Composer({ terminal });
+			const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, composer);
+			mountedMode = mode;
+			vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
+			await wait(mode.init({ suppressWelcomeIntro: true }), "the TUI to wire up its editor");
+			for (const [name, skill] of skillCommands) mode.skillCommands.set(name, skill);
+			const oldId = manager.getSessionId();
+			let branched: Promise<unknown> | undefined;
+			const hold = async () => {
+				const draining = Promise.withResolvers<void>();
+				const drainRecorders = SessionAdvisors.prototype.drainAndDetachRecorders;
+				vi.spyOn(SessionAdvisors.prototype, "drainAndDetachRecorders").mockImplementationOnce(
+					async function (this: SessionAdvisors) {
+						draining.resolve();
+						await wait(releaseDrain.promise, "the branch recorder drain to be released");
+						await wait(drainRecorders.call(this), "the real recorder drain to finish");
+					},
+				);
+				branched = session.branch(abandoned).catch((error: unknown) => error);
+				pending.push(branched);
+				await wait(draining.promise, "the branch to stop before replacing the transcript");
+				expect(manager.getSessionId()).toBe(oldId);
+			};
+			const install = async () => {
+				if (!branched) throw new Error("Expected the row to hold a branch first");
+				releaseDrain.resolve();
+				expect(await wait(branched, "the branch to install")).toMatchObject({ cancelled: false });
+				expect(manager.getSessionId()).not.toBe(oldId);
+			};
+			await row({ mode, session, terminal, mock, hold, install, pending, releases });
+		} finally {
+			for (const release of releases) release();
+			try {
+				await wait(Promise.allSettled(pending), "the branch and compaction flush to settle");
+			} finally {
+				mountedMode?.stop();
+				try {
+					await wait(session.dispose(), "the real session to dispose");
+				} finally {
+					fixture.authStorage.close();
+					fixture.tempDir.removeSync();
+					resetSettingsForTest();
+				}
+			}
+		}
+	}
+
+	/** Queue a `/skill:` and its image as the editor does when they are submitted during a compaction. */
+	function queueSkill(mode: InteractiveMode, image: ImageContent): CompactionQueuedMessage {
+		mode.queueCompactionMessage(`${skillInput} [Image #1]`, "steer", [image]);
+		const queued = mode.compactionQueuedMessages.at(-1);
+		if (!queued) throw new Error("Expected the skill in the compaction queue");
+		return queued;
+	}
+
+	/** Put `text` over `images` in the editor, with `links` for their chips, as a draft typed there. */
+	function setDraft(mode: InteractiveMode, text: string, images: ImageContent[], links: (string | undefined)[]) {
+		const editor = mode.editor;
+		editor.clearDraft();
+		editor.pendingImages = [...images];
+		editor.pendingImageLinks = [...links];
+		editor.imageLinks = editor.pendingImageLinks;
+		editor.setCollapsedText(text);
+	}
+
+	/** The text the editor shows for `draft` and its images, read through the editor itself, which it leaves empty. */
+	function shownText(mode: InteractiveMode, draft: string, images: ImageContent[]): string {
+		setDraft(mode, draft, images, images.map(() => undefined));
+		const text = mode.editor.getExpandedText();
+		mode.editor.clearDraft();
+		return text;
+	}
+
+	/** The next custom prompt the session takes, once it took it (and its branch stamp), and what it answers. */
+	function nextCustomPrompt(session: AgentSession, reportDropTwice = false): Promise<{ sent: Promise<boolean> }> {
+		const taken = Promise.withResolvers<{ sent: Promise<boolean> }>();
+		const promptCustomMessage = session.promptCustomMessage.bind(session);
+		vi.spyOn(session, "promptCustomMessage").mockImplementationOnce((...args) => {
+			const dropped = args[1]?.onPromptDropped;
+			if (reportDropTwice && dropped) {
+				args[1] = {
+					...args[1],
+					onPromptDropped: () => {
+						dropped();
+						dropped();
+					},
+				};
+			}
+			const sent = promptCustomMessage(...args);
+			taken.resolve({ sent });
+			return sent;
+		});
+		return taken.promise;
+	}
+
+	/** Resolves once a model turn's claim begins; with `release`, the claim waits for it before it goes on. */
+	function watchClaim(release?: Promise<void>): Promise<void> {
+		const reached = Promise.withResolvers<void>();
+		const claim = TurnRecovery.prototype.promptAgentWithIdleRetry;
+		vi.spyOn(TurnRecovery.prototype, "promptAgentWithIdleRetry").mockImplementation(function (
+			this: TurnRecovery,
+			...args: Parameters<TurnRecovery["promptAgentWithIdleRetry"]>
+		) {
+			reached.resolve();
+			if (!release) return claim.apply(this, args);
+			return wait(release, "the first prompt's claim to be released").then(() => claim.apply(this, args));
+		});
+		return reached.promise;
+	}
+
+	/** Holds the first image normalization that has images until `release`; resolves once it began. */
+	function holdImages(release: Promise<void>): Promise<void> {
+		const reached = Promise.withResolvers<void>();
+		const normalize = imageLoading.normalizeModelContextImages;
+		let held = false;
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async (...args) => {
+			if (!held && args[0]?.length) {
+				held = true;
+				reached.resolve();
+				await wait(release, "the skill image's normalization to be released");
+			}
+			return normalize(...args);
+		});
+		return reached.promise;
+	}
+
+	/** A registered skill whose load fails: once `failLoad` settles when given, at once otherwise. */
+	function failingSkill(mode: InteractiveMode, session: AgentSession, failLoad?: Promise<void>) {
+		mode.skillCommands.set(`skill:${failedName}`, {
+			name: failedName,
+			description: "",
+			filePath: path.join(tempDir.path(), `${failedName}.md`),
+			baseDir: tempDir.path(),
+			source: "test",
+		});
+		const buildSkill = session.buildUserSkillPrompt.bind(session);
+		vi.spyOn(session, "buildUserSkillPrompt").mockImplementation(async (skill, input) => {
+			if (skill.name !== failedName) return buildSkill(skill, input);
+			if (failLoad) await wait(failLoad, "the later skill's load to fail");
+			throw new Error(`Cannot load ${failedName}`);
+		});
+		return { text: `/skill:${failedName}`, mode: "steer" } satisfies CompactionQueuedMessage;
+	}
+
+	it.each([
+		{
+			title: "returns the first skill of a flush that does not roll back, with its image, when a branch drops it",
+			reportDropTwice: false,
+		},
+		{ title: "returns that first skill once when the branch reports its drop twice", reportDropTwice: true },
+	])(
+		"$title",
+		async ({ reportDropTwice }) =>
+			withBranch(async ({ mode, session, mock, hold, install, pending }) => {
+				await hold();
+				const image = pngImage();
+				const skill = queueSkill(mode, image);
+				const handback = vi.spyOn(mode, "restoreDroppedPrompt");
+				const first = nextCustomPrompt(session, reportDropTwice);
+				pending.push(new UiHelpers(mode).flushCompactionQueue({ willRetry: false }));
+				const { sent } = await wait(first, "the first skill to reach the session before the branch moves");
+				await install();
+				expect(await wait(sent, "the branch to drop the first skill")).toBe(false);
+				await wait(Promise.all(pending), "the compaction flush to settle");
+				await wait(session.waitForIdle(), "the branch and skill events to settle");
+
+				expect(mock.calls).toEqual([]);
+				expect(mode.editor.getExpandedText()).toBe(skill.text);
+				expect(mode.editor.pendingImages).toEqual([image]);
+				expect(mode.compactionQueuedMessages).toEqual([]);
+				expect(handback).toHaveBeenCalledTimes(1);
+			}),
+		30_000,
+	);
+
+	it("returns a dropped compaction-queued skill ahead of a draft typed meanwhile, with both images", async () =>
+		withBranch(async ({ mode, session, mock, hold, install, pending }) => {
+			await hold();
+			const image = pngImage();
+			const draftImage = pngImage();
+			const draftText = "A newer draft I want to keep";
+			const draftLink = "file:///tmp/draft-image.png";
+			// The skill first, its image now the second one; then the draft, whose image keeps its number and link.
+			const expected = shownText(mode, `${skillInput} [Image #2]\n\n${draftText} [Image #1]`, [draftImage, image]);
+			queueSkill(mode, image);
+			setDraft(mode, `${draftText} [Image #1]`, [draftImage], [draftLink]);
+			const skill = nextCustomPrompt(session);
+			pending.push(new UiHelpers(mode).flushCompactionQueue({ willRetry: true }));
+			const { sent } = await wait(skill, "the skill to reach the session before the branch moves");
+			await install();
+			expect(await wait(sent, "the branch to drop the skill")).toBe(false);
+			await wait(Promise.all(pending), "the compaction flush to settle");
+			await wait(session.waitForIdle(), "the branch and skill events to settle");
+
+			expect(mock.calls).toEqual([]);
+			expect(mode.editor.getExpandedText()).toBe(expected);
+			expect(mode.editor.pendingImages).toHaveLength(2);
+			expect(mode.editor.pendingImages[0]).toBe(draftImage);
+			expect(mode.editor.pendingImages[1]).toBe(image);
+			expect(mode.editor.pendingImageLinks[0]).toBe(draftLink);
+			expect(mode.compactionQueuedMessages).toEqual([]);
+		}), 30_000);
+
+	it.each([
+		{
+			title: "returns a plain first prompt and a skill a branch drops from one compaction flush in batch order",
+			skillDroppedFirst: false,
+		},
+		{
+			title: "keeps that batch order when the branch drops the skill before the first prompt",
+			skillDroppedFirst: true,
+		},
+	])(
+		"$title",
+		async ({ skillDroppedFirst }) =>
+			withBranch(async ({ mode, session, mock, hold, install, pending, releases }) => {
+				await hold();
+				const image = pngImage();
+				const expected = shownText(mode, `Typed first\n\n${skillInput} [Image #1]`, [image]);
+				mode.queueCompactionMessage("Typed first", "steer");
+				queueSkill(mode, image);
+				const restore = mode.restoreDroppedPrompt.bind(mode);
+				const firstBack = Promise.withResolvers<void>();
+				const bothBack = Promise.withResolvers<void>();
+				const handedBack = new Set<string>();
+				vi.spyOn(mode, "restoreDroppedPrompt").mockImplementation(prompt => {
+					const taken = restore(prompt);
+					handedBack.add(prompt.text);
+					if (prompt.text === "Typed first") firstBack.resolve();
+					if (handedBack.size === 2) bothBack.resolve();
+					return taken;
+				});
+				// One of the two waits until the branch dropped the other.
+				const release = Promise.withResolvers<void>();
+				releases.push(() => release.resolve());
+				const held = skillDroppedFirst ? watchClaim(release.promise) : holdImages(release.promise);
+				const skill = nextCustomPrompt(session);
+				pending.push(new UiHelpers(mode).flushCompactionQueue({ willRetry: false }));
+				const { sent } = await wait(skill, "the skill to reach the session before the branch moves");
+				await wait(held, skillDroppedFirst ? "the first prompt's claim" : "the skill's image normalization");
+				await install();
+				if (skillDroppedFirst) {
+					expect(await wait(sent, "the branch to drop the skill")).toBe(false);
+					release.resolve();
+				} else {
+					await wait(firstBack.promise, "the session to hand the dropped first prompt back");
+					release.resolve();
+					expect(await wait(sent, "the branch to drop the skill")).toBe(false);
+				}
+				await wait(bothBack.promise, "both dropped entries to be handed back");
+				await wait(Promise.all(pending), "the compaction flush to settle");
+				await wait(session.waitForIdle(), "the branch and prompt events to settle");
+
+				expect(mock.calls).toEqual([]);
+				expect(mode.editor.getExpandedText()).toBe(expected);
+				expect(mode.editor.pendingImages).toEqual([image]);
+				expect(mode.compactionQueuedMessages).toEqual([]);
+			}),
+		30_000,
+	);
+
+	it("keeps one copy of a first skill that a rollback put back when a branch drops it later", async () =>
+		withBranch(async ({ mode, session, mock, hold, install, pending, releases }) => {
+			await hold();
+			const failLoad = Promise.withResolvers<void>();
+			releases.push(() => failLoad.resolve());
+			const later = failingSkill(mode, session, failLoad.promise);
+			const first = { text: "/skill:test-skill first", mode: "steer" } satisfies CompactionQueuedMessage;
+			mode.compactionQueuedMessages = [first, later];
+			const restore = vi.spyOn(mode, "restoreDroppedPrompt");
+			const showError = mode.showError.bind(mode);
+			const rolledBack = Promise.withResolvers<void>();
+			vi.spyOn(mode, "showError").mockImplementationOnce(message => {
+				showError(message);
+				rolledBack.resolve();
+			});
+			const claimed = watchClaim();
+			const firstSkill = nextCustomPrompt(session);
+			pending.push(new UiHelpers(mode).flushCompactionQueue({ willRetry: false }));
+			const { sent } = await wait(firstSkill, "the first skill to reach the session before the branch moves");
+			await wait(claimed, "the admitted first skill to wait at its claim");
+			failLoad.resolve();
+			await wait(rolledBack.promise, "the later skill's failure to roll the batch back");
+			// The session owns the admitted first skill: the rollback leaves it out of the batch.
+			expect(mode.compactionQueuedMessages).toEqual([later]);
+			await install();
+			expect(await wait(sent, "the branch to drop the first skill")).toBe(false);
+			await wait(Promise.all(pending), "the compaction flush to settle");
+			await wait(session.waitForIdle(), "the branch and skill events to settle");
+
+			expect(mock.calls).toEqual([]);
+			expect(mode.compactionQueuedMessages).toEqual([first, later]);
+			expect(mode.editor.getExpandedText()).toBe("");
+			expect(restore).not.toHaveBeenCalled();
+		}), 30_000);
+
+	it("adds no copy of a rolled-back first skill that Alt+Up took when a branch drops it later", async () =>
+		withBranch(async ({ mode, session, terminal, mock, hold, install, pending, releases }) => {
+			const image = pngImage();
+			const releaseImage = Promise.withResolvers<void>();
+			releases.push(() => releaseImage.resolve());
+			const normalizing = holdImages(releaseImage.promise);
+			const later = failingSkill(mode, session);
+			const first = queueSkill(mode, image);
+			mode.compactionQueuedMessages = [first, later];
+			const showError = mode.showError.bind(mode);
+			const rolledBack = Promise.withResolvers<void>();
+			vi.spyOn(mode, "showError").mockImplementationOnce(message => {
+				showError(message);
+				rolledBack.resolve();
+			});
+			const claimed = watchClaim();
+			const firstSkill = nextCustomPrompt(session);
+			pending.push(new UiHelpers(mode).flushCompactionQueue({ willRetry: false }));
+			const { sent } = await wait(firstSkill, "the first skill to reach the session");
+			await wait(normalizing, "the first skill to prepare its image before it is admitted");
+			await wait(rolledBack.promise, "the later skill's failure to roll the batch back");
+			// Not admitted yet: the rollback keeps the first skill in the batch.
+			expect(mode.compactionQueuedMessages).toEqual([first, later]);
+			await hold();
+			terminal.sendInput("\x1b[1;3A"); // Alt+Up
+			terminal.sendInput("\x1b[1;3A"); // Alt+Up
+			expect(mode.compactionQueuedMessages).toEqual([]);
+			const taken = mode.editor.getExpandedText();
+			expect(taken).toContain(skillInput);
+			expect(mode.editor.pendingImages).toEqual([image]);
+			releaseImage.resolve();
+			await wait(claimed, "the first skill to be admitted and wait at its claim");
+			await install();
+			expect(await wait(sent, "the branch to drop the first skill")).toBe(false);
+			await wait(Promise.all(pending), "the compaction flush to settle");
+			await wait(session.waitForIdle(), "the branch and skill events to settle");
+
+			expect(mock.calls).toEqual([]);
+			expect(mode.compactionQueuedMessages).toEqual([]);
+			expect(mode.editor.getExpandedText()).toBe(taken);
+			expect(mode.editor.pendingImages).toEqual([image]);
+		}), 30_000);
+
+	const EDITOR_PROMPT = "Typed and sent from the editor";
+	const DRAFT_TEXT = "A newer draft I want to keep";
+	const DRAFT_LINK = "file:///tmp/draft-image.png";
+
+	/** Send {@link EDITOR_PROMPT} from the editor as Enter does, with `image` after its text when given. */
+	function sendFromEditor(mode: InteractiveMode, pending: Promise<unknown>[], image?: ImageContent): void {
+		mode.editor.setDraft(image ? `${EDITOR_PROMPT} [Image #1]` : EDITOR_PROMPT, image ? [image] : []);
+		mode.editor.submit();
+		pending.push(mode.waitForSubmissionDispatches());
+	}
+
+	/** Type a draft with `image`, whose chip opens {@link DRAFT_LINK}, as the user does while a prompt is in flight. */
+	function typeDraft(mode: InteractiveMode, image: ImageContent): void {
+		setDraft(mode, `${DRAFT_TEXT} [Image #1]`, [image], [DRAFT_LINK]);
+	}
+
+	/** Holds the next turn setup at its first step until `release`; resolves once it is held there. */
+	function holdTurnSetup(release: Promise<void>): Promise<void> {
+		const reached = Promise.withResolvers<void>();
+		const restorePrimary = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
+		vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(async function (
+			this: TurnRecovery,
+		) {
+			reached.resolve();
+			await wait(release, "the turn setup to be released");
+			return restorePrimary.call(this);
+		});
+		return reached.promise;
+	}
+
+	it("returns an editor prompt a branch drops ahead of a draft typed meanwhile, with the draft's image", async () =>
+		withBranch(async ({ mode, session, mock, hold, install, pending }) => {
+			await hold();
+			const draftImage = pngImage();
+			// The prompt first, then the draft, whose image keeps its number and link.
+			const expected = shownText(mode, `${EDITOR_PROMPT}\n\n${DRAFT_TEXT} [Image #1]`, [draftImage]);
+			const claimed = watchClaim();
+			sendFromEditor(mode, pending);
+			await wait(claimed, "the editor prompt to wait at its claim while the branch is held");
+			typeDraft(mode, draftImage);
+			await install();
+			await wait(Promise.all(pending), "the editor submission to settle");
+			await wait(session.waitForIdle(), "the branch and prompt events to settle");
+
+			expect(mock.calls).toEqual([]);
+			expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [] });
+			expect(mode.editor.getExpandedText()).toBe(expected);
+			expect(mode.editor.pendingImages).toHaveLength(1);
+			expect(mode.editor.pendingImages[0]).toBe(draftImage);
+			expect(mode.editor.pendingImageLinks).toEqual([DRAFT_LINK]);
+		}), 30_000);
+
+	it.each([
+		{
+			title: "returns an editor skill and its image a branch drops ahead of a draft typed meanwhile",
+			followUp: false,
+		},
+		{
+			title: "returns an editor skill and its follow-up a branch drops ahead of a draft typed meanwhile, in order",
+			followUp: true,
+		},
+	])(
+		"$title",
+		async ({ followUp }) =>
+			withBranch(async ({ mode, session, mock, hold, install, pending }) => {
+				await hold();
+				const image = pngImage();
+				const draftImage = pngImage();
+				const followUpText = "Check the outcome next";
+				const skillText = `${skillInput} [Image #1]`;
+				// The skill and any follow-up first, the skill's image now the second one; then the draft, whose image
+				// keeps its number and link.
+				const returnedSkill = `${skillInput} [Image #2]`;
+				const returned = followUp ? formatQueueShorthand([returnedSkill, followUpText]) : returnedSkill;
+				const expected = shownText(mode, `${returned}\n\n${DRAFT_TEXT} [Image #1]`, [draftImage, image]);
+				const handback = vi.spyOn(mode, "restoreDroppedPrompt");
+				const claimed = watchClaim();
+				if (followUp) {
+					// The editor hands a skill with follow-ups to the interactive input loop, which runs it.
+					const input = wait(mode.getUserInput(), "the skill and its follow-up to reach the input loop");
+					pending.push(input.then(next => submitInteractiveInput(mode, session, next)));
+				}
+				mode.editor.setDraft(followUp ? formatQueueShorthand([skillText, followUpText]) : skillText, [image]);
+				mode.editor.submit();
+				pending.push(mode.waitForSubmissionDispatches());
+				await wait(claimed, "the editor skill to wait at its claim while the branch is held");
+				typeDraft(mode, draftImage);
+				await install();
+				await wait(Promise.all(pending), "the editor submission to settle");
+				await wait(session.waitForIdle(), "the branch and skill events to settle");
+
+				expect(mock.calls).toEqual([]);
+				expect(session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [] });
+				expect(handback).toHaveBeenCalledTimes(1);
+				expect(mode.editor.getExpandedText()).toBe(expected);
+				expect(mode.editor.pendingImages).toHaveLength(2);
+				expect(mode.editor.pendingImages[0]).toBe(draftImage);
+				expect(mode.editor.pendingImages[1]).toBe(image);
+				expect(mode.editor.pendingImageLinks[0]).toBe(DRAFT_LINK);
+			}),
+		30_000,
+	);
+
+	// No branch here: these drops never go ahead of a draft typed meanwhile, so the editor keeps that draft alone.
+	it.each([
+		{
+			title: "keeps only a draft typed meanwhile when an abort drops an editor prompt while its image is prepared",
+			holdPrompt: holdImages,
+			drop: (session: AgentSession) => session.abort({ reason: USER_INTERRUPT_LABEL }),
+		},
+		{
+			title: "keeps only a draft typed meanwhile when an abort drops an editor prompt in its turn setup",
+			holdPrompt: holdTurnSetup,
+			drop: (session: AgentSession) => session.abort({ reason: USER_INTERRUPT_LABEL }),
+		},
+		{
+			title: "keeps only a draft typed meanwhile when the cost cap refuses an editor prompt in its turn setup",
+			holdPrompt: holdImages,
+			drop: async (session: AgentSession) => {
+				vi.spyOn(session.costGate, "check").mockReturnValue({ spent: 2, cap: 1, message: "Cost cap reached" });
+			},
+		},
+	])(
+		"$title",
+		async ({ holdPrompt, drop }) =>
+			withBranch(async ({ mode, session, mock, pending, releases }) => {
+				const release = Promise.withResolvers<void>();
+				releases.push(() => release.resolve());
+				const held = holdPrompt(release.promise);
+				sendFromEditor(mode, pending, pngImage());
+				await wait(held, "the editor prompt to be held before it is dropped");
+				const draftImage = pngImage();
+				typeDraft(mode, draftImage);
+				const expected = mode.editor.getExpandedText();
+				await wait(drop(session), "the drop to be set up");
+				release.resolve();
+				await wait(Promise.all(pending), "the editor submission to settle");
+				await wait(session.waitForIdle(), "the prompt events to settle");
+
+				expect(mock.calls).toEqual([]);
+				expect(mode.editor.getExpandedText()).toBe(expected);
+				expect(mode.editor.pendingImages).toHaveLength(1);
+				expect(mode.editor.pendingImages[0]).toBe(draftImage);
+				expect(mode.editor.pendingImageLinks).toEqual([DRAFT_LINK]);
+			}),
+		30_000,
+	);
+
+	// What the editor then shows is up to its failed-submission path; this row pins only that the session hands the
+	// refused prompt back without the branch mark, so an editor holding a draft refuses it.
+	it("an editor prompt the API key preflight refuses carries no branch mark", async () =>
+		withBranch(async ({ mode, session, mock, pending, releases }) => {
+			const handback = vi.spyOn(mode, "restoreDroppedPrompt");
+			const release = Promise.withResolvers<void>();
+			releases.push(() => release.resolve());
+			const held = holdImages(release.promise);
+			sendFromEditor(mode, pending, pngImage());
+			await wait(held, "the editor prompt to prepare its image");
+			typeDraft(mode, pngImage());
+			vi.spyOn(session.modelRegistry, "getApiKey").mockResolvedValue(undefined);
+			release.resolve();
+			await wait(Promise.all(pending), "the editor submission to settle");
+			await wait(session.waitForIdle(), "the prompt events to settle");
+
+			expect(mock.calls).toEqual([]);
+			expect(handback).toHaveBeenCalledTimes(1);
+			const dropped = handback.mock.calls[0]?.[0];
+			expect(dropped?.text).toContain(EDITOR_PROMPT);
+			expect(dropped?.branchDropped).toBeUndefined();
+			expect(handback.mock.results[0]?.value).toBe(false);
+		}), 30_000);
 });
 
 interface SessionFixture {
