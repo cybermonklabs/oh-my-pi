@@ -727,19 +727,57 @@ function stripEmptyRepoRules(block: string): string {
 }
 
 /**
+ * Removes a `# Skills & Rules` heading left with no section directly under it after {@link sectionFrame} dropped a
+ * `<generic-rules>` block the compared prompt lacks, along with the blank lines that parted it from its neighbours.
+ */
+function stripEmptySkillsAndRules(block: string): string {
+	const lines = block.split("\n");
+	const runtime = lines.indexOf("⁂ Runtime");
+	if (runtime < 0) return block;
+	const heading = lines.indexOf("# Skills & Rules", runtime + 1);
+	if (heading < 0) return block;
+	let next = heading + 1;
+	while (next < lines.length && lines[next].trim().length === 0) next++;
+	if (next < lines.length && !lines[next].startsWith("# ")) return block;
+	let start = heading;
+	while (start > runtime + 1 && lines[start - 1].trim().length === 0) start--;
+	return [...lines.slice(0, start), ...lines.slice(next)].join("\n");
+}
+
+/**
+ * Collapses blank-line differences immediately before or after a `<generic-rules>` block that {@link sectionFrame}
+ * dropped: `prompt.format` removes runs of two or more blank lines, so adding or removing `<generic-rules>` can
+ * turn a single blank line between `<skills>` or `# Skills & Rules` and `<domain-rules>` or `# Internal URLs` into
+ * zero blank lines (or back). Normalising blank lines between the lines inside the `# Skills & Rules` … `# Internal URLs`
+ * span lets both frames compare equal without touching the rest of the block.
+ */
+function normalizeSkillsAndRulesSpacing(block: string): string {
+	const lines = block.split("\n");
+	const runtime = lines.indexOf("⁂ Runtime");
+	if (runtime < 0) return block;
+	const end = lines.indexOf("# Internal URLs", runtime + 1);
+	if (end < 0) return block;
+	const middle = lines.slice(runtime + 1, end).filter(line => line.trim().length > 0);
+	return [...lines.slice(0, runtime + 1), ...middle, ...lines.slice(end)].join("\n");
+}
+
+/**
  * `blocks`, a system prompt's, with each instruction section's text (`sections`, its {@link promptSections} with
- * spans) replaced in place by a mark that names the section, but for a context file `others` (the section keys of the
- * prompt it is compared with) lacks: that file is left out with the line breaks before it, which are all that part a
- * `<file>` element of `<repo-rules>` from its neighbours, and an emptied `<repo-rules>` block with its auto-loaded
- * line goes too, so the frame is the one the prompt without that file has.
+ * spans) replaced in place by a mark that names the section, but for a context file or `<generic-rules>` block
+ * `others` (the section keys of the prompt it is compared with) lacks: a dropped context file leaves out the line
+ * breaks before it and any emptied `<repo-rules>` wrapper with its auto-loaded line; a dropped `<generic-rules>`
+ * block leaves out its span, any emptied `# Skills & Rules` heading, and blank-line shifts inside the runtime
+ * skills/rules span, so the frame is the one the prompt without that section has.
  */
 function sectionFrame(
 	blocks: readonly string[],
 	sections: readonly PromptSectionSpan[],
 	others: ReadonlySet<string>,
+	normalizeGenericRules: boolean,
 ): string[] {
 	const frame = [...blocks];
-	const droppedBlocks = new Set<number>();
+	const droppedFileBlocks = new Set<number>();
+	const droppedGenericRulesBlocks = new Set<number>();
 	// Work backwards so that replacing a span does not move any span we have yet to replace.
 	for (let i = sections.length - 1; i >= 0; i--) {
 		const section = sections[i];
@@ -748,14 +786,25 @@ function sectionFrame(
 		const key = promptSectionKey(section);
 		if (section.kind === "file" && !others.has(key)) {
 			frame[blockIndex] = block.slice(0, start).trimEnd() + block.slice(end);
-			droppedBlocks.add(blockIndex);
+			droppedFileBlocks.add(blockIndex);
+			continue;
+		}
+		if (section.kind === "tag" && section.name === "<generic-rules>" && !others.has(key)) {
+			frame[blockIndex] = block.slice(0, start).trimEnd() + block.slice(end);
+			droppedGenericRulesBlocks.add(blockIndex);
 			continue;
 		}
 		const mark = `\u0000${key}\u0000`;
 		frame[blockIndex] = block.slice(0, start) + mark + block.slice(end);
 	}
-	for (const blockIndex of droppedBlocks) {
+	for (const blockIndex of droppedFileBlocks) {
 		frame[blockIndex] = stripEmptyRepoRules(frame[blockIndex]);
+	}
+	for (const blockIndex of droppedGenericRulesBlocks) {
+		frame[blockIndex] = stripEmptySkillsAndRules(frame[blockIndex]);
+	}
+	if (normalizeGenericRules && frame.length > 0) {
+		frame[0] = normalizeSkillsAndRulesSpacing(frame[0]);
 	}
 	return frame;
 }
@@ -766,19 +815,26 @@ function sectionFrame(
  * `<file>` element, so a build that adds or removes one under `<repo-rules>` (including the first or the last context
  * file, whose `<repo-rules>` wrapper and auto-loaded note carry no other state) differs in it alone, and its notice
  * gives it whole: a file a slow preparation step read after its deadline, which an earlier build went out without
- * (`buildSystemPrompt`'s fallback), is such a change. A build that adds or removes any other section, or changes
- * anything outside the sections, differs elsewhere: a section's text holds its own lines alone, so the change gives no
- * place, separator or surrounding text to apply it with. A first skill is such a build: it adds the `<skills>` section
- * with the template's `# Skills & Rules` heading, the line before the list and the `Read relevant skills first` bullet
- * around it, and it turns on the skills hint of `bash`'s description; a refresh that renders it commits as without the
- * section rule ({@link SessionTools.refreshBaseSystemPrompt}).
+ * (`buildSystemPrompt`'s fallback), is such a change. So is adding or removing the whole `<generic-rules>` block (the
+ * first `RULES.md` added or the last removed, whose `# Skills & Rules` heading carries no other state). A build
+ * that adds or removes any other section, or changes anything outside the sections, differs elsewhere: a section's
+ * text holds its own lines alone, so the change gives no place, separator or surrounding text to apply it with. A
+ * first skill is such a build: it adds the `<skills>` section with the template's `# Skills & Rules` heading, the line
+ * before the list and the `Read relevant skills first` bullet around it, and it turns on the skills hint of `bash`'s
+ * description; a refresh that renders it commits as without the section rule
+ * ({@link SessionTools.refreshBaseSystemPrompt}).
  */
 function differsInSectionsAlone(base: readonly string[], built: readonly string[]): boolean {
 	const baseSections = promptSections(base, { withSpans: true });
 	const builtSections = promptSections(built, { withSpans: true });
 	const baseKeys = new Set(baseSections.map(section => promptSectionKey(section)));
 	const builtKeys = new Set(builtSections.map(section => promptSectionKey(section)));
-	return sameItems(sectionFrame(base, baseSections, builtKeys), sectionFrame(built, builtSections, baseKeys));
+	const genericRulesKey = promptSectionKey({ kind: "tag", name: "<generic-rules>", ordinal: 1 });
+	const normalizeGenericRules = baseKeys.has(genericRulesKey) !== builtKeys.has(genericRulesKey);
+	return sameItems(
+		sectionFrame(base, baseSections, builtKeys, normalizeGenericRules),
+		sectionFrame(built, builtSections, baseKeys, normalizeGenericRules),
+	);
 }
 
 /** First contiguous occurrence of `run` in `blocks` at or after `from`; -1 when absent or `run` is empty. */
@@ -2189,6 +2245,7 @@ export class SessionTools {
 	 */
 	setTurnBasePrompt(): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#lastTurnSystemPromptOverride = undefined;
 		this.#turnPromptPrepared = true;
 		this.#host.agent.setSystemPrompt(this.#baseSystemPrompt);
 	}
@@ -2230,6 +2287,20 @@ export class SessionTools {
 	 */
 	baseOfSystemPrompt(prompt: string[]): string[] {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
+	}
+
+	/**
+	 * The system prompt a side request (`/btw`, handoff, remote compaction) sends so it reads the cached prefix of the
+	 * main loop's requests: the agent's current prompt, or, when an idle base rebuild replaced the last run's
+	 * `before_agent_start` override with a base that has the same bytes the override was built from, that override.
+	 */
+	sideRequestSystemPrompt(): string[] {
+		const current = this.#host.agent.state.systemPrompt;
+		const last = this.#lastTurnSystemPromptOverride;
+		if (last && current === this.#baseSystemPrompt && sameItems(last.base, current)) {
+			return last.prompt;
+		}
+		return current;
 	}
 
 	/** Drops the active per-turn override and ends the turn's preparation; later rebuilds fall back to the base prompt. */
@@ -4882,6 +4953,35 @@ export class SessionTools {
 			notices.push(instructionSectionNotice(digest, newest.details, "reverted", undefined));
 		}
 		return notices;
+	}
+
+	/**
+	 * The instruction-section notices a side request (`/btw`, handoff, remote compaction) lacks, given the messages in
+	 * its snapshot: the same live texts {@link #instructionSectionNotices} tells the main loop when the base keeps
+	 * other bytes in place of this process's own build. Empty on append-only models, which carry prompt changes on
+	 * their own path ({@link appendOnlyPrompt}).
+	 */
+	missingInstructionSectionNotices(messages: readonly AgentMessage[]): CustomMessage[] {
+		if (isAppendOnlyModel(this.#host.model())) return [];
+		const told: CustomMessage[] = [];
+		for (const message of messages) {
+			if (message.role === "custom" && message.customType === INSTRUCTION_SECTION_NOTICE_MESSAGE_TYPE) {
+				told.push(message);
+			}
+		}
+		return this.#instructionSectionNotices(told);
+	}
+
+	/**
+	 * Plain-text instruction-section notices a compaction request lacks, given the messages it summarizes: rendered
+	 * from {@link missingInstructionSectionNotices} for requests that carry extra instructions outside the message
+	 * prefix (Anthropic on-demand compaction, which must keep the summarized prefix byte-identical to what live
+	 * requests sent).
+	 */
+	missingInstructionSectionNoticeTexts(messages: readonly AgentMessage[]): string[] {
+		return this.missingInstructionSectionNotices(messages)
+			.map(notice => (typeof notice.content === "string" ? notice.content : ""))
+			.filter(text => text.length > 0);
 	}
 
 	/**

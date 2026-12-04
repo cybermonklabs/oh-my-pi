@@ -33,7 +33,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readDiscardedLaunch, TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	answer,
@@ -43,6 +43,7 @@ import {
 	gatewayModelsYml,
 	gatewaySessionOptions,
 	heldOpen,
+	INSTRUCTION_SECTION_NOTICE,
 	instructionSectionNotices,
 	type MessagesRequest,
 	mockGatewayFetch,
@@ -371,6 +372,82 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(notices[0]).toContain("Run the parser tests after each commit.");
 	}, 60_000);
 
+	// Adding the first rule file mid-session adds the whole `<generic-rules>` block (and its `# Skills & Rules`
+	// heading when no skills or domain rules are present): the next request must keep the sent system prompt and
+	// tell the new `<generic-rules>` block at its tail, and a compaction puts it into the system prompt.
+	it("O2: adding the first rule file mid-session keeps the sent system prompt and tells the new rules block", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-first-rule-file-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const rulesMd = dir.join("RULES.md");
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await Bun.write(rulesMd, "Always run the type check before finishing.\n");
+				await session.refreshSkills();
+				await session.prompt("next");
+				await session.compact();
+				await session.prompt("after the compaction");
+			},
+			{
+				settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
+			},
+		);
+
+		const [prompted, next] = requests;
+		const compacted = requests.at(-1);
+		if (!prompted || !next || !compacted) throw new Error("Expected the requests around the compaction");
+		expect(copiesIn(prompted.system, "<generic-rules>")).toBe(0);
+		expectContinues(prompted, next);
+		const notices = instructionSectionNotices(next);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("`<generic-rules>`");
+		expect(notices[0]).toContain("Always run the type check before finishing.");
+		expect(textOf(compacted.messages.at(-1))).toContain("after the compaction");
+		expect(copiesIn(compacted.system, "Always run the type check before finishing.")).toBe(1);
+		expect(instructionSectionNotices(compacted)).toEqual([]);
+	}, 60_000);
+
+	// Removing the last rule file mid-session removes the whole `<generic-rules>` block (and its `# Skills & Rules`
+	// heading): the next request must keep the sent system prompt and tell the model to disregard `<generic-rules>`,
+	// and a compaction removes the block from the system prompt.
+	it("O2: removing the last rule file mid-session keeps the sent system prompt and tells the block removed", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-remove-last-rule-file-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const rulesMd = dir.join("RULES.md");
+		await Bun.write(rulesMd, "Always run the type check before finishing.\n");
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await fs.promises.rm(rulesMd);
+				await session.refreshSkills();
+				await session.prompt("next");
+				await session.compact();
+				await session.prompt("after the compaction");
+			},
+			{
+				settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
+			},
+		);
+
+		const [prompted, next] = requests;
+		const compacted = requests.at(-1);
+		if (!prompted || !next || !compacted) throw new Error("Expected the requests around the compaction");
+		expect(copiesIn(prompted.system, "Always run the type check before finishing.")).toBe(1);
+		expectContinues(prompted, next);
+		const notices = instructionSectionNotices(next);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("`<generic-rules>`");
+		expect(notices[0]).toContain("no longer applies");
+		expect(textOf(compacted.messages.at(-1))).toContain("after the compaction");
+		expect(copiesIn(compacted.system, "Always run the type check before finishing.")).toBe(0);
+		expect(copiesIn(compacted.system, "<generic-rules>")).toBe(0);
+		expect(instructionSectionNotices(compacted)).toEqual([]);
+	}, 60_000);
+
 	/** A skill whose `SKILL.md` is written under `dir`, named after its directory. */
 	async function writeSkill(dir: string, name: string, description: string): Promise<Skill> {
 		const baseDir = `${dir}/${name}`;
@@ -415,6 +492,39 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("<skills>");
 		expect(notices[0]).toContain("- fixture-check: Checks the fixture.");
+	}, 60_000);
+
+	// With a skills list in the prompt, `<generic-rules>` sits between the list and `# Internal URLs`: the first rule
+	// file added mid-session, and then removed again, change that block alone, so each request keeps the one before it.
+	it("O2: adding and removing the rule file with a skills list in the prompt keeps the sent system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-rule-file-with-skills-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const rulesMd = dir.join("RULES.md");
+		const parser = await writeSkill(dir.join("skills"), "parser-review", "Reviews parser changes.");
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await Bun.write(rulesMd, "Always run the type check before finishing.\n");
+				await session.refreshSkills();
+				await session.prompt("next");
+				await fs.promises.rm(rulesMd);
+				await session.refreshSkills();
+				await session.prompt("last");
+			},
+			{ skills: [parser] },
+		);
+
+		expect(requests).toHaveLength(3);
+		const [prompted, next, last] = requests;
+		if (!prompted || !next || !last) throw new Error("Expected the three requests");
+		// Precondition: the prompt lists the skill and carries no rules block.
+		expect(textOf(prompted.system)).toContain("- parser-review: Reviews parser changes.");
+		expect(copiesIn(prompted.system, "<generic-rules>")).toBe(0);
+		expectContinues(prompted, next);
+		expect(instructionSectionNotices(next).join("\n")).toContain("Always run the type check before finishing.");
+		expectContinues(next, last);
 	}, 60_000);
 
 	// A slow file system holds the context file of an additional workspace root past the five-second deadline of the
@@ -472,6 +582,180 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(textOf(compacted.messages.at(-1))).toContain("after the compaction");
 		expect(copiesIn(compacted.system, "Format the shared code with prettier.")).toBe(1);
 		expect(instructionSectionNotices(compacted)).toEqual([]);
+	}, 60_000);
+
+	// A slow `PERSONALITY.md` read that finishes past the 5-second preparation deadline must not send the bundled
+	// preset fallback on the first request and switch to the file on the next rebuild: the first request already
+	// carries the user's `PERSONALITY.md` text, and the rebuild after it continues the prompt unchanged.
+	it("O11: a PERSONALITY.md read slower than the preparation deadline sends the file from the first request and keeps the prefix", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-late-personality-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		// Also point the global agentDir at `dir` so red-to-green against the base (`getAgentDir()`) hits the file.
+		setAgentDir(dir.path());
+		cleanups.push(() => __resetDirsFromEnvForTests());
+		const personalityPath = dir.join("PERSONALITY.md");
+		const customPersonality = "Follow ASD-STE100 plain engineering English on every reply.";
+		await Bun.write(personalityPath, `${customPersonality}\n`);
+		let delayedOnce = false;
+		const realBunFile = Bun.file.bind(Bun);
+		const slowFile = vi.spyOn(Bun, "file").mockImplementation(((...args: Parameters<typeof Bun.file>) => {
+			const file = realBunFile(...args);
+			if (typeof args[0] !== "string" || args[0] !== personalityPath || delayedOnce) return file;
+			delayedOnce = true;
+			const realText = file.text.bind(file);
+			return new Proxy(file, {
+				get(obj, prop) {
+					if (prop === "text") {
+						return async () => {
+							// Real wait: buildSystemPrompt races against a real 5000ms setTimeout deadline; fake timers
+							// cannot drive the real session startup I/O alongside it.
+							await Bun.sleep(5_200);
+							return realText();
+						};
+					}
+					const value: unknown = Reflect.get(obj, prop, obj);
+					return typeof value === "function" ? value.bind(obj) : value;
+				},
+			});
+		}) as typeof Bun.file);
+		cleanups.push(() => slowFile.mockRestore());
+		const { requests } = await runProcess(dir, undefined, async session => {
+			await session.prompt("task");
+			await session.refreshSkills();
+			await session.prompt("next");
+		});
+
+		expect(requests).toHaveLength(2);
+		const [prompted, next] = requests;
+		if (!prompted || !next) throw new Error("Expected both requests");
+		expect(copiesIn(prompted.system, customPersonality)).toBe(1);
+		expectContinues(prompted, next);
+	}, 60_000);
+
+	/**
+	 * A prompt run, a context file edited after it and a forced rebuild that keeps the sent system prompt, then `side`,
+	 * whose first request is a side request sent before any main request told the edit. That request sends the run's
+	 * system prompt, so it must tell the file's new text itself: it continues the run's request, carries one section
+	 * notice of the file, and still ends with its own prompt, `sidePrompt`. Returns every request.
+	 */
+	async function expectSideRequestTellsEditedFile(
+		side: (session: AgentSession) => Promise<unknown>,
+		sidePrompt: string,
+	): Promise<MessagesRequest[]> {
+		using dir = TempDir.createSync("@pi-prefix-causes-side-request-section-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const agentsMd = dir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await Bun.write(agentsMd, "Build with ninja.\n");
+				await session.refreshSkills();
+				await side(session);
+			},
+			{ contextFilesFromDisk: true, settings: { "compaction.keepRecentTokens": 1 } },
+		);
+
+		const [prompted, sideRequest] = requests;
+		if (!prompted || !sideRequest) throw new Error("Expected the run's request and the side request");
+		// Precondition: the rebuild kept the system prompt the run sent, which holds the file's old text.
+		expect(copiesIn(prompted.system, "Build with make.")).toBe(1);
+		expectContinues(prompted, sideRequest);
+		const notices = instructionSectionNotices(sideRequest);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(agentsMd);
+		expect(notices[0]).toContain("Build with ninja.");
+		// The notice comes before the side request's own prompt, which stays its last message.
+		const last = textOf(sideRequest.messages.at(-1));
+		expect(last).toContain(sidePrompt);
+		expect(last).not.toContain(INSTRUCTION_SECTION_NOTICE);
+		return requests;
+	}
+
+	// A `/btw` side turn sends the system prompt the agent holds with a snapshot of the conversation, outside the main
+	// loop, so no model call of the loop adds the section notice to it. The side turn must add it, or the model answers
+	// the question from the file's old text; the conversation is not changed, so the next main request tells the file
+	// once, as it does with no side turn before it.
+	it("O2: a /btw side turn right after a rebuild that kept an edited context file tells the file's new text", async () => {
+		const question = "Which build tool does this project use?";
+		const requests = await expectSideRequestTellsEditedFile(async session => {
+			await runBtwTurn(session, {
+				question,
+				conversationKey: "btw:section",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			});
+			await session.prompt("next");
+		}, question);
+
+		expect(requests).toHaveLength(3);
+		const [prompted, , next] = requests;
+		if (!next) throw new Error("Expected the main request after the side turn");
+		expectContinues(prompted, next);
+		expect(instructionSectionNotices(next)).toHaveLength(1);
+	}, 60_000);
+
+	// A handoff writes its document from the same snapshot and system prompt, so it must tell the file's new text too,
+	// or the document is written under the file's old text.
+	it("O2: a handoff right after a rebuild that kept an edited context file tells the file's new text", async () => {
+		const requests = await expectSideRequestTellsEditedFile(
+			session => session.handoff(),
+			"Write a handoff document for another instance of yourself.",
+		);
+
+		expect(requests).toHaveLength(2);
+	}, 60_000);
+
+	// An on-demand remote compaction right after an idle rebuild that kept an edited context file must read the live
+	// turn's cached prompt (extension block included) and carry the file's new text in its compaction instructions;
+	// the prompt after the compaction then sends the new file in the system prompt itself.
+	it("O2: a remote compaction right after a rebuild that kept an edited context file keeps the prefix and carries the file's new text", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-side-remote-compaction-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const agentsMd = dir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await Bun.write(agentsMd, "Build with ninja.\n");
+				await session.refreshSkills();
+				await session.compact(undefined, { suppressContinuation: true });
+				await session.prompt("after the compaction");
+			},
+			{
+				contextFilesFromDisk: true,
+				compat: { supportsServerCompaction: true, bedrockMessagesApi: true },
+				settings: {
+					"compaction.enabled": false,
+					"compaction.methodOrder": ["remote"],
+					"compaction.keepRecentTokens": 1,
+				},
+				reply: turn =>
+					turn === 2
+						? streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction")
+						: answer(turn, { cacheWriteTokens: 100 }),
+			},
+		);
+
+		expect(requests).toHaveLength(3);
+		const [prompted, compaction, after] = requests;
+		if (!prompted || !compaction || !after)
+			throw new Error("Expected the run, compaction and post-compaction requests");
+		expect(copiesIn(prompted.system, "Build with make.")).toBe(1);
+		expectContinues(prompted, compaction);
+		expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+		const instructions = compaction.compaction?.instructions ?? "";
+		expect(instructions).toContain(INSTRUCTION_SECTION_NOTICE);
+		expect(instructions).toContain(agentsMd);
+		expect(instructions).toContain("Build with ninja.");
+		// Once the compaction commits, the next main request sends the file's current text directly in the system prompt.
+		expect(copiesIn(after.system, "Build with ninja.")).toBe(1);
+		expect(copiesIn(after.system, "Build with make.")).toBe(0);
+		expect(instructionSectionNotices(after)).toEqual([]);
 	}, 60_000);
 
 	/**

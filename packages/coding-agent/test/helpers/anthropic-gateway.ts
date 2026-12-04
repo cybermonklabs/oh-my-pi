@@ -56,6 +56,8 @@ export interface MessagesRequest {
 	output_config?: { effort?: unknown };
 	/** The tool choice, which Anthropic keys the messages cache on too. */
 	tool_choice?: unknown;
+	/** On-demand compaction parameters, when the request asks for a summary block. */
+	compaction?: { type?: string; instructions?: string };
 }
 
 /** How many image blocks each of `request`'s messages sends. */
