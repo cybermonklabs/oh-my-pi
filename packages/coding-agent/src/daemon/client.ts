@@ -697,8 +697,7 @@ class DaemonConnection implements DaemonClient {
 	 * exits is waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
-		// On the monotonic clock: a step of the wall clock neither holds this wait past START_TIMEOUT_MS nor ends it early.
-		const deadline = performance.now() + START_TIMEOUT_MS;
+		const deadline = Date.now() + START_TIMEOUT_MS;
 		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
@@ -735,7 +734,7 @@ class DaemonConnection implements DaemonClient {
 					launchCheckedAt = undefined;
 				}
 			}
-			if (performance.now() >= deadline) throw unreachableError(lastError);
+			if (Date.now() >= deadline) throw unreachableError(lastError);
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}
