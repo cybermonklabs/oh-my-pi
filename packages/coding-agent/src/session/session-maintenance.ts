@@ -502,6 +502,7 @@ export interface SessionMaintenanceHost {
 	/** Codex-only request preference from the live session setting. */
 	preferWebsockets(model: Model): boolean | undefined;
 	model(): Model | undefined;
+	/** The thinking level the main loop's requests send, which a compaction request sends too. */
 	thinkingLevel(): ThinkingLevel | undefined;
 	isDisposed(): boolean;
 	/** Model fallback is disabled (a per-call `model` subagent) or held to one chain: no context promotion. */
