@@ -50,6 +50,8 @@ export interface RpcSkillCommandOptions {
 	prebuilt?: BuiltSkillPromptMessage;
 	/** Called once the session admits the prompt. */
 	onPromptAdmitted?: () => void;
+	/** Reject with `PromptDroppedError` on a drop other than an input withdrawal. */
+	throwOnDrop?: boolean;
 	/** Images sent after the skill prompt text. */
 	images?: ImageContent[];
 	/** Caller correlation id recorded as `tag` on the skill prompt message. */
@@ -96,6 +98,13 @@ export async function runRpcSkillCommand(
 			attribution: "user",
 			...(tag !== undefined && { tag }),
 		},
-		{ streamingBehavior, queueChipText: invocation.queueChipText, onPromptAdmitted, origin, inputAdmission },
+		{
+			streamingBehavior,
+			queueChipText: invocation.queueChipText,
+			onPromptAdmitted,
+			origin,
+			inputAdmission,
+			throwOnDrop: options.throwOnDrop,
+		},
 	);
 }

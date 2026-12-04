@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -9,8 +9,18 @@ import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
-import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	type CustomMessage,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	USER_INTERRUPT_LABEL,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { removeWithRetries, Snowflake, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { createDropTestSession, startLater, WAIT_MS } from "./helpers/rpc-prompt-drop";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 const skillPromptBuilder = {
 	buildUserSkillPrompt: buildSkillPromptMessage,
@@ -216,11 +226,11 @@ async function settleUntil(condition: () => boolean, timeoutMs = 5000): Promise<
 	if (!condition()) throw new Error("condition not met while settling");
 }
 
-/** Prompt-result plumbing for an idle session; frames land in `frames`. */
-function promptResultsFor(id: string, frames: object[] = []) {
+/** Prompt-result plumbing for an idle session that discards frames. */
+function promptResultsFor(id: string) {
 	const results = new RpcPromptResults(
 		{ isStreaming: false, hasAdmittedSubmission: false, queuedMessageCount: 0, hasPendingAsyncWork: () => false },
-		frame => frames.push(frame),
+		() => {},
 	);
 	return { ticket: results.begin(id), results };
 }
@@ -405,40 +415,93 @@ describe("dispatchRpcSkillPrompt", () => {
 		await removeWithRetries(dir);
 	});
 
-	test("emits a non-invoked completion frame when the dispatch bails before the turn starts", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nBody.\n");
-
-		const frames: object[] = [];
-		const result = await dispatchRpcSkillPrompt({
-			...promptResultsFor("cmd-5", frames),
-			session: {
-				...skillPromptBuilder,
-				skillsSettings: { enableSkillCommands: true },
-				skills: [
-					{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" },
-				],
-				// Simulates the abort-overtakes-preflight race: promptCustomMessage
-				// bails before agent.prompt() runs, so no agent_end is ever emitted.
-				async promptCustomMessage() {
-					return false;
+	test.each([
+		{ name: "reports aborted when a real skill prompt is dropped during turn setup", withImage: false },
+		{ name: "reports aborted when a real skill prompt is dropped during image preparation", withImage: true },
+	])(
+		"$name",
+		async ({ withImage }) => {
+			await using dir = await TempDir.create("@omp-rpc-skill-drop-");
+			const skillPath = path.join(dir.path(), "SKILL.md");
+			await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nBody.\n");
+			await using harness = createDropTestSession([
+				async () => {
+					await laterTurn.wait();
+					return { content: ["Later"] };
 				},
-			},
-			message: "/skill:reviewer go",
-			streamingBehavior: undefined,
-			onError: () => {},
-			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
-		});
+			]);
+			const { session, modelRegistry, mock: model } = harness;
+			const laterTurn = harness.hold();
+			const hold = harness.hold();
+			if (withImage) {
+				vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+					if (images?.length) await hold.wait();
+					return images;
+				});
+			} else {
+				const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+				vi.spyOn(modelRegistry, "getApiKey").mockImplementationOnce(async (...args) => {
+					await hold.wait();
+					return getApiKey(...args);
+				});
+			}
+			const frames: object[] = [];
+			const reported = Promise.withResolvers<void>();
+			const results = new RpcPromptResults(session, frame => {
+				frames.push(frame);
+				reported.resolve();
+			});
+			harness.onDispose(session.subscribe(event => results.observe(event)));
+			const response = dispatchRpcSkillPrompt({
+				ticket: results.begin("cmd"),
+				results,
+				session: {
+					...skillPromptBuilder,
+					skillsSettings: { enableSkillCommands: true },
+					skills: [
+						{
+							name: "reviewer",
+							description: "Review code",
+							filePath: skillPath,
+							baseDir: dir.path(),
+							source: "project",
+						},
+					],
+					promptCustomMessage: session.promptCustomMessage.bind(session),
+				},
+				message: "/skill:reviewer go",
+				streamingBehavior: undefined,
+				images: withImage ? [{ type: "image", data: "fake-png", mimeType: "image/png" }] : undefined,
+				onError: () => {},
+				extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
+			}).then(data => {
+				frames.push({ type: "response", id: "cmd", data });
+			});
+			await withTimeout(hold.reached, WAIT_MS, "Skill did not reach the hold");
+			if (withImage) {
+				expect(frames).toEqual([]);
+			} else {
+				await withTimeout(response, WAIT_MS, "Skill was not admitted before turn setup");
+			}
+			await withTimeout(session.abort({ reason: USER_INTERRUPT_LABEL }), WAIT_MS, "Abort did not finish");
+			const later = await startLater(session);
+			hold.release();
+			await withTimeout(response, WAIT_MS, "No skill command response after the drop");
+			laterTurn.release();
+			await withTimeout(later.done, WAIT_MS, "Q did not finish");
+			await withTimeout(reported.promise, WAIT_MS, "No skill prompt_result");
+			const flushed = Promise.withResolvers<void>();
+			setImmediate(flushed.resolve);
+			await withTimeout(flushed.promise, WAIT_MS, "Result did not flush");
 
-		expect(result).toEqual({ agentInvoked: true });
-		await settleUntil(() => frames.length === 1);
-		expect(frames).toEqual([
-			{ type: "prompt_result", id: "cmd-5", agentInvoked: false, status: "completed", sessionSettled: true },
-		]);
-
-		await removeWithRetries(dir);
-	});
+			expect(model.calls).toHaveLength(1);
+			expect(frames).toEqual([
+				{ type: "response", id: "cmd", data: { agentInvoked: true } },
+				expect.objectContaining({ type: "prompt_result", id: "cmd", agentInvoked: true, status: "aborted" }),
+			]);
+		},
+		45_000,
+	);
 
 	test("forwards attached images to promptCustomMessage", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));

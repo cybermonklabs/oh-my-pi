@@ -299,8 +299,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	const loaded = await loadSkillPrompt(invocation.skill, input.session);
 	if (input.isCurrent && !input.isCurrent()) return "cancelled";
 	const built = input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
-	// A failure before admission still resolves this wait (without rejecting this
-	// call) — reportPromptResult already routed it to onError and a failed prompt_result.
+	// A drop or failure before admission still resolves this wait: the watcher
+	// reports it separately as a prompt_result.
 	await watchAndReportPromptResult({
 		ticket: input.ticket,
 		startPrompt: onPromptAdmitted =>
@@ -311,6 +311,7 @@ export async function dispatchRpcSkillPrompt(input: {
 				images: input.images,
 				// An RPC client's command: input from outside the session.
 				origin: "outside",
+				throwOnDrop: true,
 			}),
 		results: input.results,
 		onError: input.onError,
@@ -2146,6 +2147,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
 						origin: "outside",
+						throwOnDrop: true,
 					}),
 				results: promptResults,
 				onError: onPromptError(command.id, command.type),
@@ -2192,10 +2194,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						return success(id, "prompt", { agentInvoked: false });
 					}
 					if (outcome === "builtin-agent") return success(id, "prompt", { agentInvoked: true });
-					if (outcome === "cancelled") {
-						promptResults.settle(ticket);
-						return success(id, "prompt");
-					}
+					if (outcome === "cancelled") promptResults.dropped(ticket);
 					return success(id, "prompt");
 				} catch (promptSetupError) {
 					promptResults.discard(ticket);
@@ -2255,7 +2254,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const ticket = promptResults.begin(id);
 				void dispatchOrderedUserInput(command, ticket).then(
 					outcome => {
-						if (outcome === "cancelled") promptResults.settle(ticket);
+						if (outcome === "cancelled") promptResults.dropped(ticket);
 						else if (outcome === "local") promptResults.completeLocal(ticket);
 					},
 					(cause: unknown) => {
