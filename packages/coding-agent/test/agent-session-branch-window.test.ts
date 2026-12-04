@@ -4981,6 +4981,8 @@ const CLAIM_POLICY_RETRIES = 3;
  */
 async function promotedMemorySession(
 	onLate: (event: BeforeAgentStartEvent, host: AgentSession) => BeforeAgentStartEventResult,
+	options: TestSessionOptions = {},
+	beforePrime?: (session: AgentSession) => Promise<void>,
 ) {
 	const { manager, abandoned } = await seededSessionFile();
 	const firstText = "A first turn whose memory recall the base prompt keeps";
@@ -5005,8 +5007,9 @@ async function promotedMemorySession(
 				event.prompt === LATE ? onLate(event, session) : { systemPrompt: [...event.systemPrompt, "EXT"] },
 			);
 		},
-		{ sessionManager: manager, agent: { convertToLlm }, ...model.options },
+		{ ...options, sessionManager: manager, agent: { convertToLlm }, ...model.options },
 	);
+	await beforePrime?.(session);
 	await reached(session.prompt(firstText), "the first turn to promote its memory recall");
 	await reached(session.waitForIdle(), "the first turn to settle");
 	const promotedBase = [...session.baseSystemPrompt];
@@ -5109,6 +5112,145 @@ describe("AgentSession: a policy staged before a branch's memory reset is prepar
 		expect(queuedAtPreparation).toEqual([0, 0]);
 		expect(model.texts().map(texts => texts.filter(text => text.includes(followUpText)).length)).toEqual([0, 0, 1]);
 		expect(lateRequest?.texts.filter(text => text.includes(planText))).toHaveLength(1);
+	}, 30_000);
+
+	it.each([
+		{
+			title: "branch: a prompt whose second preparation drops the catalog announces the tools and runs",
+			keepFirstCatalog: true,
+		},
+		{
+			title: "branch: a tool notice carried by both preparations goes out once",
+			keepFirstCatalog: false,
+		},
+	])("$title", async ({ keepFirstCatalog }) => {
+		const catalogDevice = "branch_lookup";
+		const lateDevice = "branch_fetch";
+		const directName = "branch_inspect";
+		const transports = ["read", "write"];
+		const tool = (name: string): AgentTool => ({
+			name,
+			label: name,
+			description: `${name} tool`,
+			parameters: type({}),
+			async execute() {
+				return { content: [] };
+			},
+		});
+		const tools = transports.map(tool);
+		const devices = [catalogDevice, lateDevice].map(name => ({ ...tool(name), loadMode: "discoverable" as const }));
+		const registry = new Map([...tools, ...devices, tool(directName)].map(tool => [tool.name, tool]));
+		const prepared: Array<{ hasMemory: boolean; followUps: number; planDelivered: boolean }> = [];
+		const { abandoned, window, model, session, promotedBase } = await promotedMemorySession(
+			(event, host) => {
+				const hasMemory = event.systemPrompt.includes(MEMORY_BLOCK);
+				prepared.push({
+					hasMemory,
+					followUps: host.agent.peekFollowUpQueue().length,
+					planDelivered: host.messages.some(
+						message => message.role === "custom" && message.customType === "plan-mode-reference",
+					),
+				});
+				if (!hasMemory) return { systemPrompt: ["Installed policy"] };
+				return { systemPrompt: keepFirstCatalog ? [...event.systemPrompt, "Staged policy"] : ["Staged policy"] };
+			},
+			{
+				model: {
+					...sonnet(),
+					thinking: { mode: "anthropic-adaptive", efforts: [Effort.High], prefixBinding: true },
+				},
+				tools,
+				config: {
+					builtInToolNames: transports,
+					toolRegistry: registry,
+					xdev: {
+						tools: registry,
+						mountedNames: new Set(),
+						builtInNames: new Set(transports),
+						isActive: name => transports.includes(name) || name === directName,
+					},
+					rebuildSystemPrompt: async (names, _tools, xdev) => {
+						const catalog = [...(xdev?.mountedNames ?? [])];
+						return {
+							systemPrompt: [`Tools: ${names.join(", ")}. Devices: ${catalog.join(", ")}.`],
+							xdevCatalogNames: catalog,
+						};
+					},
+				},
+			},
+			async host => {
+				const catalog = keepFirstCatalog ? [catalogDevice] : [];
+				await host.setActiveToolPresentation([...transports, ...catalog], catalog, true);
+			},
+		);
+		expect(promotedBase.some(block => block.includes(catalogDevice))).toBe(keepFirstCatalog);
+		// The bound base keeps its old catalog and roster when the live tools change.
+		const mounted = [catalogDevice, lateDevice];
+		await session.setActiveToolPresentation([...transports, ...mounted, directName], mounted);
+		expect(session.baseSystemPrompt).toEqual(promotedBase);
+		expect(session.getActiveToolNames()).toContain(directName);
+
+		const dropped: string[] = [];
+		session.setPromptDropped(prompt => dropped.push(prompt.text));
+		const onPromptDropped = vi.fn();
+		const atClaim = Promise.withResolvers<void>();
+		observeClaimPreparation(() => atClaim.resolve());
+		const branched = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to move and stop before its memory reset");
+		const planUrl = "local://approved-plan.md";
+		const planText = "Approved plan for the tool policy retry";
+		await writeLocalPlan(session.sessionManager, planUrl, planText);
+		session.setPlanReferencePath(planUrl);
+		const followUpText = "Follow up after the new tool policy claims";
+		const late = rejection(session.prompt(LATE, { followUps: [followUpText], onPromptDropped }));
+		await reached(atClaim.promise, "the late prompt to stage its turn and reach the claim");
+		await watchWindow(model);
+		expectNoRunInWindow(session, model);
+		expect(session.agent.peekFollowUpQueue()).toEqual([]);
+		expect(prepared).toEqual([{ hasMemory: true, followUps: 0, planDelivered: false }]);
+		window.release();
+
+		await reached(branched, "the branch to settle");
+		await reached(late, "the late prompt to settle");
+		await reached(session.waitForIdle(), "the late prompt and its follow-up to settle");
+		expect(await branched).toBeUndefined();
+		expect(await late).toBeUndefined();
+		expectNoClaimsInWindow(model);
+		expect(onPromptDropped).not.toHaveBeenCalled();
+		expect(dropped).toEqual([]);
+		expect(claims).toEqual(["prompt", "prompt"]);
+		expect(prepared).toEqual([
+			{ hasMemory: true, followUps: 0, planDelivered: false },
+			{ hasMemory: false, followUps: 0, planDelivered: false },
+		]);
+		expect(model.requests).toHaveLength(3);
+		const [, request, followUp] = model.requests;
+		expect(request.systemPrompt).toEqual(["Installed policy"]);
+		expect(request.texts[0]).toBe("Retained");
+		expect(request.texts).not.toContain("Abandoned");
+		expect(request.texts).not.toContain("First done");
+		expect(request.texts).toContain(LATE);
+		expect(request.texts).not.toContain(followUpText);
+		expect(request.texts.filter(text => text.includes(planText))).toHaveLength(1);
+		expect(followUp.texts).toContain(followUpText);
+		for (const { texts } of [request, followUp]) {
+			const context = texts.join("\n");
+			expect(context.match(/xd:\/\/ device inventory changed\./g)).toHaveLength(1);
+			for (const name of mounted) {
+				expect(context.split("\n").filter(line => line.startsWith(`- xd://${name} — `))).toHaveLength(1);
+			}
+			expect(context.match(/Tool availability changed\./g)).toHaveLength(1);
+			expect(context).toContain(`Now available: ${directName}.`);
+		}
+		const notices = session.messages.filter(
+			message =>
+				message.role === "custom" &&
+				(message.customType === "xdev-mount-notice" || message.customType === "tool-roster-notice"),
+		);
+		expect(notices).toMatchObject([
+			{ customType: "xdev-mount-notice", details: { added: mounted, removed: [] } },
+			{ customType: "tool-roster-notice", details: { added: [directName], removed: [] } },
+		]);
 	}, 30_000);
 
 	it("branch: a prompt stale at every attempt of its claim is handed back after the bounded retries", async () => {

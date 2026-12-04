@@ -10904,11 +10904,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 
 			// Only the xd:// mount notice can carry substantial inline docs (up to
-			// XDEV_DOCS_TOTAL_BUDGET), so preview it in a copy and let context
-			// maintenance see the request's true size. The tool-roster notice is a
+			// XDEV_DOCS_TOTAL_BUDGET), so include a preview in the maintenance estimate. The tool-roster notice is a
 			// tiny name list with no budget impact, so it is not previewed here — it
 			// must always ship alongside the schema change it describes (see below).
-			const previewXdevMountNotice = this.#tools.peekXdevMountNotice();
+			const previewXdevMountNotice = this.#tools.peekXdevMountNotice(!publishAtClaim);
 			const maintenanceMessages = previewXdevMountNotice.notice ? [...messages] : messages;
 			if (previewXdevMountNotice.notice) {
 				maintenanceMessages.splice(hiddenNoticeIndex, 0, previewXdevMountNotice.notice);
@@ -10953,9 +10952,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// stated availability in lockstep with the wire tool list even when a
 			// roster change landed during maintenance. Each later request gets the
 			// ones its context lacks from #missingContextMessages.
+			// A staged policy takes its tool notices at the claim, using the final prompt and installed history.
 			const hiddenNotices = [
-				this.#tools.takeXdevMountNotice(previewXdevMountNotice),
-				this.#tools.takeToolRosterNotice(),
+				publishAtClaim ? undefined : this.#tools.takeXdevMountNotice(previewXdevMountNotice),
+				publishAtClaim ? undefined : this.#tools.takeToolRosterNotice(),
 				// This condition only sets where the history notices go: before a user prompt. A continuation the agent
 				// started gets each one its context lacks from the per-request hook, after its message.
 				...(isUserQueuedMessage(message) ? this.#tools.historyNotices() : []),
@@ -10963,19 +10963,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (hiddenNotices.length > 0) messages.splice(hiddenNoticeIndex, 0, ...hiddenNotices);
 
 			const agentPromptOptions = options?.toolChoice ? { toolChoice: options.toolChoice } : undefined;
-			const nonMessageTokens = computeNonMessageTokens(this, this.agent.tokenizer, this.settings.revision);
-			const contextWindow = this.model?.contextWindow ?? 0;
-			const breakdown = this.getContextBreakdown({ contextWindow, pendingMessages: messages });
-			const promptTokens =
-				breakdown?.usedTokens ??
-				nonMessageTokens +
-					this.agent.tokenizer.countMessages(this.messages) +
-					this.agent.tokenizer.countMessages(messages);
-			this.#stats.setPendingSnapshot({
-				promptTokens,
-				nonMessageTokens,
-				cutoffCount: this.messages.length + messages.length,
-			});
+			const snapshotPromptContext = (): void => {
+				const nonMessageTokens = computeNonMessageTokens(this, this.agent.tokenizer, this.settings.revision);
+				const contextWindow = this.model?.contextWindow ?? 0;
+				const breakdown = this.getContextBreakdown({ contextWindow, pendingMessages: messages });
+				const promptTokens =
+					breakdown?.usedTokens ??
+					nonMessageTokens +
+						this.agent.tokenizer.countMessages(this.messages) +
+						this.agent.tokenizer.countMessages(messages);
+				this.#stats.setPendingSnapshot({
+					promptTokens,
+					nonMessageTokens,
+					cutoffCount: this.messages.length + messages.length,
+				});
+			};
+			if (!publishAtClaim) snapshotPromptContext();
 			// Commit the plan-reference delivery flag only now that the message is
 			// actually handed to agent.prompt. Every pre-send setup step above can
 			// return (generation-bail) or throw (@-mention reads, before_agent_start
@@ -11007,9 +11010,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Set when a repeated preparation was cancelled: the claim then drops the turn, as setup would.
 			let preparationCancelled = false;
 			// Prepares the turn again on the installed base, outside the synchronous claim step, and replaces the staged
-			// messages and the policy the claim publishes. Only the claim releases follow-ups or delivers the plan. No
-			// hidden notice above came from the first policy: they read the agent's live prompt, and each request
-			// derives the ones its context lacks from the prompt it carries (#missingContextMessages).
+			// messages and the policy the claim publishes. Only the claim takes tool notices, releases follow-ups
+			// or delivers the plan.
 			const prepareAgain = async (): Promise<void> => {
 				if (++policyRetries > AGENT_START_POLICY_MAX_ATTEMPTS) throw new AgentStartPolicyChangedError();
 				const next = await this.#prepareAgentStart(
@@ -11064,6 +11066,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						publishAtClaim = false;
 						preparation.publishPolicy();
 						ownSystemPrompt = this.agent.state.systemPrompt;
+						const mount = this.#tools.takeXdevMountNotice();
+						const roster = this.#tools.takeToolRosterNotice();
+						const notice = mount ?? roster;
+						if (notice) {
+							// A hidden drain can survive removal of its last message if other inputs remain.
+							const noticeIndex = Math.max(0, messages.indexOf(hiddenNotices[0] ?? message));
+							if (mount && roster) messages.splice(noticeIndex, 0, mount, roster);
+							else messages.splice(noticeIndex, 0, notice);
+						}
 						// Suppress only a matching reference delivered since staging that is still in the history.
 						const staged = planReferenceMessage ? messages.indexOf(planReferenceMessage) : -1;
 						const last = this.#planReferenceDelivered;
@@ -11072,6 +11083,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							messages.splice(staged, 1);
 							deliversPlan = undefined;
 						} else if (planReferenceMessage) planMark = this.#notePlanReferenceSent();
+						snapshotPromptContext();
 					}
 					return state;
 				},
@@ -11123,7 +11135,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return false;
 				}
 			} finally {
-				this.#stats.setPendingSnapshot(undefined);
+				if (!publishAtClaim) this.#stats.setPendingSnapshot(undefined);
 			}
 			if (!options?.skipPostPromptRecoveryWait) {
 				await this.#waitForPostPromptRecovery(generation);
