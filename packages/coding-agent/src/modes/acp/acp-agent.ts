@@ -73,7 +73,7 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
 import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
-import { SessionManager } from "../../session/session-manager";
+import { SessionFileNotFoundError, SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
@@ -1907,6 +1907,7 @@ export class AcpAgent implements Agent {
 			}
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
+			if (error instanceof SessionFileNotFoundError) throw new Error(`ACP session not found: ${params.sessionId}`);
 			throw error;
 		}
 		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
@@ -1930,6 +1931,7 @@ export class AcpAgent implements Agent {
 			}
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
+			if (error instanceof SessionFileNotFoundError) throw new Error(`ACP session not found: ${protocolSessionId}`);
 			throw error;
 		}
 		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);

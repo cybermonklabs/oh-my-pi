@@ -838,7 +838,7 @@ describe("AgentSession python cleanup", () => {
 			.mockResolvedValueOnce(targetKernel as unknown as PythonKernelInstance);
 		const targetManager = SessionManager.create(cwd, tempDir.join("sessions"));
 		targetManager.appendMessage({ role: "user", content: "target", timestamp: 1 });
-		await targetManager.flush();
+		await targetManager.rewriteEntries();
 		const targetSessionFile = targetManager.getSessionFile()!;
 		await targetManager.close();
 		// oxlint-disable-next-line prefer-const -- captured by the hook closure before assignment
