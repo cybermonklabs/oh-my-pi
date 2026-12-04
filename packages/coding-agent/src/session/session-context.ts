@@ -15,7 +15,6 @@ import {
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	getLeftOutTurns,
-	kLeftOutTurns,
 	type LeftOutTurn,
 	type LeftOutTurnsCarrier,
 	markReplyLeftOut,
@@ -30,9 +29,11 @@ import {
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isEmptyErrorTurn,
+	messageAfterLeftOutTurns,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	withoutLeftOutTurns,
 } from "./messages";
 import { coldRolloverRequestMark } from "./cold-message";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
@@ -80,9 +81,7 @@ function sitsBetweenTurnAndReminder(message: AgentMessage | undefined): boolean 
 function withTurnsLeftOutAfter(turn: LeftOutTurn): LeftOutTurn[] {
 	const after = getLeftOutTurns(turn);
 	if (after === undefined) return [turn];
-	const bare: LeftOutTurn & LeftOutTurnsCarrier = { ...turn };
-	delete bare[kLeftOutTurns];
-	return [bare, ...after];
+	return [withoutLeftOutTurns(turn), ...after];
 }
 
 /**
@@ -978,7 +977,7 @@ export function buildSessionContext(
 				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
 				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);
 				const turns = [...(getLeftOutTurns(previous) ?? []), ...removed.flatMap(withTurnsLeftOutAfter)];
-				setLeftOutTurns(carrier, turnsHeldBefore(turns, messages[i]));
+				setLeftOutTurns(carrier, turnsHeldBefore(turns, messageAfterLeftOutTurns(messages, i - 1)));
 				messages[i - 1] = carrier;
 			}
 		}

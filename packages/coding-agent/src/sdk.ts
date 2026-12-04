@@ -241,6 +241,7 @@ import {
 	convertToLlm,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
+	restoreLeftOutTurns,
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
@@ -5202,7 +5203,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Instruction-section notices of a restored prompt the session released go no further: the system prompt
 			// carries the current texts.
 			const sent = session?.withoutReleasedSectionNotices(messages) ?? messages;
-			const withContext = await extensionRunner.emitContext(sent, signal);
+			const withLeftOut = restoreLeftOutTurns(sent);
+			const withContext = await extensionRunner.emitContext(withLeftOut, signal);
 			return wrapSteeringForModel(withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
@@ -6520,8 +6522,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
 					convertToLlm: convertToLlmFinal,
-					transformContext: async messages => wrapSteeringForModel(messages),
-					// The primary's chain, reminder placements and count-clamp image drops, so the capture matches its
+					transformContext: async messages => wrapSteeringForModel(restoreLeftOutTurns(messages)),
 					// cached prompt; a drop of its own (a forced count drop, its byte-clamp drops) stays its own, out of
 					// the session's record.
 					transformProviderContext: createTransformProviderContext(

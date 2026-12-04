@@ -319,7 +319,7 @@ function appendMessageEntries(session: AgentSession, state: SnapshotBuildState):
 		({ message }) => message.role === "assistant" && isSurvivingAssistant(message, session.model ?? undefined),
 	);
 	for (const convertedMessage of convertedMessages) {
-		const { message, sourceIndex, convertedIndex } = convertedMessage;
+		const { message, sourceIndex, sourceMessage, convertedIndex } = convertedMessage;
 		if (message.role === "assistant") {
 			appendAssistantMessageEntries(
 				session,
@@ -330,7 +330,6 @@ function appendMessageEntries(session: AgentSession, state: SnapshotBuildState):
 			);
 			continue;
 		}
-		const sourceMessage = sourceMessages[sourceIndex]!;
 		const executionToolName =
 			sourceMessage.role === "bashExecution"
 				? "bash"

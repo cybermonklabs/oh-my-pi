@@ -264,7 +264,13 @@ export function messageAfterLeftOutTurns<T extends PerCallContextMessageCarrier>
 ): T | undefined {
 	for (let next = index + 1; next < messages.length; next++) {
 		const message = messages[next];
-		if (!isPerCallContextMessage(message)) return message;
+		if (
+			isPerCallContextMessage(message) ||
+			("excludeFromContext" in message && message.excludeFromContext === true)
+		) {
+			continue;
+		}
+		return message;
 	}
 	return undefined;
 }

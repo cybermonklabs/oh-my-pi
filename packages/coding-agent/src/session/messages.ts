@@ -57,10 +57,12 @@ import {
 	copyPerCallContextMessage,
 	copyReplyLeftOut,
 	getLeftOutTurns,
+	isPerCallContextMessage,
 	isReplyLeftOut,
+	kLeftOutTurns,
 	type LeftOutTurn,
+	type LeftOutTurnsCarrier,
 	markReplyLeftOut,
-	messageAfterLeftOutTurns,
 	type ReplyLeftOutCarrier,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
@@ -73,6 +75,7 @@ import {
 	runNested,
 } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
+import { isEvalStateContext } from "../eval/state";
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
 import { stripXdUrlPrefix } from "@oh-my-pi/pi-tui/tools/xd-url";
@@ -1161,7 +1164,7 @@ interface ConvertArrayMemo {
 	tail: AgentMessage | undefined;
 	prefixOutputLen: number;
 	/**
-	 * Turns a rebuild left out after a message before the tail wait on what follows them: only per-call context does
+	 * Turns a rebuild left out after a message before the tail wait on what follows them: only non-boundary rows do
 	 * ({@link leftOutTurnsAt}). Growth may put them back, which slice-on-growth would not see.
 	 */
 	leftOutOpen: boolean;
@@ -1189,6 +1192,7 @@ registerMessageCacheInvalidator(message => {
 export function forgetConvertMemo(message: object): void {
 	convertCache.delete(message);
 	steeringWrapperCache.delete(message);
+	withoutLeftOutTurnsCache.delete(message as AgentMessage);
 }
 
 /** Convert one message to its LLM fragment. `interruptedNext` is true only for an
@@ -1359,10 +1363,103 @@ function convertMessageAt(
 	return convert(m, m.role === "assistant" && followedByInterruptedThinking(messages, index));
 }
 
+/** True when a message is kept out of model context (e.g. `!!` bash or `$$` python runs). */
+export function isExcludedFromContext(message: AgentMessage): boolean {
+	return "excludeFromContext" in message && message.excludeFromContext === true;
+}
+
+/** Cached carrier copies with {@link kLeftOutTurns} stripped, keeping message identity stable across requests. */
+const withoutLeftOutTurnsCache = new WeakMap<AgentMessage, AgentMessage>();
+
+/**
+ * `message` without any carried {@link kLeftOutTurns}, cached by identity so per-request hook projection tracking
+ * (`ExtensionRunner.#contextProjections`) and conversion caches see the same carrier identity across requests.
+ */
+export function withoutLeftOutTurns<T extends AgentMessage>(message: T): T {
+	if (getLeftOutTurns(message) === undefined) return message;
+	const cached = withoutLeftOutTurnsCache.get(message);
+	if (cached !== undefined) return cached as T;
+	const bare: T & LeftOutTurnsCarrier = { ...message };
+	delete bare[kLeftOutTurns];
+	withoutLeftOutTurnsCache.set(message, bare);
+	return bare;
+}
+
+/**
+ * The first real continuation boundary after `messages[index]`; undefined when none follows.
+ * Skips per-call context messages, rows excluded from model context (`excludeFromContext`), eval runtime snapshots,
+ * and empty/malformed custom or hook rows that never reach the model. The live context still held the turns left out
+ * after `messages[index]` ({@link getLeftOutTurns}) when it sent that boundary, unless it is an assistant turn: a
+ * retry drops a failed turn before asking again, and the retry's answer comes next.
+ */
+export function messageAfterLeftOutTurns(messages: readonly AgentMessage[], index: number): AgentMessage | undefined {
+	for (let next = index + 1; next < messages.length; next++) {
+		const message = messages[next];
+		if (
+			isPerCallContextMessage(message) ||
+			isExcludedFromContext(message) ||
+			((message.role === "custom" || message.role === "hookMessage") && !isCustomMessageContent(message.content)) ||
+			isEvalStateContext(message)
+		) {
+			continue;
+		}
+		return message;
+	}
+	return undefined;
+}
+
+/**
+ * The turns a session rebuild left out right after `messages[index]` ({@link getLeftOutTurns}), and whether they go
+ * back into the request history after it: the live context held them until a retry dropped them, so they go back
+ * where a real continuation boundary other than an assistant turn follows ({@link messageAfterLeftOutTurns}). `open`
+ * when only non-boundary rows follow them: a message appended later decides. Undefined when none were left out there.
+ */
+function leftOutTurnsAt(
+	messages: readonly AgentMessage[],
+	index: number,
+): { turns: readonly LeftOutTurn[]; back: boolean; open: boolean } | undefined {
+	const turns = getLeftOutTurns(messages[index]);
+	if (!turns?.length) return undefined;
+	const next = messageAfterLeftOutTurns(messages, index);
+	return { turns, back: next !== undefined && next.role !== "assistant", open: next === undefined };
+}
+
+/**
+ * Restores left-out failed turns ({@link getLeftOutTurns}) into a request-history copy before extension `context`
+ * hooks run, without mutating `Agent.state.messages`. Each carrier is replaced with its cached
+ * {@link withoutLeftOutTurns} copy so neither `emitContext` (which runs `structuredClone`, dropping symbol properties)
+ * nor `convertToLlm` relies on the carrier symbol afterwards or revives an uncontinued tail after a hook appends
+ * per-call messages.
+ */
+export function restoreLeftOutTurns(messages: AgentMessage[]): AgentMessage[] {
+	let hasCarrier = false;
+	for (let i = 0; i < messages.length; i++) {
+		if (getLeftOutTurns(messages[i]) !== undefined) {
+			hasCarrier = true;
+			break;
+		}
+	}
+	if (!hasCarrier) return messages;
+	const restored: AgentMessage[] = [];
+	for (let i = 0; i < messages.length; i++) {
+		const message = messages[i];
+		const leftOut = leftOutTurnsAt(messages, i);
+		if (leftOut) {
+			restored.push(withoutLeftOutTurns(message));
+			if (leftOut.back) restored.push(...leftOut.turns);
+		} else {
+			restored.push(getLeftOutTurns(message) !== undefined ? withoutLeftOutTurns(message) : message);
+		}
+	}
+	return restored;
+}
+
 /** A converted viewer message and its position in the source and converted histories. */
 export interface ContextViewMessage {
 	message: Message;
 	sourceIndex: number;
+	/** The source message this converted message came from (the restored turn itself for left-out turns). */
+	sourceMessage: AgentMessage;
 	convertedIndex: number;
 }
 
@@ -1383,17 +1480,17 @@ export interface ContextViewMessage {
 export function convertMessagesForContextView(messages: AgentMessage[]): ContextViewMessage[] {
 	const modelMessages = wrapSteeringForModel(messages);
 	const result: ContextViewMessage[] = [];
-	const add = (fragment: readonly Message[], sourceIndex: number) => {
+	const add = (fragment: readonly Message[], sourceIndex: number, sourceMessage: AgentMessage) => {
 		for (const message of fragment) {
 			if (message.role === "assistant" && isProviderRefusalMessage(message)) continue;
-			result.push({ message, sourceIndex, convertedIndex: result.length });
+			result.push({ message, sourceIndex, sourceMessage, convertedIndex: result.length });
 		}
 	};
 	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
-		add(convertMessageAt(modelMessages, sourceIndex, convertOne), sourceIndex);
+		add(convertMessageAt(modelMessages, sourceIndex, convertOne), sourceIndex, messages[sourceIndex]);
 		const leftOut = leftOutTurnsAt(modelMessages, sourceIndex);
 		if (!leftOut?.back) continue;
-		for (const turn of leftOut.turns) add(convertOne(turn, false), sourceIndex);
+		for (const turn of leftOut.turns) add(convertOne(turn, false), sourceIndex, turn);
 	}
 	return result;
 }
@@ -1423,22 +1520,6 @@ function markReplyLeftOutAtEnd(out: Message[]): void {
 	const marked: Message & ReplyLeftOutCarrier = { ...last };
 	markReplyLeftOut(marked);
 	out[out.length - 1] = marked;
-}
-
-/**
- * The turns a session rebuild left out right after `messages[index]` ({@link getLeftOutTurns}), and whether they go
- * back into the conversion after its fragment: the live context held them until a retry dropped them, so they go back
- * where a message other than an assistant turn follows ({@link messageAfterLeftOutTurns}). `open` when only per-call
- * context follows them: a message appended later decides. Undefined when none were left out there.
- */
-function leftOutTurnsAt(
-	messages: readonly AgentMessage[],
-	index: number,
-): { turns: readonly LeftOutTurn[]; back: boolean; open: boolean } | undefined {
-	const turns = getLeftOutTurns(messages[index]);
-	if (!turns?.length) return undefined;
-	const next = messageAfterLeftOutTurns(messages, index);
-	return { turns, back: next !== undefined && next.role !== "assistant", open: next === undefined };
 }
 
 /**
