@@ -561,8 +561,9 @@ export interface CompactOptions {
 	 */
 	readerModel?: Model;
 	/**
-	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction: it ends the
-	 * session's cyber-policy hold like a prompt from outside does. Unset for compactions the session starts.
+	 * `"outside"` when a person (`/compact` typed) or an RPC client asked for this compaction; unset for
+	 * compactions the session starts. It changes no behaviour: no input of either origin ends the session's
+	 * cyber-policy hold, which ends only at its deadline (`retry.cyberPolicyCooldownMs`).
 	 */
 	origin?: InputOrigin;
 }
@@ -892,9 +893,10 @@ export interface ExtensionContext {
 	 * `input.role` selects an approval's execution tier, matched against `plan_review_requested`'s
 	 * `tiers` by role name; without it the approval runs on the tier selected in the
 	 * overlay's model slider. `role` applies only to approvals (`execute`, `compact`, `keep`).
-	 * Pass `input.origin: "outside"` only when the answer relays a person's pick: then the approval or
-	 * refinement it starts ends the session's `cyber_policy` hold, as a pick in the review does. An
-	 * extension's own answer leaves it unset and keeps the hold.
+	 * Pass `input.origin: "outside"` only when the answer relays a person's pick; an extension's own answer
+	 * leaves it unset. The approval or refinement the answer starts carries it, and it changes no behaviour:
+	 * no input of either origin ends the session's `cyber_policy` hold, which ends only at its deadline
+	 * (`retry.cyberPolicyCooldownMs`).
 	 * False when that review is not open, the choice is disabled or missing its feedback,
 	 * `input.role` names no selectable tier or accompanies a non-approval choice, or the
 	 * mode has no plan review.
@@ -2272,8 +2274,9 @@ export interface ExtensionAPI {
 	 * only a user interrupt after the send folds it.
 	 *
 	 * `origin: "outside"` marks a message that relays input from outside the session (a person, or a
-	 * harness on their behalf); only such a message ends the session's cyber-policy closure. Unset, the
-	 * message counts as made inside the session. An omp without the option ignores it.
+	 * harness on their behalf). Unset, the message counts as made inside the session. It changes no
+	 * behaviour: no message of either origin ends the session's cyber-policy hold, which ends only at its
+	 * deadline (`retry.cyberPolicyCooldownMs`). An omp without the option ignores it.
 	 *
 	 * Resolves once the message is delivered: queued, appended or folded, and for a turn this call starts, once
 	 * that turn ends. Rejects when the send fails; for a turn this call started that could go to no model (every
@@ -2563,9 +2566,10 @@ export interface SendUserInputOptions {
 	/** Caller correlation id recorded as `tag` on the message the input submits. */
 	tag?: string;
 	/**
-	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send):
-	 * like a prompt typed at the terminal, it ends the session's cyber-policy hold. The extension's own
-	 * input leaves it unset and keeps the hold.
+	 * `"outside"` when the text is a person's own input that the extension relays (a bridge's typed Send);
+	 * the extension's own input leaves it unset. The prompt, skill or command the text submits carries it.
+	 * It changes no behaviour: no input of either origin ends the session's cyber-policy hold, which ends
+	 * only at its deadline (`retry.cyberPolicyCooldownMs`).
 	 */
 	origin?: InputOrigin;
 }
