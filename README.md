@@ -216,3 +216,10 @@ cybermonklabs/legion:
   r10sus-87d7): R8Recovery is fixing (likely the `end` cooldown record). Then re-integrate, squash again, push with lease over 43d71d8a,
   rerun rows + list + rest, post notes/round8-reply-draft.md (filled) under d477170e.
 - Push tip: a new branch push can fail with "Unable to determine if workflow can be created"; create the branch at an existing commit, then fast-forward.
+### Round 8 state at 09:15Z (stopped on request budget)
+- R8Recovery fixed the 13 rest regressions (d418056b33: no cooldown for a usage limit with no other candidate; empty-stop-guard clears the
+  shared registry). Merged: legion/LINUX-2309-v8-int = 0ddbcfab65 (row files unchanged since 90d78b347a, so the seven controls stand).
+- legion/LINUX-2309-v6 = 1abadcf1fbea54cb31eab442f547bf65da832a01 (12 commits on ba438879, tree a9b9a5828d = 0ddbcfab65), lease over 43d71d8a.
+- NEXT: at 1abadcf1 run the 24 row files ($S/rowfiles10.txt), notes/r10/list-00..03 (03 --check) and notes/r9/h8/rest-00..13; failures
+  only at the head go back to the owning slice; then fill LISTTABLE/REST in notes/round8-reply-draft.md (head 43d71d8a -> 1abadcf1, tree,
+  add the usage-limit exception to Kimi 2's row) and post it under d477170e; report to Main.
