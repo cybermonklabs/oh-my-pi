@@ -197,7 +197,7 @@ function isSnapcompactArchiveSlot(
  * newest history uncounted and render {@link TRUNCATION_NOTICE} into the frames.
  */
 function persistSnapcompactArchive(archive: Record<string, unknown>, blobStore: BlobStore): Record<string, unknown> {
-	const frames = truncateForPersistence(archive.frames, blobStore, SNAPCOMPACT_FRAMES_KEY);
+	const frames = truncateForPersistence(archive.frames, blobStore, "other", SNAPCOMPACT_FRAMES_KEY);
 	const persisted = frames === archive.frames ? archive : { ...archive, frames };
 	const view = archive.withoutThinking;
 	if (!isRecord(view) || !isRecord(view.archive)) return persisted;
@@ -208,68 +208,29 @@ function persistSnapcompactArchive(archive: Record<string, unknown>, blobStore: 
 }
 
 function snapcompactArchiveNeedsRewrite(archive: Record<string, unknown>): boolean {
-	if (persistenceNodeNeedsRewrite(archive.frames, SNAPCOMPACT_FRAMES_KEY)) return true;
+	if (persistenceNodeNeedsRewrite(archive.frames, "other", SNAPCOMPACT_FRAMES_KEY)) return true;
 	const view = archive.withoutThinking;
 	return isRecord(view) && isRecord(view.archive) && snapcompactArchiveNeedsRewrite(view.archive);
 }
 
-function isEncryptedOpenAiCompactionItem(value: unknown): value is Record<string, unknown> {
-	return (
-		isRecord(value) &&
-		(value.type === "compaction" || value.type === "compaction_summary") &&
-		isNonEmptyString(value.encrypted_content)
-	);
-}
+type PersistenceScope =
+	| "entry"
+	| "preserveData"
+	| "openaiRemoteCompaction"
+	| "replacementHistory"
+	| "openaiItem"
+	| "other";
 
-function persistOpenAiRemoteCompaction(state: Record<string, unknown>, blobStore: BlobStore): Record<string, unknown> {
-	const compactionItem = state.compactionItem;
-	const history = state.replacementHistory;
-	const keepCompactionItem = isEncryptedOpenAiCompactionItem(compactionItem);
-	if (!keepCompactionItem && !Array.isArray(history)) {
-		return truncateForPersistence(state, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
+function childPersistenceScope(obj: object, key: string, scope: PersistenceScope): PersistenceScope {
+	if (scope === "entry" && "type" in obj && obj.type === "compaction" && key === "preserveData") {
+		return "preserveData";
 	}
-
-	const ordinary = { ...state };
-	if (keepCompactionItem) delete ordinary.compactionItem;
-	if (Array.isArray(history)) delete ordinary.replacementHistory;
-	const persisted = truncateForPersistence(ordinary, blobStore, "openaiRemoteCompaction") as Record<string, unknown>;
-	let persistedHistory = history;
-	if (Array.isArray(history)) {
-		let changed: unknown[] | undefined;
-		for (let i = 0; i < history.length; i++) {
-			const item = history[i];
-			const next = isEncryptedOpenAiCompactionItem(item)
-				? item
-				: truncateForPersistence(item, blobStore, "replacementHistory");
-			if (next === item) continue;
-			changed ??= history.slice();
-			changed[i] = next;
-		}
-		persistedHistory = changed ?? history;
+	if (scope === "preserveData" && key === "openaiRemoteCompaction") return "openaiRemoteCompaction";
+	if (scope === "openaiRemoteCompaction") {
+		if (key === "compactionItem") return "openaiItem";
+		if (key === "replacementHistory") return "replacementHistory";
 	}
-	if (persisted === ordinary && persistedHistory === history) return state;
-	// `ordinary` is a private projection, so neither assignment mutates the live state.
-	if (keepCompactionItem) persisted.compactionItem = compactionItem;
-	if (Array.isArray(history)) persisted.replacementHistory = persistedHistory;
-	return persisted;
-}
-
-function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
-	if (
-		entry.type !== "compaction" ||
-		!isRecord(entry.preserveData) ||
-		!isRecord(entry.preserveData.openaiRemoteCompaction)
-	) {
-		return truncateForPersistence(entry, blobStore) as FileEntry;
-	}
-	const state = entry.preserveData.openaiRemoteCompaction;
-	const preserveData = { ...entry.preserveData };
-	delete preserveData.openaiRemoteCompaction;
-	const ordinary = { ...entry, preserveData };
-	const persisted = truncateForPersistence(ordinary, blobStore) as typeof ordinary;
-	const persistedState = persistOpenAiRemoteCompaction(state, blobStore);
-	if (persisted === ordinary && persistedState === state) return entry;
-	return { ...persisted, preserveData: { ...persisted.preserveData, openaiRemoteCompaction: persistedState } };
+	return "other";
 }
 
 /**
@@ -285,7 +246,7 @@ function persistEntryForPersistence(entry: FileEntry, blobStore: BlobStore): Fil
  * synchronous blob-store path (`fs.writeFileSync`), so blob bytes are in the
  * kernel page cache before the JSONL line referencing them is written.
  */
-function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string): unknown {
+function truncateForPersistence(obj: unknown, blobStore: BlobStore, scope: PersistenceScope, key?: string): unknown {
 	if (obj === null || obj === undefined) return obj;
 	if (
 		typeof obj === "object" &&
@@ -345,11 +306,13 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 			(obj.type === "text" && "textSignature" in obj && isNonEmptyString(obj.textSignature)) ||
 			(obj.type === "toolCall" && "thoughtSignature" in obj && isNonEmptyString(obj.thoughtSignature));
 		const redacted = obj.type === "redactedThinking" && "data" in obj && isNonEmptyString(obj.data);
-		// OpenAI Responses reasoning items (providerPayload.items) carry
-		// `encrypted_content`, server-validated on replay — atomic like signed blocks.
-		const encryptedReasoning =
-			obj.type === "reasoning" && "encrypted_content" in obj && isNonEmptyString(obj.encrypted_content);
-		if (signed || redacted || encryptedReasoning) return obj;
+		// OpenAI Responses reasoning and compaction items carry encrypted state
+		// that the server validates byte-for-byte on replay.
+		const encrypted =
+			(obj.type === "reasoning" || (scope === "openaiItem" && obj.type === "compaction")) &&
+			"encrypted_content" in obj &&
+			isNonEmptyString(obj.encrypted_content);
+		if (signed || redacted || encrypted) return obj;
 	}
 
 	if (typeof obj === "string") {
@@ -372,11 +335,12 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 
 	if (Array.isArray(obj)) {
 		let changed = false;
+		const itemScope = scope === "replacementHistory" ? "openaiItem" : "other";
 		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
 		const result: unknown[] = new Array(obj.length);
 		for (let i = 0; i < obj.length; i++) {
 			const item = obj[i];
-			const newItem = truncateForPersistence(item, blobStore, key);
+			const newItem = truncateForPersistence(item, blobStore, itemScope, key);
 			if (newItem !== item) changed = true;
 			result[i] = newItem;
 		}
@@ -388,7 +352,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		// change (jsonlEvents presence, oversized/image/signature strings).
 		// The common persisted entry is already clean and returns here with
 		// zero array/tuple allocation; only a dirty node pays for the rebuild.
-		if (!persistenceNodeNeedsRewrite(obj)) return obj;
+		if (!persistenceNodeNeedsRewrite(obj, scope, key)) return obj;
 		let changed = false;
 		const entries: Array<readonly [string, unknown]> = [];
 		for (const childKey in obj) {
@@ -402,7 +366,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 			}
 			const newValue = isSnapcompactArchiveSlot(key, childKey, value)
 				? persistSnapcompactArchive(value, blobStore)
-				: truncateForPersistence(value, blobStore, childKey);
+				: truncateForPersistence(value, blobStore, childPersistenceScope(obj, childKey, scope), childKey);
 			if (newValue !== value) changed = true;
 			entries.push([childKey, newValue]);
 		}
@@ -436,7 +400,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
  * pass exactly — a false negative silently keeps oversized content, so when
  * in doubt this must return true.
  */
-function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
+function persistenceNodeNeedsRewrite(obj: unknown, scope: PersistenceScope, key?: string): boolean {
 	if (obj === null || obj === undefined) return false;
 	if (typeof obj === "string") {
 		if (
@@ -450,13 +414,9 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 		return false;
 	}
 	if (Array.isArray(obj)) {
+		const itemScope = scope === "replacementHistory" ? "openaiItem" : "other";
 		for (const item of obj) {
-			if (
-				item !== null && typeof item === "object"
-					? persistenceNodeNeedsRewrite(item, key)
-					: persistenceNodeNeedsRewrite(item, key)
-			)
-				return true;
+			if (persistenceNodeNeedsRewrite(item, itemScope, key)) return true;
 		}
 		return false;
 	}
@@ -477,7 +437,7 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 			}
 		}
 		if (shouldExternalizeImagePayload(obj, key)) return true;
-		if (isAtomicPersistenceNode(obj, key)) return false;
+		if (isAtomicPersistenceNode(obj, key, scope)) return false;
 		for (const childKey in obj) {
 			if (!Object.hasOwn(obj, childKey)) continue;
 			const value = (obj as Record<string, unknown>)[childKey];
@@ -485,7 +445,7 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 				if (snapcompactArchiveNeedsRewrite(value)) return true;
 				continue;
 			}
-			if (persistenceNodeNeedsRewrite(value, childKey)) return true;
+			if (persistenceNodeNeedsRewrite(value, childPersistenceScope(obj, childKey, scope), childKey)) return true;
 		}
 		return false;
 	}
@@ -498,7 +458,7 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
  * anthropic server-tool/compaction carriers, and signed/encrypted blocks.
  * Must stay in sync with the early-return guards above the recursion.
  */
-function isAtomicPersistenceNode(obj: object, key?: string): boolean {
+function isAtomicPersistenceNode(obj: object, key: string | undefined, scope: PersistenceScope): boolean {
 	// NOTE: image_generation_call results and externalizable image payloads
 	// are NOT atomic — truncateForPersistence rewrites them via the blob
 	// store. They are checked explicitly in the predicate and must never be
@@ -543,9 +503,11 @@ function isAtomicPersistenceNode(obj: object, key?: string): boolean {
 			(typed.type === "text" && "textSignature" in typed && isNonEmptyString(typed.textSignature)) ||
 			(typed.type === "toolCall" && "thoughtSignature" in typed && isNonEmptyString(typed.thoughtSignature));
 		const redacted = typed.type === "redactedThinking" && "data" in typed && isNonEmptyString(typed.data);
-		const encryptedReasoning =
-			typed.type === "reasoning" && "encrypted_content" in typed && isNonEmptyString(typed.encrypted_content);
-		if (signed || redacted || encryptedReasoning) return true;
+		const encrypted =
+			(typed.type === "reasoning" || (scope === "openaiItem" && typed.type === "compaction")) &&
+			"encrypted_content" in typed &&
+			isNonEmptyString(typed.encrypted_content);
+		if (signed || redacted || encrypted) return true;
 	}
 	return false;
 }
@@ -675,7 +637,7 @@ export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStor
 		blobStore,
 	);
 	try {
-		return persistEntryForPersistence(projected, blobStore);
+		return truncateForPersistence(projected, blobStore, "entry") as FileEntry;
 	} catch (error) {
 		// The walk probes fields such as `data` and `type` with `in` and plain
 		// reads, so it also reaches non-enumerable and inherited accessors that
@@ -693,7 +655,7 @@ export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStor
 		}
 		if (json === undefined) throw error;
 		try {
-			return persistEntryForPersistence(JSON.parse(json), blobStore);
+			return truncateForPersistence(JSON.parse(json), blobStore, "entry") as FileEntry;
 		} catch {
 			// A cause the clone does not remove (blob I/O) fails again: keep the
 			// first error so the logged cause stays stable.
