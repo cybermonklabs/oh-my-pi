@@ -34,6 +34,13 @@ interface TransportFetchStamp {
 	 * once on demand for cleanup and credential traffic.
 	 */
 	unheld?: FetchImpl;
+	/**
+	 * The same transport keeping its dispatch holds and wrappers, but not
+	 * reporting POSTs as model dispatches, built once on demand for held setup
+	 * traffic whose inference request leaves on another transport (e.g. a
+	 * WebSocket frame).
+	 */
+	unreported?: FetchImpl;
 }
 
 const TRANSPORT_FETCH = Symbol("omp.transportFetch");
@@ -147,14 +154,41 @@ export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
 }
 
 /**
+ * The same transport with the caller's dispatch holds and wrappers still in
+ * force, but without firing {@link DispatchHold.onDispatch} on POST requests.
+ * Used for held setup traffic (such as GitLab Duo Workflow's `/direct_access`
+ * and workflow-creation POSTs) that must pause under a hold yet carries no
+ * conversation: the provider reports model dispatch when the model frame
+ * itself goes out.
+ */
+export function withoutDispatchReport(fetchImpl: FetchImpl): FetchImpl {
+	const stamp = (fetchImpl as TransportFetch)[TRANSPORT_FETCH];
+	if (!stamp) return fetchImpl;
+	if (!stamp.unreported) {
+		const unreported: TransportFetch = (input, init) => {
+			const tagged: TransportRequestInit = { ...init, [SKIP_DISPATCH_REPORT]: true };
+			return fetchImpl(input, tagged);
+		};
+		if (fetchImpl.preconnect) unreported.preconnect = fetchImpl.preconnect;
+		unreported[TRANSPORT_FETCH] = stamp;
+		stamp.unreported = unreported;
+	}
+	return stamp.unreported;
+}
+
+/**
  * Adds what authorizes a request and expires — a SigV4 signature, a
  * short-lived token — to the request as the transport will send it.
  */
 export type WireAuthorization = (init: RequestInit) => Promise<RequestInit>;
 
 const WIRE_AUTHORIZATION = Symbol("omp.wireAuthorization");
+const SKIP_DISPATCH_REPORT = Symbol("omp.skipDispatchReport");
 
-type AuthorizedRequestInit = RequestInit & { [WIRE_AUTHORIZATION]?: WireAuthorization };
+type TransportRequestInit = RequestInit & {
+	[WIRE_AUTHORIZATION]?: WireAuthorization;
+	[SKIP_DISPATCH_REPORT]?: boolean;
+};
 
 /**
  * Send a request through `fetchImpl`, authorized for the moment it leaves
@@ -180,7 +214,7 @@ export async function fetchAuthorizedAtWire(
 	authorize: WireAuthorization,
 ): Promise<Response> {
 	if ((fetchImpl as TransportFetch)[TRANSPORT_FETCH]) {
-		const deferred: AuthorizedRequestInit = { ...init, [WIRE_AUTHORIZATION]: authorize };
+		const deferred: TransportRequestInit = { ...init, [WIRE_AUTHORIZATION]: authorize };
 		return fetchImpl(input, deferred);
 	}
 	return fetchImpl(input, await authorize(init));
@@ -198,7 +232,8 @@ function buildTransportFetch(
 	const inner: FetchImpl = async (input, init) => {
 		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-		const authorize = (init as AuthorizedRequestInit | undefined)?.[WIRE_AUTHORIZATION];
+		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
+		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
 		// A pre-response budget bounds the provider's latency, so its clock must
 		// not run while we prepare the request or hold it: a hold a human
 		// releases would otherwise fail the resumed request with `TimeoutError`
@@ -237,7 +272,7 @@ function buildTransportFetch(
 				// request is handed to the fetch, not once the call returns: a fetch answers asynchronously, and
 				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
 				// after the send, not ours.
-				if (method === "POST") reportDispatch(holds);
+				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
 				return base(input, wireInit);
 			},
 			// Authorized after the last wait, so what goes out was authorized
