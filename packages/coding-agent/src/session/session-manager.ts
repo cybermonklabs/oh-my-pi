@@ -98,6 +98,7 @@ import {
 	type CustomEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	MODEL_CANDIDATES_ENTRY_TYPE,
 	PREWALK_MODEL_CHANGE_ROLE,
 	type FileEntry,
 	type HeldChangeBase,
@@ -5326,6 +5327,11 @@ export class SessionManager {
 				}
 				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
 				if (fork?.seance && entry.type === "session_init") entry = SessionManager.#neutralizedSessionInit(entry);
+				// The source's list candidates belong to its requested model, not to the consult, whose own model list
+				// alone gives it candidates: an inert copy keeps the tree position, and no restore reads it.
+				if (fork?.seance && entry.type === "custom" && entry.customType === MODEL_CANDIDATES_ENTRY_TYPE) {
+					entry = { ...entry, customType: `source_${MODEL_CANDIDATES_ENTRY_TYPE}` };
+				}
 				if (
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
@@ -8504,9 +8510,10 @@ export class SessionManager {
 	 *
 	 * `seance` creates a read-only consult fork instead: artifacts stay in the
 	 * source (the header's `seanceSource` points lookups at them), inherited
-	 * workspace roots are dropped, and the source's `session_init` contracts
+	 * workspace roots are dropped, the source's `session_init` contracts
 	 * become inert `source_session_init` custom entries so revival never
-	 * mistakes them for the fork's own.
+	 * mistakes them for the fork's own, and its list candidates
+	 * (`model-candidates`) inert `source_model-candidates` entries.
 	 *
 	 * `storeMasking` is the binding of the session that owns the fork ({@link setStoreMasking}).
 	 * The fork is written here, before any session binds the new manager, so it masks by its
