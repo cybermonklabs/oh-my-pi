@@ -590,15 +590,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	onToolChoiceRejected?: () => void;
 
 	/**
-	 * Called each time the adapter reports that it sent a primary model call's inference request (`onRequestSent`: each
-	 * HTTP attempt of an Anthropic Messages request), with the system prompt the call was built from (the array
-	 * `syncContextBeforeModelCall` left on the context). A call stopped before its request is sent (a gate, a provider
-	 * slot wait, a payload hook, a failed setup request, an abort) never reports, nor does a call on an adapter that does
-	 * not report its sends.
-	 */
-	onModelCallSent?: (systemPrompt: string[]) => void;
-
-	/**
 	 * Dynamic reasoning effort override, resolved per LLM call.
 	 * When set and returns a value, overrides the static `reasoning` captured
 	 * at run-loop start. Use this so mid-run thinking-level changes apply on

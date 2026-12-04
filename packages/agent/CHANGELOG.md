@@ -9,7 +9,6 @@
 
 ### Added
 
-- `Agent.setOnModelCallSent()` (and `AgentLoopConfig.onModelCallSent`): called with a model call's system prompt each time the adapter reports that it sent the call's inference request (`onRequestSent`); a call stopped before its request is sent (a gate, a provider slot wait, a payload hook, a failed setup request, an abort), and a call on an adapter that does not report its sends, are not reported
 - Added `BeforeToolCallResult.deadlineMs`, a per-call execution deadline: the loop starts its clock when the tool starts executing, stops it while the tool holds it (the new `ToolCallContext.holdDeadline`, for a wait such as an approval prompt), and when it passes aborts the call's signal, stops waiting for the tool even if the tool ignores the signal, reports one error result for the call, drops the tool's later result, updates and passive context, and makes the next model request. `ToolCallDeadline` is exported for hosts that dispatch calls outside the loop
 - Chat and judgment spans now carry `omp.gen_ai.provider.id` (the provider id before OTel normalization, such as `openai-codex`) and `omp.gen_ai.auth.kind` (`api_key`, `console_oauth`, `subscription_oauth` or `unknown`), so subscription, Console-login and API-key calls can be told apart
 - Chat and judgment spans now split cache writes into `gen_ai.usage.cache_creation.ephemeral_5m_input_tokens` and `gen_ai.usage.cache_creation.ephemeral_1h_input_tokens` when the provider reports cache lifetimes

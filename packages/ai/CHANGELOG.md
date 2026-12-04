@@ -39,8 +39,6 @@
 - Added `isAppendOnlyModel()` to identify prefix-bound OpenAI Responses models that use the developer system role.
 - Added `DispatchHold.onDispatch`, called right after a transport puts a request the hold held on the wire (the HTTP fetch, the Responses and Codex websockets, Cursor's HTTP/2 stream, the GitLab Duo workflow socket), so a caller can tell a request that was sent from one whose payload was only built (`onPayload` runs before the hold)
 - Added `anthropicDeclaresHostRunTool()` in `providers/anthropic`: whether an Anthropic request declares a tool the host runs itself, from the tools the request's own tool plan declares
-- Added `StreamOptions.onRequestSent`: called each time the Anthropic Messages adapter hands an attempt of its inference request to the underlying fetch, once the request is prepared (its `PI_REQ_DEBUG` log included) and not aborted; setup, credential and keepalive requests, and adapters that do not report their sends, never call it
-- Added `withInferenceSend()` in `utils/transport-fetch`: marks a request's `init` as an adapter's inference request, whose send `transportFetch` reports
 
 ### Changed
 

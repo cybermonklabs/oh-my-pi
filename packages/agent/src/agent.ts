@@ -601,7 +601,6 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
-	#onModelCallSent?: (systemPrompt: string[]) => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -1537,15 +1536,6 @@ export class Agent {
 	}
 
 	/**
-	 * Called with the system prompt of each model call each time the adapter reports that it sent the call's inference
-	 * request (`onRequestSent`); a call stopped before its request is sent (a gate, a provider slot wait, a payload hook,
-	 * a failed setup request, an abort), and a call on an adapter that does not report its sends, are not reported.
-	 */
-	setOnModelCallSent(fn: ((systemPrompt: string[]) => void) | undefined): void {
-		this.#onModelCallSent = fn;
-	}
-
-	/**
 	 * Install or replace the host pre-model-call gate; pass `undefined` to
 	 * remove it. Gates are sampled when a run starts: installing the first
 	 * gate while a run is in flight takes effect on the next run.
@@ -2442,7 +2432,6 @@ export class Agent {
 			onToolChoiceRejected: () => {
 				if (claimedToolChoice !== undefined) this.#deferredToolChoice = claimedToolChoice;
 			},
-			onModelCallSent: systemPrompt => this.#onModelCallSent?.(systemPrompt),
 			getModel: () => this.#state.model ?? model,
 			getReasoning: () => this.#state.thinkingLevel,
 			getDisableReasoning: () => this.#state.disableReasoning,

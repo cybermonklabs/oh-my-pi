@@ -47,7 +47,6 @@ export interface SessionHandoffHost {
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
 	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
-	sideRequestSystemPrompt(): string[];
 	missingInstructionSectionNotices(messages: readonly AgentMessage[]): AgentMessage[];
 }
 
@@ -147,13 +146,9 @@ export class SessionHandoff {
 				},
 			];
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
-			// The system prompt the live turn sent — a per-turn `before_agent_start` override included, even after an
-			// idle base rebuild that kept the base's bytes — so the request reads the turn's cached system prompt and
-			// conversation.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.sideRequestSystemPrompt(),
-			);
+			// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
+			// live turn sent, so the request reads the turn's cached system prompt and conversation.
+			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages);
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),

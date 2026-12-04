@@ -2839,8 +2839,6 @@ const streamAnthropicOnce = (
 					...createSdkStreamRequestOptions(guardedRequestSignal, requestTimeoutMs),
 					maxRetries: 0,
 					...(requestHeaders ? { headers: requestHeaders } : {}),
-					// Each attempt of this request reports its send; no other request of the client does.
-					onSent: options?.onRequestSent,
 				};
 				let anthropicRequest: unknown;
 				try {
