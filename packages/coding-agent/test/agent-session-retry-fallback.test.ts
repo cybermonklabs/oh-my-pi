@@ -3764,7 +3764,7 @@ describe("AgentSession retry fallback", () => {
 		expect(usageHealth).toHaveBeenCalledTimes(3);
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 	});
-	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
+	it("checks fail-closed usage health on the model prompt setup switches to", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const setupTarget = getBundledModel("anthropic", "claude-sonnet-4-6");
 		if (!primaryModel || !setupTarget) throw new Error("Expected bundled setup-handoff models");
@@ -3821,10 +3821,10 @@ describe("AgentSession retry fallback", () => {
 
 		await session.prompt("Change models during setup");
 
-		// The run's route hook reads the usage once more: the fail-closed reserve passes over the only candidate, so the
-		// run ends with the route stop `no_route` before any pre-call check or request.
-		expect(usageHealth).toHaveBeenCalledTimes(2);
-		expect(usageChecks).toEqual([primaryModel.id, setupTarget.id]);
+		// The only check is the run's route hook's, on the model setup switched to: the fail-closed reserve passes over
+		// the only candidate, so the run ends with the route stop `no_route` before any pre-call check or request.
+		expect(usageHealth).toHaveBeenCalledTimes(1);
+		expect(usageChecks).toEqual([setupTarget.id]);
 		expect(session.lastRouteStop?.code).toBe("no_route");
 		expect(requestedModels).toEqual([]);
 	});
