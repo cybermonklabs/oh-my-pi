@@ -1,7 +1,7 @@
 /**
  * RPC `new_session` with a caller-chosen id, raced by a CLI launch that claims the same new id first: the RPC host's
- * request is refused as the id check refuses it, rather than opening a session under a random id, and the host keeps
- * its current session.
+ * request is refused as the id check refuses it, rather than opening a session under a random id, and the refusal
+ * changes nothing: the host keeps its current session, its running side question and its dictation capture.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -11,6 +11,7 @@ import { loadSessionFile, readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
+const rpcAgent = path.join(import.meta.dir, "fixtures", "session-id-rpc-race-agent.ts");
 const racePreload = path.join(import.meta.dir, "fixtures", "session-id-rpc-race-preload.ts");
 
 /** The environment overrides of an omp process with an isolated home. */
@@ -129,34 +130,34 @@ interface RaceResult {
 	before: { sessionId: string; sessionFile: string | undefined };
 	/**
 	 * Once `new_session` settled: the message it was refused with (undefined when it opened a session), the host's
-	 * current session id, whether the session it had before still holds its lease, the host's model requests, and the
-	 * session files written so far.
+	 * current session, whether the session it had still holds its lease and its file is unchanged, the session files in
+	 * the host's session directory, the side question's status, and what stopping the dictation capture returned.
 	 */
 	settled: {
 		refusal: string | undefined;
 		sessionId: string;
+		sessionFile: string | undefined;
 		formerLeaseHeld: boolean;
-		modelRequests: number;
+		formerFileUnchanged: boolean;
 		storedSessionIds: (string | undefined)[];
+		sideQuestion: string | undefined;
+		dictation: { text: string };
 	};
-	/** After the host's next prompt: its current session, and the user messages in its former session's file. */
+	/** After the host's next prompt: its current session, and the user messages in the file of the session it had. */
 	prompted: { sessionId: string; sessionFile: string | undefined; formerFileUserTexts: string[] };
 	winner: { exitCode: number; stderr: string; modelRequests: number };
-	/** The ids of the session files left in the directory once both processes are gone. */
-	storedSessionIds: (string | undefined)[];
 }
 
 /**
  * An RPC `new_session` with the new id `sessionId`, raced by a CLI launch `-p hello --session-id <sessionId>`. The RPC
- * process passes its last id check and pauses before its claim; the launch then starts, finds the id unused, claims
- * it, and pauses before writing; then the RPC process goes on to its claim, and prompts once `new_session` settled, as
- * a host does. Each process has its own home and model.
+ * host has a stored session, a running side question and a recording dictation capture. It passes the RPC handler's
+ * id check first and pauses; the launch then starts in `sessionDir`, finds the id unused, claims it, and pauses before
+ * writing; then the host goes on, and prompts once `new_session` settled. Each process has its own home.
  */
 async function raceRpcNewSession(sessionDir: string, sessionId: string): Promise<RaceResult> {
 	using loserHome = TempDir.createSync("@omp-rpc-session-id-race-loser-");
 	using winnerHome = TempDir.createSync("@omp-rpc-session-id-race-winner-");
 	using signals = TempDir.createSync("@omp-rpc-session-id-race-signals-");
-	using loserModel = await startModel(loserHome.join("agent"));
 	using winnerModel = await startModel(winnerHome.join("agent"));
 	const raceEnv = (role: "loser" | "winner"): Record<string, string> => ({
 		OMP_RACE_ROLE: role,
@@ -164,17 +165,22 @@ async function raceRpcNewSession(sessionDir: string, sessionId: string): Promise
 		OMP_RACE_SIGNALS: signals.path(),
 	});
 	const loser = new RpcClient({
-		command: [process.execPath, "--preload", racePreload, cliEntry],
-		cwd: sessionDir,
+		command: [process.execPath, "--preload", racePreload, rpcAgent],
+		cwd: loserHome.path(),
 		env: { ...homeEnv(loserHome.path()), ...raceEnv("loser") },
-		model: "fake/fake-model",
-		sessionDir,
-		args: ["--no-extensions"],
 	});
 	let winnerProc: Pick<Bun.Subprocess, "exitCode" | "kill"> | undefined;
 	try {
 		await loser.start();
+		await loser.promptAndWait("first");
+		const thinking = Promise.withResolvers<void>();
+		loser.onBtwDelta(() => thinking.resolve());
+		const side = await loser.btw("a side question");
+		await thinking.promise;
+		await loser.dictationStart("race");
 		const before = await loser.getState();
+		const formerFile = before.sessionFile!;
+		const formerText = await Bun.file(formerFile).text();
 		const opened = loser.newSession({ sessionId }).then(
 			() => undefined,
 			(err: unknown) => (err instanceof Error ? err.message : String(err)),
@@ -209,13 +215,18 @@ async function raceRpcNewSession(sessionDir: string, sessionId: string): Promise
 		await pausedAt(signals.path(), "winner", winner.exited);
 		await Bun.write(signals.join("loser-go"), "");
 		const refusal = await opened;
+		const state = await loser.getState();
 		const { held } = await loser.getSessionLease([before.sessionId]);
+		const sideQuestion = (await loser.getBtwHistory()).find(record => record.id === side.id)?.status;
 		const settled = {
 			refusal,
-			sessionId: (await loser.getState()).sessionId,
+			sessionId: state.sessionId,
+			sessionFile: state.sessionFile,
 			formerLeaseHeld: held.includes(before.sessionId),
-			modelRequests: loserModel.requests,
-			storedSessionIds: await storedSessionIds(sessionDir),
+			formerFileUnchanged: (await Bun.file(formerFile).text()) === formerText,
+			storedSessionIds: await storedSessionIds(path.dirname(formerFile)),
+			sideQuestion,
+			dictation: await loser.dictationStop(),
 		};
 		await loser.promptAndWait("hello");
 		const after = await loser.getState();
@@ -228,10 +239,9 @@ async function raceRpcNewSession(sessionDir: string, sessionId: string): Promise
 			prompted: {
 				sessionId: after.sessionId,
 				sessionFile: after.sessionFile,
-				formerFileUserTexts: before.sessionFile ? await userTexts(before.sessionFile) : [],
+				formerFileUserTexts: await userTexts(formerFile),
 			},
 			winner: { exitCode, stderr: await winnerStderr, modelRequests: winnerModel.requests },
-			storedSessionIds: await storedSessionIds(sessionDir),
 		};
 	} finally {
 		await loser.stop();
@@ -240,26 +250,29 @@ async function raceRpcNewSession(sessionDir: string, sessionId: string): Promise
 }
 
 describe("RPC new_session raced by another launch", () => {
-	it("refuses an RPC new_session whose new id a CLI launch claimed first and keeps the current session", async () => {
+	it("refuses an RPC new_session whose new id a CLI launch claimed first and changes nothing", async () => {
 		using dir = TempDir.createSync("@omp-rpc-session-id-race-");
 		const id = crypto.randomUUID();
-		const { before, settled, prompted, winner, storedSessionIds: stored } = await raceRpcNewSession(dir.path(), id);
+		const { before, settled, prompted, winner } = await raceRpcNewSession(dir.path(), id);
 		expect(winner.exitCode, winner.stderr).toBe(0);
 		expect(winner.modelRequests).toBeGreaterThan(0);
-		// Refused before the current session was torn down: the same session, its lease still held, nothing written.
+		// Refused before anything changed: the same session with its lease and its file, nothing new written, and the
+		// side question and the dictation capture still running.
 		expect(settled).toEqual({
 			refusal: expect.stringContaining(`Session id ${id} is already in use.`),
 			sessionId: before.sessionId,
+			sessionFile: before.sessionFile,
 			formerLeaseHeld: true,
-			modelRequests: 0,
-			storedSessionIds: [],
+			formerFileUnchanged: true,
+			storedSessionIds: [before.sessionId],
+			sideQuestion: "running",
+			dictation: { text: "hello world" },
 		});
 		// The next prompt goes to that session.
-		expect({ ...prompted, storedSessionIds: stored }).toEqual({
+		expect(prompted).toEqual({
 			sessionId: before.sessionId,
 			sessionFile: before.sessionFile,
-			formerFileUserTexts: ["hello"],
-			storedSessionIds: [id, before.sessionId].sort(),
+			formerFileUserTexts: ["first", "hello"],
 		});
 	}, 120_000);
 });

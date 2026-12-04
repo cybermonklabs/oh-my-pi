@@ -1,7 +1,7 @@
 /**
  * Preload for the RPC `new_session` race in `session-explicit-id-rpc-race.test.ts`: it pauses a process between its
  * check and its claim of `OMP_RACE_SESSION_ID`, so that another process can act in between. With
- * `OMP_RACE_ROLE=loser` (an RPC process) it pauses just after the last check of the id before the claim. With
+ * `OMP_RACE_ROLE=loser` (an RPC process) it pauses just after the RPC handler's check of the id. With
  * `OMP_RACE_ROLE=winner` (a CLI launch) it pauses just after `SessionManager.create` claimed the id, before anything is
  * written. On pausing it writes the file `<OMP_RACE_SIGNALS>/<role>-paused` (not stdout, which carries the RPC
  * protocol); it goes on when the file `<OMP_RACE_SIGNALS>/<role>-go` exists.
@@ -27,17 +27,18 @@ const pause = (): void => {
 };
 
 if (role === "loser") {
-	// The RPC handler checks the id first, then `AgentSession#newSession` checks it again before it claims it: pause
-	// after that second check.
+	// Pause after the first check of the id: the RPC handler's, before it stops dictation or closes the side question.
 	const assertSessionIdAvailable = SessionManager.prototype.assertSessionIdAvailable;
-	let checks = 0;
+	let paused = false;
 	SessionManager.prototype.assertSessionIdAvailable = async function (
 		this: SessionManager,
 		id: string,
 		sessionDir?: string,
 	): Promise<void> {
 		await assertSessionIdAvailable.call(this, id, sessionDir);
-		if (id === sessionId && ++checks === 2) pause();
+		if (id !== sessionId || paused) return;
+		paused = true;
+		pause();
 	};
 } else {
 	const create = SessionManager.create.bind(SessionManager);
