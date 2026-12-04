@@ -22,6 +22,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, SessionManager } from "../session/session-manager";
+import type { ThinkingLevelCeiling } from "../thinking/levels";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { EventBus } from "../utils/event-bus";
@@ -81,6 +82,8 @@ import type { AgentDefinition } from "./types";
 
 /** Custom type of the message that names a revived subagent's unavailable custom tools to its model. */
 const UNAVAILABLE_CUSTOM_TOOLS_NOTICE = "unavailable-custom-tools";
+/** Custom type of the message that says a revived subagent runs above its effort ceiling, the parent's model at its lowest. */
+const EFFORT_CEILING_NOTICE = "effort-ceiling-not-honoured";
 
 /**
  * Ambient context the reviver needs at revive time. The top-level session is kept LIVE and read at each
@@ -139,6 +142,11 @@ export interface PreparedColdRevive {
 	readonly customTools: readonly CustomTool[];
 	/** Names of the custom tools no live kernel serves. */
 	readonly unavailableTools: readonly string[];
+	/**
+	 * Where neither the stored model nor the parent's can run at or below the effort ceiling: the notice the revived
+	 * session records, as it runs on the parent's model at its lowest effort. Undefined otherwise.
+	 */
+	readonly ceilingNotice: string | undefined;
 	/**
 	 * The provider offline mode holds every request to: the live parent's, read with the live `models.offline`
 	 * setting (null where the parent has no model); undefined while offline mode is off.
@@ -325,10 +333,10 @@ export async function prepareColdRevive(
 	const allowedProvider = cfgOffline.get(live.settingsParent) ? (parentModel?.provider ?? null) : undefined;
 	const guard = subagentDispatchAssertion(allowedProvider, undefined);
 	const perCall = isPerCallRecord(parts, init);
-	// As on `main`: the live ceiling holds a per-call worker; a record of any other spawn gets none.
-	const ceiling = perCall ? taskEffortCeiling(settingsParent) : undefined;
+	const ceiling = coldReviveEffortCeiling(parts, perCall, settingsParent);
 	let model: ExplicitBuildModel | undefined;
 	let grants: PerCallGrantInputs | undefined;
+	let ceilingNotice: string | undefined;
 	if (perCall) {
 		const identity = parts.model ? parts.model.model : init.perCallModelIdentity;
 		const level = parts.thinking ? parts.thinking.thinkingLevel : init.perCallThinkingLevel;
@@ -351,16 +359,19 @@ export async function prepareColdRevive(
 			guard,
 		});
 	} else if (parts.model) {
-		model = await chooseColdReviveModel({
+		const choice = await chooseColdReviveModel({
 			id: target.id,
 			identity: parts.model.model,
 			level: parts.thinking?.thinkingLevel ?? undefined,
 			models,
 			modelRegistry,
+			ceiling,
 			fallback: parentModel,
 			mayUseParent: mayReviveUseParentModel(init),
 			guard,
 		});
+		model = choice.model;
+		ceilingNotice = choice.ceilingNotice;
 	}
 	let prewalkTarget: Model | undefined;
 	if (parts.prewalk) {
@@ -387,6 +398,7 @@ export async function prepareColdRevive(
 		grants,
 		customTools: tools.customTools,
 		unavailableTools: tools.unavailable,
+		ceilingNotice,
 		allowedProvider,
 		parentPolicy: parent ? parent.policy : rootTools && parentPolicy(rootTools),
 	};
@@ -430,6 +442,20 @@ function coldReviveSettingsParent(
 /** Whether the subagent's model came from a per-call `model`: the spec's flag, else the record's. */
 function isPerCallRecord(parts: SpawnSpecParts, init: PersistedSessionInit): boolean {
 	return parts.model ? parts.model.perCallModel : init.perCallModel === true;
+}
+
+/**
+ * The effort ceiling of a revive from the stored session: `main`'s, the live {@link taskEffortCeiling}, where the
+ * spawn set one. It is never capped at the level the record stores, so a `task.maxEffort` raised since the spawn
+ * holds, as on `main`. A per-call spawn always sets one; any other did where its record stores that level (an effort
+ * hint), which the revive reads for this alone.
+ */
+function coldReviveEffortCeiling(
+	parts: SpawnSpecParts,
+	perCall: boolean,
+	settings: Settings,
+): ThinkingLevelCeiling | undefined {
+	return perCall || parts.thinking?.thinkingLevelCeiling !== undefined ? taskEffortCeiling(settings) : undefined;
 }
 
 /** The agent the spawn selected, as the live discovery scope finds it now: what its grants rest on. */
@@ -533,7 +559,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		customTools: [...prepared.customTools],
 		// The main session whose tree the revived agent joins: the one its record names, else the live root's.
 		rootSessionId: spec.rootSessionId,
-		thinkingLevelCeiling: spawnSpec.perCallModel ? taskEffortCeiling(settingsParent) : undefined,
+		thinkingLevelCeiling: coldReviveEffortCeiling(parts, spawnSpec.perCallModel, settingsParent),
 		// Offline mode holds every request to the live parent's provider; a per-call model is held to the
 		// operator's grants as they are now, and to the live effort ceiling, as on `main`.
 		assertDispatchModel: subagentDispatchAssertion(
@@ -586,6 +612,21 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		if ((parts.thinking ? parts.thinking.thinkingLevel : init.perCallThinkingLevel) === null) {
 			session.setThinkingLevel(undefined);
 		}
+	}
+	// The ceiling notice holds only while the session runs on the model it names: a switch since the spawn passed
+	// the ceiling check.
+	const notedModel = prepared.model?.model;
+	if (
+		prepared.ceilingNotice &&
+		notedModel &&
+		session.model &&
+		formatModelStringWithRouting(session.model) === formatModelStringWithRouting(notedModel)
+	) {
+		// The same mechanism as the unavailable tools below, shown in the transcript.
+		await session.sendCustomMessage(
+			{ customType: EFFORT_CEILING_NOTICE, content: prepared.ceilingNotice, display: true },
+			{ deliverAs: "nextTurn" },
+		);
 	}
 	if (prepared.unavailableTools.length > 0) {
 		// After the transcript, so the held prompt, the tool list and the conversation keep their bytes.
@@ -668,6 +709,7 @@ function coldReviveSpawnSpec(
 		v: SPAWN_SPEC_VERSION,
 		model: parts.model?.model ?? null,
 		thinkingLevel: parts.thinking?.thinkingLevel ?? null,
+		thinkingLevelCeiling: parts.thinking?.thinkingLevelCeiling,
 		perCallModel: perCall,
 		prewalk: parts.prewalk,
 		settings: parts.settings ?? legacySubagentSettings(id, init, settingsParent),
