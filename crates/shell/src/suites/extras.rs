@@ -482,6 +482,35 @@ async fn the_callers_xtrace_does_not_trace_the_commands_xargs_runs() {
 	}
 }
 
+/// An exported `SHELLOPTS` that lists `xtrace` does not trace the command that
+/// `timeout` or `nohup` runs for `xargs` or `env`: both exec it and start no
+/// shell, and bash reads `SHELLOPTS` only when a bash process starts. The
+/// caller traces its own lines, and none is the command's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exported_shellopts_does_not_trace_the_command_timeout_and_nohup_run() {
+	for (command, traces, stdout) in [
+		("echo x | xargs timeout 5 /usr/bin/printf '%s\\n'", 3, "x\n"),
+		("env nohup /usr/bin/printf 'y\\n'", 2, "y\n"),
+	] {
+		let line = format!("set -x; export SHELLOPTS; {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!((ran.status, ran.stdout.as_str()), (0, stdout), "{line}: {}", ran.stderr);
+		// `export SHELLOPTS`, the command's own words, and for `xargs` its input.
+		let traced: Vec<&str> = ran
+			.stderr
+			.lines()
+			.filter(|line| line.starts_with('+'))
+			.collect();
+		assert_eq!(traced.len(), traces, "{line}: {traced:?}");
+		assert!(
+			traced
+				.iter()
+				.all(|line| !line.starts_with("+ /usr/bin/printf")),
+			"{line}: the command was traced: {traced:?}"
+		);
+	}
+}
+
 /// Turning `xtrace` off for a callout keeps `$-` and `$SHELLOPTS` in sync
 /// for shell code the callout runs itself (`env eval`), also behind a
 /// wrapper callout (`env env eval`, `xargs env eval`), without rewriting an
