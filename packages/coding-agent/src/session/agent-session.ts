@@ -47,7 +47,7 @@ import {
 	resolveTelemetry,
 	type StreamFn,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
-	type ThinkingLevel,
+	ThinkingLevel,
 	type ToolChoiceDirective,
 	type ToolExecution,
 	unpairedToolCallTail,
@@ -250,13 +250,7 @@ import { cfgSecretsEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
-import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	parseConfiguredThinkingLevel,
-	shouldDisableReasoning,
-	toReasoningEffort,
-} from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, type ConfiguredThinkingLevel, parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
@@ -634,6 +628,7 @@ import {
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
 	cfgSkillful,
+	cfgThinkingBudgets,
 	cfgTierAdvisor,
 	cfgTierAnthropic,
 	cfgTierGoogle,
@@ -3461,6 +3456,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed]) : disposed;
 			return sideStreamFn(model, context, {
 				...options,
+				// The main loop's thinking budgets and Kimi Code API format, read per request as the session's primary
+				// stream reads them: a side request that sends the main request's prefix (a side turn, the handoff, an
+				// on-demand compaction) reads its cache only with the same thinking parameters, on the same endpoint.
+				thinkingBudgets:
+					options?.thinkingBudgets ?? this.agent.thinkingBudgets ?? cfgThinkingBudgets.get(this.settings),
+				kimiApiFormat: resolveKimiApiFormat(this.settings, options?.kimiApiFormat),
 				beforeDispatch: agentPauseGate.dispatchHold(lifetime, options?.beforeDispatch),
 			});
 		};
@@ -4017,7 +4018,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			providerSessionState: this.#providerSessionState,
 			preferWebsockets: model => resolveWebsocketPreference(this.settings, model),
 			model: () => this.model,
-			thinkingLevel: () => this.thinkingLevel,
+			// The level the main loop sends, the agent's: a compaction request that sends the main request's prefix keeps
+			// its effort. Exact for `off` and every effort; no level reads as the compaction's default, as it did.
+			thinkingLevel: () => (this.agent.state.disableReasoning ? ThinkingLevel.Off : this.agent.state.thinkingLevel),
 			isDisposed: () => this.#isDisposed,
 			// A session held to its own chain never promotes to a model outside it.
 			modelFallbackDisabled: () => this.#disableModelFallback || config.exclusiveRetryFallbackRole !== undefined,
@@ -16437,14 +16440,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Whether {@link runEphemeralTurn} would honor a `maxTokens` cap on the current model without
 	 * otherwise changing the request. On budget-thinking models a cap forces thinking off; when the
-	 * session thinks, that changes the thinking parameters, which providers key their prompt caches
+	 * main loop thinks, that changes the thinking parameters, which providers key their prompt caches
 	 * on. Callers whose cap is optional send one only when this holds.
 	 */
 	ephemeralMaxTokensPreservesRequest(): boolean {
 		const model = this.model;
 		if (!model || ephemeralMaxTokensRejection(model)) return false;
 		const budgetThinking = model.thinking?.mode === "budget" || model.thinking?.mode === "anthropic-budget-effort";
-		return !budgetThinking || shouldDisableReasoning(this.thinkingLevel);
+		// The thinking state the side turn sends, as the main loop does: the agent's.
+		return !budgetThinking || this.agent.state.disableReasoning === true;
 	}
 
 	/**
@@ -16607,11 +16611,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				promptCacheKey: this.getPromptCacheKeyForModel(model) ?? this.agent.sessionId,
 				preferWebsockets: resolveWebsocketPreference(this.settings, model),
 				providerSessionState: this.#providerSessionState,
-				reasoning: toReasoningEffort(this.thinkingLevel),
+				// The main loop's thinking settings: providers key the cached conversation on them (Anthropic's
+				// thinking parameters, OpenAI's `reasoning.effort`). The side stream adds the main loop's budgets.
+				// `minimizeEffort` is the caller's own choice.
+				reasoning: this.agent.state.thinkingLevel,
 				minimizeEffort: args.minimizeEffort,
 				// Budget-thinking transports can raise explicit caps to make room for their
 				// default thinking budget. A side turn's cap is a hard resource boundary.
-				disableReasoning: shouldDisableReasoning(this.thinkingLevel) || cappedBudgetThinking,
+				disableReasoning: this.agent.state.disableReasoning || cappedBudgetThinking,
 				hideThinkingSummary: this.agent.hideThinkingSummary,
 				serviceTier: this.#models.effectiveServiceTier(model),
 				maxTokens: args.maxTokens,

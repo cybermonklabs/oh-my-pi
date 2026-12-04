@@ -13,7 +13,6 @@ import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types
 import type { SessionManager } from "./session-manager";
 
 import { cfgCompactionHandoffSaveToDisk } from "./context-settings";
-import { cfgThinkingBudgets } from "./settings";
 
 function createHandoffFileName(date = new Date()): string {
 	const fileTimestamp = date.toISOString().replace(/[:.]/g, "-");
@@ -156,11 +155,9 @@ export class SessionHandoff {
 					serviceTier: this.#host.effectiveServiceTier(model),
 					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
 					// The live turn's thinking settings: providers key the cached conversation on them (Anthropic's
-					// thinking parameters, OpenAI's `reasoning.effort`). The budgets fall back to the settings as the
-					// session's primary stream does.
+					// thinking parameters, OpenAI's `reasoning.effort`). The side stream adds the main loop's budgets.
 					reasoning: this.#host.agent.state.thinkingLevel,
 					disableReasoning: this.#host.agent.state.disableReasoning,
-					thinkingBudgets: this.#host.agent.thinkingBudgets ?? cfgThinkingBudgets.get(this.#host.settings),
 					initiatorOverride: "agent",
 					signal: handoffSignal,
 				},

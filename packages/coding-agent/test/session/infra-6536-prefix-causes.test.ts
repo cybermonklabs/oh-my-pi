@@ -6,12 +6,14 @@
  * that sends the block.
  */
 import { type } from "@oh-my-pi/omptype";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -24,7 +26,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
@@ -45,6 +47,8 @@ import {
 	withoutCacheControl,
 	wireToolTokens,
 } from "../helpers/anthropic-gateway";
+import { asGlobalFetch } from "../helpers/fetch-mock";
+import { answer as completionsAnswer, type GatewayRequest } from "../helpers/openai-gateway";
 
 /** The guidelines block the extension below appends. */
 const GUIDE = "Look a symbol up in the code graph before you read the files that may define it.";
@@ -72,6 +76,17 @@ async function sendCard(session: AgentSession, text: string): Promise<void> {
 	await session.waitForIdle();
 }
 
+/** How a gateway process of the suite below runs; see its `runProcess`. */
+interface ProcessOptions {
+	reply?: (turn: number) => Response;
+	settings?: Record<string, unknown>;
+	model?: string;
+	compat?: Partial<Model<"anthropic-messages">["compat"]>;
+	contextFilesFromDisk?: boolean;
+	skills?: Skill[];
+	extensions?: ExtensionFactory[];
+}
+
 describe("an extension's before_agent_start system prompt at every kind of run start", () => {
 	const cleanups: (() => void)[] = [];
 	afterEach(() => {
@@ -82,22 +97,16 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	 * One process on the session file (a new session without one), with {@link appendsGuide} loaded. `nextRequest` resolves
 	 * once the gateway answered one more request than it had when it was called. The gateway answers with `reply` (a
 	 * text reply by default), `settings` override the session's settings, and the session runs on the gateway's `model`
-	 * (claude-opus-5-5 unless given). The process is given its context file's text, unless `contextFilesFromDisk` has it
-	 * read its context files from disk (`AGENTS.md` in `dir`) at each rebuild. It starts with no skills, or with
-	 * `skills`, to which the skill directories its `extensions` return from `resources_discover` add.
+	 * (claude-opus-5-5 unless given), with `compat` over its compat flags where given. The process is given its context
+	 * file's text, unless `contextFilesFromDisk` has it read its context files from disk (`AGENTS.md` in `dir`) at each
+	 * rebuild. It starts with no skills, or with `skills`, to which the skill directories its `extensions` return from
+	 * `resources_discover` add.
 	 */
 	async function runProcess(
 		dir: TempDir,
 		sessionFile: string | undefined,
 		steps: (session: AgentSession, nextRequest: () => Promise<void>) => Promise<void>,
-		options: {
-			reply?: (turn: number) => Response;
-			settings?: Record<string, unknown>;
-			model?: string;
-			contextFilesFromDisk?: boolean;
-			skills?: Skill[];
-			extensions?: ExtensionFactory[];
-		} = {},
+		options: ProcessOptions = {},
 	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
 		const waiting: (() => void)[] = [];
 		const { requests, restore } = mockGatewayFetch(turn => {
@@ -115,6 +124,10 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const modelId = options.model ?? "claude-opus-5-5";
 		const model = modelRegistry.find("anthropic", modelId);
 		if (!model) throw new Error(`Expected the gateway's ${modelId}`);
+		if (options.compat) {
+			if (!isAnthropicMessagesModel(model)) throw new Error(`Expected the gateway's Anthropic ${modelId}`);
+			model.compat = { ...model.compat, ...options.compat };
+		}
 		const sessionManager = sessionFile
 			? await SessionManager.open(sessionFile)
 			: SessionManager.create(dir.path(), dir.join("sessions"));
@@ -398,15 +411,18 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	}, 60_000);
 
 	/**
-	 * A prompt run on the gateway's `modelId`, at `thinkingLevel` where one is given, then a handoff: the handoff request
-	 * continues the run's request, and sends its tool_choice (none) and its thinking parameters.
+	 * A prompt run on the gateway's `modelId`, at `thinkingLevel` where one is given, then the side request `side` sends:
+	 * the side request continues the run's request, and sends its tool_choice (none) and its thinking parameters. The
+	 * gateway answers with `reply`, and `settings` and `compat` go to {@link runProcess}. Returns both requests.
 	 */
-	async function expectHandoffReadsRun(
+	async function expectSideRequestReadsRun(
 		modelsYml: string,
 		modelId: string,
-		thinkingLevel?: ThinkingLevel,
-	): Promise<void> {
-		using dir = TempDir.createSync("@pi-prefix-causes-handoff-");
+		thinkingLevel: ThinkingLevel | undefined,
+		side: (session: AgentSession) => Promise<unknown>,
+		options: Pick<ProcessOptions, "reply" | "settings" | "compat"> = {},
+	): Promise<MessagesRequest[]> {
+		using dir = TempDir.createSync("@pi-prefix-causes-side-request-");
 		await Bun.write(dir.join("models.yml"), modelsYml);
 		const { requests } = await runProcess(
 			dir,
@@ -414,38 +430,206 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			async session => {
 				if (thinkingLevel !== undefined) session.setThinkingLevel(thinkingLevel);
 				await session.prompt("task");
-				await session.handoff();
+				await side(session);
 			},
-			{ settings: { "compaction.keepRecentTokens": 1 }, model: modelId },
+			{
+				...options,
+				settings: { "compaction.keepRecentTokens": 1, ...options.settings },
+				model: modelId,
+			},
 		);
 
 		expect(requests).toHaveLength(2);
-		const [prompted, handoff] = requests;
-		expectContinues(prompted, handoff);
+		const [prompted, sideRequest] = requests;
+		expectContinues(prompted, sideRequest);
 		// No request of the run sends a tool_choice, and Anthropic keys the messages cache on it.
 		expect(prompted).not.toHaveProperty("tool_choice");
-		expect(handoff).not.toHaveProperty("tool_choice");
+		expect(sideRequest).not.toHaveProperty("tool_choice");
 		// Anthropic keys the messages cache on the thinking parameters too.
 		expect(prompted?.thinking).toBeDefined();
-		expect({ thinking: handoff?.thinking, effort: handoff?.output_config?.effort }).toEqual({
+		expect({ thinking: sideRequest?.thinking, effort: sideRequest?.output_config?.effort }).toEqual({
 			thinking: prompted?.thinking,
 			effort: prompted?.output_config?.effort,
 		});
+		return requests;
+	}
+
+	/** The gateway's `models.yml` with claude-sonnet-4-5, which thinks on a token budget, beside claude-opus-5-5. */
+	function gatewayModelsWithSonnet45Yml(): string {
+		return `${gatewayModelsYml()}      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`;
 	}
 
 	it("O13: a handoff right after a run reads the run's cached prompt", async () => {
-		await expectHandoffReadsRun(gatewayModelsYml(), "claude-opus-5-5");
+		await expectSideRequestReadsRun(gatewayModelsYml(), "claude-opus-5-5", undefined, session => session.handoff());
 	}, 60_000);
 
 	it("O13: a handoff right after a run on a budget-thinking model sends the run's thinking budget", async () => {
 		// The run's budget for `low` is the `thinkingBudgets.low` setting, not the provider's own default.
-		await expectHandoffReadsRun(
-			`${gatewayModelsYml()}      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`,
-			"claude-sonnet-4-5",
-			ThinkingLevel.Low,
+		await expectSideRequestReadsRun(gatewayModelsWithSonnet45Yml(), "claude-sonnet-4-5", ThinkingLevel.Low, session =>
+			session.handoff(),
 		);
 	}, 60_000);
+
+	it("N6: a side turn on a budget-thinking model sends the main loop's thinking budget", async () => {
+		// A `/btw` side turn after the run sends the run's `thinkingBudgets.low` budget, not the provider's own default.
+		await expectSideRequestReadsRun(gatewayModelsWithSonnet45Yml(), "claude-sonnet-4-5", ThinkingLevel.Low, session =>
+			runBtwTurn(session, {
+				question: "What was the last answer?",
+				conversationKey: "btw:budget",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			}),
+		);
+	}, 60_000);
+
+	/**
+	 * {@link runProcess} options under which claude-sonnet-4-5 on the gateway stands in for a model that thinks on a
+	 * token budget and compacts on Anthropic's Messages route, as Bedrock's Sonnet 4.6 does: the gateway answers the
+	 * second request with an on-demand compaction block.
+	 */
+	const budgetOnDemandCompaction: Pick<ProcessOptions, "reply" | "settings" | "compat"> = {
+		compat: { supportsServerCompaction: true, bedrockMessagesApi: true },
+		settings: { "compaction.enabled": false, "compaction.methodOrder": ["remote"], "compaction.keepRecentTokens": 1 },
+		reply: turn =>
+			turn === 2
+				? streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction")
+				: answer(turn, { cacheWriteTokens: 100 }),
+	};
+
+	// The on-demand compaction request sends the summarized prefix as the run sent it, so it reads the run's cached
+	// prompt only with the run's `thinkingBudgets.low` budget.
+	it("N6: a compaction request on a budget-thinking model sends the main loop's thinking budget", async () => {
+		const [, compaction] = await expectSideRequestReadsRun(
+			gatewayModelsWithSonnet45Yml(),
+			"claude-sonnet-4-5",
+			ThinkingLevel.Low,
+			session => session.compact(undefined, { suppressContinuation: true }),
+			budgetOnDemandCompaction,
+		);
+		// Precondition: the second request is the on-demand compaction.
+		expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+	}, 60_000);
+
+	// A collab guest applies the host's thinking level to the agent alone (`collab/guest.ts`): here the session's level
+	// stays `low` while the main loop sends `high`. The compaction request must send the main request's thinking budget.
+	it("N6: a compaction request after the agent alone changes its level sends the main loop's effort", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-compaction-agent-level-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsWithSonnet45Yml());
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.Low);
+				session.agent.setThinkingLevel(toReasoningEffort(ThinkingLevel.High));
+				session.agent.setDisableReasoning(shouldDisableReasoning(ThinkingLevel.High));
+				await session.prompt("task");
+				await session.compact(undefined, { suppressContinuation: true });
+			},
+			{ ...budgetOnDemandCompaction, model: "claude-sonnet-4-5" },
+		);
+
+		expect(requests).toHaveLength(2);
+		const [prompted, compaction] = requests;
+		// Preconditions: the main request thinks at the agent's `high` (the `thinkingBudgets.high` budget), and the
+		// second request is the on-demand compaction.
+		expect(prompted?.thinking).toMatchObject({ budget_tokens: 16384 });
+		expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+		expectContinues(prompted, compaction);
+		expect(compaction?.thinking).toEqual(prompted?.thinking);
+	}, 60_000);
+
+	// A collab guest applies the host's thinking level to the agent alone (`collab/guest.ts`): here the session's level
+	// stays `low` while the main loop sends thinking off. A cap on a side turn then changes no thinking parameter, so the
+	// cap check must allow it, and the capped side turn must read the main request's cached prompt.
+	it("N6: the side-turn cap check reads the thinking settings the main loop sends", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-side-cap-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsWithSonnet45Yml());
+		let capPreservesRequest: boolean | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.Low);
+				session.agent.setThinkingLevel(toReasoningEffort(ThinkingLevel.Off));
+				session.agent.setDisableReasoning(shouldDisableReasoning(ThinkingLevel.Off));
+				await session.prompt("task");
+				// As the composer prediction does: the cap only where it leaves the request unchanged.
+				capPreservesRequest = session.ephemeralMaxTokensPreservesRequest();
+				await session.runEphemeralTurn({ promptText: "Predict.", maxTokens: capPreservesRequest ? 64 : undefined });
+			},
+			{ model: "claude-sonnet-4-5" },
+		);
+
+		expect(capPreservesRequest).toBe(true);
+		expect(requests).toHaveLength(2);
+		const [prompted, side] = requests;
+		expectContinues(prompted, side);
+		expect(side?.thinking).toEqual(prompted?.thinking);
+	}, 60_000);
 });
+
+/** Where Kimi Code takes each API format's requests. */
+const KIMI_ENDPOINTS = {
+	anthropic: "https://api.kimi.com/coding/v1/messages",
+	openai: "https://api.kimi.com/coding/v1/chat/completions",
+} as const;
+
+// `providers.kimiApiFormat` sends a Kimi Code model's requests in the API format it names, over the one its catalog row
+// resolves, and each format's endpoint keeps a prompt cache of its own. A side turn after a main request must go out in
+// that request's format and continue its tools and messages.
+it("N6: a side turn on a Kimi Code model goes out in the main loop's API format", async () => {
+	using dir = TempDir.createSync("@pi-prefix-causes-kimi-side-");
+	const k3 = getBundledModel<"openai-completions">("kimi-code", "k3");
+	// K3 in Anthropic's format by its catalog row; the setting below sends it in OpenAI's.
+	const model: Model<"openai-completions"> = { ...k3, compat: { ...k3.compat, kimiApiFormat: "anthropic" } };
+	const sent: { format: keyof typeof KIMI_ENDPOINTS; body: GatewayRequest }[] = [];
+	const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (request, init) => {
+			const url = String(request instanceof Request ? request.url : request);
+			const format =
+				url === KIMI_ENDPOINTS.anthropic ? "anthropic" : url === KIMI_ENDPOINTS.openai ? "openai" : undefined;
+			if (!format) throw new Error(`Unexpected request to ${url}`);
+			sent.push({ format, body: JSON.parse(requestBodyText(init) ?? "{}") });
+			return format === "anthropic" ? answer(sent.length) : completionsAnswer("openai-completions", sent.length);
+		}),
+	);
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("kimi-code", "kimi-test-key");
+	try {
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+			settings: Settings.isolated({ "providers.kimiApiFormat": "openai" }),
+			model,
+			toolNames: ["read"],
+			contextFiles: [],
+			skills: [],
+		});
+		try {
+			await session.prompt("task");
+			await runBtwTurn(session, {
+				question: "What was the last answer?",
+				conversationKey: "btw:kimi",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			});
+		} finally {
+			await session.dispose();
+		}
+	} finally {
+		fetchSpy.mockRestore();
+		authStorage.close();
+	}
+
+	expect(sent.map(request => request.format)).toEqual(["openai", "openai"]);
+	const [prompted, side] = sent.map(request => request.body);
+	expect(withoutCacheControl(side?.tools)).toBe(withoutCacheControl(prompted?.tools));
+	expect(withoutCacheControl(side?.messages?.slice(0, prompted?.messages?.length))).toBe(
+		withoutCacheControl(prompted?.messages),
+	);
+}, 60_000);
 
 const PROBE = "probe_result";
 
