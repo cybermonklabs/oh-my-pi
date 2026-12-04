@@ -1040,7 +1040,7 @@ describe("compaction skill re-invocation", () => {
 				expect(await wait(branched, "the branch to install")).toMatchObject({ cancelled: false });
 				expect(manager.getSessionId()).not.toBe(oldId);
 				const draftImage: ImageContent = { type: "image", data: PIXEL_PNG, mimeType: "image/png" };
-				let expectedDraft: string | undefined;
+				let expectedDraft = "";
 				let resend: Promise<void> | undefined;
 				if (afterRollback === "draft") {
 					expectedDraft = shownText(mode, `${text} [Image #2]\n\n${DRAFT_TEXT} [Image #1]`, [draftImage, image]);
