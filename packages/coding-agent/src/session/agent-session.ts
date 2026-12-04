@@ -13765,17 +13765,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Listeners are preserved and will continue receiving events.
 	 * @param options - Optional initial messages and parent session path
 	 * @returns true if completed, false if cancelled by hook
-	 * @throws SessionIdError when `options.sessionId` is not a lowercase UUID or another session carries it; the
-	 *   current session stays.
+	 * @throws SessionIdError when `options.sessionId` is not a lowercase UUID, another session carries it, or another
+	 *   process claims it first; the current session stays.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.newSession(options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
 		this.#assertVibeSessionTransitionAllowed("start a new session");
+		const newSessionOptions: NewSessionOptions = {
+			...options,
+			additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
+		};
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
+		// Claimed before anything below tears the current session down, so a process that claimed the id since the check
+		// is refused here; the new session joins this claim when the manager switches to it.
+		using _sessionIdClaim =
+			options?.sessionId === undefined
+				? undefined
+				: this.sessionManager.claimSessionIdForNewSession(options.sessionId, newSessionOptions);
 		const previousSessionFile = this.sessionFile;
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
@@ -13816,10 +13826,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush();
 				}
-				await this.sessionManager.newSession({
-					...options,
-					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
-				});
+				await this.sessionManager.newSession(newSessionOptions);
 				await this.#secrets.load([]);
 				this.#restoreSamplingOverrides();
 				this.ttsrManager?.resetSession();
