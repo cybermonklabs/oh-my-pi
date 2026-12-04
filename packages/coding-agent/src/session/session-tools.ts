@@ -131,6 +131,7 @@ import {
 	isPromptSectionKind,
 	type PromptSectionChange,
 	type PromptSectionRef,
+	type PromptSectionSpan,
 	promptSectionKey,
 	promptSections,
 	SKILLS_SECTION,
@@ -696,34 +697,87 @@ function withheldChangeDeadline(change: WithheldChange): string {
 const UNKNOWN_SKILL_REDISCOVERY_INTERVAL_MS = 2_000;
 
 /**
- * `blocks`, a system prompt's, with each instruction section's text ({@link promptSections}) replaced in place
- * by a mark that names the section.
+ * Removes a `<repo-rules>` block left with no `<file>` section after {@link sectionFrame} dropped context files the
+ * compared prompt lacks, along with the auto-loaded context-file line that follows it directly (not when `<dir-context>`
+ * keeps that line after itself) and the blank lines that parted it from its neighbours.
  */
-function sectionFrame(blocks: readonly string[]): string[] {
+function stripEmptyRepoRules(block: string): string {
+	const lines = block.split("\n");
+	const contextEnd = lines.indexOf("</project-context>");
+	if (contextEnd < 0) return block;
+	const open = lines.indexOf("<repo-rules>");
+	if (open < 0 || open >= contextEnd) return block;
+	const close = lines.lastIndexOf("</repo-rules>", contextEnd - 1);
+	if (close <= open) return block;
+	for (let i = open + 1; i < close; i++) {
+		if (lines[i].includes("\u0000")) return block;
+	}
+	let after = close + 1;
+	while (after < contextEnd && lines[after].trim().length === 0) after++;
+	if (after < contextEnd && lines[after].startsWith("Context files above auto-loaded.")) {
+		after++;
+	} else {
+		after = close + 1;
+	}
+	let start = open;
+	while (start > 0 && lines[start - 1].trim().length === 0) start--;
+	while (after < contextEnd && lines[after].trim().length === 0) after++;
+	return [...lines.slice(0, start), ...lines.slice(after)].join("\n");
+}
+
+/**
+ * `blocks`, a system prompt's, with each instruction section's text (`sections`, its {@link promptSections} with
+ * spans) replaced in place by a mark that names the section, but for a context file `others` (the section keys of the
+ * prompt it is compared with) lacks: that file is left out with the line breaks before it, which are all that part a
+ * `<file>` element of `<repo-rules>` from its neighbours, and an emptied `<repo-rules>` block with its auto-loaded
+ * line goes too, so the frame is the one the prompt without that file has.
+ */
+function sectionFrame(
+	blocks: readonly string[],
+	sections: readonly PromptSectionSpan[],
+	others: ReadonlySet<string>,
+): string[] {
 	const frame = [...blocks];
-	const sections = promptSections(blocks, { withSpans: true });
+	const droppedBlocks = new Set<number>();
 	// Work backwards so that replacing a span does not move any span we have yet to replace.
 	for (let i = sections.length - 1; i >= 0; i--) {
 		const section = sections[i];
 		const { blockIndex, start, end } = section;
 		const block = frame[blockIndex];
-		const mark = `\u0000${promptSectionKey(section)}\u0000`;
+		const key = promptSectionKey(section);
+		if (section.kind === "file" && !others.has(key)) {
+			frame[blockIndex] = block.slice(0, start).trimEnd() + block.slice(end);
+			droppedBlocks.add(blockIndex);
+			continue;
+		}
+		const mark = `\u0000${key}\u0000`;
 		frame[blockIndex] = block.slice(0, start) + mark + block.slice(end);
+	}
+	for (const blockIndex of droppedBlocks) {
+		frame[blockIndex] = stripEmptyRepoRules(frame[blockIndex]);
 	}
 	return frame;
 }
 
 /**
  * Whether `built` differs from `base` in the texts of instruction sections alone ({@link changedSections}): putting
- * the text each changed section has in `built` in its place in `base` gives `built`. A build that adds or removes a
- * section, or changes anything outside the sections, differs elsewhere: a section's text holds its own lines alone,
- * so the change gives no place, separator or surrounding text to apply it with. A first skill is such a build: it
- * adds the `<skills>` section with the template's `# Skills & Rules` heading, the line before the list and the
- * `Read relevant skills first` bullet around it, and it turns on the skills hint of `bash`'s description; a
- * refresh that renders it commits as without the section rule ({@link SessionTools.refreshBaseSystemPrompt}).
+ * the text each changed section has in `built` in its place in `base` gives `built`. A context file is a whole
+ * `<file>` element, so a build that adds or removes one under `<repo-rules>` (including the first or the last context
+ * file, whose `<repo-rules>` wrapper and auto-loaded note carry no other state) differs in it alone, and its notice
+ * gives it whole: a file a slow preparation step read after its deadline, which an earlier build went out without
+ * (`buildSystemPrompt`'s fallback), is such a change. A build that adds or removes any other section, or changes
+ * anything outside the sections, differs elsewhere: a section's text holds its own lines alone, so the change gives no
+ * place, separator or surrounding text to apply it with. A first skill is such a build: it adds the `<skills>` section
+ * with the template's `# Skills & Rules` heading, the line before the list and the `Read relevant skills first` bullet
+ * around it, and it turns on the skills hint of `bash`'s description; a refresh that renders it commits as without the
+ * section rule ({@link SessionTools.refreshBaseSystemPrompt}).
  */
 function differsInSectionsAlone(base: readonly string[], built: readonly string[]): boolean {
-	return sameItems(sectionFrame(base), sectionFrame(built));
+	const baseSections = promptSections(base, { withSpans: true });
+	const builtSections = promptSections(built, { withSpans: true });
+	const baseKeys = new Set(baseSections.map(section => promptSectionKey(section)));
+	const builtKeys = new Set(builtSections.map(section => promptSectionKey(section)));
+	return sameItems(sectionFrame(base, baseSections, builtKeys), sectionFrame(built, builtSections, baseKeys));
 }
 
 /** First contiguous occurrence of `run` in `blocks` at or after `from`; -1 when absent or `run` is empty. */

@@ -7,6 +7,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
@@ -408,6 +409,63 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("<skills>");
 		expect(notices[0]).toContain("- fixture-check: Checks the fixture.");
+	}, 60_000);
+
+	// A slow file system holds the context file of an additional workspace root past the five-second deadline of the
+	// prompt's preparation, so the first requests go out without it while its read goes on. A forced rebuild after the
+	// read ends (here a skills refresh) takes the file: the next request must keep the system prompt the previous one
+	// sent and tell the file at its tail, or the provider writes the system prompt and every message to its cache again.
+	it("O11: a context-file step that passed the deadline at the first build keeps the sent system prompt at the next rebuild", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-late-context-file-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const root = dir.join("shared");
+		const sharedAgentsMd = dir.join("shared", "AGENTS.md");
+		await Bun.write(sharedAgentsMd, "Format the shared code with prettier.\n");
+		const readable = Promise.withResolvers<void>();
+		const stat = fs.promises.stat.bind(fs.promises);
+		const slowStat = vi.spyOn(fs.promises, "stat").mockImplementation((async (
+			file: fs.PathLike,
+			options?: fs.StatOptions,
+		) => {
+			if (file === sharedAgentsMd) await readable.promise;
+			return stat(file, options);
+		}) as typeof fs.promises.stat);
+		cleanups.push(() => slowStat.mockRestore());
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				readable.resolve();
+				await session.refreshSkills();
+				await session.prompt("next");
+				await session.compact();
+				await session.prompt("after the compaction");
+			},
+			{
+				contextFilesFromDisk: true,
+				settings: {
+					"workspace.additionalDirectories": [root],
+					"compaction.methodOrder": ["soft"],
+					"compaction.keepRecentTokens": 1,
+				},
+			},
+		);
+
+		const [prompted, next] = requests;
+		const compacted = requests.at(-1);
+		if (!prompted || !next || !compacted) throw new Error("Expected the requests around the compaction");
+		// Precondition: the first request went out with the step's fallback, without the root's context file.
+		expect(copiesIn(prompted.system, "Format the shared code with prettier.")).toBe(0);
+		expectContinues(prompted, next);
+		const notices = instructionSectionNotices(next);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(sharedAgentsMd);
+		expect(notices[0]).toContain("Format the shared code with prettier.");
+		// Once a compaction rewrites the messages, the system prompt carries the late file directly and drops the notice.
+		expect(textOf(compacted.messages.at(-1))).toContain("after the compaction");
+		expect(copiesIn(compacted.system, "Format the shared code with prettier.")).toBe(1);
+		expect(instructionSectionNotices(compacted)).toEqual([]);
 	}, 60_000);
 
 	/**
