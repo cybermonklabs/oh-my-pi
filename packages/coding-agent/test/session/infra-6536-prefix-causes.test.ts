@@ -17,6 +17,7 @@ import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -2458,6 +2459,62 @@ it("O7: a prompt that takes no tool call starts no speculative tool work or suba
 		updates.mockRestore();
 		discovery.mockRestore();
 		subagents.mockRestore();
+	}
+}, 60_000);
+// On a turn that takes no tool call, the model can still stream an `edit` call. The loop must open no tool
+// argument stream and start no built-in `edit` native preview while the call streams, and emit no
+// `tool_stream_update` preview event.
+it("O7: a prompt that takes no tool call opens no argument stream or edit preview from a tool call it streams", async () => {
+	const openArgStream = vi.spyOn(EditTool.prototype, "openArgStream");
+	const streamUpdates: unknown[] = [];
+	const streamed = Promise.withResolvers<void>();
+	let last: unknown;
+	let fileTextAfter = "";
+	try {
+		const requests = await withForcedChoiceSession(
+			"claude-opus-5-5",
+			gatewayModelsYml(),
+			ThinkingLevel.High,
+			turn =>
+				turn === 2
+					? heldAfterBlock(
+							toolCallAnswer(
+								turn,
+								"edit",
+								{ path: "note.txt", old_text: "alpha\n", new_text: "beta\n" },
+								{ cacheWriteTokens: 100 },
+							),
+							() => streamed.promise,
+						)
+					: answer(turn, { cacheWriteTokens: 100 }),
+			async session => {
+				const targetPath = `${session.sessionManager.getCwd()}/note.txt`;
+				await Bun.write(targetPath, "alpha\n");
+				session.subscribe(event => {
+					if (event.type === "tool_stream_update") streamUpdates.push(event);
+					if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") {
+						streamed.resolve();
+					}
+				});
+				await session.prompt("task");
+				await session.prompt("wrap up", { toolChoice: "none" });
+				last = session.messages.at(-1);
+				fileTextAfter = await Bun.file(targetPath).text();
+			},
+			["read", "edit"],
+		);
+
+		// Preconditions: the turn takes no tool call, and the `edit` call its reply streamed did not run.
+		expect(requests).toHaveLength(2);
+		expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+		expect(last).toMatchObject({ role: "toolResult", toolName: "edit", details: { executed: false } });
+		expect(fileTextAfter).toBe("alpha\n");
+		expect({ opens: openArgStream.mock.calls.length, streamUpdates }).toEqual({
+			opens: 0,
+			streamUpdates: [],
+		});
+	} finally {
+		openArgStream.mockRestore();
 	}
 }, 60_000);
 
