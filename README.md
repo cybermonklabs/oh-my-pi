@@ -223,3 +223,12 @@ cybermonklabs/legion:
 - NEXT: at 1abadcf1 run the 24 row files ($S/rowfiles10.txt), notes/r10/list-00..03 (03 --check) and notes/r9/h8/rest-00..13; failures
   only at the head go back to the owning slice; then fill LISTTABLE/REST in notes/round8-reply-draft.md (head 43d71d8a -> 1abadcf1, tree,
   add the usage-limit exception to Kimi 2's row) and post it under d477170e; report to Main.
+### Round 8 done at 10:25Z
+- legion/LINUX-2309-v6 = 53d7e365142fa8e89826d12d2d508f96fd327759 (12 commits on ba438879; tree 0565955fa5 = legion/LINUX-2309-v8-int aca7921435).
+- Advisor gaps A-C (R8Advisor): legion/LINUX-2309-v8-advisor-routes ba4a780e46; rows model-route-rows-round8-advisor-routes.test.ts (4).
+- Final runs at 53d7e365: rows 177/0 (9mvk5); list 267 files (notes/r11/list-0*) 3,751 pass, 1 fail (snapcompact 5 s timeout; alone 4x at head
+  and 4x at 87d725fd, one fail each), 96 skip, types 0; rest 2,306 files (notes/r11/rest-*) 30,795/9/1,964: the 8 known (also at e4d04bba
+  and ba438879) + setup-cli 5 s timeout (alone 1 of 4 fails at head, 1 of 5 at 87d725fd).
+- Controls legion/LINUX-2309-v8-ctl2-<base> (notes/r11/ctls11.txt), Jobs r11ctl-<base>: ba43 44/133, 7f9a 53/124, d7d6 53/124, 756d 65/112,
+  9aa5 95/82, e23d 113/64, 87d7 153/24; round-8 rows (23) all fail at 87d725fd; row (i) passes at each.
+- Reply: dispatch://LINUX-2309/comment/dced561f-6c20-4675-818b-60b6aeee1d46 (notes/round8-reply.md). Running Jobs: none.
