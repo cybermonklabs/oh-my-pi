@@ -125,6 +125,13 @@ export function serviceTierForModel(
 	return resolveModelServiceTier(tiers, model);
 }
 
+/** Snapshot of the active thinking configuration for rolling back a withdrawn queued batch. */
+export interface ThinkingStateSnapshot {
+	thinkingLevel: ThinkingLevel | undefined;
+	autoThinking: boolean;
+	autoResolvedLevel: Effort | undefined;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface ModelControlsHost {
 	agent: Agent;
@@ -817,6 +824,55 @@ export class ModelControls {
 			this.setThinkingLevel(floor);
 		}
 		return true;
+	}
+
+	/** Captures the active thinking configuration so a withdrawn queued-batch commit can roll back `applyChillax`. */
+	snapshotThinkingState(): ThinkingStateSnapshot {
+		return {
+			thinkingLevel: this.#thinkingLevel,
+			autoThinking: this.#autoThinking,
+			autoResolvedLevel: this.#autoResolvedLevel,
+		};
+	}
+
+	/**
+	 * Restores thinking state captured by {@link snapshotThinkingState}, fitted to the current model and the effort
+	 * ceiling as {@link setThinkingLevel} fits a level: a rollback that kept a model the user picked meanwhile lands
+	 * the snapshot on a model it was not taken on.
+	 */
+	restoreThinkingState(snapshot: ThinkingStateSnapshot): void {
+		const model = this.#model;
+		const ceiling = this.#thinkingLevelCeiling;
+		let thinkingLevel: ThinkingLevel | undefined;
+		if (snapshot.autoThinking && snapshot.autoResolvedLevel === undefined) {
+			// Auto that no classification resolved yet thinks at the model's provisional level.
+			thinkingLevel = clampThinkingLevelToCeiling(model, resolveProvisionalAutoLevel(model), ceiling);
+		} else {
+			const resolved = resolveThinkingLevelForModel(
+				model,
+				clampThinkingLevelToCeiling(model, snapshot.thinkingLevel, ceiling),
+			);
+			thinkingLevel =
+				resolved === ThinkingLevel.Off ? resolved : clampThinkingLevelToCeiling(model, resolved, ceiling);
+		}
+		const autoResolvedLevel = snapshot.autoResolvedLevel === undefined ? undefined : toReasoningEffort(thinkingLevel);
+		const changed =
+			this.#thinkingLevel !== thinkingLevel ||
+			this.#autoThinking !== snapshot.autoThinking ||
+			this.#autoResolvedLevel !== autoResolvedLevel;
+		this.#thinkingLevel = thinkingLevel;
+		this.#autoThinking = snapshot.autoThinking;
+		this.#autoResolvedLevel = autoResolvedLevel;
+		this.#applyThinkingLevelToAgent(thinkingLevel);
+		if (changed) {
+			const configured: ConfiguredThinkingLevel | undefined = snapshot.autoThinking ? AUTO_THINKING : thinkingLevel;
+			this.#host.sessionManager.appendThinkingLevelChange(thinkingLevel, configured);
+			this.#host.emit({
+				type: "thinking_level_changed",
+				thinkingLevel,
+				...(snapshot.autoThinking ? { configured: AUTO_THINKING, resolved: autoResolvedLevel } : {}),
+			});
+		}
 	}
 
 	/**
