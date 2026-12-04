@@ -1701,7 +1701,7 @@ describe("AgentSession retry delay cap", () => {
 		}
 	});
 
-	it("ends a long OpenCode Go usage limit on the spent budget when its only earlier cross-provider fallback refused in the turn", async () => {
+	it("goes back to the primary once its cooldown ends when a long OpenCode Go usage limit leaves no fallback (its only cross-provider fallback refused in the turn)", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const alternateOpenCodeModel = getBundledModel("opencode-go", "deepseek-v4-pro");
 		const exhaustedModel = getBundledModel("opencode-go", "deepseek-v4-flash");
@@ -1731,6 +1731,7 @@ describe("AgentSession retry delay cap", () => {
 				{
 					throw: "429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000",
 				},
+				{ content: ["The primary answered once its cooldown ended."] },
 			],
 		});
 		const requestedModels: string[] = [];
@@ -1780,13 +1781,14 @@ describe("AgentSession retry delay cap", () => {
 		await session.waitForIdle();
 
 		// gpt-5.5 refused earlier in the turn, so the walk after the usage limit
-		// passes over it: the primary is in its cooldown and OpenCode Go is
-		// excluded, so nothing is switched to and the spent budget ends the turn.
+		// passes over it, and OpenCode Go is excluded: the walk waits for the
+		// primary's cooldown (within retry.maxDelayMs) and goes back to it.
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 			`${exhaustedModel.provider}/${exhaustedModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
 		expect(fallbackEvents.map(event => event.to)).toEqual([
 			`${alternateOpenCodeModel.provider}/${alternateOpenCodeModel.id}`,
@@ -1797,9 +1799,8 @@ describe("AgentSession retry delay cap", () => {
 			expect(call[0]).toBeLessThan(300_000);
 		}
 		const last = lastAssistant(session);
-		expect(last.stopReason).toBe("error");
-		expect(last.errorMessage).toStartWith("Retry budget exhausted after 1 retry: ");
-		expect(last.errorMessage).toContain("429 Weekly usage limit reached");
+		expect(last.stopReason).toBe("stop");
+		expect(last.content).toEqual([{ type: "text", text: "The primary answered once its cooldown ended." }]);
 	});
 
 	it("walks a long OpenCode Go usage limit past the other OpenCode Go model to the chain's cross-provider fallback", async () => {

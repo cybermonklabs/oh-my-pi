@@ -1056,6 +1056,8 @@ describe("subagent runtime fallback on a real provider error", () => {
 			[named, listed, other],
 			namedWorkerSettings({
 				"task.namedModelFallback": false,
+				// The named model still cools (45 to 75 s) when the listed one fails: past this bound the task ends.
+				"retry.maxDelayMs": 1_000,
 				"retry.fallbackChains": { [NAMED]: [OTHER], [LISTED]: [OTHER], default: [OTHER] },
 			}),
 			{ modelOverride: [NAMED, LISTED] },
