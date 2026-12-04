@@ -2637,32 +2637,32 @@ export class SessionAdvisors {
 		advisor.batchTokens = incomingTokens;
 		const fits = this.#advisorContextFit(advisor, incomingTokens);
 		// The history is brought to a form that the route the batch's hook will take (the router's answer now) reads
-		// and fits, before the batch's first request, as a session's history is when its run changes route
-		// (`SessionMaintenance.fitContextToRoute`); a route the agent already holds is judged as it was installed (its
-		// window fitted). The advisor keeps no history behind a provider-native compaction: a route that cannot replay
-		// one gets the batch on a fresh context at the current primary cursor (the runtime's re-prime), which every
-		// route reads.
+		// and fits, before the batch's first request, whether or not automatic compaction is on and whether that route
+		// is a new one or the one the history grew on: a request its route cannot hold only overflows. A route the
+		// agent already holds is judged as it was installed (its window fitted). The advisor keeps no history behind a
+		// provider-native compaction: a route that cannot replay one gets the batch on a fresh context at the current
+		// primary cursor (the runtime's re-prime), which every route reads.
 		const routeNow = this.#advisorRouteNow(advisor, fits);
-		const newRoute = formatModelStringWithRouting(routeNow) !== formatModelStringWithRouting(agent.state.model);
-		let advisorModel = newRoute ? routeNow : agent.state.model;
+		let advisorModel =
+			formatModelStringWithRouting(routeNow) === formatModelStringWithRouting(agent.state.model)
+				? agent.state.model
+				: routeNow;
 		if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) return true;
 		if (fits(advisorModel)) return false;
 		const compactionMethod = this.#advisorCompactionMethod();
-		// A new route takes no history it does not fit, with automatic compaction off too; with no method configured
-		// to compact it, the batch goes on a fresh context.
-		if (!compactionMethod) return newRoute;
-		if (cfgCompaction.get(this.#host.settings).enabled) {
-			// 1. Try promotion first. A promotion writes the requested model only, so the history is fitted to the
-			// route the batch's hook will take for it, not to the target alone: while the target cools a route of its
-			// chain serves, and only a window the history fits takes the batch while another such route is open.
-			if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
-				advisorModel = this.#advisorRouteNow(advisor, fits);
-				if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) return true;
-				if (fits(advisorModel)) return false;
-			}
-		} else if (!newRoute) {
-			// Automatic compaction off: the route the history grew on keeps it as it is.
-			return false;
+		// With no method configured to compact it, the batch goes on a fresh context.
+		if (!compactionMethod) return true;
+		// 1. Try promotion first, under automatic compaction. A promotion writes the requested model only, so the
+		// history is fitted to the route the batch's hook will take for it, not to the target alone: while the target
+		// cools a route of its chain serves, and only a window the history fits takes the batch while another such
+		// route is open.
+		if (
+			cfgCompaction.get(this.#host.settings).enabled &&
+			(await this.#promoteAdvisorContextModel(advisor, advisorModel, signal))
+		) {
+			advisorModel = this.#advisorRouteNow(advisor, fits);
+			if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) return true;
+			if (fits(advisorModel)) return false;
 		}
 		const compactionSettings = resolveMethodSettings(
 			resolveModelCompactionSettings(this.#host.settings, advisorModel),
