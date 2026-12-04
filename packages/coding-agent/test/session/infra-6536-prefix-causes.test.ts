@@ -1107,6 +1107,94 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(continued?.system));
 	}, 60_000);
 
+	// The same when the user stops the run `agent.continue()` started after its request went out and before any of
+	// its reply came back: that request sent the bare base, so the `/btw` side turn must send it too.
+	it("N11: a /btw side turn after a run stopped before any reply came sends the prompt that run sent", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-stopped-after-send-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const sent = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await session.refreshBaseSystemPrompt();
+				session.agent.appendMessage({ role: "user", content: "go on", timestamp: Date.now() });
+				const run = session.agent.continue();
+				await sent.promise;
+				session.agent.abort();
+				released.resolve();
+				await run;
+				await runBtwTurn(session, {
+					question: "What prompt went out on the stopped run?",
+					conversationKey: "btw:stopped-after-send",
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+			},
+			{
+				reply: turn => {
+					if (turn !== 2) return answer(turn, { cacheWriteTokens: 100 });
+					sent.resolve();
+					return heldOpen(answer(turn, { cacheWriteTokens: 100 }), released.promise);
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(3);
+		const [prompted, stopped, sideRequest] = requests;
+		// Preconditions: the first run sent the extension's block, and the stopped run did not.
+		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+		expect(withoutCacheControl(stopped?.system)).not.toContain(GUIDE);
+		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(stopped?.system));
+	}, 60_000);
+
+	// The extension appends its block to the first run's prompt and another block to the second run's, and the second
+	// run stops in its `context` hook before its request goes out. After an idle base rebuild, a `/btw` side turn must
+	// send the prompt the first run sent: the second run's prompt never reached the provider.
+	it("N11: a /btw side turn after a run stopped before its request went out sends the prompt the run before it sent", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-stopped-before-send-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const otherGuide = "Run the focused test file after each change.";
+		let runs = 0;
+		let stop: (() => void) | undefined;
+		const stopsSecond: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				runs++;
+				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
+			});
+			pi.on("context", () => {
+				if (runs === 2) stop?.();
+				return undefined;
+			});
+		};
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				stop = () => session.agent.abort();
+				await session.prompt("task");
+				await session.prompt("next task");
+				await session.refreshBaseSystemPrompt();
+				await runBtwTurn(session, {
+					question: "Which guide was actually sent?",
+					conversationKey: "btw:stopped-before-send",
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+			},
+			{ extensions: [stopsSecond], replaceExtensions: true },
+		);
+
+		// Preconditions: the second run prepared its prompt, and only the first run's request and the side turn went out.
+		expect(runs).toBe(2);
+		expect(requests).toHaveLength(2);
+		const [prompted, sideRequest] = requests;
+		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
+		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
+	}, 60_000);
+
 	/**
 	 * A prompt run on the gateway's `modelId`, at `thinkingLevel` where one is given, then the side request `side` sends:
 	 * the side request continues the run's request, and sends its tool_choice (none) and its thinking parameters. The
