@@ -2115,9 +2115,10 @@ export class SessionAdvisors {
 	}
 
 	/**
-	 * Whether `advisor` passes over `model`: it refused the advisor's content, or is a route the batch walked away
-	 * from. A route that cannot replay the advisor's provider-native compaction is not passed over: the batch's
-	 * maintenance gives it a history it reads ({@link #maintainAdvisorContext}).
+	 * Whether `advisor` passes over `model` whatever else is open: it refused the advisor's content, or is a route
+	 * the batch walked away from. A route that cannot replay the advisor's provider-native compaction is only
+	 * passed over while another open route keeps the history ({@link #advisorRouteRequest}); when it serves, the
+	 * batch's maintenance gives it a history it reads ({@link #maintainAdvisorContext}).
 	 */
 	#advisorExcludes(advisor: ActiveAdvisor, model: Model): boolean {
 		const route = formatModelStringWithRouting(model);
@@ -2180,9 +2181,13 @@ export class SessionAdvisors {
 
 	/**
 	 * What the advisor's router is asked for a batch: {@link #advisorRouteCandidates}, passing over a route
-	 * {@link #advisorExcludes} names and, as the session's own runs do (`TurnRecovery.routeRequest`), a route other
-	 * than the requested model whose window the history does not fit (`fits`) while another candidate that is not
-	 * cooling holds it. The requested model is asked whatever its occupancy: the history compacts for it.
+	 * {@link #advisorExcludes} names and a route other than the requested model that does not keep the advisor's
+	 * history as it is while another candidate that is not cooling keeps it. A route keeps the history when it
+	 * replays the history's provider-native compaction and, as the session's own runs judge a route
+	 * (`TurnRecovery.routeRequest`), when the history fits its window (`fits`, once the batch was counted). A route
+	 * that does not keep it still serves when no other open route does, on the history its maintenance brings it to
+	 * (compacted, or a fresh context the route reads). The requested model is asked whatever it keeps, so the first
+	 * batch after its cooldown goes back to it.
 	 */
 	#advisorRouteRequest(
 		advisor: ActiveAdvisor,
@@ -2190,22 +2195,24 @@ export class SessionAdvisors {
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const candidates = this.#advisorRouteCandidates(advisor);
 		const excluded = (model: Model): boolean => this.#advisorExcludes(advisor, model);
-		if (!fits) return { candidates, excludes: candidate => excluded(candidate.model) };
+		const keeps = (model: Model): boolean =>
+			this.#canReplayAdvisorHistory(advisor, model) && (fits?.(model) ?? true);
 		const router = this.#host.modelRouter();
-		let anotherFits: boolean | undefined;
-		const unfit = (model: Model): boolean => {
-			if (fits(model)) return false;
-			anotherFits ??= candidates.some(
+		let anotherKeeps: boolean | undefined;
+		const passedOver = (model: Model): boolean => {
+			if (keeps(model)) return false;
+			anotherKeeps ??= candidates.some(
 				candidate =>
 					!excluded(candidate.model) &&
 					router.cooldown(candidate.model, candidate.spelling) === undefined &&
-					fits(candidate.model),
+					keeps(candidate.model),
 			);
-			return anotherFits;
+			return anotherKeeps;
 		};
 		return {
 			candidates,
-			excludes: candidate => excluded(candidate.model) || (candidate.requested !== true && unfit(candidate.model)),
+			excludes: candidate =>
+				excluded(candidate.model) || (candidate.requested !== true && passedOver(candidate.model)),
 		};
 	}
 
