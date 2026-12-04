@@ -427,7 +427,9 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	// runs sees the caller's functions, aliases, traps, `set -x` or `enable`
 	// state, nor do they change the words above; only an exported
 	// `SHELLOPTS` passes `xtrace` on, as the environment. A command line is
-	// the invoking shell's.
+	// the invoking shell's; when a program's subshell runs it (awk's
+	// `system()`), it is that program's shell, whose options follow the
+	// `SHELLOPTS` the program holds ([`Script::as_program`]).
 	script.as_program = !matches!(program, Program::Line);
 	(script, plain)
 }

@@ -261,7 +261,10 @@ pub struct Script {
 	/// (`BASH_FUNC_name%%`), and so does the caller's exported `SHELLOPTS`,
 	/// `xtrace` included, as GNU's tools pass it on, unless the subshell runs
 	/// shell code itself (`env eval`): its `SHELLOPTS` then follows its own
-	/// options. What the subshell defines or sets itself is its own.
+	/// options. What the subshell defines or sets itself is its own. A command
+	/// line forked from a program's subshell is the shell that program starts:
+	/// an exported `SHELLOPTS` turns its options on, as bash does at startup,
+	/// and any other value is rewritten to its options.
 	pub as_program:      bool,
 }
 
@@ -3055,17 +3058,8 @@ impl ForkEdits {
 		{
 			vp.locale_gen = None;
 		}
-		let dialect = vp.mode.dialect();
-		// A program's subshell runs shell code itself only for a builtin of
-		// the shell (`env eval`, `xargs eval`): its `SHELLOPTS` then follows
-		// its own options. A program, a shell the engine runs itself, a tool
-		// or an extra gets the caller's `SHELLOPTS`, as GNU's tools pass it on.
-		let shell_code = self.as_program
-			&& self
-				.args
-				.as_ref()
-				.and_then(|args| args.first())
-				.is_some_and(|name| IntrinsicId::lookup(name, vp.mode).is_some());
+		let mode = vp.mode;
+		let dialect = mode.dialect();
 		let Some(image) = vp.image.as_mut() else {
 			return;
 		};
@@ -3076,13 +3070,33 @@ impl ForkEdits {
 			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
 				image.del(Key::Trap(key));
 			}
+			let exported_functions = hide_shell_commands(image);
+			// A program's subshell runs shell code itself only for a builtin
+			// of the shell (`env eval`, `xargs eval`) that it still has once
+			// the caller's `enable` state is gone: its `SHELLOPTS` then
+			// follows its own options. A program, a shell the engine runs
+			// itself, a tool or an extra, and a name of a builtin this
+			// subshell lacks (a `strmatch` the caller loaded, `bind` in a
+			// program's shell), which starts the program of that name from
+			// the path, get the caller's `SHELLOPTS`, as GNU's tools pass it
+			// on.
+			let shell_code = self
+				.args
+				.as_ref()
+				.and_then(|args| args.first())
+				.and_then(|name| IntrinsicId::lookup(name, mode))
+				.is_some_and(|id| builtins::misc::usable_after_enable_reset(image, id));
 			state::clear_image_option(image, dialect, OptId::Xtrace, shell_code);
-			hide_shell_commands(image)
+			exported_functions
 				.into_iter()
 				.map(|(name, value)| (Some(name), Some(value)))
 				.chain(self.foreign_env)
 				.collect()
 		} else {
+			// A command line is a shell: the invoking shell, or the one a program
+			// starts (awk's `system()` forks from awk's own subshell above), whose
+			// options and `SHELLOPTS` must agree.
+			state::start_image_shell(image, dialect);
 			self.foreign_env
 		};
 		if !foreign_env.is_empty() {

@@ -634,6 +634,103 @@ async fn a_shell_a_callout_starts_gets_the_callers_exported_shellopts() {
 	}
 }
 
+/// A name that is a builtin only where the subshell has the caller's `enable`
+/// state or the user's profile (`strmatch`, which `enable -f` loads;
+/// `complete`, `compopt` and `bind`, which a program's shell lacks) starts
+/// the program of that name from the path in a callout. It runs no shell
+/// code, so it gets the caller's exported `SHELLOPTS` unchanged, `xtrace`
+/// included, as any other program does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_named_like_a_builtin_the_callout_lacks_gets_the_callers_shellopts() {
+	use std::os::unix::fs::symlink;
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().display();
+	for name in ["strmatch", "complete", "compopt", "bind"] {
+		// `env` run under another name prints its environment.
+		symlink("/usr/bin/env", dir.path().join(name)).unwrap();
+	}
+	for (setup, name) in [
+		("", "strmatch"),
+		("enable -f dummy strmatch; ", "strmatch"),
+		("", "complete"),
+		("", "compopt"),
+		("", "bind"),
+	] {
+		for command in [format!("env {name}"), format!("xargs {name} < /dev/null")] {
+			let line =
+				format!("set -x; export SHELLOPTS; export PATH={path}:\"$PATH\"; {setup}{command}");
+			let ran = run(&mut session_in(dir.path(), &[]), &line).await;
+			assert_eq!(ran.status, 0, "{line}: {}", ran.stderr);
+			let entries: Vec<&str> = ran
+				.stdout
+				.lines()
+				.filter_map(|line| line.strip_prefix("SHELLOPTS="))
+				.collect();
+			assert_eq!(entries.len(), 1, "{line}: unexpected SHELLOPTS entries: {entries:?}");
+			assert!(
+				entries[0].split(':').any(|opt| opt == "xtrace"),
+				"{line}: the program lost the caller's xtrace: {:?}",
+				entries[0]
+			);
+		}
+	}
+}
+
+/// A command line a program runs (awk's `system()`) is a shell that program
+/// starts. With no exported `SHELLOPTS` in the program's environment, the
+/// line has no `xtrace` and its `SHELLOPTS` agrees with `$-`: nothing of the
+/// caller's `set -x` reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_line_a_program_runs_has_the_options_its_shellopts_names() {
+	let show = r#"'BEGIN { system("echo \"$-\"; echo \"$SHELLOPTS\"") }'"#;
+	for command in [format!("echo x | xargs awk {show}"), format!("env awk {show}")] {
+		let line = format!("set -x; {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!(ran.status, 0, "{line}: {}", ran.stderr);
+		let lines: Vec<&str> = ran.stdout.lines().collect();
+		assert_eq!(lines.len(), 2, "{line}: {:?}", ran.stdout);
+		assert!(!lines[0].contains('x'), "{line}: $- has x: {:?}", lines[0]);
+		assert!(
+			!lines[1].split(':').any(|opt| opt == "xtrace"),
+			"{line}: SHELLOPTS lists xtrace: {:?}",
+			lines[1]
+		);
+	}
+}
+
+/// With the caller's `SHELLOPTS` exported, a command line a program runs
+/// (awk's `system()`) starts from it as a shell does, as bash does: it turns
+/// `xtrace` on, its `SHELLOPTS` agrees with `$-`, and what it starts gets the
+/// exported value, as for a shell started by `xargs sh -c`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_line_a_program_runs_takes_xtrace_from_an_exported_shellopts() {
+	let show = r#"'BEGIN { system("echo \"$-\"; echo \"$SHELLOPTS\"; /usr/bin/env") }'"#;
+	for command in [format!("echo x | xargs awk {show}"), format!("env awk {show}")] {
+		let line = format!("set -x; export SHELLOPTS; {command}");
+		let ran = run(&mut session(), &line).await;
+		assert_eq!(ran.status, 0, "{line}: {}", ran.stderr);
+		let lines: Vec<&str> = ran.stdout.lines().collect();
+		assert!(lines.len() > 2, "{line}: {:?}", ran.stdout);
+		assert!(lines[0].contains('x'), "{line}: $- lacks x: {:?}", lines[0]);
+		assert!(
+			lines[1].split(':').any(|opt| opt == "xtrace"),
+			"{line}: SHELLOPTS lacks xtrace: {:?}",
+			lines[1]
+		);
+		let entries: Vec<&str> = lines
+			.iter()
+			.filter_map(|line| line.strip_prefix("SHELLOPTS="))
+			.collect();
+		assert_eq!(entries.len(), 1, "{line}: unexpected SHELLOPTS entries: {entries:?}");
+		assert!(
+			entries[0].split(':').any(|opt| opt == "xtrace"),
+			"{line}: a program the line started lost xtrace: {:?}",
+			entries[0]
+		);
+	}
+}
+
 /// The commands xargs runs run none of the caller's DEBUG or ERR traps,
 /// even under `set -T` and `set -E`, as a program's children run none:
 /// each trap runs in the caller, once, for xargs, however many commands
