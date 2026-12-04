@@ -11071,6 +11071,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							messages.splice(staged, 1);
 							deliversPlan = undefined;
 						} else if (planReferenceMessage) planMark = this.#notePlanReferenceSent();
+						// Count against the installed transcript, not another turn's pending snapshot.
+						this.#stats.setPendingSnapshot(undefined);
 						snapshotPromptContext();
 					}
 					return state;
@@ -11123,7 +11125,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return false;
 				}
 			} finally {
-				if (!publishAtClaim) this.#stats.setPendingSnapshot(undefined);
+				this.#stats.setPendingSnapshot(undefined);
 			}
 			if (!options?.skipPostPromptRecoveryWait) {
 				await this.#waitForPostPromptRecovery(generation);

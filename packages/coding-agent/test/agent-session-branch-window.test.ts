@@ -61,6 +61,7 @@ import { type AgentClaimGate, TurnRecovery } from "@oh-my-pi/pi-coding-agent/ses
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -1813,6 +1814,92 @@ describe("AgentSession: queueOnly custom prompts, admission, reservation, retrie
 });
 
 describe("AgentSession: interleavings at the branch window", () => {
+	it("branch: a claim counts the installed transcript and its prompt once", async () => {
+		const { manager, abandoned } = await seededSessionFile();
+		const rawText = "Independent run on the installed transcript";
+		const rawRun = Promise.withResolvers<unknown>();
+		const window = holdAfterMove(() => rawRun.resolve(rejection(session.agent.prompt(userAgentMessage(rawText)))));
+		const model = recordingModel(window, ["Ready", "Client done", "Deferred done"]);
+		const raw = holdReply(model, rawText);
+		const clientReply = holdReply(model, LATE);
+		const { session, mock } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			mock: { responses: [raw.mock.handler, clientReply.mock.handler], handler: model.answer },
+		});
+
+		const clientWaiting = Promise.withResolvers<void>();
+		const hiddenWaiting = Promise.withResolvers<void>();
+		const waitForIdle = session.agent.waitForIdle.bind(session.agent);
+		vi.spyOn(session.agent, "waitForIdle")
+			.mockImplementationOnce(() => {
+				clientWaiting.resolve();
+				return waitForIdle();
+			})
+			.mockImplementationOnce(() => {
+				hiddenWaiting.resolve();
+				return waitForIdle();
+			});
+
+		const parked = observeGateWait();
+		const branched = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to move without installing");
+		const client = rejection(session.prompt(LATE, { throwOnDrop: true }));
+		await reached(parked, "the client to wait at the branch barrier");
+		expectNoRunInWindow(session, model);
+		window.release();
+		await reached(branched, "the branch to install");
+		expect(await branched).toBeUndefined();
+		expect(window.wasInstalled()).toBe(true);
+		await reached(raw.reached, "the independent run to reach its provider");
+		await reached(clientWaiting.promise, "the client to wait for the independent run");
+
+		// This ordinary turn takes a setup snapshot while the client waits ahead of it for the same run.
+		queueDeferredProbe(session);
+		await reached(hiddenWaiting.promise, "the hidden turn to snapshot its setup and wait for the Agent");
+		raw.release();
+		await reached(rawRun.promise, "the independent run to finish");
+		expect(await rawRun.promise).toBeUndefined();
+		await reached(clientReply.reached, "the client's claim to reach the provider before a response");
+		const sent = mock.calls.at(-1)?.context.messages;
+		if (!sent) throw new Error("Expected the client request");
+		expect(messageTexts(sent)).toEqual(["Retained", rawText, "Ready", LATE]);
+		const { tokenizer } = session.agent;
+		const expected =
+			computeNonMessageTokens(session, tokenizer, session.settings.revision) + tokenizer.countMessages(sent);
+		expect(session.getContextUsage()?.tokens).toBe(expected);
+
+		clientReply.release();
+		await reached(client, "the client and the hidden turn to finish");
+		expect(await client).toBeUndefined();
+		expect(model.texts().at(-1)).toContain(DEFERRED);
+	}, 30_000);
+
+	it("an ordinary prompt counts its history and prompt once while waiting for the provider", async () => {
+		const { manager } = await seededSessionFile();
+		const model = recordingModel(noWindow);
+		const reply = holdReply(model, AFTER);
+		const { session, mock } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			mock: reply.mock,
+		});
+
+		const prompt = rejection(session.prompt(AFTER));
+		await reached(reply.reached, "the ordinary turn to reach the provider before a response");
+		const sent = mock.calls.at(-1)?.context.messages;
+		if (!sent) throw new Error("Expected the ordinary request");
+		expect(messageTexts(sent)).toEqual(["Retained", "Abandoned", AFTER]);
+		const { tokenizer } = session.agent;
+		const expected =
+			computeNonMessageTokens(session, tokenizer, session.settings.revision) + tokenizer.countMessages(sent);
+		expect(session.getContextUsage()?.tokens).toBe(expected);
+
+		reply.release();
+		await reached(prompt, "the ordinary prompt to finish");
+		expect(await prompt).toBeUndefined();
+	}, 30_000);
+
 	it.each(["plain", "custom"] as const)(
 		"branch: a stale %s prompt is handed back while another client is in setup",
 		async kind => {
