@@ -176,8 +176,7 @@ export interface SubagentSpawnSpec {
 	thinkingLevel: ConfiguredThinkingLevel | null;
 	/**
 	 * The `task.maxEffort` the spawn's effort ceiling ran under; absent when it set none. A level, never the per-model
-	 * resolver. A revive from the stored session reads only whether it is there: it takes `main`'s live ceiling,
-	 * never capped at this level.
+	 * resolver: each build lowers it on its model by the live `task.maxEffortByModel`.
 	 */
 	thinkingLevelCeiling?: Effort;
 	/** The model came from a per-call `model`. */
