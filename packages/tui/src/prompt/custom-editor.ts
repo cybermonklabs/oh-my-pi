@@ -1523,6 +1523,7 @@ export class CustomEditor extends Editor {
 	 *  drained in FIFO order once the paste count returns to zero. A `draft` chunk
 	 *  arrived through {@link handleDraftEdit} and drains back through it. */
 	#pendingInput: (string | { draft: string } | Extract<NativeUiEvent, { type: "send" }>)[] = [];
+	#pasteInputDrained?: PromiseWithResolvers<void>;
 	#actionKeys = new Map<ConfigurableEditorAction, KeyId[]>(
 		Object.entries(DEFAULT_ACTION_KEYS).map(([action, keys]) => [action as ConfigurableEditorAction, [...keys]]),
 	);
@@ -1594,7 +1595,15 @@ export class CustomEditor extends Editor {
 	#onPasteSettled = (): void => {
 		this.#pasteInFlight--;
 		if (this.#pasteInFlight > 0) return;
-		this.#drainPendingInput();
+		try {
+			this.#drainPendingInput();
+		} finally {
+			// A replayed key can start another paste; the rest of the keys still have to run.
+			if (this.#pasteInFlight === 0) {
+				this.#pasteInputDrained?.resolve();
+				this.#pasteInputDrained = undefined;
+			}
+		}
 	};
 
 	#drainPendingInput(): void {
@@ -1619,6 +1628,12 @@ export class CustomEditor extends Editor {
 	/** True while a clipboard-image or image-path paste is still landing; later keys queue behind it. */
 	get pasteInFlight(): boolean {
 		return this.#pasteInFlight > 0;
+	}
+
+	/** Wait until the current paste lands and input held behind it has replayed. */
+	whenPasteInputDrained(): Promise<void> {
+		if (!this.pasteInFlight) return Promise.resolve();
+		return (this.#pasteInputDrained ??= Promise.withResolvers<void>()).promise;
 	}
 
 	capturesInput(data: string): boolean {

@@ -47,11 +47,10 @@ interface InvokeSkillCommandOptions {
 	/** With `queueOnly`: called with the messages the skill prompt pushed onto a queue (see `PromptOptions.onPromptQueued`). */
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 	/**
-	 * Called, in place of the editor hand-back, when a branch drops the skill before it reaches the agent and the
-	 * session hands nothing back. The editor hand-back puts the skill ahead of a draft typed meanwhile; `handBack`
-	 * puts its input back only in an editor that holds no draft, and returns whether it was taken.
+	 * If a branch drops the skill and the session hands nothing back, the caller chooses when to call `handBack`.
+	 * The hand-back returns the skill ahead of any draft, after a submission waiting for a paste.
 	 */
-	onPromptDropped?: (handBack: () => boolean) => void;
+	onPromptDropped?: (handBack: () => void) => void;
 	/**
 	 * Without `queueOnly`: prompts that must run after the skill, in order (see `PromptOptions.followUps`).
 	 * If the skill fails before reaching the session, it goes back to the editor with them as one list.
@@ -117,17 +116,17 @@ export async function invokeSkillCommandFromText(
 			restoreUndeliveredList(ctx, text, options);
 			return false;
 		}
-		// The session restores a dropped skill with its held follow-ups. Otherwise a branch's drop restores it here,
-		// ahead of a draft typed meanwhile as other input a branch drops goes. A caller's own `onPromptDropped` gets a
-		// hand-back that an editor holding a draft refuses, so the caller keeps the input.
+		// The session restores a dropped skill with its held follow-ups. Otherwise the skill comes back here.
+		// A caller can delay the hand-back to keep its batch in order.
 		const sessionHandsBack = !options?.queueOnly && (options?.followUps?.length ?? 0) > 0;
-		const dropped = { text, images: options?.images };
 		const onPromptDropped = sessionHandsBack
 			? undefined
-			: () =>
-					options?.onPromptDropped
-						? options.onPromptDropped(() => ctx.restoreDroppedPrompt(dropped))
-						: ctx.restoreDroppedPrompt({ ...dropped, branchDropped: true });
+			: () => {
+					const dropped = { text, images: options?.images, branchDropped: true };
+					const handBack = () => ctx.restoreDroppedPrompt(dropped);
+					if (options?.onPromptDropped) options.onPromptDropped(handBack);
+					else handBack();
+				};
 		const promptOptions = options?.queueOnly
 			? {
 					...built.options,
