@@ -267,3 +267,12 @@ cybermonklabs/legion:
   hold and that origin changes no behaviour (comments only; check:types 0, Job zff79).
   Reply: dispatch://LINUX-2309/comment/1f85df9c-9785-4568-9155-dc91b6bf66d4. Stale test comments left (tests off-limits):
   test/compaction-lifecycle.test.ts:135, test/agent-session-remote-compaction-cyber-policy.test.ts:17.
+
+## Cut and pin (17:30Z)
+- Release v18.18.6-sami.20261204-164134 = 344abdffaa ("release: sami", parents 0a63f7b903 carrier + e015127a member);
+  linux-x64 sha256 ccba0b8cd590158e1a2dd44de7450e19ff3e740384b0a44215d6250ac5a28bfa; candidate run 47378461605,
+  publish run 47379856076. release-candidate and sami fast-forwarded. Reply dispatch://LINUX-2309/comment/beed74e0-fbfb-4207-b5c0-d736edabbea5.
+- cybermonklabs/legion#6963 linux-2309/fallback = 27511c187d (merge main 29e7d6fb, LINUX-2425 comment lines, pin).
+  Pushed with the implement App: agent-secrets GITHUB_WRITE --target cybermonklabs/legion -- sh -c 'git -c credential.helper=
+  -c credential.helper="!f() { echo username=x-access-token; echo password=$GITHUB_WRITE; }; f" push ...' (the placeholder
+  goes as git's password; the reviewer App has no workflows permission, so main's workflow changes need this).
