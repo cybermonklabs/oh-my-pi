@@ -170,6 +170,8 @@ mod platform {
 			// `self.pidfd` unless it exits concurrently. If it exits, `getpgid`
 			// reports failure rather than dereferencing caller-owned memory.
 			let pgid = unsafe { libc::getpgid(self.pid) };
+			#[cfg(test)]
+			tests::after_getpgid();
 			if pgid > 0 { Some(pgid) } else { None }
 		}
 
@@ -254,6 +256,51 @@ mod platform {
 			.filter(|&pid| executable_path(pid).is_some_and(|resolved| resolved.as_os_str() == target))
 			.filter_map(Process::from_pid)
 			.collect()
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::{cell::RefCell, process::Command};
+
+		use super::Process;
+
+		thread_local! {
+			/// What this thread's next `group_id` runs right after `getpgid`.
+			static AFTER_GETPGID: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+		}
+
+		/// Runs and clears [`AFTER_GETPGID`].
+		pub(super) fn after_getpgid() {
+			if let Some(hook) = AFTER_GETPGID.take() {
+				hook();
+			}
+		}
+
+		/// `group_id` calls `getpgid` by numeric pid, which another process can
+		/// take once this one is reaped, even while a pidfd holds it. Reaping
+		/// the process right after `getpgid` stands in for pid reuse, which a
+		/// test cannot force.
+		#[test]
+		fn group_id_is_none_when_the_process_is_reaped_after_getpgid() {
+			let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+			let Some(pinned) = Process::from_pid(i32::try_from(child.id()).unwrap()) else {
+				let _ = child.kill();
+				let _ = child.wait();
+				panic!("a running process is pinned");
+			};
+			AFTER_GETPGID.set(Some(Box::new(move || {
+				let _ = child.kill();
+				let _ = child.wait();
+			})));
+			let pgid = pinned.group_id();
+			let unhooked = AFTER_GETPGID.take();
+			let probed = unhooked.is_none();
+			if let Some(reap) = unhooked {
+				reap();
+			}
+			assert!(probed, "group_id reached getpgid");
+			assert_eq!(pgid, None, "reaped process gives no group id");
+		}
 	}
 }
 
