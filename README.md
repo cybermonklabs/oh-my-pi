@@ -206,3 +206,13 @@ cybermonklabs/legion:
 - Then: merge on r10-int (from 87d725fd), CHANGELOG, squash (squash.sh with SQUASH_REPO/SQUASH_WT), push with lease over 87d725fd, run 24 row
   files + make-list list + controls (ba438879 and 87d725fd at least), post reply under d477170e.
 - legion/LINUX-2309-v6 stays at 87d725fd until the squash.
+### Round 8 state at 08:55Z
+- Slices done (Claude Opus 5.5): legion/LINUX-2309-v8-stops bf1cb30bd1, -recovery 4683574b1c, -cooldowns 69da1b3600, -advisor 7de65696ed.
+  Merged on legion/LINUX-2309-v8-int = 90d78b347a (+ CHANGELOG). Squashed: legion/LINUX-2309-v6 = 43d71d8a06 (tree b3ee02491d), pushed with lease over 87d725fd.
+- Controls (24 row files on each base; notes/r10/ctls10.txt): legion/LINUX-2309-v8-ctl-<base>. Jobs r10ctl-<base>: ba43 42/131, 7f9a 51/122,
+  d7d6 52/121, 756d 65/108, 9aa5 96/77, e23d 114/59, 87d7 154/19 (all 19 round-8 rows fail at 87d725fd); row (i) passes at each.
+- Head: r10sq-rows (hrnzt) 173/0; list (notes/r10/list-0*) 1041/0, 1060/1 (snapcompact 5 s timeout; passes alone 4.8 s), 588/0, 1039/0 + types 0.
+- OPEN: rest at head has 13 failures that 87d725fd lacks (claude/codex-auto-reset-integration, empty-stop-guard, out-of-credit; r10sus-head vs
+  r10sus-87d7): R8Recovery is fixing (likely the `end` cooldown record). Then re-integrate, squash again, push with lease over 43d71d8a,
+  rerun rows + list + rest, post notes/round8-reply-draft.md (filled) under d477170e.
+- Push tip: a new branch push can fail with "Unable to determine if workflow can be created"; create the branch at an existing commit, then fast-forward.
