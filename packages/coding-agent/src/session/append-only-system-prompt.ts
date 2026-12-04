@@ -47,7 +47,7 @@ function promptChangeDetails(message: AgentMessage): PromptChangeDetails | undef
 function isSectionChange(value: unknown): value is PromptSectionChange {
 	return (
 		isRecord(value) &&
-		(value.kind === "tag" || isPromptSectionKind(value.kind)) &&
+		isPromptSectionKind(value.kind) &&
 		typeof value.name === "string" &&
 		typeof value.ordinal === "number" &&
 		(value.change === "removed" ||

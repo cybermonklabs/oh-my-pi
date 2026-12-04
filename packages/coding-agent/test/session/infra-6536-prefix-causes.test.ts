@@ -15,6 +15,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -31,6 +32,7 @@ import {
 	firstPromptDifference,
 	gatewayModelsYml,
 	gatewaySessionOptions,
+	instructionSectionNotices,
 	type MessagesRequest,
 	mockGatewayFetch,
 	streamedAnswer,
@@ -77,13 +79,22 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	 * One process on the session file (a new session without one), with {@link appendsGuide} loaded. `nextRequest` resolves
 	 * once the gateway answered one more request than it had when it was called. The gateway answers with `reply` (a
 	 * text reply by default), `settings` override the session's settings, and the session runs on the gateway's `model`
-	 * (claude-opus-5-5 unless given).
+	 * (claude-opus-5-5 unless given). The process is given its context file's text, unless `contextFilesFromDisk` has it
+	 * read its context files from disk (`AGENTS.md` in `dir`) at each rebuild. It starts with no skills, or with
+	 * `skills`, to which the skill directories its `extensions` return from `resources_discover` add.
 	 */
 	async function runProcess(
 		dir: TempDir,
 		sessionFile: string | undefined,
 		steps: (session: AgentSession, nextRequest: () => Promise<void>) => Promise<void>,
-		options: { reply?: (turn: number) => Response; settings?: Record<string, unknown>; model?: string } = {},
+		options: {
+			reply?: (turn: number) => Response;
+			settings?: Record<string, unknown>;
+			model?: string;
+			contextFilesFromDisk?: boolean;
+			skills?: Skill[];
+			extensions?: ExtensionFactory[];
+		} = {},
 	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
 		const waiting: (() => void)[] = [];
 		const { requests, restore } = mockGatewayFetch(turn => {
@@ -112,9 +123,12 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			settings: Settings.isolated({ "providers.cacheRetention": "long", ...options.settings }),
 			model,
 			toolNames: ["read", "bash"],
-			contextFiles: [{ path: dir.join("AGENTS.md"), content: "Build with make." }],
-			skills: [],
-			extensions: [appendsGuide],
+			contextFiles: options.contextFilesFromDisk
+				? undefined
+				: [{ path: dir.join("AGENTS.md"), content: "Build with make." }],
+			skills: options.skills ?? [],
+			mergeDiscoveredSkillPaths: options.skills !== undefined,
+			extensions: [appendsGuide, ...(options.extensions ?? [])],
 		});
 		try {
 			await steps(session, nextRequest);
@@ -234,6 +248,150 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(requests).toHaveLength(2);
 		const [failed, retried] = requests;
 		expectContinues(failed, retried);
+	}, 60_000);
+
+	// The agent edits a context file in the middle of a session, then a forced rebuild (here a skills refresh) reads it
+	// again: the next request must keep the system prompt the previous one sent, and tell the file's new text at its
+	// tail, or the provider writes the system prompt and every message to its cache again.
+	it("O2: an edited context file and a forced rebuild in the middle of a session keep the sent system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-context-file-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const agentsMd = dir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await Bun.write(agentsMd, "Build with ninja.\n");
+				await session.refreshSkills();
+				await session.prompt("next");
+			},
+			{ contextFilesFromDisk: true },
+		);
+
+		expect(requests).toHaveLength(2);
+		const [prompted, next] = requests;
+		if (!prompted || !next) throw new Error("Expected both requests");
+		// Precondition: the prompt was built from the file on disk.
+		expect(copiesIn(prompted.system, "Build with make.")).toBe(1);
+		expectContinues(prompted, next);
+		const notices = instructionSectionNotices(next);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain(agentsMd);
+		expect(notices[0]).toContain("Build with ninja.");
+	}, 60_000);
+
+	// A compaction rewrites the messages anyway, so the request after it sends the file's current text in the system
+	// prompt, and no section notice of it.
+	it("O2: the compaction after a kept context-file edit sends the file's current text in the system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-context-file-compaction-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const agentsMd = dir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await Bun.write(agentsMd, "Build with ninja.\n");
+				await session.refreshSkills();
+				await session.prompt("next");
+				await session.compact();
+				await session.prompt("after the compaction");
+			},
+			{
+				contextFilesFromDisk: true,
+				settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
+			},
+		);
+
+		const [prompted, next] = requests;
+		const compacted = requests.at(-1);
+		if (!prompted || !next || !compacted) throw new Error("Expected the requests around the compaction");
+		// Preconditions: the last request is the one after the compaction, which rewrote the conversation's head.
+		expect(textOf(compacted.messages.at(-1))).toContain("after the compaction");
+		expect(withoutCacheControl(compacted.messages[0])).not.toBe(withoutCacheControl(prompted.messages[0]));
+		// Precondition: the request before the compaction kept the system prompt and told the file's new text.
+		expectContinues(prompted, next);
+		expect(instructionSectionNotices(next)).toHaveLength(1);
+		const system = withoutCacheControl(compacted.system);
+		expect(system).toContain("Build with ninja.");
+		expect(system).not.toContain("Build with make.");
+		expect(instructionSectionNotices(compacted)).toEqual([]);
+	}, 60_000);
+
+	// A rule file edited in the middle of a session (here the user's `RULES.md`, whose body every request carries under
+	// `<generic-rules>`) is told at the request's tail as a context file is.
+	it("O2: an edited rule file and a forced rebuild in the middle of a session keep the sent system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-rule-file-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const rulesMd = dir.join("RULES.md");
+		await Bun.write(rulesMd, "Run the parser tests before each commit.\n");
+		const { requests } = await runProcess(dir, undefined, async session => {
+			await session.prompt("task");
+			await Bun.write(rulesMd, "Run the parser tests after each commit.\n");
+			await session.refreshSkills();
+			await session.prompt("next");
+		});
+
+		expect(requests).toHaveLength(2);
+		const [prompted, next] = requests;
+		if (!prompted || !next) throw new Error("Expected both requests");
+		// Precondition: the prompt carries the rule file's body.
+		expect(copiesIn(prompted.system, "Run the parser tests before each commit.")).toBe(1);
+		expectContinues(prompted, next);
+		const notices = instructionSectionNotices(next);
+		expect(notices).toHaveLength(1);
+		// The notice names the block whose text it replaces.
+		expect(notices[0]).toContain("`<generic-rules>`");
+		expect(notices[0]).toContain("Run the parser tests after each commit.");
+	}, 60_000);
+
+	/** A skill whose `SKILL.md` is written under `dir`, named after its directory. */
+	async function writeSkill(dir: string, name: string, description: string): Promise<Skill> {
+		const baseDir = `${dir}/${name}`;
+		const filePath = `${baseDir}/SKILL.md`;
+		await Bun.write(filePath, `---\ndescription: ${description}\n---\n\n# ${name}\n`);
+		return { name, description, filePath, baseDir, source: "extension:user" };
+	}
+
+	// An extension's skill directory gains a skill in the middle of a session, and a reload (`/reload-plugins`) reads
+	// it again: the skills list alone changes, so the next request keeps the sent system prompt and tells the list at
+	// its tail.
+	it("O2: a changed skills list at a forced rebuild in the middle of a session keeps the sent system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-skills-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const extensionSkills = dir.join("extension-skills");
+		const parser = await writeSkill(dir.join("skills"), "parser-review", "Reviews parser changes.");
+		await writeSkill(extensionSkills, "release-notes", "Writes release notes.");
+		const skillsExtension: ExtensionFactory = pi => {
+			pi.on("resources_discover", () => ({ skillPaths: [extensionSkills] }));
+		};
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.discoverStartupSkillPaths();
+				await session.prompt("task");
+				await writeSkill(extensionSkills, "fixture-check", "Checks the fixture.");
+				await session.refreshSkills({ rediscover: true });
+				await session.prompt("next");
+			},
+			{ skills: [parser], extensions: [skillsExtension] },
+		);
+
+		expect(requests).toHaveLength(2);
+		const [prompted, next] = requests;
+		if (!prompted || !next) throw new Error("Expected both requests");
+		// Precondition: the prompt lists the skills the directory held then.
+		expect(textOf(prompted.system)).toContain("- release-notes: Writes release notes.");
+		expect(textOf(prompted.system)).not.toContain("fixture-check");
+		expectContinues(prompted, next);
+		const notices = instructionSectionNotices(next);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("<skills>");
+		expect(notices[0]).toContain("- fixture-check: Checks the fixture.");
 	}, 60_000);
 
 	/**
