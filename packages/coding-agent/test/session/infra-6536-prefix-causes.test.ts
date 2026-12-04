@@ -1079,6 +1079,51 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(compaction?.thinking).toEqual(prompted?.thinking);
 	}, 60_000);
 
+	// A run on claude-haiku-5-5, which takes per-message effort, thinks at `high`, and the next run thinks with
+	// thinking off. Its reply makes the session compact on its own over a prefix whose effort control still holds
+	// `high`: the compaction request must send thinking off, as the request before it did, not the effort that control
+	// left in force.
+	it("N6: an automatic native compaction after a run with thinking off sends thinking off", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-auto-compaction-off-");
+		const haikuModelsYml = `${gatewayModelsYml()}      - {id: claude-haiku-5-5, name: Claude Haiku 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125}}\n`;
+		await Bun.write(dir.join("models.yml"), haikuModelsYml);
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("task");
+				session.setThinkingLevel(ThinkingLevel.Off);
+				await session.prompt("next task");
+				await session.waitForIdle();
+			},
+			{
+				...budgetOnDemandCompaction,
+				model: "claude-haiku-5-5",
+				settings: {
+					...budgetOnDemandCompaction.settings,
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.autoContinue": false,
+					"compaction.thresholdTokens": 20_000,
+					"contextPromotion.enabled": false,
+				},
+				reply: turn =>
+					turn === 3
+						? streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction")
+						: answer(turn, { inputTokens: turn === 2 ? 24_000 : 10, cacheWriteTokens: 100 }),
+			},
+		);
+
+		expect(requests).toHaveLength(3);
+		const [, prompted, compaction] = requests;
+		// Preconditions: the second run sends thinking off, and the third request is the compaction the session started
+		// on its own.
+		expect(prompted?.thinking).toEqual({ type: "disabled" });
+		expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+		expect(compaction?.thinking).toEqual(prompted?.thinking);
+	}, 60_000);
+
 	// A collab guest applies the host's thinking level to the agent alone (`collab/guest.ts`): here the session's level
 	// stays `low` while the main loop sends thinking off. A cap on a side turn then changes no thinking parameter, so the
 	// cap check must allow it, and the capped side turn must read the main request's cached prompt.
