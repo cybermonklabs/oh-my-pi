@@ -2298,14 +2298,15 @@ async function withForcedChoiceSession(
 	}
 }
 
-// The user forces `read` for the next turn, as `/force:read` does, on claude-opus-5-5, which takes no forced choice: the
-// forced request must send no `tool_choice`, as the requests before it, not an `auto` of its own.
-it("O7: a forced tool choice on a model that does not take it sends no tool_choice", async () => {
+// The user forces `read` for the next turn, as `/force:read` does, on claude-opus-5-5, which takes no forced choice and
+// gets none: its forced request goes out as `auto`, and the model may or may not call the tool. That request must send
+// `auto` as no `tool_choice`, as the requests before it do, not as an explicit `auto` of its own.
+it("O7: a forced tool choice on a model that does not take it sends no tool_choice rather than an explicit auto", async () => {
 	const requests = await withForcedChoiceSession(
 		"claude-opus-5-5",
 		gatewayModelsYml(),
 		ThinkingLevel.High,
-		turn => answer(turn, { cacheWriteTokens: 100 }),
+		readsUpTo(2),
 		async (session, model) => {
 			// Precondition: the model takes no forced tool choice.
 			expect(model.compat).toMatchObject({ supportsForcedToolChoice: false });
@@ -2315,8 +2316,10 @@ it("O7: a forced tool choice on a model that does not take it sends no tool_choi
 		},
 	);
 
-	expect(requests).toHaveLength(2);
-	expectEachContinuesWithSettings(requests);
+	const [before, forced] = requests;
+	if (!before || !forced) throw new Error("Expected the forced request");
+	expect(forced.tool_choice).toBeUndefined();
+	expectEachContinuesWithSettings([before, forced]);
 }, 60_000);
 
 /**
@@ -2433,6 +2436,40 @@ it("O7: the turn after a forced turn sends no tool_choice", async () => {
 	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
 }, 60_000);
 
+// The turn after a `/force:read` turn takes no tool call, and its reply makes a complete `read` call but stops at its
+// output limit. The loop pairs the call with a skipped result and asks for the rest of the reply: that continuation is
+// still the turn that takes no tool call, so the `read` call it makes does not run either.
+it("O7: the continuation of a reply that takes no tool call and stops at its output limit runs no tool call", async () => {
+	let last: unknown;
+	const requests = await withForcedChoiceSession(
+		"claude-opus-5-5",
+		gatewayModelsYml(),
+		ThinkingLevel.High,
+		turn =>
+			turn === 3
+				? streamedAnswer(
+						turn,
+						{ type: "tool_use", id: `toolu_${turn}`, name: "read", input: {} },
+						[{ type: "input_json_delta", partial_json: JSON.stringify({ path: "README.md" }) }],
+						"max_tokens",
+						{ cacheWriteTokens: 100 },
+					)
+				: readsUpTo(4)(turn),
+		async session => {
+			await session.prompt("task");
+			session.setForcedToolChoice("read");
+			await session.prompt("read the README");
+			last = session.messages.at(-1);
+		},
+	);
+
+	// Precondition: the turn after the forced one takes no tool call.
+	expect(textOf(requests[2]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	// The continuation's `read` did not run, and no request followed it.
+	expect(requests).toHaveLength(4);
+	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
 // A prompt that takes no tool call (`toolChoice: "none"`), as a subagent's wrap-up after its request budget is spent
 // sends it, holds the earlier replies of the session: the same rule holds for it.
 it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
@@ -2453,6 +2490,67 @@ it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
 	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
 	expect(requests).toHaveLength(2);
 	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
+// While an attached tool is one the provider runs itself (such as Umans' gateway `web_search`), omitting
+// `tool_choice: none` would let the provider run it before the client sees any tool call. The no-tools turn must keep
+// the wire-level `tool_choice: none` in that case.
+it("O7: a prompt that takes no tool call keeps tool_choice none while the provider runs an attached tool", async () => {
+	using dir = TempDir.createSync("@pi-prefix-causes-provider-run-tool-");
+	const umansModelsYml = `providers:
+  umans:
+    baseUrl: https://api.code.umans.ai
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: umans-test-key
+    headers:
+      X-Umans-Websearch-Provider: native
+    models:
+      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text], contextWindow: 200000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`;
+	await Bun.write(dir.join("models.yml"), umansModelsYml);
+	const requests: MessagesRequest[] = [];
+	const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (input, init) => {
+			if (String(input) !== "https://api.code.umans.ai/v1/messages") {
+				throw new Error(`Unexpected request to ${String(input)}`);
+			}
+			requests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+			return answer(requests.length, { cacheWriteTokens: 100 });
+		}),
+	);
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("umans", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the umans claude-sonnet-4-5 model");
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			model,
+			thinkingLevel: ThinkingLevel.High,
+			toolNames: ["read", "web_search"],
+			contextFiles: [],
+			skills: [],
+		});
+		try {
+			await session.prompt("task");
+			await session.prompt("wrap up", { toolChoice: "none" });
+		} finally {
+			await session.dispose();
+		}
+	} finally {
+		fetchSpy.mockRestore();
+		authStorage.close();
+	}
+
+	expect(requests).toHaveLength(2);
+	expect(requests[0]?.tool_choice).toBeUndefined();
+	expect(requests[1]?.tool_choice).toEqual({ type: "none" });
+	expect(textOf(requests[1]?.messages.at(-1)?.content)).not.toContain(NO_TOOL_REMINDER);
 }, 60_000);
 
 /** `reply`, its stream held after its content block until `gate` settles: the block streamed, the reply not ended. */
