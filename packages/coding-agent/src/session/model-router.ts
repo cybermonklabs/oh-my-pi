@@ -128,6 +128,22 @@ export interface RecordedCooldown {
 	cause?: string;
 }
 
+/**
+ * The candidate a `none` answer of the router serves (no candidate can serve and none is cooling): a model of
+ * `requested` the router passed over for its key alone, else the first candidate it passed over for its key alone,
+ * in the candidates' order; its own key resolution then fails the request, as any request without a key does.
+ * Undefined when the router passed over every candidate for the effort cap or the host's own tests: none of those is
+ * permission to send.
+ */
+export function keylessServing<T extends RouteCandidate>(
+	keyless: readonly T[] | undefined,
+	requested: readonly Model[],
+): T | undefined {
+	if (!keyless?.length) return undefined;
+	const routes = new Set(requested.map(model => formatModelStringWithRouting(model)));
+	return keyless.find(candidate => routes.has(formatModelStringWithRouting(candidate.model))) ?? keyless[0];
+}
+
 /** The text a run that cannot wait for `cooling` ends with: it names that cooldown and its end. */
 export function describeCooldown(cooling: CoolingRoute, boundMs: number): string {
 	const cause = cooling.cause ? ` (${cooling.cause})` : "";

@@ -428,6 +428,7 @@ import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice"
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
 import {
+	keylessServing,
 	ModelCooldownError,
 	ModelRouter,
 	type RecordedCooldown,
@@ -5061,7 +5062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * makes: {@link #sideRouteRequest}), passing over the routes of `tried`. It waits for the soonest cooldown only
 	 * while every one of them cools, within `retry.maxDelayMs` under `signal`; past it, it throws
 	 * {@link ModelCooldownError} with the stop that names the soonest. With no route that can serve and none
-	 * cooling, the route a `none` answer serves ({@link #keylessServing}: a model of `models`, else a candidate of
+	 * cooling, the route a `none` answer serves ({@link keylessServing}: a model of `models`, else a candidate of
 	 * its chain, the router passed over for its key alone; its own key resolution then fails, and a route of `tried`
 	 * it reads no key of); undefined when there is none: a model above the effort cap or one the turn's own tests
 	 * pass over (spent usage, a reserve `fail-closed` keeps, a route the turn holds back) is no permission to send.
@@ -5077,7 +5078,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				case "model":
 					return answer.candidate.model;
 				case "none":
-					return this.#keylessServing(answer.keyless, models)?.model;
+					return keylessServing(answer.keyless, models)?.model;
 				case "blocked":
 					throw new ModelCooldownError(this.#router.stopFor(answer.cooling));
 				case "aborted":
@@ -5144,22 +5145,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The candidate a `none` answer of the router serves (no candidate can serve and none is cooling): a model of
-	 * `requested` the router passed over for its key alone, else the first candidate it passed over for its key
-	 * alone, in the candidates' order; its own key resolution then fails the request, as any request without a key
-	 * does. Undefined when the router passed over every candidate for the effort cap or the turn's own tests: none of
-	 * those is permission to send.
-	 */
-	#keylessServing(
-		keyless: readonly RouteCandidate[] | undefined,
-		requested: readonly Model[],
-	): RouteCandidate | undefined {
-		if (!keyless?.length) return undefined;
-		const routes = new Set(requested.map(model => formatModelStringWithRouting(model)));
-		return keyless.find(candidate => routes.has(formatModelStringWithRouting(candidate.model))) ?? keyless[0];
-	}
-
-	/**
 	 * The agent's route hook (`Agent.setRouteHook`): the route that serves the run about to start, from
 	 * the requested model's chain and the routes' cooldowns (`ModelRouter.choose`), with the turn's own
 	 * tests of a candidate (`TurnRecovery.routeRequest`). Answering the agent's own model object keeps
@@ -5168,7 +5153,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * names, else at the requested effort fitted to it; the requested model at the requested effort. When every
 	 * route that could serve is cooling past the wait bound, the run ends with the router's stop (`model_cooldown`,
 	 * retryable, naming the route and its deadline) and sends nothing: no request goes to a cooling route. When no
-	 * route can serve and none is cooling, the candidate {@link #keylessServing} gives serves (the requested model
+	 * route can serve and none is cooling, the candidate {@link keylessServing} gives serves (the requested model
 	 * when the router passed it over for its key alone, else the first candidate it passed over so): its own key
 	 * resolution fails the request, and the retry rule decides. When there is none, every candidate is above the
 	 * effort cap or held back by the turn's own tests: the run ends with the stop `no_route` (not retryable, naming
@@ -5193,7 +5178,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { blocked: stop };
 				}
 				case "none": {
-					const keyless = this.#keylessServing(answer.keyless, [requested]);
+					const keyless = keylessServing(answer.keyless, [requested]);
 					if (keyless) return this.#routeChoice(keyless, serving);
 					const route = formatModelStringWithRouting(requested);
 					const ceiling = this.#models.thinkingLevelCeiling;

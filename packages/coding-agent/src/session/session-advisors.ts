@@ -114,7 +114,13 @@ import {
 	retryFallbackAdmits,
 } from "./retry-fallback-chains";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
-import type { ModelRouter, RouteCandidate, RouteRequest } from "./model-router";
+import {
+	keylessServing,
+	type ModelRouter,
+	type RouteCandidate,
+	type RouteFailure,
+	type RouteRequest,
+} from "./model-router";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -2235,8 +2241,11 @@ export class SessionAdvisors {
 	 * primary runs at its configured effort again. A cooldown past `retry.maxDelayMs` ends the run with the router's
 	 * stop, which ends the batch's walk, and the runtime keeps the batch to go with the next update
 	 * ({@link AdvisorRuntime}): nothing goes to a cooling route, no retry resends the batch once the cooldown ends and
-	 * no failure is recorded. With no route that can serve and none cooling (no key), the requested route serves, and
-	 * its own key resolution fails the batch.
+	 * no failure is recorded. With no route that can serve and none cooling, the candidate {@link keylessServing}
+	 * gives serves (the requested model when the router passed it over for its key alone, else the first candidate it
+	 * passed over so), and its own key resolution fails the batch; when there is none, every candidate is passed over
+	 * by the advisor's own tests (a route that refused this content, one the batch walked away from), and the run ends
+	 * with the stop `no_route`, which the runtime ends the batch with as it does a cooldown's, sending nothing.
 	 */
 	async #chooseAdvisorRoute(advisor: ActiveAdvisor, request: AgentRouteRequest): Promise<AgentRouteChoice> {
 		const router = this.#host.modelRouter();
@@ -2280,8 +2289,20 @@ export class SessionAdvisors {
 				// The kept batch chooses from the requested model again, the routes it walked away from included.
 				this.#resetRecoveryBudgets(advisor);
 				return { blocked: router.stopFor(answer.cooling) };
-			case "none":
-				return serve({ model: advisor.requested.model });
+			case "none": {
+				const keyless = keylessServing(answer.keyless, [advisor.requested.model]);
+				if (keyless) return serve(keyless);
+				this.#resetRecoveryBudgets(advisor);
+				const route = formatModelStringWithRouting(advisor.requested.model);
+				return {
+					blocked: {
+						code: "no_route",
+						reason: `No model the advisor may use can serve this review: ${route} and the models of its chain are passed over by the advisor (a model that refused this content, or one the review walked away from), and none is cooling, so the review ends without a request.`,
+						retryable: false,
+						route,
+					},
+				};
+			}
 			case "aborted":
 				return { model: request.model };
 		}
@@ -2437,8 +2458,11 @@ export class SessionAdvisors {
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit)) return waitOrDecline();
 		// The one record site of the advisor: when another route of its chain serves now, or cools within
 		// the bound, the failed route is recorded and the runtime retries the batch, whose run's route hook
-		// chooses that route (or waits for it).
+		// chooses that route (or waits for it). The requested model the batch's last walk left is held back only
+		// until this walk: the route that walk chose has taken the batch, and this one may go back to it once its
+		// cooldown ends (or wait for it), as the session's walk does (`TurnRecovery.#routeAfterFailure`).
 		const currentRoute = formatModelStringWithRouting(currentModel);
+		advisor.heldRoutes.delete(formatModelStringWithRouting(advisor.requested.model));
 		const router = this.#host.modelRouter();
 		const next = await router.choose({
 			candidates: this.#advisorRouteCandidates(advisor),
@@ -2448,23 +2472,30 @@ export class SessionAdvisors {
 			keySessionId: advisor.providerSessionId,
 			signal,
 		});
-		if (next.kind === "aborted" || next.kind === "none") return waitOrDecline();
-		// A classifier refusal judges this context, not the model's health: it cools nothing, and the advisor
-		// passes over the route until a compaction or new conversation replaces the content. A cyber-policy
-		// refusal already cooled every OpenAI route (the tree's closure).
-		if (assistantFailure !== undefined && isClassifierRefusal(assistantFailure)) {
-			if (!AIError.isCyberPolicyRefusal(assistantFailure)) advisor.refusedRoutes.add(currentRoute);
-		} else {
-			router.recordFailure(currentModel, {
-				cause: usageLimit ? "usage" : "error",
-				retryAfterMs,
-				errorMessage: `Advisor request failed: ${message}`,
-			});
+		if (next.kind === "aborted") return waitOrDecline();
+		// A classifier refusal cools the refused route like any failure that walks, for the fixed time (`cause:
+		// "refusal"`), whatever the walk finds, and the advisor passes over the route besides until a compaction or new
+		// conversation replaces the content. A cyber-policy refusal also cooled every OpenAI route (the tree's closure).
+		const refusal = assistantFailure !== undefined && isClassifierRefusal(assistantFailure);
+		const errorMessage = `Advisor request failed: ${message}`;
+		const failure: RouteFailure = refusal
+			? { cause: "refusal", errorMessage }
+			: { cause: usageLimit ? "usage" : "error", retryAfterMs, errorMessage };
+		if (refusal && !AIError.isCyberPolicyRefusal(assistantFailure)) advisor.refusedRoutes.add(currentRoute);
+		if (next.kind === "none") {
+			// No other route can serve and none is cooling. A provider block is waited out, and any other failure is
+			// retried on the same route by the runtime (sami's same-model retry), which a cooldown would hold back. A
+			// refusal, which the runtime resends to the refusing route no more, ends the batch, and cools that route
+			// as every walk that finds nothing does.
+			if (refusal) router.recordFailure(currentModel, failure);
+			return waitOrDecline();
 		}
+		router.recordFailure(currentModel, failure);
 		if (next.kind === "model" || next.kind === "wait") {
-			// The batch does not go back to the route it walked away from, even once its cooldown ends.
+			// The batch does not go back to a fallback it walked away from, even once its cooldown ends, so a batch whose
+			// fallbacks keep failing ends; the requested model is held until the next walk (above).
 			advisor.heldRoutes.add(currentRoute);
-			advisor.routePassReason = `Advisor request failed: ${message}`;
+			advisor.routePassReason = errorMessage;
 			return "switched";
 		}
 		return waitOrDecline();
