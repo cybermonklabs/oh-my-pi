@@ -2760,9 +2760,11 @@ describe("AgentSession retry fallback", () => {
 
 		await session.prompt("Change models during setup");
 
-		// The run's route hook reads the usage once more before the pre-call checks.
-		expect(usageHealth).toHaveBeenCalledTimes(3);
-		expect(usageChecks).toEqual([primaryModel.id, setupTarget.id, setupTarget.id]);
+		// The run's route hook reads the usage once more: the fail-closed reserve passes over the only candidate, so the
+		// run ends with the route stop `no_route` before any pre-call check or request.
+		expect(usageHealth).toHaveBeenCalledTimes(2);
+		expect(usageChecks).toEqual([primaryModel.id, setupTarget.id]);
+		expect(session.lastRouteStop?.code).toBe("no_route");
 		expect(requestedModels).toEqual([]);
 	});
 
