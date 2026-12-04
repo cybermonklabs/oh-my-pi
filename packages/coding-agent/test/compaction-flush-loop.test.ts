@@ -177,7 +177,7 @@ describe("flushCompactionQueue after a queued compaction", () => {
 		Object.assign(ctx, {
 			yieldCompaction: undefined,
 			// Set by the queued pass when it took over from the request.
-			compactionQueueOrigin: { sessionId: "s1", leafId: "e1" },
+			compactionQueueOrigin: { sessionId: "s1", leafId: "e1", branchCutoff: 0 },
 			sessionManager: { getSessionId: () => "s1", getBranch: () => branch },
 			restoreCompactionQueueToEditor,
 		});

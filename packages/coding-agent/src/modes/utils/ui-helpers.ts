@@ -1363,7 +1363,12 @@ export class UiHelpers {
 		options?: { preserveDraft?: boolean },
 	): void {
 		const queuedImages = images && images.length > 0 ? images : undefined;
-		this.ctx.compactionQueuedMessages.push({ text, mode, images: queuedImages } as CompactionQueuedMessage);
+		this.ctx.compactionQueuedMessages.push({
+			text,
+			mode,
+			images: queuedImages,
+			branchCutoff: this.ctx.session.branchCutoff,
+		});
 		if (options?.preserveDraft) this.ctx.editor.addToHistory(text);
 		else this.ctx.editor.clearDraft(text);
 		this.ctx.updatePendingMessagesDisplay();
@@ -1466,17 +1471,17 @@ export class UiHelpers {
 		// Follow-ups queued behind a yield compaction wait for it, not for a pass that lands first.
 		if (this.ctx.yieldCompaction) return;
 		const origin = this.ctx.compactionQueueOrigin;
+		const queue = this.ctx.compactionQueuedMessages;
+		// A switch, tree move or branch can leave the follow-ups behind the queued compaction
+		// in a conversation that is no longer live. Keep their origin through recovery.
+		const stranded =
+			queue.length > 0 && origin !== undefined && !continuesConversation(this.ctx.sessionManager, origin);
+		if (stranded) this.ctx.restoreCompactionQueueToEditor();
 		this.ctx.compactionQueueOrigin = undefined;
-		if (this.ctx.compactionQueuedMessages.length === 0) return;
-		// Held behind the queued compaction that just ran: a switch or tree move while it summarized
-		// means they belong to a conversation that is no longer live, so they go back to the editor.
-		if (origin && !continuesConversation(this.ctx.sessionManager, origin)) {
-			this.ctx.restoreCompactionQueueToEditor();
-			return;
-		}
+		if (stranded || queue.length === 0) return;
 
-		const queuedMessages = [...(this.ctx.compactionQueuedMessages as CompactionQueuedMessage[])];
-		this.ctx.compactionQueuedMessages = [] as CompactionQueuedMessage[];
+		const queuedMessages = [...queue];
+		this.ctx.compactionQueuedMessages = [];
 		this.ctx.updatePendingMessagesDisplay();
 		// On failure the batch goes back to the compaction queue, so the messages this flush pushed
 		// onto the session queues must leave them. Only those: what other sources queue (an

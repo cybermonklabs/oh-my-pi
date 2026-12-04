@@ -1,15 +1,17 @@
 import type { SessionManager } from "../../session/session-manager";
 
-/** Where a conversation stood when input was submitted: its session and the branch leaf. */
+/** The session, leaf and branch cutoff when input was submitted. */
 export interface ConversationPosition {
 	sessionId: string;
 	leafId: string | null;
+	branchCutoff: number;
 }
 
 export function conversationPosition(
 	sessionManager: Pick<SessionManager, "getSessionId" | "getLeafId">,
+	branchCutoff: number,
 ): ConversationPosition {
-	return { sessionId: sessionManager.getSessionId(), leafId: sessionManager.getLeafId() };
+	return { sessionId: sessionManager.getSessionId(), leafId: sessionManager.getLeafId(), branchCutoff };
 }
 
 /**

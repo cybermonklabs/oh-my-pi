@@ -6839,6 +6839,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Advances when a branch or fork replaces the transcript, including while the new file is still persisting.
+	 * Session switches, tree moves and resets do not advance it.
+	 */
+	get branchCutoff(): number {
+		return this.#currentBranchCutoff();
+	}
+
+	/**
 	 * Wait until all active and requested session/transcript transitions have settled, including
 	 * rollback and the transitions they started.
 	 */

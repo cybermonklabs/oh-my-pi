@@ -112,7 +112,7 @@ describe("EventController settle with a queued compaction", () => {
 		const runYieldCompaction = vi.fn();
 		const restoreCompactionQueueToEditor = vi.fn();
 		Object.assign(ctx, {
-			yieldCompaction: { text: "/compact", sessionId: "session", leafId: null },
+			yieldCompaction: { text: "/compact", sessionId: "session", leafId: null, branchCutoff: 0 },
 			runYieldCompaction,
 			restoreCompactionQueueToEditor,
 		});

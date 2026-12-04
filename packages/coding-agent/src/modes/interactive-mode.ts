@@ -9724,8 +9724,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.handleDequeue();
 	}
 
-	restoreCompactionQueueToEditor(status?: string): void {
-		this.#inputController.restoreCompactionQueueToEditor(status);
+	restoreCompactionQueueToEditor(reason?: "run-stopped"): void {
+		this.#inputController.restoreCompactionQueueToEditor(reason);
 	}
 
 	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {

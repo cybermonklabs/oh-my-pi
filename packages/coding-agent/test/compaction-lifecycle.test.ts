@@ -224,7 +224,7 @@ describe("compaction queued for the next yield", () => {
 		const ctx = {
 			session,
 			sessionManager,
-			yieldCompaction: { text: "/compact soft", sessionId: "s1", leafId: "e1", mode: "soft" },
+			yieldCompaction: { text: "/compact soft", sessionId: "s1", leafId: "e1", branchCutoff: 0, mode: "soft" },
 			compactionQueuedMessages: [],
 			updatePendingMessagesDisplay: vi.fn(),
 			showStatus: vi.fn(),
