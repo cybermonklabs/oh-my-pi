@@ -52,7 +52,7 @@ describe("AgentSession infinite retry via cooldown-expiry revert", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("does not revert to the primary model while an automatic retry saga is in flight", async () => {
+	it("goes back to the primary model once its cooldown ends during an automatic retry saga, and still ends the saga", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackA = getBundledModel("openai", "gpt-4o-mini");
 		const fallbackB = getBundledModel("google", "gemini-2.0-flash");
@@ -149,11 +149,19 @@ describe("AgentSession infinite retry via cooldown-expiry revert", () => {
 
 		// With the fix, the saga terminates: retry budget exhausts on the chain
 		// tail, auto_retry_end(success: false) fires, and prompt() resolves.
-		// Count primary appearances — the bug re-introduces it every cycle.
-		const primaryCount = requestedModels.filter(m => m === `${primaryModel.provider}/${primaryModel.id}`).length;
-		// Without the fix the primary re-enters every cycle; with the fix it
-		// appears exactly once at the start of the saga.
-		expect(primaryCount).toBe(1);
+		// The primary's cooldown ends before every request here, so the walk after
+		// each fallback's failure goes back to it (the first run after the requested
+		// model's cooldown ends goes to it), while each fallback the saga left is asked
+		// once: the walk never alternates forever.
+		const primary = `${primaryModel.provider}/${primaryModel.id}`;
+		const first = `${fallbackA.provider}/${fallbackA.id}`;
+		const second = `${fallbackB.provider}/${fallbackB.id}`;
+		expect(requestedModels[0]).toBe(primary);
+		expect(requestedModels.filter(m => m === first)).toHaveLength(1);
+		expect(requestedModels.filter(m => m === second)).toHaveLength(1);
+		expect(requestedModels[requestedModels.indexOf(first) + 1]).toBe(primary);
+		expect(requestedModels[requestedModels.indexOf(second) + 1]).toBe(primary);
+		expect(turns).toBeLessThanOrEqual(maxTurns);
 
 		// The saga must terminate (auto_retry_end with success: false) rather
 		// than hang forever.

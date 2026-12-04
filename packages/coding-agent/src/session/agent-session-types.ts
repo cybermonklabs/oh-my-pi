@@ -56,6 +56,7 @@ import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-to
 import type { CostGateApi } from "./cost-gate";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
+import type { ModelCandidates } from "./retry-fallback-chains";
 
 /** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
@@ -249,7 +250,8 @@ export interface AgentSessionConfig {
 	costGate?: CostGateApi;
 	/**
 	 * The session tree's cyber-policy closure; a subagent receives its root's. Without one the session
-	 * owns a closure of its own, which only its own prompts from a person end.
+	 * owns a closure of its own. No input ends its hold, which ends only at its deadline
+	 * (`retry.cyberPolicyCooldownMs`).
 	 */
 	cyberPolicyClosure?: CyberPolicyClosureApi;
 	/** The session's spawn policy (an agent's `spawns` frontmatter): which agents it may spawn. Defaults to `*`, any. */
@@ -275,8 +277,12 @@ export interface AgentSessionConfig {
 	 * and context promotion is off. A hinted role (the advisor's) keeps its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
-	/** Retry chain ownership when startup selected one of its fallback entries. */
-	initialRetryFallback?: InitialRetryFallbackState;
+	/**
+	 * The candidates a list gave the requested model (its role, the list's later models and the tail after the
+	 * model's own chain: a spawn's default chain, then the parent's model a task spawn or cold revive names), as
+	 * `TurnRecovery.routeCandidates` reads them. They are this session's alone, never read from a shared `Settings`.
+	 */
+	modelCandidates?: ModelCandidates;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */
 	deferRetryFallbackValidation?: boolean;
 	/**
@@ -415,8 +421,11 @@ export interface AgentSessionConfig {
 	onSseEvent?: SimpleStreamOptions["onSseEvent"];
 	/** Per-session raw SSE diagnostic buffer. */
 	rawSseDebugBuffer?: RawSseDebugBuffer;
-	/** Current session message-to-LLM conversion pipeline. */
-	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	/**
+	 * Current session message-to-LLM conversion pipeline, for a request to `model` (a side request's route; by
+	 * default the agent's model): its images go out as that model reads them.
+	 */
+	convertToLlm?: (messages: AgentMessage[], model?: Model) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Each setting the startup system prompt's build read, with the value it read: a bound prompt holds their changes. */
@@ -539,8 +548,8 @@ export interface AgentSessionConfig {
  * `"outside"`: a person, or the harness or an RPC client on their behalf (typed input, an RPC
  * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
  * extension relaying a person's turn). Anything else, unset included, came from inside the session:
- * its extensions, loops, job results, queued drains, other agents. Only outside input ends the
- * session's cyber-policy closure.
+ * its extensions, loops, job results, queued drains, other agents. No input of either kind ends a
+ * route's cooldown or the cyber-policy hold: each ends at its deadline.
  */
 export type InputOrigin = "outside" | "inside";
 
@@ -859,6 +868,12 @@ export interface EphemeralTurnOptions {
 	onUsage?: (message: AssistantMessage) => void;
 	signal?: AbortSignal;
 	dedupeReply?: boolean;
+	/**
+	 * Send only on the route serving the session (`AgentSession.model`), whose prompt cache the caller judged
+	 * (`AgentSession.promptCacheExpiresAt`): when the router chooses another route for the turn, it rejects before
+	 * anything is built and sends nothing.
+	 */
+	servingRouteOnly?: boolean;
 	/** UTF-8 byte cap of the deduped reply (default 4 KiB); `Infinity` keeps a long answer whole. */
 	replyMaxBytes?: number;
 }

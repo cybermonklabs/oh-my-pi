@@ -1398,7 +1398,8 @@ describe("pi.sendUserInput", () => {
 			await waitForPhase(streaming.promise, running, "the competing model request");
 			expect(mock.calls).toHaveLength(1);
 			expect(await api.sendUserInput(OTHER, { tag: OTHER_TAG, origin: "outside" })).toEqual({ handled: "prompt" });
-			expect(session.cyberPolicyClosure.active).toBe(false);
+			// No input ends the cyber_policy hold (LINUX-2309 R3): it ends at its deadline.
+			expect(session.cyberPolicyClosure.active).toBe(checkPolicyHold);
 			releaseLocal.resolve();
 			if (local) expect(await local).toEqual({ handled: "command" });
 			finish.resolve();

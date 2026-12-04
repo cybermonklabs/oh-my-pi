@@ -41,6 +41,8 @@ import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { isSettingsInitialized, Settings } from "../config/settings";
+import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
+import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import {
 	recordMaskedHistory,
 	type SessionStoreMask,
@@ -98,6 +100,7 @@ import {
 	type CustomEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
+	MODEL_CANDIDATES_ENTRY_TYPE,
 	PREWALK_MODEL_CHANGE_ROLE,
 	type FileEntry,
 	type HeldChangeBase,
@@ -711,6 +714,19 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 	}
 }
 
+/**
+ * Whether {@link SessionManager.createBranchedSession} leaves `entry` out of its copy: a label, which the copy
+ * re-creates under a new id, or a pending Hindsight record of either retain mode, which stays with the source.
+ */
+function isLeftOutOfBranchCopy(entry: SessionEntry): boolean {
+	return (
+		entry.type === "label" ||
+		(entry.type === "custom" &&
+			(entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE ||
+				entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE))
+	);
+}
+
 function orderedByTimestamp(a: SessionTreeNode, b: SessionTreeNode): number {
 	return new Date(a.entry.timestamp).getTime() - new Date(b.entry.timestamp).getTime();
 }
@@ -749,12 +765,13 @@ export function conversationTip(
 }
 
 /**
- * The id of the newest entry of `path` that is not a label, `undefined` when there is none. A copy of the path
- * ({@link SessionManager.createBranchedSession}) re-creates every label under a new id, so a record or event that
- * names where a branch stands for a copy to find names this entry.
+ * The id of the newest entry of `path` that a copy of the path ({@link SessionManager.createBranchedSession}) keeps
+ * under its own id, `undefined` when there is none: the copy re-creates every label under a new id and leaves the
+ * pending Hindsight records out, so a record or event that names where a branch stands for a copy to find names
+ * this entry.
  */
 export function newestCopiedEntryId(path: readonly SessionEntry[]): string | undefined {
-	return path.findLast(entry => entry.type !== "label")?.id;
+	return path.findLast(entry => !isLeftOutOfBranchCopy(entry))?.id;
 }
 
 /**
@@ -5326,6 +5343,11 @@ export class SessionManager {
 				}
 				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
 				if (fork?.seance && entry.type === "session_init") entry = SessionManager.#neutralizedSessionInit(entry);
+				// The source's list candidates belong to its requested model, not to the consult, whose own model list
+				// alone gives it candidates: an inert copy keeps the tree position, and no restore reads it.
+				if (fork?.seance && entry.type === "custom" && entry.customType === MODEL_CANDIDATES_ENTRY_TYPE) {
+					entry = { ...entry, customType: `source_${MODEL_CANDIDATES_ENTRY_TYPE}` };
+				}
 				if (
 					entry.type === "message" &&
 					entry.message.role === "assistant" &&
@@ -8169,6 +8191,19 @@ export class SessionManager {
 		await this.flush();
 	}
 
+	/**
+	 * Appends a copy of each of `entries` to the current leaf, in order, and advances the leaf: a fresh id,
+	 * parent and runtime, every other field (the timestamp included) as the original has it. Keeps entries
+	 * on the branch when the leaf moves back past an entry before them (a dropped turn), which a reload
+	 * would otherwise leave off the branch it builds.
+	 */
+	appendEntryCopies(entries: readonly SessionEntry[]): void {
+		for (const entry of entries) {
+			const { id, parentId, runtime } = this.#freshEntryFields();
+			this.#recordEntry({ ...entry, id, parentId, runtime });
+		}
+	}
+
 	/** Like branch(), but also records a branch_summary of the abandoned path. */
 	branchWithSummary(branchFromId: string | null, summary: string, details?: unknown, fromExtension?: boolean): string {
 		if (branchFromId !== null && !this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
@@ -8191,10 +8226,13 @@ export class SessionManager {
 
 	/**
 	 * Create a new session file containing only the path from root to `leafId`.
-	 * Label entries are left out and the labels of kept entries re-created after the
-	 * last one under new ids; an entry that followed a left-out label hangs from that
-	 * label's parent, so every kept entry points at one the copy holds
-	 * ({@link newestCopiedEntryId} names the newest entry kept under its own id).
+	 * Label entries and pending Hindsight records are left out, and the labels of kept
+	 * entries re-created after the last one under new ids; an entry that followed a
+	 * left-out entry hangs from that entry's parent, so every kept entry points at one
+	 * the copy holds ({@link newestCopiedEntryId} names the newest entry kept under its
+	 * own id). The retain position of each Hindsight scope is carried after the path, as
+	 * the labels are, and so is a window the bank refused that the path holds part of:
+	 * the pending records stay with the parent, and their positions are carried.
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new artifact manager waits for it before allocating ids or resolving
 	 * `artifact://`, so kept references stay valid and new ids cannot collide.
@@ -8206,22 +8244,24 @@ export class SessionManager {
 	 */
 	createBranchedSession(leafId: string, options?: { copyArtifacts?: boolean }): string | undefined {
 		const sourceSessionFile = this.#sessionFile;
+		const sourceEntries = this.getEntries();
 		const branchPath = this.getBranch(leafId);
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
-		// Drop label entries from the path; recreate them fresh from the resolved map.
-		// An entry after a dropped label takes the label's own (kept) parent.
+		// Drop label entries and pending Hindsight records from the path; recreate the labels
+		// fresh from the resolved map, and carryRetainPosition writes the records' positions
+		// below. An entry after a dropped entry takes that entry's own (kept) parent.
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
-		const droppedLabelParents = new Map<string, string | null>();
+		const droppedEntryParents = new Map<string, string | null>();
 		for (const entry of branchPath) {
 			const parentId =
-				entry.parentId !== null && droppedLabelParents.has(entry.parentId)
-					? (droppedLabelParents.get(entry.parentId) ?? null)
+				entry.parentId !== null && droppedEntryParents.has(entry.parentId)
+					? (droppedEntryParents.get(entry.parentId) ?? null)
 					: entry.parentId;
-			if (entry.type === "label") {
-				droppedLabelParents.set(entry.id, parentId);
+			if (isLeftOutOfBranchCopy(entry)) {
+				droppedEntryParents.set(entry.id, parentId);
 				continue;
 			}
 			const reparented = parentId !== entry.parentId;
@@ -8291,6 +8331,7 @@ export class SessionManager {
 			this.#sessionFile = undefined;
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = false;
+			carryRetainPosition(this, sourceEntries);
 			this.#notifySessionFileChanged(sourceSessionFile);
 			return undefined;
 		}
@@ -8305,6 +8346,7 @@ export class SessionManager {
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();
 		this.#rewriteSynchronously();
+		carryRetainPosition(this, sourceEntries);
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
 		this.#notifySessionFileChanged(sourceSessionFile);
 		return newSessionFile;
@@ -8491,9 +8533,10 @@ export class SessionManager {
 	 *
 	 * `seance` creates a read-only consult fork instead: artifacts stay in the
 	 * source (the header's `seanceSource` points lookups at them), inherited
-	 * workspace roots are dropped, and the source's `session_init` contracts
+	 * workspace roots are dropped, the source's `session_init` contracts
 	 * become inert `source_session_init` custom entries so revival never
-	 * mistakes them for the fork's own.
+	 * mistakes them for the fork's own, and its list candidates
+	 * (`model-candidates`) inert `source_model-candidates` entries.
 	 *
 	 * `storeMasking` is the binding of the session that owns the fork ({@link setStoreMasking}).
 	 * The fork is written here, before any session binds the new manager, so it masks by its

@@ -72,7 +72,10 @@ export interface SessionMirrorState {
 	isPaused: boolean;
 	streamMessage: AgentMessage | null;
 	pendingToolCalls: string[];
+	/** The route serving the session's runs (`AgentSession.model`). */
 	model: Model | undefined;
+	/** The model the session asked for (`AgentSession.requestedModel`). */
+	requestedModel: Model | undefined;
 	servingModel: ServingModel | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	sessionFile: string | undefined;
@@ -394,6 +397,7 @@ export const SESSION_STATE_READERS: {
 	streamMessage: session => toWireData(session.agent.state.streamMessage),
 	pendingToolCalls: session => [...session.agent.state.pendingToolCalls],
 	model: session => toWireData(session.model),
+	requestedModel: session => toWireData(session.requestedModel),
 	servingModel: session => toWireData(session.servingModel),
 	thinkingLevel: session => session.thinkingLevel,
 	sessionFile: session => session.sessionFile,

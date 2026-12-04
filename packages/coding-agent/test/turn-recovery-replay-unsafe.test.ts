@@ -8,6 +8,7 @@ import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	type RecoveryCompactionResult,
@@ -70,6 +71,8 @@ function createHost(
 		}
 	}
 	const agentState = { messages: options.messages ?? [] };
+	// The session's router: the record site asks it which route the next run takes and records the failed one.
+	const router = new ModelRouter({ registry: modelRegistry, settings });
 	return {
 		agent: {
 			state: agentState,
@@ -88,6 +91,8 @@ function createHost(
 		modelRegistry,
 		configWarnings: [],
 		model: () => model,
+		requestedModel: () => model,
+		modelRouter: () => router,
 		contextFitsModel: () => true,
 		getContextUsage: () => undefined,
 		textOutputCommitted: () => options.textOutputCommitted !== false,
@@ -108,7 +113,6 @@ function createHost(
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
 		sessionMessageAlreadyPersisted: () => false,
-		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",
 		syncAfterModelChange: async () => {},
 		resetCurrentResponsesProviderSession: () => {},
@@ -140,152 +144,6 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 	afterAll(() => {
 		authStorage.close();
 		tempDir.removeSync();
-	});
-
-	it("rolls back a usage fallback cancelled during model reconciliation", async () => {
-		const fallback = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallback) throw new Error("Expected bundled fallback model");
-		let activeModel = model;
-		const fallbackApplied = Promise.withResolvers<void>();
-		const releaseReconciliation = Promise.withResolvers<void>();
-		const modelChanges: string[] = [];
-		const emittedEvents: string[] = [];
-		const host = createHost(model, modelRegistry);
-		host.model = () => activeModel;
-		host.sessionManager = {
-			appendModelChange: (selector: string) => modelChanges.push(selector),
-			getSessionId: () => "replay-unsafe-session",
-		} as never;
-		host.setModelWithProviderSessionReset = async nextModel => {
-			activeModel = nextModel;
-			if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
-				fallbackApplied.resolve();
-				await releaseReconciliation.promise;
-			}
-		};
-		host.emitSessionEvent = async event => {
-			emittedEvents.push(event.type);
-		};
-		const recovery = new TurnRecovery(host);
-		const controller = new AbortController();
-		const applying = recovery.applyRetryFallbackCandidate(
-			"default",
-			{
-				raw: `${fallback.provider}/${fallback.id}`,
-				provider: fallback.provider,
-				id: fallback.id,
-				thinkingLevel: undefined,
-			},
-			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", signal: controller.signal },
-		);
-
-		await fallbackApplied.promise;
-		controller.abort();
-		releaseReconciliation.resolve();
-		const committed = await applying;
-
-		expect(committed).toBe(false);
-		expect(activeModel).toBe(model);
-		expect(modelChanges).toEqual([]);
-		expect(emittedEvents).toEqual([]);
-	});
-
-	it("does not commit a fallback superseded during model reconciliation", async () => {
-		const fallback = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallback) throw new Error("Expected bundled fallback race model");
-		const selectedModel = { ...fallback, baseUrl: "https://user-selected-route.example" };
-		let activeModel = model;
-		const fallbackApplied = Promise.withResolvers<void>();
-		const releaseReconciliation = Promise.withResolvers<void>();
-		const modelChanges: string[] = [];
-		const emittedEvents: string[] = [];
-		const thinkingChanges: unknown[] = [];
-		const host = createHost(model, modelRegistry);
-		host.model = () => activeModel;
-		host.sessionManager = {
-			appendModelChange: (selector: string) => modelChanges.push(selector),
-			getSessionId: () => "replay-unsafe-session",
-		} as never;
-		host.setThinkingLevel = level => thinkingChanges.push(level);
-		host.setModelWithProviderSessionReset = async nextModel => {
-			activeModel = nextModel;
-			if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
-				fallbackApplied.resolve();
-				await releaseReconciliation.promise;
-			}
-		};
-		host.emitSessionEvent = async event => {
-			emittedEvents.push(event.type);
-		};
-		const recovery = new TurnRecovery(host);
-		const applying = recovery.applyRetryFallbackCandidate(
-			"default",
-			{
-				raw: `${fallback.provider}/${fallback.id}`,
-				provider: fallback.provider,
-				id: fallback.id,
-				thinkingLevel: undefined,
-			},
-			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key" },
-		);
-
-		await fallbackApplied.promise;
-		activeModel = selectedModel;
-		releaseReconciliation.resolve();
-		const committed = await applying;
-
-		expect(committed).toBe(false);
-		expect(activeModel).toBe(selectedModel);
-		expect(modelChanges).toEqual([]);
-		expect(thinkingChanges).toEqual([]);
-		expect(emittedEvents).toEqual([]);
-	});
-	it("keeps a committed fallback when cancellation arrives during applied-event delivery", async () => {
-		const fallback = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallback) throw new Error("Expected bundled fallback model");
-		let activeModel = model;
-		const eventStarted = Promise.withResolvers<void>();
-		const releaseEvent = Promise.withResolvers<void>();
-		const modelChanges: string[] = [];
-		const host = createHost(model, modelRegistry);
-		host.model = () => activeModel;
-		host.sessionManager = {
-			appendModelChange: (selector: string) => modelChanges.push(selector),
-			getSessionId: () => "replay-unsafe-session",
-		} as never;
-		host.setModelWithProviderSessionReset = async nextModel => {
-			activeModel = nextModel;
-		};
-		host.emitSessionEvent = async event => {
-			if (event.type !== "retry_fallback_applied") return;
-			eventStarted.resolve();
-			await releaseEvent.promise;
-		};
-		const recovery = new TurnRecovery(host);
-		const controller = new AbortController();
-		const applying = recovery.applyRetryFallbackCandidate(
-			"default",
-			{
-				raw: `${fallback.provider}/${fallback.id}`,
-				provider: fallback.provider,
-				id: fallback.id,
-				thinkingLevel: undefined,
-			},
-			`${model.provider}/${model.id}`,
-			{ pinFallback: true, apiKey: "test-key", signal: controller.signal },
-		);
-
-		await eventStarted.promise;
-		controller.abort();
-		releaseEvent.resolve();
-		const committed = await applying;
-
-		expect(committed).toBe(true);
-		expect(activeModel.provider).toBe(fallback.provider);
-		expect(activeModel.id).toBe(fallback.id);
-		expect(modelChanges).toEqual([`${fallback.provider}/${fallback.id}`]);
 	});
 
 	it("treats a failed turn with partial non-whitespace text as NOT retriable", () => {
@@ -404,7 +262,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const recovery = new TurnRecovery(host);
 		const mark = vi.spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+		const cooldown = vi.spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 		try {
 			const failed: AssistantMessage = {
 				...makeMessage([], codex),
@@ -441,7 +299,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		};
 		const recovery = new TurnRecovery(host);
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+		const cooldown = vi.spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 		try {
 			const failed: AssistantMessage = {
 				...makeMessage([], codex),
@@ -495,7 +353,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		});
 		const redeem = vi.spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
 		const recovery = new TurnRecovery(host);
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+		const cooldown = vi.spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 		const events: { type: string; delayMs?: number }[] = [];
 		host.emitSessionEvent = async event => {
 			events.push(
@@ -542,7 +400,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			return release.promise;
 		});
 		const recovery = new TurnRecovery(host);
-		const cooldown = vi.spyOn(recovery, "noteRetryFallbackCooldown").mockImplementation(() => {});
+		const cooldown = vi.spyOn(host.modelRouter(), "recordFailure").mockImplementation(() => 0);
 		const events: { type: string; delayMs?: number }[] = [];
 		host.emitSessionEvent = async event => {
 			events.push(

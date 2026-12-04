@@ -688,7 +688,7 @@ describe("AgentSession auto-prewalk", () => {
 				outcome: "arm",
 			},
 			{
-				name: "restores the planning model and nudge when a tagged follow-up reaches the provider",
+				name: "requests the planning model and delivers the nudge when a tagged follow-up reaches the provider",
 				outcome: "deliver",
 			},
 			{ name: "keeps a newer same-model explicit selection when a tagged follow-up is withdrawn", outcome: "model" },
@@ -742,7 +742,10 @@ describe("AgentSession auto-prewalk", () => {
 					2_000,
 					"the follow-up did not reach credentials",
 				);
-				expect(draftedModel.id).toBe(f.primary.id);
+				// R3: the tagged follow-up's prewalk switch writes the requested model (the planning model); the run in
+				// flight keeps its route, so the follow-up's request goes to the route the run started on.
+				expect(draftedModel.id).toBe(initialModel.id);
+				expect(f.session.requestedModel?.id).toBe(f.primary.id);
 				if (outcome === "model") await f.session.setModelTemporary(f.primary, Effort.High);
 				else if (outcome === "effort") f.session.setThinkingLevel(Effort.High);
 				const cancel = outcome !== "deliver";
@@ -757,11 +760,14 @@ describe("AgentSession auto-prewalk", () => {
 				if (cancel) {
 					expect(result?.withdrawn).toEqual([expect.objectContaining({ state: "dequeued" })]);
 					expect(f.requested.slice(requestsBefore)).toEqual([initialModel.id]);
+					// The requested model after the withdrawal: the one before the follow-up, unless a newer explicit
+					// selection owns it. The route stays the run's until the next run's route hook chooses.
 					const expectedModel = outcome === "withdraw" ? f.target : f.primary;
 					const expectedEffort = outcome === "withdraw" ? Effort.Low : Effort.High;
-					expect(modelAtStop).toBe(expectedModel.id);
+					expect(modelAtStop).toBe(initialModel.id);
 					expect(effortAtStop).toBe(expectedEffort);
-					expect(f.session.model?.id).toBe(expectedModel.id);
+					expect(f.session.model?.id).toBe(initialModel.id);
+					expect(f.session.requestedModel?.id).toBe(expectedModel.id);
 					expect(f.session.configuredThinkingLevel()).toBe(expectedEffort);
 					expect(f.session.getPrewalkState()).toBe(initialArm);
 					const models = f.session.sessionManager.getEntries().filter(entry => entry.type === "model_change");
@@ -791,15 +797,19 @@ describe("AgentSession auto-prewalk", () => {
 					expect(nextNudges?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(hadArm ? 1 : 0);
 					expect(f.contexts.at(requestsBefore + 1)).not.toContain(followUp);
 				} else {
-					expect(f.requested.slice(requestsBefore)).toEqual([
-						f.target.id,
-						f.primary.id,
-						f.primary.id,
-						f.target.id,
-					]);
-					expect(f.efforts[requestsBefore + 1]).toBe(Effort.High);
-					expect(f.nudges[requestsBefore + 1]?.filter(nudge => nudge === "prewalk-plan")).toHaveLength(1);
-					expect(f.contexts[requestsBefore + 1]).toContain(followUp);
+					// The follow-up goes on in the run on its route, with the run's effort, and carries the plan nudge;
+					// the planning model it requested serves from the next run its route hook chooses for.
+					expect({
+						requests: f.requested.slice(requestsBefore),
+						effort: f.efforts[requestsBefore + 1],
+						nudges: f.nudges[requestsBefore + 1]?.filter(nudge => nudge === "prewalk-plan").length,
+						delivered: f.contexts[requestsBefore + 1]?.includes(followUp),
+					}).toEqual({
+						requests: [f.target.id, f.target.id, f.target.id, f.target.id],
+						effort: Effort.Low,
+						nudges: 1,
+						delivered: true,
+					});
 				}
 			} finally {
 				release.resolve();
@@ -862,10 +872,21 @@ describe("AgentSession auto-prewalk", () => {
 						2_000,
 						"follow-up did not reach credentials",
 					);
-					expect(preparingModel.id).toBe(f.primary.id);
-					expect(f.session.baseSystemPrompt.join("\n")).toContain(f.primary.id);
-					expect(f.calls.at(-1)?.options?.promptCacheKey).toBe(inherited);
-					expect(f.session.agent.promptCacheKey).toBeUndefined();
+					// R3: the follow-up's prewalk switch writes the requested model (the planning model) and its effort,
+					// which clears the inherited cache key; the run in flight keeps its route, so the request goes there.
+					expect({
+						preparing: preparingModel.id,
+						requested: f.session.requestedModel?.id,
+						promptNamesRoute: f.session.baseSystemPrompt.join("\n").includes(f.target.id),
+						lastKey: f.calls.at(-1)?.options?.promptCacheKey,
+						agentKey: f.session.agent.promptCacheKey,
+					}).toEqual({
+						preparing: f.target.id,
+						requested: f.primary.id,
+						promptNamesRoute: true,
+						lastKey: inherited,
+						agentKey: undefined,
+					});
 
 					const newer = selection !== "none";
 					const expectedModel = newer ? modelOrThrow("claude-opus-4-6") : f.target;
@@ -892,8 +913,9 @@ describe("AgentSession auto-prewalk", () => {
 					if (selection === "during rollback") {
 						expect(f.session.model?.id).toBe(f.target.id);
 						const selectionReached = Promise.withResolvers<void>();
+						// The newer selection is the requested model; the aborting run keeps its route.
 						const unsubscribe = f.session.subscribe(event => {
-							if (event.type === "model_changed" && f.session.model?.id === expectedModel.id) {
+							if (event.type === "model_changed" && f.session.requestedModel?.id === expectedModel.id) {
 								selectionReached.resolve();
 							}
 						});

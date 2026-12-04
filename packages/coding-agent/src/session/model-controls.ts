@@ -38,7 +38,6 @@ import {
 	clampThinkingLevelToCeiling,
 	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
-	shouldDisableReasoning,
 	toReasoningEffort,
 } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
@@ -169,7 +168,11 @@ export interface ModelControlsHost {
 		onModelSelected?: () => void,
 		isCurrent?: () => boolean,
 	): Promise<void>;
-	clearActiveRetryFallback(): void;
+	/**
+	 * Applies the session's effort to the agent at the effort the serving route runs at under it (the requested
+	 * model's route at `level`, a fallback route at its chain entry's effort, else `level` fitted to it).
+	 */
+	applyThinkingLevel(level: ThinkingLevel | undefined): void;
 	clearInheritedProviderPromptCacheKey(): void;
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
@@ -227,7 +230,7 @@ export class ModelControls {
 				this.#thinkingLevelCeiling,
 			);
 		}
-		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
+		this.#host.applyThinkingLevel(this.#thinkingLevel);
 	}
 
 	get #model(): Model | undefined {
@@ -294,7 +297,7 @@ export class ModelControls {
 						this.#thinkingLevelCeiling,
 					)
 				: this.#resolvePinnedThinkingLevel(level);
-		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
+		this.#host.applyThinkingLevel(this.#thinkingLevel);
 	}
 
 	/** Restores an exact thinking snapshot after a failed session switch. */
@@ -303,7 +306,7 @@ export class ModelControls {
 		this.#thinkingLevel = level;
 		this.#autoThinking = auto;
 		this.#autoResolvedLevel = resolved;
-		this.#applyThinkingLevelToAgent(level);
+		this.#host.applyThinkingLevel(level);
 	}
 
 	/** Restores service tiers without persisting a duplicate transcript entry. */
@@ -339,8 +342,7 @@ export class ModelControls {
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
 
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
-		this.#host.clearActiveRetryFallback();
+		// A person's choice writes the requested model; it clears no cooldown, which other sessions share.
 		await this.#host.trackModelSwitch(async () => {
 			await this.#host.setModelWithProviderSessionReset(targetModel);
 			this.#host.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role);
@@ -407,8 +409,6 @@ export class ModelControls {
 		selection: "explicit" | "automatic" = "explicit",
 		previousEditMode = this.#host.resolveActiveEditMode(),
 	): Promise<void> {
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
-		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
 			const isCurrent = options?.selectionIsCurrent;
 			await this.#host.setModelWithProviderSessionReset(targetModel, selection, options?.onModelSelected, isCurrent);
@@ -540,8 +540,6 @@ export class ModelControls {
 		const next = scopedModels[nextIndex];
 
 		// Apply model
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(next.model));
-		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
 			await this.#host.setModelWithProviderSessionReset(next.model);
 			this.#host.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`);
@@ -573,8 +571,6 @@ export class ModelControls {
 			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
 		}
 
-		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(nextModel));
-		this.#host.clearActiveRetryFallback();
 		await this.#host.trackModelSwitch(async () => {
 			await this.#host.setModelWithProviderSessionReset(nextModel);
 			this.#host.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`);
@@ -602,11 +598,6 @@ export class ModelControls {
 	// Thinking Level Management
 	// =========================================================================
 
-	#applyThinkingLevelToAgent(level: ThinkingLevel | undefined): void {
-		this.#host.agent.setThinkingLevel(toReasoningEffort(level));
-		this.#host.agent.setDisableReasoning(shouldDisableReasoning(level));
-	}
-
 	#resolvePinnedThinkingLevel(level: ThinkingLevel | undefined) {
 		return resolveThinkingLevelForModel(
 			this.#model,
@@ -619,14 +610,9 @@ export class ModelControls {
 	 * auto writes its provisional level plus `configured: "auto"` immediately,
 	 * giving external readers an authoritative selection receipt before the next
 	 * user turn. Later classifications persist only changed concrete resolutions.
-	 * A fallback adopted at input acceptance preserves the input's staged selection.
 	 */
-	setThinkingLevel(
-		level: ConfiguredThinkingLevel | undefined,
-		persist: boolean = false,
-		{ preservesInputSelection = false }: { preservesInputSelection?: boolean } = {},
-	): void {
-		if (!preservesInputSelection) this.#thinkingSelection++;
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+		this.#thinkingSelection++;
 		if (level === AUTO_THINKING) {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,
@@ -641,7 +627,7 @@ export class ModelControls {
 			if (!wasAuto) {
 				this.#host.clearInheritedProviderPromptCacheKey();
 			}
-			this.#applyThinkingLevelToAgent(provisional);
+			this.#host.applyThinkingLevel(provisional);
 			if (persist) {
 				cfgDefaultThinkingLevel.set(this.#host.settings, AUTO_THINKING);
 			}
@@ -663,7 +649,7 @@ export class ModelControls {
 		const isChanging = wasAuto || effectiveLevel !== this.#thinkingLevel;
 
 		this.#thinkingLevel = effectiveLevel;
-		this.#applyThinkingLevelToAgent(effectiveLevel);
+		this.#host.applyThinkingLevel(effectiveLevel);
 
 		if (isChanging) {
 			this.#host.clearInheritedProviderPromptCacheKey();
@@ -849,7 +835,7 @@ export class ModelControls {
 		const shouldPersistResolution = this.#thinkingLevel !== effort;
 		this.#autoResolvedLevel = effort;
 		this.#thinkingLevel = effort;
-		this.#applyThinkingLevelToAgent(effort);
+		this.#host.applyThinkingLevel(effort);
 		if (shouldPersistResolution) {
 			this.#host.sessionManager.appendThinkingLevelChange(effort, AUTO_THINKING);
 		}

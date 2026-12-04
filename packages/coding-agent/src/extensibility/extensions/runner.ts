@@ -34,7 +34,7 @@ import { jsonDeepEquals, logger, structuredCloneDeep } from "@oh-my-pi/pi-utils"
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
-import { type Settings, withActiveSettings } from "../../config/settings";
+import { Settings, withActiveSettings } from "../../config/settings";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
@@ -45,7 +45,8 @@ import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-wr
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
 import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
 import { ManagedTimers } from "./managed-timers";
-import { createExtensionModelQuery } from "./model-api";
+import { createExtensionModelQuery, type ExtensionModelCooldowns } from "./model-api";
+import { ModelRouter } from "../../session/model-router";
 import { ExtensionSendQueue } from "./send-queue";
 import { trackUserWaits, type UserWaitOwner, type UserWaitTracker } from "./user-wait";
 import type { ComposerShapeDefinition } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
@@ -631,6 +632,8 @@ export class ExtensionRunner {
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
+	/** `ctx.models`' cooldowns: the session that owns this runner binds its router ({@link setModelCooldowns}). */
+	#modelCooldowns: ExtensionModelCooldowns | undefined;
 	#isIdleFn: () => boolean = () => true;
 	#waitForIdleFn: () => Promise<void> = async () => {};
 	#abortFn: () => void = () => {};
@@ -911,6 +914,31 @@ export class ExtensionRunner {
 	 */
 	get cwd(): string {
 		return this.sessionManager.getCwd();
+	}
+
+	/** Wires `ctx.models.recordFailure` and `ctx.models.cooldownUntil` to the session's router. */
+	setModelCooldowns(cooldowns: ExtensionModelCooldowns): void {
+		this.#modelCooldowns = cooldowns;
+	}
+
+	/** The bound cooldowns; before a session binds them, a router over this runner's registry. */
+	#cooldowns(): ExtensionModelCooldowns {
+		if (!this.#modelCooldowns) {
+			const router = new ModelRouter({
+				registry: this.modelRegistry,
+				settings: this.settings ?? Settings.isolated(),
+			});
+			this.#modelCooldowns = {
+				recordFailure: (model, failure) =>
+					router.recordFailure(model, {
+						cause: "extension",
+						untilMs: failure.untilMs,
+						errorMessage: failure.reason,
+					}),
+				cooldownUntil: model => router.cooldownUntil(model),
+			};
+		}
+		return this.#modelCooldowns;
 	}
 
 	/**
@@ -1857,7 +1885,8 @@ export class ExtensionRunner {
 		},
 		agent: ExtensionAgentIdentity = this.agent,
 	): ExtensionContext {
-		const getModel = model ? () => model : this.#getModel;
+		// A context made for no particular model reads the route serving the session the runner serves.
+		const getModel = model ? () => model : () => this.#cooldowns().current?.() ?? this.#getModel();
 		const runEphemeralTurn = this.#runEphemeralTurnFn;
 		const createAnnotations = this.#createAnnotations;
 		const sendUserMessage = (text: string, options?: SendUserMessageOptions): void => {
@@ -1880,7 +1909,10 @@ export class ExtensionRunner {
 			get model() {
 				return getModel();
 			},
-			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel),
+			models: createExtensionModelQuery(this.modelRegistry, this.settings, getModel, {
+				recordFailure: (model, failure) => this.#cooldowns().recordFailure(model, failure),
+				cooldownUntil: model => this.#cooldowns().cooldownUntil(model),
+			}),
 			isIdle: () => this.#isIdleFn(),
 			abort: () => this.#abortFn(),
 			hasPendingMessages: () => this.#hasPendingMessagesFn(),
