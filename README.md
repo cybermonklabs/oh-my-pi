@@ -174,3 +174,26 @@ cybermonklabs/legion:
    (notes/round7-results.md triage + notes/round7-fix-results.md fixes), writers list, counts above, controls; findings 3 and 14
    are outside R3 (spec v13), rows it.failing in model-route-rows-round7-outside-r3.test.ts; finding 12's two rows pass at the head
    (verdict S5's fix removed the cause) and run as ordinary rows, failing at e23d9142.
+
+## Round 7 done (Member2309r7, Claude Opus 5.5), 2026-12-04 06:45Z
+### Branch heads (cybermonklabs/oh-my-pi)
+- legion/LINUX-2309-v6 = 87d725fdb956cd15b3ba9aa5a0e20d7c8d391089: squash (12 commits on ba438879) of 3ef6c196515a, tree 44f4f53824
+  = 3ef6c196's. Pushed with --force-with-lease over e4d04bba. Only change against e4d04bba: the pipeline test (agent-session-message-pipeline.test.ts:767-768).
+- squash.sh now takes SQUASH_REPO / SQUASH_WT and its last part's message names round 7 and the rows outside R3.
+- Push from a FULL clone (no blob filter): the pre-push leak check walks the held history of each pushed path and, in a
+  blobless clone, fetches each old blob one by one (a push ran over 20 min and was stopped; from a full clone it took 85 s).
+### Results (Jobs in builds-linux; logs in Cloud Logging; jobrunner/readlogs.sh <suffix>... reads them)
+- Running Jobs of 23:05Z at e4d04bba: r9rest-02 zb5mw 1823/9 skip/1 fail (cli/worktree-add-interrupt), r9rest-06 4mwbt 1992/3/4
+  (model-registry-refresh-slices x4), r9rest-08 txcq8 1673/26/0, r9rest-09 k9ntn 7527/889/0, r9rest-11 krvsg 3522/58/0.
+  Rest total (2,307 files): 30,811 pass, 12 fail, 1,964 skip.
+- Same file lists at ba438879: r10ba43-rest02 (78n94) 1821/9/3 (worktree-add-interrupt + 2 that pass at e4d04bba);
+  r10ba43-rest06 (vftk7) 1992/3/4 (the same 4 refresh-slices tests). So each failing file fails at ba438879 too.
+- At 87d725fd: r10sq-rows (4rpf8) 154 pass 0 fail (20 row files; 43 round-7 rows: 40 pass, 3 it.failing fail as expected);
+  r10sq-list-01 (54vh5, --check) 1061 pass 0 fail, check:types no errors in 5,590 files.
+- Controls unchanged (row files unchanged): ba43 36/118 8vwpr, 7f9a 45/109 5l8lf, d7d6 47/107 89s8h, 756d 59/95 8k8qn,
+  9aa5 96/58 gdzd7, e23d 114/40 79946. Per-base round-7 rows: e23d 39 of 40 ordinary fail (E15 :290 passes); ba43 11 fail.
+### Posted
+- Reply to f447384e: dispatch://LINUX-2309/comment/2bd2dcf6-8a23-41f6-889a-2a66133d3ea6 (per-finding table, writers, counts, controls).
+- Pointer under Sol's verdict 2fb0c639: dispatch://LINUX-2309/comment/8b88fe2e-5ad7-4b08-bfaf-231518dc8850.
+- dispatch result for c-member-tests is refused (RESULT_COMMIT_UNKNOWN: the issue's repository is cybermonklabs/legion); the comment is the record.
+### Running Jobs: none.
