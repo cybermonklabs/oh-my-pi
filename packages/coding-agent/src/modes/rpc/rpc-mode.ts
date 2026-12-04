@@ -2484,10 +2484,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.type === "switch_session"
 						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
 						: command;
-				if (command.type === "new_session" && command.sessionId !== undefined) {
-					await session.sessionManager.assertSessionIdAvailable(command.sessionId);
-				}
-				// Validation first: a refused change must not cancel the running side question.
+				// Validation first: a refused change must not cancel the running side question. A caller-chosen id is
+				// claimed here and held across the change, so a process that claims it after the check is refused before
+				// anything changes; `newSession` uses this claim.
+				using _sessionIdClaim =
+					command.type === "new_session" && command.sessionId !== undefined
+						? await session.claimSessionIdForNewSession(command.sessionId)
+						: undefined;
 				await stopDictationForSessionChange();
 				await btw.close();
 				await goalController.beginSessionChange();
