@@ -288,6 +288,103 @@ describe("RPC goal command", () => {
 		30_000,
 	);
 
+	test.each([
+		{
+			label: "an RPC new_session",
+			refuse: async (rpc: RpcClient) => {
+				expect(await rejectionOf(rpc.newSession())).toMatchObject({
+					message: expect.stringContaining("vibe mode is active"),
+				});
+			},
+		},
+		{
+			label: "an extension's new session",
+			refuse: async (rpc: RpcClient) => {
+				await rpc.promptAndWait("/goaltest-new-session");
+				const refusal = await Bun.file(path.join(directory!, "goaltest-new-session-error.txt")).text();
+				expect(refusal).toContain("vibe mode is active");
+			},
+		},
+	])(
+		"$label refused while the continuation run waits on a background job keeps that turn counted",
+		async ({ refuse }) => {
+			const rpc = await start({ continuation: true, script: "idle" });
+			await rpc.promptAndWait("/goaltest-hold-job");
+			using paused = nextEvent(rpc, event => "awaitingAsyncWork" in event && event.awaitingAsyncWork === true);
+			await rpc.goal("create", { objective: "long task" });
+			await withTimeout(paused.promise, 10_000, "Continuation run never paused on the job");
+			const stateBefore = await rpc.getState();
+			expect(stateBefore.isStreaming).toBe(false);
+			await rpc.promptAndWait("/goaltest-vibe");
+			await refuse(rpc);
+			expect((await rpc.getState()).sessionId).toBe(stateBefore.sessionId);
+			await untilSettled(rpc, "Job-held continuation run", () => rpc.promptAndWait("/goaltest-release-job"));
+			expect(await continuationCount(rpc)).toBe(1);
+		},
+		30_000,
+	);
+
+	// Probe: frames, continuation count and state around a session change in a run paused on a background job.
+	test.each(["rpc-refusal", "extension-refusal", "extension-navigate", "none"] as const)(
+		"PROBE-PAUSED %s",
+		async mode => {
+			const t0 = Date.now();
+			const rpc = await start({ continuation: true, script: "idle" });
+			const at = () => `+${Date.now() - t0}ms`;
+			const unsubscribe = rpc.onEvent(event => {
+				const frame = event as Record<string, unknown> & { type: string; message?: Record<string, unknown> };
+				if (frame.type === "agent_start" || frame.type === "agent_end") {
+					const { messages: _messages, ...rest } = frame;
+					console.log(`PROBE-PAUSED mode=${mode} ${at()} frame ${JSON.stringify(rest)}`);
+				} else if (frame.type === "message_start" && frame.message?.role !== "assistant") {
+					console.log(
+						`PROBE-PAUSED mode=${mode} ${at()} message_start role=${String(frame.message?.role)} customType=${String(frame.message?.customType)}`,
+					);
+				}
+			});
+			const report = async (step: string) => {
+				const state = await rpc.getState();
+				console.log(
+					`PROBE-PAUSED mode=${mode} ${at()} step=${step} continuations=${await continuationCount(rpc)} isStreaming=${state.isStreaming} isSettled=${state.isSettled}`,
+				);
+			};
+			try {
+				await rpc.promptAndWait("/goaltest-hold-job");
+				{
+					using paused = nextEvent(rpc, event => "awaitingAsyncWork" in event && event.awaitingAsyncWork === true);
+					await rpc.goal("create", { objective: "long task" });
+					await withTimeout(paused.promise, 10_000, "Continuation run never paused on the job");
+				}
+				await report("paused");
+				using pausedAgain = nextEvent(rpc, event => "awaitingAsyncWork" in event && event.awaitingAsyncWork === true);
+				if (mode === "rpc-refusal" || mode === "extension-refusal") await rpc.promptAndWait("/goaltest-vibe");
+				console.log(`PROBE-PAUSED mode=${mode} ${at()} change start`);
+				if (mode === "rpc-refusal") {
+					const failure = await rejectionOf(rpc.newSession());
+					console.log(`PROBE-PAUSED mode=${mode} ${at()} change end ${String((failure as Error).message)}`);
+				} else if (mode === "extension-refusal") {
+					await rpc.promptAndWait("/goaltest-new-session");
+					console.log(`PROBE-PAUSED mode=${mode} ${at()} change end (extension command answered)`);
+				} else if (mode === "extension-navigate") {
+					await rpc.promptAndWait("/goaltest-navigate-here");
+					console.log(`PROBE-PAUSED mode=${mode} ${at()} change end (extension command answered)`);
+				}
+				const again = await Promise.race([
+					pausedAgain.promise.then(() => "paused-again"),
+					Bun.sleep(3_000).then(() => "no-new-pause-in-3s"),
+				]);
+				await report(`after-change:${again}`);
+				await untilSettled(rpc, "Job release", () => rpc.promptAndWait("/goaltest-release-job"));
+				await report("settled-after-job");
+				await untilSettled(rpc, "Wake", () => rpc.promptAndWait("/goaltest-wake"));
+				await report("settled-after-wake");
+			} finally {
+				unsubscribe();
+			}
+		},
+		30_000,
+	);
+
 	/** Starts a goal whose first continuation turn stalls in its model call; returns the session id before any change. */
 	async function stallContinuationTurn(rpc: RpcClient): Promise<string> {
 		using started = nextEvent(rpc, event => event.type === "agent_start");
