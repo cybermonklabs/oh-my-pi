@@ -71,6 +71,8 @@ export type CompactionQueuedMessage = {
 	text: string;
 	mode: "steer" | "followUp";
 	images?: ImageContent[];
+	/** Branch cutoff when this input entered the compaction queue. */
+	branchCutoff?: number;
 };
 
 /**
@@ -479,9 +481,9 @@ export interface InteractiveModeContext {
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
 	runYieldCompaction(): void;
-	/** Return a queued `/compact` and its input to the editor after any submission waiting for a paste. */
-	restoreCompactionQueueToEditor(status?: string): void;
-	/** Return branch-dropped input ahead of the draft, in order, after any submission waiting for a paste. */
+	/** Return queued compaction input after paste replay; only a branch waits for drafts already held. */
+	restoreCompactionQueueToEditor(reason?: "run-stopped"): void;
+	/** Return branch-dropped input ahead of the draft, in order, once pastes and submissions release it. */
 	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
 	waitForSubmissionDispatches(): Promise<void>;

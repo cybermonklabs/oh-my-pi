@@ -685,7 +685,7 @@ describe("InputController escape behavior", () => {
 		ctx.pauseLoop = vi.fn();
 		// Prompt setup: the session counts as streaming, but no agent turn (and so no agent_end) exists yet.
 		mutableSessionState(ctx).isStreaming = true;
-		ctx.yieldCompaction = { text: "/compact", sessionId: "session", leafId: null };
+		ctx.yieldCompaction = { text: "/compact", sessionId: "session", leafId: null, branchCutoff: 0 };
 		ctx.compactionQueuedMessages.push({ text: "held behind it", mode: "followUp" });
 		const controller = new InputController(ctx);
 

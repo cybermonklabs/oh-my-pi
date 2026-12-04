@@ -343,8 +343,8 @@ export class InputController {
 	 * what the editor showed once it was done. Input dropped later joins it while the editor still shows that.
 	 */
 	#handBack: { entries: RestoredQueuedMessage[]; draft: EditorContent; shown: EditorContent } | undefined;
-	readonly #deferredHandBacks: (() => void)[] = [];
-	/** Replayed Enter input can still own its draft while async input handlers run. */
+	readonly #deferredHandBacks: { handBack: () => void; earlierDrafts?: ReadonlySet<Promise<void>> }[] = [];
+	/** Submissions that can still clear or replace their editor draft. */
 	readonly #heldDraftReleases = new Set<Promise<void>>();
 
 	/** Return the last full editor snapshot delivered by its change contract. */
@@ -1115,7 +1115,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (text: string, releaseDraft?: () => void) => {
+		const submit = async (text: string, releaseDraft: () => void) => {
 			const submittedText = text;
 			// The Editor resets before calling onSubmit, so this is normally empty;
 			// different editor text after an await below is a newer draft.
@@ -1163,6 +1163,7 @@ export class InputController {
 				} else if (this.ctx.session.isStreaming) {
 					// The input loop is parked on the running turn's prompt; resume here.
 					this.ctx.editor.clearDraft();
+					releaseDraft();
 					try {
 						await this.ctx.session.resume({ origin: "outside" });
 					} catch (error) {
@@ -1296,7 +1297,10 @@ export class InputController {
 			// The side question carries text only, so the submitted attachments drop.
 			if (
 				await this.#runSideFileCommand(text, {
-					detach: () => this.#detachSideSubmission(draftText, submittedImages),
+					detach: () => {
+						this.#detachSideSubmission(draftText, submittedImages);
+						releaseDraft();
+					},
 					restore: () => this.#restoreResetSubmission(submittedText),
 				})
 			) {
@@ -1342,6 +1346,7 @@ export class InputController {
 						return;
 					}
 					this.ctx.editor.addToHistory(text);
+					releaseDraft();
 					await this.ctx.handleBashCommand(command, isExcluded);
 					this.ctx.isBashMode = false;
 					this.ctx.updateEditorBorderColor();
@@ -1363,6 +1368,7 @@ export class InputController {
 						return;
 					}
 					this.ctx.editor.addToHistory(text);
+					releaseDraft();
 					await this.ctx.handlePythonCommand(code, isExcluded);
 					this.ctx.isPythonMode = false;
 					this.ctx.updateEditorBorderColor();
@@ -1416,7 +1422,7 @@ export class InputController {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.editor.pendingImages = [];
 				this.ctx.editor.pendingImageLinks = [];
-				releaseDraft?.();
+				releaseDraft();
 				// Record the signature so the queued message's eventual delivery
 				// (a user-role `message_start` event) leaves any draft the user has
 				// typed since queuing intact. Same protection as #783, applied to
@@ -1469,7 +1475,7 @@ export class InputController {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.editor.pendingImages = [];
 				this.ctx.editor.pendingImageLinks = [];
-				releaseDraft?.();
+				releaseDraft();
 
 				// Render user message immediately, then let session events catch up.
 				// Tag the submission as "steer": this is a normal Enter the controller
@@ -1500,7 +1506,7 @@ export class InputController {
 				const images = inputImages && inputImages.length > 0 ? [...inputImages] : undefined;
 				this.ctx.editor.pendingImages = [];
 				this.ctx.editor.pendingImageLinks = [];
-				releaseDraft?.();
+				releaseDraft();
 				try {
 					const forwarded = await this.ctx.withLocalSubmission(
 						text,
@@ -2051,11 +2057,13 @@ export class InputController {
 
 		this.releaseStaleYieldCompaction();
 		if (this.ctx.session.isCompacting || this.ctx.yieldCompaction) {
+			const branchCutoff = this.ctx.session.branchCutoff;
 			for (let index = 0; index < messages.length; index++) {
 				this.ctx.compactionQueuedMessages.push({
 					text: messages[index] ?? "",
 					mode: "followUp",
 					images: index === 0 ? images : undefined,
+					branchCutoff,
 				});
 			}
 			this.ctx.updatePendingMessagesDisplay();
@@ -2167,7 +2175,13 @@ export class InputController {
 
 		// Focused subagent session: follow-ups go to it; non-chat input is gated.
 		if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
-			await this.#submitToFocusedSession(text, "followUp");
+			// This route has not detached the draft and can clear it after an await.
+			const releaseDraft = this.#holdDraft();
+			try {
+				await this.#submitToFocusedSession(text, "followUp");
+			} finally {
+				releaseDraft();
+			}
 			return;
 		}
 
@@ -2175,7 +2189,7 @@ export class InputController {
 		// same draft, and later typing belongs to the next submission.
 		this.ctx.editor.clearDraft();
 		// The conversation this was sent in; a queued `/compact` must not land in another one.
-		const origin = conversationPosition(this.ctx.sessionManager);
+		const origin = conversationPosition(this.ctx.sessionManager, this.ctx.session.branchCutoff);
 		// Until this submission reaches the session (`prompt()` admits it synchronously) or finishes
 		// locally, the session cannot see it; a queued `/compact` waits for it (`waitForSubmissionDispatches`).
 		const dispatch = Promise.withResolvers<void>();
@@ -2364,12 +2378,12 @@ export class InputController {
 	}
 
 	/**
-	 * Hand a queued `/compact` and the input waiting in the compaction queue (follow-ups held behind
-	 * the request, or input typed while a compaction runs) back to the editor: the conversation it was
-	 * queued for is no longer the one that will receive it.
+	 * Return a queued `/compact` and its input after any paste replays its keys. A branch waits for every
+	 * held draft; other recoveries wait only for drafts taken after the recovery was deferred.
 	 */
-	restoreCompactionQueueToEditor(status = "Conversation changed: queued input returned to the editor"): void {
+	restoreCompactionQueueToEditor(reason?: "run-stopped"): void {
 		const request = this.ctx.yieldCompaction;
+		const origin = this.ctx.compactionQueueOrigin;
 		const held = this.ctx.compactionQueuedMessages;
 		this.ctx.compactionQueueOrigin = undefined;
 		if (!request && held.length === 0) return;
@@ -2379,10 +2393,16 @@ export class InputController {
 			...(request ? [{ text: request.text }] : []),
 			...held.map(e => ({ text: e.text, images: e.images })),
 		];
-		this.#handBackAfterAttachments(() => {
+		const runStopped = reason === "run-stopped";
+		const cutoff = request?.branchCutoff ?? origin?.branchCutoff ?? held[0]?.branchCutoff;
+		const branchReplacedTranscript = !runStopped && cutoff !== undefined && this.ctx.session.branchCutoff > cutoff;
+		const status = runStopped
+			? "Run stopped: queued compaction returned to the editor"
+			: "Conversation changed: queued input returned to the editor";
+		this.#scheduleHandBack(() => {
 			this.#mergeDroppedEntries(entries);
 			this.ctx.showStatus(status);
-		});
+		}, branchReplacedTranscript);
 	}
 
 	/**
@@ -2391,7 +2411,7 @@ export class InputController {
 	 * after the ones it returned and ahead of the same draft, so the input comes back in the order it was sent.
 	 */
 	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {
-		this.#handBackAfterAttachments(() => this.#mergeDroppedEntries(entries));
+		this.#scheduleHandBack(() => this.#mergeDroppedEntries(entries));
 	}
 
 	/** Return an ordinary drop only if the editor is empty when reported; a branch drop can wait and merge. */
@@ -2401,7 +2421,7 @@ export class InputController {
 			this.#restoreDroppedPromptToEmptyEditor(entry);
 			return true;
 		}
-		this.#handBackAfterAttachments(() => {
+		this.#scheduleHandBack(() => {
 			if (this.ctx.editor.getText().trim() !== "") this.#mergeDroppedEntries([entry]);
 			else this.#restoreDroppedPromptToEmptyEditor(entry);
 		});
@@ -2417,24 +2437,39 @@ export class InputController {
 		this.#handBack = { entries: [entry], draft: EMPTY_EDITOR, shown: this.#editorContent() };
 	}
 
-	/** Keys held behind a paste take their own draft before a deferred hand-back reads or writes it. */
-	#handBackAfterAttachments(handBack: () => void): void {
+	/** Keep hand-backs in order; only branch hand-backs wait for drafts already held. */
+	#scheduleHandBack(handBack: () => void, waitForExistingDrafts = true): void {
 		const queued = this.#deferredHandBacks.length > 0;
-		if (!queued && !this.ctx.editor.pasteInFlight) {
+		const heldDrafts = this.#heldDraftReleases;
+		if (!queued && !this.ctx.editor.pasteInFlight && (!waitForExistingDrafts || heldDrafts.size === 0)) {
 			handBack();
 			return;
 		}
-		this.#deferredHandBacks.push(handBack);
+		const earlierDrafts = !waitForExistingDrafts && heldDrafts.size > 0 ? new Set(heldDrafts) : undefined;
+		this.#deferredHandBacks.push({ handBack, earlierDrafts });
 		if (!queued) void this.#releaseDeferredHandBacks();
 	}
 
 	async #releaseDeferredHandBacks(): Promise<void> {
-		for (const handBack of this.#deferredHandBacks) {
+		const heldDrafts = this.#heldDraftReleases;
+		for (const { handBack, earlierDrafts } of this.#deferredHandBacks) {
 			while (true) {
 				const editor = this.ctx.editor;
-				if (editor.pasteInFlight) await editor.whenPasteInputDrained();
-				else if (this.#heldDraftReleases.size > 0) await Promise.all(this.#heldDraftReleases);
-				else break;
+				if (editor.pasteInFlight) {
+					await editor.whenPasteInputDrained();
+					continue;
+				}
+				if (heldDrafts.size === 0) break;
+				let pending: Iterable<Promise<void>> = heldDrafts;
+				if (earlierDrafts) {
+					let laterDrafts: Promise<void>[] | undefined;
+					for (const release of heldDrafts) {
+						if (!earlierDrafts.has(release)) (laterDrafts ??= []).push(release);
+					}
+					if (!laterDrafts) break;
+					pending = laterDrafts;
+				}
+				await Promise.all(pending);
 			}
 			handBack();
 		}
@@ -2477,7 +2512,7 @@ export class InputController {
 	/** Esc stopped the run: a queued `/compact` and the follow-ups behind it go back to the editor. */
 	#restoreYieldCompactionOnStop(): void {
 		if (this.ctx.yieldCompaction) {
-			this.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
+			this.restoreCompactionQueueToEditor("run-stopped");
 		}
 	}
 
@@ -2489,22 +2524,23 @@ export class InputController {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
 	}
 
-	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
-	async #trackSubmission(dispatch: (releaseDraft?: () => void) => Promise<void>): Promise<void> {
+	#holdDraft(): () => void {
+		const released = Promise.withResolvers<void>();
+		this.#heldDraftReleases.add(released.promise);
+		return () => {
+			if (this.#heldDraftReleases.delete(released.promise)) released.resolve();
+		};
+	}
+
+	/** Track Enter dispatch separately from draft ownership: a hand-back need not wait for a dispatched turn. */
+	async #trackSubmission(dispatch: (releaseDraft: () => void) => Promise<void>): Promise<void> {
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
-		let releaseDraft: (() => void) | undefined;
-		if (this.#deferredHandBacks.length > 0) {
-			const released = Promise.withResolvers<void>();
-			this.#heldDraftReleases.add(released.promise);
-			releaseDraft = () => {
-				if (this.#heldDraftReleases.delete(released.promise)) released.resolve();
-			};
-		}
+		const releaseDraft = this.#holdDraft();
 		try {
 			await dispatch(releaseDraft);
 		} finally {
-			releaseDraft?.();
+			releaseDraft();
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();
 		}

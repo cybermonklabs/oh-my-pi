@@ -780,6 +780,7 @@ describe("InputController keybinding setup", () => {
 		const followUp = ["sent before the compaction"];
 		Object.assign(ctx.session, {
 			isStreaming: true,
+			branchCutoff: 0,
 			getQueuedMessages: () => ({ steering: [...steering], followUp: [...followUp], liveSteered: 0 }),
 			popLastQueuedMessage: () => {
 				const text = steering.pop() ?? followUp.pop();
@@ -796,6 +797,7 @@ describe("InputController keybinding setup", () => {
 			text: "/compact keep the API notes",
 			sessionId: "session-1",
 			leafId: "entry-7",
+			branchCutoff: 0,
 			instructions: "keep the API notes",
 			mode: undefined,
 		});
@@ -991,7 +993,7 @@ describe("InputController keybinding setup", () => {
 		withCompactionQueue(ctx);
 		Object.assign(ctx.session, { isStreaming: true, isSessionTransitioning: false });
 		// Queued in another conversation; an extension switch replayed nothing to release it.
-		ctx.yieldCompaction = { text: "/compact", sessionId: "previous-session", leafId: null };
+		ctx.yieldCompaction = { text: "/compact", sessionId: "previous-session", leafId: null, branchCutoff: 0 };
 
 		editor.setText("for the new conversation");
 		await new InputController(ctx).handleFollowUp();

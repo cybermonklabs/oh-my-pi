@@ -2701,8 +2701,7 @@ export class EventController {
 		if (this.ctx.yieldCompaction) {
 			const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 			const userStopped = options?.interrupted || (last?.stopReason === "aborted" && isUserInterruptAbort(last));
-			if (userStopped)
-				this.ctx.restoreCompactionQueueToEditor("Run stopped: queued compaction returned to the editor");
+			if (userStopped) this.ctx.restoreCompactionQueueToEditor("run-stopped");
 			else this.ctx.runYieldCompaction();
 		}
 		// The user stopped the run themselves: no prediction or toast for it.

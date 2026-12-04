@@ -13,6 +13,9 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
@@ -32,9 +35,11 @@ import {
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { Container } from "@oh-my-pi/pi-tui";
 import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
+import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
@@ -1161,11 +1166,12 @@ describe("compaction-queued input a branch drops", () => {
 	}
 
 	/** Run `row` on a real TUI and session whose transcript a branch replaces, set up as the editor rows above. */
-	async function withBranch(row: (t: BranchRow) => Promise<void>): Promise<void> {
+	async function withBranch(row: (t: BranchRow) => Promise<void>, extensionFactory?: ExtensionFactory): Promise<void> {
 		const mock = createMockModel({ handler: { content: ["Done"] } });
 		const fixture = await wait(
 			createRealSession({
 				agent: { convertToLlm, streamFn: mock.stream, getApiKey: () => "test-key" },
+				extensionFactory,
 				persisted: true,
 				settings: Settings.isolated({
 					"compaction.enabled": false,
@@ -1667,6 +1673,340 @@ describe("compaction-queued input a branch drops", () => {
 
 	it.each([
 		{
+			title: "returns a branch-dropped prompt with its image after a newer pasted prompt leaves its input hook",
+			newerText: DRAFT_TEXT,
+			modelText: DRAFT_TEXT,
+		},
+		{
+			title: "returns a branch-dropped prompt with its image after a newer pasted skill leaves its input hook",
+			newerText: skillInput,
+			modelText: "arg1 arg2",
+		},
+	])(
+		"$title",
+		async ({ newerText, modelText }) => {
+			const hookEntered = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			await withBranch(
+				async ({ mode, session, terminal, mock, hold, install, pending, releases }) => {
+					const { editor } = mode;
+					const imagePath = path.join(tempDir.path(), "newer.png").replaceAll("\\", "/");
+					const png =
+						"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+					await Bun.write(imagePath, Buffer.from(png, "base64"));
+					const oldImage = pngImage();
+					const oldDraft = shownText(mode, `${EDITOR_PROMPT} [Image #1]`, [oldImage]);
+					await hold();
+					const claimed = watchClaim();
+					sendFromEditor(mode, pending, oldImage);
+					await wait(claimed, "the older prompt to wait at its claim while the branch is held");
+
+					const loading = Promise.withResolvers<void>();
+					const releaseImage = Promise.withResolvers<void>();
+					releases.push(
+						() => releaseImage.resolve(),
+						() => releaseHook.resolve(),
+					);
+					const loadImage = imageLoading.loadImageInput;
+					vi.spyOn(imageLoading, "loadImageInput").mockImplementation(async options => {
+						if (options.path === imagePath) {
+							loading.resolve();
+							await wait(releaseImage.promise, "the pasted image load to resume");
+						}
+						return loadImage(options);
+					});
+					editor.setDraft(`${newerText} `);
+					terminal.sendInput(`\x1b[200~"${imagePath}"\x1b[201~`);
+					await wait(loading.promise, "the editor paste to start loading the image");
+					terminal.sendInput("\r");
+					expect(editor.pasteInFlight).toBe(true);
+					const drained = editor.whenPasteInputDrained();
+					releaseImage.resolve();
+					await wait(drained, "the paste to finish and replay Enter");
+					await wait(hookEntered.promise, "the replayed submission to enter its input hook");
+					expect(editor.pasteInFlight).toBe(false);
+					const [newerImage] = editor.pendingImages;
+					if (!newerImage) throw new Error("Expected the pasted image in the editor");
+					expect(newerImage.data).not.toBe(oldImage.data);
+
+					const dropped = Promise.withResolvers<void>();
+					const restoreDroppedPrompt = mode.restoreDroppedPrompt.bind(mode);
+					const handBack = vi.spyOn(mode, "restoreDroppedPrompt").mockImplementation(prompt => {
+						const accepted = restoreDroppedPrompt(prompt);
+						dropped.resolve();
+						return accepted;
+					});
+					await install();
+					await wait(dropped.promise, "the branch to report the older prompt's drop");
+					expect(mock.calls).toEqual([]);
+					const imagesDuringHook = [...editor.pendingImages];
+					releaseHook.resolve();
+					await wait(Promise.all(pending), "both editor submissions to settle");
+					await wait(session.waitForIdle(), "the newer submission's turn to finish");
+
+					expect(mock.calls).toHaveLength(1);
+					const messages = mock.calls[0]?.context.messages;
+					expect(messages?.findLast(message => message.role === "user")?.content).toEqual([
+						expect.objectContaining({ type: "text", text: expect.stringContaining(modelText) }),
+						expect.objectContaining({ type: "image", data: newerImage.data }),
+					]);
+					expect(JSON.stringify(messages)).not.toContain(EDITOR_PROMPT);
+					expect(handBack).toHaveBeenCalledTimes(1);
+					expect(editor.pendingImages).toEqual([oldImage]);
+					expect(editor.getExpandedText()).toBe(oldDraft);
+					expect(imagesDuringHook).toEqual([newerImage]);
+				},
+				pi => {
+					pi.on("input", async event => {
+						if (!event.text.startsWith(newerText)) return;
+						hookEntered.resolve();
+						await wait(releaseHook.promise, "the replayed submission's input hook to resume");
+					});
+				},
+			);
+		},
+		30_000,
+	);
+
+	it("returns queued compaction on loop Esc while a newer prompt waits in its input hook", async () => {
+		const loopStarted = Promise.withResolvers<void>();
+		const finishLoop = Promise.withResolvers<void>();
+		const hookEntered = Promise.withResolvers<void>();
+		const releaseHook = Promise.withResolvers<void>();
+		await withBranch(
+			async ({ mode, session, terminal, mock, pending, releases }) => {
+				releases.push(finishLoop.resolve, releaseHook.resolve);
+				mock.push(async () => {
+					loopStarted.resolve();
+					await wait(finishLoop.promise, "the loop response to finish");
+					return { content: ["Loop response"] };
+				});
+				const { editor } = mode;
+				const input = mode.getUserInput();
+				const turn = input.then(next => submitInteractiveInput(mode, session, next));
+				pending.push(turn);
+				editor.setDraft("/loop Run the loop");
+				editor.submit();
+				await wait(loopStarted.promise, "the loop to reach the model");
+
+				editor.setDraft("/compact");
+				terminal.sendInput("\x1b[13;5u"); // Ctrl+Enter
+				await wait(mode.waitForSubmissionDispatches(), "the compaction request to queue");
+				expect(mode.yieldCompaction?.text).toBe("/compact");
+
+				editor.setDraft(DRAFT_TEXT);
+				editor.submit();
+				const newer = mode.waitForSubmissionDispatches();
+				pending.push(newer);
+				await wait(hookEntered.promise, "the newer prompt to enter its input hook");
+				terminal.sendInput("\x1b"); // Esc
+				expect(mode.loopModePaused).toBe(true);
+				expect(mode.yieldCompaction).toBeUndefined();
+				expect(editor.getExpandedText()).toBe("/compact");
+				terminal.sendInput(" soft");
+				expect(editor.getExpandedText()).toBe("/compact soft");
+
+				finishLoop.resolve();
+				await wait(turn, "the interrupted loop turn to settle");
+				await wait(session.waitForIdle(), "the stop to finish");
+				releaseHook.resolve();
+				await wait(newer, "the newer prompt to settle");
+
+				expect(mock.calls).toHaveLength(2);
+				expect(mock.calls[1]?.context.messages.findLast(message => message.role === "user")?.content).toEqual([
+					{ type: "text", text: DRAFT_TEXT },
+				]);
+				expect(editor.getExpandedText()).toBe("/compact soft");
+			},
+			pi => {
+				pi.on("input", async event => {
+					if (event.text !== DRAFT_TEXT) return;
+					hookEntered.resolve();
+					await wait(releaseHook.promise, "the newer prompt's input hook to resume");
+				});
+			},
+		);
+	}, 30_000);
+
+	it("returns queued compaction after a user stop waits for Enter replayed by an image paste", async () => {
+		const hookEntered = Promise.withResolvers<void>();
+		const releaseHook = Promise.withResolvers<void>();
+		await withBranch(
+			async ({ mode, session, terminal, mock, pending, releases }) => {
+				const turnStarted = Promise.withResolvers<void>();
+				const finishTurn = Promise.withResolvers<void>();
+				const loading = Promise.withResolvers<void>();
+				const releaseImage = Promise.withResolvers<void>();
+				releases.push(finishTurn.resolve, releaseImage.resolve, releaseHook.resolve);
+				mock.push(async () => {
+					turnStarted.resolve();
+					await wait(finishTurn.promise, "the interrupted response to finish");
+					return { content: ["Interrupted response"], delayMs: 1 };
+				});
+				const turn = session.prompt("Run until stopped", { origin: "outside" });
+				pending.push(turn);
+				await wait(turnStarted.promise, "the active turn to reach the model");
+
+				const { editor } = mode;
+				editor.setDraft("/compact");
+				terminal.sendInput("\x1b[13;5u"); // Ctrl+Enter
+				await wait(mode.waitForSubmissionDispatches(), "the compaction request to queue");
+				expect(mode.yieldCompaction?.text).toBe("/compact");
+
+				const imagePath = path.join(tempDir.path(), "held.png").replaceAll("\\", "/");
+				await Bun.write(imagePath, Buffer.from(PIXEL_PNG, "base64"));
+				const loadImage = imageLoading.loadImageInput;
+				vi.spyOn(imageLoading, "loadImageInput").mockImplementation(async options => {
+					if (options.path === imagePath) {
+						loading.resolve();
+						await wait(releaseImage.promise, "the pasted image load to resume");
+					}
+					return loadImage(options);
+				});
+				editor.setDraft(`${DRAFT_TEXT} `);
+				terminal.sendInput(`\x1b[200~"${imagePath}"\x1b[201~`);
+				await wait(loading.promise, "the editor paste to start loading the image");
+				terminal.sendInput("\r");
+				expect(editor.pasteInFlight).toBe(true);
+				const drained = editor.whenPasteInputDrained();
+
+				const settling = Promise.withResolvers<void>();
+				const restore = mode.restoreCompactionQueueToEditor.bind(mode);
+				const handBack = vi.spyOn(mode, "restoreCompactionQueueToEditor").mockImplementation(reason => {
+					restore(reason);
+					settling.resolve();
+				});
+				const abort = session.abort({ reason: USER_INTERRUPT_LABEL });
+				pending.push(abort);
+				finishTurn.resolve();
+				await wait(settling.promise, "the user-stopped run to return its queued compaction");
+				await wait(abort, "the stop to finish");
+				expect(handBack).toHaveBeenCalledWith("run-stopped");
+				expect(editor.pasteInFlight).toBe(true);
+				expect(mode.yieldCompaction).toBeUndefined();
+
+				releaseImage.resolve();
+				await wait(drained, "the paste to finish and replay Enter");
+				const newer = mode.waitForSubmissionDispatches();
+				pending.push(newer);
+				await wait(hookEntered.promise, "the replayed Enter to enter its input hook");
+				expect(editor.getExpandedText()).toBe("");
+				expect(mock.calls).toHaveLength(1);
+
+				releaseHook.resolve();
+				await wait(newer, "the replayed prompt to settle");
+				expect(editor.getExpandedText()).toBe("/compact");
+				expect(mock.calls).toHaveLength(2);
+				const content = mock.calls[1]?.context.messages.findLast(message => message.role === "user")?.content;
+				expect(content).toEqual([
+					expect.objectContaining({ type: "text", text: expect.stringContaining(DRAFT_TEXT) }),
+					expect.objectContaining({ type: "image", data: expect.stringMatching(/.+/) }),
+				]);
+				const image = Array.isArray(content) ? content[1] : undefined;
+				expect(image?.type === "image" ? imageAttachmentSource(image)?.path : undefined).toBe(imagePath);
+			},
+			pi => {
+				pi.on("input", async event => {
+					if (!event.text.startsWith(DRAFT_TEXT)) return;
+					hookEntered.resolve();
+					await wait(releaseHook.promise, "the replayed submission's input hook to resume");
+				});
+			},
+		);
+	}, 30_000);
+
+	it.each([
+		{
+			title: "returns queued compaction on a session switch while a newer prompt waits in its input hook",
+			move: "switch",
+		},
+		{
+			title: "returns queued compaction on a tree move while a newer prompt waits in its input hook",
+			move: "tree",
+		},
+		{
+			title: "waits for a newer prompt's input hook before returning queued compaction after a branch",
+			move: "branch",
+		},
+	] as const)(
+		"$title",
+		async ({ move }) => {
+			const hookEntered = Promise.withResolvers<void>();
+			const releaseHook = Promise.withResolvers<void>();
+			await withBranch(
+				async ({ mode, session, terminal, mock, firstEntryId, hold, install, pending, releases }) => {
+					const turnStarted = Promise.withResolvers<void>();
+					const finishTurn = Promise.withResolvers<void>();
+					releases.push(finishTurn.resolve, releaseHook.resolve);
+					const manager = session.sessionManager;
+					const originalId = manager.getSessionId();
+					mock.push(async () => {
+						turnStarted.resolve();
+						await wait(finishTurn.promise, "the active response to finish");
+						return { content: ["First response"] };
+					});
+					const turn = session.prompt("Run before the transition", { origin: "outside" });
+					pending.push(turn);
+					await wait(turnStarted.promise, "the active turn to reach the model");
+
+					const { editor } = mode;
+					editor.setDraft("/compact");
+					terminal.sendInput("\x1b[13;5u"); // Ctrl+Enter
+					await wait(mode.waitForSubmissionDispatches(), "the compaction request to queue");
+					expect(mode.yieldCompaction?.text).toBe("/compact");
+
+					editor.setDraft(DRAFT_TEXT);
+					editor.submit();
+					const newer = mode.waitForSubmissionDispatches();
+					pending.push(newer);
+					await wait(hookEntered.promise, "the newer prompt to enter its input hook");
+					finishTurn.resolve();
+					await wait(turn, "the active turn to settle");
+					expect(mode.yieldCompaction?.text).toBe("/compact");
+
+					if (move === "branch") {
+						await hold();
+						await install();
+						await wait(mode.renderInitialMessages({ clearTerminalHistory: true }), "the branch to render");
+					} else if (move === "tree") {
+						const command = session.extensionRunner?.createCommandContext();
+						if (!command) throw new Error("Expected an interactive extension command context");
+						expect(await wait(command.navigateTree(firstEntryId), "the tree move to render")).toEqual({
+							cancelled: false,
+						});
+						expect(manager.getSessionId()).toBe(originalId);
+						expect(manager.getLeafId()).toBeNull();
+					} else {
+						await wait(mode.handleNewCommand(), "the new session to render");
+						expect(manager.getSessionId()).not.toBe(originalId);
+					}
+
+					expect(mode.yieldCompaction).toBeUndefined();
+					expect(mock.calls).toHaveLength(1);
+					expect(editor.getExpandedText()).toBe(move === "branch" ? "" : "/compact");
+
+					releaseHook.resolve();
+					await wait(newer, "the newer prompt to settle");
+					expect(mock.calls).toHaveLength(2);
+					expect(mock.calls[1]?.context.messages.findLast(message => message.role === "user")?.content).toEqual([
+						{ type: "text", text: DRAFT_TEXT },
+					]);
+					expect(editor.getExpandedText()).toBe("/compact");
+				},
+				pi => {
+					pi.on("input", async event => {
+						if (event.text !== DRAFT_TEXT) return;
+						hookEntered.resolve();
+						await wait(releaseHook.promise, "the newer prompt's input hook to resume");
+					});
+				},
+			);
+		},
+		30_000,
+	);
+
+	it.each([
+		{
 			title: "returns an editor skill and its image a branch drops ahead of a draft typed meanwhile",
 			followUp: false,
 		},
@@ -1953,6 +2293,7 @@ interface SessionFixture {
 
 async function createRealSession(options?: {
 	agent?: Omit<AgentOptions, "initialState">;
+	extensionFactory?: ExtensionFactory;
 	persisted?: boolean;
 	settings?: Settings;
 }): Promise<SessionFixture> {
@@ -1972,12 +2313,25 @@ async function createRealSession(options?: {
 			messages: [],
 		},
 	});
-
+	const sessionManager = options?.persisted
+		? SessionManager.create(tempDir.path(), tempDir.path())
+		: SessionManager.inMemory();
+	let extensionRunner: ExtensionRunner | undefined;
+	if (options?.extensionFactory) {
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			options.extensionFactory,
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"skill-queue-test",
+		);
+		extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+	}
 	const session = new AgentSession({
 		agent,
-		sessionManager: options?.persisted
-			? SessionManager.create(tempDir.path(), tempDir.path())
-			: SessionManager.inMemory(),
+		sessionManager,
+		extensionRunner,
 		settings: options?.settings ?? Settings.isolated(),
 		modelRegistry,
 	});
