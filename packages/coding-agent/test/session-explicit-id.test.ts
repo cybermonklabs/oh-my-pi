@@ -3,6 +3,7 @@
  * that is malformed, that a session already carries, or that another process claims or saves first is refused before
  * anything changes.
  */
+import "./fixtures/force-stdin-tty";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
