@@ -25,7 +25,7 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -698,6 +698,91 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		if (!next) throw new Error("Expected the main request after the side turn");
 		expectContinues(prompted, next);
 		expect(instructionSectionNotices(next)).toHaveLength(1);
+	}, 60_000);
+
+	// A keyed `/btw` topic replays earlier questions and answers under one conversation key so follow-ups read the
+	// earlier question's cached prefix. When a context file changes between two questions of the same topic, the new
+	// notice must be appended at the current question's boundary (after the replayed history), not inserted before the
+	// no-tools reminder and earlier question; a later follow-up must keep that notice in its original position and
+	// append any subsequent change at its own boundary.
+	it("O2: a context-file edit between two /btw questions of one topic appends the notice after replayed history and keeps sent notices in place", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-btw-topic-section-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const agentsMd = dir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+
+				const topic1 = beginBtwTurn("First question?", session.sessionManager.getLeafId());
+				const r1 = await runBtwTurn(session, {
+					question: "First question?",
+					conversationKey: topic1.conversationKey,
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+				const record1 = patchLatestBtwTurn(topic1.record, { answer: r1.replyText, status: "complete" });
+
+				await Bun.write(agentsMd, "Build with ninja.\n");
+				await session.refreshSkills();
+
+				const topic2 = beginBtwTurn("Second question?", session.sessionManager.getLeafId(), record1);
+				const r2 = await runBtwTurn(session, {
+					question: "Second question?",
+					history: topic2.history,
+					conversationKey: topic2.conversationKey,
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+				const record2 = patchLatestBtwTurn(topic2.record, { answer: r2.replyText, status: "complete" });
+
+				await Bun.write(agentsMd, "Build with bazel.\n");
+				await session.refreshSkills();
+
+				const topic3 = beginBtwTurn("Third question?", session.sessionManager.getLeafId(), record2);
+				await runBtwTurn(session, {
+					question: "Third question?",
+					history: topic3.history,
+					conversationKey: topic3.conversationKey,
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+			},
+			{ contextFilesFromDisk: true, settings: { "compaction.keepRecentTokens": 1 } },
+		);
+
+		expect(requests).toHaveLength(4);
+		const [prompted, q1, q2, q3] = requests;
+		if (!prompted || !q1 || !q2 || !q3) throw new Error("Expected main turn and three /btw requests");
+
+		// Precondition: the system prompt stays on the original file text across the whole topic.
+		expect(copiesIn(prompted.system, "Build with make.")).toBe(1);
+		expectContinues(prompted, q1);
+		expect(instructionSectionNotices(q1)).toEqual([]);
+
+		// Q2 continues Q1's whole prompt (including Q1 itself), then carries the ninja notice after Q1's reply and before Q2.
+		expectContinues(q1, q2);
+		const q2Notices = instructionSectionNotices(q2);
+		expect(q2Notices).toHaveLength(1);
+		expect(q2Notices[0]).toContain(agentsMd);
+		expect(q2Notices[0]).toContain("Build with ninja.");
+		const q2NoticeIndex = q2.messages.findIndex(message => textOf(message).includes(INSTRUCTION_SECTION_NOTICE));
+		const q1AnswerIndex = q2.messages.findIndex(
+			message => message.role === "assistant" && textOf(message).includes("seen 2"),
+		);
+		expect(q2NoticeIndex).toBeGreaterThan(q1AnswerIndex);
+		expect(q2NoticeIndex).toBeLessThan(q2.messages.length - 1);
+		expect(textOf(q2.messages.at(-1))).toContain("Second question?");
+
+		// Q3 continues Q2's whole prompt (keeping the ninja notice in its original place before Q2) and appends bazel before Q3.
+		expectContinues(q2, q3);
+		const q3Notices = instructionSectionNotices(q3);
+		expect(q3Notices).toHaveLength(2);
+		expect(q3Notices[0]).toContain("Build with ninja.");
+		expect(q3Notices[1]).toContain("Build with bazel.");
+		expect(textOf(q3.messages.at(-1))).toContain("Third question?");
 	}, 60_000);
 
 	// A handoff writes its document from the same snapshot and system prompt, so it must tell the file's new text too,
