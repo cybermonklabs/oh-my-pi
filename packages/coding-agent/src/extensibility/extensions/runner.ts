@@ -96,6 +96,7 @@ import type {
 	RegisteredTool,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	SendUserInputResult,
 	SessionBeforeBranchResult,
 	SessionBeforeCompactResult,
 	SessionBeforeSwitchResult,
@@ -150,6 +151,10 @@ let extensionHandlerTimeoutMs = EXTENSION_HANDLER_TIMEOUT_MS;
 
 function throwUnsupportedServiceTierAction(): never {
 	throw new Error("This extension host does not support service-tier actions");
+}
+
+async function answerSendUserInputUnavailable(): Promise<SendUserInputResult> {
+	return { handled: "unavailable" };
 }
 
 export function testSetExtensionHandlerTimeoutMs(timeoutMs: number): void {
@@ -410,6 +415,28 @@ async function awaitDeliveryTurn(ready: Promise<void>, deadline: number): Promis
 		return await Promise.race([ready.then(() => true), expired]);
 	} finally {
 		clearTimeout(timer);
+	}
+}
+
+/**
+ * Copies the enumerable symbol-keyed tags of `original` and of every object nested in it (a message's session entry
+ * id, a streamed tool call's parse state on its block) onto `clone`, its `structuredClone`, which drops them.
+ * `Bun.deepEquals` compares them: without them a clone a context hook leaves untouched reads as changed and goes out
+ * per-call. Binary data is skipped, and each object once (`visited`), as the clone shares what the original shares.
+ */
+function restoreSymbolTags(original: object, clone: object, visited: Set<object>): void {
+	if (visited.has(original)) return;
+	visited.add(original);
+	for (const key of Object.getOwnPropertySymbols(original)) {
+		if (Object.prototype.propertyIsEnumerable.call(original, key)) {
+			Reflect.set(clone, key, Reflect.get(original, key));
+		}
+	}
+	for (const key of Object.keys(original)) {
+		const value: unknown = Reflect.get(original, key);
+		const copy: unknown = Reflect.get(clone, key);
+		if (typeof value !== "object" || value === null || typeof copy !== "object" || copy === null) continue;
+		if (!ArrayBuffer.isView(value)) restoreSymbolTags(value, copy, visited);
 	}
 }
 
@@ -875,6 +902,7 @@ export class ExtensionRunner {
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
+		this.runtime.sendUserInput = actions.sendUserInput ?? answerSendUserInputUnavailable;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.getActiveTools = actions.getActiveTools;
 		this.runtime.getAllTools = actions.getAllTools;
@@ -2460,9 +2488,15 @@ export class ExtensionRunner {
 			// return new message arrays rather than mutating in place.
 			currentMessages = [...messages];
 		}
+		const visited = new Set<object>();
 		for (let index = 0; index < currentMessages.length; index++) {
 			const message = currentMessages[index];
-			if (message) setContextHistoryIndex(message, index);
+			if (!message) continue;
+			// Restore the tags `structuredClone` dropped, nested blocks included, so an untouched clone compares
+			// equal to its original below.
+			const original = messages[index];
+			if (original && original !== message) restoreSymbolTags(original, message, visited);
+			setContextHistoryIndex(message, index);
 		}
 
 		for (const ext of this.extensions) {

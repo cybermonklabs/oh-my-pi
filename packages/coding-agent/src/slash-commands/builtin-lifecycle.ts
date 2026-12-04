@@ -251,7 +251,13 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				const before = runtime.session.getContextUsage?.();
 				const beforeTokens = before?.tokens;
 				try {
-					await runtime.session.compact(parsed.instructions, parsed.mode ? { mode: parsed.mode } : undefined);
+					// The runtime's origin: `"outside"` when a client or a person typed it over RPC, ACP or print, or
+					// an extension relays a person's command; unset for the session's or an extension's own command.
+					// The TUI's `/compact` runs `handleTui` below, which passes the origin itself.
+					await runtime.session.compact(parsed.instructions, {
+						...(parsed.mode ? { mode: parsed.mode } : {}),
+						origin: runtime.origin,
+					});
 				} catch (err) {
 					// RPC `abort` and ACP `session/cancel` propagate their explicit
 					// USER_INTERRUPT_LABEL through the compaction abort signal. The client
@@ -315,7 +321,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				ctx.runYieldCompaction();
 				return;
 			}
-			await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
+			// A person's `/compact`: input from outside the session.
+			await ctx.handleCompactCommand(parsed.instructions, parsed.mode, undefined, { origin: "outside" });
 		},
 	},
 	{
@@ -368,7 +375,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			const runHandoff = async (): Promise<void> => {
 				let result: HandoffResult | undefined;
 				try {
-					result = await runtime.session.handoff(command.args || undefined);
+					result = await runtime.session.handoff(command.args || undefined, { origin: runtime.origin });
 				} catch (err) {
 					const message = errorMessage(err);
 					// A user interrupt (ACP `session/cancel`, TUI Esc) already settled the
@@ -631,7 +638,8 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				case "clear":
 				case "reset": {
 					await backend.clear(runtime.settings.getAgentDir(), runtime.cwd, runtime.session);
-					await runtime.session.refreshBaseSystemPrompt();
+					// The cleared recall must not go out again in a request whose context lost it.
+					await runtime.session.withdrawMemoryRecall();
 					await runtime.output("Memory cleared.");
 					return commandConsumed();
 				}

@@ -1409,6 +1409,12 @@ async function runLoopBody(
 						await config.syncContextBeforeModelCall(currentContext, signal);
 					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
+					// A message the call must carry that the context lacks joins this turn's inputs.
+					for (const message of (await config.getMissingContextMessages?.(currentContext)) ?? []) {
+						currentContext.messages.push(message);
+						newMessages.push(message);
+						turnMessages.push(message);
+					}
 
 					if (!directiveResolvedForTurn) {
 						const directive = signal?.aborted ? undefined : config.getToolChoice?.();
@@ -1939,6 +1945,11 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/**
+	 * Records this call's per-call messages as the previous main request's; called as the provider reports its
+	 * response to the request (its `onResponse`), so a request stopped before it reached the provider is no record.
+	 */
+	perCallMessagesSent?: () => void;
 }
 
 /**
@@ -2038,6 +2049,14 @@ async function prepareProviderCall(
 			}),
 		};
 	}
+	// After the append-only log, which keeps the object it first synced for each byte-stable position: a repeated
+	// per-call message it holds from an earlier request still goes out as history.
+	let perCallMessagesSent: (() => void) | undefined;
+	if (config.repeatedPerCallMessages) {
+		const settled = config.repeatedPerCallMessages.settle(llmContext.messages);
+		if (settled.messages !== llmContext.messages) llmContext = { ...llmContext, messages: settled.messages };
+		perCallMessagesSent = settled.sent;
+	}
 	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
 	// re-declares; recomputed below against what the transform returns.
 	if (config.sentToolDefinitions) llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
@@ -2060,7 +2079,7 @@ async function prepareProviderCall(
 		if (llmContext.tools) config.sentToolDefinitions.record(llmContext.tools);
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
 	}
-	return { model, context: llmContext, promptToolWireTools, ownedDialect };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, perCallMessagesSent };
 }
 
 /**
@@ -2161,11 +2180,19 @@ async function streamAssistantResponse(
 
 	// Wrap the user-supplied onResponse so we always observe response headers
 	// for telemetry (`ChatUsageEvent.headers`, gateway auto-detection) without
-	// stealing them from the configured hook.
+	// stealing them from the configured hook. A response also makes this request
+	// the one the next request compares its per-call messages with: only a request
+	// the provider answered can have left them in its cache. One stopped before it
+	// reached the provider sends nothing: a stream function's own gate (a spend cap
+	// or a model check as the request goes out), or an abort while the provider
+	// still builds the request (its payload hook, image preparation), which comes
+	// after the dispatch hook (`beforeDispatch`) has run.
 	let capturedHeaders: Readonly<Record<string, string>> | undefined;
 	const userOnResponse = config.onResponse;
+	const perCallMessagesSent = providerCall.perCallMessagesSent;
 	const captureOnResponse: AgentLoopConfig["onResponse"] = (response, modelInfo) => {
 		capturedHeaders = response.headers;
+		perCallMessagesSent?.();
 		return userOnResponse?.(response, modelInfo);
 	};
 

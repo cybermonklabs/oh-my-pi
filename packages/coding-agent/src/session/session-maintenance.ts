@@ -63,6 +63,7 @@ import type {
 	Model,
 	ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
+import { resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -104,6 +105,8 @@ import {
 	isUserAuthoredMessage,
 	stripImagesFromMessage,
 } from "./messages";
+import { promptCacheEntryLapsed } from "./prompt-cache-entry";
+import type { ObservedPromptCacheEntry } from "./prompt-cache-status";
 import { isTerminalTextAssistantAnswer } from "./queued-messages";
 import {
 	resolveCompactionConfiguredTarget,
@@ -134,7 +137,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
+import { cfgProvidersCacheRetention, cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -501,6 +504,8 @@ export interface SessionMaintenanceHost {
 		pendingMessages?: AgentMessage[];
 	}): ContextUsageBreakdown | undefined;
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
+	/** The prompt cache entry the next request would read (`AgentSession.getPromptCacheStatus`'s entry). */
+	observedPromptCacheEntry(): ObservedPromptCacheEntry | undefined;
 	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
@@ -767,6 +772,23 @@ export class SessionMaintenance {
 			result.undo();
 			throw error;
 		}
+	}
+
+	/** Whether the prompt cache entry the next request would read has lapsed. */
+	promptCacheLapsed(): boolean {
+		return promptCacheEntryLapsed(this.#nextPromptCacheEntry(), Date.now());
+	}
+
+	/**
+	 * The prompt cache entry the next request would read: none when it asks for no caching or cannot read the
+	 * entry (its `change`: the model, thinking level, tools, system prompt or retention changed since, or a
+	 * compaction replaced what it cached), so it counts as lapsed.
+	 */
+	#nextPromptCacheEntry(): ObservedPromptCacheEntry | undefined {
+		const retention = cfgProvidersCacheRetention.get(this.#host.settings);
+		if (resolveCacheRetention(retention === "auto" ? undefined : retention) === "none") return undefined;
+		const entry = this.#host.observedPromptCacheEntry();
+		return entry?.change === undefined ? entry : undefined;
 	}
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {

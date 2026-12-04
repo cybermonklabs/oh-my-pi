@@ -5,6 +5,7 @@ import type { ConversationPosition } from "../modes/utils/conversation-position"
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";
 import type { AgentSession } from "../session/agent-session";
+import type { InputOrigin } from "../session/agent-session-types";
 import type { SessionManager } from "../session/session-manager";
 
 /** Declarative subcommand definition for commands like /mcp. */
@@ -78,6 +79,15 @@ export interface SlashCommandRuntime {
 	signal?: AbortSignal;
 	/** Emit text to the operator. TUI maps to `ctx.showStatus`, ACP to `sessionUpdate`. */
 	output: (text: string) => Promise<void> | void;
+	/**
+	 * `"outside"` when a client or a person typed the command over RPC, ACP or print, or when an extension
+	 * relays a person's command through `sendUserInput` with that origin: commands that send the history to
+	 * a model (`/compact`, `/handoff`) then end the session's cyber-policy hold as a prompt from outside
+	 * does. The TUI's `handle` adapter leaves it unset: the TUI's `/compact` and `/handoff` run their
+	 * `handleTui` handlers, which pass the origin themselves. Unset when the session or an extension runs a
+	 * command of its own.
+	 */
+	origin?: InputOrigin;
 	/** Re-advertise the available command list (no-op outside ACP). */
 	refreshCommands: () => Promise<void> | void;
 	/**
@@ -143,6 +153,25 @@ export interface SlashCommandRuntime {
 	 */
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
 }
+
+/**
+ * The host side of {@link SlashCommandRuntime}: where a built-in's output goes, how the host's
+ * client hears about command-list, plugin, title and config changes, and the host's live MCP
+ * manager. A host builds it once and passes the same hooks to its own typed-input dispatch and to
+ * extension `sendUserInput`, so a built-in reaches the client, and `/mcp` the same servers, from
+ * either. Hooks scoped to one host request (`signal`, `keepTurnOpenUntilIdle`,
+ * `runCommandInBackground`) stay with that request.
+ */
+export type SlashCommandHost = Pick<
+	SlashCommandRuntime,
+	| "output"
+	| "refreshCommands"
+	| "reloadPlugins"
+	| "notifyTitleChanged"
+	| "notifyConfigChanged"
+	| "mcpManager"
+	| "reconnectMcpServer"
+>;
 
 /**
  * Runtime visible to TUI-only handlers (`handleTui`). Carries the interactive
