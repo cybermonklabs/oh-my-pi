@@ -514,9 +514,10 @@ export interface InteractiveModeContext {
 	): SubmittedUserInput;
 	cancelPendingSubmission(): boolean;
 	/**
-	 * Return a prompt that never reached the agent (and any unsent follow-ups as one `=>` list). A branch drop goes
-	 * ahead of a draft; an occupied editor refuses other drops. Returns true if taken or if the decision is deferred
-	 * until a submission waiting for a paste takes its draft.
+	 * Return a prompt that never reached the agent (and any unsent follow-ups as one `=>` list).
+	 * A branch drop waits for held keys to replay and for any resulting submission to take its draft or be
+	 * cancelled. It then goes ahead of any draft. Other drops decide at once: an occupied editor refuses them.
+	 * Returns true if taken or deferred.
 	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): boolean;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;
