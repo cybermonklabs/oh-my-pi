@@ -5061,8 +5061,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * makes: {@link #sideRouteRequest}), passing over the routes of `tried`. It waits for the soonest cooldown only
 	 * while every one of them cools, within `retry.maxDelayMs` under `signal`; past it, it throws
 	 * {@link ModelCooldownError} with the stop that names the soonest. With no route that can serve and none
-	 * cooling, the first model of `models` the router passed over for its key alone (its own key resolution then
-	 * fails; a route of `tried` it reads no key of); undefined when there is none: a model the turn's own tests
+	 * cooling, the route a `none` answer serves ({@link #keylessServing}: a model of `models`, else a candidate of
+	 * its chain, the router passed over for its key alone; its own key resolution then fails, and a route of `tried`
+	 * it reads no key of); undefined when there is none: a model above the effort cap or one the turn's own tests
 	 * pass over (spent usage, a reserve `fail-closed` keeps, a route the turn holds back) is no permission to send.
 	 */
 	async #chooseSideRoute(
@@ -5075,10 +5076,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			switch (answer.kind) {
 				case "model":
 					return answer.candidate.model;
-				case "none": {
-					const keyless = new Set(answer.keyless?.map(candidate => formatModelStringWithRouting(candidate.model)));
-					return models.find(model => keyless.has(formatModelStringWithRouting(model)));
-				}
+				case "none":
+					return this.#keylessServing(answer.keyless, models)?.model;
 				case "blocked":
 					throw new ModelCooldownError(this.#router.stopFor(answer.cooling));
 				case "aborted":
@@ -5128,8 +5127,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * answered (a person's choice during a key read) is chosen for again, as the run's hook does
 	 * ({@link #chooseRoute}), so no route chosen for an earlier requested model serves the request; `requested` is
 	 * the requested model `route` was chosen for. With no route that can serve and none cooling, the requested
-	 * model when the router passed it over for its key alone (its own key resolution then fails); else it throws
-	 * and no request goes out.
+	 * model, else a model of its chain, that the router passed over for its key alone (its own key resolution then
+	 * fails); else it throws and no request goes out.
 	 */
 	async #chooseConversationSideRoute(signal?: AbortSignal): Promise<{ route: Model; requested: Model }> {
 		for (;;) {
@@ -5139,9 +5138,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if ((this.#requestedModel ?? this.model) !== requested) continue;
 			if (route) return { route, requested };
 			throw new Error(
-				`No model can serve this side request: ${formatModelStringWithRouting(requested)} and the models of its chain are passed over (spent usage, a usage reserve the policy keeps, a model the turn holds back) or have no credential, and none is cooling, so nothing is sent.`,
+				`No model can serve this side request: ${formatModelStringWithRouting(requested)} and the models of its chain are above the effort cap or passed over (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so nothing is sent.`,
 			);
 		}
+	}
+
+	/**
+	 * The candidate a `none` answer of the router serves (no candidate can serve and none is cooling): a model of
+	 * `requested` the router passed over for its key alone, else the first candidate it passed over for its key
+	 * alone, in the candidates' order; its own key resolution then fails the request, as any request without a key
+	 * does. Undefined when the router passed over every candidate for the effort cap or the turn's own tests: none of
+	 * those is permission to send.
+	 */
+	#keylessServing(
+		keyless: readonly RouteCandidate[] | undefined,
+		requested: readonly Model[],
+	): RouteCandidate | undefined {
+		if (!keyless?.length) return undefined;
+		const routes = new Set(requested.map(model => formatModelStringWithRouting(model)));
+		return keyless.find(candidate => routes.has(formatModelStringWithRouting(candidate.model))) ?? keyless[0];
 	}
 
 	/**
@@ -5153,9 +5168,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * names, else at the requested effort fitted to it; the requested model at the requested effort. When every
 	 * route that could serve is cooling past the wait bound, the run ends with the router's stop (`model_cooldown`,
 	 * retryable, naming the route and its deadline) and sends nothing: no request goes to a cooling route. When no
-	 * route can serve and none is cooling (no key), the requested model serves: its own key resolution fails the
-	 * request, and the retry rule decides. A requested model written while the router answered (a person's choice
-	 * during a key read) is chosen for again before anything is installed, so no choice made for an earlier
+	 * route can serve and none is cooling, the candidate {@link #keylessServing} gives serves (the requested model
+	 * when the router passed it over for its key alone, else the first candidate it passed over so): its own key
+	 * resolution fails the request, and the retry rule decides. When there is none, every candidate is above the
+	 * effort cap or held back by the turn's own tests: the run ends with the stop `no_route` (not retryable, naming
+	 * the requested model) and sends nothing. A requested model written while the router answered (a person's
+	 * choice during a key read) is chosen for again before anything is installed, so no choice made for an earlier
 	 * requested model serves the run.
 	 */
 	async #chooseRoute({ model: serving, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
@@ -5174,8 +5192,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.emitNotice("error", stop.reason, "model-router");
 					return { blocked: stop };
 				}
-				case "none":
-					return this.#routeChoice({ model: requested }, serving);
+				case "none": {
+					const keyless = this.#keylessServing(answer.keyless, [requested]);
+					if (keyless) return this.#routeChoice(keyless, serving);
+					const route = formatModelStringWithRouting(requested);
+					const ceiling = this.#models.thinkingLevelCeiling;
+					const stop: AgentRouteStop = {
+						code: "no_route",
+						reason: `No model this turn can use may serve it: ${route} and the models of its chain are ${ceiling === undefined ? "" : `above the effort cap (${ceiling}) or `}passed over by the turn (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so the turn ends without a request.`,
+						retryable: false,
+						route,
+					};
+					this.emitNotice("error", stop.reason, "model-router");
+					return { blocked: stop };
+				}
 				case "aborted":
 					// The run ends at its first boundary, as every aborted run does.
 					return { model: serving };
