@@ -13751,6 +13751,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		throw new AgentStartPolicyChangedError();
 	}
 
+	/**
+	 * Whether the model or the base prompt changed since a preparation read them: its handlers then answered for a
+	 * model or a prompt the run no longer goes out with, and a `systemPrompt` they returned no longer commits.
+	 */
+	#preparationOutdated(preparedModel: Model | undefined, preparedBase: readonly string[]): boolean {
+		const currentBase = this.#tools.baseSystemPrompt;
+		return (
+			(this.model !== preparedModel && !modelsAreEqual(this.model, preparedModel)) ||
+			(currentBase !== preparedBase &&
+				(currentBase.length !== preparedBase.length ||
+					currentBase.some((part, index) => part !== preparedBase[index])))
+		);
+	}
+
 	async #promptWithMessage(
 		message: AgentMessage,
 		expandedText: string,
@@ -13779,31 +13793,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnSetupAbortControllers.add(setupAbort);
 		// What this prompt's preparation committed, until the prompt's run goes live.
 		let unstartedRun: { systemPrompt: string[] | undefined } | undefined;
+		const sessionGeneration = this.#sessionGeneration;
+		// The pending nextTurn messages this prompt took, until its run goes live.
+		let takenNextTurnMessages: CustomMessage[] | undefined;
 		try {
 			options?.onPromptAdmitted?.();
 			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
-			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
+			// Auto-prewalk: return from the previous task's handoff before setup and preparation run,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			const autoPrewalkTask = this.#isAutoPrewalkTask(message);
 			if (autoPrewalkTask) await this.#prewalk.beginAutoTask();
 			const autoPrewalk = autoPrewalkTask ? this.#prewalk.classifyAuto(expandedText, setupAbort.signal) : undefined;
-			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall()))) {
-				return false;
+			// A previous run's model choice is served before validation, the preparation and the usage check, so they read
+			// the route the next run will most likely take, not the one the last run kept.
+			if (this.#requestedRoutePending && !this.agent.state.isStreaming) await this.#serveRequestedModel();
+			// A capped session hands the prompt back rather than start a run whose first request it refuses. No
+			// preparation runs then, so nothing can switch the model: the usage check runs on the session's model first,
+			// as before, and a refusal there is the caller's error. The gate is asked once: the refusal it gave is the one
+			// the prompt reports.
+			const capRefusal = this.#costGate.check();
+			if (capRefusal) {
+				if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
+					return false;
+				this.reportCostCapRefusal(capRefusal);
+				return capRefusal;
 			}
-			// A capped session hands the prompt back rather than start a run whose first request it refuses.
-			const refusal = this.#refuseOverCostCap();
-			if (refusal) return refusal;
-			// Flush any pending bash messages before the new prompt
-			await this.#bash.flushPending();
-			this.#eval.flushPending();
-			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
-			this.#ircAwaitingAssignment = false;
-			this.#recordWithoutTurn(this.#irc.drainPending());
-
-			this.#todo.resetCycle();
-			this.#resetPromptMaintenanceState();
-			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
-
 			// Validate model
 			const model = this.model;
 			if (!model) {
@@ -13849,6 +13863,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 			}
 
+			const modelBeforePreparation = this.model;
+			let preparation = await logger.time("prompt:prepareAgentStart", () =>
+				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
+			);
+			if (setupAbort.signal.aborted || this.#promptGeneration !== generation) {
+				return false;
+			}
+			const preparedModel = this.model;
+			const preparedBase = this.#tools.baseSystemPrompt;
+			// A kept model is checked before commit and shared-state setup so a refusal leaves no turn or state, as before;
+			// a switched model is checked by the run, on the route the request goes to: by its route hook, then at the
+			// admission point.
+			if (this.model === modelBeforePreparation || modelsAreEqual(this.model, modelBeforePreparation)) {
+				if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall())))
+					return false;
+			}
+
+			// Flush any pending bash messages before the new prompt
+			await this.#bash.flushPending();
+			this.#eval.flushPending();
+			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
+			this.#ircAwaitingAssignment = false;
+			this.#recordWithoutTurn(this.#irc.drainPending());
+
+			this.#todo.resetCycle();
+			this.#resetPromptMaintenanceState();
+			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
+
 			// Recover a previously failed/incomplete assistant turn before sending.
 			// Successful historical turns take the cheaper pre-prompt threshold path
 			// below; re-running the full post-turn check on resume can synchronously
@@ -13890,29 +13932,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 
-			// Reserve the position before the prompt's message for the hidden
-			// notices built after pre-prompt maintenance (see below).
-			const hiddenNoticeIndex = messages.length;
-			messages.push(message);
-			// Fallback notices stay pending until a request actually records them.
-			const nextTurnMessages = this.#takePromptNextTurnMessages();
-			for (const msg of nextTurnMessages) {
-				if (msg.customType === "session-persistence-error" && !this.sessionManager.getPersistenceFailure())
-					continue;
-				messages.push(msg);
-			}
-
-			// Auto-read @filepath mentions
+			// Auto-read @filepath mentions; they ride after the message and its nextTurn messages.
+			const fileMentionMessages: AgentMessage[] = [];
 			const fileMentions = extractFileMentions(expandedText);
 			if (fileMentions.length > 0) {
-				const fileMentionMessages = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
+				const read = await generateFileMentionMessages(fileMentions, this.sessionManager.getCwd(), {
 					autoResizeImages: cfgImagesAutoResize.get(this.settings),
 					useHashLines: resolveFileDisplayMode(this).hashLines,
 					snapshotStore: getEditStore(this),
 					signal: setupAbort.signal,
 				});
-				for (const fileMentionMessage of fileMentionMessages) {
-					messages.push(await this.#normalizeAgentMessageImages(fileMentionMessage));
+				for (const fileMentionMessage of read) {
+					fileMentionMessages.push(await this.#normalizeAgentMessageImages(fileMentionMessage));
 					// `@image.png` mentions are attachments too: a text-only model gets the
 					// same vision-description companion as `options.images`, decided for the
 					// route the run this prompt starts will most likely take.
@@ -13921,13 +13952,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						mentionImages.length > 0
 							? await this.#buildImageDescriptionNotice(mentionImages, undefined, this.#likelyRoute()?.model)
 							: undefined;
-					if (descriptionNotice) messages.push(descriptionNotice);
+					if (descriptionNotice) fileMentionMessages.push(descriptionNotice);
 				}
 			}
 
-			const preparation = await logger.time("prompt:prepareAgentStart", () =>
-				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
-			);
+			// The preparation must be current at its commit, as when it was the last setup step. A context promotion in
+			// the compaction check, plan-yolo, or a settings, skill or MCP refresh that ended during the steps above can
+			// switch the model or rebuild the base prompt: the handlers then run again, for the model and the prompt the
+			// run goes out with.
+			if (this.#preparationOutdated(preparedModel, preparedBase)) {
+				preparation = await logger.time("prompt:prepareAgentStart", () =>
+					this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
+				);
+			}
+			// No await may separate these checks and taking the nextTurn messages from the commit.
+			if (setupAbort.signal.aborted || this.#promptGeneration !== generation) {
+				return false;
+			}
+
+			// Reserve the position before the prompt's message for the hidden
+			// notices built after pre-prompt maintenance (see below).
+			const hiddenNoticeIndex = messages.length;
+			messages.push(message);
+			// Inject pending "nextTurn" messages as context alongside the user message. Fallback notices stay pending
+			// until a request actually records them.
+			takenNextTurnMessages = [];
+			for (const msg of this.#takePromptNextTurnMessages()) {
+				if (msg.customType === "session-persistence-error" && !this.sessionManager.getPersistenceFailure())
+					continue;
+				takenNextTurnMessages.push(msg);
+			}
+			messages.push(...takenNextTurnMessages, ...fileMentionMessages);
+
 			const preparedMessages = preparation.commit();
 			if (!preparedMessages) return false;
 			unstartedRun = this.#preparedRun;
@@ -14029,6 +14085,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// Only this prompt's successful claim wakes steers parked on its dispatch.
 					this.#wakeDispatchLiveWaiters();
 					unstartedRun = undefined;
+					takenNextTurnMessages = undefined;
 					options?.followUpBatch?.release();
 					this.#promptSentWithheldChanges = true;
 				});
@@ -14045,7 +14102,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A prompt that committed its preparation and ended before its run went live (a bail after an abort, a
 			// setup step that failed) leaves no run for that preparation to govern. One committed since is a later run's.
 			if (unstartedRun !== undefined && this.#preparedRun === unstartedRun) this.#preparedRun = undefined;
+			// The nextTurn messages of a prompt whose run never went live go back ahead of any queued since, unless the
+			// transcript they were for is gone.
+			if (takenNextTurnMessages?.length && this.#sessionGeneration === sessionGeneration) {
+				this.#pendingNextTurnMessages = [...takenNextTurnMessages, ...this.#pendingNextTurnMessages];
+			}
 			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usagePreflightReadyModel = undefined;
 			this.#promptSentWithheldChanges = false;
 			// Client ownership is released by #prompt's bracket, which settles
 			// after this frame returns; its wake re-checks parked steers
@@ -15136,9 +15199,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** @returns true iff `agent.prompt` was actually invoked. An abort or session-generation
-	 *  change racing the usage-aware preflight can return before dispatch — callers that treat
-	 *  this as proof of agent work (e.g. suppressing a local prompt_result because agent events
-	 *  are expected) must not assume dispatch happened just because this was awaited. A message
+	 *  change racing preparation or the usage-aware preflight can return before dispatch — callers
+	 *  that treat this as proof of agent work (e.g. suppressing a local prompt_result because agent
+	 *  events are expected) must not assume dispatch happened just because this was awaited. A message
 	 *  whose preparation an abort cancels stays in the transcript without a turn, and one whose
 	 *  preparation a run outlasts goes to that run as an aside; with `callerKeepsMessage` the
 	 *  caller keeps it in both cases instead. The stop the dispatched turn ended with goes to
@@ -15176,33 +15239,48 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#recordWithoutTurn([message]);
 				}
 			};
-			let allowed: boolean;
-			try {
-				allowed = await this.#runUsageAwarePreflightForNextModelCall();
-			} catch (error) {
-				await keepWithoutTurn();
-				if (setupAbort.signal.aborted) throw error;
-				// A fail-closed usage policy refused every route: the sender reads its stop, as it reads the stop the
-				// run's route hook ends a run with (`sendCustomMessage` rejects with it).
-				if (error instanceof ModelCooldownError) {
-					outcome.routeStop = error.stop;
+			// A previous run's model choice is served before the preparation and the usage check, as for a prompt.
+			if (this.#requestedRoutePending && !this.agent.state.isStreaming) await this.#serveRequestedModel();
+			const promptGeneration = this.#promptGeneration;
+			const modelBeforePreparation = this.model;
+			let preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
+			const preparedModel = this.model;
+			const preparedBase = this.#tools.baseSystemPrompt;
+			// A kept model is checked before dispatch so a refusal leaves no turn, as before; a switched model is checked by
+			// the run, on the route the request goes to: by its route hook, then at the admission point.
+			if (
+				!setupAbort.signal.aborted &&
+				!this.#isDisposed &&
+				this.#sessionGeneration === sessionGeneration &&
+				this.#promptGeneration === promptGeneration &&
+				(this.model === modelBeforePreparation || modelsAreEqual(this.model, modelBeforePreparation))
+			) {
+				let allowed: boolean;
+				try {
+					allowed = await this.#runUsageAwarePreflightForNextModelCall();
+				} catch (error) {
+					await keepWithoutTurn();
+					if (setupAbort.signal.aborted) throw error;
+					// A fail-closed usage policy refused every route: the sender reads its stop, as it reads the stop the
+					// run's route hook ends a run with (`sendCustomMessage` rejects with it).
+					if (error instanceof ModelCooldownError) {
+						outcome.routeStop = error.stop;
+						return false;
+					}
+					logger.warn("Usage preflight refused an agent-initiated turn", {
+						error: error instanceof Error ? error.message : String(error),
+					});
 					return false;
 				}
-				logger.warn("Usage preflight refused an agent-initiated turn", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return false;
+				if (!allowed) {
+					await keepWithoutTurn();
+					return false;
+				}
+				// A refresh that ended while the check awaited can leave the preparation out of date.
+				if (this.#preparationOutdated(preparedModel, preparedBase)) {
+					preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
+				}
 			}
-			if (!allowed) {
-				await keepWithoutTurn();
-				return false;
-			}
-			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
-			if (acceptTerminalEmptyStop) {
-				this.#resetPromptMaintenanceState();
-			}
-			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
-			const preparation = await this.#prepareTriggeredTurn(message, setupAbort.signal, sessionGeneration);
 			// No await may separate these checks from the dispatch. A run that started during the preparation keeps
 			// its own system prompt: the message goes to it as an aside, as an IRC wake's records do, and has a turn of
 			// its own if that run ends before taking it.
@@ -15222,6 +15300,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return false;
 			}
+			const acceptTerminalEmptyStop = options?.acceptTerminalEmptyStop === true;
+			if (acceptTerminalEmptyStop) {
+				this.#resetPromptMaintenanceState();
+			}
+			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			// `agent.prompt` claims the agent with no await before it, so the next run to start is this turn's.
 			const firstRun = this.#runCount + 1;
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
@@ -15239,6 +15322,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The per-turn before_agent_start override lives only for this turn; a run that started meanwhile owns it.
 			if (!runStartedMeanwhile) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usagePreflightReadyModel = undefined;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
 			custody.release();

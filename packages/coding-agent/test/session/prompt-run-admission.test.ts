@@ -1,0 +1,1673 @@
+/**
+ * Usage admission for runs started by `prompt()` and by a custom message that triggers a turn runs after
+ * `before_agent_start` preparation, on the route the run's first request goes to: before dispatch when the
+ * handlers kept the model, and at the run's route choice and the before-model-call admission point, after history
+ * reconciliation, when a handler switched models.
+ */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import type { AssistantMessage, ModelUsageHealth } from "@oh-my-pi/pi-ai";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
+import { persistRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { COST_GATE_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/cost-gate";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import {
+	answer,
+	copiesIn,
+	GATEWAY,
+	gatewaySessionOptions,
+	type MessagesRequest,
+	mockGatewayFetch,
+	withoutCacheControl,
+} from "../helpers/anthropic-gateway";
+
+const GUIDE = "Always check the active model admission policy before sending a request.";
+
+function twoAnthropicModelsYml(): string {
+	return `providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: test
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`;
+}
+
+function openaiAndAnthropicModelsYml(): string {
+	return `providers:
+  openai:
+    baseUrl: ${GATEWAY}
+    api: openai-responses
+    auth: apiKey
+    apiKey: test
+    models:
+      - {id: gpt-5.4, name: GPT-5.4, reasoning: true, input: [text], contextWindow: 400000, maxTokens: 128000, cost: {input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0}}
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: test
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+`;
+}
+
+/** Opus with a 200k window promotes to Sonnet's 1M window on a context overflow. */
+function promotingModelsYml(): string {
+	return `providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: test
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 200000, maxTokens: 128000, contextPromotionTarget: anthropic/claude-sonnet-4-6, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`;
+}
+
+/** Opus (200k) promotes to Haiku (1M) on a spent window; Sonnet (1M) is another model a switch can pick. */
+function threeModelsYml(): string {
+	return `providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: test
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 200000, maxTokens: 128000, contextPromotionTarget: anthropic/claude-haiku-5-5, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+      - {id: claude-haiku-5-5, name: Claude Haiku 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25}}
+`;
+}
+
+/** Opus takes images; Sonnet here takes text only, so an image sent to it goes with a vision model's description. */
+function textOnlySonnetModelsYml(): string {
+	return `providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: test
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`;
+}
+
+/**
+ * A session whose last turn on Opus stopped at its length with the window spent: the next prompt's compaction check
+ * promotes it to Sonnet. (An overflow error turn does not survive a reload, so it cannot seed this.)
+ */
+async function seedWindowExhaustedSession(dir: TempDir): Promise<string> {
+	const seedManager = SessionManager.create(dir.path(), dir.join("sessions"));
+	seedManager.appendMessage({ role: "user", content: "Read the whole repository.", timestamp: Date.now() });
+	seedManager.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: "Reading the first files" }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-opus-5-5",
+		usage: {
+			input: 190_000,
+			output: 4_000,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 194_000,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "length",
+		timestamp: Date.now(),
+	});
+	await seedManager.flush();
+	const sessionFile = seedManager.getSessionFile();
+	if (!sessionFile) throw new Error("Expected a persisted seed session");
+	return sessionFile;
+}
+
+/** A session whose transcript already holds a reply, on Sonnet 4.6. */
+async function seedRepliedSession(dir: TempDir): Promise<string> {
+	const seedManager = SessionManager.create(dir.path(), dir.join("sessions"));
+	seedManager.appendMessage({ role: "user", content: "Look around the repository.", timestamp: Date.now() });
+	seedManager.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: "The repository builds with make." }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-6",
+		usage: {
+			input: 1_000,
+			output: 20,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 1_020,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+	await seedManager.flush();
+	const sessionFile = seedManager.getSessionFile();
+	if (!sessionFile) throw new Error("Expected a persisted seed session");
+	return sessionFile;
+}
+
+function usageHealthFor(inReserve: boolean): ModelUsageHealth {
+	const state = inReserve ? "reserve" : "healthy";
+	return {
+		state,
+		accounts: [
+			{
+				credentialId: 1,
+				credentialType: "api_key",
+				selected: true,
+				state,
+				remainingFraction: inReserve ? 0.05 : 0.8,
+			},
+		],
+	};
+}
+function gatedAnswer(turn: number, release: Promise<void>): Response {
+	const encoder = new TextEncoder();
+	const head: ReadonlyArray<{ type: string; [key: string]: unknown }> = [
+		{
+			type: "message_start",
+			message: {
+				id: `msg_${turn}`,
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude-opus-5-5",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100 },
+			},
+		},
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+	];
+	const tail: ReadonlyArray<{ type: string; [key: string]: unknown }> = [
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `seen ${turn}` } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } },
+		{ type: "message_stop" },
+	];
+	const stream = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			controller.enqueue(
+				encoder.encode(head.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")),
+			);
+			await release;
+			controller.enqueue(
+				encoder.encode(tail.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("")),
+			);
+			controller.close();
+		},
+	});
+	return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+async function seedRemoteCompactionSession(
+	dir: TempDir,
+	fact: string,
+	placeholder: string,
+	nativeState: string,
+): Promise<string> {
+	const gptAssistant = (content: AssistantMessage["content"]): AssistantMessage => ({
+		role: "assistant",
+		content,
+		api: "openai-responses",
+		provider: "openai",
+		model: "gpt-5.4",
+		usage: {
+			input: 100,
+			output: 10,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 110,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+	const seedManager = SessionManager.create(dir.path(), dir.join("sessions"));
+	seedManager.appendMessage({ role: "user", content: fact, timestamp: Date.now() });
+	const compactedId = seedManager.appendMessage(gptAssistant([{ type: "text", text: "Noted arm64." }]));
+	const compactionItem = { type: "compaction", encrypted_content: nativeState };
+	seedManager.appendCompaction(placeholder, "Remote compaction", compactedId, 800, {
+		method: "remote",
+		preserveData: {
+			openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+		},
+	});
+	seedManager.appendMessage({ role: "user", content: "After compaction.", timestamp: Date.now() });
+	seedManager.appendMessage(gptAssistant([{ type: "text", text: "Post-compaction reply." }]));
+	await seedManager.flush();
+	const sessionFile = seedManager.getSessionFile();
+	if (!sessionFile) throw new Error("Expected a persisted seed session");
+	return sessionFile;
+}
+
+describe("prompt and triggered custom message run admission", () => {
+	const cleanups: (() => void)[] = [];
+	afterEach(() => {
+		for (const cleanup of cleanups.splice(0)) cleanup();
+	});
+
+	async function runSession(
+		dir: TempDir,
+		sessionFile: string | undefined,
+		steps: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>,
+		options: {
+			model: [provider: string, id: string];
+			extensions: ExtensionFactory[];
+			settings?: Record<string, unknown>;
+			setupAuth?: (authStorage: AuthStorage) => void;
+			reply?: (turn: number) => Response;
+			awaitingAssignment?: boolean;
+			toolNames?: string[];
+			planYoloTarget?: [provider: string, id: string];
+		},
+	): Promise<{ requests: MessagesRequest[] }> {
+		const { requests, restore } = mockGatewayFetch(turn => options.reply?.(turn) ?? answer(turn));
+		cleanups.push(restore);
+		const authStorage = createInMemoryAuthStorage();
+		options.setupAuth?.(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const [provider, modelId] = options.model;
+		const model = modelRegistry.find(provider, modelId);
+		if (!model) throw new Error(`Expected gateway model ${provider}/${modelId}`);
+		const planYoloTarget = options.planYoloTarget && modelRegistry.find(...options.planYoloTarget);
+		const sessionManager = sessionFile
+			? await SessionManager.open(sessionFile)
+			: SessionManager.create(dir.path(), dir.join("sessions"));
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager,
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated(options.settings),
+			model,
+			toolNames: options.toolNames ?? ["read", "bash"],
+			contextFiles: [{ path: dir.join("AGENTS.md"), content: "Build with make." }],
+			skills: [],
+			extensions: options.extensions,
+			awaitingAssignment: options.awaitingAssignment,
+			planYolo: planYoloTarget ? { target: planYoloTarget } : undefined,
+		});
+		try {
+			await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+			await steps(session, requests);
+			return { requests };
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	}
+
+	it("refuses a prompt run when before_agent_start switches from a healthy account to one in reserve under fail-closed", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-healthy-to-reserve-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const healthChecks: string[] = [];
+		const switchToReserve: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				const reserve = ctx.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+				if (!reserve) throw new Error("Expected claude-sonnet-4-6");
+				await pi.setModel(reserve);
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalModelId: string | undefined;
+		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("Switch onto a reserve model");
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [switchToReserve],
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
+						return usageHealthFor(modelId === "claude-sonnet-4-6");
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(finalModelId).toBe("claude-sonnet-4-6");
+		expect(healthChecks).toContain("claude-sonnet-4-6");
+		// The run's route hook passes over the reserve account under fail-closed and ends the run with `no_route`
+		// before any request (7aa9816526, 50581373f0), where step 4 refused it with an agent state error.
+		expect(finalError).toBeUndefined();
+		expect(routeStop).toMatchObject({ code: "no_route", route: "anthropic/claude-sonnet-4-6", retryable: false });
+	}, 60_000);
+
+	it("refuses a triggered custom message run when before_agent_start switches from a healthy account to one in reserve under fail-closed", async () => {
+		using dir = TempDir.createSync("@pi-custom-admission-healthy-to-reserve-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const healthChecks: string[] = [];
+		const switchToReserve: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				const reserve = ctx.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+				if (!reserve) throw new Error("Expected claude-sonnet-4-6");
+				await pi.setModel(reserve);
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalModelId: string | undefined;
+		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				// The send rejects with the stop its turn ended with (ff99dfd905).
+				await expect(
+					session.sendCustomMessage(
+						{
+							customType: "relayed-user",
+							content: "Switch onto a reserve model",
+							display: true,
+							attribution: "user",
+						},
+						{ triggerTurn: true },
+					),
+				).rejects.toMatchObject({
+					stop: { code: "no_route", route: "anthropic/claude-sonnet-4-6", retryable: false },
+				});
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [switchToReserve],
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
+						return usageHealthFor(modelId === "claude-sonnet-4-6");
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(finalModelId).toBe("claude-sonnet-4-6");
+		expect(healthChecks).toContain("claude-sonnet-4-6");
+		// The run's route hook passes over the reserve account under fail-closed and ends the run with `no_route`
+		// before any request (7aa9816526, 50581373f0), where step 4 refused it with an agent state error.
+		expect(finalError).toBeUndefined();
+		expect(routeStop).toMatchObject({ code: "no_route", route: "anthropic/claude-sonnet-4-6", retryable: false });
+	}, 60_000);
+
+	it("admits a prompt run when before_agent_start switches from an account in reserve to a healthy model and reconciles history", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-reserve-to-healthy-");
+		await Bun.write(dir.join("models.yml"), openaiAndAnthropicModelsYml());
+		const FACT = "COMPACTED-FACT: build target is arm64.";
+		const PLACEHOLDER = "Remote compaction preserved provider-native history for this session.";
+		const NATIVE_STATE = "opaque-native-state";
+		const sessionFile = await seedRemoteCompactionSession(dir, FACT, PLACEHOLDER, NATIVE_STATE);
+		const healthChecks: string[] = [];
+		const switchToHealthy: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				const claude = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
+				if (!claude) throw new Error("Expected claude-opus-5-5");
+				await pi.setModel(claude);
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let runError: unknown;
+		const { requests } = await runSession(
+			dir,
+			sessionFile,
+			async session => {
+				const beforeSwitch = JSON.stringify(session.agent.state.messages);
+				expect(beforeSwitch).toContain(PLACEHOLDER);
+				expect(beforeSwitch).not.toContain(FACT);
+				try {
+					await session.prompt("Run this prompt on Claude.");
+					await session.waitForIdle();
+				} catch (error) {
+					runError = error;
+				}
+			},
+			{
+				model: ["openai", "gpt-5.4"],
+				extensions: [switchToHealthy],
+				settings: {
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
+						return usageHealthFor(modelId === "gpt-5.4");
+					});
+				},
+			},
+		);
+
+		// Only the healthy model is read: by the run's route hook when it chooses the route (7aa9816526, 50581373f0),
+		// then by step 4 on the route the hook kept.
+		expect({ runError, healthChecks }).toEqual({
+			runError: undefined,
+			healthChecks: ["claude-opus-5-5", "claude-opus-5-5"],
+		});
+		expect(requests).toHaveLength(1);
+		const sent = requests[0] as MessagesRequest & { model?: string };
+		expect(sent.model).toBe("claude-opus-5-5");
+		expect(copiesIn(sent.system, GUIDE)).toBe(1);
+		const history = JSON.stringify(sent.messages);
+		expect(history).toContain(FACT);
+		expect(history).toContain("Post-compaction reply.");
+		expect(history).toContain("Run this prompt on Claude.");
+		expect(history).not.toContain(PLACEHOLDER);
+		expect(history).not.toContain(NATIVE_STATE);
+	}, 60_000);
+
+	it("admits a triggered custom message run when before_agent_start switches from an account in reserve to a healthy model and reconciles history", async () => {
+		using dir = TempDir.createSync("@pi-custom-admission-reserve-to-healthy-");
+		await Bun.write(dir.join("models.yml"), openaiAndAnthropicModelsYml());
+		const FACT = "COMPACTED-FACT: build target is arm64.";
+		const PLACEHOLDER = "Remote compaction preserved provider-native history for this session.";
+		const NATIVE_STATE = "opaque-native-state";
+		const sessionFile = await seedRemoteCompactionSession(dir, FACT, PLACEHOLDER, NATIVE_STATE);
+		const healthChecks: string[] = [];
+		const switchToHealthy: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				const claude = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
+				if (!claude) throw new Error("Expected claude-opus-5-5");
+				await pi.setModel(claude);
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let runError: unknown;
+		const { requests } = await runSession(
+			dir,
+			sessionFile,
+			async session => {
+				const beforeSwitch = JSON.stringify(session.agent.state.messages);
+				expect(beforeSwitch).toContain(PLACEHOLDER);
+				expect(beforeSwitch).not.toContain(FACT);
+				try {
+					await session.sendCustomMessage(
+						{
+							customType: "relayed-user",
+							content: "Run this custom message on Claude.",
+							display: true,
+							attribution: "user",
+						},
+						{ triggerTurn: true },
+					);
+					await session.waitForIdle();
+				} catch (error) {
+					runError = error;
+				}
+			},
+			{
+				model: ["openai", "gpt-5.4"],
+				extensions: [switchToHealthy],
+				settings: {
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
+						return usageHealthFor(modelId === "gpt-5.4");
+					});
+				},
+			},
+		);
+
+		// Only the healthy model is read: by the run's route hook when it chooses the route (7aa9816526, 50581373f0),
+		// then by step 4 on the route the hook kept.
+		expect({ runError, healthChecks }).toEqual({
+			runError: undefined,
+			healthChecks: ["claude-opus-5-5", "claude-opus-5-5"],
+		});
+		expect(requests).toHaveLength(1);
+		const sent = requests[0] as MessagesRequest & { model?: string };
+		expect(sent.model).toBe("claude-opus-5-5");
+		expect(copiesIn(sent.system, GUIDE)).toBe(1);
+		const history = JSON.stringify(sent.messages);
+		expect(history).toContain(FACT);
+		expect(history).toContain("Post-compaction reply.");
+		expect(history).toContain("Run this custom message on Claude.");
+		expect(history).not.toContain(PLACEHOLDER);
+		expect(history).not.toContain(NATIVE_STATE);
+	}, 60_000);
+
+	it("keeps a session past its cost cap refused after before_agent_start switches models on a triggered custom message", async () => {
+		using dir = TempDir.createSync("@pi-custom-admission-over-cost-cap-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		let switchedTo: string | undefined;
+		const switchToSonnet: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				const sonnet = ctx.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+				if (!sonnet) throw new Error("Expected claude-sonnet-4-6");
+				await pi.setModel(sonnet);
+				switchedTo = ctx.model?.id;
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalModelId: string | undefined;
+		let refusalSpent: number | undefined;
+		let refusalMessage: string | undefined;
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				session.costGate.record(1.5);
+				await session.sendCustomMessage(
+					{
+						customType: "relayed-user",
+						content: "Do not call the provider past the cap",
+						display: true,
+						attribution: "user",
+					},
+					{ triggerTurn: true },
+				);
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				refusalSpent = session.costCapRefusal?.spent;
+				refusalMessage = session.costCapRefusal?.message;
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [switchToSonnet],
+				settings: {
+					"session.maxCost": 1,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthFor(false));
+				},
+			},
+		);
+
+		expect(switchedTo).toBe("claude-sonnet-4-6");
+		expect(finalModelId).toBe("claude-sonnet-4-6");
+		expect(refusalSpent).toBe(1.5);
+		expect(refusalMessage).toContain("Cost cap reached");
+		expect(requests).toHaveLength(0);
+	}, 60_000);
+
+	it("rejects a prompt in a session past its cost cap with the usage error when its account is in reserve under fail-closed, and refuses it over the cap once the account is healthy, running no before_agent_start handler", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-over-cost-cap-reserve-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		let inReserve = true;
+		const healthChecks: string[] = [];
+		let handlerRuns = 0;
+		const countsRuns: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				handlerRuns++;
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		const costNotices: string[] = [];
+		const dropped: { text: string; reason?: string }[] = [];
+		let afterReserve:
+			| { refusal: string | undefined; costNotices: string[]; dropped: { text: string; reason?: string }[] }
+			| undefined;
+		let refusalSpent: number | undefined;
+		let refusalMessage: string | undefined;
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				session.subscribe(event => {
+					if (event.type === "notice" && event.source === COST_GATE_NOTICE_SOURCE) costNotices.push(event.message);
+				});
+				session.setPromptDropped(prompt => dropped.push({ text: prompt.text, reason: prompt.reason }));
+				session.costGate.record(1.5);
+				await expect(session.prompt("Past the cap on a reserve account")).rejects.toThrow(
+					"reserve policy is fail-closed",
+				);
+				await session.waitForIdle();
+				afterReserve = {
+					refusal: session.costCapRefusal?.message,
+					costNotices: [...costNotices],
+					dropped: [...dropped],
+				};
+
+				inReserve = false;
+				await session.prompt("Past the cap on a healthy account");
+				await session.waitForIdle();
+				refusalSpent = session.costCapRefusal?.spent;
+				refusalMessage = session.costCapRefusal?.message;
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [countsRuns],
+				settings: {
+					"session.maxCost": 1,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						healthChecks.push(opts?.modelId ?? "");
+						return usageHealthFor(inReserve);
+					});
+				},
+			},
+		);
+
+		// The usage error is the reserve account's result: no cost-cap refusal, notice or hand-back comes with it.
+		expect(afterReserve).toEqual({ refusal: undefined, costNotices: [], dropped: [] });
+		// The usage check passes on the healthy account, so the cap refuses: the prompt is handed back with its reason.
+		if (refusalMessage === undefined) throw new Error("Expected a cost-cap refusal of the second prompt");
+		expect(refusalSpent).toBe(1.5);
+		expect(refusalMessage).toContain("Cost cap reached");
+		expect(costNotices).toEqual([refusalMessage]);
+		expect(dropped).toEqual([{ text: "Past the cap on a healthy account", reason: refusalMessage }]);
+		// Each prompt is checked once, on the session's model, and neither runs the handlers or sends a request.
+		expect(healthChecks).toEqual(["claude-opus-5-5", "claude-opus-5-5"]);
+		expect(handlerRuns).toBe(0);
+		expect(requests).toHaveLength(0);
+	}, 60_000);
+
+	it("rejects a prompt run on an account in reserve under fail-closed when before_agent_start keeps the model", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-no-switch-reserve-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const healthChecks: string[] = [];
+		const events: string[] = [];
+		let stateMessages: unknown[] = [];
+		let persistedMessages: unknown[] = [];
+		const keepsModel: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+		};
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				session.subscribe(event => events.push(event.type));
+				await expect(session.prompt("Stay on reserve model")).rejects.toThrow("reserve policy is fail-closed");
+				await session.waitForIdle();
+				stateMessages = [...session.agent.state.messages];
+				persistedMessages = session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "message" || entry.type === "custom_message");
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [keepsModel],
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
+						return usageHealthFor(true);
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(healthChecks).toEqual(["claude-opus-5-5"]);
+		expect(stateMessages).toEqual([]);
+		expect(persistedMessages).toEqual([]);
+		expect(events).not.toContain("agent_start");
+	}, 60_000);
+
+	it("rejects a triggered custom message run on an account in reserve under fail-closed when before_agent_start keeps the model", async () => {
+		using dir = TempDir.createSync("@pi-custom-admission-no-switch-reserve-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const healthChecks: string[] = [];
+		const events: string[] = [];
+		let stateMessages: unknown[] = [];
+		let persistedMessages: unknown[] = [];
+		const keepsModel: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+		};
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				session.subscribe(event => events.push(event.type));
+				await expect(
+					session.sendCustomMessage(
+						{
+							customType: "relayed-user",
+							content: "Stay on reserve model",
+							display: true,
+							attribution: "user",
+						},
+						{ triggerTurn: true },
+					),
+				).rejects.toThrow("reserve policy is fail-closed");
+				await session.waitForIdle();
+				stateMessages = [...session.agent.state.messages];
+				persistedMessages = session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "message" || entry.type === "custom_message");
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [keepsModel],
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
+						return usageHealthFor(true);
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(healthChecks).toEqual(["claude-opus-5-5"]);
+		// The refused message stays in the session without a turn, for the next turn (ff99dfd905); nothing else is left.
+		expect(stateMessages).toMatchObject([
+			{ role: "custom", customType: "relayed-user", content: "Stay on reserve model", attribution: "user" },
+		]);
+		expect(stateMessages).toHaveLength(1);
+		expect(persistedMessages).toMatchObject([
+			{ type: "custom_message", customType: "relayed-user", content: "Stay on reserve model", attribution: "user" },
+		]);
+		expect(persistedMessages).toHaveLength(1);
+		expect(events).not.toContain("agent_start");
+	}, 60_000);
+
+	it("does not persist a memory_recall entry or consume first-turn recall when a kept-model prompt is refused", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-memory-recall-refused-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		let inReserve = true;
+		let hasRecalledForFirstTurn = false;
+		const memorySpy = vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue({
+			id: "mnemopi",
+			async start() {},
+			async buildDeveloperInstructions() {
+				return undefined;
+			},
+			async clear() {},
+			async enqueue() {},
+			beforeAgentStartPrompt: async session => {
+				if (hasRecalledForFirstTurn) return undefined;
+				return {
+					context: "<memories>REMEMBERED-BUILD-RULE</memories>",
+					commit: () => {
+						hasRecalledForFirstTurn = true;
+						persistRecall(session.sessionManager, "test-scope", { text: "REMEMBERED-BUILD-RULE", memories: [] });
+						return true;
+					},
+				};
+			},
+		});
+		cleanups.push(() => memorySpy.mockRestore());
+		const keepsModel: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+		};
+		let recalledAfterRefusal = true;
+		let recallEntriesAfterRefusal = -1;
+		let recallEntriesAfterAdmitted = -1;
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				await expect(session.prompt("First prompt on reserve")).rejects.toThrow("reserve policy is fail-closed");
+				await session.waitForIdle();
+				recalledAfterRefusal = hasRecalledForFirstTurn;
+				recallEntriesAfterRefusal = session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "custom" && entry.customType === "memory_recall").length;
+
+				inReserve = false;
+				await session.prompt("Second prompt after recovery");
+				await session.waitForIdle();
+				recallEntriesAfterAdmitted = session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "custom" && entry.customType === "memory_recall").length;
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [keepsModel],
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthFor(inReserve));
+				},
+			},
+		);
+
+		expect(recalledAfterRefusal).toBe(false);
+		expect(recallEntriesAfterRefusal).toBe(0);
+		expect(hasRecalledForFirstTurn).toBe(true);
+		expect(recallEntriesAfterAdmitted).toBe(1);
+		expect(requests).toHaveLength(1);
+		expect(copiesIn(requests[0]?.system, "REMEMBERED-BUILD-RULE")).toBe(1);
+	}, 60_000);
+
+	it("keeps a parked nextTurn message intact across a refused kept-model prompt", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-next-turn-survives-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		let inReserve = false;
+		const turn1Started = Promise.withResolvers<void>();
+		const releaseTurn1 = Promise.withResolvers<void>();
+		const keepsModel: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+		};
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				const first = session.prompt("Initial healthy prompt");
+				await turn1Started.promise;
+				await session.sendCustomMessage(
+					{ customType: "parked-next-turn", content: "PARKED-NEXT-TURN-NOTE", display: false },
+					{ deliverAs: "nextTurn" },
+				);
+				releaseTurn1.resolve();
+				await first;
+				await session.waitForIdle();
+
+				inReserve = true;
+				await expect(session.prompt("Refused prompt")).rejects.toThrow("reserve policy is fail-closed");
+				await session.waitForIdle();
+
+				inReserve = false;
+				await session.prompt("Prompt after recovery");
+				await session.waitForIdle();
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [keepsModel],
+				reply: turn => {
+					if (turn === 1) {
+						turn1Started.resolve();
+						return gatedAnswer(turn, releaseTurn1.promise);
+					}
+					return answer(turn);
+				},
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthFor(inReserve));
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(2);
+		const secondBody = JSON.stringify(requests[1]?.messages);
+		expect(secondBody).toContain("PARKED-NEXT-TURN-NOTE");
+		expect(secondBody).toContain("Prompt after recovery");
+	}, 60_000);
+
+	it("writes no pending bash, eval, excluded, or idle-delivery rows when a kept-model prompt is refused", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-no-flushed-rows-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		let inReserve = false;
+		const turn1Started = Promise.withResolvers<void>();
+		const releaseTurn1 = Promise.withResolvers<void>();
+		const keepsModel: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => ({ systemPrompt: [...event.systemPrompt, GUIDE] }));
+		};
+		let messagesBeforeRefusal = 0;
+		let messagesAfterRefusal = 0;
+		let entriesBeforeRefusal = 0;
+		let entriesAfterRefusal = 0;
+		let serializedAfterRefusal = "";
+		await runSession(
+			dir,
+			undefined,
+			async session => {
+				const first = session.prompt("Initial healthy prompt");
+				await turn1Started.promise;
+				session.recordBashResult("echo parked-bash", {
+					output: "PARKED-BASH-ROW",
+					exitCode: 0,
+					cancelled: false,
+					truncated: false,
+					totalLines: 1,
+					totalBytes: 15,
+					outputLines: 1,
+					outputBytes: 15,
+				});
+				session.recordBashResult(
+					"echo parked-excluded",
+					{
+						output: "PARKED-EXCLUDED-ROW",
+						exitCode: 0,
+						cancelled: false,
+						truncated: false,
+						totalLines: 1,
+						totalBytes: 19,
+						outputLines: 1,
+						outputBytes: 19,
+					},
+					{ excludeFromContext: true },
+				);
+				session.recordPythonResult("1 + 1", {
+					output: "PARKED-EVAL-ROW",
+					exitCode: 0,
+					cancelled: false,
+					truncated: false,
+					totalLines: 1,
+					totalBytes: 15,
+					outputLines: 1,
+					outputBytes: 15,
+					displayOutputs: [],
+					stdinRequested: false,
+				});
+				releaseTurn1.resolve();
+				await first;
+				await session.waitForIdle();
+
+				messagesBeforeRefusal = session.agent.state.messages.length;
+				entriesBeforeRefusal = session.sessionManager.getEntries().length;
+
+				inReserve = true;
+				await expect(session.prompt("Refused prompt")).rejects.toThrow("reserve policy is fail-closed");
+				await session.waitForIdle();
+
+				messagesAfterRefusal = session.agent.state.messages.length;
+				entriesAfterRefusal = session.sessionManager.getEntries().length;
+				serializedAfterRefusal = JSON.stringify(session.sessionManager.getEntries());
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [keepsModel],
+				reply: turn => {
+					if (turn === 1) {
+						turn1Started.resolve();
+						return gatedAnswer(turn, releaseTurn1.promise);
+					}
+					return answer(turn);
+				},
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthFor(inReserve));
+				},
+			},
+		);
+
+		expect(messagesAfterRefusal).toBe(messagesBeforeRefusal);
+		expect(entriesAfterRefusal).toBe(entriesBeforeRefusal);
+		expect(serializedAfterRefusal).not.toContain("PARKED-BASH-ROW");
+		expect(serializedAfterRefusal).not.toContain("PARKED-EXCLUDED-ROW");
+		expect(serializedAfterRefusal).not.toContain("PARKED-EVAL-ROW");
+
+		using idleDir = TempDir.createSync("@pi-prompt-admission-no-idle-delivery-flush-");
+		await Bun.write(idleDir.join("models.yml"), twoAnthropicModelsYml());
+		let idleReserve = true;
+		let idleStateMessagesAfterRefusal: unknown[] = [];
+		let idleEntriesAfterRefusal: unknown[] = [];
+		const { requests: idleRequests } = await runSession(
+			idleDir,
+			undefined,
+			async session => {
+				await session.deliverIrcMessage({
+					id: "irc-parked-1",
+					from: "Parent",
+					to: "Child",
+					body: "PARKED-IDLE-DELIVERY-ROW",
+					ts: Date.now(),
+				});
+				await expect(session.prompt("Refused assignment prompt")).rejects.toThrow("reserve policy is fail-closed");
+				await session.waitForIdle();
+				idleStateMessagesAfterRefusal = [...session.agent.state.messages];
+				idleEntriesAfterRefusal = session.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "message" || entry.type === "custom_message");
+
+				idleReserve = false;
+				await session.prompt("Admitted assignment prompt");
+				await session.waitForIdle();
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [keepsModel],
+				awaitingAssignment: true,
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthFor(idleReserve));
+				},
+			},
+		);
+
+		expect(idleStateMessagesAfterRefusal).toEqual([]);
+		expect(idleEntriesAfterRefusal).toEqual([]);
+		expect(idleRequests).toHaveLength(1);
+		expect(JSON.stringify(idleRequests[0]?.messages)).toContain("PARKED-IDLE-DELIVERY-ROW");
+	}, 60_000);
+
+	it("resolves with the route stop no_route and no request when before_agent_start switches between two reserve accounts under fail-closed", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-reserve-to-reserve-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const healthChecks: string[] = [];
+		const switchBetweenReserves: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				const otherReserve = ctx.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+				if (!otherReserve) throw new Error("Expected claude-sonnet-4-6");
+				await pi.setModel(otherReserve);
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalModelId: string | undefined;
+		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("Switch between reserve accounts");
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [switchBetweenReserves],
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
+						return usageHealthFor(true);
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(finalModelId).toBe("claude-sonnet-4-6");
+		expect(healthChecks).toEqual(["claude-sonnet-4-6"]);
+		// The run's route hook passes over the reserve account under fail-closed and ends the run with `no_route`
+		// before any request (7aa9816526, 50581373f0), where step 4 refused it with an agent state error.
+		expect(finalError).toBeUndefined();
+		expect(routeStop).toMatchObject({ code: "no_route", route: "anthropic/claude-sonnet-4-6", retryable: false });
+	}, 60_000);
+
+	it("skips the kept-model usage check when a triggered custom message is aborted during before_agent_start", async () => {
+		using dir = TempDir.createSync("@pi-custom-admission-aborted-prep-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const healthChecks: string[] = [];
+		const hookEntered = Promise.withResolvers<void>();
+		const releaseHook = Promise.withResolvers<void>();
+		const waitForAbort: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async event => {
+				hookEntered.resolve();
+				await releaseHook.promise;
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				const sending = session.sendCustomMessage(
+					{
+						customType: "relayed-user",
+						content: "Abort during preparation",
+						display: true,
+						attribution: "user",
+					},
+					{ triggerTurn: true },
+				);
+				await hookEntered.promise;
+				const aborted = session.abort();
+				releaseHook.resolve();
+				await aborted;
+				expect(await sending).toBe(false);
+				await session.waitForIdle();
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [waitForAbort],
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						healthChecks.push(opts?.modelId ?? "");
+						return usageHealthFor(false);
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(healthChecks).toEqual([]);
+	}, 60_000);
+
+	it("sends a prompt once on the model a context promotion in the compaction check switched to, with the handler's prompt and the parked nextTurn message", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-context-promotion-");
+		await Bun.write(dir.join("models.yml"), promotingModelsYml());
+		const sessionFile = await seedWindowExhaustedSession(dir);
+		const PROMPT = "Carry on with the larger window.";
+		const NOTE = "PARKED-NEXT-TURN-NOTE";
+		const guideForModel: ExtensionFactory = pi => {
+			pi.on("before_agent_start", (event, ctx) => ({
+				systemPrompt: [...event.systemPrompt, `${GUIDE} model=${ctx.model?.id}`],
+			}));
+		};
+		const dropped: string[] = [];
+		let promptError: unknown;
+		const { requests } = await runSession(
+			dir,
+			sessionFile,
+			async session => {
+				session.setPromptDropped(prompt => dropped.push(prompt.text));
+				let parked: Promise<boolean> | undefined;
+				try {
+					await session.prompt(PROMPT, {
+						// Parked while the prompt's setup runs, before it takes the nextTurn messages.
+						onPromptAdmitted: () => {
+							parked = session.sendCustomMessage(
+								{ customType: "parked-next-turn", content: NOTE, display: false },
+								{ deliverAs: "nextTurn" },
+							);
+						},
+					});
+					await parked;
+					await session.waitForIdle();
+				} catch (error) {
+					promptError = error;
+				}
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [guideForModel],
+				settings: { "retry.enabled": false, "compaction.enabled": false, "contextPromotion.enabled": true },
+			},
+		);
+
+		expect({ promptError, dropped }).toEqual({ promptError: undefined, dropped: [] });
+		const prompted = requests.filter(request => JSON.stringify(request.messages).includes(PROMPT));
+		expect(prompted).toHaveLength(1);
+		const sent = prompted[0] as MessagesRequest & { model?: string };
+		expect(sent.model).toBe("claude-sonnet-4-6");
+		expect(copiesIn(sent.system, `${GUIDE} model=claude-sonnet-4-6`)).toBe(1);
+		expect(copiesIn(sent.system, "model=claude-opus-5-5")).toBe(0);
+		expect(JSON.stringify(sent.messages)).toContain(NOTE);
+		expect(requests).toHaveLength(1);
+	}, 60_000);
+
+	it("runs the handler once on the original model before usage routing selects the request's fallback and base prompt", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-usage-fallback-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const handlerModels: (string | undefined)[] = [];
+		const healthChecks: string[] = [];
+		const guideForModel: ExtensionFactory = pi => {
+			pi.on("before_agent_start", (event, ctx) => {
+				handlerModels.push(ctx.model?.id);
+				return { systemPrompt: [...event.systemPrompt, `${GUIDE} model=${ctx.model?.id}`] };
+			});
+		};
+		let routeBase: string[] = [];
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				await session.setActiveToolsByName(["read", "edit"]);
+				await session.prompt("Run on whichever account is healthy.");
+				await session.waitForIdle();
+				routeBase = [...session.baseSystemPrompt];
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [guideForModel],
+				toolNames: ["read", "edit"],
+				settings: {
+					"retry.enabled": false,
+					"retry.modelFallback": true,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+					"retry.fallbackChains": { "anthropic/claude-opus-5-5": ["anthropic/claude-sonnet-4-6"] },
+					"edit.modelVariants": { "claude-sonnet": "replace" },
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						healthChecks.push(opts?.modelId ?? "");
+						return usageHealthFor(opts?.modelId === "claude-opus-5-5");
+					});
+				},
+			},
+		);
+
+		// Usage admission cools the spent route without switching it (50581373f0). The handler therefore sees Opus;
+		// the boundary chooses and fits Sonnet afterward (7aa98165, ff99dfd9), without running the handler again.
+		expect(handlerModels).toEqual(["claude-opus-5-5"]);
+		expect(healthChecks).toEqual(["claude-opus-5-5", "claude-sonnet-4-6", "claude-sonnet-4-6"]);
+		expect(requests).toHaveLength(1);
+		const sent = requests[0] as MessagesRequest & { model?: string };
+		expect(sent.model).toBe("claude-sonnet-4-6");
+		expect(copiesIn(sent.system, `${GUIDE} model=claude-opus-5-5`)).toBe(1);
+		expect(copiesIn(sent.system, `${GUIDE} model=claude-sonnet-4-6`)).toBe(0);
+		for (const part of routeBase) {
+			expect(withoutCacheControl(sent.system)).toContain(JSON.stringify(part).slice(1, -1));
+		}
+		expect(JSON.stringify(sent.tools?.find(tool => tool.name === "edit")?.input_schema)).toContain("old_string");
+	}, 60_000);
+
+	it("sends a prompt under plan-yolo with the handler's prompt on the base that arming plan-yolo rebuilt", async () => {
+		using dir = TempDir.createSync("@pi-prompt-admission-plan-yolo-");
+		await Bun.write(dir.join("models.yml"), twoAnthropicModelsYml());
+		const seenBases: string[][] = [];
+		const recordsBase: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				seenBases.push([...event.systemPrompt]);
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let baseBeforeRun: string[] = [];
+		let baseAfterRun: string[] = [];
+		const { requests } = await runSession(
+			dir,
+			undefined,
+			async session => {
+				// Arming plan-yolo enables the built-in `write` for the plan file, which rebuilds the base prompt.
+				await session.setActiveToolsByName(["read", "bash"]);
+				baseBeforeRun = [...session.baseSystemPrompt];
+				await session.prompt("Plan the change first.");
+				await session.waitForIdle();
+				baseAfterRun = [...session.baseSystemPrompt];
+			},
+			{
+				model: ["anthropic", "claude-opus-5-5"],
+				extensions: [recordsBase],
+				toolNames: ["read", "bash", "write"],
+				planYoloTarget: ["anthropic", "claude-sonnet-4-6"],
+				settings: { "retry.enabled": false },
+			},
+		);
+
+		expect(requests).toHaveLength(1);
+		const sent = requests[0] as MessagesRequest & { model?: string };
+		expect(sent.model).toBe("claude-opus-5-5");
+		expect(copiesIn(sent.system, GUIDE)).toBe(1);
+		expect(baseAfterRun).not.toEqual(baseBeforeRun);
+		expect(seenBases.at(-1)).toEqual(baseAfterRun);
+	}, 60_000);
+
+	/** What a run sent and left in its session, with the temporary directory's path and the session id normalized. */
+	interface RunView {
+		requests: { model: string | undefined; system: string; messages: string; tools: string[] }[];
+		entries: {
+			type: string;
+			role?: string;
+			stopReason?: string;
+			model?: string;
+			customType?: string;
+			text?: string;
+		}[];
+	}
+
+	/** A prompt on a session that starts on one model, where another is picked before the prompt's request. */
+	interface ModelSwitchCase {
+		name: string;
+		modelsYml: string;
+		/** The model the session starts on; Opus when absent. */
+		from?: string;
+		/** The model picked before the request; Sonnet when absent. */
+		to?: string;
+		/** Seeds the session file the run opens; a fresh session when absent. */
+		seed?: (dir: TempDir) => Promise<string>;
+		/** Files written into the session's working directory before the run, by name. */
+		files?: Record<string, Uint8Array>;
+		settings: Record<string, unknown>;
+		toolNames?: string[];
+		/** Runs before the model switch, when the session starts. */
+		setup?: (session: AgentSession) => Promise<void> | void;
+		prompt: string;
+		planYoloTarget?: [provider: string, id: string];
+	}
+
+	function contentText(content: unknown): string {
+		if (typeof content === "string") return content;
+		if (!Array.isArray(content)) return "";
+		return content
+			.map((part: { type: string; text?: string }) => (part.type === "text" ? part.text : `[${part.type}]`))
+			.join("");
+	}
+
+	/**
+	 * Runs `testCase` with its target model picked either by a before_agent_start handler that switches from the
+	 * model the session starts on (`"handler"`) or by a model switch before the prompt (`"model"`), and returns what
+	 * the run sent and saved.
+	 */
+	async function promptAfterSwitch(testCase: ModelSwitchCase, pickedBy: "handler" | "model"): Promise<RunView> {
+		const from = testCase.from ?? "claude-opus-5-5";
+		const to = testCase.to ?? "claude-sonnet-4-6";
+		using dir = TempDir.createSync(`@pi-prompt-admission-${testCase.name}-${pickedBy}-`);
+		await Bun.write(dir.join("models.yml"), testCase.modelsYml);
+		const sessionFile = testCase.seed ? await testCase.seed(dir) : undefined;
+		for (const [name, bytes] of Object.entries(testCase.files ?? {})) await Bun.write(dir.join(name), bytes);
+		const switchFromStart: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (ctx.model?.id === from) {
+					const target = ctx.modelRegistry.find("anthropic", to);
+					if (!target) throw new Error(`Expected ${to}`);
+					await pi.setModel(target);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let sessionId = "";
+		let entries: RunView["entries"] = [];
+		const { requests } = await runSession(
+			dir,
+			sessionFile,
+			async session => {
+				sessionId = session.sessionId;
+				await testCase.setup?.(session);
+				if (pickedBy === "model") {
+					const target = session.modelRegistry.find("anthropic", to);
+					if (!target) throw new Error(`Expected ${to}`);
+					await session.setModel(target);
+				}
+				await session.prompt(testCase.prompt);
+				await session.waitForIdle();
+				entries = session.sessionManager.getEntries().map(entry => {
+					if (entry.type === "model_change") return { type: entry.type, model: entry.model };
+					if (entry.type === "custom_message") {
+						return { type: entry.type, customType: entry.customType, text: contentText(entry.content) };
+					}
+					if (entry.type === "custom") return { type: entry.type, customType: entry.customType };
+					if (entry.type !== "message") return { type: entry.type };
+					const { message } = entry;
+					return {
+						type: entry.type,
+						role: message.role,
+						stopReason: "stopReason" in message ? message.stopReason : undefined,
+						text: contentText("content" in message ? message.content : undefined),
+					};
+				});
+			},
+			{
+				model: ["anthropic", from],
+				extensions: [switchFromStart],
+				settings: testCase.settings,
+				toolNames: testCase.toolNames,
+				planYoloTarget: testCase.planYoloTarget,
+			},
+		);
+		const normalize = (value: unknown) =>
+			withoutCacheControl(value).replaceAll(dir.path(), "<dir>").replaceAll(sessionId, "<session>");
+		return {
+			requests: requests.map(request => {
+				const sent = request as MessagesRequest & { model?: string };
+				return {
+					model: sent.model,
+					system: normalize(sent.system),
+					messages: normalize(sent.messages),
+					tools: ((sent.tools ?? []) as { name: string }[]).map(tool => tool.name),
+				};
+			}),
+			entries,
+		};
+	}
+
+	/** A prompt after a `length` turn that spent Opus's window; context promotion is on, to Haiku. */
+	const lengthTurnCase: ModelSwitchCase = {
+		name: "length-turn",
+		modelsYml: threeModelsYml(),
+		seed: seedWindowExhaustedSession,
+		settings: { "retry.enabled": false, "compaction.enabled": true, "contextPromotion.enabled": true },
+		prompt: "Carry on with the larger window.",
+	};
+
+	/** The hashline block of the plan-mode message (`prompts/system/plan-mode-active.md`). */
+	const HASHLINE_PLAN_BLOCK = "heading locator `N*`";
+
+	/** Plan mode on; Opus edits in hashline mode (the default) and Sonnet in replace mode. */
+	const planModeCase: ModelSwitchCase = {
+		name: "plan-mode",
+		modelsYml: twoAnthropicModelsYml(),
+		settings: { "retry.enabled": false, "edit.modelVariants": { "claude-sonnet": "replace" } },
+		setup: session => session.setPlanModeState({ enabled: true, planFilePath: "local://PLAN.md" }),
+		prompt: "Plan the change first.",
+	};
+
+	/**
+	 * A resumed session whose transcript holds a reply on Sonnet 4.6, which does not bind signed thinking to its
+	 * prompt prefix. `write` is registered but not active, so arming plan-yolo on this prompt adds it; the switch is
+	 * onto Opus 5.5, which binds.
+	 */
+	const planYoloCase: ModelSwitchCase = {
+		name: "plan-yolo",
+		modelsYml: twoAnthropicModelsYml(),
+		from: "claude-sonnet-4-6",
+		to: "claude-opus-5-5",
+		seed: seedRepliedSession,
+		settings: { "retry.enabled": false },
+		toolNames: ["read", "bash", "write"],
+		setup: session => session.setActiveToolsByName(["read", "bash"]),
+		prompt: "Plan the change first.",
+		planYoloTarget: ["anthropic", "claude-sonnet-4-6"],
+	};
+
+	/**
+	 * The compaction check after a switch to Sonnet finds the `length` turn on Opus, a model the run no longer uses:
+	 * it leaves the turn in the context, promotes nothing, schedules no retry and compacts nothing, and the one request
+	 * goes to Sonnet with the turn in its history.
+	 */
+	function expectLengthTurnLeftForSonnet(view: RunView): void {
+		expect(view.requests.map(request => request.model)).toEqual(["claude-sonnet-4-6"]);
+		const [sent] = view.requests;
+		expect(sent?.messages).toContain("Read the whole repository.");
+		expect(sent?.messages).toContain("Reading the first files");
+		expect(sent?.messages).toContain("Carry on with the larger window.");
+		expect(sent?.system.split(GUIDE).length).toBe(2);
+		expect(view.entries.filter(entry => entry.type === "compaction")).toEqual([]);
+		expect(view.entries.filter(entry => entry.type === "model_change").map(entry => entry.model)).toEqual([
+			"anthropic/claude-sonnet-4-6",
+		]);
+		expect(view.entries.filter(entry => entry.type === "message")).toEqual([
+			{ type: "message", role: "user", stopReason: undefined, text: "Read the whole repository." },
+			{ type: "message", role: "assistant", stopReason: "length", text: "Reading the first files" },
+			{ type: "message", role: "user", stopReason: undefined, text: "Carry on with the larger window." },
+			{ type: "message", role: "assistant", stopReason: "stop", text: "seen 1" },
+		]);
+	}
+
+	it("leaves a length turn on the previous model to the new model's compaction check when the model is switched before a prompt", async () => {
+		const picked = await promptAfterSwitch(lengthTurnCase, "model");
+		// The whole view, so the runs with other trees' sources can be compared line for line.
+		console.log(`MODEL-SWITCH-VIEW ${JSON.stringify(picked)}`);
+		expectLengthTurnLeftForSonnet(picked);
+	}, 60_000);
+
+	it("runs the compaction check of a prompt whose before_agent_start handler switched models on the new model, as a model switch before the prompt does", async () => {
+		const switched = await promptAfterSwitch(lengthTurnCase, "handler");
+		const picked = await promptAfterSwitch(lengthTurnCase, "model");
+		expectLengthTurnLeftForSonnet(switched);
+		expect(switched).toEqual(picked);
+	}, 60_000);
+
+	/** The plan-mode message, sent with the prompt and not saved, is built for Sonnet's replace mode: no hashline block. */
+	function expectPlanModeMessageForSonnet(view: RunView): void {
+		expect(view.requests.map(request => request.model)).toEqual(["claude-sonnet-4-6"]);
+		const [sent] = view.requests;
+		expect(sent?.messages).toContain("Plan mode active.");
+		expect(sent?.messages).toContain("Plan the change first.");
+		expect(sent?.messages).not.toContain(HASHLINE_PLAN_BLOCK);
+	}
+
+	it("builds the plan-mode message with the edit mode of the model switched to before a prompt", async () => {
+		const picked = await promptAfterSwitch(planModeCase, "model");
+		console.log(`PLAN-MODE-MODEL-SWITCH-VIEW ${JSON.stringify(picked)}`);
+		expectPlanModeMessageForSonnet(picked);
+	}, 60_000);
+
+	it("builds the plan-mode message of a prompt whose before_agent_start handler switched models with the new model's edit mode, as a model switch before the prompt does", async () => {
+		const switched = await promptAfterSwitch(planModeCase, "handler");
+		const picked = await promptAfterSwitch(planModeCase, "model");
+		expectPlanModeMessageForSonnet(switched);
+		expect(switched).toEqual(picked);
+	}, 60_000);
+
+	/** The tool names the base prompt lists under `# Tool Inventory`, one `- Label: \`name\`` line each. */
+	function toolInventory(system: string | undefined): string | undefined {
+		const blocks = JSON.parse(system ?? "[]") as { text?: string }[];
+		const text = blocks.map(block => block.text ?? "").join("\n");
+		const lines = /^# Tool Inventory\n((?:- .*(?:\n|$))*)/m.exec(text)?.[1];
+		return lines
+			?.split("\n")
+			.map(line => /`([^`]+)`$/.exec(line)?.[1])
+			.filter(name => name !== undefined)
+			.join(", ");
+	}
+
+	/**
+	 * Plan-yolo armed on Opus 5.5, whose signed thinking is bound to the prompt a transcript with a reply was sent
+	 * with: `write` goes on the wire, but Opus's base prompt keeps the tools it had and a tool-roster notice in the
+	 * prompt's messages announces `write`.
+	 */
+	function expectPlanYoloToolsHeldForOpus(view: RunView): void {
+		expect(view.requests.map(request => request.model)).toEqual(["claude-opus-5-5"]);
+		const [sent] = view.requests;
+		expect(sent?.tools).toContain("write");
+		expect(toolInventory(sent?.system)).toBe("read, bash");
+		expect(sent?.system.split(GUIDE).length).toBe(2);
+		expect(sent?.messages).toContain("Plan mode active.");
+		expect(sent?.messages).toContain("Tool availability changed. Now available: write.");
+	}
+
+	it("holds the plan-yolo tools of a resumed prompt out of the base prompt of a model that binds signed thinking to its prompt, switched to before the prompt, and announces them in a tool-roster notice", async () => {
+		const picked = await promptAfterSwitch(planYoloCase, "model");
+		console.log(`PLAN-YOLO-MODEL-SWITCH-VIEW ${JSON.stringify(picked)}`);
+		expectPlanYoloToolsHeldForOpus(picked);
+	}, 60_000);
+
+	it("arms plan-yolo for a resumed prompt whose before_agent_start handler switched onto a model that binds signed thinking to its prompt on that model, as a model switch before the prompt does", async () => {
+		const switched = await promptAfterSwitch(planYoloCase, "handler");
+		const picked = await promptAfterSwitch(planYoloCase, "model");
+		expectPlanYoloToolsHeldForOpus(switched);
+		expect(switched).toEqual(picked);
+	}, 60_000);
+
+	/** A one-pixel PNG. */
+	const PIXEL_PNG = Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+		"base64",
+	);
+
+	/** An `@file` image in a prompt that goes to Sonnet, which takes text only here; Opus, the vision role, takes images. */
+	const fileImageCase: ModelSwitchCase = {
+		name: "file-image",
+		modelsYml: textOnlySonnetModelsYml(),
+		settings: { "retry.enabled": false, modelRoles: { vision: "anthropic/claude-opus-5-5" } },
+		files: { "shot.png": PIXEL_PNG },
+		prompt: "@shot.png What does the screenshot show?",
+	};
+
+	/**
+	 * The `@file` image is read for Sonnet, which takes text only here: Opus, the vision role, describes it first, and
+	 * the prompt's one request to Sonnet carries the image's placeholder and the description notice, which is saved.
+	 */
+	function expectFileImageDescribedForSonnet(view: RunView): void {
+		expect(view.requests.map(request => request.model)).toEqual(["claude-opus-5-5", "claude-sonnet-4-6"]);
+		const [described, sent] = view.requests;
+		expect(described?.messages).toContain('"type":"image"');
+		const notices = view.entries.filter(
+			entry => entry.type === "custom_message" && entry.customType === "image-attachment-description",
+		);
+		expect(notices).toHaveLength(1);
+		const notice = notices[0]?.text ?? "";
+		expect(notice).toMatch(/^<image path="local:\/\/image-[0-9a-f]+\.[a-z]+">\nseen 1\n<\/image>$/);
+		expect(sent?.messages).toContain("What does the screenshot show?");
+		expect(sent?.messages).toContain("[image omitted: the active model does not support image input]");
+		expect(sent?.messages).toContain(JSON.stringify(notice));
+		expect(sent?.system.split(GUIDE).length).toBe(2);
+	}
+
+	it("describes an @file image for the text-only model switched to before a prompt", async () => {
+		const picked = await promptAfterSwitch(fileImageCase, "model");
+		console.log(`FILE-IMAGE-MODEL-SWITCH-VIEW ${JSON.stringify(picked)}`);
+		expectFileImageDescribedForSonnet(picked);
+	}, 60_000);
+
+	it("describes the @file image of a prompt whose before_agent_start handler switched onto a text-only model for that model, as a model switch before the prompt does", async () => {
+		const switched = await promptAfterSwitch(fileImageCase, "handler");
+		const picked = await promptAfterSwitch(fileImageCase, "model");
+		expectFileImageDescribedForSonnet(switched);
+		expect(switched).toEqual(picked);
+	}, 60_000);
+});
