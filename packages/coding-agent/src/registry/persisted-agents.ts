@@ -11,6 +11,7 @@ import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "../sessi
 import { readSessionHeaderId, visitEntriesFromFileStream } from "../session/session-loader";
 import {
 	defaultSessionStorage,
+	FileSessionStorage,
 	isSameJournalFile,
 	retryRacedRead,
 	type SessionJournalLiveness,
@@ -32,9 +33,14 @@ import {
 	qualifyPersistedAgentId,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
+import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
 
 /** Maximum prefix entries inspected for task metadata. */
 const MAX_METADATA_LINES = 64;
+/** Bytes of a transcript a key-indexed store reads first for a roster row. */
+const METADATA_FIRST_READ_BYTES = 64 * 1024;
+/** Bytes of the bounded prefix read after it, and of each window read past it. */
+const MAX_METADATA_PREFIX_BYTES = 1024 * 1024;
 /**
  * Upper bound on records scanned to compute an advisor transcript's Hub metrics.
  * Well above any healthy advisor file (post issue #9553 the file grows O(new
@@ -488,9 +494,12 @@ async function localDirEntries(dir: string): Promise<fs.Dirent[]> {
 }
 
 /**
- * Read only the small session prefix needed by the Hub. A subagent's first
- * `session_init` is written before its conversation, so this never walks a
- * multi-megabyte historical transcript just to populate one roster row.
+ * The few records a roster row needs: a subagent's first `session_init`,
+ * which normally precedes its conversation, or an advisor's header (its
+ * recorder writes no `session_init`). A key-indexed store has no stream to
+ * open, so its prefix comes from a bounded query and reaches the parser one
+ * record at a time, and past a subagent transcript's first MiB it is read on
+ * a window at a time where the store reads windows (`readTextFrom`).
  */
 async function readPersistedAgentMetadata(
 	sessionFile: string,
@@ -512,21 +521,28 @@ async function readPersistedAgentMetadata(
 	let history: AgentHistorySummary = {};
 	let hasSessionInit = false;
 	let hasConversation = false;
-	try {
-		// A full rewrite between two chunks fails the read: read it again from its start.
-		await retryRacedRead(() => {
+	let records = 0;
+	// The advisor recorder writes a header and messages, never a `session_init`
+	// or a `model_change`, so an advisor row takes only the header's timestamp.
+	const advisor = isAdvisorTranscriptName(path.basename(sessionFile));
+	// A full rewrite between two chunks fails the read: read it again from its start.
+	const scan = (chunks?: () => AsyncIterable<Uint8Array>) =>
+		retryRacedRead(() => {
 			createdAt = undefined;
 			activity = undefined;
 			history = {};
 			hasSessionInit = false;
 			hasConversation = false;
+			records = 0;
 			return visitEntriesFromFileStream(
 				sessionFile,
 				entry => {
+					records++;
 					const record = recordOf(entry);
 					if (!record) return;
 					if (record.type === "session") {
 						createdAt ??= timestampOf(record.timestamp);
+						if (advisor) return false;
 						return;
 					}
 					if (record.type === "model_change") {
@@ -569,9 +585,33 @@ async function readPersistedAgentMetadata(
 					};
 					return false;
 				},
-				{ maxRecords: MAX_METADATA_LINES, storage },
+				{
+					maxRecords: MAX_METADATA_LINES,
+					storage,
+					chunks: chunks?.(),
+				},
 			);
 		});
+	try {
+		if (storage instanceof FileSessionStorage) {
+			await scan();
+		} else {
+			await scan(() => metadataPrefixChunks(storage, sessionFile, METADATA_FIRST_READ_BYTES));
+			if (!advisor && !hasSessionInit && (stat?.size ?? 0) > METADATA_FIRST_READ_BYTES) {
+				await scan(() => metadataPrefixChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES));
+			}
+			// A record of more than a MiB can come before the init (a large tool
+			// output, a seance fork's copied conversation). Read on a window at a
+			// time: `readText` would hold the whole transcript. A scan that already
+			// visited the record cap would only end where it did.
+			if (!advisor && !hasSessionInit && records < MAX_METADATA_LINES) {
+				const windows = storage.readTextFrom
+					? () => metadataWindowChunks(storage, sessionFile, MAX_METADATA_PREFIX_BYTES)
+					: undefined;
+				// A transcript rewritten between two windows is read again from its start.
+				await scan(windows);
+			}
+		}
 	} catch (error) {
 		// Malformed and truncated records are skipped in-band by the stream
 		// visitor, so the only errors reaching this catch are storage faults

@@ -46,6 +46,7 @@
 
 ### Fixed
 
+- Codex live steering reports when the socket sends a frame, before raw-stream observers run and before the provider acknowledges it.
 - A request to Anthropic whose conversation holds a tool call nested more than about 22,500 levels deep is sent instead of failing with `Maximum call stack size exceeded`, and a frozen fallback-credit request holding one past about 16,000 levels is redeemed under `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`
 - A tool call whose arguments are repaired (a coerced field) keeps an in-process caller's `Date` or `Map` beside the repaired field as it was, instead of turning it into the string or `{}` a JSON copy makes of it
 - An Anthropic turn refused with a fallback credit keeps that credit and is redeemed when its conversation, the refused answer or the server tool calls (`server_tool_use`) it echoes hold arguments nested more than about 40,000 levels deep, instead of failing with `Maximum call stack size exceeded`; a tool call whose arguments the model sends whole in one envelope, with no streamed JSON after it, is finished at any depth too

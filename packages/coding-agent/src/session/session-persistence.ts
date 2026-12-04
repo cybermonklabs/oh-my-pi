@@ -349,7 +349,7 @@ function* persistSnapcompactArchive(
 	const scanned = scannedFieldCount(reads);
 	const source = scanned > 0 ? reads!.values[reads!.value++] : archive.frames;
 	const frames = isNonNullObject(source)
-		? yield truncateNode(source, SNAPCOMPACT_FRAMES_KEY, walk, depth + 1, scanned > 0 ? reads : undefined)
+		? yield truncateNode(source, SNAPCOMPACT_FRAMES_KEY, walk, depth + 1, "other", scanned > 0 ? reads : undefined)
 		: persistedLeaf(source, SNAPCOMPACT_FRAMES_KEY, walk);
 	let persisted: Record<string, unknown> = { ...archive, frames };
 	const view = scanned > 1 ? reads!.values[reads!.value++] : archive.withoutThinking;
@@ -370,7 +370,7 @@ function snapcompactArchiveScan(archive: Record<string, unknown>, depth: number,
 	const source = archive.frames;
 	trail.values[trail.size++] = source;
 	trail.counts[node] = 1;
-	const frames = persistenceScan(source, SNAPCOMPACT_FRAMES_KEY, depth + 1, trail);
+	const frames = persistenceScan(source, SNAPCOMPACT_FRAMES_KEY, depth + 1, trail, "other");
 	if (frames !== "clean") return frames;
 	const view = archive.withoutThinking;
 	const viewArchive = isRecord(view) ? view.archive : undefined;
@@ -378,6 +378,26 @@ function snapcompactArchiveScan(archive: Record<string, unknown>, depth: number,
 	trail.values[trail.size++] = viewArchive;
 	trail.counts[node] = 3;
 	return isRecord(viewArchive) ? snapcompactArchiveScan(viewArchive, depth + 1, trail) : "clean";
+}
+
+type PersistenceScope =
+	| "entry"
+	| "preserveData"
+	| "openaiRemoteCompaction"
+	| "replacementHistory"
+	| "openaiItem"
+	| "other";
+
+function childPersistenceScope(obj: object, key: string, scope: PersistenceScope): PersistenceScope {
+	if (scope === "entry" && key === "preserveData" && "type" in obj && obj.type === "compaction") {
+		return "preserveData";
+	}
+	if (scope === "preserveData" && key === "openaiRemoteCompaction") return "openaiRemoteCompaction";
+	if (scope === "openaiRemoteCompaction") {
+		if (key === "compactionItem") return "openaiItem";
+		if (key === "replacementHistory") return "replacementHistory";
+	}
+	return "other";
 }
 
 /**
@@ -408,11 +428,11 @@ function truncateForPersistence(value: unknown, blobStore: BlobStore, shape?: Pe
 	try {
 		let reads: ScanReads | undefined;
 		if (!Array.isArray(value)) {
-			if (persistenceScan(value, undefined, 0, trail) === "clean") return value;
+			if (persistenceScan(value, undefined, 0, trail, "entry") === "clean") return value;
 			reads = { values: trail.values, counts: trail.counts, value: 0, node: 0 };
 		}
 		const walk: RebuildWalk = { blobStore, path: new ContainerPath(), deepest: 0, changes: 0 };
-		const persisted = runNested(truncateNode(value, undefined, walk, 0, reads));
+		const persisted = runNested(truncateNode(value, undefined, walk, 0, "entry", reads));
 		if (shape && walk.deepest > DEEP_JSON_LEVELS) shape.deep = true;
 		return persisted;
 	} finally {
@@ -470,6 +490,7 @@ function* truncateNode(
 	key: string | undefined,
 	walk: RebuildWalk,
 	depth: number,
+	scope: PersistenceScope,
 	reads?: ScanReads,
 ): NestedWalk {
 	const scanned = scannedFieldCount(reads);
@@ -482,17 +503,18 @@ function* truncateNode(
 			walk.changes++;
 			return image;
 		}
-		if (isAtomicPersistenceNode(obj, key)) return obj;
+		if (isAtomicPersistenceNode(obj, key, scope)) return obj;
 	}
 
 	const changes = walk.changes;
 	walk.path.enter(obj);
 	if (Array.isArray(obj)) {
+		const itemScope = scope === "replacementHistory" ? "openaiItem" : "other";
 		const result: unknown[] = [];
 		for (let i = 0; i < scanned; i++) {
 			const item = reads!.values[reads!.value++];
 			const next = isNonNullObject(item)
-				? yield truncateNode(item, key, walk, depth + 1, reads)
+				? yield truncateNode(item, key, walk, depth + 1, itemScope, reads)
 				: persistedLeaf(item, key, walk);
 			// An element a getter took off the array after the scan read it is not written.
 			if (i < obj.length) result.push(next);
@@ -500,7 +522,7 @@ function* truncateNode(
 		for (let i = scanned; i < obj.length; i++) {
 			const item: unknown = obj[i];
 			const next = isNonNullObject(item)
-				? yield truncateNode(item, key, walk, depth + 1)
+				? yield truncateNode(item, key, walk, depth + 1, itemScope)
 				: persistedLeaf(item, key, walk);
 			result.push(next);
 		}
@@ -521,7 +543,15 @@ function* truncateNode(
 		if (!isNonNullObject(value)) next = persistedLeaf(value, childKey, walk);
 		else if (isSnapcompactArchiveSlot(key, childKey, value))
 			next = yield persistSnapcompactArchive(value, walk, depth + 1, reads);
-		else next = yield truncateNode(value, childKey, walk, depth + 1, reads);
+		else
+			next = yield truncateNode(
+				value,
+				childKey,
+				walk,
+				depth + 1,
+				childPersistenceScope(obj, childKey, scope),
+				reads,
+			);
 		if (childKey === "jsonlEvents") walk.changes++;
 		else if (Object.hasOwn(holder, childKey)) entries.push([childKey, next]);
 	}
@@ -551,7 +581,7 @@ function* truncateNode(
 		if (!isNonNullObject(value)) next = persistedLeaf(value, childKey, walk);
 		else if (isSnapcompactArchiveSlot(key, childKey, value))
 			next = yield persistSnapcompactArchive(value, walk, depth + 1);
-		else next = yield truncateNode(value, childKey, walk, depth + 1);
+		else next = yield truncateNode(value, childKey, walk, depth + 1, childPersistenceScope(obj, childKey, scope));
 		entries.push([childKey, next]);
 	}
 	walk.path.leave(obj);
@@ -591,7 +621,13 @@ export function loadedEntryRecordText(entry: FileEntry): string {
  * this scan stops too. The first child that is not clean decides the answer.
  * What it reads on its way goes onto `trail` ({@link ScanTrail}).
  */
-function persistenceScan(obj: unknown, key: string | undefined, depth: number, trail: ScanTrail): PersistenceScan {
+function persistenceScan(
+	obj: unknown,
+	key: string | undefined,
+	depth: number,
+	trail: ScanTrail,
+	scope: PersistenceScope,
+): PersistenceScan {
 	if (obj === null || obj === undefined) return "clean";
 	if (typeof obj === "string") {
 		if (
@@ -611,10 +647,11 @@ function persistenceScan(obj: unknown, key: string | undefined, depth: number, t
 	const values = trail.values;
 	let read = 0;
 	if (Array.isArray(obj)) {
+		const itemScope = scope === "replacementHistory" ? "openaiItem" : "other";
 		for (const item of obj) {
 			values[trail.size++] = item;
 			read++;
-			const found = persistenceScan(item, key, depth + 1, trail);
+			const found = persistenceScan(item, key, depth + 1, trail, itemScope);
 			if (found !== "clean") {
 				trail.counts[node] = read;
 				return found;
@@ -626,7 +663,7 @@ function persistenceScan(obj: unknown, key: string | undefined, depth: number, t
 	// Externalize shapes rewrite (not verbatim): check before the
 	// atomic/verbatim classification below.
 	if ("jsonlEvents" in obj || externalizedImageSite(obj, key) !== undefined) return "dirty";
-	if (isAtomicPersistenceNode(obj, key)) return "clean";
+	if (isAtomicPersistenceNode(obj, key, scope)) return "clean";
 	for (const childKey in obj) {
 		if (!Object.hasOwn(obj, childKey)) continue;
 		const value = (obj as Record<string, unknown>)[childKey];
@@ -637,7 +674,7 @@ function persistenceScan(obj: unknown, key: string | undefined, depth: number, t
 		read++;
 		const found = isSnapcompactArchiveSlot(key, childKey, value)
 			? snapcompactArchiveScan(value, depth + 1, trail)
-			: persistenceScan(value, childKey, depth + 1, trail);
+			: persistenceScan(value, childKey, depth + 1, trail, childPersistenceScope(obj, childKey, scope));
 		if (found !== "clean") {
 			trail.counts[node] = read;
 			return found;
@@ -654,7 +691,7 @@ function persistenceScan(obj: unknown, key: string | undefined, depth: number, t
  * ask this, so the rebuild keeps verbatim exactly the nodes the scan read no
  * field of.
  */
-function isAtomicPersistenceNode(obj: object, key?: string): boolean {
+function isAtomicPersistenceNode(obj: object, key: string | undefined, scope: PersistenceScope): boolean {
 	// NOTE: image_generation_call results and externalizable image payloads
 	// are NOT atomic — truncateForPersistence rewrites them via the blob
 	// store. They are checked explicitly in the predicate and must never be
@@ -715,11 +752,11 @@ function isAtomicPersistenceNode(obj: object, key?: string): boolean {
 			(typed.type === "text" && "textSignature" in typed && isNonEmptyString(typed.textSignature)) ||
 			(typed.type === "toolCall" && "thoughtSignature" in typed && isNonEmptyString(typed.thoughtSignature));
 		const redacted = typed.type === "redactedThinking" && "data" in typed && isNonEmptyString(typed.data);
-		// OpenAI Responses reasoning items (providerPayload.items) carry
-		// `encrypted_content`, server-validated on replay — atomic like signed blocks.
-		const encryptedReasoning =
-			typed.type === "reasoning" && "encrypted_content" in typed && isNonEmptyString(typed.encrypted_content);
-		if (signed || redacted || encryptedReasoning) return true;
+		const encrypted =
+			(typed.type === "reasoning" || (scope === "openaiItem" && typed.type === "compaction")) &&
+			"encrypted_content" in typed &&
+			isNonEmptyString(typed.encrypted_content);
+		if (signed || redacted || encrypted) return true;
 	}
 	return false;
 }
@@ -911,7 +948,7 @@ function preparedEntry(entry: FileEntry, blobStore: BlobStore, shape: PersistedS
 function externalizeImagesOnly(value: unknown, blobStore: BlobStore, shape: PersistedShape): unknown {
 	if (!isNonNullObject(value)) return externalizedImagesLeaf(value, undefined, blobStore);
 	const walk: PersistenceWalk = { blobStore, path: new ContainerPath(), deepest: 0 };
-	const externalized = runNested(externalizedImagesNode(value, undefined, walk, 0));
+	const externalized = runNested(externalizedImagesNode(value, undefined, walk, 0, "entry"));
 	if (walk.deepest > DEEP_JSON_LEVELS) shape.deep = true;
 	return externalized;
 }
@@ -927,19 +964,21 @@ function* externalizedImagesNode(
 	key: string | undefined,
 	walk: PersistenceWalk,
 	depth: number,
+	scope: PersistenceScope,
 ): NestedWalk {
 	// An image is replaced before its level counts toward `walk.deepest`: the walk does not go into it.
 	const image = externalizeImageNode(value, walk.blobStore, key);
 	if (image !== undefined) return image;
 	if (depth > walk.deepest) walk.deepest = depth;
-	if (isAtomicPersistenceNode(value, key)) return value;
+	if (isAtomicPersistenceNode(value, key, scope)) return value;
 	walk.path.enter(value);
 	if (Array.isArray(value)) {
+		const itemScope = scope === "replacementHistory" ? "openaiItem" : "other";
 		let changed: unknown[] | undefined;
 		for (let index = 0; index < value.length; index++) {
 			const item: unknown = value[index];
 			const next = isNonNullObject(item)
-				? yield externalizedImagesNode(item, key, walk, depth + 1)
+				? yield externalizedImagesNode(item, key, walk, depth + 1, itemScope)
 				: externalizedImagesLeaf(item, key, walk.blobStore);
 			if (next === item) continue;
 			changed ??= value.slice();
@@ -953,7 +992,7 @@ function* externalizedImagesNode(
 		if (!Object.hasOwn(value, childKey)) continue;
 		const child: unknown = Reflect.get(value, childKey);
 		const next = isNonNullObject(child)
-			? yield externalizedImagesNode(child, childKey, walk, depth + 1)
+			? yield externalizedImagesNode(child, childKey, walk, depth + 1, childPersistenceScope(value, childKey, scope))
 			: externalizedImagesLeaf(child, childKey, walk.blobStore);
 		if (next === child) continue;
 		changed ??= { ...value };

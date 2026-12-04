@@ -2898,6 +2898,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
 			getSessionSpawns: () => options.spawns ?? "*",
 			getSessionAgents: () => session?.getSessionAgents() ?? [],
+			authorizeModelAliasForToolCall: name => session?.authorizeModelAliasForToolCall(name),
 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],
 			advertisedDiscoveredAgents: () => session?.getAdvertisedDiscoveredAgents(),
 			advertisedPerCallModels: () => session?.getAdvertisedPerCallModels(),
@@ -3053,6 +3054,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
 			parentPrefix: options.parentTaskPrefix,
 			storage: sessionManager.getStorage(),
+			// A subagent's artifacts dir is its root's; its own children are written beside its session file.
+			getSessionFile: () => sessionManager.getSessionFile(),
 		});
 
 		// Provider, never a stored value: inherited child policy remains linked to

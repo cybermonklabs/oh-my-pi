@@ -1,6 +1,6 @@
 /** Provider-facing message, image, secret, and stream normalization for a session. */
 
-import type { Agent, AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Agent, AgentMessage, InputMessageReplacements, PreparedInputSettlement } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
@@ -14,7 +14,12 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
-import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } from "../utils/image-vision-fallback";
+import {
+	describeAttachedImagesForTextModel,
+	shouldDescribeImagesForTextModel,
+	type PreparedImageDescriptionPublication,
+	type StagedImageDescriptionFiles,
+} from "../utils/image-vision-fallback";
 import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
 import { type CustomMessage, convertToLlm } from "./messages";
 import { IMAGE_ATTACHMENT_DESCRIPTION_TYPE } from "./queued-messages";
@@ -63,6 +68,7 @@ export interface SessionProviderBoundaryHost {
 /** Owns the transformations at the session/provider boundary. */
 export class SessionProviderBoundary {
 	readonly #host: SessionProviderBoundaryHost;
+	#pendingImageSaves?: Map<AgentMessage, StagedImageDescriptionFiles>;
 
 	constructor(host: SessionProviderBoundaryHost) {
 		this.#host = host;
@@ -324,10 +330,13 @@ export class SessionProviderBoundary {
 		normalizedImages: ImageContent[],
 		signal?: AbortSignal,
 		model = this.#host.model(),
+		deferSave = false,
+		discardSignal?: AbortSignal,
 	): Promise<CustomMessage | undefined> {
 		if (!shouldDescribeImagesForTextModel(model, this.#host.settings)) return undefined;
 
 		let blocks: TextContent[];
+		let staged: StagedImageDescriptionFiles | undefined;
 		try {
 			blocks = await describeAttachedImagesForTextModel(
 				normalizedImages,
@@ -336,6 +345,12 @@ export class SessionProviderBoundary {
 					modelRegistry: this.#host.modelRegistry,
 					settings: this.#host.settings,
 					localProtocolOptions: this.#host.localProtocolOptions(),
+					discardSignal,
+					deferSave: deferSave
+						? files => {
+								staged = files;
+							}
+						: undefined,
 					activeModelString: formatModelString(model),
 					telemetryConfig: this.#host.agent.telemetry,
 					sessionId: this.#host.sessionId(),
@@ -349,8 +364,11 @@ export class SessionProviderBoundary {
 			});
 			return undefined;
 		}
-		if (blocks.length === 0) return undefined;
-		return {
+		if (blocks.length === 0 || discardSignal?.aborted) {
+			staged?.discard();
+			return undefined;
+		}
+		const notice: CustomMessage = {
 			role: "custom",
 			customType: IMAGE_ATTACHMENT_DESCRIPTION_TYPE,
 			content: blocks,
@@ -358,6 +376,93 @@ export class SessionProviderBoundary {
 			attribution: "user",
 			timestamp: Date.now(),
 		};
+		if (staged) (this.#pendingImageSaves ??= new Map()).set(notice, staged);
+		return notice;
+	}
+
+	publishImageDescriptionFiles(notice: CustomMessage | undefined): CustomMessage | undefined {
+		if (!notice) return undefined;
+		const staged = this.#pendingImageSaves?.get(notice);
+		if (!staged) return notice;
+		this.#pendingImageSaves!.delete(notice);
+		const content = staged.publish();
+		if (content.length === 0) return undefined;
+		return content.length === notice.content.length ? notice : { ...notice, content };
+	}
+
+	/** Publish attachments that will be recorded without a provider request. */
+	settleImageDescriptionFiles(messages: readonly AgentMessage[]): InputMessageReplacements | undefined {
+		if (!this.#pendingImageSaves?.size) return undefined;
+		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
+		for (const message of messages) {
+			if (message.role !== "custom" || !this.#pendingImageSaves.has(message)) continue;
+			const notice = this.publishImageDescriptionFiles(message);
+			if (notice !== message) (replacements ??= new Map()).set(message, notice ? [notice] : []);
+		}
+		return replacements;
+	}
+
+	prepareImageDescriptionSettlement(messages: readonly AgentMessage[]): PreparedInputSettlement | undefined {
+		const pending = this.#pendingImageSaves;
+		if (!pending?.size) return undefined;
+		const saves: { message: CustomMessage; publication: PreparedImageDescriptionPublication }[] = [];
+		for (const message of messages) {
+			const staged = pending.get(message);
+			if (staged && message.role === "custom") saves.push({ message, publication: staged.preparePublication() });
+		}
+		if (saves.length === 0) return undefined;
+
+		const newlyLinked: Array<() => void> = [];
+		const rollback = () => {
+			for (const unlink of newlyLinked) unlink();
+			newlyLinked.length = 0;
+		};
+		let replacements: Map<AgentMessage, readonly AgentMessage[]> | undefined;
+		const collectEdits = (publish: boolean): InputMessageReplacements | undefined => {
+			let changed = false;
+			for (const { message, publication } of saves) {
+				const content = publish ? publication.publish(newlyLinked) : publication.replacements;
+				if (!content) continue;
+				(replacements ??= new Map()).set(message, content.length > 0 ? [{ ...message, content }] : []);
+				changed = true;
+			}
+			return changed ? replacements : undefined;
+		};
+		return {
+			replacements: collectEdits(false),
+			publish: () => {
+				let canAccept = false;
+				try {
+					const edits = collectEdits(true);
+					canAccept = !edits;
+					return edits;
+				} finally {
+					// A late collision can invalidate earlier links in this attempt.
+					if (!canAccept) rollback();
+				}
+			},
+			finish: result => {
+				if (result === "rollback") {
+					rollback();
+					return;
+				}
+				for (const { message } of saves) this.discardImageDescriptionFiles(message);
+			},
+		};
+	}
+
+	discardImageDescriptionFiles(notice: AgentMessage | undefined): void {
+		if (!notice) return;
+		const staged = this.#pendingImageSaves?.get(notice);
+		if (!staged) return;
+		this.#pendingImageSaves!.delete(notice);
+		staged.discard();
+	}
+
+	discardAllImageDescriptionFiles(): void {
+		if (!this.#pendingImageSaves) return;
+		for (const staged of this.#pendingImageSaves.values()) staged.discard();
+		this.#pendingImageSaves.clear();
 	}
 
 	/** Normalizes every image embedded in an agent message for `model`, by default the serving route. */

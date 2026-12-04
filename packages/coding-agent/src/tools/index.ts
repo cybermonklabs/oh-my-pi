@@ -211,6 +211,12 @@ export interface DeferredDiagnosticsEntry {
 	isStale(): boolean;
 }
 
+/** The exact session alias a provider response was allowed to use before recording its input. */
+export interface AcceptedModelAlias {
+	readonly agent: AgentDefinition;
+	isValid(): boolean;
+}
+
 /** Session context for tool factories */
 export interface ToolSession {
 	/** Current working directory */
@@ -447,6 +453,8 @@ export interface ToolSession {
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */
 	getSessionAgents?: () => readonly AgentDefinition[];
+	/** Only the named alias, and only for the originating tool execution's accepted live input. */
+	authorizeModelAliasForToolCall?: (name: string) => AcceptedModelAlias | undefined;
 	/**
 	 * Session agents baked into the current base prompt surface. The task
 	 * description lists these instead of the live set so tagging a model

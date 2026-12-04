@@ -1088,6 +1088,8 @@ function pgErrorCode(error: unknown): string | undefined {
 	return typeof code === "string" ? code : undefined;
 }
 const utf8Decoder = new TextDecoder("utf-8");
+/** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
+const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 /**
  * Most bytes one `readFrom` piece asks for: PostgreSQL's substr takes integer
  * lengths, and no stored value reaches it (a value is at most 1 GB there).
@@ -4514,7 +4516,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!session) throw enoent(path);
 		return [
 			utf8Decoder.decode(joinSliceBytes(session.head, headParts)),
-			utf8Decoder.decode(joinSliceBytes(session.tail, tailParts)),
+			utf8DecoderKeepingBom.decode(joinSliceBytes(session.tail, tailParts)),
 			rowTitle(session),
 		];
 	}
