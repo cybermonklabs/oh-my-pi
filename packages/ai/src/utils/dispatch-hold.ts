@@ -104,9 +104,9 @@ export async function dispatchWhenOpen<T>(
 }
 
 /**
- * Tell each hold of one request that the request went out ({@link DispatchHold.onDispatch}). Call it right after the
- * wire operation, in the same synchronous step as {@link dispatchWhenOpen}'s `send`, so no request a hold, a guard or
- * an abort stopped is reported. The request is already out: a hold whose callback throws is logged, and the others
+ * Tell each hold of one request that the request goes out ({@link DispatchHold.onDispatch}). Call it in the same
+ * synchronous step as the wire operation in {@link dispatchWhenOpen}'s `send`, after every guard that step reads, so
+ * no request a hold, a guard or an abort stopped is reported. A hold whose callback throws is logged, and the others
  * are still told.
  */
 export function reportDispatch(hold: DispatchHold | readonly DispatchHold[] | undefined): void {

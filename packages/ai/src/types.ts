@@ -543,16 +543,17 @@ export interface DispatchHold {
 	 */
 	isClosed?: () => boolean;
 	/**
-	 * Told that a request this hold held went out. The transport calls it right after the wire operation, in the
-	 * same synchronous step, and so only for a request that passed every hold and probe and was not cancelled by
-	 * then: never for one a hold, a model-call guard or an abort stopped, or one still being built. A caller that
-	 * must know whether the provider can have seen a request, not only that its payload was built (`onPayload`
-	 * runs before the dispatch hold, which a human may hold for minutes), reads it here. It is called once for each
-	 * request put on the wire, so again for each attempt a provider's retry loop sends.
+	 * Told that a request this hold held goes out. The transport calls it in the same synchronous step as the wire
+	 * operation, after every hold, probe and guard that step reads, and so only for a request that passed them all
+	 * and was not cancelled by then: never for one a hold, a model-call guard or an abort stopped, or one still being
+	 * built. A caller that must know whether the provider can have seen a request, not only that its payload was
+	 * built (`onPayload` runs before the dispatch hold, which a human may hold for minutes), reads it here. It is
+	 * called once for each request put on the wire, so again for each attempt a provider's retry loop sends.
 	 *
 	 * Each site that sends a request through {@link beforeDispatch} reports it: the transport fetch for each POST,
-	 * the Responses and Codex websockets for each request frame, Cursor's HTTP/2 stream for each request it opens and
-	 * the GitLab Duo workflow socket for each frame batch. The request is already out when it runs: a throw from it
+	 * as it hands the request to the fetch (a fetch answers asynchronously, so what it runs before it returns is the
+	 * provider's time, after the send), and right after the frame or stream goes out on the Responses and Codex
+	 * websockets, Cursor's HTTP/2 stream and the GitLab Duo workflow socket, whose sends can throw. A throw from it
 	 * is logged and does not fail the request.
 	 */
 	onDispatch?: () => void;

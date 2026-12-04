@@ -79,10 +79,11 @@ it("reports DispatchHold.onDispatch only when a POST reaches the wire, and never
 		secondHold,
 	);
 
-	// A POST that goes out invokes base, then every hold's onDispatch in order without failing the response.
+	// A POST that goes out tells every hold, in order, as it is handed to the fetch: what the fetch runs before it
+	// returns (here the whole answer) is the provider's time, after the send. A throwing hook fails nothing.
 	const response = await wrapped("https://dispatch.invalid/v1/chat/completions", { method: "POST" });
 	expect(response.status).toBe(200);
-	expect(events).toEqual(["send", "first", "second"]);
+	expect(events).toEqual(["first", "second", "send"]);
 
 	// A GET, an aborted POST, and a held POST do not report a dispatch.
 	events.length = 0;
