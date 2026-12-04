@@ -91,7 +91,6 @@ import { type Effort, runInModelCallScope, serviceTierFamily, streamSimple } fro
 import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/remote-store";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
-import { sendsConfigurationUpdates } from "@oh-my-pi/pi-ai/providers/openai-configuration-update";
 import type { OpenAIResponsesPrefixStore } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 import { filterAppendOnlyMessages, isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { onProviderFallback } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
@@ -486,7 +485,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
-import { ModelControls, type ModelControlsHost, takesPerMessageEffort } from "./model-controls";
+import { effortChangeKeepsPrefix, ModelControls, type ModelControlsHost } from "./model-controls";
 import {
 	isPrewalkPlanNudge,
 	PrewalkCoordinator,
@@ -956,14 +955,10 @@ interface PromptCacheShape {
 }
 
 /**
- * `level` as the cached prefix tells thinking levels apart on `model`, read on the model its requests go out as
- * ({@link wireModel}, in the Kimi Code API format `kimiApiFormat` they go out in: a wrapper transport's inner model, as
- * Factory Droid's Responses route for its GPT models): where that model takes the level per message (Anthropic's
- * per-message effort, {@link takesPerMessageEffort}; an OpenAI `configuration_update`, which only the Responses and
- * Codex providers send, {@link sendsConfigurationUpdates}), a change between two levels other than off goes out after
- * the newest content and keeps the request-level effort, so those levels share one key; off changes the request's
- * thinking and keeps its own. Every other API (Azure Responses among them) sends the level as the request's own effort,
- * ahead of every cached message.
+ * `level` as the cached prefix tells thinking levels apart on `model`, in the Kimi Code API format `kimiApiFormat` its
+ * requests go out in: where a change between two levels other than off keeps the prefix
+ * ({@link effortChangeKeepsPrefix}), those levels share one key; off changes the request's thinking and keeps its own.
+ * Elsewhere each level keeps its own key: the request sends it as its own effort, ahead of every cached message.
  */
 function promptCacheThinkingKey(
 	model: Model | undefined,
@@ -971,8 +966,7 @@ function promptCacheThinkingKey(
 	kimiApiFormat: SimpleStreamOptions["kimiApiFormat"],
 ): string {
 	if (level === undefined || level === "off" || model === undefined) return level ?? "";
-	const wire = wireModel(model, { kimiApiFormat });
-	return sendsConfigurationUpdates(wire) || takesPerMessageEffort(wire) ? "effort" : level;
+	return effortChangeKeepsPrefix(model, kimiApiFormat) ? "effort" : level;
 }
 
 /** The Kimi Code API formats a request can name ({@link wireModel}); without one it goes out in its catalog's. */
@@ -4136,6 +4130,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#dateCwdReminder?.retainTurns(
 					convertMessagesForContextView(this.agent.state.messages).map(({ message }) => message),
 				);
+				// No cached conversation carries the level `auto` resolved any more.
+				this.#models.releaseAutoThinkingLevel();
 			},
 			recordAnchoredHistoryRewrite: tokensRemoved => this.#stats.recordAnchoredHistoryRewrite(tokensRemoved),
 			getContextBreakdown: options => this.getContextBreakdown(options),

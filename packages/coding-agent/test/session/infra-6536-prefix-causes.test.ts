@@ -23,6 +23,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
@@ -1334,4 +1335,116 @@ it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
 	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
 	expect(requests).toHaveLength(2);
 	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
+/**
+ * Runs a session at thinking level `auto` on the gateway's `modelId`, beside claude-sonnet-4-5, which thinks on a token
+ * budget, through one prompt for each of `levels`, with `settings` and `betweenPrompts` run after each prompt but the
+ * last; the judge, the gateway's `judgeId`, answers each classification with the next of `levels`. Returns the
+ * session's requests on `modelId` and the level `auto` resolved after each prompt.
+ */
+async function autoThinkingRequests(
+	modelId: string,
+	judgeId: string,
+	levels: string[],
+	{
+		settings,
+		betweenPrompts,
+	}: { settings?: Record<string, unknown>; betweenPrompts?: (session: AgentSession) => Promise<void> } = {},
+): Promise<{ requests: MessagesRequest[]; resolved: (string | undefined)[] }> {
+	using dir = TempDir.createSync("@pi-prefix-causes-auto-thinking-");
+	await Bun.write(
+		dir.join("models.yml"),
+		`${gatewayModelsYml()}      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`,
+	);
+	const answers = [...levels];
+	const { requests, restore } = mockGatewayFetch(turn => {
+		const sent = requests[turn - 1];
+		if (sent && "model" in sent && sent.model === judgeId) {
+			return streamedAnswer(
+				turn,
+				{ type: "text", text: "" },
+				[{ type: "text_delta", text: answers.shift() }],
+				"end_turn",
+			);
+		}
+		return answer(turn, { cacheWriteTokens: 100 });
+	});
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", modelId);
+		if (!model) throw new Error(`Expected the gateway's ${modelId}`);
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({
+				"providers.cacheRetention": "long",
+				modelRoles: { judge: `anthropic/${judgeId}` },
+				...settings,
+			}),
+			model,
+			thinkingLevel: AUTO_THINKING,
+			toolNames: ["read"],
+			contextFiles: [],
+			skills: [],
+		});
+		const resolved: (string | undefined)[] = [];
+		try {
+			for (const [index] of levels.entries()) {
+				if (index > 0) await betweenPrompts?.(session);
+				await session.prompt(`Task ${index + 1}`);
+				resolved.push(session.autoResolvedThinkingLevel());
+			}
+		} finally {
+			await session.dispose();
+		}
+		return { requests: requests.filter(request => "model" in request && request.model === modelId), resolved };
+	} finally {
+		restore();
+		authStorage.close();
+	}
+}
+
+// At thinking level `auto` the judge classifies the first prompt `low` and the second `high`. claude-sonnet-4-5 takes no
+// per-message effort: its level goes out as the request's thinking budget, ahead of every cached message, so the second
+// request must keep the first's thinking settings.
+it("O9: the automatic thinking level keeps its effort on a model with no per-message effort control", async () => {
+	const { requests, resolved } = await autoThinkingRequests("claude-sonnet-4-5", "claude-opus-5-5", ["low", "high"]);
+
+	// Precondition: the judge's level reached the first request.
+	expect(resolved[0]).toBe(ThinkingLevel.Low);
+	expect(requests).toHaveLength(2);
+	expectEachContinuesWithSettings(requests);
+}, 60_000);
+
+// A compaction rewrites the cached conversation, so the prompt after it on claude-sonnet-4-5 takes the judge's level.
+it("O9: the prompt after a compaction takes its own automatic thinking level", async () => {
+	const { requests, resolved } = await autoThinkingRequests("claude-sonnet-4-5", "claude-opus-5-5", ["low", "high"], {
+		settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
+		betweenPrompts: async session => {
+			await session.compact();
+		},
+	});
+
+	expect(resolved).toEqual([ThinkingLevel.Low, ThinkingLevel.High]);
+	// The compaction's own requests come between the two prompts' requests.
+	const [first] = requests;
+	const compacted = requests.at(-1);
+	expect(textOf(compacted?.messages.at(-1))).toContain("Task 2");
+	expect(compacted?.thinking).not.toEqual(first?.thinking);
+}, 60_000);
+
+// claude-opus-5-5 takes per-message effort: the second prompt's level goes out after the newest content, and the request
+// keeps the first's effort, so `auto` follows each prompt there.
+it("O9: the automatic thinking level follows each prompt on a model with a per-message effort control", async () => {
+	const { requests, resolved } = await autoThinkingRequests("claude-opus-5-5", "claude-sonnet-4-5", ["low", "high"]);
+
+	expect(resolved).toEqual([ThinkingLevel.Low, ThinkingLevel.High]);
+	expect(requests).toHaveLength(2);
+	expectEachContinuesWithSettings(requests);
+	const highControl = { role: "system", content: [], output_config: { effort: "high" } };
+	expect(requests[1]?.messages.filter(message => message.role === "system")).toEqual([highControl]);
 }, 60_000);
