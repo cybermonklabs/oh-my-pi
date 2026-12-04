@@ -1596,13 +1596,19 @@ describe("compaction-queued input a branch drops", () => {
 			oldText: EDITOR_PROMPT,
 		},
 		{ title: "sends the newer draft with its image before returning a branch-dropped skill", oldText: skillInput },
+		{
+			title: "sends the newer draft with two pasted images before returning a branch-dropped prompt",
+			oldText: EDITOR_PROMPT,
+			imageNames: ["first shot.png", "second shot.png"],
+		},
 	])(
 		"$title",
-		async ({ oldText }) =>
-			withBranch(async ({ mode, session, mock, hold, install, pending, releases }) => {
+		async ({ oldText, imageNames = ["newer.png"] }) =>
+			withBranch(async ({ mode, session, terminal, mock, hold, install, pending, releases }) => {
 				const { editor } = mode;
-				const imagePath = path.join(tempDir.path(), "newer.png");
-				await Bun.write(imagePath, Buffer.from(PIXEL_PNG, "base64"));
+				const imagePaths = imageNames.map(name => path.join(tempDir.path(), name).replaceAll("\\", "/"));
+				const png = Buffer.from(PIXEL_PNG, "base64");
+				await Promise.all(imagePaths.map(file => Bun.write(file, png)));
 				await hold();
 				const claimed = watchClaim();
 				editor.setDraft(oldText);
@@ -1614,22 +1620,21 @@ describe("compaction-queued input a branch drops", () => {
 				const release = Promise.withResolvers<void>();
 				releases.push(() => release.resolve());
 				const loadImage = imageLoading.loadImageInput;
-				vi.spyOn(imageLoading, "loadImageInput").mockImplementationOnce(async options => {
-					loading.resolve();
-					await wait(release.promise, "the pasted image load to resume");
+				vi.spyOn(imageLoading, "loadImageInput").mockImplementation(async options => {
+					if (options.path === imagePaths.at(-1)) {
+						loading.resolve();
+						await wait(release.promise, "the last pasted image load to resume");
+					}
 					return loadImage(options);
 				});
-				const submitted = Promise.withResolvers<void>();
-				const submit = editor.onSubmit;
-				editor.onSubmit = text => {
-					submit?.(text);
-					submitted.resolve();
-				};
 				editor.setDraft(`${DRAFT_TEXT} `);
-				editor.handleInput(`\x1b[200~${imagePath}\x1b[201~`);
-				await wait(loading.promise, "the real editor paste to start loading its image");
-				editor.handleInput("\r");
+				const pasted = imagePaths.map(file => `"${file}"`).join("\n");
+				terminal.sendInput(`\x1b[200~${pasted}\x1b[201~`);
+				await wait(loading.promise, "the real editor paste to start loading its last image");
+				expect(editor.pendingImages).toHaveLength(imagePaths.length - 1);
+				terminal.sendInput("\r");
 				expect(editor.pasteInFlight).toBe(true);
+				const drained = editor.whenPasteInputDrained();
 				const draft = editor.getExpandedText();
 
 				await install();
@@ -1639,7 +1644,7 @@ describe("compaction-queued input a branch drops", () => {
 				expect(mock.calls).toEqual([]);
 
 				release.resolve();
-				await wait(submitted.promise, "the queued Enter to submit the newer draft");
+				await wait(drained, "the paste to finish and replay Enter");
 				const sent = mode.waitForSubmissionDispatches();
 				pending.push(sent);
 				await wait(sent, "the newer submission's dispatch to settle");
@@ -1648,12 +1653,10 @@ describe("compaction-queued input a branch drops", () => {
 				expect(mock.calls).toHaveLength(1);
 				const messages = mock.calls[0]?.context.messages;
 				const content = messages?.findLast(message => message.role === "user")?.content;
-				expect(content).toEqual(
-					expect.arrayContaining([
-						expect.objectContaining({ type: "text", text: expect.stringContaining(DRAFT_TEXT) }),
-						expect.objectContaining({ type: "image", data: expect.stringMatching(/.+/) }),
-					]),
-				);
+				expect(content).toEqual([
+					expect.objectContaining({ type: "text", text: expect.stringContaining(DRAFT_TEXT) }),
+					...imagePaths.map(() => expect.objectContaining({ type: "image", data: expect.stringMatching(/.+/) })),
+				]);
 				expect(JSON.stringify(messages)).not.toContain(oldText);
 				expect(beforeLoad).toBe(draft);
 				expect(editor.getExpandedText()).toBe(oldText);
