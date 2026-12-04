@@ -56,7 +56,7 @@ describe("RPC goal command", () => {
 
 	async function start(options: {
 		continuation: boolean;
-		script?: "complete" | "idle" | "slow";
+		script?: "complete" | "idle" | "slow" | "slow-idle";
 		plan?: boolean;
 		persist?: boolean;
 		restrict?: boolean;
@@ -245,6 +245,21 @@ describe("RPC goal command", () => {
 		expect(agentStarts).toBe(1);
 		expect(state.goal?.goal.status).toBe("paused");
 		expect(state).toMatchObject({ isStreaming: false, isSettled: true });
+	}, 30_000);
+
+	test("a session change that fails mid-continuation keeps the running turn counted as a continuation", async () => {
+		const rpc = await start({ continuation: true, script: "slow-idle" });
+		using started = nextEvent(rpc, event => event.type === "agent_start");
+		await rpc.goal("create", { objective: "long task" });
+		await withTimeout(started.promise, 10_000, "Continuation turn never started");
+		// The change fails before anything is torn down (vibe mode refuses a new session), so the turn runs on.
+		await rpc.promptAndWait("/goaltest-vibe");
+		expect(await rejectionOf(rpc.newSession())).toMatchObject({
+			message: expect.stringContaining("vibe mode is active"),
+		});
+		await untilSettled(rpc, "Released continuation turn", () => rpc.promptAndWait("/goaltest-release"));
+		// That turn made no progress, so the loop stops after it, as it does without the failed change.
+		expect(await continuationCount(rpc)).toBe(1);
 	}, 30_000);
 
 	test("a new session leaves the previous session's goal, goal tool and continuation behind", async () => {
