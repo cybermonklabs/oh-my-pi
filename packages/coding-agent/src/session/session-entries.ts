@@ -402,6 +402,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
+	/** True when this custom message actually initiated a model turn (distinguishes it from a `triggerTurn: false` note). */
+	startedTurn?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */

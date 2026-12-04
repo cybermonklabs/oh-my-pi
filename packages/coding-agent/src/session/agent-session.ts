@@ -2695,6 +2695,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// waits for. Hand the custody over before the prompt rather than holding it across the
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
 			custody.handOff();
+			for (const record of records) {
+				if (record.role === "custom") record.startedTurn = true;
+			}
 			const run = this.agent.prompt(records);
 			dispatched();
 			await run;
@@ -3622,6 +3625,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#ircWakeTurnObserver && !this.#openTurnObservation
 							? this.#startTurnObservation(messages)
 							: undefined;
+					for (const item of messages) {
+						if (item.role === "custom") item.startedTurn = true;
+					}
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -5816,6 +5822,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// provider preparation / hook time from the prompt→yield anchor.
 					message.timestamp,
 					message.role === "custom" ? message.tag : undefined,
+					message.role === "custom" ? message.startedTurn : undefined,
 				);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -13358,6 +13365,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return false;
 			}
+			message.startedTurn = true;
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
 			dispatched();
 			// No dispatch-live wake here: an agent-initiated turn has no

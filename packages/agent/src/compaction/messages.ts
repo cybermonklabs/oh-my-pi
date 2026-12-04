@@ -27,6 +27,8 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Caller correlation id for the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
+	/** True when this custom message actually initiated a model turn (a durable mark, persisted with its entry). */
+	startedTurn?: boolean;
 	timestamp: number;
 }
 

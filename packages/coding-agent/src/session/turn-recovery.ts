@@ -195,14 +195,20 @@ function isTextOnlyTurn(message: AssistantMessage): boolean {
  * End of the conversation in `messages`, before trailing context-only custom
  * messages: eval runtime snapshots (appended at startup and on display-context
  * rebuilds) and deliveries folded in without a turn — e.g. an `async-result`
- * landing while a user interrupt suppresses auto-resume. They trail a failed
- * turn without ending it. A user-authored custom prompt is conversation.
+ * landing while a user interrupt suppresses auto-resume, or a `triggerTurn: false`
+ * note. They trail a failed turn without ending it. A user-authored custom prompt
+ * and a custom message that started a turn (`startedTurn`) are conversation.
  */
 function conversationEnd(messages: readonly AgentMessage[]): number {
 	let end = messages.length;
 	while (end > 0) {
 		const message = messages[end - 1];
-		if (!isExcludedFromContext(message) && (message.role !== "custom" || isUserAuthoredMessage(message))) break;
+		if (
+			!isExcludedFromContext(message) &&
+			(message.role !== "custom" || isUserAuthoredMessage(message) || message.startedTurn === true)
+		) {
+			break;
+		}
 		end--;
 	}
 	return end;
@@ -271,14 +277,18 @@ function isCutOffAssistant(message: AgentMessage): boolean {
 
 /**
  * The last prompt in `messages[0, end)` that no replayed assistant turn has
- * answered yet: a user prompt, or the operator's `.`/`c` continue directive.
+ * answered yet: a user prompt, a custom message that started a turn, or the operator's `.`/`c` directive.
  */
 function unansweredPrompt(messages: readonly AgentMessage[], end: number): AgentMessage | undefined {
 	for (let index = end - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role === "assistant") {
 			if (!isCutOffAssistant(message)) return undefined;
-		} else if (isUserQueuedMessage(message) || (message.role === "developer" && message.userInitiated === true)) {
+		} else if (
+			isUserQueuedMessage(message) ||
+			(message.role === "custom" && message.startedTurn === true) ||
+			(message.role === "developer" && message.userInitiated === true)
+		) {
 			return message;
 		}
 	}
@@ -4905,7 +4915,7 @@ export class TurnRecovery {
 				}
 				this.#host.agent.replaceMessages([...messages.slice(0, tail), ...messages.slice(end)]);
 			} else {
-				const stripped = this.#removeCutOffLeftOutTurns(messages, tail - 1);
+				const stripped = this.#removeRestoredCutOffTail(messages);
 				if (stripped) this.#host.agent.replaceMessages(stripped);
 			}
 		}
@@ -4977,31 +4987,21 @@ export class TurnRecovery {
 		return changed ? next : undefined;
 	}
 
-	/** Removes cut-off assistant turns carried on `messages[carrierIndex]` on a restored resume, recording each. */
-	#removeCutOffLeftOutTurns(messages: readonly AgentMessage[], carrierIndex: number): AgentMessage[] | undefined {
-		if (carrierIndex < 0 || carrierIndex >= messages.length) return undefined;
-		const carrier = messages[carrierIndex];
-		const carried = getLeftOutTurns(carrier);
-		if (!carried?.length) return undefined;
-		const remaining = carried.filter(turn => {
-			if (turn.role === "assistant" && isCutOffAssistant(turn)) {
-				this.#appendRetryReplacedEntry(turn);
-				return false;
-			}
-			return true;
-		});
-		if (remaining.length === carried.length) return undefined;
-		const next = [...messages];
-		if (remaining.length === 0) {
-			const bare: AgentMessage & ReplyLeftOutCarrier = { ...withoutLeftOutTurns(carrier) };
-			delete bare[kReplyLeftOut];
-			next[carrierIndex] = bare;
-		} else {
-			const updated: AgentMessage & LeftOutTurnsCarrier = { ...withoutLeftOutTurns(carrier) };
-			setLeftOutTurns(updated, remaining);
-			next[carrierIndex] = updated;
+	/** Remove only the cut-off tail in transcript order, regardless of which messages carry those replies. */
+	#removeRestoredCutOffTail(messages: AgentMessage[]): AgentMessage[] | undefined {
+		const transcript = this.#host.sessionManager.buildTranscriptSinceCompaction();
+		const end = conversationEnd(transcript);
+		let tail = end;
+		while (tail > 0 && isCutOffAssistant(transcript[tail - 1])) tail--;
+
+		let current = messages;
+		for (let i = tail; i < end; i++) {
+			const turn = transcript[i];
+			if (turn.role !== "assistant") continue;
+			this.#appendRetryReplacedEntry(turn);
+			current = this.#removeSelectedLeftOutTurn(current, turn) ?? current;
 		}
-		return next;
+		return current === messages ? undefined : current;
 	}
 	/**
 	 * Strip the failed tool batch (and any aborted boundary) for a tool replay:
