@@ -197,3 +197,12 @@ cybermonklabs/legion:
 - Pointer under Sol's verdict 2fb0c639: dispatch://LINUX-2309/comment/8b88fe2e-5ad7-4b08-bfaf-231518dc8850.
 - dispatch result for c-member-tests is refused (RESULT_COMMIT_UNKNOWN: the issue's repository is cybermonklabs/legion); the comment is the record.
 ### Running Jobs: none.
+
+## Round 8 (reviews dca1ddf8 Sol, eed5919b Kimi of 87d725fd; Main 07:20Z), started 07:35Z by Member2309r7
+- Work dir: $TMPDIR/tmp.2Ek8acaNT9 (full clone omp/, jobrunner/, worktrees wt-<slice> on r10-<slice> at 87d725fd). Brief: notes/round8-brief.md.
+- Slices (Claude Opus 5.5 subagents; rows then fixes; branches legion/LINUX-2309-v8-<slice>, controls legion/LINUX-2309-v8-ctl-ba438879-<slice>):
+  stops (Sol 1 none-answer over the effort cap, Sol 2 steer stranded over an unpaired tool tail), recovery (Kimi 2 record sites, Kimi 3 held routes),
+  cooldowns (Kimi 1 cyber_policy hold later deadline, Kimi 6 worker mirror later deadline), advisor (Kimi 4 fit/rebuild, Kimi 5 stopped batch kept).
+- Then: merge on r10-int (from 87d725fd), CHANGELOG, squash (squash.sh with SQUASH_REPO/SQUASH_WT), push with lease over 87d725fd, run 24 row
+  files + make-list list + controls (ba438879 and 87d725fd at least), post reply under d477170e.
+- legion/LINUX-2309-v6 stays at 87d725fd until the squash.
