@@ -107,6 +107,22 @@ describe("AgentSession advisor context maintenance", () => {
 		return { advisor, advisorMock, modelRegistry, settings };
 	}
 
+	/**
+	 * Rebuilds the advisor on `model` as its requested model, the model its `advisor` role names in `available`:
+	 * each batch's route hook serves that model, and its maintenance fits the history to it. Writing the advisor
+	 * agent's model directly (`Agent.setModel`) installs a route no batch is served on.
+	 */
+	function requestAdvisorModel(harness: MaintenanceHarness, model: Model, available: Model[]): Agent {
+		vi.spyOn(harness.modelRegistry, "getAvailable").mockReturnValue(available);
+		harness.settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		session.setAdvisorEnabled(false);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to be active");
+		expect(`${advisor.state.model.provider}/${advisor.state.model.id}`).toBe(`${model.provider}/${model.id}`);
+		return advisor;
+	}
+
 	function usageAnchor(advisorMock: MockModel, timestamp: number, cost = 0): AssistantMessage {
 		return {
 			role: "assistant",
@@ -260,8 +276,9 @@ describe("AgentSession advisor context maintenance", () => {
 			provider: "anthropic",
 			contextWindow: CONTEXT_WINDOW + 1,
 		});
-		const { advisor, advisorMock, modelRegistry } = createHarness(`${promotion.provider}/${promotion.id}`, true);
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
+		const harness = createHarness(`${promotion.provider}/${promotion.id}`, true);
+		const { advisorMock, modelRegistry } = harness;
+		const advisor = requestAdvisorModel(harness, advisorMock, [advisorMock, promotion]);
 		const credentialStarted = Promise.withResolvers<void>();
 		const releaseCredential = Promise.withResolvers<void>();
 		const credentialReturned = Promise.withResolvers<void>();
@@ -321,11 +338,9 @@ describe("AgentSession advisor context maintenance", () => {
 			}),
 			toolSchemasInContext: false,
 		};
-		const { advisor, advisorMock, modelRegistry, settings } = createHarness(
-			`${promotion.provider}/${promotion.id}`,
-			true,
-		);
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
+		const harness = createHarness(`${promotion.provider}/${promotion.id}`, true);
+		const { advisorMock, modelRegistry, settings } = harness;
+		const advisor = requestAdvisorModel(harness, advisorMock, [advisorMock, promotion]);
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		const seed: AgentMessage = { role: "user", content: "stored advisor message", timestamp: 1 };
 		advisor.state.messages.push(seed);
@@ -578,7 +593,8 @@ describe("AgentSession advisor context maintenance", () => {
 		"uses a portable summary when an %s Anthropic-API advisor targets native OpenAI compaction",
 		async provider => {
 			registerMockApi();
-			const { advisor, advisorMock, modelRegistry, settings } = createHarness();
+			const harness = createHarness();
+			const { advisorMock, modelRegistry, settings } = harness;
 			const summarizer = createMockModel({
 				id: "foreign-native-summarizer",
 				provider: "openai",
@@ -591,9 +607,8 @@ describe("AgentSession advisor context maintenance", () => {
 				contextWindow: CONTEXT_WINDOW,
 				compactionModel: `${summarizer.provider}/${summarizer.id}`,
 			};
-			advisor.setModel(active);
+			const advisor = requestAdvisorModel(harness, active, [active, summarizer]);
 			cfgCompactionKeepRecentTokens.set(settings, 1);
-			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([active, summarizer]);
 			vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 			advisor.state.messages.push(
 				{ role: "user", content: "archived readable decision", timestamp: Date.now() - 3_000 },
