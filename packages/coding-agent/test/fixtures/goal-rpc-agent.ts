@@ -17,6 +17,7 @@ import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 // the next (continuation) turn completes the goal with the goal tool.
 // GOAL_RPC_SCRIPT="idle": every turn replies with text only (no progress).
 // GOAL_RPC_SCRIPT="slow": the first model call stalls until the host aborts it or runs /goaltest-release.
+// GOAL_RPC_SCRIPT="slow-idle": as "slow", but the released call replies with text only (no progress).
 // GOAL_RPC_PLAN="1": the session starts in plan mode.
 // GOAL_RPC_RESTRICT="1": a `--no-tools --tools read` session (restricted to `read`).
 const cwd = process.cwd();
@@ -46,9 +47,23 @@ const { session } = await createAgentSession({
 	enableLsp: false,
 	...(Bun.env.GOAL_RPC_RESTRICT === "1" ? { restrictToolNames: true, toolNames: ["read"] } : {}),
 	// Extension commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here),
-	// or end the "slow" script's stalled turn (/goaltest-release).
+	// end the "slow" script's stalled turn (/goaltest-release), enter vibe mode, in which a new session is refused
+	// before anything is torn down (/goaltest-vibe), or start a turn nobody prompted (/goaltest-wake).
 	extensions: [
 		pi => {
+			pi.registerCommand("goaltest-vibe", {
+				description: "enter vibe mode",
+				handler: async () => {
+					session.setVibeModeState({ enabled: true });
+				},
+			});
+			pi.registerCommand("goaltest-wake", {
+				description: "start a turn nobody prompted, as a delivery or job wake does",
+				handler: async () => {
+					const wake = { customType: "goaltest-wake", content: "Wake up.", display: false };
+					pi.sendMessage(wake, { triggerTurn: true });
+				},
+			});
 			pi.registerCommand("goaltest-new-session", {
 				description: "start a new session from an extension; any argument text is then sent as a prompt",
 				handler: async (args, ctx) => {
@@ -87,7 +102,7 @@ const turns: MockResponse[] =
 				{ content: ["Goal complete."] },
 			]
 		: [];
-let slowTurnPending = Bun.env.GOAL_RPC_SCRIPT === "slow";
+let slowTurnPending = Bun.env.GOAL_RPC_SCRIPT === "slow" || Bun.env.GOAL_RPC_SCRIPT === "slow-idle";
 const mock = createMockModel({
 	handler: async (_context, options) => {
 		if (!slowTurnPending) return turns.shift() ?? { content: ["Nothing left to do."] };
@@ -100,7 +115,10 @@ const mock = createMockModel({
 		await stalled.promise;
 		// An aborted stall ends through the mock's delay path, which reports a delay under an aborted signal as an aborted request.
 		return {
-			content: [{ type: "toolCall", id: "s1", name: "goal", arguments: { op: "get" } }],
+			content:
+				Bun.env.GOAL_RPC_SCRIPT === "slow-idle"
+					? ["Still working."]
+					: [{ type: "toolCall", id: "s1", name: "goal", arguments: { op: "get" } }],
 			...(signal?.aborted ? { delayMs: 1 } : {}),
 		};
 	},

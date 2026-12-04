@@ -56,7 +56,7 @@ describe("RPC goal command", () => {
 
 	async function start(options: {
 		continuation: boolean;
-		script?: "complete" | "idle" | "slow";
+		script?: "complete" | "idle" | "slow" | "slow-idle";
 		plan?: boolean;
 		persist?: boolean;
 		restrict?: boolean;
@@ -245,6 +245,64 @@ describe("RPC goal command", () => {
 		expect(agentStarts).toBe(1);
 		expect(state.goal?.goal.status).toBe("paused");
 		expect(state).toMatchObject({ isStreaming: false, isSettled: true });
+	}, 30_000);
+
+	test.each([
+		{
+			label: "an RPC new_session",
+			refuse: async (rpc: RpcClient) => {
+				expect(await rejectionOf(rpc.newSession())).toMatchObject({
+					message: expect.stringContaining("vibe mode is active"),
+				});
+			},
+		},
+		{
+			// The command's error goes to the extension error channel, not to the prompt.
+			label: "an extension's new session",
+			refuse: async (rpc: RpcClient) => {
+				await rpc.promptAndWait("/goaltest-new-session");
+			},
+		},
+	])(
+		"$label refused mid-continuation keeps the running turn counted as a continuation",
+		async ({ refuse }) => {
+			const rpc = await start({ continuation: true, script: "slow-idle" });
+			using started = nextEvent(rpc, event => event.type === "agent_start");
+			await rpc.goal("create", { objective: "long task" });
+			await withTimeout(started.promise, 10_000, "Continuation turn never started");
+			const sessionBefore = (await rpc.getState()).sessionId;
+			// Vibe mode refuses a new session before anything is torn down, so the turn runs on.
+			await rpc.promptAndWait("/goaltest-vibe");
+			await refuse(rpc);
+			expect((await rpc.getState()).sessionId).toBe(sessionBefore);
+			await untilSettled(rpc, "Released continuation turn", () => rpc.promptAndWait("/goaltest-release"));
+			// That turn made no progress, so the loop stops after it, as it does without the failed change.
+			expect(await continuationCount(rpc)).toBe(1);
+		},
+		30_000,
+	);
+
+	test("a switch_session that stops a continuation turn and then fails to load stops counting that turn", async () => {
+		const rpc = await start({ continuation: true, script: "slow-idle", persist: true });
+		using started = nextEvent(rpc, event => event.type === "agent_start");
+		await rpc.goal("create", { objective: "long task" });
+		await withTimeout(started.promise, 10_000, "Continuation turn never started");
+		const sessionBefore = (await rpc.getState()).sessionId;
+		// The switch aborts the running turn, and then its load throws: the file has no session header.
+		const broken = path.join(directory!, "not-a-session.jsonl");
+		await Bun.write(broken, "not a session\n");
+		await untilSettled(rpc, "Failed switch", async () => {
+			expect(await rejectionOf(rpc.switchSession({ sessionPath: broken }))).toMatchObject({
+				message: expect.stringContaining("the session header is missing or malformed"),
+			});
+		});
+		expect((await rpc.getState()).sessionId).toBe(sessionBefore);
+		// The stopped turn's agent_end never comes. The goal resumes with a continuation turn that makes no progress,
+		// so the loop stops after it.
+		const continuations = await continuationCount(rpc);
+		// A turn nobody prompted re-arms the loop only if the stopped turn no longer counts as a pending continuation.
+		await untilSettled(rpc, "Unprompted turn", () => rpc.promptAndWait("/goaltest-wake"));
+		expect(await continuationCount(rpc)).toBe(continuations + 1);
 	}, 30_000);
 
 	test("a new session leaves the previous session's goal, goal tool and continuation behind", async () => {

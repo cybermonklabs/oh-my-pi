@@ -2064,9 +2064,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					result = await change();
 					return result;
 				} finally {
-					// Reattaches only if the session actually changed, then re-checks settlement.
-					// A change that throws may already have detached the run: count it as detached.
-					await goalController.endSessionChange({ detachedRun: detachesRun && result?.cancelled !== true });
+					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
+					// detached the run only if it stopped it: a refusal throws while the turn still streams.
+					await goalController.endSessionChange({
+						detachedRun: detachesRun && (result ? !result.cancelled : !session.isStreaming),
+					});
 					if (result && !result.cancelled) {
 						// As for the host's new/switch commands: a detached run never yields, so
 						// close the prompts it was answering. Branch and navigation leave a live
@@ -2502,9 +2504,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					if (err instanceof SessionBusyError) return error(id, command.type, err.message, "session_busy");
 					throw err;
 				} finally {
-					// Branch and fork switch files in-process without detaching a run (fork requires idle).
+					// Branch and fork switch files in-process without detaching a run (fork requires idle). A change that
+					// throws detached the run only if it stopped it: a refusal (vibe mode, for example) throws while the
+					// turn still streams, and that turn's agent_end still comes; a switch whose load fails aborted it first.
+					const detaches = command.type !== "branch" && command.type !== "fork";
 					await goalController.endSessionChange({
-						detachedRun: command.type !== "branch" && command.type !== "fork" && result?.data.cancelled !== true,
+						detachedRun: detaches && (result ? !result.data.cancelled : !session.isStreaming),
 					});
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
