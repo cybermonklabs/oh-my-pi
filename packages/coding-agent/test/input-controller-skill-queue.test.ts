@@ -544,17 +544,11 @@ describe("InputController optimistic skill row (#8895)", () => {
 				editor.setDraft(draft, [image]);
 				editor.submit();
 
-				const claimed = await wait(setup.promise, "the editor skill to reach the final claim");
+				expect(await wait(setup.promise, "the editor skill to reach the final claim")).toBe(false);
 				expect(painted).toHaveBeenCalledTimes(1);
-				if (claimed) {
-					// Without a branch fence, let the old-transcript claim finish before the branch moves.
-					expect(await wait(dispatch, "the already-claimed skill to finish")).toBeUndefined();
-					await wait(session.waitForIdle(), "the old-transcript model requests to settle");
-				} else {
-					expect(mock.calls).toEqual([]);
-					expect(mode.optimisticSkillMessagePending).toBe(true);
-					expect(mode.chatContainer.render(120).join("\n")).toContain("test-skill");
-				}
+				expect(mock.calls).toEqual([]);
+				expect(mode.optimisticSkillMessagePending).toBe(true);
+				expect(mode.chatContainer.render(120).join("\n")).toContain("test-skill");
 				expect(manager.getSessionId()).toBe(oldId);
 				releaseDrain.resolve();
 				expect(await wait(branched, "the branch to install")).toMatchObject({ cancelled: false });
@@ -564,28 +558,14 @@ describe("InputController optimistic skill row (#8895)", () => {
 				expect(literalPrompt).not.toHaveBeenCalled();
 				expect(mode.optimisticSkillMessagePending).toBe(false);
 
-				if (claimed) {
-					const inputs = mock.calls.map(call =>
-						call.context.messages.findLast(message => message.role === "user"),
-					);
-					const texts = inputs.map(message =>
-						typeof message?.content === "string"
-							? message.content
-							: message?.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join(""),
-					);
-					expect(texts).toEqual([expect.stringContaining("Do the thing."), ...(followUp ? [followUpText] : [])]);
-					expect(texts[0]).toContain("arg1 arg2");
-					expect(inputs[0]?.content).toContainEqual(
-						expect.objectContaining({ type: "image", data: expect.any(String) }),
-					);
-					expect(handback).not.toHaveBeenCalled();
-				} else {
-					expect(mock.calls).toEqual([]);
-					expect(mode.chatContainer.render(120).join("\n")).not.toContain("test-skill");
-					expect(editor.getExpandedText()).toBe(draft);
-					expect(editor.pendingImages).toEqual([image]);
-					expect(session.getQueuedMessages().followUp).toEqual([]);
-					if (followUp) expect(handback).toHaveBeenCalledTimes(1);
+				expect(mock.calls).toEqual([]);
+				expect(mode.chatContainer.render(120).join("\n")).not.toContain("test-skill");
+				expect(editor.getExpandedText()).toBe(draft);
+				expect(editor.pendingImages).toEqual([image]);
+				expect(session.getQueuedMessages().followUp).toEqual([]);
+				if (followUp) {
+					expect(handback).toHaveBeenCalledTimes(1);
+					expect(handback.mock.calls[0]?.[0].followUps).toEqual([followUpText]);
 				}
 			} finally {
 				releaseDrain.resolve();
@@ -914,24 +894,16 @@ describe("compaction skill re-invocation", () => {
 			releaseImage.resolve();
 			await wait(flushed, "the compaction flush to roll back");
 
-			const delivered = await wait(queuedAtFailure.promise, "the later skill's load attempt");
+			// The branch dropped the first skill, so nothing was queued when the later skill failed to load.
+			expect(await wait(queuedAtFailure.promise, "the later skill's load attempt")).toEqual([]);
 			expect(showError).toHaveBeenCalledTimes(1);
 			expect(showError).toHaveBeenCalledWith(expect.stringContaining(`${failedName}.md`));
 			expect(mock.calls).toEqual([]);
 			expect(session.getQueuedMessages().followUp).toEqual([]);
-			if (delivered.length > 0) {
-				// Without the fence the first skill was only queued. Rollback puts it back in the batch.
-				expect(delivered).toEqual([text]);
-				expect(restore).not.toHaveBeenCalled();
-				expect(mode.editor.getExpandedText()).toBe("");
-				expect(mode.editor.pendingImages).toEqual([]);
-				expect(mode.compactionQueuedMessages).toEqual([first, later]);
-			} else {
-				expect(restore).toHaveBeenCalledTimes(1);
-				expect(mode.editor.getExpandedText()).toBe(text);
-				expect(mode.editor.pendingImages).toEqual([image]);
-				expect(mode.compactionQueuedMessages).toEqual([later]);
-			}
+			expect(restore).toHaveBeenCalledTimes(1);
+			expect(mode.editor.getExpandedText()).toBe(text);
+			expect(mode.editor.pendingImages).toEqual([image]);
+			expect(mode.compactionQueuedMessages).toEqual([later]);
 		} finally {
 			releaseImage.resolve();
 			try {
@@ -1099,10 +1071,10 @@ describe("compaction skill re-invocation", () => {
 					expect(restore).not.toHaveBeenCalled();
 				} else {
 					expect(mock.calls).toEqual([]);
-					const queuedWithoutFence = enqueue.mock.calls.some(([message]) => message.role === "custom");
-					if (queuedWithoutFence || afterRollback === "draft") {
-						// An enqueue rolled back, or a handback refused by the editor, belongs back in the batch.
-						if (queuedWithoutFence) expect(restore).not.toHaveBeenCalled();
+					// The branch drops the late skill before it reaches the follow-up queue.
+					expect(enqueue.mock.calls.some(([message]) => message.role === "custom")).toBe(false);
+					if (afterRollback === "draft") {
+						// The editor holds a newer draft and refuses the handback, so the skill goes back in the batch.
 						expect(mode.editor.getExpandedText()).toBe(newerDraft);
 						expect(mode.editor.pendingImages).toEqual([]);
 						expect(mode.compactionQueuedMessages).toEqual([first, second]);
