@@ -431,6 +431,7 @@ import {
 	keylessServing,
 	ModelCooldownError,
 	ModelRouter,
+	noRouteStop,
 	type RecordedCooldown,
 	type RouteCandidate,
 	type RouteRequest,
@@ -5180,14 +5181,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				case "none": {
 					const keyless = keylessServing(answer.keyless, [requested]);
 					if (keyless) return this.#routeChoice(keyless, serving);
-					const route = formatModelStringWithRouting(requested);
 					const ceiling = this.#models.thinkingLevelCeiling;
-					const stop: AgentRouteStop = {
-						code: "no_route",
-						reason: `No model this turn can use may serve it: ${route} and the models of its chain are ${ceiling === undefined ? "" : `above the effort cap (${ceiling}) or `}passed over by the turn (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so the turn ends without a request.`,
-						retryable: false,
-						route,
-					};
+					const stop = noRouteStop(
+						requested,
+						`No model this turn can use may serve it: ${formatModelStringWithRouting(requested)} and the models of its chain are ${ceiling === undefined ? "" : `above the effort cap (${ceiling}) or `}passed over by the turn (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so the turn ends without a request.`,
+					);
 					this.emitNotice("error", stop.reason, "model-router");
 					return { blocked: stop };
 				}
@@ -13639,7 +13637,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  whose preparation an abort cancels stays in the transcript without a turn, and one whose
 	 *  preparation a run outlasts goes to that run as an aside; with `callerKeepsMessage` the
 	 *  caller keeps it in both cases instead. The stop the dispatched turn ended with goes to
-	 *  `outcome.routeStop`. */
+	 *  `outcome.routeStop`, and so does the `no_route` stop of a fail-closed usage refusal before
+	 *  dispatch (no turn runs; the message stays in the session, kept by the caller with
+	 *  `callerKeepsMessage`). */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
 		outcome: PromptDispatchOutcome,
@@ -13664,8 +13664,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnSetupAbortControllers.add(setupAbort);
 		let runStartedMeanwhile = false;
 		try {
-			// No route may take the turn now (the preflight refused, or its fail-closed policy threw): the message stays
-			// in the session for the next turn, and a refusal still reaches the sender.
+			// No route may take the turn now (the preflight refused, or its fail-closed policy refused with the stop
+			// `no_route`): the message stays in the session for the next turn, and a refusal still reaches the sender.
 			const keepWithoutTurn = async (): Promise<void> => {
 				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
 					this.#recordWithoutTurn([message]);
@@ -13675,10 +13675,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				allowed = await this.#runUsageAwarePreflightForNextModelCall();
 			} catch (error) {
-				// A fail-closed usage policy refused every route: the sender learns no turn ran (`false`); the refusal
-				// itself is the policy's notice.
 				await keepWithoutTurn();
 				if (setupAbort.signal.aborted) throw error;
+				// A fail-closed usage policy refused every route: the sender reads its stop, as it reads the stop the
+				// run's route hook ends a run with (`sendCustomMessage` rejects with it).
+				if (error instanceof ModelCooldownError) {
+					outcome.routeStop = error.stop;
+					return false;
+				}
 				logger.warn("Usage preflight refused an agent-initiated turn", {
 					error: error instanceof Error ? error.message : String(error),
 				});

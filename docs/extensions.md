@@ -345,9 +345,11 @@ start one are retained as hidden next-turn messages.
 `pi.sendMessage` returns a promise that resolves once the message is delivered
 (queued, appended or folded, and for a turn it starts, once that turn ends).
 When a turn it starts cannot go to any model (every candidate cooling past
-`retry.maxDelayMs`, or the chosen model cannot hold the context), the promise
-rejects with a `ModelCooldownError` (`session/model-router`) whose `stop`
-carries `code`, `retryable`, `route`, `reason` and, for a cooldown, `retryAtMs`;
+`retry.maxDelayMs`, the chosen model cannot hold the context, no candidate may
+serve, or the `fail-closed` usage reserve policy refuses the turn before it
+starts), the promise rejects with a `ModelCooldownError` (`session/model-router`)
+whose `stop` carries `code` (`model_cooldown`, `context_overflow` or
+`no_route`), `retryable`, `route`, `reason` and, for a cooldown, `retryAtMs`;
 the message stays in the session for the next turn. Only the stop of the turn
 the send started counts: a stop that ended another run while the send was
 prepared (its images normalizing, for example) is not its result. The host
