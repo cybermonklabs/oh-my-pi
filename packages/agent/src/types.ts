@@ -129,14 +129,19 @@ export type AgentBeforeModelCall = (
  * - `model_cooldown`: every route the run may take is cooling, and the soonest cooldown (`route`, until
  *   `retryAtMs`) ends past the host's wait bound. Retryable: the same input can go once the cooldown ends.
  * - `context_overflow`: the route the run chose (`route`) cannot hold the run's history, compacted or not.
+ * - `no_route`: no route the run may take can serve it and none is cooling: each is above the run's effort cap or
+ *   held back by the host's own tests, and none lacks only a key. `route` names the model the run was asked for.
  */
 export interface AgentRouteStop {
-	code: "model_cooldown" | "context_overflow";
+	code: "model_cooldown" | "context_overflow" | "no_route";
 	/** Owner-facing text naming the route, and its deadline for a cooldown. */
 	reason: string;
 	/** Whether the same input may be sent again later and succeed (a cooldown ends by its time). */
 	retryable: boolean;
-	/** The route the stop names (`provider/id` with its `@upstream`): the cooldown that ends soonest, or the route chosen. */
+	/**
+	 * The route the stop names (`provider/id` with its `@upstream`): the cooldown that ends soonest, the route chosen,
+	 * or, for `no_route`, the model the run was asked for.
+	 */
 	route: string;
 	/** When that cooldown ends (epoch ms), for `model_cooldown`. */
 	retryAtMs?: number;

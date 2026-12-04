@@ -259,9 +259,14 @@ export interface RpcPromptError {
 	 * nothing; resubmit after `retryAtMs` (`route` names the cooldown that ends soonest).
 	 * `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent
 	 * nothing.
+	 * `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and
+	 * none is cooling, so omp sent nothing (`route` names the model the turn asked for).
 	 */
-	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_cooldown" | "context_overflow";
-	/** For `model_cooldown`: the route whose cooldown ends soonest; for `context_overflow`: the route chosen. */
+	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_cooldown" | "context_overflow" | "no_route";
+	/**
+	 * For `model_cooldown`: the route whose cooldown ends soonest; for `context_overflow`: the route chosen; for
+	 * `no_route`: the model the turn asked for.
+	 */
 	route?: string;
 	/** For `model_cooldown`: when that cooldown ends (epoch ms). */
 	retryAtMs?: number;

@@ -32,8 +32,9 @@
  *   {@link ModelRouter.stopFor}'s retryable `model_cooldown` stop, which names that route and its end,
  *   and sends nothing;
  * - `none`: no candidate can serve and none is cooling: each was passed over for its key (`keyless` lists
- *   those) or by the host's own tests. A run's requested model then serves, and its own key
- *   resolution fails the request, so the retry rule decides as for any request without a key;
+ *   those, in the candidates' order) or by the effort cap or the host's own tests. A run then serves on a candidate
+ *   passed over for its key alone (the requested model when it is one), whose own key resolution fails the request,
+ *   so the retry rule decides as for any request without a key; with none, it sends nothing;
  * - `aborted`: the run's signal fired.
  * A candidate over the effort cap, the requested model included, neither serves nor counts for the wait. Routes
  * compare as strings, `@upstream` included.

@@ -22,6 +22,7 @@ import {
 	routeOf,
 	routesOf,
 	SOL_ROUTE,
+	storedOnBranch,
 	terminalTurn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
@@ -199,8 +200,7 @@ async function steerDuringTailRouteChoice() {
 }
 
 describe("c-member-tests rows: review round 8 of the member (87d725fd), stops", () => {
-	// PRE-EXISTING outside R3: ba438879 sends the same request to DeepSeek, and the path needs an effort ceiling, which LINUX never sets (spec, "Cases left outside R3", round-7 finding 12).
-	it.failing("round 8, Sol finding 1 (the router's none answer serves no route the effort cap excluded): a held list [DeepSeek V4 Pro, GPT-4o Mini] capped at low, DeepSeek keyed and Mini's key resolving to nothing, sends nothing to DeepSeek from the first prompt, and the prompt gets its result", async () => {
+	it("round 8, Sol finding 1 (the router's none answer serves no route the effort cap excluded): a held list [DeepSeek V4 Pro, GPT-4o Mini] capped at low, DeepSeek keyed and Mini's key resolving to nothing, sends nothing to DeepSeek from the first prompt, and the prompt gets its result", async () => {
 		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
 
 		const getApiKey = rows.registry.getApiKey.bind(rows.registry);
@@ -222,6 +222,32 @@ describe("c-member-tests rows: review round 8 of the member (87d725fd), stops", 
 			requests: routesOf(requests).filter(route => route === DEEPSEEK_ROUTE),
 			reported: result.prompt.type,
 		}).toEqual({ calls: [], requests: [], reported: "prompt_result" });
+	}, 20_000);
+
+	it("round 8, Sol finding 1 (the router's none answer serves no route the effort cap excluded), no candidate within the cap: a held list [DeepSeek V4 Pro] capped at low, DeepSeek keyed, sends nothing to DeepSeek, keeps the prompt, and the prompt's result is the stop no_route naming DeepSeek, not retryable", async () => {
+		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
+
+		const { live, requests, calls } = await rows.start({
+			modelPattern: [DEEPSEEK_ROUTE],
+			thinkingLevel: "low",
+			thinkingLevelCeiling: "low",
+			...HELD,
+		});
+
+		const text = "The first prompt: every model of the list is above the cap";
+		const result = await terminalTurn(live, text);
+
+		expect({
+			calls: calls.filter(route => route === DEEPSEEK_ROUTE),
+			requests: routesOf(requests),
+			result: outcomeOf(result.prompt),
+			kept: storedOnBranch(live, text),
+		}).toEqual({
+			calls: [],
+			requests: [],
+			result: { status: "error", code: "no_route", retryable: false, route: DEEPSEEK_ROUTE, retryAtMs: undefined },
+			kept: true,
+		});
 	}, 20_000);
 
 	describe("round 8, Sol finding 2 (report the route stop to steering queued behind an unpaired tool-call tail)", () => {
