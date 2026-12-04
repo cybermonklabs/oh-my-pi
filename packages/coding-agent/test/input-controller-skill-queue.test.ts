@@ -14,6 +14,9 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { Extension, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
@@ -36,6 +39,7 @@ import {
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { RichText } from "@oh-my-pi/pi-wire";
@@ -123,13 +127,22 @@ interface BranchRow {
 }
 
 /** Run `row` on a real TUI and session whose transcript a branch replaces. */
-async function withBranch(row: (t: BranchRow) => Promise<void>): Promise<void> {
+async function withBranch(row: (t: BranchRow) => Promise<void>, extensionFactory?: ExtensionFactory): Promise<void> {
+	const runtime = extensionFactory && new ExtensionRuntime();
+	let extension: Extension | undefined;
 	const mock = createMockModel({ handler: { content: ["Done"] } });
 	const fixture = await wait(
 		createModeHarness({
 			agent: { convertToLlm, streamFn: mock.stream, getApiKey: () => "test-key" },
-			setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
-			session: () => ({
+			setup: async ({ dir, authStorage }) => {
+				authStorage.keys.setRuntime("anthropic", "test-key");
+				if (extensionFactory && runtime) {
+					extension = await loadExtensionFromFactory(extensionFactory, dir, new EventBus(), runtime, "test-input");
+				}
+			},
+			session: ({ dir, sessionManager, modelRegistry }) => ({
+				extensionRunner:
+					extension && runtime && new ExtensionRunner([extension], runtime, dir, sessionManager, modelRegistry),
 				settings: Settings.isolated({
 					"compaction.enabled": false,
 					"retry.enabled": false,
@@ -1239,6 +1252,69 @@ describe("compaction-queued input a branch drops", () => {
 				expect(mode.composer.pendingImages[0]).toBe(draftImage);
 				expect(mode.composer.pendingImageLinks).toEqual([DRAFT_LINK]);
 			}),
+		30_000,
+	);
+
+	it.each([
+		{
+			title: "returns a branch-dropped prompt and its image after a skill submission clears the editor",
+			text: SKILL_INPUT,
+			sentText: "Do the thing.",
+		},
+		{
+			title: "keeps a branch-dropped prompt and its image during a plain Enter submission (guard)",
+			text: DRAFT_TEXT,
+			sentText: DRAFT_TEXT,
+		},
+	])(
+		"$title",
+		async ({ text, sentText }) => {
+			const input = gate();
+			await withBranch(
+				async ({ fixture, mock, hold, install, pending, releases }) => {
+					const { mode, session } = fixture;
+					const { composer } = mode;
+					releases.push(input.release);
+					const image = pngImage(PIXEL_PNG);
+					const expected = shownText(mode, `${EDITOR_PROMPT} [Image #1]`, [image]);
+					const reported = Promise.withResolvers<void>();
+					const restore = mode.restoreDroppedPrompt.bind(mode);
+					const handBack = vi.spyOn(mode, "restoreDroppedPrompt").mockImplementationOnce(prompt => {
+						const accepted = restore(prompt);
+						reported.resolve();
+						return accepted;
+					});
+
+					await hold();
+					const claimed = watchClaim();
+					sendFromEditor(mode, pending, image);
+					await wait(claimed, "the older prompt to wait at its claim while the branch is held");
+					composer.setDraft(text);
+					pressKey(mode.shell, "enter");
+					pending.push(mode.waitForSubmissionDispatches());
+					await wait(input.entered, "the newer submission to reach its input handler");
+					await install();
+					await wait(reported.promise, "the older prompt's drop to be reported");
+					expect(handBack.mock.calls[0]?.[0].branchDropped).toBe(true);
+					expect(mock.calls).toEqual([]);
+
+					input.release();
+					await wait(Promise.all(pending), "both editor submissions to settle");
+					await wait(session.waitForIdle(), "the newer submission's turn to finish");
+					expect(mock.calls).toHaveLength(1);
+					const messages = mock.calls[0]?.context.messages;
+					expect(JSON.stringify(messages)).toContain(sentText);
+					expect(JSON.stringify(messages)).not.toContain(EDITOR_PROMPT);
+					expect(handBack).toHaveBeenCalledTimes(1);
+					expect(composer.expandedText()).toBe(expected);
+					expect(composer.pendingImages).toEqual([image]);
+				},
+				pi =>
+					pi.on("input", async event => {
+						if (event.text === text) await input.hold();
+					}),
+			);
+		},
 		30_000,
 	);
 

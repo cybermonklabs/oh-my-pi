@@ -865,8 +865,8 @@ export interface InteractiveModeContext {
 	/** Hand a queued `/compact` and the input in the compaction queue back to the editor, saying why. */
 	restoreCompactionQueueToEditor(status?: string): void;
 	/**
-	 * Return input a branch dropped ahead of the draft, in order, after held input replays and any
-	 * submission waiting for attachments takes its draft.
+	 * Return input a branch dropped ahead of the draft, in order. Wait for held input to replay, for
+	 * any submission waiting for attachments to take its draft or be cancelled, and for submissions to finish clearing.
 	 */
 	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void;
 	/** Resolves once submissions reached the session (admission or pending-submission hand-off) or finished locally. */
@@ -913,9 +913,9 @@ export interface InteractiveModeContext {
 	cancelPendingSubmission(): boolean;
 	/**
 	 * Return a prompt that never reached the agent (and any unsent follow-ups as one `=>` list).
-	 * A branch drop waits for held input to replay and for any submission waiting for attachments to take its
-	 * draft or be cancelled, then goes ahead of any draft. Other drops decide at once: an occupied editor refuses
-	 * them. Returns true if taken or deferred.
+	 * A branch drop waits for held input to replay, for any submission waiting for attachments to take its draft
+	 * or be cancelled, and for submissions to finish clearing. It then goes ahead of any draft.
+	 * Other drops decide at once: an occupied editor refuses them. Returns true if taken or deferred.
 	 */
 	restoreDroppedPrompt(prompt: DroppedPrompt): boolean;
 	markPendingSubmissionStarted(input: SubmittedUserInput): boolean;

@@ -336,6 +336,9 @@ export class InputController {
 	#submissionHookOrder: Promise<void> = Promise.resolve();
 	/** Submissions (Enter or the follow-up key) the session has not admitted yet and that still dispatch locally. */
 	readonly #submissionDispatches = new Set<Promise<void>>();
+	/** Submissions that can still clear the editor, distinct from those waiting for session admission. */
+	#editorOwners = 0;
+	#editorReleased: PromiseWithResolvers<void> | undefined;
 	/**
 	 * The last hand-back of dropped input to the editor: the entries it returned, the draft it kept after them, and
 	 * what the editor showed once it was done. Input dropped later joins it while the editor still shows that.
@@ -1452,7 +1455,7 @@ export class InputController {
 	}
 
 	setupEditorSubmitHandler(): void {
-		const submit = async (raw: string, document: readonly RichTextPart[]) => {
+		const submit = async (raw: string, document: readonly RichTextPart[], releaseEditor: () => void) => {
 			const submittedText = raw;
 			const submittedImages = [...this.ctx.composer.pendingImages];
 			let {
@@ -1790,6 +1793,9 @@ export class InputController {
 				}
 				return;
 			}
+
+			// Plain prompts do not clear the editor again. Let hand-backs run without waiting for the turn.
+			releaseEditor();
 
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
@@ -2589,6 +2595,7 @@ export class InputController {
 	async handleFollowUp(): Promise<void> {
 		// Sent with its attachments: one still loading holds the follow-up until it is in.
 		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
+		using editor = this.#holdEditorForSubmission();
 		const composer = this.ctx.composer;
 		let { text, richText, images, imageLinks } = this.#captureDraft(
 			composer.expandedText().trim(),
@@ -2612,7 +2619,10 @@ export class InputController {
 		const dispatch = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(dispatch.promise);
 		const admitted = () => {
-			if (this.#submissionDispatches.delete(dispatch.promise)) dispatch.resolve();
+			if (this.#submissionDispatches.delete(dispatch.promise)) {
+				editor[Symbol.dispose]();
+				dispatch.resolve();
+			}
 		};
 		try {
 			// Input hooks pass in submission order (shared with Enter, see `#submissionHookOrder`), so a
@@ -2813,7 +2823,7 @@ export class InputController {
 	 * after the ones it returned and ahead of the same draft, so the input comes back in the order it was sent.
 	 */
 	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {
-		this.#handBackAfterHeldInput(() => this.#mergeDroppedEntries(entries));
+		this.#handBackWhenEditorIsFree(() => this.#mergeDroppedEntries(entries));
 	}
 
 	/** Return an ordinary drop only if the editor is empty when reported; a branch drop can wait and merge. */
@@ -2828,7 +2838,7 @@ export class InputController {
 			this.#restoreDroppedPromptToEmptyEditor(entry, links);
 			return true;
 		}
-		this.#handBackAfterHeldInput(() => {
+		this.#handBackWhenEditorIsFree(() => {
 			if (composer.text().trim() !== "") this.#mergeDroppedEntries([entry]);
 			else this.#restoreDroppedPromptToEmptyEditor(entry, links);
 		});
@@ -2840,10 +2850,15 @@ export class InputController {
 		this.#handBack = { entries: [entry], draft: EMPTY_EDITOR, shown: this.#editorContent() };
 	}
 
-	/** A held submission takes its own draft before a branch hand-back reads or writes it. */
-	#handBackAfterHeldInput(handBack: () => void): void {
+	/** Branch hand-backs wait for held input to replay and for submissions to finish clearing the draft. */
+	#handBackWhenEditorIsFree(handBack: () => void): void {
 		const queued = this.#deferredHandBacks.length > 0;
-		if (!queued && this.#heldInput.length === 0 && !this.ctx.composer.waitingForAttachments()) {
+		if (
+			!queued &&
+			this.#heldInput.length === 0 &&
+			!this.ctx.composer.waitingForAttachments() &&
+			this.#editorOwners === 0
+		) {
 			handBack();
 			return;
 		}
@@ -2860,6 +2875,9 @@ export class InputController {
 					await this.#heldInputReplayed.promise;
 				} else if (composer.waitingForAttachments()) {
 					await composer.whenAttached();
+				} else if (this.#editorOwners > 0) {
+					this.#editorReleased ??= Promise.withResolvers<void>();
+					await this.#editorReleased.promise;
 				} else {
 					break;
 				}
@@ -2916,22 +2934,39 @@ export class InputController {
 		while (this.#submissionDispatches.size > 0) await Promise.all(this.#submissionDispatches);
 	}
 
+	#holdEditorForSubmission(): Disposable {
+		this.#editorOwners++;
+		let released = false;
+		return {
+			[Symbol.dispose]: () => {
+				if (released) return;
+				released = true;
+				if (--this.#editorOwners === 0) {
+					this.#editorReleased?.resolve();
+					this.#editorReleased = undefined;
+				}
+			},
+		};
+	}
+
 	/** Track an Enter submission from the moment it is taken until its dispatch ends. */
 	async #trackSubmission(
 		text: string,
 		richText: readonly RichTextPart[],
-		dispatch: (text: string, richText: readonly RichTextPart[]) => Promise<void>,
+		dispatch: (text: string, richText: readonly RichTextPart[], releaseEditor: () => void) => Promise<void>,
 	): Promise<void> {
+		const editor = this.#holdEditorForSubmission();
 		const done = Promise.withResolvers<void>();
 		this.#submissionDispatches.add(done.promise);
 		try {
-			await dispatch(text, richText);
+			await dispatch(text, richText, editor[Symbol.dispose]);
 		} catch (error) {
 			// Enter has already cleared the field. Keep the session usable, without erasing newer typing.
 			logger.error("Interactive submission failed", { err: error });
 			this.#restoreResetSubmission(richText ?? text);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		} finally {
+			editor[Symbol.dispose]();
 			this.#submissionDispatches.delete(done.promise);
 			done.resolve();
 		}
