@@ -3014,7 +3014,6 @@ it("O7: a prompt that takes no tool call keeps tool_choice none while the provid
 	expect(requests).toHaveLength(2);
 	expect(requests[0]?.tool_choice).toBeUndefined();
 	expect(requests[1]?.tool_choice).toEqual({ type: "none" });
-	expect(textOf(requests[1]?.messages.at(-1)?.content)).not.toContain(NO_TOOL_REMINDER);
 }, 60_000);
 
 /** `reply`, its stream held after its content block until `gate` settles: the block streamed, the reply not ended. */

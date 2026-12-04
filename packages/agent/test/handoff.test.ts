@@ -10,6 +10,7 @@ import {
 import type { AssistantMessage, Model, ToolCall } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 function createAssistantMessage(content: AssistantMessage["content"]): AssistantMessage {
@@ -326,6 +327,75 @@ describe("handoff helpers", () => {
 		});
 
 		expect(completeSimpleSpy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual([undefined]);
+	});
+
+	test("generateHandoffFromContext sends its headers, tools and tool_choice from one header resolution", async () => {
+		// The Umans model's configured headers turn the gateway's web search off the first time they are read and on
+		// every time after. The request must send what it decided on: the gateway's own `web_search` with `none`, or
+		// the client's renamed tool with no `tool_choice`, never the gateway's search with no `tool_choice`.
+		let resolutions = 0;
+		const umans = {
+			...buildModel({
+				id: "umans-kimi-k2.7",
+				name: "Umans Kimi K2.7",
+				api: "anthropic-messages",
+				provider: "umans",
+				baseUrl: "https://api.code.umans.ai",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 8_192,
+			}),
+			resolveHeaders: async () => ({ "X-Umans-Websearch-Provider": resolutions++ === 0 ? "off" : "native" }),
+		};
+		const requests: Request[] = [];
+		const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+			requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+			const events = [
+				{
+					type: "message_start",
+					message: {
+						id: "msg_1",
+						type: "message",
+						role: "assistant",
+						content: [],
+						model: "claude",
+						stop_reason: null,
+						stop_sequence: null,
+						usage: { input_tokens: 10, output_tokens: 0 },
+					},
+				},
+				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "## Goal\nGo" } },
+				{ type: "content_block_stop", index: 0 },
+				{
+					type: "message_delta",
+					delta: { stop_reason: "end_turn", stop_sequence: null },
+					usage: { output_tokens: 3 },
+				},
+				{ type: "message_stop" },
+			];
+			const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
+		const context = {
+			systemPrompt: ["Live system prompt"],
+			tools: [{ ...createHandoffTool(), name: "web_search" }],
+			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
+		};
+
+		await generateHandoffFromContext(context, umans, { streamOptions: { apiKey: "test", fetch } });
+
+		expect(requests).toHaveLength(1);
+		const sent = requests[0]!;
+		const body = (await sent.json()) as { tools?: { name: string }[]; tool_choice?: unknown };
+		const gatewaySearch = sent.headers.get("x-umans-websearch-provider") === "native";
+		expect({ gatewaySearch, tools: body.tools?.map(tool => tool.name), toolChoice: body.tool_choice }).toEqual(
+			gatewaySearch
+				? { gatewaySearch, tools: ["web_search"], toolChoice: { type: "none" } }
+				: { gatewaySearch, tools: ["_web_search"], toolChoice: undefined },
+		);
 	});
 
 	test("generateHandoffFromContext surfaces unrelated provider 400 without retrying", async () => {
