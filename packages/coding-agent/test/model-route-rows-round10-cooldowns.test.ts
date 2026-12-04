@@ -28,7 +28,7 @@ describe("c-member-tests rows: review round 10 of the member (d1e04905), cooldow
 		await Promise.resolve();
 		thread.deliverToWorker(older);
 
-		const walkOnly = { untilMs: t + 302 * SECOND_MS, cause: "usage", walkOnly: true };
+		const walkOnly = { untilMs: t + 302 * SECOND_MS, cause: "usage", walkOnly: true as const };
 		expect({
 			worker: thread.worker.selectorSuppression(SOL_ROUTE),
 			owner: rows.registry.selectorSuppression(SOL_ROUTE),
