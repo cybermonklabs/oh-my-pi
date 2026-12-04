@@ -53,11 +53,14 @@ import {
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { AssistantMessage, ImageContent, Message, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
 import {
-	copyLeftOutErrorTurns,
+	copyLeftOutTurns,
 	copyPerCallContextMessage,
 	copyReplyLeftOut,
+	getLeftOutTurns,
 	isReplyLeftOut,
+	type LeftOutTurn,
 	markReplyLeftOut,
+	messageAfterLeftOutTurns,
 	type ReplyLeftOutCarrier,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
@@ -815,7 +818,7 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 					timestamp: message.timestamp,
 				};
 	copyPerCallContextMessage(userMessage, message);
-	copyLeftOutErrorTurns(userMessage, message);
+	copyLeftOutTurns(userMessage, message);
 	if (typeof message.content === "string") {
 		if (message.content.length === 0) return message.role === "user" ? message : userMessage;
 		return { ...userMessage, content: renderSteeringEnvelope(message.content) };
@@ -1157,6 +1160,11 @@ interface ConvertArrayMemo {
 	output: Message[];
 	tail: AgentMessage | undefined;
 	prefixOutputLen: number;
+	/**
+	 * Turns a rebuild left out after a message before the tail wait on what follows them: only per-call context does
+	 * ({@link leftOutTurnsAt}). Growth may put them back, which slice-on-growth would not see.
+	 */
+	leftOutOpen: boolean;
 }
 
 let convertGeneration = 0;
@@ -1375,11 +1383,17 @@ export interface ContextViewMessage {
 export function convertMessagesForContextView(messages: AgentMessage[]): ContextViewMessage[] {
 	const modelMessages = wrapSteeringForModel(messages);
 	const result: ContextViewMessage[] = [];
-	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
-		for (const message of convertMessageAt(modelMessages, sourceIndex, convertOne)) {
+	const add = (fragment: readonly Message[], sourceIndex: number) => {
+		for (const message of fragment) {
 			if (message.role === "assistant" && isProviderRefusalMessage(message)) continue;
 			result.push({ message, sourceIndex, convertedIndex: result.length });
 		}
+	};
+	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
+		add(convertMessageAt(modelMessages, sourceIndex, convertOne), sourceIndex);
+		const leftOut = leftOutTurnsAt(modelMessages, sourceIndex);
+		if (!leftOut?.back) continue;
+		for (const turn of leftOut.turns) add(convertOne(turn, false), sourceIndex);
 	}
 	return result;
 }
@@ -1391,12 +1405,10 @@ function convertOneCached(m: AgentMessage, interruptedNext: boolean): Message[] 
 	if (cached !== undefined && cached.interruptedNext === interruptedNext) return cached.fragment;
 	const fragment = convertOne(m, interruptedNext);
 	for (const message of fragment) copyPerCallContextMessage(message, m);
-	// The turns a rebuild left out after `m`, and its mark of a reply left out, follow its last fragment.
+	// Its mark of a reply left out follows its last fragment. The turns a rebuild left out after it do not: the
+	// conversion puts them back itself ({@link leftOutTurnsAt}).
 	const last = fragment.at(-1);
-	if (last) {
-		copyLeftOutErrorTurns(last, m);
-		copyReplyLeftOut(last, m);
-	}
+	if (last) copyReplyLeftOut(last, m);
 	if (!isColdMessage(m)) convertCache.set(m, { interruptedNext, fragment });
 	return fragment;
 }
@@ -1411,6 +1423,35 @@ function markReplyLeftOutAtEnd(out: Message[]): void {
 	const marked: Message & ReplyLeftOutCarrier = { ...last };
 	markReplyLeftOut(marked);
 	out[out.length - 1] = marked;
+}
+
+/**
+ * The turns a session rebuild left out right after `messages[index]` ({@link getLeftOutTurns}), and whether they go
+ * back into the conversion after its fragment: the live context held them until a retry dropped them, so they go back
+ * where a message other than an assistant turn follows ({@link messageAfterLeftOutTurns}). `open` when only per-call
+ * context follows them: a message appended later decides. Undefined when none were left out there.
+ */
+function leftOutTurnsAt(
+	messages: readonly AgentMessage[],
+	index: number,
+): { turns: readonly LeftOutTurn[]; back: boolean; open: boolean } | undefined {
+	const turns = getLeftOutTurns(messages[index]);
+	if (!turns?.length) return undefined;
+	const next = messageAfterLeftOutTurns(messages, index);
+	return { turns, back: next !== undefined && next.role !== "assistant", open: next === undefined };
+}
+
+/**
+ * Appends the fragments of `turns`, put back after a message ({@link leftOutTurnsAt}), to `out`, each converted as
+ * {@link convertToLlm} converts a message: none is followed by its interrupted-thinking marker, which a rebuild keeps
+ * with the turn instead of leaving it out.
+ */
+function pushLeftOutTurns(out: Message[], turns: readonly LeftOutTurn[]): void {
+	for (const turn of turns) {
+		const fragment = convertOneCached(turn, false);
+		for (const msg of fragment) out.push(msg);
+		if (fragment.length === 0 && turn.role === "assistant") markReplyLeftOutAtEnd(out);
+	}
 }
 
 /** A turn the user wrote: a user message, or a user-initiated custom prompt (`/skill:`, collab). */
@@ -1453,10 +1494,12 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 	// Slice-on-growth: same array grew by append. Every interior message is
 	// immutable under one array identity, so copy the unchanged prefix output
 	// (messages[0 .. lastLen-1)) and reconvert only the old boundary message
-	// (neighbor-sensitive: a following interrupted-thinking marker may now exist)
-	// plus the appended suffix. The boundary-identity check (old tail still sits
-	// at its old index) rejects an in-place interior splice-replace that grew the
-	// array while swapping earlier identities, forcing a full rebuild.
+	// (neighbor-sensitive: a following interrupted-thinking marker may now exist,
+	// or a message after the turns a rebuild left out after it) plus the
+	// appended suffix. The boundary-identity check (old tail still sits at its
+	// old index) rejects an in-place interior splice-replace that grew the array
+	// while swapping earlier identities, forcing a full rebuild; so does a
+	// prefix whose left-out turns wait on what comes after it.
 	let out: Message[];
 	let start: number;
 	if (
@@ -1464,7 +1507,8 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 		len > memo.length &&
 		memo.length > 0 &&
 		messages[memo.length - 1] === memo.tail &&
-		memo.prefixOutputLen <= memo.output.length
+		memo.prefixOutputLen <= memo.output.length &&
+		!memo.leftOutOpen
 	) {
 		out = memo.output.slice(0, memo.prefixOutputLen);
 		start = memo.length - 1;
@@ -1476,12 +1520,16 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 	// Output length contributed by messages[0 .. len-1), captured when the loop
 	// reaches the final index so the next growth can reuse this prefix.
 	let prefixOutputLen = 0;
+	let leftOutOpen = false;
 	for (let i = start; i < len; i++) {
 		if (i === len - 1) prefixOutputLen = out.length;
 		const fragment = convertMessageAt(messages, i, convertOneCached);
 		for (const msg of fragment) out.push(msg);
 		// Only an empty interrupted turn converts to nothing.
 		if (fragment.length === 0 && messages[i].role === "assistant") markReplyLeftOutAtEnd(out);
+		const leftOut = leftOutTurnsAt(messages, i);
+		if (leftOut?.back) pushLeftOutTurns(out, leftOut.turns);
+		else if (leftOut?.open && i < len - 1) leftOutOpen = true;
 	}
 	if (len === 0) prefixOutputLen = 0;
 
@@ -1493,6 +1541,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 		output: out,
 		tail,
 		prefixOutputLen,
+		leftOutOpen,
 	});
 	return out;
 }

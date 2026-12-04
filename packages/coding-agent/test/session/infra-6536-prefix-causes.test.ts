@@ -1341,6 +1341,163 @@ it("O6: a warm resume after an empty 429 at another effort keeps the controls th
 	);
 }, 60_000);
 
+/** The text the reply below streams before it fails. */
+const PARTIAL_ANSWER = "Partial answer before the stream failed";
+
+/** A streamed reply, the gateway's `turn`th, that sends {@link PARTIAL_ANSWER} and then fails as overloaded. */
+function failsAfterPartialAnswer(turn: number): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: `msg_${turn}`,
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude-opus-5-5",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100 },
+			},
+		},
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: PARTIAL_ANSWER } },
+		{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+	];
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+// The first request declares the probe alone. The second also declares `read`, and its reply streams some text and
+// fails, so only that failed request declared `read`. The process stops there, and the resumed process withdraws
+// `read` again before its first request, as an extension that added it for one run does: the request must still
+// declare `read` in the bytes the failed request sent it in, and send the failed turn where the live context held it.
+it("N7: a warm resume keeps the declaration of a tool only a failed request declared", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 2 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			await session.setActiveToolsByName([PROBE]);
+			await session.prompt("Answer with the probe");
+			await session.setActiveToolsByName([PROBE, "read"]);
+			await session.prompt("Prompt whose answer fails");
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				requestControls: { tools: { declared: [PROBE, "read"] } },
+			});
+
+			expect(requests).toHaveLength(2);
+			const [first, failed] = requests;
+			expect(first.tools?.map(tool => tool.name)).toEqual([PROBE]);
+			expect(failed.tools?.map(tool => tool.name)).toEqual([PROBE, "read"]);
+		},
+		{
+			toolNames: [PROBE, "read"],
+			resume: async (session, requests) => {
+				await session.setActiveToolsByName([PROBE]);
+				await session.prompt("Continue in the resumed process");
+
+				expect(requests).toHaveLength(3);
+				expectContinues(requests[1], requests[2]);
+			},
+		},
+	);
+}, 60_000);
+
+/** The control by which a request makes `read` active again. */
+const READ_ADDITION = {
+	role: "system",
+	content: [{ type: "tool_addition", tool: { type: "tool_reference", name: "read" } }],
+};
+
+// The same with an empty 429 for the failed request: the rebuild leaves the empty turn out of its context, and no
+// reply with output stored the definition of `read`. The failed request sent its own `tool_addition` last, and every
+// later request, live or resumed, moves that control on to the next answer (the reply it followed is not sent), so
+// the resumed request must continue the failed one up to that control.
+it("N7: a resume after an empty 429 keeps the tools only that failed request declared", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 2 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			await session.setActiveToolsByName([PROBE]);
+			await session.prompt("Answer with the probe");
+			await session.setActiveToolsByName([PROBE, "read"]);
+			await promptWithEmptyRateLimit(session);
+
+			expect(requests).toHaveLength(2);
+			const failed = requests[1]!;
+			expect(failed.tools?.map(tool => tool.name)).toEqual([PROBE, "read"]);
+			expect(failed.messages.at(-1)).toEqual(READ_ADDITION);
+		},
+		{
+			toolNames: [PROBE, "read"],
+			resume: async (session, requests) => {
+				await session.setActiveToolsByName([PROBE]);
+				await session.prompt("Continue in the resumed process");
+
+				expect(requests).toHaveLength(3);
+				const [, failed, resumed] = requests;
+				expectContinues({ ...failed!, messages: failed!.messages.slice(0, -1) }, resumed);
+				expect(resumed!.messages.slice(-2)).toEqual([
+					READ_ADDITION,
+					{ role: "system", content: [{ type: "tool_removal", tool: { type: "tool_reference", name: "read" } }] },
+				]);
+			},
+		},
+	);
+}, 60_000);
+
+// The second reply streams some text and fails. The live context keeps that error turn, so the next request sends its
+// text, and places the low effort control with the turn counted. The rebuild of a resumed process leaves the turn out
+// of its context: its first request must still send the turn and the control where the live request sent them.
+it("N8: a warm resume after a non-empty error turn keeps the live requests' bytes", async () => {
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 2 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Answer at high effort");
+			await session.prompt("Prompt whose answer fails");
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				content: [{ type: "text", text: PARTIAL_ANSWER }],
+			});
+			session.setThinkingLevel(ThinkingLevel.Low);
+			await session.prompt("Answer at low effort");
+
+			expect(requests).toHaveLength(3);
+			const live = requests[2]!;
+			// Precondition: the live request sends the failed turn's text, then the low effort control and its prompt.
+			expect(live.messages.map(message => message.role)).toEqual([
+				"user",
+				"assistant",
+				"user",
+				"assistant",
+				"system",
+				"user",
+			]);
+			expect(textOf(live.messages[3]?.content)).toContain(PARTIAL_ANSWER);
+			const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
+			expect(live.messages[4]).toEqual(lowControl);
+		},
+		{
+			resume: async (session, requests) => {
+				expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+				const before = requests.at(-1)!;
+				await session.prompt("Continue in the resumed process");
+
+				expect(requests).toHaveLength(4);
+				expectContinues(before, requests[3]);
+			},
+		},
+	);
+}, 60_000);
+
 /** What Anthropic keys the cached messages on besides the prompt: the tool choice and the thinking settings. */
 function messagesCacheSettings(
 	request: MessagesRequest,

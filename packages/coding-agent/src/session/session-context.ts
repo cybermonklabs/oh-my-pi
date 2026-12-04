@@ -7,19 +7,19 @@ import {
 	isTurnStartEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
-	type AssistantMessage,
 	coerceServiceTierByFamily,
 	type Model,
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
 import {
-	getLeftOutErrorTurns,
-	isReplyLeftOut,
-	type LeftOutErrorTurnsCarrier,
+	getLeftOutTurns,
+	kLeftOutTurns,
+	type LeftOutTurn,
+	type LeftOutTurnsCarrier,
 	markReplyLeftOut,
 	type ReplyLeftOutCarrier,
-	setLeftOutErrorTurns,
+	setLeftOutTurns,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -73,6 +73,46 @@ function sitsBetweenTurnAndReminder(message: AgentMessage | undefined): boolean 
 	return (
 		message?.role === "toolResult" || (message?.role === "custom" && message.customType === CONTEXT_NOTES_ENTRY_TYPE)
 	);
+}
+
+/** `turn`, without the turns a rebuild left out after it, followed by those turns: all of them in path order. */
+function withTurnsLeftOutAfter(turn: LeftOutTurn): LeftOutTurn[] {
+	const after = getLeftOutTurns(turn);
+	if (after === undefined) return [turn];
+	const bare: LeftOutTurn & LeftOutTurnsCarrier = { ...turn };
+	delete bare[kLeftOutTurns];
+	return [bare, ...after];
+}
+
+/**
+ * `turns`, left out of a rebuilt context after one message in this order with `next` the message after them, without
+ * each failed turn a retry replaced: one that an assistant turn follows (the retry's answer), past the tool results
+ * paired with its calls. The live context dropped such a turn and its results before the retry asked again, so no
+ * later request carried them.
+ */
+function turnsHeldBefore(turns: readonly LeftOutTurn[], next: AgentMessage | undefined): LeftOutTurn[] {
+	const held: LeftOutTurn[] = [];
+	for (let index = 0; index < turns.length;) {
+		const turn = turns[index];
+		let end = index + 1;
+		if (turn.role === "assistant") {
+			const callIds = new Set<string>();
+			for (const block of turn.content) {
+				if (block.type === "toolCall") callIds.add(block.id);
+			}
+			while (end < turns.length) {
+				const result = turns[end];
+				if (result.role !== "toolResult" || !callIds.has(result.toolCallId)) break;
+				end++;
+			}
+			if ((end < turns.length ? turns[end] : next)?.role === "assistant") {
+				index = end;
+				continue;
+			}
+		}
+		for (; index < end; index++) held.push(turns[index]);
+	}
+	return held;
 }
 
 /**
@@ -513,19 +553,19 @@ export function buildSessionContext(
 	let turnLeftOut = false;
 	// Empty error turns left out since the last message kept. The live context
 	// keeps such a turn until a retry drops it, and the requests it sends
-	// meanwhile place their controls around it, so the turns ride on the message
-	// before them (`getLeftOutErrorTurns`) for the provider to place the controls
-	// again. An assistant turn right after them answered a retry sent without them.
+	// meanwhile carry it (its request controls, for one), so the turns ride on
+	// the message before them (`getLeftOutTurns`) for the conversion to put
+	// back. An assistant turn right after them answered a retry sent without them.
 	// The message before them is marked as followed by a reply left out
 	// (`isReplyLeftOut`): the request that got the reply ended with it.
-	let leftOutTurns: AssistantMessage[] = [];
+	let leftOutTurns: LeftOutTurn[] = [];
 	let replyLeftOut = false;
 	const keepLeftOutTurns = () => {
 		const previous = messages.at(-1);
 		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
-			const carrier: AgentMessage & LeftOutErrorTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
 			if (leftOutTurns.length > 0) {
-				setLeftOutErrorTurns(carrier, [...(getLeftOutErrorTurns(previous) ?? []), ...leftOutTurns]);
+				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
 			}
 			if (replyLeftOut) markReplyLeftOut(carrier);
 			messages[messages.length - 1] = carrier;
@@ -547,7 +587,7 @@ export function buildSessionContext(
 				turnLeftOut = retried || isEmptyErrorTurn(entry.message);
 				replyLeftOut = turnLeftOut && !retried;
 				if (turnLeftOut) {
-					if (!retried && entry.message.requestControls) leftOutTurns.push(entry.message);
+					if (!retried) leftOutTurns.push(entry.message);
 					return;
 				}
 			} else {
@@ -880,6 +920,12 @@ export function buildSessionContext(
 	// later user message follows through non-context entries (`session_exit`,
 	// labels, etc.); otherwise a resumed session replays a dead partial turn
 	// and can spend minutes reprocessing old context before the new prompt.
+	// The live context held such a turn until a retry dropped it, though, and
+	// each request it sent after the turn carried it (its text and tool calls,
+	// its request controls at an index that counted it): the turn and its
+	// paired results ride on the message before them (`getLeftOutTurns`), and
+	// the conversion puts them back only where a later turn follows them, so
+	// the context never ends with or continues from the dead turn.
 	// Keep the interrupted-thinking continuity pair: convertToLlm strips the
 	// unsafe trailing thinking from that assistant and sends the hidden
 	// continuity note instead. Keep a failed turn a later turn continued from
@@ -912,20 +958,25 @@ export function buildSessionContext(
 				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
 			}
 			messages.splice(i, 1);
-			// The request that got this turn ended with the message before it.
-			const previous = messages[i - 1];
-			if (previous && !isReplyLeftOut(previous)) {
-				const carrier: AgentMessage & ReplyLeftOutCarrier = { ...previous };
-				markReplyLeftOut(carrier);
-				messages[i - 1] = carrier;
-			}
+			const removed: LeftOutTurn[] = [message];
 			if (droppedToolCallIds.size > 0) {
 				for (let j = messages.length - 1; j >= i; j--) {
 					const candidate = messages[j];
 					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
 						messages.splice(j, 1);
+						removed.splice(1, 0, candidate);
 					}
 				}
+			}
+			// The request that got this turn ended with the message before it,
+			// which carries the turn on, after the turns it carries already.
+			const previous = messages[i - 1];
+			if (previous) {
+				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+				markReplyLeftOut(carrier);
+				const turns = [...(getLeftOutTurns(previous) ?? []), ...removed.flatMap(withTurnsLeftOutAfter)];
+				setLeftOutTurns(carrier, turnsHeldBefore(turns, messages[i]));
+				messages[i - 1] = carrier;
 			}
 		}
 	}

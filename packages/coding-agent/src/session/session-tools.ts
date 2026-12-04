@@ -3727,6 +3727,10 @@ export class SessionTools {
 	 * they differ from the branch's, ahead of the reply so every path to the
 	 * reply carries them, with the definitions of the tools it declared where
 	 * the branch stores none or other ones ({@link #storeSentToolDefinitions}).
+	 * A reply without provider output binds no call, so it records no digest,
+	 * but the definitions its request declared are stored all the same: the
+	 * agent keeps them as sent, and the live context keeps the reply's
+	 * declaration until a retry drops it.
 	 * A reply under a prompt that withholds a change (a kept
 	 * restored transcript prompt, a held settings rebuild) also records when the
 	 * change was made, unless the branch records it already: a branch `/tree`
@@ -3736,7 +3740,10 @@ export class SessionTools {
 	 */
 	recordReplyPrompt(reply: AgentMessage): void {
 		const call = this.#replyCalls.get(reply);
-		if (call === undefined) return;
+		if (call === undefined) {
+			this.#storeSentToolDefinitions(reply, true);
+			return;
+		}
 		this.recordPromptDigest(call.prompt);
 		const toolsChanged = call.tools !== this.recordedToolsDigest();
 		this.recordToolsDigest(call.tools);
