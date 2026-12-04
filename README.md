@@ -241,3 +241,10 @@ cybermonklabs/legion:
   9 known + 3 timeouts (replication-shrink, parked-subagent-session-release fail alone at 53d7e365 as often; rpc-client.start passes alone 4/4).
 - Controls legion/LINUX-2309-v9-ctl3-<base> (notes/r12/ctls12.txt), 8 bases incl. 53d7e365 179/11. Gap B row (round 8) is timing-flaky at ba438879.
 - Reply: dispatch://LINUX-2309/comment/15ac3b13-3ca3-4ea7-a678-0d70e139982f (notes/round9-reply.md). Running Jobs: none.
+
+## Round 10 done (review 629714fb Sol of d1e04905; Main's c406866d), 14:00Z
+- legion/LINUX-2309-v6 = ba27aa1de353f8fac04e01d8dc681fe1c5103713 (12 commits on ba438879; tree b18e17055c = legion/LINUX-2309-v10-cooldowns d5ff50a885), lease over d1e04905.
+- Fix: cooldownStands keeps a running record when the incoming cooldown already ended (model-registry.ts only + row file round10-cooldowns).
+- Head: rows 30 files 191/0 (cqjlg); list 272 (notes/r13) 3,764/2/96 (snapcompact timeouts, also at d1e04905 alone), types 0;
+  rest 2,306 (notes/r12/rest-*) 30,793/11/1,964 (7 known + 4 timeouts passing alone 4/4 at both commits).
+- Reply: dispatch://LINUX-2309/comment/4f57eaa3-a808-4f6c-9ce2-b8a20a183d73 (notes/round10-reply.md). Running Jobs: none.
