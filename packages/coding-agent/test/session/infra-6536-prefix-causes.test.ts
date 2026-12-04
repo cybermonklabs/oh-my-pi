@@ -3505,7 +3505,7 @@ it("N3: a model and thinking change made in a context handler applies to the nex
 async function autoThinkingRequests(
 	modelId: string,
 	judgeId: string,
-	levels: readonly string[],
+	levels: readonly (string | null)[],
 	{
 		settings,
 		betweenPrompts,
@@ -3525,12 +3525,14 @@ async function autoThinkingRequests(
 	const { requests, restore } = mockGatewayFetch(turn => {
 		const sent = requests[turn - 1];
 		if (sent && "model" in sent && sent.model === judgeId) {
-			return streamedAnswer(
-				turn,
-				{ type: "text", text: "" },
-				[{ type: "text_delta", text: answers.shift() }],
-				"end_turn",
-			);
+			const nextLevel = answers.shift();
+			if (nextLevel === null || nextLevel === undefined) {
+				return Response.json(
+					{ type: "error", error: { type: "api_error", message: "classifier unavailable" } },
+					{ status: 500, headers: { "x-should-retry": "false" } },
+				);
+			}
+			return streamedAnswer(turn, { type: "text", text: "" }, [{ type: "text_delta", text: nextLevel }], "end_turn");
 		}
 		return answer(turn, { cacheWriteTokens: 100 });
 	});
@@ -3600,6 +3602,22 @@ it("O9: the automatic thinking level goes back to its ordinary effort after an u
 	expect(ultrathink?.thinking).not.toEqual(ordinary?.thinking);
 	expect(resolved[2]).toBe(ThinkingLevel.Low);
 	expect(next?.thinking).toEqual(ordinary?.thinking);
+}, 60_000);
+
+// On claude-opus-5-5, which takes per-message effort, each ordinary prompt is classified again. After an `ultrathink`
+// prompt the next ordinary prompt's classification fails: its run must fall back to the ordinary baseline (or the
+// provisional effort when no ordinary prompt has been classified yet), never to the top effort `ultrathink` set.
+it("O9: a failed classification after an ultrathink prompt falls back to the ordinary effort", async () => {
+	const withBaseline = await autoThinkingRequests("claude-opus-5-5", "claude-sonnet-4-5", ["low", null], {
+		prompts: ["Task 1", "ultrathink Task 2", "Task 3"],
+	});
+	expect(withBaseline.resolved).toEqual([ThinkingLevel.Low, ThinkingLevel.Max, ThinkingLevel.Low]);
+
+	const withoutBaseline = await autoThinkingRequests("claude-opus-5-5", "claude-sonnet-4-5", [null], {
+		prompts: ["ultrathink Task 1", "Task 2"],
+	});
+	expect(withoutBaseline.resolved[0]).toBe(ThinkingLevel.Max);
+	expect(withoutBaseline.resolved[1]).not.toBe(ThinkingLevel.Max);
 }, 60_000);
 
 // A compaction rewrites the cached conversation, so the prompt after it on claude-sonnet-4-5 takes the judge's level.
