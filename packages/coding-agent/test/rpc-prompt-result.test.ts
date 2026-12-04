@@ -3,6 +3,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
+	type RpcPromptTicket,
 	reportPromptResult,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
@@ -10,16 +11,12 @@ import type { ExtensionActions } from "../src/extensibility/extensions/types";
 import { initializeExtensions } from "../src/modes/runtime-init";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import type { CostCapRefusal } from "../src/session/cost-gate";
+import { fakeSettleSession } from "./helpers/settle-session";
 
 /** Prompt results for a fake session whose streaming state the test drives. */
 function createHarness() {
 	const frames: object[] = [];
-	const session = {
-		isStreaming: false,
-		hasAdmittedSubmission: false,
-		queuedMessageCount: 0,
-		hasPendingAsyncWork: () => false,
-	};
+	const session = fakeSettleSession();
 	const results = new RpcPromptResults(session, frame => frames.push(frame));
 	return { frames, session, results };
 }
@@ -290,9 +287,7 @@ describe("RpcPromptResults", () => {
 
 	test("reports a prompt the cost gate refused before dispatch as cost_cap, then settles the session", async () => {
 		const { frames, session } = createHarness();
-		const watcher = new RpcSessionSettleWatcher({ ...session, settleAsyncWork: async () => {} }, frame =>
-			frames.push(frame),
-		);
+		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
 		// An earlier run's stretch is still open: its settle check saw this prompt admitted.
 		watcher.markActive();
 		const gate: { refusal?: CostCapRefusal } = {};
@@ -322,6 +317,76 @@ describe("RpcPromptResults", () => {
 			},
 			{ type: "prompt_result", id: "req_aborted", agentInvoked: true, status: "aborted", sessionSettled: true },
 			{ type: "session_settled" },
+		]);
+	});
+
+	function outcome(id: string, status = "completed", fields: object = {}) {
+		return { type: "prompt_result", id, agentInvoked: true, status, sessionSettled: true, ...fields };
+	}
+
+	test.each<[string, (results: RpcPromptResults, ticket: RpcPromptTicket) => void, object]>([
+		["pre-dispatch drop", (results, ticket) => results.settle(ticket), outcome("req_second", "aborted")],
+		[
+			"local completion",
+			(results, ticket) => results.completeLocal(ticket),
+			outcome("req_second", "completed", { agentInvoked: false }),
+		],
+		[
+			"failure",
+			(results, ticket) => results.fail(ticket, "validation failed"),
+			outcome("req_second", "error", {
+				agentInvoked: false,
+				error: { message: "validation failed", retryable: false },
+			}),
+		],
+	])(
+		"prompt_result reading sessionSettled: false opens the stretch so a subsequent %s settles",
+		async (_exit, exit, expected) => {
+			const { frames, session } = createHarness();
+			const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+			const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
+				sessionSettled: () => watcher.isSettled(),
+				settledWithoutRun: () => void watcher.check(),
+			});
+
+			const first = results.begin("req_first");
+			const second = results.begin("req_second");
+			session.hasAdmittedSubmission = true;
+			results.settle(first);
+			await flushFrames();
+			await flushFrames();
+			expect(frames).toEqual([outcome("req_first", "aborted", { sessionSettled: false })]);
+
+			session.hasAdmittedSubmission = false;
+			exit(results, second);
+			await flushFrames();
+			await flushFrames();
+			expect(frames).toEqual([
+				outcome("req_first", "aborted", { sessionSettled: false }),
+				expected,
+				{ type: "session_settled" },
+			]);
+		},
+	);
+
+	// Guard: with no agent_start and no not-settled answer, no-run exits emit no session_settled.
+	test("guard: pre-dispatch drop, local completion, and failure write no session_settled when never unsettled", async () => {
+		const { frames, session } = createHarness();
+		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
+			sessionSettled: () => watcher.isSettled(),
+			settledWithoutRun: () => void watcher.check(),
+		});
+
+		results.settle(results.begin("req_drop"));
+		results.completeLocal(results.begin("req_local"));
+		results.fail(results.begin("req_fail"), "boom");
+		await flushFrames();
+		await flushFrames();
+		expect(frames).toEqual([
+			outcome("req_drop", "aborted"),
+			outcome("req_local", "completed", { agentInvoked: false }),
+			outcome("req_fail", "error", { agentInvoked: false, error: { message: "boom", retryable: false } }),
 		]);
 	});
 });
