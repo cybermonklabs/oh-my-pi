@@ -3742,6 +3742,8 @@ pub struct AgentEndEvent {
 	pub telemetry: Option<Map<String, Value>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub coverage: Option<Map<String, Value>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub stop: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4224,9 +4226,13 @@ pub struct PromptError {
 	pub model: Option<String>,
 	#[serde(rename = "httpStatus", default, skip_serializing_if = "Option::is_none")]
 	pub http_status: Option<i64>,
-	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again.
+	/// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub code: Option<PromptErrorCode>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub route: Option<String>,
+	#[serde(rename = "retryAtMs", default, skip_serializing_if = "Option::is_none")]
+	pub retry_at_ms: Option<i64>,
 }
 
 /// Terminal outcome of one accepted `prompt` / `abort_and_prompt`, keyed by request `id`.
@@ -6052,6 +6058,12 @@ pub enum PromptErrorCode {
 	SessionBusy,
 	#[serde(rename = "cyber_policy")]
 	CyberPolicy,
+	#[serde(rename = "model_cooldown")]
+	ModelCooldown,
+	#[serde(rename = "context_overflow")]
+	ContextOverflow,
+	#[serde(rename = "no_route")]
+	NoRoute,
 }
 
 impl PromptErrorCode {
@@ -6061,6 +6073,9 @@ impl PromptErrorCode {
 			Self::CostCap => "cost_cap",
 			Self::SessionBusy => "session_busy",
 			Self::CyberPolicy => "cyber_policy",
+			Self::ModelCooldown => "model_cooldown",
+			Self::ContextOverflow => "context_overflow",
+			Self::NoRoute => "no_route",
 		}
 	}
 }
