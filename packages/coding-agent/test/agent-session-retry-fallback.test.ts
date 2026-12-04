@@ -842,6 +842,8 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 1,
+			// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+			"retry.maxDelayMs": 1_000,
 			"retry.fallbackNotice": true,
 			"retry.fallbackChains": { default: [fallbackSelector] },
 		});
@@ -879,6 +881,8 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 1,
+			// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+			"retry.maxDelayMs": 1_000,
 			"retry.fallbackNotice": true,
 			"retry.fallbackChains": { default: [fallbackSelector] },
 		});
@@ -6038,7 +6042,13 @@ describe("AgentSession retry fallback", () => {
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
 				if (model.provider === primaryModel.provider && model.id === primaryModel.id) {
-					mock.push({ throw: "overloaded_error: provider returned error 503" });
+					// The 503 cools the primary (45 to 75 s); once that cooldown ends, the walk goes back to it, and it answers.
+					const primaryRequests = requestedModels.filter(entry => entry === requestedModels[0]).length;
+					mock.push(
+						primaryRequests === 1
+							? { throw: "overloaded_error: provider returned error 503" }
+							: { content: ["primary answered once its cooldown ended"] },
+					);
 				} else if (model.provider === firstFallback.provider && model.id === firstFallback.id) {
 					mock.push({
 						stopReason: "error",
@@ -6050,6 +6060,8 @@ describe("AgentSession retry fallback", () => {
 						errorMessage: refusalMessage,
 					});
 				} else if (model.provider === secondFallback.provider && model.id === secondFallback.id) {
+					// The primary's cooldown ends while the second fallback answers.
+					now += 2 * 60 * 1000;
 					mock.push({
 						stopReason: "error",
 						stopDetails: {
@@ -6094,37 +6106,35 @@ describe("AgentSession retry fallback", () => {
 			}
 		});
 
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 		await session.prompt("Walk the chain once the budget is spent");
 		await session.waitForIdle();
 
 		// The budget bounds same-model retries against a failing provider; it does not stop a
 		// refusal from reaching the rest of the chain, which is one request per model and often
-		// answers. The walk is bounded by the chain instead: every model is tried exactly once.
+		// answers. The walk is bounded by the chain instead: every fallback is tried exactly once,
+		// and the walk after the last refusal goes back to the requested model, whose cooldown has ended.
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${firstFallback.provider}/${firstFallback.id}`,
 			`${secondFallback.provider}/${secondFallback.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
 		expect(fallbackAppliedEvents.map(event => `${event.from} -> ${event.to}`)).toEqual([
 			`${primaryModel.provider}/${primaryModel.id} -> ${firstFallback.provider}/${firstFallback.id}`,
 			`${firstFallback.provider}/${firstFallback.id} -> ${secondFallback.provider}/${secondFallback.id}`,
 		]);
 		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({
-			type: "auto_retry_end",
-			success: false,
-			attempt: 1,
-			finalError: refusalMessage,
-		});
-		// Both superseded attempts — the provider error and the first refusal — are aggregated
-		// onto the one terminal event, so the transcript renders a single error rather than a row
-		// per model the walk tried.
-		expect(retryEndEvents[0]?.retryErrors).toHaveLength(2);
+		expect(retryEndEvents[0]).toMatchObject({ type: "auto_retry_end", success: true });
+		// The provider error and both refusals are aggregated onto the one terminal event, so the
+		// transcript renders them as recovered rather than a row per model the walk tried.
+		expect(retryEndEvents[0]?.retryErrors).toHaveLength(3);
 		for (const retryError of retryEndEvents[0]?.retryErrors ?? []) {
 			expect(retryError.retryRecovery).toMatchObject({
 				kind: "auto-retry",
 				recovery: "model",
-				status: "superseded",
+				status: "recovered",
 			});
 		}
 	});
@@ -6239,6 +6249,9 @@ describe("AgentSession retry fallback", () => {
 			settings,
 			modelRegistry,
 		});
+		// A classifier refusal cools the model that refused for five minutes; each later turn here starts after them.
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 
 		await session.prompt("Both chains point at each other");
 		await session.waitForIdle();
@@ -6251,9 +6264,10 @@ describe("AgentSession retry fallback", () => {
 			return message?.role === "assistant" ? message.content : undefined;
 		};
 
-		// The walk belongs to that turn. A classifier refusal judges the content, not the route's health: it cools
-		// nothing, so the next turn starts on the requested model again, which declines, and the other model, which
-		// would now answer, has to be asked rather than skipped as already tried.
+		// The walk belongs to that turn. Once the refusals' cooldowns end, the next turn starts on the requested model
+		// again, which declines, and the other model, which would now answer, has to be asked rather than skipped as
+		// already tried.
+		now += 10 * 60 * 1000;
 		await session.prompt("Ask again");
 		await session.waitForIdle();
 		expect(requestedModels.slice(2)).toEqual([selectorA, selectorB]);
@@ -6261,6 +6275,7 @@ describe("AgentSession retry fallback", () => {
 
 		// The same holds for a turn an extension starts, which does not go through prompt()'s
 		// per-prompt reset, after a turn whose walk ended in an answer rather than a refusal.
+		now += 10 * 60 * 1000;
 		await session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
 			{ triggerTurn: true },
@@ -6446,8 +6461,8 @@ describe("AgentSession retry fallback", () => {
 		const requestedModels: string[] = [];
 		// What each request does, in order: the first prompt is declined on A and on A's two
 		// same-model retries, and its fallback's request is still waiting when the user aborts; the
-		// next turn starts on the requested model A again (a refusal cools nothing), is declined there
-		// and on A's two retries, and is then answered on B.
+		// next turn, after A's refusal cooldown ends, starts on the requested model A again, is
+		// declined there and on A's two retries, and is then answered on B.
 		const script = ["decline", "decline", "decline", "wait", "decline", "decline", "decline", "answer"];
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const mock = createMockModel();
@@ -6490,6 +6505,8 @@ describe("AgentSession retry fallback", () => {
 			settings,
 			modelRegistry,
 		});
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 
 		const firstPrompt = session.prompt("Refused, then aborted on the fallback");
 		await fallbackRequestStarted.promise;
@@ -6497,6 +6514,7 @@ describe("AgentSession retry fallback", () => {
 		await firstPrompt;
 		expect(requestedModels).toEqual([selectorA, selectorA, selectorA, selectorB]);
 
+		now += 10 * 60 * 1000;
 		await session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
 			{ triggerTurn: true },
@@ -9568,6 +9586,8 @@ describe("AgentSession retry fallback", () => {
 				).toBe(true);
 			}
 
+			// A walk that ended the saga cooled the model it left; that cooldown has ended by the delivery.
+			modelRegistry.clearSuppressedSelectors();
 			const callsBeforeDelivery = mock.calls.length;
 			await session.sendCustomMessage(
 				{ customType: "test-delivery", content: delivery, display: true, attribution: "agent" },
@@ -9706,6 +9726,8 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 1,
+			// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+			"retry.maxDelayMs": 1_000,
 			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);

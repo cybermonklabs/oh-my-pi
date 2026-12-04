@@ -55,16 +55,19 @@ import type { Settings } from "../config/settings";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import { cfgRetry, cfgRetryCyberPolicyCooldownMs } from "./settings";
 
-/** The cooldown of a failure that states no time and whose text names no known limit: 5 minutes. */
+/** The cooldown of a failure that states no time and whose text names no known limit, and of a refusal: 5 minutes. */
 export const DEFAULT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 
 /** Why a route cools. */
-export type RouteFailureCause = "error" | "usage" | "credential" | "cyber_policy" | "extension";
+export type RouteFailureCause = "error" | "usage" | "credential" | "cyber_policy" | "extension" | "refusal";
 
 /** A failure {@link ModelRouter.recordFailure} records. */
 export interface RouteFailure {
 	cause: RouteFailureCause;
-	/** When the cooldown ends (epoch ms); else `retryAfterMs` from now; else the backoff `errorMessage` reads as. */
+	/**
+	 * When the cooldown ends (epoch ms); else `retryAfterMs` from now; else, for a `refusal` (its text judges the
+	 * content and names no limit), {@link DEFAULT_FAILURE_COOLDOWN_MS}; else the backoff `errorMessage` reads as.
+	 */
 	untilMs?: number;
 	retryAfterMs?: number;
 	errorMessage?: string;
@@ -184,12 +187,12 @@ export class ModelRouter {
 
 	/**
 	 * Cools `route` (a model, or the spelling that named it) after a failure and returns the cooldown's
-	 * end: `failure.untilMs`, else `retryAfterMs` from now, else the backoff the error text reads as
-	 * (5 minutes for a text that names no known limit), and never before a deadline the route has
-	 * already. The `onRecord` listener hears the deadline that holds the route, the one the registry
-	 * keeps (`ModelRegistry.suppressSelector`), an earlier record's when that one ends later (another
-	 * session's, another thread's, a provider's longer hint): the transcript of the session that records
-	 * keeps the route cooling as long, resumed alone in a new process too.
+	 * end: `failure.untilMs`, else `retryAfterMs` from now, else 5 minutes for a refusal, else the backoff
+	 * the error text reads as (5 minutes for a text that names no known limit), and never before a
+	 * deadline the route has already. The `onRecord` listener hears the deadline that holds the route, the
+	 * one the registry keeps (`ModelRegistry.suppressSelector`), an earlier record's when that one ends later
+	 * (another session's, another thread's, a provider's longer hint): the transcript of the session that
+	 * records keeps the route cooling as long, resumed alone in a new process too.
 	 */
 	recordFailure(route: Model | string, failure: RouteFailure): number {
 		const key = typeof route === "string" ? route : formatModelStringWithRouting(route);
@@ -201,6 +204,7 @@ export class ModelRouter {
 
 	#cooldownMs(failure: RouteFailure): number {
 		if (failure.retryAfterMs !== undefined && failure.retryAfterMs > 0) return failure.retryAfterMs;
+		if (failure.cause === "refusal") return DEFAULT_FAILURE_COOLDOWN_MS;
 		const reason = parseRateLimitReason(failure.errorMessage ?? "");
 		return reason === "UNKNOWN" ? DEFAULT_FAILURE_COOLDOWN_MS : calculateRateLimitBackoffMs(reason);
 	}
