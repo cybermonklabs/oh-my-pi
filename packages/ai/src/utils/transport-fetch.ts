@@ -184,23 +184,11 @@ export type WireAuthorization = (init: RequestInit) => Promise<RequestInit>;
 
 const WIRE_AUTHORIZATION = Symbol("omp.wireAuthorization");
 const SKIP_DISPATCH_REPORT = Symbol("omp.skipDispatchReport");
-const INFERENCE_SENT = Symbol("omp.inferenceSent");
 
 type TransportRequestInit = RequestInit & {
 	[WIRE_AUTHORIZATION]?: WireAuthorization;
 	[SKIP_DISPATCH_REPORT]?: boolean;
-	[INFERENCE_SENT]?: () => void;
 };
-
-/**
- * `init` marked as an adapter's inference request: {@link transportFetch} calls `onSent` as it hands the request to the
- * underlying fetch (`StreamOptions.onRequestSent`), after every await of preparation (`PI_REQ_DEBUG` included) and a
- * last abort check. A request without the mark (setup, credentials, keepalive) reports nothing. A wrapper between the
- * adapter and the transport keeps the mark when it spreads `init` into the one it passes.
- */
-export function withInferenceSend<T extends RequestInit>(init: T, onSent: (() => void) | undefined): T {
-	return onSent ? { ...init, [INFERENCE_SENT]: onSent } : init;
-}
 
 /**
  * Send a request through `fetchImpl`, authorized for the moment it leaves
@@ -246,7 +234,6 @@ function buildTransportFetch(
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
 		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
-		const onSent = (init as TransportRequestInit | undefined)?.[INFERENCE_SENT];
 		// A pre-response budget bounds the provider's latency, so its clock must
 		// not run while we prepare the request or hold it: a hold a human
 		// releases would otherwise fail the resumed request with `TimeoutError`
@@ -286,7 +273,6 @@ function buildTransportFetch(
 				// whatever it runs before it returns (a gateway that answers in the call) is the provider's time,
 				// after the send, not ours.
 				if (method === "POST" && !skipDispatchReport) reportDispatch(holds);
-				if (onSent) onSent();
 				return base(input, wireInit);
 			},
 			// Authorized after the last wait, so what goes out was authorized

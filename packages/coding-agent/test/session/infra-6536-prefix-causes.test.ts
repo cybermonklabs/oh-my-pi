@@ -10,12 +10,9 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
-import { scheduler } from "node:timers/promises";
 import { type AgentToolCall, TERMINAL_TOOL_RESULT_ABORT_REASON, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Message, Model, ModelUsageHealth, ToolCall } from "@oh-my-pi/pi-ai";
-import * as anthropicProvider from "@oh-my-pi/pi-ai/providers/anthropic";
-import { clearGitLabDuoDirectAccessCache, getGitLabDuoModels } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -91,27 +88,6 @@ async function sendCard(session: AgentSession, text: string): Promise<void> {
 		{ deliverAs: "aside", triggerTurn: true },
 	);
 	await session.waitForIdle();
-}
-
-/** The reply a provider stream replacement (an adapter that reports no sends) answers with. */
-function hookedReply(model: Model, text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 10,
-			output: 3,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 13,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
 }
 
 /** The gateway's `models.yml` with two Claude models that take their effort per message. */
@@ -2625,7 +2601,9 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	 * A prompt run, a context file edited after it and a forced rebuild that keeps the sent system prompt, then `side`,
 	 * whose first request is a side request sent before any main request told the edit. That request sends the run's
 	 * system prompt, so it must tell the file's new text itself: it continues the run's request, carries one section
-	 * notice of the file, and still ends with its own prompt, `sidePrompt`. Returns every request.
+	 * notice of the file, and still ends with its own prompt, `sidePrompt`. Returns every request. The process loads no
+	 * extension: a side request after a base rebuild while idle sends the prompt the agent holds, without the blocks a
+	 * `before_agent_start` handler added to the run's (the N11 rows below).
 	 */
 	async function expectSideRequestTellsEditedFile(
 		side: (session: AgentSession) => Promise<unknown>,
@@ -2644,7 +2622,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				await session.refreshSkills();
 				await side(session);
 			},
-			{ contextFilesFromDisk: true, settings: { "compaction.keepRecentTokens": 1 } },
+			{ contextFilesFromDisk: true, replaceExtensions: true, settings: { "compaction.keepRecentTokens": 1 } },
 		);
 
 		const [prompted, sideRequest] = requests;
@@ -2690,7 +2668,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	// earlier question's cached prefix. When a context file changes between two questions of the same topic, the new
 	// notice must be appended at the current question's boundary (after the replayed history), not inserted before the
 	// no-tools reminder and earlier question; a later follow-up must keep that notice in its original position and
-	// append any subsequent change at its own boundary.
+	// append any subsequent change at its own boundary. The process loads no extension, as for the side requests above.
 	it("O2: a context-file edit between two /btw questions of one topic appends the notice after replayed history and keeps sent notices in place", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-btw-topic-section-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -2736,7 +2714,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 					signal: new AbortController().signal,
 				});
 			},
-			{ contextFilesFromDisk: true, settings: { "compaction.keepRecentTokens": 1 } },
+			{ contextFilesFromDisk: true, replaceExtensions: true, settings: { "compaction.keepRecentTokens": 1 } },
 		);
 
 		expect(requests).toHaveLength(4);
@@ -2783,8 +2761,9 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	}, 60_000);
 
 	// An on-demand remote compaction right after an idle rebuild that kept an edited context file must read the live
-	// turn's cached prompt (extension block included) and carry the file's new text in its compaction instructions;
-	// the prompt after the compaction then sends the new file in the system prompt itself.
+	// turn's cached prompt and carry the file's new text in its compaction instructions; the prompt after the compaction
+	// then sends the new file in the system prompt itself. The process loads no extension, as for the side requests
+	// above.
 	it("O2: a remote compaction right after a rebuild that kept an edited context file keeps the prefix and carries the file's new text", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-side-remote-compaction-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -2802,6 +2781,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			},
 			{
 				contextFilesFromDisk: true,
+				replaceExtensions: true,
 				compat: { supportsServerCompaction: true, bedrockMessagesApi: true },
 				settings: {
 					"compaction.enabled": false,
@@ -2832,550 +2812,74 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(instructionSectionNotices(after)).toEqual([]);
 	}, 60_000);
 
-	// After a run whose extension appended its block, `/new` starts another conversation on the same base prompt, and
-	// a `/btw` side turn asks before that conversation's first run. The block was the other conversation's: the side
-	// turn must send the prompt the agent holds, which no run of the new conversation has extended.
-	it("N11: a /btw side turn in a new conversation sends no block an earlier conversation's run added", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-new-session-");
+	/**
+	 * A prompt run whose extension appends {@link GUIDE}, then a base rebuild while the session is idle, which puts the
+	 * bare base back on the agent, then `side`, whose request is the first after the run's. A side request sends the
+	 * system prompt the agent holds, as upstream does: never a prompt it kept from the run, which may be one no request
+	 * sent. The side request then carries every block of the agent's prompt and no copy of the run's block. `options` go
+	 * to {@link runProcess}.
+	 */
+	async function expectSideRequestSendsAgentPromptAfterIdleRebuild(
+		side: (session: AgentSession) => Promise<unknown>,
+		options: ProcessOptions = {},
+	): Promise<void> {
+		using dir = TempDir.createSync("@pi-prefix-causes-n11-idle-rebuild-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
-		const { requests } = await runProcess(dir, undefined, async session => {
-			await session.prompt("task");
-			await session.newSession();
-			await runBtwTurn(session, {
-				question: "What is this session about?",
-				conversationKey: "btw:new-session",
-				onTextDelta: () => {},
-				signal: new AbortController().signal,
-			});
-		});
-
-		expect(requests).toHaveLength(2);
-		const [prompted, sideRequest] = requests;
-		// Precondition: the earlier conversation's run sent the extension's block.
-		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
-		expect(withoutCacheControl(sideRequest?.system)).not.toContain(GUIDE);
-	}, 60_000);
-
-	// After a run whose extension appended its block and an idle base rebuild, a run that `agent.continue()` starts
-	// goes without the session's prompt preparation and sends the bare base (as stream guards do). A `/btw` side turn
-	// after it must send the prompt that run sent, not the block of the run before it.
-	it("N11: a /btw side turn after a run agent.continue() started sends the prompt that run sent", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-bare-continue-");
-		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
-		const { requests } = await runProcess(dir, undefined, async session => {
-			await session.prompt("task");
-			await session.refreshBaseSystemPrompt();
-			session.agent.appendMessage({ role: "user", content: "go on", timestamp: Date.now() });
-			await session.agent.continue();
-			await runBtwTurn(session, {
-				question: "What happened on the continuation?",
-				conversationKey: "btw:bare-continue",
-				onTextDelta: () => {},
-				signal: new AbortController().signal,
-			});
-		});
-
-		expect(requests).toHaveLength(3);
-		const [prompted, continued, sideRequest] = requests;
-		// Preconditions: the first run sent the extension's block, and the run `agent.continue()` started did not.
-		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
-		expect(withoutCacheControl(continued?.system)).not.toContain(GUIDE);
-		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(continued?.system));
-	}, 60_000);
-
-	// The same when the user stops the run `agent.continue()` started after its request went out and before any of
-	// its reply came back: that request sent the bare base, so the `/btw` side turn must send it too.
-	it("N11: a /btw side turn after a run stopped before any reply came sends the prompt that run sent", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-stopped-after-send-");
-		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
-		const sent = Promise.withResolvers<void>();
-		const released = Promise.withResolvers<void>();
+		let agentPrompt: string[] = [];
 		const { requests } = await runProcess(
 			dir,
 			undefined,
 			async session => {
 				await session.prompt("task");
 				await session.refreshBaseSystemPrompt();
-				session.agent.appendMessage({ role: "user", content: "go on", timestamp: Date.now() });
-				const run = session.agent.continue();
-				await sent.promise;
-				session.agent.abort();
-				released.resolve();
-				await run;
-				await runBtwTurn(session, {
-					question: "What prompt went out on the stopped run?",
-					conversationKey: "btw:stopped-after-send",
-					onTextDelta: () => {},
-					signal: new AbortController().signal,
-				});
+				agentPrompt = session.agent.state.systemPrompt;
+				await side(session);
 			},
+			{ ...options, settings: { "compaction.keepRecentTokens": 1, ...options.settings } },
+		);
+
+		expect(requests).toHaveLength(2);
+		const [prompted, sideRequest] = requests;
+		// Preconditions: the run sent the extension's block, and the rebuild left the agent the bare base.
+		expect(copiesIn(prompted?.system, GUIDE)).toBe(1);
+		expect(agentPrompt.length).toBeGreaterThan(0);
+		expect(agentPrompt.join("\n")).not.toContain(GUIDE);
+		expect(copiesIn(sideRequest?.system, GUIDE)).toBe(0);
+		const sent = textOf(sideRequest?.system);
+		for (const block of agentPrompt) expect(sent).toContain(block);
+	}
+
+	it("N11: a /btw side turn after an idle base rebuild sends the system prompt the agent holds", async () => {
+		await expectSideRequestSendsAgentPromptAfterIdleRebuild(session =>
+			runBtwTurn(session, {
+				question: "Which guide is in effect?",
+				conversationKey: "btw:idle-rebuild",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			}),
+		);
+	}, 60_000);
+
+	it("N11: a handoff after an idle base rebuild sends the system prompt the agent holds", async () => {
+		await expectSideRequestSendsAgentPromptAfterIdleRebuild(session => session.handoff());
+	}, 60_000);
+
+	it("N11: a remote compaction after an idle base rebuild sends the system prompt the agent holds", async () => {
+		await expectSideRequestSendsAgentPromptAfterIdleRebuild(
+			session => session.compact(undefined, { suppressContinuation: true }),
 			{
-				reply: turn => {
-					if (turn !== 2) return answer(turn, { cacheWriteTokens: 100 });
-					sent.resolve();
-					return heldOpen(answer(turn, { cacheWriteTokens: 100 }), released.promise);
+				compat: { supportsServerCompaction: true, bedrockMessagesApi: true },
+				settings: {
+					"compaction.enabled": false,
+					"compaction.methodOrder": ["remote"],
+					"compaction.keepRecentTokens": 1,
 				},
+				reply: turn =>
+					turn === 2
+						? streamedAnswer(turn, { type: "compaction", content: "Summary", signature: "sig" }, [], "compaction")
+						: answer(turn, { cacheWriteTokens: 100 }),
 			},
 		);
-
-		expect(requests).toHaveLength(3);
-		const [prompted, stopped, sideRequest] = requests;
-		// Preconditions: the first run sent the extension's block, and the stopped run did not.
-		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
-		expect(withoutCacheControl(stopped?.system)).not.toContain(GUIDE);
-		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(stopped?.system));
-	}, 60_000);
-
-	// The extension appends its block to the first run's prompt and another block to the second run's, and the second
-	// run stops in its `context` hook before its request goes out. After an idle base rebuild, a `/btw` side turn must
-	// send the prompt the first run sent: the second run's prompt never reached the provider.
-	it("N11: a /btw side turn after a run stopped before its request went out sends the prompt the run before it sent", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-stopped-before-send-");
-		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
-		const otherGuide = "Run the focused test file after each change.";
-		let runs = 0;
-		let stop: (() => void) | undefined;
-		const stopsSecond: ExtensionFactory = pi => {
-			pi.on("before_agent_start", event => {
-				runs++;
-				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
-			});
-			pi.on("context", () => {
-				if (runs === 2) stop?.();
-				return undefined;
-			});
-		};
-		const { requests } = await runProcess(
-			dir,
-			undefined,
-			async session => {
-				stop = () => session.agent.abort();
-				await session.prompt("task");
-				await session.prompt("next task");
-				await session.refreshBaseSystemPrompt();
-				await runBtwTurn(session, {
-					question: "Which guide was actually sent?",
-					conversationKey: "btw:stopped-before-send",
-					onTextDelta: () => {},
-					signal: new AbortController().signal,
-				});
-			},
-			{ extensions: [stopsSecond], replaceExtensions: true },
-		);
-
-		// Preconditions: the second run prepared its prompt, and only the first run's request and the side turn went out.
-		expect(runs).toBe(2);
-		expect(requests).toHaveLength(2);
-		const [prompted, sideRequest] = requests;
-		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
-		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
-	}, 60_000);
-
-	// The same when the second run gets as far as its provider request: the user stops it (`session.abort()`) while an
-	// extension's `before_provider_request` hook holds the payload, so the request never reaches fetch. The `/btw` side
-	// turn must send the prompt the first run sent, not the one the second run prepared.
-	it("N11: a /btw side turn after a run stopped in its payload hook sends the prompt the run before it sent", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-stopped-in-payload-hook-");
-		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
-		const otherGuide = "Run the focused test file after each change.";
-		let runs = 0;
-		const held = Promise.withResolvers<void>();
-		const released = Promise.withResolvers<void>();
-		const holdsPayload: ExtensionFactory = pi => {
-			pi.on("before_agent_start", event => {
-				runs++;
-				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
-			});
-			pi.on("before_provider_request", async () => {
-				if (runs !== 2) return undefined;
-				held.resolve();
-				await released.promise;
-				return undefined;
-			});
-		};
-		const { requests } = await runProcess(
-			dir,
-			undefined,
-			async session => {
-				await session.prompt("task");
-				const run = session.prompt("next task");
-				await held.promise;
-				// The user's stop: it aborts the run at once, then waits for the run, so the hook is let go after it.
-				const stopped = session.abort();
-				released.resolve();
-				await stopped;
-				await run;
-				await runBtwTurn(session, {
-					question: "Which guide was actually sent?",
-					conversationKey: "btw:stopped-in-payload-hook",
-					onTextDelta: () => {},
-					signal: new AbortController().signal,
-				});
-			},
-			{ extensions: [holdsPayload], replaceExtensions: true },
-		);
-
-		// Preconditions: the second run reached its payload hook, and its request never reached the endpoint.
-		expect(runs).toBe(2);
-		expect(requests).toHaveLength(2);
-		const [prompted, sideRequest] = requests;
-		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
-		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
-	}, 60_000);
-
-	// A setup POST (GitLab Duo's `/direct_access` token exchange) that fails on run B after run A sent override A must
-	// never report an inference dispatch or overwrite the kept prompt: the next side request still sends override A.
-	it("N11: a /btw side turn after a failing setup POST sends the prompt the run before it sent", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-failing-setup-post-");
-		const otherGuide = "Run the focused test file after each change.";
-		clearGitLabDuoDirectAccessCache();
-		const duoModel = getGitLabDuoModels().find(candidate => candidate.api === "anthropic-messages");
-		if (!duoModel) throw new Error("Expected a GitLab Duo Anthropic model");
-
-		let runs = 0;
-		let directAccessCalls = 0;
-		const inferenceRequests: MessagesRequest[] = [];
-		const originalFetch = globalThis.fetch;
-		const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const url = input instanceof Request ? input.url : String(input);
-			if (url.includes("/api/v4/ai/third_party_agents/direct_access")) {
-				directAccessCalls++;
-				if (directAccessCalls === 2) {
-					return new Response("direct_access denied", { status: 403 });
-				}
-				return Response.json({
-					token: `duo-token-${directAccessCalls}`,
-					headers: { "X-Gitlab-Instance-Id": "test-instance" },
-				});
-			}
-			const bodyText = requestBodyText(init);
-			inferenceRequests.push(JSON.parse(bodyText ?? "{}") as MessagesRequest);
-			return answer(inferenceRequests.length, { cacheWriteTokens: 100 });
-		};
-		globalThis.fetch = Object.assign(fakeFetch, { preconnect: originalFetch.preconnect }) as typeof fetch;
-		const authStorage = createInMemoryAuthStorage();
-		authStorage.keys.setRuntime("gitlab-duo", "glpat-test-token");
-		try {
-			const modelRegistry = new ModelRegistry(authStorage);
-			const switchesGuide: ExtensionFactory = pi => {
-				pi.on("before_agent_start", event => {
-					runs++;
-					return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
-				});
-			};
-			const { session } = await createAgentSession({
-				...gatewaySessionOptions(dir),
-				sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
-				authStorage,
-				modelRegistry,
-				settings: Settings.isolated({
-					"providers.cacheRetention": "long",
-					"retry.enabled": false,
-					"retry.usageAwareFallback": false,
-				}),
-				model: duoModel,
-				toolNames: ["read"],
-				contextFiles: [],
-				skills: [],
-				extensions: [switchesGuide],
-			});
-			try {
-				await session.prompt("first task");
-				clearGitLabDuoDirectAccessCache();
-				await session.prompt("second task whose setup POST fails");
-				clearGitLabDuoDirectAccessCache();
-				await runBtwTurn(session, {
-					question: "Which guide was actually sent?",
-					conversationKey: "btw:failing-setup-post",
-					onTextDelta: () => {},
-					signal: new AbortController().signal,
-				});
-			} finally {
-				await session.dispose();
-			}
-
-			// Preconditions: run B failed at `/direct_access` and never sent an inference request.
-			expect(runs).toBe(2);
-			expect(directAccessCalls).toBe(3);
-			expect(inferenceRequests).toHaveLength(2);
-			const [prompted, sideRequest] = inferenceRequests;
-			const normalizeCch = (system: MessagesRequest["system"]) =>
-				withoutCacheControl(system).replace(/cch=[0-9a-f]+;/, "cch=<hash>;");
-			expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
-			expect(withoutCacheControl(sideRequest?.system)).not.toContain(otherGuide);
-			expect(normalizeCch(sideRequest?.system)).toBe(normalizeCch(prompted?.system));
-		} finally {
-			globalThis.fetch = originalFetch;
-			clearGitLabDuoDirectAccessCache();
-			authStorage.close();
-		}
-	}, 60_000);
-
-	// With `PI_REQ_DEBUG=1`, a failing request-log write aborts the attempt before dispatch reporting and before the
-	// underlying fetch is called: the prepared override B is never kept, and the next `/btw` still sends override A.
-	it("N11: a /btw side turn after a failed PI_REQ_DEBUG request-log write sends the prompt the run before it sent", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-debug-log-fail-");
-		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
-		const otherGuide = "Run the focused test file after each change.";
-		let runs = 0;
-		const switchesGuide: ExtensionFactory = pi => {
-			pi.on("before_agent_start", event => {
-				runs++;
-				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
-			});
-		};
-		const previousDebug = Bun.env.PI_REQ_DEBUG;
-		const { requests } = await runProcess(
-			dir,
-			undefined,
-			async session => {
-				await session.prompt("task");
-				const originalOpen = fsPromises.open.bind(fsPromises);
-				const openSpy = vi.spyOn(fsPromises, "open").mockImplementation((pathArg, ...rest) => {
-					if (typeof pathArg === "string" && pathArg.startsWith("rr-session-")) {
-						return Promise.reject(Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }));
-					}
-					return originalOpen(pathArg, ...rest);
-				});
-				const waitSpy = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-				Bun.env.PI_REQ_DEBUG = "1";
-				try {
-					await session.prompt("next task whose debug log fails");
-				} finally {
-					waitSpy.mockRestore();
-					openSpy.mockRestore();
-					if (previousDebug === undefined) delete Bun.env.PI_REQ_DEBUG;
-					else Bun.env.PI_REQ_DEBUG = previousDebug;
-				}
-				await runBtwTurn(session, {
-					question: "Which guide was actually sent?",
-					conversationKey: "btw:debug-log-fail",
-					onTextDelta: () => {},
-					signal: new AbortController().signal,
-				});
-			},
-			{
-				extensions: [switchesGuide],
-				replaceExtensions: true,
-				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
-			},
-		);
-
-		// Preconditions: run B failed before calling fetch; only run A and `/btw` reached the endpoint.
-		expect(runs).toBe(2);
-		expect(requests).toHaveLength(2);
-		const [prompted, sideRequest] = requests;
-		expect(withoutCacheControl(prompted?.system)).toContain(GUIDE);
-		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
-	}, 60_000);
-
-	// After a run on an adapter that reports sends (Anthropic), a second run goes out through an adapter that reports
-	// no sends (here a provider stream replacement) with another block on the same base. Once that run produces
-	// provider output, the session must drop the older kept prompt so a `/btw` side turn after an idle base rebuild
-	// sends the prompt the agent holds, not the first run's block.
-	it("N11: a /btw side turn after a run on an adapter that reports no sends sends the agent's prompt", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-non-reporting-adapter-");
-		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
-		const otherGuide = "Run the focused test file after each change.";
-		let runs = 0;
-		const switchesGuide: ExtensionFactory = pi => {
-			pi.on("before_agent_start", event => {
-				runs++;
-				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
-			});
-		};
-		const hooked: string[][] = [];
-		let agentPrompt: string[] = [];
-		const { requests } = await runProcess(
-			dir,
-			undefined,
-			async session => {
-				await session.prompt("task");
-				const streamSpy = vi.spyOn(anthropicProvider, "streamAnthropic").mockImplementation((model, context) => {
-					hooked.push(context.systemPrompt ?? []);
-					const stream = new AssistantMessageEventStream();
-					const message = hookedReply(model, "seen");
-					queueMicrotask(() => {
-						stream.push({ type: "done", reason: "stop", message });
-					});
-					return stream;
-				});
-				try {
-					await session.prompt("next task");
-					await session.refreshBaseSystemPrompt();
-					agentPrompt = session.agent.state.systemPrompt;
-					await runBtwTurn(session, {
-						question: "Which prompt does the side turn send?",
-						conversationKey: "btw:non-reporting-adapter",
-						onTextDelta: () => {},
-						signal: new AbortController().signal,
-					});
-				} finally {
-					streamSpy.mockRestore();
-				}
-			},
-			{
-				extensions: [switchesGuide],
-				replaceExtensions: true,
-				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
-			},
-		);
-
-		// Preconditions: run 1 went through the real Anthropic adapter with GUIDE; run 2 and /btw went through the
-		// non-reporting adapter, so /btw must send the agent's rebuilt prompt rather than run 1's GUIDE.
-		expect(runs).toBe(2);
-		expect(requests).toHaveLength(1);
-		expect(withoutCacheControl(requests[0]?.system)).toContain(GUIDE);
-		expect(hooked).toHaveLength(2);
-		const [unreported, sideRequest] = hooked;
-		expect(unreported).toContain(otherGuide);
-		expect(sideRequest).toEqual(agentPrompt);
-	}, 60_000);
-
-	// The same while the hook's reply streams: a `/btw` side turn asked after the reply's first output, before the reply
-	// ends, must send the prompt the agent holds, not the one the first run sent.
-	it("N11: a /btw side turn during a reply from an adapter that reports no sends sends the agent's prompt", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-streaming-non-reporting-");
-		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
-		const otherGuide = "Run the focused test file after each change.";
-		let runs = 0;
-		const switchesGuide: ExtensionFactory = pi => {
-			pi.on("before_agent_start", event => {
-				runs++;
-				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
-			});
-		};
-		const hooked: string[][] = [];
-		const released = Promise.withResolvers<void>();
-		let agentPrompt: string[] = [];
-		const { requests } = await runProcess(
-			dir,
-			undefined,
-			async session => {
-				await session.prompt("task");
-				const streamSpy = vi.spyOn(anthropicProvider, "streamAnthropic").mockImplementation((model, context) => {
-					hooked.push(context.systemPrompt ?? []);
-					const holds = hooked.length === 1;
-					const stream = new AssistantMessageEventStream();
-					const message = hookedReply(model, "seen");
-					void (async () => {
-						if (holds) {
-							stream.push({ type: "start", partial: message });
-							stream.push({ type: "text_delta", contentIndex: 0, delta: "seen", partial: message });
-							await released.promise;
-						}
-						stream.push({ type: "done", reason: "stop", message });
-					})();
-					return stream;
-				});
-				const streamed = Promise.withResolvers<void>();
-				const unsubscribe = session.subscribe(event => {
-					if (event.type === "message_update") streamed.resolve();
-				});
-				try {
-					const run = session.prompt("next task");
-					await streamed.promise;
-					agentPrompt = session.agent.state.systemPrompt;
-					await runBtwTurn(session, {
-						question: "Which prompt does the side turn send?",
-						conversationKey: "btw:streaming-non-reporting-adapter",
-						onTextDelta: () => {},
-						signal: new AbortController().signal,
-					});
-					released.resolve();
-					await run;
-				} finally {
-					unsubscribe();
-					released.resolve();
-					streamSpy.mockRestore();
-				}
-			},
-			{
-				extensions: [switchesGuide],
-				replaceExtensions: true,
-				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
-			},
-		);
-
-		// Preconditions: run 1 went through the real Anthropic adapter with GUIDE; run 2, still streaming, and the side
-		// turn went through the non-reporting adapter, so the side turn sends the prompt run 2 holds, not run 1's GUIDE.
-		expect(runs).toBe(2);
-		expect(requests).toHaveLength(1);
-		expect(withoutCacheControl(requests[0]?.system)).toContain(GUIDE);
-		expect(hooked).toHaveLength(2);
-		const [streaming, sideRequest] = hooked;
-		expect(streaming).toContain(otherGuide);
-		expect(sideRequest).toEqual(agentPrompt);
-	}, 60_000);
-
-	// The second run is stopped in its payload hook, so its request never goes out, but its call arms the prompt-cache
-	// warmer, whose one-token replay later sends that run's prompt to keep the entry warm. The replay is no main request:
-	// after an idle base rebuild, a `/btw` side turn must send the prompt the first run sent, not the one the second run
-	// prepared.
-	it("N11: a /btw side turn after a warm refresh of a run stopped before its request went out sends the prompt the run before it sent", async () => {
-		using dir = TempDir.createSync("@pi-prefix-causes-n11-warm-refresh-");
-		// A prompt cache lifetime of 11 seconds has the warmer refresh the entry one second after the request.
-		await Bun.write(
-			dir.join("models.yml"),
-			gatewayModelsYml().replace(
-				"{id: claude-opus-5-5, ",
-				"{id: claude-opus-5-5, promptCache: {short: 11, long: 11}, ",
-			),
-		);
-		const otherGuide = "Run the focused test file after each change.";
-		let runs = 0;
-		const held = Promise.withResolvers<void>();
-		const released = Promise.withResolvers<void>();
-		const holdsPayload: ExtensionFactory = pi => {
-			pi.on("before_agent_start", event => {
-				runs++;
-				return { systemPrompt: [...event.systemPrompt, runs === 1 ? GUIDE : otherGuide] };
-			});
-			pi.on("before_provider_request", async () => {
-				if (runs !== 2) return undefined;
-				held.resolve();
-				await released.promise;
-				return undefined;
-			});
-			pi.on("cache_warming_decision", () => ({ action: "warm" }));
-		};
-		const { requests } = await runProcess(
-			dir,
-			undefined,
-			async session => {
-				await session.prompt("task");
-				const refreshed = Promise.withResolvers<void>();
-				const unsubscribe = session.subscribe(event => {
-					if (event.type === "cache_warming_end") refreshed.resolve();
-				});
-				try {
-					const run = session.prompt("next task");
-					await held.promise;
-					const stopped = session.abort();
-					released.resolve();
-					await stopped;
-					await run;
-					await refreshed.promise;
-				} finally {
-					unsubscribe();
-				}
-				await session.refreshBaseSystemPrompt();
-				await runBtwTurn(session, {
-					question: "Which guide was actually sent?",
-					conversationKey: "btw:warm-refresh",
-					onTextDelta: () => {},
-					signal: new AbortController().signal,
-				});
-			},
-			{ extensions: [holdsPayload], replaceExtensions: true },
-		);
-
-		// Preconditions: the second run's request never reached the endpoint, and the warmer's replay sent its block.
-		expect(runs).toBe(2);
-		expect(requests).toHaveLength(3);
-		const [prompted, replay, sideRequest] = requests;
-		expect(withoutCacheControl(replay?.system)).toContain(otherGuide);
-		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(prompted?.system));
 	}, 60_000);
 
 	/**
@@ -6830,15 +6334,14 @@ it("O9: the automatic thinking level follows each prompt on a model with a per-m
 	expect(requests[1]?.messages.filter(message => message.role === "system")).toEqual([highControl]);
 }, 60_000);
 
-// A session switch that rolls back (for instance when `onModelFallback` throws) must restore both the kept prompt for
-// side requests and the ordinary `auto` thinking baseline, rather than dropping them for the still-live session.
-it("N11/O9: a rolled-back session switch restores the kept prompt and ordinary auto thinking baseline", async () => {
+// A session switch that rolls back (for instance when `onModelFallback` throws) must restore the ordinary `auto`
+// thinking baseline, rather than dropping it for the still-live session.
+it("O9: a rolled-back session switch restores the ordinary auto thinking baseline", async () => {
 	using dir = TempDir.createSync("@pi-prefix-causes-switch-rollback-");
 	await Bun.write(
 		dir.join("models.yml"),
 		`${gatewayModelsYml()}      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}\n`,
 	);
-	const rollbackGuide = "Keep rollback state intact across failed session switches.";
 	const answers: Array<string | null> = ["low", "high"];
 	const { requests, restore } = mockGatewayFetch(turn => {
 		const sent = requests[turn - 1];
@@ -6885,11 +6388,6 @@ it("N11/O9: a rolled-back session switch restores the kept prompt and ordinary a
 		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5");
-		const addsGuide: ExtensionFactory = pi => {
-			pi.on("before_agent_start", event => ({
-				systemPrompt: [...event.systemPrompt, rollbackGuide],
-			}));
-		};
 		const { session } = await createAgentSession({
 			...gatewaySessionOptions(dir),
 			sessionManager: SessionManager.create(dir.path(), sessionsDir),
@@ -6907,7 +6405,6 @@ it("N11/O9: a rolled-back session switch restores the kept prompt and ordinary a
 			toolNames: ["read"],
 			contextFiles: [],
 			skills: [],
-			extensions: [addsGuide],
 		});
 		try {
 			await session.prompt("Task 1");
@@ -6921,15 +6418,6 @@ it("N11/O9: a rolled-back session switch restores the kept prompt and ordinary a
 				}),
 			).rejects.toThrow("fallback callback failed");
 
-			// Idle base rebuild followed by `/btw` must still send the kept prompt from Task 1.
-			await session.refreshBaseSystemPrompt();
-			await runBtwTurn(session, {
-				question: "Which guide is in effect?",
-				conversationKey: "btw:switch-rollback",
-				onTextDelta: () => {},
-				signal: new AbortController().signal,
-			});
-
 			// Ordinary turn after rollback must still keep the `low` auto baseline on claude-sonnet-4-5.
 			await session.prompt("Task 2");
 			expect(session.autoResolvedThinkingLevel()).toBe(ThinkingLevel.Low);
@@ -6938,10 +6426,8 @@ it("N11/O9: a rolled-back session switch restores the kept prompt and ordinary a
 		}
 
 		const sonnetRequests = requests.filter(request => "model" in request && request.model === "claude-sonnet-4-5");
-		expect(sonnetRequests).toHaveLength(3);
-		const [first, sideRequest, second] = sonnetRequests;
-		expect(withoutCacheControl(first?.system)).toContain(rollbackGuide);
-		expect(withoutCacheControl(sideRequest?.system)).toBe(withoutCacheControl(first?.system));
+		expect(sonnetRequests).toHaveLength(2);
+		const [first, second] = sonnetRequests;
 		expect(second?.thinking).toEqual(first?.thinking);
 	} finally {
 		restore();

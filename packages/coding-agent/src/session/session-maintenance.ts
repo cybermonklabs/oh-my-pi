@@ -562,11 +562,6 @@ export interface SessionMaintenanceHost {
 	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
 	persistEvalStateContext(): void;
 	convertToLlmForSideRequest(messages: AgentMessage[]): Message[];
-	/**
-	 * The system prompt a remote compaction sends to read the live requests' cached prefix: the last run's
-	 * `before_agent_start` override after an idle base rebuild that kept its base. A host without it sends the agent's.
-	 */
-	sideRequestSystemPrompt?(): string[];
 	/** The instruction-section notices the main requests tell and `messages` lack, as text. A host without it tells none. */
 	missingInstructionSectionNoticeTexts?(messages: readonly AgentMessage[]): string[];
 	/** The provider context a live turn sends for `summarized` + `retained`, cut to the `summarized` range, as `model` reads it. */
@@ -1817,10 +1812,9 @@ export class SessionMaintenance {
 							extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 							loadExtraContext: compactionPrep.loadMemoryContext,
 							// The prompt the live turn actually sent — a per-turn
-							// `before_agent_start` override included, even after an idle base
-							// rebuild that kept the base's bytes — so a provider-native
+							// `before_agent_start` override included — so a provider-native
 							// compaction shares the live request's cached prefix.
-							remoteSystemPrompt: this.#sideRequestSystemPrompt(),
+							remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 							convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),
 							codexCompaction,
 						},
@@ -2697,7 +2691,7 @@ export class SessionMaintenance {
 					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
 					extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 					loadExtraContext: compactionPrep.loadMemoryContext,
-					remoteSystemPrompt: this.#sideRequestSystemPrompt(),
+					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
 					// Isolate from the live turn: remote compaction transports key
 					// sticky provider sessions by sessionId, and a speculation
@@ -4131,11 +4125,6 @@ export class SessionMaintenance {
 			]) ?? [];
 		if (notices.length === 0) return hookContext;
 		return hookContext ? [...hookContext, ...notices] : notices;
-	}
-
-	/** {@link SessionMaintenanceHost.sideRequestSystemPrompt}, else the prompt the agent holds. */
-	#sideRequestSystemPrompt(): string[] {
-		return this.#host.sideRequestSystemPrompt?.() ?? this.#host.agent.state.systemPrompt;
 	}
 
 	/**
@@ -6177,7 +6166,7 @@ export class SessionMaintenance {
 									promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
 									extraContext: this.#compactionExtraContext(compactionPrep.hookContext, preparation),
 									loadExtraContext: compactionPrep.loadMemoryContext,
-									remoteSystemPrompt: this.#sideRequestSystemPrompt(),
+									remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 									metadata: this.#host.agent.metadataForProvider(candidate.provider),
 									initiatorOverride: "agent",
 									convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages),

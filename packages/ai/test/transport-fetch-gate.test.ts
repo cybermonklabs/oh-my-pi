@@ -1,10 +1,8 @@
-import * as fs from "node:fs/promises";
-import { expect, it, vi } from "bun:test";
+import { expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
 	lastDispatchOrigin,
 	transportFetch,
-	withInferenceSend,
 	withoutDispatchHold,
 	withoutDispatchReport,
 } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -159,67 +157,4 @@ it("withoutDispatchReport keeps the dispatch hold on POSTs without firing onDisp
 	expect(cleanupResponse.status).toBe(200);
 	expect(sent).toBe(2);
 	expect(dispatches).toBe(0);
-});
-
-it("withInferenceSend reports only marked requests after PI_REQ_DEBUG logging and a last abort check", async () => {
-	const model = buildModel({
-		id: "inference-send",
-		name: "Inference Send",
-		api: "anthropic-messages",
-		provider: "test-inference-send-transport",
-		baseUrl: "https://inference-send.invalid",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 4096,
-		maxTokens: 1024,
-	});
-	let reports = 0;
-	let sent = 0;
-	const onSent = () => {
-		reports++;
-	};
-	const wrapped = transportFetch(model, async () => {
-		sent++;
-		return new Response("ok", { status: 200 });
-	});
-
-	// Unmarked POST reports nothing.
-	await wrapped("https://inference-send.invalid/direct_access", { method: "POST" });
-	expect({ sent, reports }).toEqual({ sent: 1, reports: 0 });
-
-	// Marked POST reports once as it goes to fetch.
-	await wrapped("https://inference-send.invalid/v1/messages", withInferenceSend({ method: "POST" }, onSent));
-	expect({ sent, reports }).toEqual({ sent: 2, reports: 1 });
-
-	// Aborted marked POST reports nothing and never calls fetch.
-	const aborted = new AbortController();
-	aborted.abort(new Error("cancelled"));
-	await expect(
-		wrapped(
-			"https://inference-send.invalid/v1/messages",
-			withInferenceSend({ method: "POST", signal: aborted.signal }, onSent),
-		),
-	).rejects.toThrow("cancelled");
-	expect({ sent, reports }).toEqual({ sent: 2, reports: 1 });
-
-	// Failing PI_REQ_DEBUG=1 request-log write reports nothing and never calls fetch.
-	const previousDebug = Bun.env.PI_REQ_DEBUG;
-	const openSpy = vi
-		.spyOn(fs, "open")
-		.mockRejectedValueOnce(Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }));
-	Bun.env.PI_REQ_DEBUG = "1";
-	try {
-		await expect(
-			wrapped(
-				"https://inference-send.invalid/v1/messages",
-				withInferenceSend({ method: "POST", body: "{}" }, onSent),
-			),
-		).rejects.toThrow("EACCES");
-	} finally {
-		openSpy.mockRestore();
-		if (previousDebug === undefined) delete Bun.env.PI_REQ_DEBUG;
-		else Bun.env.PI_REQ_DEBUG = previousDebug;
-	}
-	expect({ sent, reports }).toEqual({ sent: 2, reports: 1 });
 });
