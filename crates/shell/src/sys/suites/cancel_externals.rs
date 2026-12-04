@@ -217,7 +217,13 @@ fn cancel_term_ends_the_externals_whole_group_before_kill_is_due() {
 	let sid = case.leader();
 	let (status, done) = case.cancel();
 	assert_eq!(status, 143);
+	// WIP red only: with OMP_RED_OBSERVER_DELAY set, this thread looks 2.5 s
+	// late, past the default 2 s grace.
+	if std::env::var_os("OMP_RED_OBSERVER_DELAY").is_some() {
+		thread::sleep(Duration::from_millis(2500));
+	}
 	until("the group terminated", || live_session(sid).is_empty());
+	let gone = Instant::now();
 	// TERM left nothing for KILL: the escalation, due a minute after the
 	// drop, had not begun its KILL step when the group was gone. It marks
 	// that step begun before it signals, so this holds however late the
@@ -226,6 +232,15 @@ fn cancel_term_ends_the_externals_whole_group_before_kill_is_due() {
 	// engine may collect its TERM exit first, and the escalation then only
 	// sweeps, after the same grace.
 	let all = case.cleanup.spawner.escalations();
+	// WIP red only: what the previous checks would have said.
+	eprintln!(
+		"red: gone {:?} after the drop, so the previous `gone < drop + DEFAULT_GRACE` is {}; fired.is_none() = {}, \
+		 kill_step.is_none() = {}",
+		all.first().map(|e| gone.saturating_duration_since(e.abandoned)),
+		all.first().is_some_and(|e| gone < e.abandoned + SpawnConfig::DEFAULT_GRACE),
+		all.first().is_some_and(|e| e.fired.is_none()),
+		all.first().is_some_and(|e| e.kill_step.is_none())
+	);
 	assert!(all.len() == 1 && all[0].scope == sid && all[0].kill_step.is_none(), "{all:?}");
 	eprintln!("detach, TERM honoured: cancel→Done {done:?}, group gone before the KILL step");
 	case.assert_clean(sid);

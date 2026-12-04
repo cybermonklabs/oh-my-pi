@@ -2147,8 +2147,11 @@ fn escalate(
 	family: &[ProcInfo],
 	journal: &Journal,
 ) {
+	// WIP red only: with OMP_RED_KILL_EARLY set, the escalation fires at once
+	// and is held up for 1.5 s between the KILL and the record of it.
+	let early = std::env::var_os("OMP_RED_KILL_EARLY").is_some();
 	let now = Instant::now();
-	if kill_at > now {
+	if kill_at > now && !early {
 		thread::sleep(kill_at - now);
 	}
 	let snap = journal.before_kill(scope, kill_at);
@@ -2158,6 +2161,9 @@ fn escalate(
 		let kill = life.take_kill(at.max(kill_at));
 		(at, kill && scope.signal(Signal::Kill).is_ok())
 	};
+	if early {
+		thread::sleep(Duration::from_millis(1500));
+	}
 	journal.after_kill(snap, at, killed);
 	journal.swept(scope.sweep(family));
 }

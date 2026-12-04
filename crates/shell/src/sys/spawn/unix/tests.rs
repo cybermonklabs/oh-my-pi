@@ -769,6 +769,12 @@ fn abandon_ends_the_whole_group_before_kill_is_due() {
 	// after the drop, had not begun when it was gone. The step is marked
 	// begun before it signals, so an early KILL cannot hide in between.
 	let all = s.escalations();
+	// WIP red only: what the previous check (`fired.is_none()`) saw.
+	eprintln!(
+		"red: at the empty group, fired.is_none() = {}, kill_step.is_none() = {}",
+		all.first().is_some_and(|e| e.fired.is_none()),
+		all.first().is_some_and(|e| e.kill_step.is_none())
+	);
 	assert!(all.len() == 1 && all[0].running && all[0].kill_step.is_none(), "{all:?}");
 }
 
