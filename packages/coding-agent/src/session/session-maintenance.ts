@@ -3658,7 +3658,7 @@ export class SessionMaintenance {
 					// same context re-runs the same plan into the same cap, so tell the
 					// model what happened and to act in smaller steps.
 					if (assistantMessage.usage.output > 0) {
-						this.#host.agent.appendMessage({
+						const reminder: Message = {
 							role: "developer",
 							content: [
 								{
@@ -3672,7 +3672,9 @@ export class SessionMaintenance {
 							],
 							attribution: "agent",
 							timestamp: Date.now(),
-						});
+						};
+						this.#host.agent.appendMessage(reminder);
+						this.#host.sessionManager.appendMessage(reminder);
 					}
 					logger.debug("Retrying response.incomplete without compaction (below threshold)", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,

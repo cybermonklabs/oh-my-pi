@@ -84,6 +84,7 @@ interface ProcessOptions {
 	model?: string;
 	compat?: Partial<Model<"anthropic-messages">["compat"]>;
 	contextFilesFromDisk?: boolean;
+	agentsMd?: string;
 	skills?: Skill[];
 	extensions?: ExtensionFactory[];
 }
@@ -142,7 +143,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			toolNames: ["read", "bash"],
 			contextFiles: options.contextFilesFromDisk
 				? undefined
-				: [{ path: dir.join("AGENTS.md"), content: "Build with make." }],
+				: [{ path: dir.join("AGENTS.md"), content: options.agentsMd ?? "Build with make." }],
 			skills: options.skills ?? [],
 			mergeDiscoveredSkillPaths: options.skills !== undefined,
 			extensions: [appendsGuide, ...(options.extensions ?? [])],
@@ -623,6 +624,102 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const [prompted, side] = requests;
 		expectContinues(prompted, side);
 		expect(side?.thinking).toEqual(prompted?.thinking);
+	}, 60_000);
+	// A reasoning-only reply that stops at the output limit with output tokens is dropped and retried with a hidden
+	// length-stop reminder (`lengthStopRetryTemplate`). The retry request carries the reminder, and after a relaunch
+	// the resumed process's first request must rebuild it in the same place and continue the last live request.
+	it("N9: a relaunch after a length-stopped reply and its retry keeps the request prefix", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-length-stop-retry-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const retried = Promise.withResolvers<void>();
+		const live = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await retried.promise;
+				await session.waitForIdle();
+			},
+			{
+				reply: turn => {
+					if (turn === 1) {
+						return streamedAnswer(
+							turn,
+							{ type: "thinking", thinking: "" },
+							[
+								{ type: "thinking_delta", thinking: "Planning the whole task." },
+								{ type: "signature_delta", signature: "sig_length_stop" },
+							],
+							"max_tokens",
+							{ cacheWriteTokens: 100 },
+						);
+					}
+					retried.resolve();
+					return answer(turn, { cacheWriteTokens: 100 });
+				},
+			},
+		);
+
+		expect(live.requests).toHaveLength(2);
+		const [, retryRequest] = live.requests;
+		expect(textOf(retryRequest?.messages)).toContain("output limit while still reasoning");
+
+		const resumed = await runProcess(dir, live.sessionFile, async session => {
+			await session.prompt("next task");
+		});
+
+		expect(resumed.requests).toHaveLength(1);
+		expectContinues(retryRequest, resumed.requests[0]);
+	}, 60_000);
+
+	// The first request goes out and is stopped before any output arrives, then an instruction section (`AGENTS.md`)
+	// changes before a second process resumes the session. The aborted reply must have recorded the first request's
+	// prompt blocks, so the resumed process restores them as its system prompt and sends the changed file as R4's tail
+	// notice instead of rewriting the system prompt.
+	it("N10: a resume after a first request whose reply stopped with no output sends that request's system prompt", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-aborted-first-prompt-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const sent = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const live = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				const run = session.prompt("task");
+				await sent.promise;
+				await session.abort();
+				released.resolve();
+				await run;
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ stopReason: "aborted", content: [] });
+			},
+			{
+				agentsMd: "Build with make.",
+				reply: turn => {
+					sent.resolve();
+					return heldOpen(answer(turn), released.promise);
+				},
+			},
+		);
+
+		const resumed = await runProcess(
+			dir,
+			live.sessionFile,
+			async session => {
+				await session.prompt("next task");
+			},
+			{ agentsMd: "Build with ninja." },
+		);
+
+		expect(live.requests).toHaveLength(1);
+		expect(resumed.requests).toHaveLength(1);
+		const [aborted] = live.requests;
+		const [first] = resumed.requests;
+		expectContinues({ ...aborted!, messages: [] }, first);
+		expect(withoutCacheControl(first?.system)).toContain("Build with make.");
+		expect(withoutCacheControl(first?.system)).not.toContain("Build with ninja.");
+		const notices = instructionSectionNotices(first!);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with ninja.");
 	}, 60_000);
 });
 

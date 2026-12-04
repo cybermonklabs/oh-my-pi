@@ -1087,7 +1087,15 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		const reply = entry.message;
-		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
+		const cachedTokens = reply.usage.cacheRead + reply.usage.cacheWrite;
+		const abortedAfterDispatch =
+			reply.stopReason === "aborted" &&
+			cachedTokens === 0 &&
+			reply.usage.input === 0 &&
+			reply.usage.output === 0 &&
+			reply.promptCacheModelKey !== undefined &&
+			scan.digest !== undefined;
+		if (reply.stopReason === "error" || (cachedTokens <= 0 && !abortedAfterDispatch)) continue;
 		const ttlMs = observedPromptCacheTtlMs(reply.usage);
 		if (ttlMs !== undefined) scan.reported = { provider: reply.provider, model: reply.model, ttlMs };
 		const reported = scan.reported;
@@ -7847,8 +7855,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptCacheDispatch.get(context)?.();
 	}
 
-	/** Keeps the first system prompt dispatched on each append-only model. */
+	/** Marks the captured primary call dispatched and keeps the first system prompt on each append-only model. */
 	recordDispatchedSystemPrompt(model: Model, context: Context): void {
+		this.#tools.markPrimaryCallDispatched();
 		if (isAppendOnlyModel(model)) this.#tools.appendOnlyPrompt.record(model, context.systemPrompt ?? []);
 	}
 
