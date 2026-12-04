@@ -104,7 +104,7 @@ import type { AgentSessionDisposeOptions } from "../session/agent-session-types"
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
 import type { AuthStorage } from "../session/auth-storage";
-import { CostCapError, type CostGateApi, type RequestCapRefusal } from "../session/cost-gate";
+import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import type { CyberPolicyClosureApi } from "../session/cyber-policy-closure";
 import {
 	INTERRUPTED_TURN_ERROR,
@@ -2635,13 +2635,12 @@ async function driveSessionToResult(
 	let error: string | undefined;
 	let aborted = false;
 	let abortReasonText: string | undefined;
-	// Cap refusals are terminal: do not retry the prompt or send a reminder.
-	const refusalBefore = session.requestCapRefusal;
-	const requestCapRefusal = (): RequestCapRefusal | undefined => {
-		const refusal = session.requestCapRefusal;
+	// Cost-cap refusals are terminal: no retry or reminder can be sent until the cap is raised.
+	const refusalBefore = session.costCapRefusal;
+	const costCapRefusal = (): CostCapRefusal | undefined => {
+		const refusal = session.costCapRefusal;
 		return refusal !== refusalBefore ? refusal : undefined;
 	};
-	const modelCallCapReached = (): boolean => requestCapRefusal()?.code === "model_call_cap";
 	const checkAbort = () => {
 		if (abortSignal.aborted) {
 			aborted = monitor.isAbortedRun();
@@ -2690,9 +2689,7 @@ async function driveSessionToResult(
 			} catch (err) {
 				if (!(err instanceof PromptDroppedError)) throw err;
 			}
-			const refusal = requestCapRefusal();
-			// Stop this dispatch without retrying; the run outcome below reports the refusal.
-			if (refusal?.code === "model_call_cap") return;
+			const refusal = costCapRefusal();
 			if (refusal) throw new CostCapError(refusal);
 			if (forceFinalYield) monitor.markFinalYieldForced(false);
 			if (attempt === MAX_PROMPT_DISPATCH_ATTEMPTS) {
@@ -2749,7 +2746,6 @@ async function driveSessionToResult(
 			let retryCount = 0;
 			let retriesForced = false;
 			while (!monitor.yieldCalled() && retryCount < MAX_YIELD_RETRIES && !abortSignal.aborted) {
-				if (modelCallCapReached()) break;
 				// A budget stop collapses the reminder ladder to a single forced
 				// final yield: wait for the stop's session abort to settle, then
 				// prompt once with the wrap-up reminder + named tool choice.
@@ -2843,10 +2839,8 @@ async function driveSessionToResult(
 		// model error, skip the barrier; teardown reaps their jobs.
 		let asyncPendingNoticeSent = false;
 		while (!abortSignal.aborted) {
-			if (modelCallCapReached()) break;
 			if (!monitor.yieldCalled()) {
 				await runYieldLadder();
-				if (modelCallCapReached()) break;
 				if (
 					!monitor.yieldCalled() &&
 					(monitor.budgetStopRequested() ||
@@ -2933,9 +2927,9 @@ async function driveSessionToResult(
 			exitCode = 1;
 		}
 
-		// A cap refused a request mid-run (the loop stops before the model call
+		// The cap refused a request mid-run (the loop stops before the model call
 		// without throwing): its message is why the run produced no result.
-		const refusal = requestCapRefusal();
+		const refusal = costCapRefusal();
 		if (!delivered && refusal && !aborted) {
 			exitCode = 1;
 			error ??= refusal.message;

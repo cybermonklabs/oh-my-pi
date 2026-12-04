@@ -6997,12 +6997,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				const compactionPrompt = prompt.render(planModeCompactInstructionsPrompt, {
 					planFilePath: options.planFilePath,
 				});
-				// Pin the plan reference path BEFORE compaction so any user messages
-				// queued during the compaction await (which `handleCompactCommand`
-				// flushes via `flushCompactionQueue` before returning) see the
-				// approved plan in `#buildPlanReferenceMessage`. Reassignment after
-				// the try/finally is idempotent and kept for the !compactBeforeExecute
-				// branch.
+				// Approve before compaction so the turns flushed during that wait can carry this approval.
+				// Compaction resets delivery, not the approval itself.
 				this.session.setPlanReferencePath(options.planFilePath);
 				// Ride the plan-mode distillation prompt through as `internalGuidance`
 				// so it reaches native summarization without leaking into the public
@@ -7038,7 +7034,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			previousPresentation.mounted,
 			previousPresentation.registered,
 		);
-		this.session.setPlanReferencePath(options.planFilePath);
+		if (!options.preserveContext || !options.compactBeforeExecute) {
+			this.session.setPlanReferencePath(options.planFilePath);
+		}
 		this.sessionManager.appendModeChange("none", { approvedPlanFilePath: options.planFilePath });
 		try {
 			const autosaved = await autosaveApprovedPlan({

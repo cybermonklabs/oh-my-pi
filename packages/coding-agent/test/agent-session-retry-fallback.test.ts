@@ -4,6 +4,7 @@ import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { createCompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction";
+import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	type AnthropicFallbackCreditHandle,
 	type Api,
@@ -27,14 +28,17 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { formatModelString, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	installRetryFallbackRole,
 	type ServingModel,
@@ -42,16 +46,19 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { gatewaySessionOptions } from "./helpers/anthropic-gateway";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { servedByCredential } from "./helpers/served-by-credential";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
-import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgPersonality, cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 type AutoRetryStartEvent = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
@@ -520,6 +527,84 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe(primaryModel.provider);
 	});
 
+	it.each([
+		{ label: "uses the configured fallback", hold: "recoverability" },
+		{ label: "reports a pool refusal", hold: "refusal" },
+	])("tagged opening credential preflight $label", async ({ hold }) => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
+		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+		const refusal =
+			hold === "refusal" ? new AIError.AccountPoolUnavailableError(primaryModel.provider, undefined) : undefined;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.modelFallback": refusal === undefined,
+			"retry.usageAwareFallback": false,
+			"retry.fallbackChains": { "anthropic/*": [fallbackSelector] },
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+			if (model.provider !== primaryModel.provider) return getApiKey(model, sessionId, options);
+			if (hold !== "recoverability") {
+				started.resolve();
+				await release.promise;
+			}
+			if (refusal) throw refusal;
+			return undefined;
+		});
+		vi.spyOn(modelRegistry, "missingKeyMayRecover").mockImplementation(async () => {
+			if (hold === "recoverability") {
+				started.resolve();
+				await release.promise;
+			}
+			return false;
+		});
+		const health = vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+		const requestedModels: string[] = [];
+		const current = new AgentSession({
+			agent: createFallbackAgent(primaryModel, requestedModels),
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		session = current;
+		const manager = current.sessionManager;
+		const entries = manager.getEntries().filter(entry => entry.type === "model_change");
+		const tag = "bridge-msg-1";
+		const sending = sendSessionUserInput(current, "Work while the primary is logged out", { tag });
+		try {
+			await withTimeout(started.promise, 2_000, "the tagged input did not reach the credential check");
+			expect(current.withdrawQueued([tag], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [tag] });
+			release.resolve();
+			if (refusal) {
+				await expect(sending).rejects.toBe(refusal);
+			} else {
+				expect(await sending).toEqual({ handled: "prompt" });
+			}
+
+			const fallbackProbes = health.mock.calls.filter(([, options]) => options.modelId === fallbackModel.id);
+			const finalEntries = manager.getEntries().filter(entry => entry.type === "model_change");
+			if (refusal) {
+				expect(fallbackProbes).toEqual([]);
+				expect(requestedModels).toEqual([]);
+				expect(current.model?.id).toBe(primaryModel.id);
+				expect(finalEntries).toEqual(entries);
+			} else {
+				expect(fallbackProbes.length).toBeGreaterThan(0);
+				expect(requestedModels).toEqual([fallbackSelector]);
+				expect(current.model?.id).toBe(fallbackModel.id);
+				expect(finalEntries).toHaveLength(entries.length + 1);
+			}
+		} finally {
+			release.resolve();
+			await sending.catch(() => {});
+		}
+	});
+
 	/** Contexts sent to the model, one per request, plus the `Fallback:` notices each one carries. */
 	function recordRequests(
 		requestContexts: string[],
@@ -527,7 +612,7 @@ describe("AgentSession retry fallback", () => {
 		primaryModel: Model,
 		settings: Settings,
 		tools: AgentTool<any, any>[] = [],
-	): void {
+	): AgentSession {
 		const mock = createMockModel();
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
@@ -541,6 +626,7 @@ describe("AgentSession retry fallback", () => {
 			},
 		});
 		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		return session;
 	}
 
 	const fallbackNotices = (context: string): string[] => context.match(/Fallback: [^"\\]*/g) ?? [];
@@ -828,6 +914,116 @@ describe("AgentSession retry fallback", () => {
 		expect(requestContexts[2]).toContain("An aside for the end of the run");
 		expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${primarySelector} → ${fallbackSelector}`]);
 	});
+
+	it.each(["steer", "followUp", "aside"] as const)(
+		"keeps the fallback notice pending when its sole %s is withdrawn before the request (retry.fallbackNotice)",
+		async kind => {
+			const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+			if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
+			const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
+			const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+			const notice = `Fallback: ${primarySelector} → ${fallbackSelector}`;
+			const requestContexts: string[] = [];
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackNotice": true,
+				"retry.fallbackChains": { default: [fallbackSelector] },
+			});
+			settings.setModelRole("default", primarySelector);
+			const current = recordRequests(
+				requestContexts,
+				model =>
+					model.provider === primaryModel.provider
+						? { throw: "overloaded_error: provider returned error 503" }
+						: { content: ["served by the fallback"] },
+				primaryModel,
+				settings,
+			);
+			const fallbackReady = Promise.withResolvers<void>();
+			const releaseFallback = Promise.withResolvers<void>();
+			const carrierReady = Promise.withResolvers<string>();
+			const releaseCarrier = Promise.withResolvers<void>();
+			const tag = "bridge-msg-1";
+			const carrierText = "question withdrawn before the request";
+			let holdFallback = true;
+			const removeGate = current.agent.addBeforeModelCall(async context => {
+				const request = JSON.stringify(context.messages);
+				if (request.includes(carrierText)) {
+					carrierReady.resolve(request);
+					await releaseCarrier.promise;
+				} else if (holdFallback && current.model?.id === fallbackModel.id) {
+					holdFallback = false;
+					fallbackReady.resolve();
+					await releaseFallback.promise;
+				}
+			});
+			const notices = () =>
+				current.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE);
+			const running = current.prompt("Work on the first task");
+			try {
+				await withTimeout(fallbackReady.promise, 2_000, "fallback request did not reach the gate");
+				expect(await sendSessionUserInput(current, carrierText, { deliverAs: kind, tag })).toEqual({
+					handled: "prompt",
+				});
+				releaseFallback.resolve();
+				const prepared = await withTimeout(carrierReady.promise, 2_000, "queued input did not reach the request");
+				expect(fallbackNotices(prepared)).toEqual([notice]);
+				expect(requestContexts).toHaveLength(2);
+				expect(requestContexts.every(request => fallbackNotices(request).length === 0)).toBe(true);
+				expect(notices()).toEqual([]);
+				const before = current.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "message" && entry.message.role === "assistant");
+				const result = current.withdrawQueued([tag], { forInterrupt: true });
+				const aborting = current.abort({ reason: USER_INTERRUPT_LABEL });
+				releaseCarrier.resolve();
+				await aborting;
+				await running;
+				await current.waitForIdle();
+				expect(result).toEqual({
+					withdrawn: [
+						expect.objectContaining({
+							tag,
+							queue: kind === "steer" ? "steering" : kind,
+							state: kind === "aside" ? "drained" : "dequeued",
+						}),
+					],
+					taken: [],
+				});
+				expect(requestContexts).toHaveLength(2);
+				expect(
+					current.sessionManager
+						.getBranch()
+						.filter(entry => entry.type === "message" && entry.message.role === "assistant"),
+				).toEqual(before);
+				expect(notices()).toEqual([]);
+				expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(carrierText);
+
+				await current.prompt("Work on an independent task");
+				await current.waitForIdle();
+				expect(requestContexts).toHaveLength(3);
+				expect(requestContexts[2]).toContain("Work on an independent task");
+				expect(requestContexts[2]).not.toContain(carrierText);
+				expect(fallbackNotices(requestContexts[2])).toEqual([notice]);
+				expect(notices()).toHaveLength(1);
+				await current.prompt("Continue the independent task");
+				await current.waitForIdle();
+				expect(requestContexts).toHaveLength(4);
+				expect(fallbackNotices(requestContexts[3])).toEqual([notice]);
+				expect(notices()).toHaveLength(1);
+			} finally {
+				releaseFallback.resolve();
+				releaseCarrier.resolve();
+				removeGate();
+				if (current.isStreaming) await current.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		},
+	);
 
 	it("adds no notice for a fallback move no turn was served on once the model is switched by hand (retry.fallbackNotice)", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -2292,6 +2488,731 @@ describe("AgentSession retry fallback", () => {
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 	});
+
+	it.each([
+		"steer",
+		"followUp",
+		"idle drain",
+		"coalesced independent continuation",
+		"surviving steer",
+		"newer selection",
+		"later dequeue hook",
+		"claimed preparation",
+		"held settings",
+		"accepted held settings",
+	] as const)("settles a held queued usage fallback after withdrawal (%s)", async scenario => {
+		const heldSettings = scenario === "held settings" || scenario === "accepted held settings";
+		const primary = getBundledModel("anthropic", heldSettings ? "claude-opus-5-5" : "claude-sonnet-4-5");
+		const fallback = getBundledModel("anthropic", "claude-sonnet-4-6");
+		if (!primary || !fallback) throw new Error("Expected bundled test models");
+		const fallbackSelector = formatModelString(fallback);
+		const primarySelector = formatModelString(primary);
+		const independent = scenario === "coalesced independent continuation";
+		const independentText = "Answer the independent request";
+		const tag = "bridge-msg-withdrawn";
+		const text = "Withdraw me before the queue claim";
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			includeModelInPrompt: false,
+			inlineToolDescriptors: "off",
+			"providers.cacheRetention": "long",
+			"retry.usageAwareFallback": true,
+			"retry.usageReservePolicy": "auto",
+			"retry.fallbackChains": { default: [`${fallbackSelector}:low`] },
+			"edit.modelVariants": { [fallback.id]: "replace" },
+		});
+		settings.setModelRole("default", primarySelector);
+		let depleted = false;
+		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+			depleted && options.modelId === primary.id
+				? { state: "depleted", accounts: [] }
+				: { state: "healthy", accounts: [] },
+		);
+		const streamStarted = Promise.withResolvers<void>();
+		const firstResponse = Promise.withResolvers<MockResponse>();
+		const requestedModels: string[] = [];
+		const mock = createMockModel({
+			responses: [
+				() => {
+					streamStarted.resolve();
+					return firstResponse.promise;
+				},
+				{ content: ["surviving input answered"] },
+			],
+		});
+		const edit: AgentTool = {
+			name: "edit",
+			label: "Edit",
+			description: "Edit a file",
+			parameters: type({}),
+			execute: async () => {
+				throw new Error("Unexpected tool call");
+			},
+		};
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primary, systemPrompt: ["Test"], tools: [edit], messages: [] },
+			streamFn: (model, context, options) => {
+				requestedModels.push(formatModelString(model));
+				return mock.stream(model, context, options);
+			},
+		});
+		const rebuilding = Promise.withResolvers<void>();
+		const releaseRebuild = Promise.withResolvers<void>();
+		const laterHookStarted = Promise.withResolvers<void>();
+		const releaseLaterHook = Promise.withResolvers<void>();
+		const newerSelected = Promise.withResolvers<void>();
+		const fallbackEvents: AgentSessionEvent[] = [];
+		let fallbackRenders = 0;
+		const current: AgentSession = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			operatorPromptDigest: heldSettings ? "test-operator" : undefined,
+			toolRegistry: new Map([[edit.name, edit]]),
+			thinkingLevel: Effort.High,
+			rebuildSystemPrompt: async () => {
+				const active = current.model;
+				const variant = active && editVariantForModel(settings, formatModelString(active));
+				const personality = cfgPersonality.get(current.toolCallSettings ?? settings);
+				const extra = heldSettings ? [`personality:${personality}`] : [];
+				const settingsRead = new Map([[cfgPersonality, personality]]);
+				if (variant === "replace") {
+					const render = ++fallbackRenders;
+					rebuilding.resolve();
+					await releaseRebuild.promise;
+					return { systemPrompt: [`edit:replace:${render}`, ...extra], settingsRead };
+				}
+				return { systemPrompt: [`edit:${variant ?? "hashline"}`, ...extra], settingsRead };
+			},
+		});
+		session = current;
+		current.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+		await current.refreshBaseSystemPrompt();
+		if (scenario === "later dequeue hook" || heldSettings) {
+			agent.addBeforeQueuedMessageDequeueHook(async () => {
+				laterHookStarted.resolve();
+				await releaseLaterHook.promise;
+			});
+		} else if (scenario === "claimed preparation") {
+			const prepare = agent.prepareQueuedMessages!;
+			agent.prepareQueuedMessages = async (messages, signal, queue) => {
+				const preparation = await prepare(messages, signal, queue);
+				laterHookStarted.resolve();
+				await releaseLaterHook.promise;
+				return preparation;
+			};
+		}
+		const setSystemPrompt = vi.spyOn(agent, "setSystemPrompt");
+		const selectionEntries = () =>
+			current.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+		const before = selectionEntries();
+		const running = current.prompt("Start on the primary");
+		let selecting: Promise<{ switched: boolean }> | undefined;
+		try {
+			await withTimeout(streamStarted.promise, 2_000, "primary stream did not start");
+			if (heldSettings) {
+				const previous = cfgPersonality.get(settings);
+				cfgPersonality.set(settings, "friendly");
+				await current.holdToolDeclarationChange([{ setting: cfgPersonality, previous }]);
+				expect(current.sessionManager.getEntries()).toContainEqual(
+					expect.objectContaining({ type: "custom", customType: "system-prompt-hold" }),
+				);
+				expect(current.withheldPromptBuild).toContain("personality:friendly");
+				// The original model's cache remains warm. An accepted switch to a
+				// different model still makes its held settings due.
+				const touchedAt = Date.now();
+				vi.spyOn(current, "observedPromptCacheEntry").mockImplementation(() =>
+					current.model?.id === primary.id
+						? {
+								model: primary,
+								tier: "long",
+								touchedAt,
+								promptTokens: 1_000,
+								refreshMissed: false,
+								inferred: true,
+							}
+						: undefined,
+				);
+				expect(agent.state.systemPrompt).toEqual(["edit:hashline", `personality:${previous}`]);
+			}
+			depleted = true;
+			if (scenario === "idle drain" || independent) {
+				firstResponse.resolve({ content: ["primary done"] });
+				await running;
+				await current.waitForIdle();
+				await current.runModeExitTeardown(async () => {
+					agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now(), tag });
+				});
+			} else {
+				expect(
+					await sendSessionUserInput(current, text, {
+						deliverAs: scenario === "followUp" ? "followUp" : "steer",
+						tag,
+					}),
+				).toEqual({ handled: "prompt" });
+				if (scenario === "surviving steer") await current.steer("Keep this queued input");
+				firstResponse.resolve({ content: ["primary done"], usage: { input: 1_000, cacheWrite: 1_000 } });
+			}
+			await withTimeout(rebuilding.promise, 2_000, "fallback did not reach the model-dependent prompt rebuild");
+			expect(current.model?.id).toBe(fallback.id);
+			expect(agent.state.systemPrompt).toEqual(
+				heldSettings ? ["edit:hashline", "personality:default"] : ["edit:hashline"],
+			);
+			if (scenario === "newer selection") {
+				// Deliberately choose the same candidate. Model identity does not grant
+				// the withdrawn input ownership of this newer selection.
+				const setModel = agent.setModel.bind(agent);
+				vi.spyOn(agent, "setModel").mockImplementation(model => {
+					setModel(model);
+					newerSelected.resolve();
+				});
+				selecting = current.setModel(fallback);
+				await withTimeout(newerSelected.promise, 2_000, "newer model was not selected");
+			}
+			if (scenario === "surviving steer") current.setThinkingLevel(Effort.Medium);
+			if (scenario === "later dequeue hook" || scenario === "claimed preparation" || heldSettings) {
+				releaseRebuild.resolve();
+				await withTimeout(laterHookStarted.promise, 2_000, "the queue preparation gate did not start");
+				expect(agent.state.systemPrompt).toEqual(
+					heldSettings ? ["edit:replace:1", "personality:default"] : ["edit:replace:1"],
+				);
+				if (scenario === "later dequeue hook") expect(selectionEntries()).toEqual(before);
+			}
+			if (scenario === "accepted held settings") {
+				releaseLaterHook.resolve();
+				await running;
+				await current.waitForIdle();
+				expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
+				expect(mock.calls[1]?.context.systemPrompt).toContain("edit:replace:1");
+				expect(agent.state.systemPrompt).toContain("personality:friendly");
+				expect(fallbackEvents).toHaveLength(1);
+				return;
+			}
+			if (independent) {
+				agent.replaceMessages([
+					...agent.state.messages,
+					{ role: "user", content: independentText, timestamp: Date.now() },
+				]);
+				current.resumeAfterAskReanswer();
+			}
+
+			const result = current.withdrawQueued([tag]);
+			expect(result.withdrawn).toEqual([
+				expect.objectContaining({
+					tag,
+					state: "queued",
+					queue: scenario === "followUp" ? "followUp" : "steering",
+				}),
+			]);
+			expect(result.taken).toEqual([]);
+			releaseRebuild.resolve();
+			releaseLaterHook.resolve();
+			await selecting;
+			await running;
+			await withTimeout(current.waitForIdle(), 2_000, "session did not settle after withdrawal");
+
+			const kept = scenario === "surviving steer" || independent;
+			const explicit = scenario === "newer selection";
+			expect(current.model?.id).toBe(kept || explicit ? fallback.id : primary.id);
+			expect(agent.state.systemPrompt).toEqual([
+				kept ? "edit:replace:1" : explicit ? "edit:replace:2" : "edit:hashline",
+				...(heldSettings ? ["personality:default"] : []),
+			]);
+			expect(requestedModels).toEqual(kept ? [primarySelector, fallbackSelector] : [primarySelector]);
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(text);
+			expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(text);
+			if (kept) {
+				expect(current.thinkingLevel).toBe(independent ? Effort.Low : Effort.Medium);
+				expect(JSON.stringify(mock.calls[1].context.messages)).toContain(
+					independent ? independentText : "Keep this queued input",
+				);
+				expect(selectionEntries()).toContainEqual(
+					expect.objectContaining({
+						type: "model_change",
+						model: fallbackSelector,
+						resolvedModelIsFallback: true,
+					}),
+				);
+				expect(fallbackEvents).toHaveLength(1);
+			} else {
+				if (scenario !== "later dequeue hook" && scenario !== "claimed preparation") {
+					expect(setSystemPrompt.mock.calls).not.toContainEqual([["edit:replace:1"]]);
+				}
+				const fallbackEntries = selectionEntries().filter(
+					entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE,
+				);
+				expect(fallbackEntries).toEqual([]);
+				expect(fallbackEvents).toEqual([]);
+				if (!explicit) {
+					expect(current.thinkingLevel).toBe(Effort.High);
+					expect(selectionEntries()).toEqual(before);
+				}
+			}
+			if (heldSettings) {
+				depleted = false;
+				await current.prompt("Check the actual prompt on the restored model");
+				expect(requestedModels).toEqual([primarySelector, primarySelector]);
+				expect(mock.calls[1]?.context.systemPrompt).toContain("personality:default");
+				expect(mock.calls[1]?.context.systemPrompt).not.toContain("personality:friendly");
+				expect(mock.calls[1]?.context.systemPrompt).toContain("edit:hashline");
+			}
+		} finally {
+			firstResponse.resolve({ content: ["primary done"] });
+			releaseRebuild.resolve();
+			releaseLaterHook.resolve();
+			await selecting?.catch(() => {});
+			await running.catch(() => {});
+		}
+	});
+
+	it.each(["withdrawn", "delivered", "newer effort", "native abort", "superseded"] as const)(
+		"settles a queue-only fallback after provider credential resolution (%s)",
+		async scenario => {
+			const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = getBundledModel("anthropic", "claude-sonnet-5-5");
+			if (!primary || !fallback) throw new Error("Expected bundled test models");
+			const primarySelector = formatModelString(primary);
+			const fallbackSelector = formatModelString(fallback);
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "auto",
+				"retry.fallbackChains": { default: [`${fallbackSelector}:high`] },
+			});
+			settings.setModelRole("default", primarySelector);
+			let depleted = false;
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+				depleted && options.modelId === primary.id
+					? { state: "depleted", accounts: [] }
+					: { state: "healthy", accounts: [] },
+			);
+			const firstStarted = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const resolvingCredential = Promise.withResolvers<AbortSignal | undefined>();
+			const releaseCredential = Promise.withResolvers<string>();
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						firstStarted.resolve();
+						await releaseFirst.promise;
+						return { content: ["primary answered"] };
+					},
+					{ content: ["fallback answered"] },
+				],
+			});
+			const agent = new Agent({
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				getApiKey: model =>
+					model.id === fallback.id
+						? ({ signal }) => {
+								resolvingCredential.resolve(signal);
+								return releaseCredential.promise;
+							}
+						: "test-key",
+				streamFn: mock.stream,
+			});
+			const current = new AgentSession({
+				agent,
+				settings,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(),
+				thinkingLevel: Effort.Low,
+			});
+			session = current;
+			const fallbackEvents: AgentSessionEvent[] = [];
+			current.subscribe(event => {
+				if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+			});
+			const fallbackEntries = () =>
+				current.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE);
+			const tag = "bridge-msg-credential";
+			const text = "chillax before answering the queued question";
+			const firstQueueClaim = Promise.withResolvers<void>();
+			const releaseFirstClaim = Promise.withResolvers<void>();
+			const detachments: (() => void)[] = [];
+			if (scenario === "superseded") {
+				const onQueueChange = agent.onQueueChange.bind(agent);
+				vi.spyOn(agent, "onQueueChange").mockImplementation(listener => {
+					const detach = vi.fn(onQueueChange(listener));
+					detachments.push(detach);
+					return detach;
+				});
+				agent.addBeforeQueuedMessageDequeueHook(async () => {
+					firstQueueClaim.resolve();
+					await releaseFirstClaim.promise;
+				});
+			}
+			const running = current.prompt("Start on the primary");
+			try {
+				await withTimeout(firstStarted.promise, 2_000, "the primary request did not start");
+				depleted = true;
+				if (scenario !== "superseded") {
+					expect(await sendSessionUserInput(current, text, { tag, deliverAs: "followUp" })).toEqual({
+						handled: "prompt",
+					});
+				}
+				releaseFirst.resolve();
+				if (scenario === "superseded") {
+					await running;
+					await current.waitForIdle();
+					await current.runModeExitTeardown(async () => {
+						agent.followUp({ role: "user", content: text, timestamp: Date.now(), tag });
+					});
+					await withTimeout(firstQueueClaim.promise, 2_000, "the first fallback did not reach dequeue");
+					expect(detachments).toHaveLength(1);
+					expect(detachments[0]).not.toHaveBeenCalled();
+					await current.setModel(primary);
+					expect(
+						await sendSessionUserInput(current, "Steering after the explicit model selection", {
+							tag: "bridge-msg-after-selection",
+							deliverAs: "steer",
+						}),
+					).toEqual({ handled: "prompt" });
+					releaseFirstClaim.resolve();
+				}
+				const credentialSignal = await withTimeout(
+					resolvingCredential.promise,
+					2_000,
+					"the fallback request did not reach credentials",
+				);
+				expect(current.model?.id).toBe(fallback.id);
+				expect(fallbackEvents).toEqual([]);
+				expect(fallbackEntries()).toEqual([]);
+				expect(mock.calls).toHaveLength(1);
+				if (scenario === "superseded") {
+					expect(detachments).toHaveLength(2);
+					expect(detachments[0]).toHaveBeenCalledTimes(1);
+					expect(detachments[1]).not.toHaveBeenCalled();
+				}
+				if (scenario === "newer effort") current.setThinkingLevel(Effort.Medium);
+
+				if (scenario === "withdrawn") {
+					expect(current.withdrawQueued([tag], { forInterrupt: true }).withdrawn).toEqual([
+						expect.objectContaining({ tag, state: "dequeued" }),
+					]);
+				}
+				if (scenario === "withdrawn" || scenario === "native abort") {
+					const aborting = current.abort({ reason: USER_INTERRUPT_LABEL });
+					depleted = false;
+					releaseCredential.resolve("test-key");
+					await aborting;
+					expect(credentialSignal?.aborted).toBe(true);
+				} else {
+					releaseCredential.resolve("test-key");
+				}
+				await running;
+				await current.waitForIdle();
+
+				if (scenario === "withdrawn") {
+					expect(current.model?.id).toBe(primary.id);
+					expect(fallbackEvents).toEqual([]);
+					expect(fallbackEntries()).toEqual([]);
+					expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(tag);
+					expect(mock.calls).toHaveLength(1);
+				} else {
+					expect(current.model?.id).toBe(fallback.id);
+					expect(fallbackEvents).toHaveLength(1);
+					expect(fallbackEntries()).toHaveLength(1);
+					if (scenario !== "native abort") {
+						expect(JSON.stringify(mock.calls[1]?.context.messages)).toContain(text);
+					}
+				}
+				if (scenario === "delivered" || scenario === "newer effort") {
+					const effort = scenario === "newer effort" ? Effort.Medium : Effort.Low;
+					expect(mock.calls[1]?.options?.reasoning).toBe(effort);
+					expect(current.thinkingLevel).toBe(effort);
+				}
+				if (scenario === "superseded") expect(detachments[1]).toHaveBeenCalledTimes(1);
+			} finally {
+				releaseFirst.resolve();
+				releaseFirstClaim.resolve();
+				releaseCredential.resolve("test-key");
+				if (current.isStreaming) await current.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		},
+	);
+
+	it("restores the previous model after withdrawing an SDK-fitted queue-only fallback", async () => {
+		const catalogSettings = Settings.isolated({ extendedContext: false });
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: catalogSettings });
+		const primary = modelRegistry.find("openai", "gpt-4o-mini");
+		const fallback = modelRegistry.find("openai", "gpt-5.6-terra");
+		if (!primary || !fallback) throw new Error("Expected bundled test models");
+		expect(fallback.contextWindow).toBe(272_000);
+		const settings = Settings.isolated({
+			extendedContext: true,
+			"compaction.enabled": false,
+			"retry.usageAwareFallback": true,
+			"retry.usageReservePolicy": "auto",
+			"retry.fallbackChains": { default: [`${formatModelString(fallback)}:high`] },
+		});
+		settings.setModelRole("default", formatModelString(primary));
+		let depleted = false;
+		vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) =>
+			depleted && options.modelId === primary.id
+				? { state: "depleted", accounts: [] }
+				: { state: "healthy", accounts: [] },
+		);
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<MockResponse>();
+		const resolvingCredential = Promise.withResolvers<AbortSignal | undefined>();
+		const releaseCredential = Promise.withResolvers<string>();
+		const mock = createMockModel({
+			responses: [
+				() => {
+					firstStarted.resolve();
+					return releaseFirst.promise;
+				},
+				{ content: ["next question answered"] },
+			],
+		});
+		const { session: current } = await createAgentSession({
+			...gatewaySessionOptions(tempDir),
+			modelRegistry,
+			settings,
+			model: primary,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			contextFiles: [],
+			skills: [],
+			toolNames: ["read"],
+			getApiKey: model =>
+				model.id === fallback.id
+					? ({ signal }) => {
+							resolvingCredential.resolve(signal);
+							return releaseCredential.promise;
+						}
+					: "test-key",
+		});
+		session = current;
+		const priorModel = current.model;
+		if (!priorModel) throw new Error("Expected an initial model");
+		const requests: Model[] = [];
+		current.agent.streamFn = (model, context, options) => {
+			requests.push(model);
+			return mock.stream(model, context, options);
+		};
+		const fallbackEvents: AgentSessionEvent[] = [];
+		current.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+		const selectionEntries = () =>
+			current.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+		const before = selectionEntries();
+		const tag = "bridge-msg-fitted-fallback";
+		const text = "Answer the queued question";
+		const running = current.prompt("Start on the primary");
+		try {
+			await withTimeout(firstStarted.promise, 2_000, "the primary request did not start");
+			depleted = true;
+			expect(await sendSessionUserInput(current, text, { tag, deliverAs: "followUp" })).toEqual({
+				handled: "prompt",
+			});
+			releaseFirst.resolve({ content: ["primary answered"] });
+			const credentialSignal = await withTimeout(
+				resolvingCredential.promise,
+				2_000,
+				"the fitted fallback request did not reach credentials",
+			);
+			expect(current.model).toMatchObject({ id: fallback.id, contextWindow: 1_050_000 });
+			expect(selectionEntries()).toEqual(before);
+			expect(fallbackEvents).toEqual([]);
+			expect(requests).toEqual([priorModel]);
+
+			expect(current.withdrawQueued([tag], { forInterrupt: true }).withdrawn).toEqual([
+				expect.objectContaining({ tag, state: "dequeued" }),
+			]);
+			const aborting = current.abort({ reason: USER_INTERRUPT_LABEL });
+			depleted = false;
+			releaseCredential.resolve("test-key");
+			await aborting;
+			await running;
+			await current.waitForIdle();
+
+			expect(credentialSignal?.aborted).toBe(true);
+			expect(current.model).toMatchObject({ id: primary.id, contextWindow: priorModel.contextWindow });
+			expect(current.model).toBe(priorModel);
+			expect(selectionEntries()).toEqual(before);
+			expect(fallbackEvents).toEqual([]);
+			expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(tag);
+			expect(requests).toEqual([priorModel]);
+
+			await current.prompt("Answer a new question on the restored model");
+			expect(requests).toEqual([priorModel, priorModel]);
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).not.toContain(text);
+		} finally {
+			releaseFirst.resolve({ content: ["primary answered"] });
+			releaseCredential.resolve("test-key");
+			if (current.isStreaming) await current.abort({ reason: USER_INTERRUPT_LABEL });
+			await running;
+		}
+	});
+
+	it.each(["compaction-queued-message", "auto-continue-queued-message", "frame-rescue-queued-message"] as const)(
+		"cancels a usage fallback owned only by %s",
+		async source => {
+			const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = getBundledModel("anthropic", "claude-sonnet-4-6");
+			if (!primary || !fallback) throw new Error("Expected bundled test models");
+			const settings = Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.autoContinue": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.thresholdTokens": 150_000,
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "auto",
+				"retry.fallbackChains": { default: [`${formatModelString(fallback)}:low`] },
+				"edit.modelVariants": { [fallback.id]: "replace" },
+			});
+			settings.setModelRole("default", formatModelString(primary));
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+				options.modelId === primary.id ? { state: "depleted", accounts: [] } : { state: "healthy", accounts: [] },
+			);
+			const manager = SessionManager.inMemory(tempDir.path());
+			const reply: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "A completed answer" }],
+				provider: primary.provider,
+				api: primary.api,
+				model: primary.id,
+				stopReason: "stop",
+				usage: { ...emptyUsage(), input: 190_000, output: 200, totalTokens: 190_200 },
+				timestamp: Date.now(),
+			};
+			const earlier: Message[] = [
+				{ role: "user", content: "Initial request", timestamp: reply.timestamp - 4 },
+				{ ...reply, usage: emptyUsage(), timestamp: reply.timestamp - 3 },
+				{ role: "user", content: "Please summarize this work", timestamp: reply.timestamp - 2 },
+			];
+			for (const message of earlier) manager.appendMessage(message);
+			const mock = createMockModel({ responses: [{ content: ["Unexpected continuation"] }] });
+			const edit: AgentTool = {
+				name: "edit",
+				label: "Edit",
+				description: "Edit a file",
+				parameters: type({}),
+				execute: async () => {
+					throw new Error("Unexpected tool call");
+				},
+			};
+			const agent = new Agent({
+				initialState: {
+					model: primary,
+					systemPrompt: ["edit:hashline"],
+					tools: [edit],
+					messages: [...earlier, reply],
+				},
+				getApiKey: () => "test-key",
+				streamFn: mock.stream,
+			});
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("session_before_compact", async ({ preparation }) => ({
+						compaction: {
+							summary: "Compacted earlier messages",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+				"compaction-short-circuit",
+			);
+			const rebuilding = Promise.withResolvers<void>();
+			const releaseRebuild = Promise.withResolvers<void>();
+			const current: AgentSession = new AgentSession({
+				agent,
+				settings,
+				modelRegistry,
+				sessionManager: manager,
+				extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), manager, modelRegistry),
+				toolRegistry: new Map([[edit.name, edit]]),
+				rebuildSystemPrompt: async () => {
+					if (current.model?.id !== fallback.id) return { systemPrompt: ["edit:hashline"] };
+					rebuilding.resolve();
+					await releaseRebuild.promise;
+					return { systemPrompt: ["edit:replace"] };
+				},
+			});
+			session = current;
+			await current.refreshBaseSystemPrompt();
+			vi.spyOn(current, "getContextUsage").mockReturnValue({ tokens: 1_000, contextWindow: 200_000, percent: 0.5 });
+			if (source === "frame-rescue-queued-message")
+				vi.spyOn(compaction, "prepareCompaction").mockReturnValue(undefined);
+			if (source === "auto-continue-queued-message") {
+				current.setGoalModeState({
+					enabled: true,
+					mode: "active",
+					goal: {
+						id: "finish-compaction",
+						objective: "Continue the work after compaction",
+						status: "active",
+						tokensUsed: 0,
+						timeUsedSeconds: 0,
+						createdAt: reply.timestamp,
+						updatedAt: reply.timestamp,
+					},
+				});
+			}
+			const tag = "bridge-msg-compaction";
+			const text = "Withdraw the input that would start the next turn";
+			const fallbackEvents: AgentSessionEvent[] = [];
+			const queueInput = () => agent.steer({ role: "user", content: text, tag, timestamp: Date.now() });
+			const detach = current.subscribe(event => {
+				if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+				if (event.type !== "auto_compaction_end" || event.aborted) return;
+				if (source === "auto-continue-queued-message") {
+					// The compaction tail sees an empty queue. The scheduled auto-continue
+					// then sees the input on its own next-microtask poll.
+					const peek = agent.peekFollowUpQueue.bind(agent);
+					vi.spyOn(agent, "peekFollowUpQueue").mockImplementationOnce(() => {
+						queueMicrotask(queueInput);
+						return peek();
+					});
+				} else queueInput();
+			});
+			try {
+				const didSchedule = Promise.withResolvers<void>();
+				vi.spyOn(logger, "debug").mockImplementation((message, fields) => {
+					if (message === "agent.continue scheduled" && fields?.source === source) didSchedule.resolve();
+				});
+				agent.emitExternalEvent({ type: "message_end", message: reply });
+				agent.emitExternalEvent({ type: "agent_end", messages: [reply] });
+				await withTimeout(didSchedule.promise, 2_000, `${source} was not scheduled after compaction`);
+				await withTimeout(rebuilding.promise, 2_000, `${source} did not start a fallback rebuild`);
+				expect(current.withdrawQueued([tag]).withdrawn).toEqual([
+					expect.objectContaining({ tag, state: "queued" }),
+				]);
+				releaseRebuild.resolve();
+				await current.waitForIdle();
+				expect(current.model?.id).toBe(primary.id);
+				expect(fallbackEvents).toEqual([]);
+				expect(manager.getEntries()).not.toContainEqual(
+					expect.objectContaining({ type: "model_change", role: EPHEMERAL_MODEL_CHANGE_ROLE }),
+				);
+				expect(JSON.stringify(manager.getBranch())).not.toContain(text);
+				expect(mock.calls).toEqual([]);
+			} finally {
+				releaseRebuild.resolve();
+				detach();
+			}
+		},
+	);
 
 	it("answers queued steering after its usage preflight is interrupted", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -8044,11 +8965,10 @@ describe("AgentSession retry fallback", () => {
 			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
-		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
-			options.modelId === primaryModel.id
-				? { state: "depleted", accounts: [{ credentialId: 1, credentialType: "oauth", state: "depleted" }] }
-				: { state: "healthy", accounts: [] },
-		);
+		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+			if (options.modelId !== primaryModel.id) return { state: "healthy", accounts: [] };
+			return { state: "depleted", accounts: [{ credentialId: 1, credentialType: "oauth", state: "depleted" }] };
+		});
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -8057,7 +8977,9 @@ describe("AgentSession retry fallback", () => {
 			disableModelFallback,
 		});
 
-		await session.prompt("Run on the depleted model");
+		expect(await sendSessionUserInput(session, "Run on the depleted model", { tag: "opening-usage-check" })).toEqual({
+			handled: "prompt",
+		});
 		await session.waitForIdle();
 
 		const selected = disableModelFallback ? primaryModel : fallbackModel;

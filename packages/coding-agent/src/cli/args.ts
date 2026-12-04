@@ -47,7 +47,6 @@ export interface Args {
 	maxTime?: number;
 	warnCost?: number;
 	maxCost?: number;
-	maxModelCalls?: number;
 	apiKey?: string;
 	systemPrompt?: string;
 	systemPromptTemplate?: string;
@@ -370,9 +369,6 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 			} else if (arg === "--session-id") {
 				// Dropping the flag would start a session under a minted id the launcher never recorded.
 				throw new CliUsageError("--session-id requires a UUID.");
-			} else if (arg === "--max-model-calls") {
-				result.invalidFlagValues.push("--max-model-calls requires a positive integer.");
-				continue;
 			}
 		} else if (OPTIONAL_VALUE_FLAGS.has(arg)) {
 			const config = OPTIONAL_FLAGS[arg];

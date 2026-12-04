@@ -4886,7 +4886,7 @@ type PromptError struct {
 	Provider   *string `json:"provider,omitempty"`
 	Model      *string `json:"model,omitempty"`
 	HTTPStatus *int64  `json:"httpStatus,omitempty"`
-	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again. `model_call_cap`: the prompt reached `session.maxModelCalls` (`--max-model-calls`) and omp did not send the next main-loop call.
+	// `cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a refusal; resubmitting the same content is refused again.
 	Code *PromptErrorCode `json:"code,omitempty"`
 }
 
@@ -4913,10 +4913,9 @@ func (v *PromptError) decodeFrom(raw map[string]json.RawMessage) error {
 type PromptErrorCode string
 
 const (
-	PromptErrorCodeCostCap      PromptErrorCode = "cost_cap"
-	PromptErrorCodeSessionBusy  PromptErrorCode = "session_busy"
-	PromptErrorCodeCyberPolicy  PromptErrorCode = "cyber_policy"
-	PromptErrorCodeModelCallCap PromptErrorCode = "model_call_cap"
+	PromptErrorCodeCostCap     PromptErrorCode = "cost_cap"
+	PromptErrorCodeSessionBusy PromptErrorCode = "session_busy"
+	PromptErrorCodeCyberPolicy PromptErrorCode = "cyber_policy"
 )
 
 func (v *PromptErrorCode) UnmarshalJSON(data []byte) error {
@@ -4925,7 +4924,7 @@ func (v *PromptErrorCode) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := PromptErrorCode(s); value {
-	case PromptErrorCodeCostCap, PromptErrorCodeSessionBusy, PromptErrorCodeCyberPolicy, PromptErrorCodeModelCallCap:
+	case PromptErrorCodeCostCap, PromptErrorCodeSessionBusy, PromptErrorCodeCyberPolicy:
 		*v = value
 		return nil
 	}

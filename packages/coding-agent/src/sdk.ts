@@ -2865,6 +2865,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
 			getSessionSpawns: () => options.spawns ?? "*",
 			getSessionAgents: () => session?.getSessionAgents() ?? [],
+			authorizeModelAliasForToolCall: name => session?.authorizeModelAliasForToolCall(name),
 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],
 			advertisedDiscoveredAgents: () => session?.getAdvertisedDiscoveredAgents(),
 			advertisedPerCallModels: () => session?.getAdvertisedPerCallModels(),

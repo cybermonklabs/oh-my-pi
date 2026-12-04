@@ -51,6 +51,7 @@ import {
 	registerMessageCacheInvalidator,
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import { INPUT_THINKING_OWNER, type InputThinkingOwner } from "@oh-my-pi/pi-agent-core/types";
 import type { AssistantMessage, ImageContent, Message, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
@@ -78,6 +79,20 @@ export {
 
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { titleTextFromSkillPrompt } from "@oh-my-pi/pi-tui/chat/skill-title-input";
+
+export function inputThinkingOwner(message: AgentMessage | Message): object | undefined {
+	return (message as InputThinkingOwner)[INPUT_THINKING_OWNER];
+}
+
+export function ensureInputThinkingOwner(message: AgentMessage): object {
+	const input = message as AgentMessage & InputThinkingOwner;
+	if (!input[INPUT_THINKING_OWNER]) {
+		input[INPUT_THINKING_OWNER] = {};
+		// An earlier context preview may have cached an unmarked conversion or steer wrapper.
+		if (convertCache.has(message) || steeringWrapperCache.has(message)) invalidateMessageCache(message);
+	}
+	return input[INPUT_THINKING_OWNER];
+}
 
 /**
  * Logs provider-error turns so their actual cause is available outside the
@@ -1269,14 +1284,15 @@ function convertOne(m: AgentMessage, interruptedNext: boolean): Message[] {
 				return converted ? [converted] : [];
 			}
 			if (isUserInvokedSkillPrompt(m)) {
-				return [
-					{
-						role: "user",
-						content: customMessageContentToLlmContent(m.content),
-						attribution: "user",
-						timestamp: m.timestamp,
-					},
-				];
+				const converted: UserMessage & InputThinkingOwner = {
+					role: "user",
+					content: customMessageContentToLlmContent(m.content),
+					attribution: "user",
+					timestamp: m.timestamp,
+				};
+				const owner = inputThinkingOwner(m);
+				if (owner) converted[INPUT_THINKING_OWNER] = owner;
+				return [converted];
 			}
 			const split = convertImageBearingCustomMessage(m);
 			if (split) return split;

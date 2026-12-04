@@ -255,9 +255,8 @@ export interface RpcPromptError {
 	 * `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent.
 	 * `cyber_policy`: OpenAI refused the content for cybersecurity risk, or omp held the request after such a
 	 * refusal; resubmitting the same content is refused again.
-	 * `model_call_cap`: the prompt reached `session.maxModelCalls` (`--max-model-calls`) and omp did not send the next main-loop call.
 	 */
-	code?: "cost_cap" | "session_busy" | "cyber_policy" | "model_call_cap";
+	code?: "cost_cap" | "session_busy" | "cyber_policy";
 }
 
 /**
