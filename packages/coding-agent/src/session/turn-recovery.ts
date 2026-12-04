@@ -285,6 +285,57 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	return start;
 }
 
+/**
+ * What is left of the 30 s that {@link TurnRecovery.promptAgentWithIdleRetry}'s busy retry waits for another run to
+ * release the agent, for a client prompt that asked for a turn of its own. Each wait such a prompt adds for a run the
+ * agent started by itself, after its first wait for those runs, draws on it, the wait at its claim included. Once it is
+ * spent while such a run still holds the agent, the prompt ends with {@link priorRunTimeoutError}, as the busy retry
+ * does.
+ */
+export class PromptIdleWaitBudget {
+	#remainingMs = 30_000;
+
+	/** Whether the waits drawn on it have used up the 30 s. */
+	get spent(): boolean {
+		return this.#remainingMs <= 0;
+	}
+
+	/** Draws the time of a wait that started at `startedAt` and has just returned. */
+	draw(startedAt: number): void {
+		this.#remainingMs -= Date.now() - startedAt;
+	}
+}
+
+/** The error of a prompt that waited its 30 s for another run to release the agent. */
+export function priorRunTimeoutError(): Error {
+	return new Error("Timed out waiting for prior agent run to finish before prompting.");
+}
+
+/**
+ * The claim of a client prompt that asked for a turn of its own, carried on the options it passes to
+ * {@link TurnRecovery.promptAgentWithIdleRetry} (see {@link PromptClaimOptions}). Its busy retry draws its waits on
+ * `budget`, the prompt's idle-wait budget, and ends at whichever comes first of its own 30 s and the budget's end.
+ * Before each attempt, `dropped()` asks whether the prompt was dropped (an abort) meanwhile: the claim then ends
+ * unclaimed with {@link PromptClaimDroppedError}, so a drop wins over the timeout.
+ */
+export const kPromptClaimWait = Symbol("prompt-claim-wait");
+
+export interface PromptClaimWait {
+	budget: PromptIdleWaitBudget;
+	dropped(): boolean;
+}
+
+/** Options of a claim, with the {@link PromptClaimWait} of a client prompt that asked for a turn of its own. */
+export type PromptClaimOptions = { toolChoice?: ToolChoice; [kPromptClaimWait]?: PromptClaimWait };
+
+/** A claim that {@link PromptClaimWait.dropped} ended before the agent was claimed: its prompt is dropped. */
+export class PromptClaimDroppedError extends Error {
+	constructor() {
+		super("The prompt was dropped before its claim.");
+		this.name = "PromptClaimDroppedError";
+	}
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -3653,6 +3704,10 @@ export class TurnRecovery {
 			// going live. The rejection handler rethrows, so the error
 			// still surfaces at the await below.
 			let claimFailed = false;
+			// A client prompt dropped while it waited ends its claim unclaimed, before the attempt and so before the
+			// timeout below can end it.
+			const claimWait = (options as PromptClaimOptions | undefined)?.[kPromptClaimWait];
+			if (claimWait?.dropped()) throw new PromptClaimDroppedError();
 			try {
 				const claim = this.#host.agent.prompt(messages, options).then(undefined, error => {
 					claimFailed = true;
@@ -3669,10 +3724,13 @@ export class TurnRecovery {
 				if (!(err instanceof AgentBusyError)) {
 					throw err;
 				}
-				if (Date.now() >= deadline) {
-					throw new Error("Timed out waiting for prior agent run to finish before prompting.");
+				// A client prompt's waits here draw on its idle-wait budget, which its waits before the claim drew on too.
+				if (Date.now() >= deadline || claimWait?.budget.spent) {
+					throw priorRunTimeoutError();
 				}
+				const waitStarted = Date.now();
 				await this.#host.agent.waitForIdle();
+				claimWait?.budget.draw(waitStarted);
 			}
 		}
 	}

@@ -524,6 +524,14 @@ export interface PromptOptions {
 	 */
 	onPromptAdmitted?: () => void;
 	/**
+	 * Called synchronously when this prompt's own turn claims the agent, in the step its run goes live, before that
+	 * run's `agent_start` reaches session subscribers. Not called for a prompt queued into a live run, handled by a
+	 * command, or dropped or refused before its claim. A host that reports each prompt's outcome (RPC) binds the
+	 * prompt to that run here: a run that started after the prompt was accepted and before this claim (one the prompt
+	 * waited out) is not its own.
+	 */
+	onPromptClaimed?: () => void;
+	/**
 	 * Called synchronously when this prompt is pushed onto the steer or
 	 * follow-up queue, just before {@link onPromptAdmitted}, with the messages it
 	 * pushed (its hidden companions, then the prompt), so a caller can tell them

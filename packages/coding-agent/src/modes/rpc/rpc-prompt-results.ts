@@ -30,9 +30,9 @@ interface RunOutcome {
 }
 
 interface OpenPrompt {
-	/** `agent_start` count at acceptance; a later start begins a run this prompt may own. */
+	/** `agent_start` count at acceptance, or at the claim of its own run; a later start begins a run it may own. */
 	startsAtBegin: number;
-	/** Outcome of the first run started after acceptance, once the agent yielded it. */
+	/** Outcome of the first run started after acceptance (after its own run's claim, once it claimed), once yielded. */
 	ownOutcome?: RunOutcome;
 	/** Settled while another run was live: reported at the next yield that leaves nothing queued. */
 	waiting: boolean;
@@ -51,9 +51,12 @@ interface OpenPrompt {
  * on the frame reports.
  *
  * A prompt dispatched as a fresh turn owns the first run that starts after it
- * was accepted, so a late `agent_end` from an earlier run never settles it. A
- * prompt queued into a live run (steer/follow-up) resolves while that run
- * streams and reports at the first yield after its message left the queue.
+ * was accepted, so a late `agent_end` from an earlier run never settles it.
+ * Once its own run claims the agent ({@link claimed}), it owns the first run
+ * that starts from that claim instead: a run that started in between, one it
+ * waited out, is not its own. A prompt queued into a live run
+ * (steer/follow-up) resolves while that run streams and reports at the first
+ * yield after its message left the queue.
  */
 export class RpcPromptResults {
 	#agentStarts = 0;
@@ -99,6 +102,20 @@ export class RpcPromptResults {
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
 	discard(ticket: RpcPromptTicket): void {
 		this.#open.delete(ticket);
+	}
+
+	/**
+	 * The prompt's own run claimed the agent (`PromptOptions.onPromptClaimed`): the prompt owns the first run that
+	 * starts from here. A run that started after acceptance and before this claim, which the prompt waited out, is not
+	 * its own, so an outcome that run left is dropped. The claim fires one microtask after the claim
+	 * (`TurnRecovery.promptAgentWithIdleRetry`), ahead of the agent's async event loop that delivers the claiming run's
+	 * `agent_start` (`Agent#runLoop`), so that start is still to come and counts.
+	 */
+	claimed(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.startsAtBegin = this.#agentStarts;
+		open.ownOutcome = undefined;
 	}
 
 	/**

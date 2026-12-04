@@ -313,11 +313,13 @@ export async function runRpcSkillCommand(
 	streamingBehavior: "steer" | "followUp" = "steer",
 	prebuilt?: BuiltSkillPromptMessage,
 	onPromptAdmitted?: () => void,
+	onPromptClaimed?: () => void,
 	images?: ImageContent[],
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
 	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
 		streamingBehavior,
+		onPromptClaimed,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
 	});
@@ -367,6 +369,8 @@ export async function dispatchRpcSkillPrompt(input: {
 				input.streamingBehavior ?? "steer",
 				built,
 				onPromptAdmitted,
+				// The skill's ticket reports the run its claim starts, not one the agent started before it.
+				() => input.results.claimed(input.ticket),
 				input.images,
 			),
 		results: input.results,
@@ -384,7 +388,7 @@ export async function tryRunRpcSkillCommand(
 ): Promise<RpcSkillCommandResult | false> {
 	const invocation = resolveRpcSkillInvocation(session, text);
 	if (!invocation) return false;
-	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, images);
+	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, undefined, images);
 	return { agentInvoked: true };
 }
 
@@ -2296,6 +2300,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				startPrompt: onPromptAdmitted =>
 					session.prompt(text, {
 						images,
+						// The ticket reports the run this prompt's claim starts, not one the agent started before it.
+						onPromptClaimed: () => promptResults.claimed(ticket),
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
 					}),
