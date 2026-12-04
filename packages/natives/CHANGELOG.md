@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `env`, `xargs` and the other utilities that run a command searching `PATH` unlike `execvp`: they now go on past a script whose `#!` interpreter path runs through a file, and end a search that meets a `PATH` entry that is a file, or a symlink loop, with `Not a directory` or the loop's error (126 for `env`) instead of 127 or running the shell's own `sh` ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.4] - 2026-12-04
 
 ### Fixed
