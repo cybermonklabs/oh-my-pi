@@ -48,7 +48,6 @@ import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
-import { providerRunsAttachedTool, withResolvedModelHeaders } from "../provider-run-tools";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
@@ -1175,7 +1174,7 @@ export interface HandoffFromContextOptions {
 	 * prompt cache the live turn populated instead of cold-missing the whole
 	 * prefix: providers key the cached conversation on the thinking settings too
 	 * (Anthropic's thinking parameters, OpenAI's `reasoning.effort`). `toolChoice`
-	 * is set internally and overrides anything provided here.
+	 * and `toolFreeTurn` are set internally and override anything provided here.
 	 */
 	streamOptions: SimpleStreamOptions;
 	/** Optional completion transport override for host-level request wrappers. */
@@ -1208,40 +1207,39 @@ export async function generateHandoffFromContext(
 	options: HandoffFromContextOptions,
 ): Promise<string> {
 	// Anthropic Messages keys its messages cache on `tool_choice`, and a live turn sends none, so a `none` there
-	// would write the whole conversation to the cache again: that request sends none either and keeps the live
-	// tools only for the cache, unless one is a tool the provider runs itself, which only `none` keeps from running.
-	// Elsewhere `none` keeps the model from calling them. The model's headers are resolved once, for that decision
-	// and for every request below, so the requests send the headers the decision read.
-	const { headers, signal } = options.streamOptions;
-	const requestModel = isAnthropicMessagesModel(model) ? await withResolvedModelHeaders(model, signal) : model;
-	const toolChoice =
-		isAnthropicMessagesModel(requestModel) && !(await providerRunsAttachedTool(requestModel, context, headers))
-			? undefined
-			: ("none" as const);
-	const requestOptions = { ...options.streamOptions, toolChoice };
-	let response = await instrumentedCompleteSimple(requestModel, context, requestOptions, {
+	// would write the whole conversation to the cache again: the request goes out as `none` with `toolFreeTurn`, and
+	// the adapter sends no `tool_choice` (the live tools stay only for the cache) unless the request as sent, after
+	// the payload hook, declares a tool the provider runs itself, which only `none` keeps from running. Elsewhere
+	// `none` keeps the model from calling them.
+	const toolFreeTurn = isAnthropicMessagesModel(model);
+	const requestOptions = {
+		...options.streamOptions,
+		toolChoice: "none" as const,
+		toolFreeTurn,
+	};
+	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
 		oneshotKind: "handoff",
 		completeImpl: options.completeImpl,
 		retry: {},
 	});
-	if (response.stopReason === "error" && toolChoice === "none" && shouldRetryHandoffWithAutoToolChoice(response)) {
+	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
 		response = await instrumentedCompleteSimple(
-			requestModel,
+			model,
 			context,
 			{ ...requestOptions, toolChoice: "auto" },
 			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
 		);
 	}
-	// A reply that stopped to call a tool holds no finished document: ask once more with `tool_choice: none` and the
-	// tools as they were. `none` forbids every call; taking the tools off instead would change the cached prefix from
-	// its first block, and a request whose history holds tool calls and results but declares no tools can be refused.
-	// That request writes the conversation to the cache again, but the handoff is not lost.
-	if (response.stopReason === "toolUse" && toolChoice === undefined) {
+	// A reply that stopped to call a tool holds no finished document: ask once more with a hard `tool_choice: none`
+	// and the tools as they were. `none` forbids every call; taking the tools off instead would change the cached
+	// prefix from its first block, and a request whose history holds tool calls and results but declares no tools can
+	// be refused. That request writes the conversation to the cache again, but the handoff is not lost.
+	if (response.stopReason === "toolUse" && toolFreeTurn) {
 		response = await instrumentedCompleteSimple(
-			requestModel,
+			model,
 			context,
-			{ ...requestOptions, toolChoice: "none" },
+			{ ...requestOptions, toolFreeTurn: false },
 			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
 		);
 	}

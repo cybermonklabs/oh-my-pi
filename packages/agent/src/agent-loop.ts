@@ -65,7 +65,6 @@ import { cloneJsonTree, logger, sanitizeText, structuredCloneJSON, toError } fro
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
-import { providerRunsAttachedTool, withResolvedModelHeaders } from "./provider-run-tools";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
@@ -1375,7 +1374,7 @@ async function runLoopBody(
 		// reused across Harmony-leak re-samples (which re-enter the same turn) so the consuming
 		// getToolChoice is never advanced twice; the flag resets at the message boundary.
 		let turnToolChoice: ToolChoice | undefined;
-		// The turn takes no tool call (`none`) but goes out with no `tool_choice`; see where it is set.
+		// The turn takes no tool call (`none`), and the adapter may send it with no `tool_choice`; see where it is set.
 		let toolFreeTurn = false;
 		let softRequiredTool: string | undefined;
 		let softSatisfies: SoftToolRequirement["satisfies"];
@@ -1515,10 +1514,11 @@ async function runLoopBody(
 						}
 						const choice = hostToolChoice ?? softRequirementState.forcedToolChoice ?? config.toolChoice;
 						// Anthropic Messages keys its messages cache on `tool_choice`, and the requests around a turn
-						// that takes no tool call send none. That turn sends none either unless the provider runs an
-						// attached tool itself (decided on the prepared request below), asks for no tool call in a
-						// hidden reminder, and declines a tool call its reply makes anyway: it is paired with a
-						// skipped result, and nothing of it runs while it streams (see below).
+						// that takes no tool call send none. That turn goes out as `none` with the intent
+						// (`toolFreeTurn`): the adapter sends no `tool_choice` unless the request, as finally shaped,
+						// declares a tool the provider runs itself. The turn asks for no tool call in a hidden
+						// reminder, and declines a tool call its reply makes anyway: it is paired with a skipped
+						// result, and nothing of it runs while it streams (see below).
 						toolFreeTurn = choice === "none" && isAnthropicMessagesModel(config.getModel?.() ?? config.model);
 						turnToolChoice = choice;
 						if (toolFreeTurn) {
@@ -1531,19 +1531,6 @@ async function runLoopBody(
 					}
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
-					if (toolFreeTurn && isAnthropicMessagesModel(preparedProviderCall.model)) {
-						// One header resolution decides and is sent: a tool the provider runs itself (a gateway's own
-						// web search) would run whatever the loop declines, and only `tool_choice: none` stops it.
-						const resolvedModel = await withResolvedModelHeaders(preparedProviderCall.model, signal);
-						preparedProviderCall.model = resolvedModel;
-						turnToolChoice = (await providerRunsAttachedTool(
-							resolvedModel,
-							preparedProviderCall.context,
-							config.headers,
-						))
-							? "none"
-							: undefined;
-					}
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
@@ -2431,6 +2418,8 @@ async function streamAssistantResponse(
 				apiKey: telemetryApiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
+				// The turn declines any tool call itself: the adapter decides `none` on the request it sends.
+				toolFreeTurn: effectiveToolChoice === "none" && toolFreeTurn,
 				reasoning: effectiveReasoning,
 				disableReasoning: effectiveDisableReasoning,
 				thinkingBudgets: effectiveThinkingBudgets,

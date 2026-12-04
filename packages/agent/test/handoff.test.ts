@@ -150,8 +150,9 @@ describe("handoff helpers", () => {
 			initiatorOverride: "agent",
 			metadata: { session: "handoff-test" },
 		});
-		// Anthropic Messages keys its messages cache on `tool_choice`, which the live turn does not send.
-		expect(options?.toolChoice).toBeUndefined();
+		// No live Anthropic turn sends a `tool_choice`: the handoff asks for `none` as a tool-free turn, which the
+		// adapter sends with no `tool_choice` while nothing the provider runs is declared.
+		expect(options).toMatchObject({ toolChoice: "none", toolFreeTurn: true });
 
 		const lastMessage = context.messages[context.messages.length - 1];
 		if (!lastMessage) throw new Error("Expected trailing handoff prompt message");
@@ -287,46 +288,106 @@ describe("handoff helpers", () => {
 		});
 
 		expect(document).toBe("## Goal\nFinish the probe");
-		expect(completeSimpleSpy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual([undefined, "none"]);
+		expect(completeSimpleSpy.mock.calls.map(([, , options]) => [options?.toolChoice, options?.toolFreeTurn])).toEqual(
+			[
+				["none", true],
+				["none", false],
+			],
+		);
 	});
 
-	test("generateHandoffFromContext keeps tool_choice none on Anthropic while the provider runs an attached tool", async () => {
-		const completeSimpleSpy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "## Goal\nGo" }]));
-		// With its web search header the Umans gateway runs `web_search` itself: only `none` keeps that search from
-		// running, since its call never reaches a client that could drop it.
+	/**
+	 * The tools and `tool_choice` of the handoff request on the real Anthropic adapter for a Umans model with the
+	 * gateway's web search on, for `tools` and a payload hook `rewrite` that changes the tools of that request.
+	 */
+	async function umansHandoffWire(
+		tools: AgentTool<typeof handoffToolSchema>[],
+		rewrite: (wireTools: { name: string }[]) => unknown[] = wireTools => wireTools,
+	) {
 		const umans = { ...getTestModel(), provider: "umans", baseUrl: "https://api.code.umans.ai" };
-		const webSearch = { ...createHandoffTool(), name: "web_search" };
+		const requests: Request[] = [];
+		const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+			requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+			const events = [
+				{
+					type: "message_start",
+					message: {
+						id: "msg_1",
+						type: "message",
+						role: "assistant",
+						content: [],
+						model: "claude",
+						stop_reason: null,
+						stop_sequence: null,
+						usage: { input_tokens: 10, output_tokens: 0 },
+					},
+				},
+				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "## Goal\nGo" } },
+				{ type: "content_block_stop", index: 0 },
+				{
+					type: "message_delta",
+					delta: { stop_reason: "end_turn", stop_sequence: null },
+					usage: { output_tokens: 3 },
+				},
+				{ type: "message_stop" },
+			];
+			const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+			return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+		};
 		const context = {
 			systemPrompt: ["Live system prompt"],
-			tools: [webSearch],
+			tools,
 			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
 		};
-
 		await generateHandoffFromContext(context, umans, {
-			streamOptions: { apiKey: "test-key", headers: { "X-Umans-Websearch-Provider": "native" } },
+			streamOptions: {
+				apiKey: "test",
+				fetch,
+				headers: { "X-Umans-Websearch-Provider": "native" },
+				onPayload: payload => {
+					const body = payload as { tools?: { name: string }[] };
+					return { ...body, tools: rewrite(body.tools ?? []) };
+				},
+			},
 		});
+		expect(requests).toHaveLength(1);
+		const body = (await requests[0]!.json()) as { tools?: { name: string }[]; tool_choice?: unknown };
+		return { tools: body.tools?.map(tool => tool.name), toolChoice: body.tool_choice };
+	}
 
-		expect(completeSimpleSpy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual(["none"]);
+	test("generateHandoffFromContext keeps tool_choice none on Anthropic while the provider runs an attached tool", async () => {
+		// With its web search header the Umans gateway runs `web_search` itself: only `none` keeps that search from
+		// running, since its call never reaches a client that could drop it.
+		expect(await umansHandoffWire([{ ...createHandoffTool(), name: "web_search" }])).toEqual({
+			tools: ["web_search"],
+			toolChoice: { type: "none" },
+		});
 	});
 
 	test("generateHandoffFromContext omits tool_choice on Anthropic when no attached tool is provider-run", async () => {
-		const completeSimpleSpy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValue(createAssistantMessage([{ type: "text", text: "## Goal\nGo" }]));
-		const umans = { ...getTestModel(), provider: "umans", baseUrl: "https://api.code.umans.ai" };
-		const context = {
-			systemPrompt: ["Live system prompt"],
-			tools: [createHandoffTool()],
-			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
-		};
-
-		await generateHandoffFromContext(context, umans, {
-			streamOptions: { apiKey: "test-key", headers: { "X-Umans-Websearch-Provider": "native" } },
+		expect(await umansHandoffWire([createHandoffTool()])).toEqual({
+			tools: ["handoff_probe"],
+			toolChoice: undefined,
 		});
+	});
 
-		expect(completeSimpleSpy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual([undefined]);
+	test("generateHandoffFromContext keeps tool_choice none when its payload hook adds a provider-run tool", async () => {
+		// The decision follows the request as sent: a hook that adds the gateway's `web_search` to a request that
+		// declared only the client's tool must leave it with `none`, or the gateway would run the search.
+		const added = { name: "web_search", description: "Searches the web.", input_schema: { type: "object" } };
+		expect(await umansHandoffWire([createHandoffTool()], tools => [...tools, added])).toEqual({
+			tools: ["handoff_probe", "web_search"],
+			toolChoice: { type: "none" },
+		});
+	});
+
+	test("generateHandoffFromContext sends no tool_choice when its payload hook removes the provider-run tool", async () => {
+		expect(
+			await umansHandoffWire([createHandoffTool(), { ...createHandoffTool(), name: "web_search" }], tools =>
+				tools.filter(tool => tool.name !== "web_search"),
+			),
+		).toEqual({ tools: ["handoff_probe"], toolChoice: undefined });
 	});
 
 	test("generateHandoffFromContext sends its headers, tools and tool_choice from one header resolution", async () => {
