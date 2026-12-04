@@ -2727,6 +2727,7 @@ async function withForcedChoiceSession(
 	reply: (turn: number, session: AgentSession | undefined) => Response,
 	run: (session: AgentSession, model: Model) => Promise<void>,
 	toolNames = ["read", "write"],
+	settings?: Record<string, unknown>,
 ): Promise<MessagesRequest[]> {
 	using dir = TempDir.createSync("@pi-prefix-causes-forced-choice-");
 	await Bun.write(dir.join("models.yml"), modelsYml);
@@ -2742,7 +2743,7 @@ async function withForcedChoiceSession(
 			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
 			authStorage,
 			modelRegistry,
-			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			settings: Settings.isolated({ "providers.cacheRetention": "long", ...settings }),
 			model,
 			thinkingLevel,
 			toolNames,
@@ -3107,13 +3108,14 @@ it("O7: a prompt that takes no tool call starts no speculative tool work or suba
 		subagents.mockRestore();
 	}
 }, 60_000);
-// On a turn that takes no tool call, the model can still stream an `edit` call. The loop must open no tool
-// argument stream and start no built-in `edit` native preview while the call streams, and emit no
-// `tool_stream_update` preview event.
+// On a turn that takes no tool call, the model can still stream an `edit` call whose patch does not apply. Its
+// arguments must reach no preview while they stream, so no failed preview opens, emits `tool_stream_update`, or makes
+// the streaming-edit guard stop the turn and schedule a recovery run for an edit that was never to run.
 it("O7: a prompt that takes no tool call opens no argument stream or edit preview from a tool call it streams", async () => {
 	const openArgStream = vi.spyOn(EditTool.prototype, "openArgStream");
-	const streamUpdates: unknown[] = [];
-	const streamed = Promise.withResolvers<void>();
+	const settled = Promise.withResolvers<void>();
+	const call = { path: "sample.txt", edits: [{ diff: "@@\n-missing\n+replacement\n" }] };
+	let previewUpdates = 0;
 	let last: unknown;
 	let fileTextAfter = "";
 	try {
@@ -3123,42 +3125,45 @@ it("O7: a prompt that takes no tool call opens no argument stream or edit previe
 			ThinkingLevel.High,
 			turn =>
 				turn === 2
-					? heldAfterBlock(
-							toolCallAnswer(
-								turn,
-								"edit",
-								{ path: "note.txt", old_text: "alpha\n", new_text: "beta\n" },
-								{ cacheWriteTokens: 100 },
-							),
-							() => streamed.promise,
-						)
+					? heldAfterBlock(toolCallAnswer(turn, "edit", call, { cacheWriteTokens: 100 }), () => settled.promise)
 					: answer(turn, { cacheWriteTokens: 100 }),
 			async session => {
-				const targetPath = `${session.sessionManager.getCwd()}/note.txt`;
+				const targetPath = `${session.sessionManager.getCwd()}/sample.txt`;
 				await Bun.write(targetPath, "alpha\n");
 				session.subscribe(event => {
-					if (event.type === "tool_stream_update") streamUpdates.push(event);
-					if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end") {
-						streamed.resolve();
+					if (event.type === "tool_stream_update") {
+						previewUpdates++;
+						const { update } = event;
+						if (typeof update === "object" && update !== null && "streaming" in update && !update.streaming) {
+							settled.resolve();
+						}
+					} else if (
+						event.type === "message_update" &&
+						event.assistantMessageEvent.type === "toolcall_end" &&
+						openArgStream.mock.calls.length === 0
+					) {
+						settled.resolve();
 					}
 				});
 				await session.prompt("task");
 				await session.prompt("wrap up", { toolChoice: "none" });
+				await session.waitForIdle();
 				last = session.messages.at(-1);
 				fileTextAfter = await Bun.file(targetPath).text();
 			},
 			["read", "edit"],
+			{ "edit.mode": "patch", "edit.streamingAbort": true },
 		);
 
 		// Preconditions: the turn takes no tool call, and the `edit` call its reply streamed did not run.
-		expect(requests).toHaveLength(2);
 		expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
-		expect(last).toMatchObject({ role: "toolResult", toolName: "edit", details: { executed: false } });
 		expect(fileTextAfter).toBe("alpha\n");
-		expect({ opens: openArgStream.mock.calls.length, streamUpdates }).toEqual({
+		expect({ opens: openArgStream.mock.calls.length, previewUpdates, requests: requests.length }).toEqual({
 			opens: 0,
-			streamUpdates: [],
+			previewUpdates: 0,
+			requests: 2,
 		});
+		expect(last).toMatchObject({ role: "toolResult", toolName: "edit", details: { executed: false } });
 	} finally {
 		openArgStream.mockRestore();
 	}
