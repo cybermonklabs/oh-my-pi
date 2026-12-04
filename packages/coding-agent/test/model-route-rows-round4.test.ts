@@ -271,7 +271,9 @@ describe("c-member-tests rows: review round 4 of the member (d7d62f1e)", () => {
 
 			await advisorBatch(live, "Review this turn");
 
-			expect(advisorRoutes(requests)).toEqual([SONNET_ROUTE, GEMINI_ROUTE, OPUS_4_5_ROUTE]);
+			// Sonnet's cooldown ended during Gemini's request, so the walk after Gemini goes back to it (builder gap B
+			// of round 8); the batch still ends at that third failed request.
+			expect(advisorRoutes(requests)).toEqual([SONNET_ROUTE, GEMINI_ROUTE, SONNET_ROUTE]);
 			expect(live.getAdvisorStatusOverview().advisors[0]?.status).toBe("error");
 		}, 30_000);
 	});
