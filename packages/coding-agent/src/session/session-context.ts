@@ -31,6 +31,7 @@ import {
 	isEmptyErrorTurn,
 	messageAfterLeftOutTurns,
 	PREWALK_PLAN_MESSAGE_TYPE,
+	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	withoutLeftOutTurns,
@@ -551,6 +552,22 @@ export function buildSessionContext(
 	// Whether the latest assistant entry was left out of model context: the
 	// continue reminder recorded right after a turn goes with it.
 	let turnLeftOut = false;
+	// Assistant entries durably marked as replaced by Retry or resume on this branch.
+	const retryReplacedEntryIds = new Set<string>();
+	if (!options?.transcript) {
+		for (const entry of path) {
+			if (
+				entry.type === "custom" &&
+				entry.customType === RETRY_REPLACED_TURN_ENTRY_TYPE &&
+				isRecord(entry.data) &&
+				typeof entry.data.entryId === "string"
+			) {
+				retryReplacedEntryIds.add(entry.data.entryId);
+			}
+		}
+	}
+	const retriedToolCallIds = new Set<string>();
+
 	// Empty error turns left out since the last message kept. The live context
 	// keeps such a turn until a retry drops it, and the requests it sends
 	// meanwhile carry it (its request controls, for one), so the turns ride on
@@ -577,19 +594,32 @@ export function buildSessionContext(
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
 			// A failed turn automatic retry replaced carries `retryRecovery` and
-			// leaves model context; one a later turn continued from (`continued`:
-			// a retry, a stream-stall or a malformed-call continuation kept it, and
-			// the continuation succeeded) stays, as it does in the live context.
+			// leaves model context (and manual Retry / resume durably records
+			// `RETRY_REPLACED_TURN_ENTRY_TYPE`); one a later turn continued from
+			// (`continued`: a retry, a stream-stall or a malformed-call continuation
+			// kept it, and the continuation succeeded) stays, as it does in live context.
 			if (!options?.transcript && entry.message.role === "assistant") {
 				const { retryRecovery, continued } = entry.message;
-				const retried = Boolean(retryRecovery) && continued !== true;
+				const retried = (Boolean(retryRecovery) && continued !== true) || retryReplacedEntryIds.has(entry.id);
 				leftOutTurns = [];
 				turnLeftOut = retried || isEmptyErrorTurn(entry.message);
 				replyLeftOut = turnLeftOut && !retried;
-				if (turnLeftOut) {
-					if (!retried) leftOutTurns.push(entry.message);
+				if (retried) {
+					for (const block of entry.message.content) {
+						if (block.type === "toolCall") retriedToolCallIds.add(block.id);
+					}
 					return;
 				}
+				if (turnLeftOut) {
+					leftOutTurns.push(entry.message);
+					return;
+				}
+			} else if (
+				!options?.transcript &&
+				entry.message.role === "toolResult" &&
+				retriedToolCallIds.has(entry.message.toolCallId)
+			) {
+				return;
 			} else {
 				keepLeftOutTurns();
 			}

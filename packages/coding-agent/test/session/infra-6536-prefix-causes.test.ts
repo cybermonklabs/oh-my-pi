@@ -27,6 +27,7 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -3031,6 +3032,173 @@ it("N8: reopen and Retry after a partial error turn and an excludeFromContext ro
 		JSON.parse(withoutCacheControl(entry.messages).replaceAll(entry.cwd, "<cwd>"));
 	expect(normalize(resumed)).toEqual(normalize(live));
 	expect(textOf(resumed.messages)).not.toContain(PARTIAL_ANSWER);
+}, 60_000);
+
+// Two partial failures separated by a `triggerTurn: true` custom message: live Retry removes only the second failure
+// and keeps the first. A reopened Retry must remove only the selected second failure too, keeping the first reply.
+it("N8: reopen and Retry after a second failure behind a triggerTurn custom message keeps the first failed reply", async () => {
+	const FIRST_PARTIAL = "First partial reply before custom turn";
+	const SECOND_PARTIAL = "Second partial reply to retry";
+	const failsWithText = (turn: number, text: string): Response => {
+		const events = [
+			{
+				type: "message_start",
+				message: {
+					id: `msg_${turn}`,
+					type: "message",
+					role: "assistant",
+					content: [],
+					model: "claude-opus-5-5",
+					stop_reason: null,
+					stop_sequence: null,
+					usage: {
+						input_tokens: 10,
+						output_tokens: 0,
+						cache_read_input_tokens: 0,
+						cache_creation_input_tokens: 100,
+					},
+				},
+			},
+			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+			{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+		];
+		const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+		return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+	};
+	const captureRetry = async (
+		reopenBeforeRetry: boolean,
+	): Promise<{ messages: MessagesRequest["messages"]; cwd: string }> => {
+		let retried: MessagesRequest | undefined;
+		let cwd = "";
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => {
+				if (turn === 1) return failsWithText(turn, FIRST_PARTIAL);
+				if (turn === 2) return failsWithText(turn, SECOND_PARTIAL);
+				return answer(turn, { cacheWriteTokens: 100 });
+			},
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				await session.prompt("First prompt whose answer fails");
+				await session.sendCustomMessage(
+					{
+						customType: "trigger-note",
+						content: "Custom message triggering a second turn.",
+						display: false,
+						attribution: "agent",
+					},
+					{ triggerTurn: true },
+				);
+				await session.waitForIdle();
+				expect(requests).toHaveLength(2);
+				if (!reopenBeforeRetry) {
+					expect(await session.retry()).toBe(true);
+					await session.waitForIdle();
+					expect(requests).toHaveLength(3);
+					retried = requests[2];
+				}
+			},
+			reopenBeforeRetry
+				? {
+						resume: async (session, requests) => {
+							expect(await session.retry()).toBe(true);
+							await session.waitForIdle();
+							expect(requests).toHaveLength(3);
+							retried = requests[2];
+						},
+					}
+				: undefined,
+		);
+		if (!retried) throw new Error("Expected a retried request");
+		return { messages: retried.messages, cwd };
+	};
+
+	const live = await captureRetry(false);
+	const resumed = await captureRetry(true);
+	const normalize = (entry: { messages: MessagesRequest["messages"]; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(normalize(resumed)).toEqual(normalize(live));
+	expect(textOf(resumed.messages)).toContain(FIRST_PARTIAL);
+	expect(textOf(resumed.messages)).not.toContain(SECOND_PARTIAL);
+}, 60_000);
+
+// After a partial failure, a model-facing custom message with `triggerTurn: false`, and a Retry that succeeds:
+// live Retry drops the partial reply while keeping the custom message. On reopen, the rebuild must read the durable
+// retry-replaced record rather than treating the intervening custom message as a continuation that resurrects it.
+it("N8: reopen after a Retry past a triggerTurn: false custom message does not resurrect the replaced partial reply", async () => {
+	const NOTE = "Model-facing note appended without starting a turn.";
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			await session.prompt("Prompt whose answer fails");
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "assistant",
+				stopReason: "error",
+				content: [{ type: "text", text: PARTIAL_ANSWER }],
+			});
+			await session.sendCustomMessage(
+				{ customType: "non-turn-note", content: NOTE, display: false, attribution: "agent" },
+				{ triggerTurn: false },
+			);
+			expect(await session.retry()).toBe(true);
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(textOf(requests[1]!.messages)).toContain(NOTE);
+			expect(textOf(requests[1]!.messages)).not.toContain(PARTIAL_ANSWER);
+		},
+		{
+			resume: async (session, requests) => {
+				const before = requests[1]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(3);
+				const after = requests[2]!;
+				expectContinues(before, after);
+				expect(textOf(after.messages)).toContain(NOTE);
+				expect(textOf(after.messages)).not.toContain(PARTIAL_ANSWER);
+			},
+		},
+	);
+}, 60_000);
+
+// `/context` renders a restored partial-error reply with its own sourceMessage (its own timestamp and assistant
+// origin, rather than the preceding user prompt's timestamp and a `user -> assistant` origin).
+it("N8: /context renders a restored partial-error reply with its own timestamp and origin", async () => {
+	let userTimestamp = 0;
+	let failedTimestamp = 0;
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async session => {
+			await session.prompt("Prompt whose answer fails");
+			const branch = session.sessionManager.getBranch();
+			const userEntry = branch.find(entry => entry.type === "message" && entry.message.role === "user");
+			const failedEntry = branch.findLast(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (userEntry?.type !== "message" || failedEntry?.type !== "message") {
+				throw new Error("Expected persisted user and failed assistant entries");
+			}
+			userTimestamp = userEntry.message.timestamp;
+			failedTimestamp = userTimestamp + 5_000;
+			failedEntry.message.timestamp = failedTimestamp;
+			await session.sessionManager.rewriteEntries();
+			await session.prompt("Next turn after failure");
+		},
+		{
+			resume: async session => {
+				const view = buildSessionContextView(session);
+				const assistantCategory = view.categories.find(category => category.id === "assistant-messages");
+				const restoredEntry = assistantCategory?.entries.find(entry => entry.text.includes(PARTIAL_ANSWER));
+				expect(restoredEntry).toBeDefined();
+				expect(restoredEntry?.timestamp).toBe(failedTimestamp);
+				expect(restoredEntry?.timestamp).not.toBe(userTimestamp);
+				expect(restoredEntry?.info).toBeUndefined();
+			},
+		},
+	);
 }, 60_000);
 
 /** What Anthropic keys the cached messages on besides the prompt: the tool choice and the thinking settings. */

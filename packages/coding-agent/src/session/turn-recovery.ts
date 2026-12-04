@@ -67,7 +67,13 @@ import type {
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import { type CyberPolicyClosureApi, isRecordableCyberPolicyRefusal } from "./cyber-policy-closure";
-import { getLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	getLeftOutTurns,
+	kReplyLeftOut,
+	type LeftOutTurnsCarrier,
+	type ReplyLeftOutCarrier,
+	setLeftOutTurns,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	assistantTurnProducedOutput,
 	type CustomMessage,
@@ -76,6 +82,7 @@ import {
 	isExcludedFromContext,
 	isUserAuthoredMessage,
 	operatorTitleText,
+	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	withoutLeftOutTurns,
 } from "./messages";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
@@ -199,17 +206,6 @@ function conversationEnd(messages: readonly AgentMessage[]): number {
 		end--;
 	}
 	return end;
-}
-
-/** Strips carried left-out failed turns from `messages` at or after `fromIndex`; undefined when none are carried. */
-function stripTailLeftOutTurns(messages: readonly AgentMessage[], fromIndex: number): AgentMessage[] | undefined {
-	let changed = false;
-	const next = messages.map((message, index) => {
-		if (index < fromIndex || getLeftOutTurns(message) === undefined) return message;
-		changed = true;
-		return withoutLeftOutTurns(message);
-	});
-	return changed ? next : undefined;
 }
 
 /** `auto_retry_end.kind` for a failed retry: the error's `AIError` label, absent when the message carries no error id. */
@@ -365,13 +361,22 @@ export class PromptIdleWaitTimeoutError extends Error {
 function retryDecision(
 	messages: readonly AgentMessage[],
 	transcript: () => readonly AgentMessage[],
-): { turnEnd: number | undefined; replayStart: number | undefined } | undefined {
+): { turnEnd: number | undefined; replayStart: number | undefined; selected?: AssistantMessage } | undefined {
 	// A live context that ends on a continue reminder (its continuation was cancelled or failed locally) still holds
 	// the kept turn before it: the retry continues from both, as it did when the reminder was a developer message,
 	// instead of dropping the turn the reminder asks to pick up from.
 	const turnEnd = endsOnContinueReminder(messages) ? undefined : retryableAssistantTurnEnd(messages);
-	if (turnEnd === undefined && retryableAssistantTurnEnd(transcript()) === undefined) return undefined;
-	return { turnEnd, replayStart: toolReplayStart(messages) };
+	if (turnEnd !== undefined) {
+		return { turnEnd, replayStart: toolReplayStart(messages), selected: messages[turnEnd - 1] as AssistantMessage };
+	}
+	const transcriptMessages = transcript();
+	const transcriptTurnEnd = retryableAssistantTurnEnd(transcriptMessages);
+	if (transcriptTurnEnd === undefined) return undefined;
+	return {
+		turnEnd: undefined,
+		replayStart: toolReplayStart(messages),
+		selected: transcriptMessages[transcriptTurnEnd - 1] as AssistantMessage,
+	};
 }
 
 /**
@@ -4852,6 +4857,9 @@ export class TurnRecovery {
 			// active context): replay the tools directly.
 			await this.#stripForToolReplay(messages, decision.replayStart);
 		} else if (decision.turnEnd !== undefined) {
+			// Durably record that Retry replaced this failed turn so a later reopen
+			// never resurrects it even when a non-turn custom row sits between them.
+			if (decision.selected) await this.#recordRetryReplacedTurn(decision.selected);
 			// Remove the failed/aborted assistant message plus its synthetic tool
 			// results (same as auto-retry does before re-attempting), keeping the
 			// trailing context deliveries the continuation is sent with.
@@ -4859,8 +4867,9 @@ export class TurnRecovery {
 				...messages.slice(0, decision.turnEnd - 1),
 				...messages.slice(conversationEnd(messages)),
 			]);
-		} else {
-			const stripped = stripTailLeftOutTurns(messages, Math.max(0, conversationEnd(messages) - 1));
+		} else if (decision.selected) {
+			await this.#recordRetryReplacedTurn(decision.selected);
+			const stripped = this.#removeSelectedLeftOutTurn(messages, decision.selected);
 			if (stripped) this.#host.agent.replaceMessages(stripped);
 		}
 		// Reset retry budget for a fresh attempt
@@ -4890,13 +4899,109 @@ export class TurnRecovery {
 		const prompt = unansweredPrompt(messages, tail);
 		if (prompt) {
 			if (tail < end) {
+				for (let i = tail; i < end; i++) {
+					const dropped = messages[i];
+					if (dropped?.role === "assistant") this.#appendRetryReplacedEntry(dropped);
+				}
 				this.#host.agent.replaceMessages([...messages.slice(0, tail), ...messages.slice(end)]);
 			} else {
-				const stripped = stripTailLeftOutTurns(messages, Math.max(0, tail - 1));
+				const stripped = this.#removeCutOffLeftOutTurns(messages, tail - 1);
 				if (stripped) this.#host.agent.replaceMessages(stripped);
 			}
 		}
 		return prompt;
+	}
+
+	/** Durably records that Retry replaced `message` so later rebuilds never resurrect it. */
+	async #recordRetryReplacedTurn(message: AssistantMessage): Promise<void> {
+		try {
+			await this.#host.waitForSessionMessagePersistence(message);
+		} catch (err) {
+			logger.debug("Retry replaced-turn persistence wait failed", {
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+		this.#appendRetryReplacedEntry(message);
+	}
+
+	#appendRetryReplacedEntry(message: AssistantMessage): void {
+		const branch = this.#host.sessionManager.getBranchView();
+		const entry = branch.findLast(
+			candidate =>
+				candidate.type === "message" &&
+				candidate.message.role === "assistant" &&
+				this.#isSameAssistantMessage(candidate.message, message),
+		);
+		if (entry) {
+			this.#host.sessionManager.appendCustomEntry(RETRY_REPLACED_TURN_ENTRY_TYPE, { entryId: entry.id });
+		}
+	}
+
+	/**
+	 * Removes only the specific failed assistant turn `selected` (and any paired tool results right after it) from the
+	 * carrier holding it in `messages`, leaving every earlier carried failure intact.
+	 */
+	#removeSelectedLeftOutTurn(
+		messages: readonly AgentMessage[],
+		selected: AssistantMessage,
+	): AgentMessage[] | undefined {
+		const callIds = new Set<string>();
+		for (const block of selected.content) {
+			if (block.type === "toolCall") callIds.add(block.id);
+		}
+		let changed = false;
+		const next = messages.map(message => {
+			const carried = getLeftOutTurns(message);
+			if (!carried?.length) return message;
+			const targetIndex = carried.findLastIndex(
+				turn => turn.role === "assistant" && this.#isSameAssistantMessage(turn, selected),
+			);
+			if (targetIndex < 0) return message;
+			let end = targetIndex + 1;
+			while (end < carried.length) {
+				const candidate = carried[end];
+				if (candidate.role !== "toolResult" || !callIds.has(candidate.toolCallId)) break;
+				end++;
+			}
+			changed = true;
+			const remaining = [...carried.slice(0, targetIndex), ...carried.slice(end)];
+			if (remaining.length === 0) {
+				const bare: AgentMessage & ReplyLeftOutCarrier = { ...withoutLeftOutTurns(message) };
+				delete bare[kReplyLeftOut];
+				return bare;
+			}
+			const updated: AgentMessage & LeftOutTurnsCarrier = { ...withoutLeftOutTurns(message) };
+			setLeftOutTurns(updated, remaining);
+			return updated;
+		});
+		return changed ? next : undefined;
+	}
+
+	/** Removes cut-off assistant turns carried on `messages[carrierIndex]` on a restored resume, recording each. */
+	#removeCutOffLeftOutTurns(messages: readonly AgentMessage[], carrierIndex: number): AgentMessage[] | undefined {
+		if (carrierIndex < 0 || carrierIndex >= messages.length) return undefined;
+		const carrier = messages[carrierIndex];
+		const carried = getLeftOutTurns(carrier);
+		if (!carried?.length) return undefined;
+		const remaining = carried.filter(turn => {
+			if (turn.role === "assistant" && isCutOffAssistant(turn)) {
+				this.#appendRetryReplacedEntry(turn);
+				return false;
+			}
+			return true;
+		});
+		if (remaining.length === carried.length) return undefined;
+		const next = [...messages];
+		if (remaining.length === 0) {
+			const bare: AgentMessage & ReplyLeftOutCarrier = { ...withoutLeftOutTurns(carrier) };
+			delete bare[kReplyLeftOut];
+			next[carrierIndex] = bare;
+		} else {
+			const updated: AgentMessage & LeftOutTurnsCarrier = { ...withoutLeftOutTurns(carrier) };
+			setLeftOutTurns(updated, remaining);
+			next[carrierIndex] = updated;
+		}
+		return next;
 	}
 	/**
 	 * Strip the failed tool batch (and any aborted boundary) for a tool replay:

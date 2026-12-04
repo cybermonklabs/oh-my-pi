@@ -1368,6 +1368,9 @@ function convertMessageAt(
 	return convert(m, m.role === "assistant" && followedByInterruptedThinking(messages, index));
 }
 
+/** Custom session entry type durably recording `{ entryId }` of a failed assistant turn that Retry or resume replaced. */
+export const RETRY_REPLACED_TURN_ENTRY_TYPE = "retry-replaced-turn";
+
 /** True when a message is kept out of model context (e.g. `!!` bash or `$$` python runs). */
 export function isExcludedFromContext(message: AgentMessage): boolean {
 	return "excludeFromContext" in message && message.excludeFromContext === true;

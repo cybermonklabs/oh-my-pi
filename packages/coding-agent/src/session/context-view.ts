@@ -219,10 +219,9 @@ function appendAssistantMessageEntries(
 	session: AgentSession,
 	state: SnapshotBuildState,
 	message: AssistantMessage,
-	{ sourceIndex, convertedIndex }: ContextViewMessage,
+	{ sourceIndex, sourceMessage, convertedIndex }: ContextViewMessage,
 	isLatestSurviving: boolean,
 ): void {
-	const sourceMessage = session.agent.state.messages[sourceIndex]!;
 	const entryIdPrefix = `${sourceIndex}/${convertedIndex}`;
 	const info = messageOriginInfo(sourceMessage, message.role);
 	const { blockTokenEstimates, thinkingBlockCount, reasoningReplayTokens, isInterruptedThinkingPlaceholder } =
