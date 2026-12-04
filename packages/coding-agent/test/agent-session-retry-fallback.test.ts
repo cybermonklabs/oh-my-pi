@@ -6042,11 +6042,11 @@ describe("AgentSession retry fallback", () => {
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
 				if (model.provider === primaryModel.provider && model.id === primaryModel.id) {
-					// The 503 cools the primary for a millisecond; once that ends, the walk goes back to it, and it answers.
+					// The 503 cools the primary (45 to 75 s); once that cooldown ends, the walk goes back to it, and it answers.
 					const primaryRequests = requestedModels.filter(entry => entry === requestedModels[0]).length;
 					mock.push(
 						primaryRequests === 1
-							? { throw: "overloaded_error: provider returned error 503 retry-after-ms=1" }
+							? { throw: "overloaded_error: provider returned error 503" }
 							: { content: ["primary answered once its cooldown ended"] },
 					);
 				} else if (model.provider === firstFallback.provider && model.id === firstFallback.id) {
@@ -6060,6 +6060,8 @@ describe("AgentSession retry fallback", () => {
 						errorMessage: refusalMessage,
 					});
 				} else if (model.provider === secondFallback.provider && model.id === secondFallback.id) {
+					// The primary's cooldown ends while the second fallback answers.
+					now += 2 * 60 * 1000;
 					mock.push({
 						stopReason: "error",
 						stopDetails: {
@@ -6104,6 +6106,8 @@ describe("AgentSession retry fallback", () => {
 			}
 		});
 
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 		await session.prompt("Walk the chain once the budget is spent");
 		await session.waitForIdle();
 
