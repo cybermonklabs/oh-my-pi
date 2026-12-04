@@ -154,12 +154,7 @@ import {
 	normalizeSessionWorkspace,
 	normalizeWorkspaceDirectory,
 } from "./session-workspace";
-import {
-	recordPredictionAcceptance,
-	recordPredictionOffers,
-	recordSessionRecap,
-	recordSessionTitle,
-} from "./session-index";
+import { recordSessionRecap, recordSessionTitle } from "./session-index";
 import { applyToolResultPrunes, TOOL_RESULT_PRUNE_CUSTOM_TYPE, toToolResultPruneData } from "./tool-result-prunes";
 import { TRANSCRIPT_READ_CAP } from "../collab/protocol";
 import type { ToolResultPrune } from "@oh-my-pi/pi-agent-core/compaction/pruning";
