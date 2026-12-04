@@ -185,3 +185,53 @@ it("a turn that takes no tool call checks provider-run tools on the inventory tr
 
 	expect(replies.calls.map(call => call.options?.toolChoice)).toEqual([undefined, "none"]);
 });
+
+// The gateway runs `web_search` itself only when the request declares it, and a model with no mid-conversation tool
+// changes declares only its active tools. With `read` active and `web_search` only inactive/standing by, the request
+// declares `read` alone, so the turn that takes no tool call must send no `tool_choice`, even with the gateway's search on.
+it("a turn that takes no tool call sends no tool_choice while the provider-run tool only stands by", async () => {
+	const umans = {
+		...buildModel({
+			id: "umans-kimi-k2.7",
+			name: "Umans Kimi K2.7",
+			api: "anthropic-messages",
+			provider: "umans",
+			baseUrl: "https://api.code.umans.ai",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 8_192,
+		}),
+		headers: { "X-Umans-Websearch-Provider": "native" },
+	};
+	const claude = getBundledModel("anthropic", "claude-opus-5-5")!;
+	const requests: Request[] = [];
+	const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+		requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+		return textReply("ok");
+	};
+	let observedInactiveNames: string[] | undefined;
+	const agent = new Agent({
+		initialState: { model: claude, systemPrompt: ["Test"], tools: [readTool, webSearch], messages: [] },
+		transformProviderContext: context => {
+			observedInactiveNames = context.inactiveTools?.map(tool => tool.name);
+			return context;
+		},
+		streamFn: (streamModel, context, options) => streamSimple(streamModel, context, { ...options, fetch }),
+		getApiKey: () => "sk-umans-test",
+	});
+
+	await agent.prompt("first");
+	agent.setTools([readTool]);
+	agent.setModel(umans);
+	await agent.prompt("wrap up", { toolChoice: "none" });
+
+	expect(observedInactiveNames).toEqual(["web_search"]);
+	expect(requests).toHaveLength(2);
+	const body = (await requests[1]!.json()) as { tools?: { name: string }[]; tool_choice?: unknown };
+	expect({ tools: body.tools?.map(tool => tool.name), toolChoice: body.tool_choice }).toEqual({
+		tools: ["_read"],
+		toolChoice: undefined,
+	});
+});

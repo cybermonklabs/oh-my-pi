@@ -731,6 +731,25 @@ export function anthropicHostRunsTool(
 	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
 }
 
+/**
+ * Whether the request `context` makes to `model` (its headers resolved) with the caller's `headers` declares a tool
+ * for the host to run itself: the tools the request's own tool plan declares, which leaves out the inactive tools a
+ * model without mid-conversation tool changes cannot declare.
+ */
+export function anthropicDeclaresHostRunTool(
+	model: Model<"anthropic-messages">,
+	context: Context,
+	headers?: Record<string, string>,
+): boolean {
+	const { tools } = planAnthropicToolControls(
+		context,
+		collectAnthropicControlRecords(context.messages).records,
+		anthropicKeepsToolDeclaration(model),
+		true,
+	);
+	return tools?.some(tool => anthropicHostRunsTool(model, tool.name, headers)) ?? false;
+}
+
 function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
 	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
 }
