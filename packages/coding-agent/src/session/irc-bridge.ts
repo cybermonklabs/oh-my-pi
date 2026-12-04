@@ -24,6 +24,7 @@ export interface IrcBridgeHost {
 	planModeEnabled(): boolean;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	wakeForIrc(records: AgentMessage[]): void;
+	recordWithoutTurn?(records: readonly AgentMessage[]): void;
 }
 
 /** Every IRC record queued at one moment: what `IrcBridge.clearPending` discards and
@@ -351,7 +352,12 @@ export class IrcBridge {
 
 	/** Persists queued IRC records that missed their step-boundary injection. */
 	flushPending(): void {
-		for (const record of this.drainPending()) {
+		const records = this.drainPending();
+		if (this.#host.recordWithoutTurn) {
+			this.#host.recordWithoutTurn(records);
+			return;
+		}
+		for (const record of records) {
 			this.#host.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.#host.agent.emitExternalEvent({ type: "message_end", message: record });
 			commitRecordReceipts([record]);

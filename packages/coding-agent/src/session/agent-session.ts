@@ -463,6 +463,7 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
 	isEmptyErrorTurn,
+	isExcludedFromContext,
 	titleContextWordCount,
 	isUserAuthoredMessage,
 	isUserInterruptAbort,
@@ -1773,6 +1774,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#postPromptTasks = new Set<Promise<unknown>>();
 	#postPromptTasksPromise: Promise<void> | undefined = undefined;
 	#postPromptTasksResolve: (() => void) | undefined = undefined;
+	/** Records emitted via `#recordWithoutTurn` (not a run's input), so `#persistMessageEnd` does not mark `startedTurn`. */
+	readonly #withoutTurnRecords = new WeakSet<AgentMessage>();
 	#postPromptTasksAbortController = new AbortController();
 	/**
 	 * Cancels each turn's pre-dispatch setup (memory-backend auto-recall and other awaited
@@ -2414,6 +2417,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  background delivery's receipt settles here, where its record reaches the transcript. */
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		for (const record of records) {
+			this.#withoutTurnRecords.add(record);
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
 			commitRecordReceipts([record]);
@@ -2698,9 +2702,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// waits for. Hand the custody over before the prompt rather than holding it across the
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
 			custody.handOff();
-			for (const record of records) {
-				if (record.role === "custom") record.startedTurn = true;
-			}
 			const run = this.agent.prompt(records);
 			dispatched();
 			await run;
@@ -3231,6 +3232,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			planModeEnabled: () => this.#planModeState?.enabled === true,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			wakeForIrc: records => this.#wakeForIrc(records),
+			recordWithoutTurn: records => this.#recordWithoutTurn(records),
 		};
 		this.#irc = new IrcBridge(ircHost);
 		const prewalkHost: PrewalkCoordinatorHost = {
@@ -3630,9 +3632,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#ircWakeTurnObserver && !this.#openTurnObservation
 							? this.#startTurnObservation(messages)
 							: undefined;
-					for (const item of messages) {
-						if (item.role === "custom") item.startedTurn = true;
-					}
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -5528,6 +5527,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Commit messages in emission order without waiting for notification listeners. */
 	#queueMessageEndPersistence(message: AgentMessage, promptGeneration: number): Promise<void> {
+		// One rule at one point: every custom message a run takes as its input (whether the run's start message
+		// or a delivered queued message) carries `startedTurn: true` synchronously for live checks and durably
+		// in `#persistMessageEnd`. Non-turn paths (`#recordWithoutTurn`, `IrcBridge.flushPending`, `excludeFromContext`)
+		// are excluded.
+		if (message.role === "custom" && !isExcludedFromContext(message) && !this.#withoutTurnRecords.has(message)) {
+			message.startedTurn = true;
+		}
 		const key = sessionMessagePersistenceKey(message);
 		const pending = this.#messageEndPersistenceTail
 			.then(() => this.#persistMessageEnd(message, promptGeneration))
@@ -5820,6 +5826,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (message.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE) {
 				if (this.#vibeModeState?.enabled) this.#vibeModeNoteSentAfter = this.sessionManager.getLeafId();
 			} else if (!isPrewalkPlanNudge(message)) {
+				const startedTurn =
+					message.role === "custom"
+						? message.startedTurn || (!isExcludedFromContext(message) && !this.#withoutTurnRecords.has(message))
+						: undefined;
 				this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,
@@ -5831,7 +5841,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// provider preparation / hook time from the prompt→yield anchor.
 					message.timestamp,
 					message.role === "custom" ? message.tag : undefined,
-					message.role === "custom" ? message.startedTurn : undefined,
+					startedTurn || undefined,
 				);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -13415,7 +13425,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return false;
 			}
-			message.startedTurn = true;
 			const run = this.agent.prompt(preparedMessages.length > 0 ? [message, ...preparedMessages] : message);
 			dispatched();
 			// No dispatch-live wake here: an agent-initiated turn has no

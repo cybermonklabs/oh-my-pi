@@ -214,6 +214,21 @@ function conversationEnd(messages: readonly AgentMessage[]): number {
 	return end;
 }
 
+/**
+ * Expands carried `kLeftOutTurns` inline in conversation order so restored `retry` and `prepareResume` evaluate
+ * the exact same tail and `unansweredPrompt` boundary as live; returns `undefined` when no message carries left-out turns.
+ */
+function expandCarriedTurnsForResume(messages: readonly AgentMessage[]): AgentMessage[] | undefined {
+	if (!messages.some(message => (getLeftOutTurns(message)?.length ?? 0) > 0)) return undefined;
+	const expanded: AgentMessage[] = [];
+	for (const message of messages) {
+		expanded.push(message);
+		const carried = getLeftOutTurns(message);
+		if (carried?.length) expanded.push(...carried);
+	}
+	return expanded;
+}
+
 /** `auto_retry_end.kind` for a failed retry: the error's `AIError` label, absent when the message carries no error id. */
 function retryFailureKind(errorId: number | undefined): string | undefined {
 	return errorId ? AIError.stringify(errorId) : undefined;
@@ -277,18 +292,14 @@ function isCutOffAssistant(message: AgentMessage): boolean {
 
 /**
  * The last prompt in `messages[0, end)` that no replayed assistant turn has
- * answered yet: a user prompt, a custom message that started a turn, or the operator's `.`/`c` directive.
+ * answered yet: a user prompt, or the operator's `.`/`c` continue directive.
  */
 function unansweredPrompt(messages: readonly AgentMessage[], end: number): AgentMessage | undefined {
 	for (let index = end - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role === "assistant") {
 			if (!isCutOffAssistant(message)) return undefined;
-		} else if (
-			isUserQueuedMessage(message) ||
-			(message.role === "custom" && message.startedTurn === true) ||
-			(message.role === "developer" && message.userInitiated === true)
-		) {
+		} else if (isUserQueuedMessage(message) || (message.role === "developer" && message.userInitiated === true)) {
 			return message;
 		}
 	}
@@ -362,30 +373,33 @@ export class PromptIdleWaitTimeoutError extends Error {
 
 /**
  * What {@link TurnRecovery.retry} does on `messages` (the active context): undefined when it finds no failed
- * or aborted turn to retry, neither at the end of `messages` nor at the end of the persisted display transcript
- * (`transcript`, read only when `messages` has none: a restored session already dropped the failed turn from
- * its context). Otherwise `turnEnd` is that turn's end in `messages` (undefined when only the transcript holds
- * it), and `replayStart` is the first failed result `retry()` strips to run the batch again
- * ({@link toolReplayStart}), or undefined when it asks the model again instead.
+ * or aborted turn to retry, neither at the end of `messages` nor in its carried left-out turns (a restored
+ * session carries un-retried failed assistant turns on their preceding messages via `kLeftOutTurns`, with
+ * `retry-replaced-turn` entries and `retryRecovery` already applied). Otherwise `turnEnd` is that turn's end
+ * in `messages` (undefined when carried), and `replayStart` is the first failed result `retry()` strips to run
+ * the batch again ({@link toolReplayStart}), or undefined when it asks the model again instead.
  */
 function retryDecision(
 	messages: readonly AgentMessage[],
-	transcript: () => readonly AgentMessage[],
 ): { turnEnd: number | undefined; replayStart: number | undefined; selected?: AssistantMessage } | undefined {
 	// A live context that ends on a continue reminder (its continuation was cancelled or failed locally) still holds
 	// the kept turn before it: the retry continues from both, as it did when the reminder was a developer message,
 	// instead of dropping the turn the reminder asks to pick up from.
-	const turnEnd = endsOnContinueReminder(messages) ? undefined : retryableAssistantTurnEnd(messages);
+	if (endsOnContinueReminder(messages)) {
+		const keptEnd = retryableAssistantTurnEnd(messages);
+		return keptEnd === undefined ? undefined : { turnEnd: undefined, replayStart: toolReplayStart(messages) };
+	}
+	const turnEnd = retryableAssistantTurnEnd(messages);
 	if (turnEnd !== undefined) {
 		return { turnEnd, replayStart: toolReplayStart(messages), selected: messages[turnEnd - 1] as AssistantMessage };
 	}
-	const transcriptMessages = transcript();
-	const transcriptTurnEnd = retryableAssistantTurnEnd(transcriptMessages);
-	if (transcriptTurnEnd === undefined) return undefined;
+	const expanded = expandCarriedTurnsForResume(messages);
+	const expandedTurnEnd = expanded ? retryableAssistantTurnEnd(expanded) : undefined;
+	if (expandedTurnEnd === undefined) return undefined;
 	return {
 		turnEnd: undefined,
 		replayStart: toolReplayStart(messages),
-		selected: transcriptMessages[transcriptTurnEnd - 1] as AssistantMessage,
+		selected: expanded![expandedTurnEnd - 1] as AssistantMessage,
 	};
 }
 
@@ -397,9 +411,9 @@ function retryDecision(
  */
 export function toolReplayAnchor(
 	messages: readonly AgentMessage[],
-	transcript: () => readonly AgentMessage[],
+	_transcript?: () => readonly AgentMessage[],
 ): AssistantMessage | undefined {
-	const start = retryDecision(messages, transcript)?.replayStart;
+	const start = retryDecision(messages)?.replayStart;
 	const anchor = start === undefined ? undefined : messages[start - 1];
 	return anchor?.role === "assistant" ? anchor : undefined;
 }
@@ -4881,11 +4895,11 @@ export class TurnRecovery {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
 		const messages = this.#host.agent.state.messages;
-		// A restored session already dropped the failed assistant turn (and its paired synthetic tool results) from
-		// provider context, and a kept turn stays before its continue reminder, so the persisted display transcript is
-		// the source of truth for a retryable failed tail; the decision reads it only then, from the newest compaction
-		// on, since only its end decides. `toolReplayAnchor` (what `omp --restore` predicts) takes the same decision.
-		const decision = retryDecision(messages, () => this.#host.sessionManager.buildTranscriptSinceCompaction());
+		// A restored session carries un-retried failed assistant turns (and paired synthetic tool results) on their
+		// preceding messages via `kLeftOutTurns` (with `retry-replaced-turn` entries and `retryRecovery` already applied).
+		// Read the same expanded conversation order as `prepareResume` so Retry never re-selects an already-replaced
+		// reply or writes a duplicate marker. `toolReplayAnchor` (what `omp --restore` predicts) takes the same decision.
+		const decision = retryDecision(messages);
 		if (decision === undefined) return false;
 		if (decision.replayStart !== undefined) {
 			// The intact failed batch is the tail (in a restored session too, whose boundary is already gone from
@@ -4931,18 +4945,40 @@ export class TurnRecovery {
 		const end = conversationEnd(messages);
 		let tail = end;
 		while (tail > 0 && isCutOffAssistant(messages[tail - 1])) tail--;
-		const prompt = unansweredPrompt(messages, tail);
-		if (prompt) {
-			if (tail < end) {
+		if (tail < end) {
+			const prompt = unansweredPrompt(messages, tail);
+			if (prompt) {
 				for (let i = tail; i < end; i++) {
 					const dropped = messages[i];
 					if (dropped?.role === "assistant") this.#appendRetryReplacedEntry(dropped);
 				}
 				this.#host.agent.replaceMessages([...messages.slice(0, tail), ...messages.slice(end)]);
-			} else {
-				const stripped = this.#removeRestoredCutOffTail(messages);
-				if (stripped) this.#host.agent.replaceMessages(stripped);
 			}
+			return prompt;
+		}
+		// On a restored session, failed/cut-off turns ride on their preceding carriers via `kLeftOutTurns`.
+		// Decide from the conversation order with those carried turns expanded in place, matching live
+		// `prepareResume` (so partial failures still stop `unansweredPrompt` and keep trailing cut-off turns).
+		const expanded = expandCarriedTurnsForResume(messages);
+		if (expanded === undefined) return unansweredPrompt(messages, tail);
+		const expandedEnd = conversationEnd(expanded);
+		let expandedTail = expandedEnd;
+		while (expandedTail > 0 && isCutOffAssistant(expanded[expandedTail - 1])) expandedTail--;
+		const prompt = unansweredPrompt(expanded, expandedTail);
+		if (prompt && expandedTail < expandedEnd) {
+			let current: readonly AgentMessage[] = messages;
+			let changed = false;
+			for (let i = expandedTail; i < expandedEnd; i++) {
+				const cutOff = expanded[i];
+				if (cutOff?.role !== "assistant") continue;
+				this.#appendRetryReplacedEntry(cutOff);
+				const next = this.#removeSelectedLeftOutTurn(current, cutOff);
+				if (next) {
+					current = next;
+					changed = true;
+				}
+			}
+			if (changed) this.#host.agent.replaceMessages([...current]);
 		}
 		return prompt;
 	}
@@ -5010,23 +5046,6 @@ export class TurnRecovery {
 			return updated;
 		});
 		return changed ? next : undefined;
-	}
-
-	/** Remove only the cut-off tail in transcript order, regardless of which messages carry those replies. */
-	#removeRestoredCutOffTail(messages: AgentMessage[]): AgentMessage[] | undefined {
-		const transcript = this.#host.sessionManager.buildTranscriptSinceCompaction();
-		const end = conversationEnd(transcript);
-		let tail = end;
-		while (tail > 0 && isCutOffAssistant(transcript[tail - 1])) tail--;
-
-		let current = messages;
-		for (let i = tail; i < end; i++) {
-			const turn = transcript[i];
-			if (turn.role !== "assistant") continue;
-			this.#appendRetryReplacedEntry(turn);
-			current = this.#removeSelectedLeftOutTurn(current, turn) ?? current;
-		}
-		return current === messages ? undefined : current;
 	}
 	/**
 	 * Strip the failed tool batch (and any aborted boundary) for a tool replay:
