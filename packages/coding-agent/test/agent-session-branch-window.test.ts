@@ -27,8 +27,13 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	BeforeAgentStartEvent,
+	BeforeAgentStartEventResult,
+	ExtensionFactory,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import * as memoryResolve from "@oh-my-pi/pi-coding-agent/memory-backend/resolve";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
@@ -43,7 +48,8 @@ import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advis
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
-import { TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { type AgentClaimGate, TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
@@ -4978,4 +4984,194 @@ describe("AgentSession: a prompt sent from the system-prompt rebuild of a branch
 		},
 		30_000,
 	);
+});
+
+const MEMORY_BLOCK = "<memories>Recalled for the transcript the branch replaces</memories>";
+
+/** How many times a claim prepares its turn again before it ends the prompt, as the setup loop bounds its attempts. */
+const CLAIM_POLICY_RETRIES = 3;
+
+/**
+ * A session whose first turn promoted a recalled memory block into the base prompt, and a hold of the next branch
+ * after its move, before the branch's memory reset takes the block out again. Its `before_agent_start` handler
+ * answers {@link LATE} with `onLate`, and any other prompt with the base plus "EXT".
+ */
+async function promotedMemorySession(
+	onLate: (event: BeforeAgentStartEvent, host: AgentSession) => BeforeAgentStartEventResult,
+) {
+	const { manager, abandoned } = await seededSessionFile();
+	const firstText = "A first turn whose memory recall the base prompt keeps";
+	// Only the first turn recalls: its commit promotes the block into the base prompt.
+	vi.spyOn(memoryResolve, "resolveMemoryBackend").mockResolvedValue({
+		id: "mnemopi",
+		async start() {},
+		async buildDeveloperInstructions() {
+			return undefined;
+		},
+		async clear() {},
+		async enqueue() {},
+		async beforeAgentStartPrompt(_session, promptText) {
+			return promptText === firstText ? { context: MEMORY_BLOCK, commit: () => true } : undefined;
+		},
+	});
+	const window = holdAfterMove();
+	const model = recordingModel(window, ["First done", "Late done", "Follow-up done"]);
+	const { session } = await createExtensionSession(
+		api => {
+			api.on("before_agent_start", event =>
+				event.prompt === LATE ? onLate(event, session) : { systemPrompt: [...event.systemPrompt, "EXT"] },
+			);
+		},
+		{ sessionManager: manager, agent: { convertToLlm }, ...model.options },
+	);
+	await reached(session.prompt(firstText), "the first turn to promote its memory recall");
+	await reached(session.waitForIdle(), "the first turn to settle");
+	const promotedBase = [...session.baseSystemPrompt];
+	expect(promotedBase).toContain(MEMORY_BLOCK);
+	expect(model.requests[0]?.systemPrompt).toEqual([...promotedBase, "EXT"]);
+	return { abandoned, window, model, session, promotedBase };
+}
+
+/**
+ * Moves the base prompt once more at the end of each wait of a claim, through the setter a branch's memory reset
+ * uses, so that a turn prepared during that wait is stale again at the check that follows it. `atClaim` runs when a
+ * claim starts; `stop` ends the moves.
+ */
+function moveBaseAfterEachClaimWait(atClaim: () => void): { stop: () => void } {
+	let tools: SessionTools | undefined;
+	let moves = 0;
+	let active = true;
+	const setBase = SessionTools.prototype.setBaseSystemPrompt;
+	vi.spyOn(SessionTools.prototype, "setBaseSystemPrompt").mockImplementation(function (
+		this: SessionTools,
+		prompt: string[],
+	) {
+		tools = this;
+		return setBase.call(this, prompt);
+	});
+	const claim = TurnRecovery.prototype.promptAgentWithIdleRetry;
+	vi.spyOn(TurnRecovery.prototype, "promptAgentWithIdleRetry").mockImplementation(function (
+		this: TurnRecovery,
+		...args: Parameters<TurnRecovery["promptAgentWithIdleRetry"]>
+	) {
+		const [messages, options, gate, onClaimed, budget] = args;
+		const moving: AgentClaimGate | undefined = gate && {
+			check: () => gate.check(),
+			wait: async () => {
+				await gate.wait();
+				if (active && tools) setBase.call(tools, [...tools.baseSystemPrompt, `Moved ${++moves}`]);
+			},
+		};
+		const result = claim.call(this, messages, options, moving, onClaimed, budget);
+		atClaim();
+		return result;
+	});
+	return { stop: () => void (active = false) };
+}
+
+describe("AgentSession: a policy staged before a branch's memory reset is prepared again at the claim", () => {
+	it("branch: a waiting prompt whose override carries old memory prepares again on the installed base", async () => {
+		const followUpText = "A follow-up the late prompt holds";
+		// For each preparation of the late prompt: the system prompt it was given, and the follow-ups queued then.
+		const preparedOn: string[][] = [];
+		const queuedAtPreparation: number[] = [];
+		const { abandoned, window, model, session, promotedBase } = await promotedMemorySession((event, host) => {
+			preparedOn.push([...event.systemPrompt]);
+			queuedAtPreparation.push(host.agent.peekFollowUpQueue().length);
+			const base = event.systemPrompt.includes(MEMORY_BLOCK) ? "promoted" : "installed";
+			return {
+				message: { customType: "late-context", content: `Prepared on the ${base} base`, display: false },
+				systemPrompt: [...event.systemPrompt, "EXT"],
+			};
+		});
+		const dropped: string[] = [];
+		session.setPromptDropped(prompt => dropped.push(prompt.text));
+		const onPromptDropped = vi.fn();
+		const atClaim = Promise.withResolvers<void>();
+		observeClaimPreparation(() => atClaim.resolve());
+		const branched = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to move and stop before its memory reset");
+		const planUrl = "local://approved-plan.md";
+		const planText = "Approved plan body for the prompt that prepares again";
+		await writeLocalPlan(session.sessionManager, planUrl, planText);
+		session.setPlanReferencePath(planUrl);
+		const late = rejection(session.prompt(LATE, { followUps: [followUpText], onPromptDropped }));
+		await reached(atClaim.promise, "the late prompt to stage its turn and reach the claim");
+		await watchWindow(model);
+		expectNoRunInWindow(session, model);
+		expect(preparedOn).toEqual([promotedBase]);
+		expect(session.agent.peekFollowUpQueue()).toEqual([]);
+		window.release();
+
+		await reached(branched, "the branch to settle");
+		await reached(late, "the late prompt to settle");
+		await reached(session.waitForIdle(), "the late prompt and its follow-up to settle");
+		expect(await branched).toBeUndefined();
+		expect(await late).toBeUndefined();
+		expectNoClaimsInWindow(model);
+		const installedBase = session.baseSystemPrompt;
+		expect(installedBase).not.toContain(MEMORY_BLOCK);
+		const lateRequest = model.requests[1];
+		// The first request on the new transcript carries the override a second preparation built on the installed
+		// base, not the one staged on the promoted base.
+		expect(lateRequest?.systemPrompt).toEqual([...installedBase, "EXT"]);
+		expect(preparedOn).toEqual([promotedBase, installedBase]);
+		// The second preparation's messages take the place of the first's.
+		expect(lateRequest?.texts.filter(text => text.includes("Prepared on the"))).toEqual([
+			expect.stringContaining("Prepared on the installed base"),
+		]);
+		// Preparing again drops nothing, releases the follow-up only at the claim, and leaves the plan to the claim.
+		expect(onPromptDropped).not.toHaveBeenCalled();
+		expect(dropped).toEqual([]);
+		expect(queuedAtPreparation).toEqual([0, 0]);
+		expect(model.texts().map(texts => texts.filter(text => text.includes(followUpText)).length)).toEqual([0, 0, 1]);
+		expect(lateRequest?.texts.filter(text => text.includes(planText))).toHaveLength(1);
+	}, 30_000);
+
+	it("branch: a prompt stale at every attempt of its claim is handed back after the bounded retries", async () => {
+		const followUpText = "A follow-up the stale prompt holds";
+		const preparedOn: string[][] = [];
+		const { abandoned, window, model, session } = await promotedMemorySession(event => {
+			preparedOn.push([...event.systemPrompt]);
+			return { systemPrompt: [...event.systemPrompt, "EXT"] };
+		});
+		const dropped: Array<{ text: string; followUps?: string[] }> = [];
+		session.setPromptDropped(prompt => dropped.push(prompt));
+		const onPromptDropped = vi.fn();
+		const atClaim = Promise.withResolvers<void>();
+		const mover = moveBaseAfterEachClaimWait(() => atClaim.resolve());
+		const branched = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to move and stop before its memory reset");
+		const planUrl = "local://approved-plan.md";
+		const planText = "Approved plan body the handed-back prompt never delivered";
+		await writeLocalPlan(session.sessionManager, planUrl, planText);
+		session.setPlanReferencePath(planUrl);
+		const late = rejection(session.prompt(LATE, { followUps: [followUpText], onPromptDropped }));
+		await reached(atClaim.promise, "the late prompt to stage its turn and reach the claim");
+		await watchWindow(model);
+		expectNoRunInWindow(session, model);
+		window.release();
+
+		await reached(branched, "the branch to settle");
+		await reached(late, "the late prompt to settle");
+		await reached(session.waitForIdle(), "the session to go idle");
+		mover.stop();
+		expect(await branched).toBeUndefined();
+		expectNoClaimsInWindow(model);
+		// A claim that publishes the first policy anyway sends a request under it.
+		expect(model.requests).toHaveLength(1);
+		expect(await late).toMatchObject({ name: "AgentStartPolicyChangedError" });
+		expect(preparedOn).toHaveLength(1 + CLAIM_POLICY_RETRIES);
+		expect(claims).toEqual(["prompt"]);
+		// The prompt is handed back once, with its follow-up; the retries were no drops and held the follow-up.
+		expect(dropped.map(prompt => [prompt.text, prompt.followUps])).toEqual([[LATE, [followUpText]]]);
+		expect(onPromptDropped).not.toHaveBeenCalled();
+		expect(session.agent.peekFollowUpQueue()).toEqual([]);
+		expect(model.texts().flat().join("\n")).not.toContain(followUpText);
+		// No retry marked the plan delivered: the next prompt carries it.
+		await reached(session.prompt(AFTER), "the next prompt to settle");
+		await reached(session.waitForIdle(), "the next prompt to go idle");
+		expect(model.requests).toHaveLength(2);
+		expect(model.requests[1]?.texts.filter(text => text.includes(planText))).toHaveLength(1);
+	}, 30_000);
 });

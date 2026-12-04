@@ -10531,6 +10531,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Commits memory without publishing the turn's system prompt. */
 			stage(): readonly AgentMessage[] | undefined;
 			publishPolicy(): void;
+			/** Whether the policy `publishPolicy` publishes still extends the live base, as it did when staged. */
+			isPolicyCurrent(): boolean;
 		}
 	> {
 		const sessionGeneration = this.#sessionGeneration;
@@ -10540,7 +10542,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#sessionGeneration === sessionGeneration &&
 			(!this.#isDisposed || alreadyDisposing) &&
 			!signal?.aborted;
-		const cancelled = { commit: () => undefined, stage: () => undefined, publishPolicy: () => {} };
+		const cancelled = {
+			commit: () => undefined,
+			stage: () => undefined,
+			publishPolicy: () => {},
+			isPolicyCurrent: () => false,
+		};
 		if (this.hasPendingDeferredExtensions) await this.loadDeferredExtensions();
 		const pendingMCPDiscovery = this.#pendingMCPDiscovery;
 		if (pendingMCPDiscovery) {
@@ -10557,7 +10564,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
 			await this.#memory.transition;
 			if (!isCurrent()) return cancelled;
-			const sourceBase = this.#tools.baseSystemPrompt;
+			// The live base the override answers to: the base this attempt starts from until `stage` commits, then the
+			// base that commit leaves, which carries the turn's own memory promotion.
+			let sourceBase = this.#tools.baseSystemPrompt;
 			const basePreparation = await this.#tools.buildSystemPromptForAgentStart(prompt, isCurrent, signal);
 			if (!isCurrent()) return cancelled;
 			const result = await this.#extensionRunner?.emitBeforeAgentStart(prompt, images, basePreparation.systemPrompt);
@@ -10623,11 +10632,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// No await may separate ownership validation from committing the prepared memory.
 				if (!isCurrent() || !overrideIsCurrent()) return undefined;
 				if (basePreparation.commit?.() === false) return undefined;
+				sourceBase = this.#tools.baseSystemPrompt;
 				return messages;
 			};
 			return {
 				stage,
 				publishPolicy,
+				// A base that moves after the commit, as a branch's memory reset moves it, leaves a staged override
+				// built for the replaced transcript.
+				isPolicyCurrent: overrideIsCurrent,
 				commit: () => {
 					const staged = stage();
 					if (staged) publishPolicy();
@@ -10820,7 +10833,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			const preparation = await logger.time("prompt:prepareAgentStart", () =>
+			let preparation = await logger.time("prompt:prepareAgentStart", () =>
 				this.#prepareAgentStart(message, expandedText, options?.images, generation, setupAbort.signal, "direct"),
 			);
 			// A barrier that touched this setup defers policy publication until the Agent takes the turn.
@@ -10832,6 +10845,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 			if (!publishAtClaim) ownSystemPrompt = this.agent.state.systemPrompt;
+			// The messages the preparation staged; a preparation the claim repeats replaces them in place.
+			let stagedMessages = preparedMessages;
+			// The first message pushed after them, which marks their place when a preparation staged none.
+			let afterStaged: AgentMessage | undefined;
 			messages.push(...preparedMessages);
 
 			// Auto thinking: classify this real user turn and set the effective level
@@ -10882,6 +10899,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const planMessage = this.#prewalk.applyAuto(decision);
 				if (planMessage) {
 					messages.push(planMessage);
+					afterStaged ??= planMessage;
 					// The first-turn eager todo reminder was built before this task armed. Like a configured
 					// prewalk (#10510), the plan nudge owns todo creation, so the reminder would contradict it.
 					this.#toolChoiceQueue.removeByLabel("eager-todo");
@@ -10947,8 +10965,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let deliversPlan = planText;
 			let waitsForAgentRun = false;
 			let waitedForAgentRun = false;
+			// Set when the claim finds the staged override stale: the wait that follows prepares the turn again.
+			let policyStale = false;
+			// The preparations the claim has repeated, bounded as #prepareAgentStart bounds its own attempts.
+			let policyRetries = 0;
+			// Set when a repeated preparation was cancelled: the claim then drops the turn, as setup would.
+			let preparationCancelled = false;
+			// Prepares the turn again on the installed base, outside the synchronous claim step, and replaces the staged
+			// messages and the policy the claim publishes. Only the claim releases follow-ups or delivers the plan. No
+			// hidden notice above came from the first policy: they read the agent's live prompt, and each request
+			// derives the ones its context lacks from the prompt it carries (#missingContextMessages).
+			const prepareAgain = async (): Promise<void> => {
+				if (++policyRetries > AGENT_START_POLICY_MAX_ATTEMPTS) throw new AgentStartPolicyChangedError();
+				const next = await this.#prepareAgentStart(
+					message,
+					expandedText,
+					options?.images,
+					generation,
+					setupAbort.signal,
+					"direct",
+				);
+				const staged = next.stage();
+				if (!staged) {
+					superseded();
+					preparationCancelled = true;
+					return;
+				}
+				const first = stagedMessages[0] ?? afterStaged;
+				messages.splice(first ? messages.indexOf(first) : messages.length, stagedMessages.length, ...staged);
+				stagedMessages = staged;
+				preparation = next;
+			};
 			const claimGate: AgentClaimGate = {
 				check: () => {
+					if (preparationCancelled) return "drop";
 					const state = gate.check();
 					waitsForAgentRun = false;
 					if (state === "drop") return state;
@@ -10970,6 +11020,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					}
 					// The Agent reads the live prompt when it claims. Do not write it on a refused attempt.
 					if (publishAtClaim && !this.agent.state.isStreaming && this.agent.state.model) {
+						// A branch's memory reset may have moved the base the staged override extends while the turn
+						// waited: the turn prepares again on the installed base before it publishes or claims.
+						if (!preparation.isPolicyCurrent()) {
+							policyStale = true;
+							return "wait";
+						}
 						publishAtClaim = false;
 						preparation.publishPolicy();
 						ownSystemPrompt = this.agent.state.systemPrompt;
@@ -10985,6 +11041,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return state;
 				},
 				wait: () => {
+					if (policyStale) {
+						policyStale = false;
+						return prepareAgain();
+					}
 					// Taken only in the wait, so a claim whose budget ends it before the wait starts none.
 					if (waitsForAgentRun) {
 						waitedForAgentRun = true;
