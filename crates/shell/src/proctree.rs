@@ -203,6 +203,8 @@ mod platform {
 			// If it exits, `getpgid` reports failure rather than dereferencing
 			// caller-owned memory.
 			let pgid = unsafe { libc::getpgid(self.pid) };
+			#[cfg(test)]
+			tests::after_getpgid();
 			if pgid > 0 { Some(pgid) } else { None }
 		}
 
@@ -321,11 +323,21 @@ mod platform {
 			/// What this thread's next walk runs once it has listed the
 			/// children, before it checks the parent again.
 			static AFTER_LISTING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+			/// What this thread's next `group_id` runs right after `getpgid`,
+			/// before it checks the pin again.
+			static AFTER_GETPGID: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 		}
 
 		/// Runs and clears [`AFTER_LISTING`].
 		pub(super) fn after_listing() {
 			if let Some(hook) = AFTER_LISTING.take() {
+				hook();
+			}
+		}
+
+		/// Runs and clears [`AFTER_GETPGID`].
+		pub(super) fn after_getpgid() {
+			if let Some(hook) = AFTER_GETPGID.take() {
 				hook();
 			}
 		}
@@ -488,6 +500,39 @@ mod platform {
 					ProcessStatus::Exited,
 					"errno {errno}: the pinned group member died"
 				);
+			}
+		}
+
+		/// `group_id` calls `getpgid` by numeric pid, which another process can
+		/// take once this one is reaped. A process that no longer holds its pin
+		/// after `getpgid` therefore gives `None`. Reaping the process right
+		/// after `getpgid` stands in for pid reuse, which a test cannot force.
+		#[test]
+		fn group_id_is_none_when_the_process_is_reaped_after_getpgid() {
+			// 0 keeps `pidfd_open` working: `getpgid` takes a numeric pid too.
+			for errno in [libc::ENOSYS, 0] {
+				let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+				let mut child = Command::new("sleep")
+					.arg("30")
+					.spawn()
+					.expect("spawn sleep");
+				let Some(pinned) = Process::from_pid(i32::try_from(child.id()).unwrap()) else {
+					let _ = child.kill();
+					let _ = child.wait();
+					panic!("errno {errno}: a running process is pinned");
+				};
+				AFTER_GETPGID.set(Some(Box::new(move || {
+					let _ = child.kill();
+					let _ = child.wait();
+				})));
+				let pgid = pinned.group_id();
+				let unhooked = AFTER_GETPGID.take();
+				let probed = unhooked.is_none();
+				if let Some(reap) = unhooked {
+					reap();
+				}
+				assert!(probed, "errno {errno}: group_id reached getpgid");
+				assert_eq!(pgid, None, "errno {errno}: reaped process gives no group id");
 			}
 		}
 	}
