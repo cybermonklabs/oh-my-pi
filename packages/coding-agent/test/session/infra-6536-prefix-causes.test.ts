@@ -16,6 +16,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -33,6 +34,7 @@ import {
 	firstPromptDifference,
 	gatewayModelsYml,
 	gatewaySessionOptions,
+	heldOpen,
 	instructionSectionNotices,
 	type MessagesRequest,
 	mockGatewayFetch,
@@ -1335,6 +1337,207 @@ it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
 	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
 	expect(requests).toHaveLength(2);
 	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+}, 60_000);
+
+/** A hidden notice an extension adds to a prompt's run as the agent's own words, as a workspace notice does. */
+const HIDDEN_NOTICE = "The workspace was recreated: files outside the repository are gone.";
+
+/**
+ * Runs a session on the gateway's claude-opus-5-5 whose extension adds {@link HIDDEN_NOTICE} to the first prompt's run
+ * and to no later one. `failFirst` makes the first prompt, whose reply ends empty; the session prompts again, and a
+ * process that reopens its session file prompts once more. The gateway answers with `reply` of each request's number.
+ */
+async function promptsAfterEmptyReply(
+	reply: (turn: number) => Response,
+	failFirst: (session: AgentSession) => Promise<void>,
+): Promise<MessagesRequest[]> {
+	using dir = TempDir.createSync("@pi-prefix-causes-hidden-role-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	const { requests, restore } = mockGatewayFetch(reply);
+	const authStorage = createInMemoryAuthStorage();
+	let noticed = false;
+	const noticesOnce: ExtensionFactory = pi => {
+		pi.on("before_agent_start", () => {
+			if (noticed) return undefined;
+			noticed = true;
+			return {
+				message: { customType: "workspace-notice", content: HIDDEN_NOTICE, display: false, attribution: "agent" },
+			};
+		});
+	};
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
+		const openProcess = async (sessionManager: SessionManager, steps: (session: AgentSession) => Promise<void>) => {
+			const { session } = await createAgentSession({
+				...gatewaySessionOptions(dir),
+				sessionManager,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({ "providers.cacheRetention": "long", "retry.enabled": false }),
+				model,
+				toolNames: ["read"],
+				contextFiles: [],
+				skills: [],
+				extensions: [noticesOnce],
+			});
+			try {
+				await steps(session);
+			} finally {
+				await session.dispose();
+			}
+		};
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		await openProcess(manager, async session => {
+			await failFirst(session);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", content: [] });
+			await session.prompt("next task");
+		});
+		const sessionFile = manager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted session to resume");
+		await openProcess(await SessionManager.open(sessionFile), async session => {
+			await session.prompt("task after the restart");
+		});
+		return requests;
+	} finally {
+		restore();
+		authStorage.close();
+	}
+}
+
+/**
+ * The first of `requests` sent {@link HIDDEN_NOTICE} last, as a mid-conversation `system` message, and each later one
+ * reads all of the one before it from the cache; a failure names the first byte at which it stops.
+ */
+function expectNoticeKeepsRole(requests: MessagesRequest[]): void {
+	expect(requests).toHaveLength(3);
+	const [failed, next, resumed] = requests;
+	expect(failed?.messages.at(-1)).toMatchObject({ role: "system" });
+	expect(textOf(failed?.messages.at(-1)?.content)).toContain(HIDDEN_NOTICE);
+	expectContinues(failed, next);
+	expectContinues(next, resumed);
+}
+
+// The first request ends with the hidden notice, so it goes as a mid-conversation `system` message. The user stops
+// the turn before the reply sends anything, and the next prompt follows the notice: its request, and the first request
+// of a process that resumes the session, must still send the notice as `system`, as the request that cached it did.
+it("O10: a hidden message keeps its role after an empty aborted turn", async () => {
+	const sent = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	const requests = await promptsAfterEmptyReply(
+		turn => {
+			if (turn !== 1) return answer(turn, { cacheWriteTokens: 100 });
+			sent.resolve();
+			return heldOpen(answer(turn), released.promise);
+		},
+		async session => {
+			const run = session.prompt("task");
+			await sent.promise;
+			await session.abort();
+			released.resolve();
+			await run;
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ stopReason: "aborted" });
+		},
+	);
+	expectNoticeKeepsRole(requests);
+}, 60_000);
+
+// The same when the gateway refuses the first request with a 429 before any output: the live context keeps the empty
+// error turn after the notice, and the resumed process's rebuild leaves it out.
+it("O10: a hidden message keeps its role after an empty error turn", async () => {
+	const requests = await promptsAfterEmptyReply(
+		turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+		async session => {
+			await session.prompt("task");
+			expect(session.agent.state.messages.at(-1)).toMatchObject({ stopReason: "error", errorStatus: 429 });
+		},
+	);
+	expectNoticeKeepsRole(requests);
+}, 60_000);
+
+/** A model without per-message effort controls, where a changed thinking level changes top-level `output_config.effort`. */
+const MODEL_WITHOUT_PER_MESSAGE_EFFORT = "claude-opus-4-8";
+
+/** The gateway's `models.yml` with {@link MODEL_WITHOUT_PER_MESSAGE_EFFORT} served beside claude-opus-5-5. */
+function gatewayModelsWithOpus48Yml(): string {
+	return `${gatewayModelsYml()}      - {id: ${MODEL_WITHOUT_PER_MESSAGE_EFFORT}, name: Claude Opus 4.8, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25}}\n`;
+}
+
+// An extension's `context` handler switches model and thinking level once, as a fallback restore does. The request
+// the handler ran for is already bound to the previous model: it must keep the previous request's model and thinking
+// fields (reading its cache), and the next request must carry the new model and the new thinking level together.
+it("N3: a model and thinking change made in a context handler applies to the next request", async () => {
+	using dir = TempDir.createSync("@pi-prefix-causes-context-switch-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsWithOpus48Yml());
+	const { requests, restore } = mockGatewayFetch(turn =>
+		turn === 2
+			? toolCallAnswer(turn, "read", { path: "README.md" }, { cacheWriteTokens: 100 })
+			: answer(turn, { cacheWriteTokens: 100 }),
+	);
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const initial = modelRegistry.find("anthropic", MODEL_WITHOUT_PER_MESSAGE_EFFORT);
+		const target = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!initial || !target) throw new Error("Expected both gateway models");
+		// Precondition: the initial model takes top-level effort without per-message effort controls.
+		expect(initial.compat).toMatchObject({ supportsOutputEffort: true, supportsPerMessageEffort: false });
+		let calls = 0;
+		let switched = false;
+		const switchesInContext: ExtensionFactory = pi => {
+			pi.on("context", async () => {
+				calls++;
+				if (calls === 2) {
+					switched = await pi.setModel(target);
+					pi.setThinkingLevel(ThinkingLevel.Low);
+				}
+				return undefined;
+			});
+		};
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			model: initial,
+			thinkingLevel: ThinkingLevel.High,
+			toolNames: ["read"],
+			contextFiles: [],
+			skills: [],
+			extensions: [switchesInContext],
+		});
+		try {
+			await initializeExtensions(session, {
+				reportSendError: (_action, error) => {
+					throw error;
+				},
+				reportRuntimeError: error => {
+					throw new Error(error.error);
+				},
+			});
+			await session.prompt("first task");
+			await session.prompt("second task");
+		} finally {
+			await session.dispose();
+		}
+		expect(switched).toBe(true);
+	} finally {
+		restore();
+		authStorage.close();
+	}
+
+	expect(requests).toHaveLength(3);
+	const [first, second, third] = requests;
+	expect(first?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
+	expect(first).toHaveProperty("output_config.effort", "high");
+	// The request the handler ran for stays on the initial model with the initial thinking settings.
+	expect(second?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
+	expectEachContinuesWithSettings([first!, second!]);
+	// The next request takes the model and thinking level the handler set, together.
+	expect(third?.model).toBe("claude-opus-5-5");
+	expect(third).toHaveProperty("output_config.effort", "low");
 }, 60_000);
 
 /**

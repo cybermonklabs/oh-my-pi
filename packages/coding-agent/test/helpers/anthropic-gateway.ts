@@ -47,6 +47,7 @@ export function wireToolTokens(tokenizer: Tokenizer, tool: WireTool): number {
 
 /** A `/v1/messages` request body, as far as the tests read it. */
 export interface MessagesRequest {
+	model?: string;
 	system?: unknown;
 	tools?: WireTool[];
 	messages: WireMessage[];

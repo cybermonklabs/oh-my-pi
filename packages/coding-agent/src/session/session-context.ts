@@ -15,7 +15,10 @@ import {
 } from "@oh-my-pi/pi-ai";
 import {
 	getLeftOutErrorTurns,
+	isReplyLeftOut,
 	type LeftOutErrorTurnsCarrier,
+	markReplyLeftOut,
+	type ReplyLeftOutCarrier,
 	setLeftOutErrorTurns,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -513,15 +516,22 @@ export function buildSessionContext(
 	// meanwhile place their controls around it, so the turns ride on the message
 	// before them (`getLeftOutErrorTurns`) for the provider to place the controls
 	// again. An assistant turn right after them answered a retry sent without them.
+	// The message before them is marked as followed by a reply left out
+	// (`isReplyLeftOut`): the request that got the reply ended with it.
 	let leftOutTurns: AssistantMessage[] = [];
+	let replyLeftOut = false;
 	const keepLeftOutTurns = () => {
 		const previous = messages.at(-1);
-		if (previous && leftOutTurns.length > 0) {
-			const carrier: AgentMessage & LeftOutErrorTurnsCarrier = { ...previous };
-			setLeftOutErrorTurns(carrier, [...(getLeftOutErrorTurns(previous) ?? []), ...leftOutTurns]);
+		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
+			const carrier: AgentMessage & LeftOutErrorTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+			if (leftOutTurns.length > 0) {
+				setLeftOutErrorTurns(carrier, [...(getLeftOutErrorTurns(previous) ?? []), ...leftOutTurns]);
+			}
+			if (replyLeftOut) markReplyLeftOut(carrier);
 			messages[messages.length - 1] = carrier;
 		}
 		leftOutTurns = [];
+		replyLeftOut = false;
 	};
 	const appendMessage = (entry: SessionEntry) => {
 		handleEntryResetTracking(entry);
@@ -535,6 +545,7 @@ export function buildSessionContext(
 				const retried = Boolean(retryRecovery) && continued !== true;
 				leftOutTurns = [];
 				turnLeftOut = retried || isEmptyErrorTurn(entry.message);
+				replyLeftOut = turnLeftOut && !retried;
 				if (turnLeftOut) {
 					if (!retried && entry.message.requestControls) leftOutTurns.push(entry.message);
 					return;
@@ -901,6 +912,13 @@ export function buildSessionContext(
 				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
 			}
 			messages.splice(i, 1);
+			// The request that got this turn ended with the message before it.
+			const previous = messages[i - 1];
+			if (previous && !isReplyLeftOut(previous)) {
+				const carrier: AgentMessage & ReplyLeftOutCarrier = { ...previous };
+				markReplyLeftOut(carrier);
+				messages[i - 1] = carrier;
+			}
 			if (droppedToolCallIds.size > 0) {
 				for (let j = messages.length - 1; j >= i; j--) {
 					const candidate = messages[j];
