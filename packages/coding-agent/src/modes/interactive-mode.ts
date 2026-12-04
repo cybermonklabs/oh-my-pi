@@ -150,7 +150,7 @@ import {
 	type ResolvedRoleModel,
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
-import type { InputOrigin } from "../session/agent-session-types";
+import type { InputOrigin, RestoredQueuedMessage } from "../session/agent-session-types";
 import type { AgentViewSession } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
@@ -4156,7 +4156,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.editor.pendingImages = prompt.images ? [...prompt.images] : [];
 			this.editor.pendingImageLinks = prompt.images ? prompt.images.map(() => undefined) : [];
 			this.editor.imageLinks = this.editor.pendingImageLinks;
-			this.editor.setText(prompt.followUps ? formatQueueShorthand([prompt.text, ...prompt.followUps]) : prompt.text);
+			const text = prompt.followUps ? formatQueueShorthand([prompt.text, ...prompt.followUps]) : prompt.text;
+			this.editor.setText(text);
+			// Input a branch drops after this one comes back after it, not ahead of it as a draft.
+			this.#inputController.rememberHandBack({ text, images: prompt.images ? [...prompt.images] : undefined });
 		}
 		this.ui.requestRender();
 		return taken;
@@ -9730,6 +9733,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	restoreCompactionQueueToEditor(status?: string): void {
 		this.#inputController.restoreCompactionQueueToEditor(status);
+	}
+
+	returnDroppedToEditor(entries: readonly RestoredQueuedMessage[]): void {
+		this.#inputController.returnDroppedToEditor(entries);
 	}
 
 	waitForSubmissionDispatches(): Promise<void> {
