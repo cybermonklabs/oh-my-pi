@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `anthropicDeclaresHostRunTool()` in `providers/anthropic`: whether an Anthropic request declares a tool the host runs itself, from the tools the request's own tool plan declares
+
+### Fixed
+
+- An Anthropic request that forces a tool on a model that takes no forced tool use (Claude Fable/Mythos 5, Opus/Sonnet 5.5), and a compaction request, now send no `tool_choice` where they sent `auto`, so they read the cached conversation instead of writing it again
+
 ## [19.4.3] - 2026-12-04
 
 ### Added

@@ -5,6 +5,7 @@
 ### Fixed
 
 - A `transformContext` hook that switches the model and its thinking level together no longer sends the old model with the new thinking settings: the request keeps the settings of the model it was bound to, and the switch applies to the next request as a whole
+- A turn that takes no tool call (`toolChoice: "none"`, as the turn after a forced one and a subagent's wrap-up send it) now goes out with no `tool_choice` on an Anthropic Messages model unless the request, as prepared and with the headers it is sent with, declares a tool the provider runs itself (among the tools the adapter declares, which leave out the inactive ones a model without mid-conversation tool changes cannot declare), in which case it keeps `tool_choice: none`; so it reads the cached conversation. A hidden reminder asks for no tool call, and a tool call the reply makes anyway, or makes in the continuation after an output limit, neither runs nor opens an argument stream nor starts speculative work
 
 ## [19.4.2] - 2026-12-03
 

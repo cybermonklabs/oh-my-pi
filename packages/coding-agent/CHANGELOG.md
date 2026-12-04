@@ -8,6 +8,7 @@
 - On a model without per-message effort control (Claude 4.x and other budget-thinking models), thinking level `auto` no longer classifies each prompt again and changes the effort, which made the provider write the whole cached conversation again; the level is classified again after a compaction or a deliberate level or model change, and an `ultrathink` prompt still raises it for that prompt only
 - At thinking level `auto`, a prompt whose classification fails after an `ultrathink` prompt no longer keeps the `ultrathink` effort: it falls back to the level the last ordinary prompt resolved
 - A side turn (`/btw`, `/omfg`, `runEphemeralTurn`) and a compaction request now send the main loop's thinking level, and every side request outside the agent loop (side turns, the handoff, a manual compaction) sends its `thinkingBudgets.*` budgets and Kimi Code API format, so they read the main conversation's cached prompt instead of writing it again
+- `/force` on a Claude model that takes no forced tool choice (Opus/Sonnet 5.5, Fable, Mythos), which still gets no forced choice, the turn after a forced turn, and a prompt sent with `toolChoice: "none"` no longer make the provider write the whole cached conversation again; a turn that takes no tool call keeps `tool_choice: none` while an attached tool is one the provider runs itself (a gateway's own `web_search`)
 
 ## [19.4.3] - 2026-12-04
 

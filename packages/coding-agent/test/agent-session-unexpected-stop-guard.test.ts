@@ -176,9 +176,10 @@ describe("AgentSession unexpected stop guard", () => {
 		await harness.session.prompt("record alpha");
 		await harness.session.waitForIdle();
 
+		// The turn after the forced one takes no tool call; on Anthropic it goes out with no `tool_choice`.
 		expect(harness.mock.calls.map(call => call.options?.toolChoice)).toEqual([
 			{ type: "tool", name: "record" },
-			"none",
+			undefined,
 		]);
 		expect(spy).not.toHaveBeenCalled();
 		expect(reminderCount(harness.session)).toBe(0);

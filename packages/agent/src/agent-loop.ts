@@ -38,7 +38,11 @@ import {
 	wrapInbandToolStream,
 } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { appendDuplicateSuffix, MAX_TOOL_CALL_ID_LENGTH } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	appendDuplicateSuffix,
+	isAnthropicMessagesModel,
+	MAX_TOOL_CALL_ID_LENGTH,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	type CursorExecResolvedCarrier,
 	copyCursorExecResolved,
@@ -58,10 +62,12 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
+import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
+import { providerRunsAttachedTool } from "./provider-run-tools";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
@@ -91,6 +97,7 @@ import {
 	transformToolResultMessage,
 } from "./tool-context";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
+import toolFreeTurnPrompt from "./prompts/tool-free-turn.md" with { type: "text" };
 import type {
 	AgentContext,
 	AgentEvent,
@@ -1384,10 +1391,12 @@ async function runLoopBody(
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
 		// The host-owned state survives only a gate stop between Agent.prompt calls.
-		// Resolved once per logical turn at the fetch site below and reused across
-		// Harmony-leak re-samples (which re-enter the same turn) so the consuming
+		// The turn's tool choice is resolved once per logical turn at the fetch site below and
+		// reused across Harmony-leak re-samples (which re-enter the same turn) so the consuming
 		// getToolChoice is never advanced twice; the flag resets at the message boundary.
-		let hostToolChoice: ToolChoice | undefined;
+		let turnToolChoice: ToolChoice | undefined;
+		// The turn takes no tool call (`none`) but goes out with no `tool_choice`; see where it is set.
+		let toolFreeTurn = false;
 		let softRequiredTool: string | undefined;
 		let softSatisfies: SoftToolRequirement["satisfies"];
 		let softUnsatisfiedNotice: SoftToolRequirement["unsatisfiedNotice"];
@@ -1502,7 +1511,8 @@ async function runLoopBody(
 					if (!directiveResolvedForTurn) {
 						const directive = signal?.aborted ? undefined : config.getToolChoice?.();
 						const softReq = isSoftToolRequirement(directive) ? directive : undefined;
-						hostToolChoice = directive === undefined || isSoftToolRequirement(directive) ? undefined : directive;
+						const hostToolChoice =
+							directive === undefined || isSoftToolRequirement(directive) ? undefined : directive;
 						softRequiredTool = softReq?.toolName;
 						softSatisfies = softReq?.satisfies;
 						softUnsatisfiedNotice = softReq?.unsatisfiedNotice;
@@ -1523,10 +1533,33 @@ async function runLoopBody(
 							softRequirementState.forcedToolChoice = undefined;
 							softRequirementState.escalations = 0;
 						}
+						const choice = hostToolChoice ?? softRequirementState.forcedToolChoice ?? config.toolChoice;
+						// Anthropic Messages keys its messages cache on `tool_choice`, and the requests around a turn
+						// that takes no tool call send none. That turn sends none either unless the provider runs an
+						// attached tool itself (decided on the prepared request below), asks for no tool call in a
+						// hidden reminder, and declines a tool call its reply makes anyway: it is paired with a
+						// skipped result, and nothing of it runs while it streams (see below).
+						toolFreeTurn = choice === "none" && isAnthropicMessagesModel(config.getModel?.() ?? config.model);
+						turnToolChoice = choice;
+						if (toolFreeTurn) {
+							const reminder = createAdditionalContextMessage(toolFreeTurnPrompt);
+							currentContext.messages.push(reminder);
+							newMessages.push(reminder);
+							turnMessages.push(reminder);
+						}
 						directiveResolvedForTurn = true;
 					}
 
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
+					if (toolFreeTurn && isAnthropicMessagesModel(preparedProviderCall.model)) {
+						// One header resolution decides and is sent: a tool the provider runs itself (a gateway's own
+						// web search) would run whatever the loop declines, and only `tool_choice: none` stops it.
+						const model = await withResolvedHeaders(preparedProviderCall.model, signal);
+						preparedProviderCall.model = model;
+						turnToolChoice = (await providerRunsAttachedTool(model, preparedProviderCall.context, config.headers))
+							? "none"
+							: undefined;
+					}
 					laps?.lap("prepareProviderMs");
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
@@ -1604,8 +1637,7 @@ async function runLoopBody(
 						stepCounter,
 						streamFn,
 						harmonyRetryAttempt,
-						hostToolChoice,
-						softRequirementState.forcedToolChoice,
+						turnToolChoice,
 						preparedProviderCall,
 						() => {
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
@@ -1619,6 +1651,7 @@ async function runLoopBody(
 									(content as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
 							);
 							if (
+								toolFreeTurn ||
 								finalToolCalls.length === 0 ||
 								(message.stopReason !== "toolUse" && message.stopReason !== "stop") ||
 								isDeadlineExceeded(config.deadline)
@@ -1634,6 +1667,7 @@ async function runLoopBody(
 								)
 							);
 						},
+						toolFreeTurn,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -1775,7 +1809,8 @@ async function runLoopBody(
 						c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
 				);
 				const runnableStop = message.stopReason === "toolUse" || message.stopReason === "stop";
-				hasMoreToolCalls = runnableStop && toolCalls.length > 0;
+				// A turn that takes no tool call runs none its reply makes: each is paired with a skipped result below.
+				hasMoreToolCalls = runnableStop && toolCalls.length > 0 && !toolFreeTurn;
 
 				const deadlinePassed = isDeadlineExceeded(config.deadline);
 				if (hasMoreToolCalls && deadlinePassed) {
@@ -1870,8 +1905,8 @@ async function runLoopBody(
 						message,
 						deadlinePassed ? "deadline exceeded before dispatch" : "final message was not runnable",
 					);
-					// Turn ended on a non-runnable reason (`length` truncation) or deadline was exceeded
-					// but left toolCall blocks behind. pair each with a placeholder result.
+					// Turn ended on a non-runnable reason (`length` truncation), took no tool calls, or the deadline
+					// was exceeded but left toolCall blocks behind. pair each with a placeholder result.
 					const skipReason = deadlinePassed ? "aborted" : message.stopReason === "length" ? "length" : "skipped";
 					const skipErrMsg = deadlinePassed ? "Deadline exceeded" : undefined;
 					for (const toolCall of toolCalls) {
@@ -1893,6 +1928,9 @@ async function runLoopBody(
 					}
 					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
+						// The continuation is the rest of this turn: a turn that takes no tool call keeps that decision
+						// through it, where a fresh resolution would let a tool call run.
+						if (toolFreeTurn) directiveResolvedForTurn = true;
 					}
 				}
 
@@ -2235,11 +2273,16 @@ async function streamAssistantResponse(
 	stepCounter: StepCounter,
 	streamFn?: StreamFn,
 	harmonyRetryAttempt = 0,
-	hostToolChoice?: ToolChoice,
-	forcedToolChoice?: ToolChoice,
+	/** The turn's tool choice, as the loop resolved it (a host choice, an escalation's, or the static one). */
+	toolChoice?: ToolChoice,
 	prepared?: PreparedProviderCall,
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
+	/**
+	 * The turn takes no tool call: a tool call it streams never runs, so it opens no argument stream (a streamed
+	 * `edit`'s preview) and starts no speculative work either.
+	 */
+	toolFreeTurn = false,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const {
@@ -2296,7 +2339,7 @@ async function streamAssistantResponse(
 	const effectiveTemperature =
 		harmonyRetryAttempt > 0 && config.temperature !== undefined ? config.temperature + 0.05 : config.temperature;
 	// Owned tool calling sends no native tools, so any tool_choice would error.
-	const effectiveToolChoice = ownedDialect ? undefined : (hostToolChoice ?? forcedToolChoice ?? config.toolChoice);
+	const effectiveToolChoice = ownedDialect ? undefined : toolChoice;
 	// `getCwd` is read once per LLM call so a mid-run session move (`/move`) reaches
 	// workspace-scoped provider discovery; falls back to the static `cwd` when unset.
 	const effectiveCwd = config.getCwd?.() ?? config.cwd;
@@ -2447,8 +2490,12 @@ async function streamAssistantResponse(
 				}
 				argStreams.clear();
 			};
+			// A turn that takes no tool call admits no speculative work: no stream session (a batch `task` call's
+			// subagents), no argument stream (below) and no finalized call starts work that no dispatch would keep.
 			const speculationConfig =
-				config.speculativeToolExecution?.enabled === true ? config.speculativeToolExecution : undefined;
+				!toolFreeTurn && config.speculativeToolExecution?.enabled === true
+					? config.speculativeToolExecution
+					: undefined;
 			const speculationCoordinator = speculationConfig
 				? new SpeculativeOperationCoordinator(speculationConfig)
 				: undefined;
@@ -2591,7 +2638,7 @@ async function streamAssistantResponse(
 
 					if (event.type === "toolcall_start") {
 						const block = event.partial.content[event.contentIndex];
-						if (block?.type === "toolCall") {
+						if (block?.type === "toolCall" && !toolFreeTurn) {
 							const tool = resolveToolForCall(context.tools, block, config.resolveFallbackTool);
 							if (tool?.openArgStream) {
 								try {

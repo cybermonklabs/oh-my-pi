@@ -527,6 +527,25 @@ export function anthropicHostRunsTool(
 	return shouldUseUmansGatewayWebSearch(name, gatewayWebSearch);
 }
 
+/**
+ * Whether the request `context` makes to `model` (its headers resolved) with the caller's `headers` declares a tool
+ * for the host to run itself: the tools the request's own tool plan declares, which leaves out the inactive tools a
+ * model without mid-conversation tool changes cannot declare.
+ */
+export function anthropicDeclaresHostRunTool(
+	model: Model<"anthropic-messages">,
+	context: Context,
+	headers?: Record<string, string>,
+): boolean {
+	const { tools } = planAnthropicToolControls(
+		context,
+		collectAnthropicControlRecords(context.messages),
+		model.compat.supportsMidConversationToolChanges === true,
+		true,
+	);
+	return tools?.some(tool => anthropicHostRunsTool(model, tool.name, headers)) ?? false;
+}
+
 function shouldUseUmansGatewayWebSearch(name: string, enabled: boolean): boolean {
 	return enabled && name.toLowerCase() === UMANS_WEBSEARCH_TOOL_NAME;
 }
@@ -3327,12 +3346,12 @@ function createClient(
 	return { client, isOAuthToken: oauthToken, defaultHeaders: clientOptions.defaultHeaders };
 }
 
-/** The compaction request is a standalone summary call, not a generation turn. */
+/** The compaction request is a standalone summary call, not a generation turn, and forces no tool. */
 function stripCompactionIncompatibleParams(params: MessageCreateParamsStreaming): void {
 	delete params.context_management;
 	delete params.stop_sequences;
 	if (params.tool_choice?.type === "any" || params.tool_choice?.type === "tool") {
-		params.tool_choice = { type: "auto" };
+		delete params.tool_choice;
 	}
 	if (params.output_config) {
 		delete params.output_config.format;
@@ -4276,14 +4295,16 @@ function buildParams(
 				),
 			};
 		}
-		// Models that reject forced tool use (Fable/Mythos 5), and compaction
-		// requests, downgrade to auto; the tool stays available.
+		// Models that reject forced tool use (Fable/Mythos 5, Opus/Sonnet 5.5), and compaction requests, send no
+		// `tool_choice` (Anthropic's default, `auto`), as every request that forces nothing does: an explicit `auto`
+		// would change the `tool_choice` the cached messages are keyed on. The tool stays available. Any other
+		// forced choice goes out as given.
 		const choiceType = params.tool_choice?.type;
 		if (
 			(choiceType === "any" || choiceType === "tool") &&
 			(compactionRequest || !model.compat.supportsForcedToolChoice)
 		) {
-			params.tool_choice = { type: "auto" };
+			delete params.tool_choice;
 		}
 	}
 
