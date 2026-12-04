@@ -13,6 +13,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
 import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import { goalProbe } from "./goal-probe";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
 export const RPC_GOAL_CONTINUATION_MODE = "rpc";
@@ -109,6 +110,11 @@ export class RpcGoalController {
 		return this.#continuationScheduled || (this.#sessionChanges > 0 && this.#heldDuringChange);
 	}
 
+	/** Probe only. */
+	get probePending(): number {
+		return this.#pendingContinuationTurns;
+	}
+
 	/**
 	 * The host interrupted the session (`abort`). Stop automatic continuation until
 	 * the host acts again. Called before the abort starts, so the aborted run's own
@@ -156,6 +162,10 @@ export class RpcGoalController {
 		if (this.#reconcilesPending > 0) this.#changeOverlappedReconcile = true;
 		this.#continuationScheduled = false;
 		this.#continuationGeneration++;
+		goalProbe("controller beginSessionChange", {
+			pending: this.#pendingContinuationTurns,
+			sessionChanges: this.#sessionChanges,
+		});
 		await this.#exitTask;
 	}
 
@@ -171,10 +181,17 @@ export class RpcGoalController {
 	 * longer counts as pending. Never throws; settlement is re-checked afterwards.
 	 */
 	async endSessionChange(options?: { detachedRun?: boolean }): Promise<void> {
+		const pendingBefore = this.#pendingContinuationTurns;
 		if (options?.detachedRun) {
 			this.#pendingContinuationTurns = 0;
 			this.#previousContinuationActivity = undefined;
 		}
+		goalProbe("controller endSessionChange", {
+			detachedRun: options?.detachedRun === true,
+			pendingBefore,
+			pending: this.#pendingContinuationTurns,
+			sessionChangesBefore: this.#sessionChanges,
+		});
 		if (--this.#sessionChanges > 0) return;
 		const switched =
 			this.#changeOverlappedReconcile || this.#session.sessionManager.getSessionId() !== this.#sessionBeforeChange;
@@ -375,8 +392,10 @@ export class RpcGoalController {
 		if (event.type === "message_start" && event.message.role === "user" && !event.message.synthetic) {
 			// A host prompt re-arms continuation after a no-progress stop.
 			this.#resetContinuation();
+			goalProbe("controller host input reset", { pending: this.#pendingContinuationTurns });
 			return;
 		}
+		if (event.type === "agent_start") goalProbe("controller agent_start", { pending: this.#pendingContinuationTurns });
 		if (event.type === "goal_updated") {
 			if (event.state?.goal.status === "dropped") {
 				this.#queueExit(() => this.#exit());
@@ -384,6 +403,7 @@ export class RpcGoalController {
 			return;
 		}
 		if (event.type !== "agent_end") return;
+		const pendingBefore = this.#pendingContinuationTurns;
 		if (this.#pendingContinuationTurns > 0) {
 			this.#pendingContinuationTurns--;
 			const activity = goalContinuationActivity(event.messages);
@@ -396,6 +416,13 @@ export class RpcGoalController {
 			this.#suppressContinuation = false;
 			this.#previousContinuationActivity = undefined;
 		}
+		goalProbe("controller agent_end", {
+			messages: event.messages.length,
+			pendingBefore,
+			pending: this.#pendingContinuationTurns,
+			suppress: this.#suppressContinuation,
+			sessionChanges: this.#sessionChanges,
+		});
 		if (this.#session.getGoalModeState()?.mode === "exiting") {
 			// Journal now, while the transcript is certainly the one that completed the
 			// goal; only the tool-set restore is queued (a later reconcile also restores it).
@@ -430,10 +457,19 @@ export class RpcGoalController {
 		if (this.#sessionChanges > 0) {
 			// Held until the change ends; a same-session change resumes it.
 			if (this.#continuationWanted()) this.#heldDuringChange = true;
+			goalProbe("controller continuation held during change", { held: this.#heldDuringChange });
 			return;
+		}
+		if (!this.#continuationScheduled && !this.#continuationWanted()) {
+			goalProbe("controller continuation not wanted", {
+				suppress: this.#suppressContinuation,
+				hostStopped: this.#hostStopped,
+				pending: this.#pendingContinuationTurns,
+			});
 		}
 		if (this.#continuationScheduled || !this.#continuationWanted()) return;
 		this.#continuationScheduled = true;
+		goalProbe("controller continuation scheduled", { pending: this.#pendingContinuationTurns });
 		const generation = this.#continuationGeneration;
 		void (async () => {
 			const { promise, resolve } = Promise.withResolvers<void>();
@@ -441,6 +477,7 @@ export class RpcGoalController {
 			await promise;
 			await this.#session.waitForIdle();
 			if (!this.#continuationScheduled || generation !== this.#continuationGeneration) {
+				goalProbe("controller continuation voided before admission", { pending: this.#pendingContinuationTurns });
 				this.#onContinuationDropped?.();
 				return;
 			}
@@ -453,12 +490,15 @@ export class RpcGoalController {
 				!session.isSessionTransitioning;
 			const prompt = idle && this.#continuationWanted() ? session.goalRuntime.buildContinuationPrompt() : undefined;
 			if (!prompt) {
+				goalProbe("controller continuation dropped at admission", { idle });
 				this.#onContinuationDropped?.();
 				return;
 			}
 			this.#pendingContinuationTurns++;
+			goalProbe("controller continuation admitted", { pending: this.#pendingContinuationTurns });
 			const unclaim = () => {
 				this.#pendingContinuationTurns = Math.max(0, this.#pendingContinuationTurns - 1);
+				goalProbe("controller continuation unclaimed", { pending: this.#pendingContinuationTurns });
 				// No run follows, so nothing else will end this activity stretch.
 				this.#onContinuationDropped?.();
 			};

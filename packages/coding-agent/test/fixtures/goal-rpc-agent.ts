@@ -5,6 +5,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgGoalContinuationModes } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { goalProbe } from "@oh-my-pi/pi-coding-agent/modes/rpc/goal-probe";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -60,6 +61,7 @@ const { session } = await createAgentSession({
 			pi.registerCommand("goaltest-wake", {
 				description: "start a turn nobody prompted, as a delivery or job wake does",
 				handler: async () => {
+					goalProbe("fixture wake command sends its custom message");
 					const wake = { customType: "goaltest-wake", content: "Wake up.", display: false };
 					pi.sendMessage(wake, { triggerTurn: true });
 				},

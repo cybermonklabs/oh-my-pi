@@ -696,6 +696,7 @@ import {
 	cfgToolsApproval,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
+import { goalProbe } from "../modes/rpc/goal-probe";
 
 /** Advisor settings whose edit toggles or rebuilds a running advisor. */
 const cfgAdvisorRuntimeInputs = combine({
@@ -6759,6 +6760,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// reconnect re-checks.
 		if (this.#unsubscribeAgent === undefined) return;
 		// The live loop ended while the agent was detached, so its `agent_end` never routed.
+		if (!this.#loopEnd) goalProbe("session builds the detached loop's agent_end (messages: [])");
 		this.#loopEnd ??= {
 			event: { type: "agent_end", messages: [] },
 			activeMessages: [...this.agent.state.messages],
@@ -6778,6 +6780,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
+		goalProbe("session emits the run's agent_end", { messages: end.event.messages.length });
 		this.#closeRun();
 		void this.#emitSessionEvent(end.event).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),
