@@ -58,10 +58,23 @@ const agent = new Agent({
 	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
+// The reviewer skill backs the queued `/skill:` row.
+const skillPath = path.join(process.cwd(), "skills", "reviewer", "SKILL.md");
+await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.inMemory(process.cwd()),
 	settings: Settings.isolated({ "compaction.enabled": false }),
 	modelRegistry,
+	skills: [
+		{
+			name: "reviewer",
+			description: "Review code",
+			filePath: skillPath,
+			baseDir: path.dirname(skillPath),
+			source: "project",
+		},
+	],
+	skillsSettings: { enableSkillCommands: true },
 });
 await runRpcMode(session);
