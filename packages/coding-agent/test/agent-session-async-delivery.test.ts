@@ -5,6 +5,7 @@
  * THAT session, and `wakeSources` reports what can still wake it.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -665,7 +666,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			await sessionManager.flush();
 			const target = SessionManager.create(tempDir.path(), tempDir.path());
 			target.appendMessage({ role: "user", content: "resumed session", timestamp: 2 });
-			await target.flush();
+			await target.rewriteEntries();
 			const targetSessionFile = target.getSessionFile()!;
 			await target.close();
 			const started = await startSession({ agentId: "Main", jobs: "owned", sessionManager, extension });
@@ -717,10 +718,14 @@ describe("AgentSession owner-routed async delivery", () => {
 
 		it("keeps background jobs across a same-session reload and a resume whose cwd is rejected", async () => {
 			using tempDir = TempDir.createSync("@pi-resume-cwd-reject-");
-			const { manager, targetSessionFile } = await startResumableSession(tempDir);
-			const target = await SessionManager.open(targetSessionFile);
-			target.setCwdWithoutRelocation(tempDir.join("other-project"));
-			await target.flush();
+			const { manager } = await startResumableSession(tempDir);
+			// A saved session whose recorded cwd is another project.
+			const otherProject = tempDir.join("other-project");
+			await fs.mkdir(otherProject, { recursive: true });
+			const target = SessionManager.create(otherProject, tempDir.path());
+			target.appendMessage({ role: "user", content: "other project session", timestamp: 3 });
+			await target.rewriteEntries();
+			const targetSessionFile = target.getSessionFile()!;
 			await target.close();
 			const { gate, run } = gatedJob("done");
 			manager.register("bash", "outgoing session job", run, { id: "kept-job", ownerId: "Main" });
