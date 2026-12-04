@@ -569,10 +569,10 @@ export class CacheWarmer {
 
 	/**
 	 * Keep the prompt cache entry written by `request` warm until `change` reports a difference in the next request.
-	 * Returns the request's dispatch hook: call it each time the provider sends the request (its `onPayload`),
-	 * so the entry's lifetime counts from when it left rather than from a wait for a provider slot. Undefined for a
-	 * request with another tool choice than the default ({@link sendsNonDefaultToolChoice}): it is not tracked, and the
-	 * entry and run of the request before it stay.
+	 * Returns the request's dispatch hook: call it each time the transport sends the request
+	 * (`DispatchHold.onDispatch`), so the entry's lifetime counts from when it left rather than from a wait for a
+	 * provider slot or a payload hook. Undefined for a request with another tool choice than the default
+	 * ({@link sendsNonDefaultToolChoice}): it is not tracked, and the entry and run of the request before it stay.
 	 */
 	start(request: CacheWarmRequest, change: () => PromptCacheChange | undefined): (() => void) | undefined {
 		if (sendsNonDefaultToolChoice(request)) return undefined;

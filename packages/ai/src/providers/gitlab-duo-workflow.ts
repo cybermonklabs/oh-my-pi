@@ -23,7 +23,7 @@ import type {
 	ToolResultMessage,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
@@ -2219,6 +2219,7 @@ export function runGitLabDuoWorkflowSocket(
 			if (holdsSend()) return;
 			try {
 				for (const frame of frames) ws.send(JSON.stringify(frame));
+				reportDispatch(options.beforeDispatch);
 			} catch (error) {
 				close();
 				settle("closed", error);

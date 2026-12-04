@@ -37,6 +37,7 @@
 - Added `promptCacheModelKey` to `AssistantMessage`: the model the request went out as, as the host's prompt cache keys it (provider, id, wire API and endpoint), which the coding agent stamps on a main reply so a resumed session tells a cache entry another server holds from its own; no provider puts it on an upstream request (the pi-native transport forwards it to its gateway with the rest of the message)
 - Added OpenAI Responses support for prompt changes and additional tools at their position in conversation history, without rewriting the initial instructions or tool list
 - Added `isAppendOnlyModel()` to identify prefix-bound OpenAI Responses models that use the developer system role.
+- Added `DispatchHold.onDispatch`, called right after a transport puts a request the hold held on the wire (the HTTP fetch, the Responses and Codex websockets, Cursor's HTTP/2 stream, the GitLab Duo workflow socket), so a caller can tell a request that was sent from one whose payload was only built (`onPayload` runs before the hold)
 
 ### Changed
 

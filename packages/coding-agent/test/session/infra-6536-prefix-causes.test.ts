@@ -91,6 +91,7 @@ interface ProcessOptions {
 	compat?: Partial<Model<"anthropic-messages">["compat"]>;
 	contextFilesFromDisk?: boolean;
 	agentsMd?: string;
+	systemPrompt?: string;
 	skills?: Skill[];
 	extensions?: ExtensionFactory[];
 }
@@ -147,6 +148,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			settings: Settings.isolated({ "providers.cacheRetention": "long", ...options.settings }),
 			model,
 			toolNames: ["read", "bash"],
+			...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
 			contextFiles: options.contextFilesFromDisk
 				? undefined
 				: [{ path: dir.join("AGENTS.md"), content: options.agentsMd ?? "Build with make." }],
@@ -886,6 +888,51 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(compaction?.thinking).toEqual(prompted?.thinking);
 	}, 60_000);
 
+	// A run whose reply puts the session over its compaction threshold compacts on its own after the run, through the
+	// automatic path rather than `session.compact()`. That compaction request sends the summarized prefix as the run
+	// sent it, so it reads the run's cached prompt only with the run's `thinkingBudgets.low` budget.
+	it("N6: an automatic compaction on a budget-thinking model sends the main loop's thinking budget", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-auto-compaction-budget-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsWithSonnet45Yml());
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.prompt("task");
+				await session.waitForIdle();
+			},
+			{
+				...budgetOnDemandCompaction,
+				model: "claude-sonnet-4-5",
+				settings: {
+					...budgetOnDemandCompaction.settings,
+					"compaction.enabled": true,
+					"compaction.asyncEnabled": false,
+					"compaction.thresholdTokens": 20_000,
+					"contextPromotion.enabled": false,
+				},
+				reply: turn =>
+					turn === 1
+						? answer(turn, { inputTokens: 24_000, cacheWriteTokens: 100 })
+						: streamedAnswer(
+								turn,
+								{ type: "compaction", content: "Summary", signature: "sig" },
+								[],
+								"compaction",
+							),
+			},
+		);
+
+		const [prompted, compaction] = requests;
+		// Preconditions: the run thinks on the `thinkingBudgets.low` budget, and the second request is the compaction
+		// the session started on its own.
+		expect(prompted?.thinking).toMatchObject({ budget_tokens: 2048 });
+		expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+		expectContinues(prompted, compaction);
+		expect(compaction?.thinking).toEqual(prompted?.thinking);
+	}, 60_000);
+
 	// A collab guest applies the host's thinking level to the agent alone (`collab/guest.ts`): here the session's level
 	// stays `low` while the main loop sends thinking off. A cap on a side turn then changes no thinking parameter, so the
 	// cap check must allow it, and the capped side turn must read the main request's cached prompt.
@@ -1007,6 +1054,69 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(withoutCacheControl(first?.system)).toContain("Build with make.");
 		expect(withoutCacheControl(first?.system)).not.toContain("Build with ninja.");
 		const notices = instructionSectionNotices(first!);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with ninja.");
+	}, 60_000);
+
+	// After a sent request has stored its prompt, a later process tries another prompt and is stopped while an
+	// extension's `before_provider_request` hook still holds its payload: the provider has built the request
+	// (`onPayload`), but it never reaches the wire. The provider cached nothing for that unsent request, so its
+	// stopped reply must leave the session's last stored prompt on the earlier sent one, and a process that resumes
+	// under the earlier prompt's inputs must continue that earlier request's cached prompt.
+	it("N10: a request stopped after onPayload and before fetch leaves the stored prompt on the earlier sent one", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-unsent-prompt-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const sent = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("first task");
+			},
+			{ agentsMd: "Build with make." },
+		);
+
+		const prepared = Promise.withResolvers<void>();
+		const released = Promise.withResolvers<void>();
+		const holdsPayload: ExtensionFactory = pi => {
+			pi.on("before_provider_request", async () => {
+				prepared.resolve();
+				await released.promise;
+			});
+		};
+		const aborted = await runProcess(
+			dir,
+			sent.sessionFile,
+			async session => {
+				const run = session.prompt("unsent task");
+				await prepared.promise;
+				const stopped = session.abort();
+				released.resolve();
+				await stopped;
+				await run;
+				expect(session.agent.state.messages.at(-1)).toMatchObject({ stopReason: "aborted", content: [] });
+			},
+			{ systemPrompt: "A different operator prompt that never reaches the provider.", extensions: [holdsPayload] },
+		);
+
+		const resumed = await runProcess(
+			dir,
+			aborted.sessionFile,
+			async session => {
+				await session.prompt("next task");
+			},
+			{ agentsMd: "Build with ninja." },
+		);
+
+		// Precondition: the stopped request never reached the gateway.
+		expect(sent.requests).toHaveLength(1);
+		expect(aborted.requests).toHaveLength(0);
+		expect(resumed.requests).toHaveLength(1);
+		const [earlier] = sent.requests;
+		const [later] = resumed.requests;
+		expectContinues(earlier, later);
+		expect(copiesIn(later?.system, "Build with make.")).toBe(1);
+		expect(copiesIn(later?.system, "Build with ninja.")).toBe(0);
+		const notices = instructionSectionNotices(later!);
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("Build with ninja.");
 	}, 60_000);

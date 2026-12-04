@@ -228,7 +228,7 @@ import {
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
@@ -1603,7 +1603,9 @@ function streamCursorWithWireMode(
 				runTransport = await stream.trackLocalWork(
 					dispatchWhenOpen(options?.beforeDispatch, options?.signal, () => {
 						assertModelCallAllowed(model);
-						return wrapHttp2RunTransport(client.request(requestHeaders));
+						const opened = wrapHttp2RunTransport(client.request(requestHeaders));
+						reportDispatch(options?.beforeDispatch);
+						return opened;
 					}),
 				);
 			} else {

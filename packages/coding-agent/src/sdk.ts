@@ -17,6 +17,7 @@ import {
 import type {
 	Context,
 	CredentialDisabledEvent,
+	DispatchHold,
 	Effort,
 	Message,
 	Model,
@@ -5398,7 +5399,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// a session recreate. The single shared host keeps its evidence across
 		// toggles; per-turn coordinator close never touches it.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
-		/** The main request in flight: the provider it went to, the model it went out as, and whether it reached dispatch. */
+		/** The main request in flight: the provider it went to, the model it went out as, and whether its transport sent it. */
 		let mainRequest: { provider: string; cacheModelKey: string; dispatched: boolean } | undefined;
 		// The image policy of the main loop's latest conversion, and of the request in flight: the
 		// setting can change before that request's reply is saved, so the reply carries its own.
@@ -5475,9 +5476,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// The warmer's tool-choice rule reads the model the request goes out as in this format.
 					kimiApiFormat: resolveKimiApiFormat(settings, streamOptions?.kimiApiFormat),
 				};
-				// The provider calls `onPayload` as it sends, past any wait for an in-flight
-				// slot: the prompt cache entry's lifetime starts there, not here.
-				const onPayload = merged.onPayload;
 				const request = {
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
@@ -5485,17 +5483,31 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				};
 				mainRequest = request;
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
+				// The request reached the provider only once its transport sent it, not when the provider handed over
+				// the built payload (`onPayload`): the extensions' payload hooks and the dispatch hold (`/pause`) still
+				// run after that, and a request stopped there was never sent, so its reply binds no prompt, names no
+				// model as sent, starts no cache lifetime and records no leading append-only prompt. The loop's own
+				// hold stays in force.
+				const loopHold = merged.beforeDispatch;
+				const markDispatched = () => {
+					request.dispatched = true;
+					session.markPromptCacheDispatched(context);
+					session.markPrimaryCallDispatched();
+					session.recordDispatchedSystemPrompt(streamModel, context);
+					loopHold?.onDispatch?.();
+				};
+				const beforeDispatch: DispatchHold = loopHold
+					? Object.assign(() => loopHold(), {
+							...(loopHold.isClosed ? { isClosed: () => loopHold.isClosed?.() === true } : {}),
+							onDispatch: markDispatched,
+						})
+					: Object.assign(() => {}, { onDispatch: markDispatched });
 				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
 					...merged,
+					beforeDispatch,
 					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
-					onPayload: (payload, payloadModel, signal) => {
-						request.dispatched = true;
-						session.markPromptCacheDispatched(context);
-						session.recordDispatchedSystemPrompt(streamModel, context);
-						return onPayload?.(payload, payloadModel, signal);
-					},
 				});
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {

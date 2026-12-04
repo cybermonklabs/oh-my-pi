@@ -743,6 +743,17 @@ export class SessionMaintenance {
 	 */
 	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
 	readonly #host: SessionMaintenanceHost;
+	/**
+	 * Each summarization request a compaction sends, manual or automatic, goes out on the session's side stream, as
+	 * the session's other requests outside the agent loop do: under the provider concurrency cap that brackets the
+	 * live turn (e.g. `providers.ollama-cloud.maxConcurrency`), and with the main loop's thinking budgets and Kimi
+	 * Code API format, on which a summary request that sends the main request's prefix reads its cache. A remote
+	 * compaction's requests fetch on their own and never reach it.
+	 */
+	readonly #completeOnSideStream: NonNullable<SummaryOptions["completeImpl"]> = async (model, context, options) => {
+		const stream = await this.#host.sideStreamFn(model, context, options);
+		return stream.result();
+	};
 
 	get #model(): Model | undefined {
 		return this.#host.model();
@@ -4013,18 +4024,7 @@ export class SessionMaintenance {
 						// and never reach `completeImpl`, so `/pause` holds every
 						// request this compaction sends here.
 						beforeDispatch: agentPauseGate.dispatchHold(signal),
-						// Route every summarization HTTP request through the
-						// session's side-stream transport so the provider
-						// concurrency cap (e.g. providers.ollama-cloud.maxConcurrency)
-						// brackets compaction the same way it brackets the live
-						// agent turn — without this, multiple ollama-cloud
-						// subagents auto/manually compacting issued uncapped
-						// summary requests in parallel (chatgpt-codex review on
-						// #3751).
-						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
-							return stream.result();
-						},
+						completeImpl: this.#completeOnSideStream,
 					},
 				);
 			} catch (error) {
@@ -6199,6 +6199,7 @@ export class SessionMaintenance {
 									// retry too — the budgets would multiply and each outer
 									// wait would stack on top of an inner backoff.
 									oneshotRetry: false,
+									completeImpl: this.#completeOnSideStream,
 								},
 							);
 							break;

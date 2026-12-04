@@ -1804,7 +1804,7 @@ export class SessionTools {
 	#restoredTranscript: RestoredTranscript | undefined;
 	/**
 	 * The last primary model call, until its reply ends: its digests, the active tools when it captured them, the
-	 * model it went to, and whether it reached provider dispatch (`onPayload`).
+	 * model it went to, and whether its transport put the request on the wire ({@link markPrimaryCallDispatched}).
 	 */
 	#capturedCall:
 		| { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined; dispatched: boolean }
@@ -3814,7 +3814,7 @@ export class SessionTools {
 		this.#sentDeclarations = { promptDigest, toolsDigest, tools };
 	}
 
-	/** Marks the captured primary model call as dispatched to the provider (`onPayload`). */
+	/** Marks the captured primary model call as sent by its transport (`DispatchHold.onDispatch`). */
 	markPrimaryCallDispatched(): void {
 		if (this.#capturedCall) this.#capturedCall.dispatched = true;
 	}
