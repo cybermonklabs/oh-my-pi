@@ -248,3 +248,10 @@ cybermonklabs/legion:
 - Head: rows 30 files 191/0 (cqjlg); list 272 (notes/r13) 3,764/2/96 (snapcompact timeouts, also at d1e04905 alone), types 0;
   rest 2,306 (notes/r12/rest-*) 30,793/11/1,964 (7 known + 4 timeouts passing alone 4/4 at both commits).
 - Reply: dispatch://LINUX-2309/comment/4f57eaa3-a808-4f6c-9ce2-b8a20a183d73 (notes/round10-reply.md). Running Jobs: none.
+
+## sami merged into the member (Main's 64823043), 15:45Z
+- legion/LINUX-2309-v6 = d40fa4e172ead771c759194e19ed9a21edf27e4d (plain push over ba27aa1d): merge 078ddc6984 (ba27aa1d + sami 0a63f7b903) and three
+  test-only commits 3e43e338ed, d5f297ab49, d40fa4e172. Same on legion/LINUX-2309-v11-merge. Remerge diff: dispatch://LINUX-2309/artifact/remerge-diff-078ddc6984-txt.
+- 31 conflict blocks in 7 files; sami's #applyQueuedUsageFallback and releaseClosureOnAdmission removed for R3; 29 member files changed.
+- Tests at d40fa4e1: rows 191/0 (n2xrx); list 301 files 4,809/1/317 (snapcompact timeout; alone fails at sami's tip and ba27aa1d too), types 0.
+- Reply: dispatch://LINUX-2309/comment/06962bd6-4295-4f79-919e-6cca88efedc0. No release cut. Running Jobs: none.
