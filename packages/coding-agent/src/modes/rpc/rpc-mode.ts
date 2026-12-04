@@ -901,9 +901,10 @@ export async function handleRpcSteerSubagent(
 }
 
 /**
- * Watches a session change for the end of the run that was open when it began. A switch that fails after it cancelled
- * the session's jobs has closed that run without an `agent_end` (the run goes idle), even if a `session_switch` hook
- * started another turn that still streams when the change throws.
+ * Watches a session change for the end of a run: `ended` turns true once a run goes idle during the change. Every way
+ * a run closes goes through the session's run state, so a switch that fails after it cancelled the session's jobs has
+ * ended the run although no `agent_end` came, even if a `session_switch` hook started another turn that still streams
+ * when the change throws. A refusal ends no run, whether it streams, waits on background work or has not started yet.
  */
 function watchRunEnd(session: Pick<AgentSession, "subscribeRunState">): { readonly ended: boolean } & Disposable {
 	let ended = false;
@@ -2084,9 +2085,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					return result;
 				} finally {
 					// Reattaches only if the session actually changed, then re-checks settlement. A change that throws
-					// detached the run if it ended it or no turn streams any more; a refusal throws while it still streams.
+					// detached the run only if it ended one (`runEnd.ended`); a refusal ends none.
 					await goalController.endSessionChange({
-						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended || !session.isStreaming),
+						detachedRun: detachesRun && (result ? !result.cancelled : runEnd.ended),
 					});
 					if (result && !result.cancelled) {
 						// As for the host's new/switch commands: a detached run never yields, so
@@ -2525,13 +2526,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					throw err;
 				} finally {
 					// Branch and fork switch files in-process without detaching a run (fork requires idle). A change that
-					// throws detached the run if it ended the run that was open when it began (a switch that fails after
-					// it cancelled the session's jobs closes that run without an agent_end, even when a session_switch
-					// hook has started another turn since), or if no turn streams any more. A refusal (vibe mode, for
-					// example) throws before the change stops the turn, so the turn's agent_end still comes.
+					// throws detached the run only if a run ended during it (`runEnd.ended`): a switch that fails after it
+					// cancelled the session's jobs closes the run without an agent_end, even when a session_switch hook
+					// has started another turn since. A refusal (vibe mode, for example) throws before the change stops
+					// anything, so the open run, streaming or paused on background work, still reaches its agent_end.
 					const detaches = command.type !== "branch" && command.type !== "fork";
 					await goalController.endSessionChange({
-						detachedRun: detaches && (result ? !result.data.cancelled : runEnd.ended || !session.isStreaming),
+						detachedRun: detaches && (result ? !result.data.cancelled : runEnd.ended),
 					});
 					// Respond only once this change's reattach (and any queued ahead of it) has run.
 					await goalController.settled();
