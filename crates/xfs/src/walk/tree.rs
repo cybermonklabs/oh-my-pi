@@ -754,6 +754,8 @@ impl Tree {
 				scratch: Vec::new(),
 				#[cfg(test)]
 				by_path: Arc::default(),
+				#[cfg(test)]
+				id_fault: None,
 			},
 		})
 	}
@@ -795,6 +797,13 @@ impl Tree {
 			.iter()
 			.filter(|frame| frame.dir.is_some())
 			.count()
+	}
+
+	/// Makes the identity read of the directory at walk-relative path `rel`
+	/// fail when the window closes it.
+	#[cfg(all(test, unix))]
+	pub(crate) fn fail_identity_of(&mut self, rel: &str) {
+		self.cx.id_fault = Some(rel.as_bytes().to_vec());
 	}
 
 	/// Runs the traversal to the next report.
@@ -926,7 +935,13 @@ impl Tree {
 		};
 		self.cx.open_dirs -= 1;
 		if self.cx.fs.is_native() {
-			frame.id = self.cx.session.identify_dir(&dir).await.ok();
+			let read = self.cx.session.identify_dir(&dir).await;
+			#[cfg(test)]
+			let read = match self.cx.injected_identity_failure(frame.own_rel) {
+				Some(error) => Err(error),
+				None => read,
+			};
+			frame.id = read.ok();
 		}
 	}
 }
@@ -980,6 +995,9 @@ struct Cx {
 	/// Counts directory opens by path.
 	#[cfg(test)]
 	by_path:   Arc<AtomicUsize>,
+	/// Walk-relative path of a directory whose identity read fails.
+	#[cfg(test)]
+	id_fault:  Option<Vec<u8>>,
 }
 
 /// `bytes` (built from encoded `OsStr` pieces) as a path.
@@ -1010,6 +1028,17 @@ impl Cx {
 			size:      post.size,
 			mtime:     post.mtime,
 		}
+	}
+
+	/// The identity read failure a test asked for the directory whose
+	/// walk-relative path is the first `own_rel` bytes of [`Cx::rel`].
+	#[cfg(test)]
+	fn injected_identity_failure(&self, own_rel: usize) -> Option<io::Error> {
+		let fault = self.id_fault.as_deref()?;
+		if fault != &self.rel[..own_rel] {
+			return None;
+		}
+		Some(io::Error::other("an identity read failed"))
 	}
 
 	/// Truncates the paths to the lengths in effect before an entry.
