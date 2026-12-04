@@ -65,6 +65,8 @@ import { cloneJsonTree, logger, sanitizeText, structuredCloneJSON, toError } fro
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
+import { providerRunsAttachedTool } from "./provider-run-tools";
+import { latestToolDeclaration } from "./sent-tool-definitions";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
 import { SpeculativeOperationCoordinator } from "./speculative-execution";
 import {
@@ -1513,14 +1515,31 @@ async function runLoopBody(
 							softRequirementState.escalations = 0;
 						}
 						const choice = hostToolChoice ?? softRequirementState.forcedToolChoice ?? config.toolChoice;
+						const model = config.getModel?.() ?? config.model;
 						// Anthropic Messages keys its messages cache on `tool_choice`, and the requests around a turn
 						// that takes no tool call send none. Once the conversation holds an earlier reply, that turn
 						// sends none either, so it reads the conversation they cached, and asks for no tool call in
-						// a hidden reminder instead; a tool call its reply makes anyway does not run (see below).
+						// a hidden reminder instead; a tool call its reply makes anyway is paired with a skipped
+						// result (see below). A tool the provider runs itself would run all the same, so while one is
+						// attached (active or kept declared in `sentToolDefinitions`) the turn keeps `tool_choice: none`.
+						const attachedTools = currentContext.tools ?? [];
+						const inactiveTools =
+							config.sentToolDefinitions && attachedTools.length > 0
+								? config.sentToolDefinitions.inactiveFor(
+										latestToolDeclaration(currentContext.messages),
+										attachedTools,
+									)
+								: undefined;
 						toolFreeTurn =
 							choice === "none" &&
-							isAnthropicMessagesModel(config.getModel?.() ?? config.model) &&
-							currentContext.messages.some(message => message.role === "assistant");
+							isAnthropicMessagesModel(model) &&
+							currentContext.messages.some(message => message.role === "assistant") &&
+							!(await providerRunsAttachedTool(
+								model,
+								inactiveTools ? [...attachedTools, ...inactiveTools] : attachedTools,
+								undefined,
+								signal,
+							));
 						turnToolChoice = toolFreeTurn ? undefined : choice;
 						if (toolFreeTurn) {
 							const reminder = createAdditionalContextMessage(toolFreeTurnPrompt);
@@ -1881,6 +1900,9 @@ async function runLoopBody(
 					}
 					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
+						// The continuation is the rest of this turn: a turn that takes no tool call keeps that decision
+						// through it, where a fresh resolution would let a tool call run.
+						if (toolFreeTurn || turnToolChoice === "none") directiveResolvedForTurn = true;
 					}
 				}
 
