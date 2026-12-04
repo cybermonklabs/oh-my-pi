@@ -2,9 +2,9 @@
  * The session-file records of the append mode (`hindsight.retainMode: append`): one Hindsight
  * document for each session and scope, appended to.
  *
- * Before each write the client appends a claim (`hindsight_append_pending`): the window's first
- * and last entries, its own transcript in parts, the document and operation ids, whether the
- * write replaces the document, and the metadata and entities it is sent with. Once the bank
+ * Before each write the client appends a claim (`hindsight_append_pending`): the window's last
+ * entry, its own transcript in parts, the document and operation ids, whether the write replaces
+ * the document, and the metadata and entities it is sent with. Once the bank
  * answers, a marker (`hindsight_append`) names the window's last entry, which is the scope's
  * position (shared with `last-turn` markers, `retain-entry.ts`), the document's last operation,
  * the operations that no read has shown final yet, whether the next write must send the document
@@ -15,20 +15,12 @@
  * claim of the document that the bank did not refuse, followed by its own. Every field that a
  * reader matches on or makes an id from is a number, a boolean or a list of UTF-16 code units.
  */
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { RetainEntity, UpdateMode } from "./client";
-import {
-	codesMatch,
-	findUnfinishedRecord,
-	fromCodes,
-	isCodes,
-	isFiniteNumber,
-	isStrings,
-	joinParts,
-	retainedPosition,
-} from "./retain-entry";
-import { type AppendEntryRecord, type AppendExtractOptions, extractAppendRecords } from "./transcript";
+import { codesMatch, fromCodes, isCodes, isFiniteNumber, isStrings, joinParts, retainedPosition } from "./retain-entry";
+import { type AppendEntryRecord, type AppendExtractOptions, extractAppendRecords, isUserTurn } from "./transcript";
 
 export const HINDSIGHT_APPEND_ENTRY_TYPE = "hindsight_append";
 
@@ -44,12 +36,9 @@ const CLAIM_SEPARATOR = "\n\n";
 export interface HindsightAppendPendingEntryData {
 	version: 1;
 	scopeCodes: number[];
-	firstEntryCodes: number[];
 	lastEntryCodes: number[];
 	documentCodes: number[];
 	operationCodes: number[];
-	/** The last operation id sent for the document before this one; empty for the first. */
-	previousOperationCodes: number[];
 	/** Whether the write replaces the document with every earlier claim's text and its own. */
 	replace: boolean;
 	/** The window's own transcript, cut into parts that each stay under the session's string cap. */
@@ -78,12 +67,7 @@ export interface HindsightAppendEntryData {
 }
 
 function isMetadata(value: unknown): value is Record<string, string> {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		!Array.isArray(value) &&
-		Object.values(value).every(text => typeof text === "string")
-	);
+	return isRecord(value) && isStrings(Object.values(value));
 }
 
 function isEntities(value: unknown): value is RetainEntity[] {
@@ -107,16 +91,12 @@ export function isHindsightAppendPendingEntryData(data: unknown): data is Hindsi
 		data.version === 1 &&
 		"scopeCodes" in data &&
 		isCodes(data.scopeCodes) &&
-		"firstEntryCodes" in data &&
-		isCodes(data.firstEntryCodes) &&
 		"lastEntryCodes" in data &&
 		isCodes(data.lastEntryCodes) &&
 		"documentCodes" in data &&
 		isCodes(data.documentCodes) &&
 		"operationCodes" in data &&
 		isCodes(data.operationCodes) &&
-		"previousOperationCodes" in data &&
-		isCodes(data.previousOperationCodes) &&
 		"replace" in data &&
 		typeof data.replace === "boolean" &&
 		"parts" in data &&
@@ -297,10 +277,11 @@ export interface UnfinishedAppend {
 	operationId: string;
 }
 
-/** The unfinished record of `scope` when it is an append claim (`findUnfinishedRecord`). */
-export function findUnfinishedAppend(entries: readonly SessionEntry[], scope: string): UnfinishedAppend | undefined {
-	const record = findUnfinishedRecord(entries, scope);
-	if (record?.kind !== "append") return undefined;
+/** The append claim `record` (`findUnfinishedRecord`) as a retain sends it again. */
+export function unfinishedAppendOf(
+	entries: readonly SessionEntry[],
+	record: { data: HindsightAppendPendingEntryData; index: number; lastIndex: number },
+): UnfinishedAppend {
 	return {
 		data: record.data,
 		entryId: entries[record.index].id,
@@ -314,16 +295,32 @@ export function findUnfinishedAppend(entries: readonly SessionEntry[], scope: st
  * The text of a replace of `documentId` claimed at index `before`: the joined parts of each
  * earlier claim of the document that the bank did not refuse, in file order, then `ownParts`.
  */
-export function appendDocumentText(
+function appendDocumentText(
 	entries: readonly SessionEntry[],
 	scope: string,
 	documentId: string,
 	ownParts: readonly string[],
-	before: number = entries.length,
+	before: number,
 ): string {
 	return [...keptClaims(entries, scope, documentId, before).map(claim => joinParts(claim.parts)), joinParts(ownParts)]
 		.filter(text => text !== "")
 		.join(CLAIM_SEPARATOR);
+}
+
+/**
+ * The text of a write of `documentId` claimed at index `before` with its own `parts`: a replace
+ * sends {@link appendDocumentText}, an append its own joined parts. The claim's operation id is
+ * made from this text, and its send sends it.
+ */
+export function appendRequestText(
+	entries: readonly SessionEntry[],
+	scope: string,
+	documentId: string,
+	replace: boolean,
+	parts: readonly string[],
+	before: number = entries.length,
+): string {
+	return replace ? appendDocumentText(entries, scope, documentId, parts, before) : joinParts(parts);
 }
 
 /**
@@ -355,8 +352,8 @@ export function appendDocumentEntities(
 /**
  * The entries the next append retain to `scope` sends: each one after the position. Without a
  * position, the last `everyNTurns` user turns, or the whole session when it holds no more user
- * turns than that, as `last-turn`'s first window. `retainOverlapTurns` does not apply: a window
- * holds only what no claim of the document holds.
+ * turns than that, as `last-turn`'s first window; only those entries are read. `retainOverlapTurns`
+ * does not apply: a window holds only what no claim of the document holds.
  */
 export function nextAppendWindow(
 	entries: readonly SessionEntry[],
@@ -366,15 +363,17 @@ export function nextAppendWindow(
 ): AppendEntryRecord[] {
 	const position = retainedPosition(entries, scope);
 	if (position.index !== -1 || position.start) return extractAppendRecords(entries, position.index + 1, options);
-	const records = extractAppendRecords(entries, 0, options);
-	let start = records.length;
+	// No turn to send for a count that is not positive, `NaN` included.
+	if (!(everyNTurns > 0)) return [];
+	let start = entries.length;
 	let seen = 0;
-	for (let index = records.length - 1; index >= 0 && seen < everyNTurns; index--) {
-		if (!records[index].userTurn) continue;
+	for (let index = entries.length - 1; index >= 0; index--) {
+		if (!isUserTurn(entries[index])) continue;
+		// A user turn before the last `everyNTurns`: the window starts at the oldest of those. Tool
+		// results are still read from the session's start, as a whole-session read reads them.
+		if (seen >= everyNTurns) return extractAppendRecords(entries, start, options, 0);
 		seen++;
 		start = index;
 	}
-	const firstUser = records.findIndex(record => record.userTurn);
-	if (seen < everyNTurns || start <= firstUser) start = 0;
-	return records.slice(start);
+	return extractAppendRecords(entries, 0, options);
 }

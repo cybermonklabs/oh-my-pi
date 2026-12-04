@@ -19,6 +19,7 @@ import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi
 import { editInspect } from "@oh-my-pi/pi-natives";
 import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import type { EditModeSetting } from "../edit/settings";
 import type { SessionEntry } from "../session/session-entries";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
 
@@ -86,10 +87,16 @@ function toHindsightMessage(entry: SessionEntry): HindsightMessage | undefined {
 export function countUserTurns(sessionManager: ReadonlySessionManagerLike): number {
 	let count = 0;
 	for (const entry of sessionManager.getEntries()) {
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		if (hasSubstantiveContent(extractUserText(entry.message))) count++;
+		if (isUserTurn(entry)) count++;
 	}
 	return count;
+}
+
+/** Whether `entry` is a user message that counts as a user turn: its text holds a letter or a digit. */
+export function isUserTurn(entry: SessionEntry): boolean {
+	return (
+		entry.type === "message" && entry.message.role === "user" && hasSubstantiveContent(extractUserText(entry.message))
+	);
 }
 
 function extractUserText(msg: { content: unknown }): string {
@@ -167,7 +174,7 @@ export interface AppendExtractOptions {
 	/** `hindsight.retainExcludePatterns`. */
 	excludePatterns: readonly string[];
 	/** The session's edit mode (`resolveEditMode`), which reads an `edit` call's argument paths. */
-	editMode: string;
+	editMode: EditModeSetting;
 }
 
 /** Tools that search: their action names the pattern and the path, never a match. */
@@ -181,16 +188,18 @@ const MAX_TARGET_CHARS = 100;
  * in order. A user message gives its text; an assistant message its text parts joined as one
  * `assistant` turn, then one `action` turn for each tool call, in block order, so an entry with
  * tool calls and no text still gives its actions. A tool result's text is never read: only the
- * structured paths of its `details` name what a call changed. Every text is cut with
- * `excludePatterns`; a message left with nothing is left out, and its entry still counts.
+ * structured paths of its `details` name what a call changed, from the results at index
+ * `resultsFrom` on. Every text is cut with `excludePatterns`; a message left with nothing is left
+ * out, and its entry still counts.
  */
 export function extractAppendRecords(
 	entries: readonly SessionEntry[],
 	from: number,
 	options: AppendExtractOptions,
+	resultsFrom: number = from,
 ): AppendEntryRecord[] {
 	const results = new Map<string, ToolResultMessage>();
-	for (let index = from; index < entries.length; index++) {
+	for (let index = resultsFrom; index < entries.length; index++) {
 		const entry = entries[index];
 		if (entry.type === "message" && entry.message.role === "toolResult") {
 			results.set(entry.message.toolCallId, entry.message);
@@ -294,7 +303,7 @@ function editedFiles(details: Record<string, unknown>): string[] {
 }
 
 /** The paths an `edit` call's arguments name, read as the session's edit mode reads them. */
-function editArgumentPaths(editMode: string, args: Record<string, unknown>): string[] {
+function editArgumentPaths(editMode: EditModeSetting, args: Record<string, unknown>): string[] {
 	try {
 		return editInspect(editMode, JSON.stringify(args)).paths;
 	} catch {

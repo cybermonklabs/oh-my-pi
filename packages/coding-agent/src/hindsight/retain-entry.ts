@@ -168,8 +168,10 @@ export function findRetainedThrough(entries: readonly SessionEntry[], scope: str
 	return retainedPosition(entries, scope).index;
 }
 
-export function isRetainStart(entries: readonly SessionEntry[], scope: string): boolean {
-	return retainedPosition(entries, scope).start;
+/** The id of the entry at `scope`'s position ({@link findRetainedThrough}); undefined when there is none. */
+export function retainedEntryId(entries: readonly SessionEntry[], scope: string): string | undefined {
+	const index = findRetainedThrough(entries, scope);
+	return index === -1 ? undefined : entries[index].id;
 }
 
 /** Records that a retain to `scope` sent everything up to and including `lastEntryId`. */
@@ -239,7 +241,6 @@ export interface UnfinishedRetain {
 	transcript: string;
 	sourceTime: number;
 	documentTime: number;
-	lastIndex: number;
 	lastEntryId: string;
 	pendingEntryId: string;
 }
@@ -295,10 +296,11 @@ export function newestPendingRecord(entries: readonly SessionEntry[], scope: str
 	return undefined;
 }
 
-/** The unfinished record of `scope` when it is a `last-turn` window ({@link findUnfinishedRecord}). */
-export function findUnfinishedRetain(entries: readonly SessionEntry[], scope: string): UnfinishedRetain | undefined {
-	const record = findUnfinishedRecord(entries, scope);
-	if (record?.kind !== "retain") return undefined;
+/** The `last-turn` window `record` ({@link findUnfinishedRecord}) as a retain sends it again. */
+export function unfinishedRetainOf(
+	entries: readonly SessionEntry[],
+	record: { data: HindsightRetainPendingEntryData; index: number; lastIndex: number },
+): UnfinishedRetain {
 	const { data } = record;
 	const sessionId = fromCodes(data.sessionIdCodes);
 	return {
@@ -307,7 +309,6 @@ export function findUnfinishedRetain(entries: readonly SessionEntry[], scope: st
 		transcript: joinParts(data.transcriptParts),
 		sourceTime: data.sourceTime,
 		documentTime: data.documentTime,
-		lastIndex: record.lastIndex,
 		lastEntryId: entries[record.lastIndex].id,
 		pendingEntryId: entries[record.index].id,
 	};

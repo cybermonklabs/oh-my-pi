@@ -29,6 +29,7 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
+import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
 import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
@@ -519,6 +520,19 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		default:
 			return false;
 	}
+}
+
+/**
+ * Whether {@link SessionManager.createBranchedSession} leaves `entry` out of its copy: a label, which the copy
+ * re-creates under a new id, or a pending Hindsight record of either retain mode, which stays with the source.
+ */
+function isLeftOutOfBranchCopy(entry: SessionEntry): boolean {
+	return (
+		entry.type === "label" ||
+		(entry.type === "custom" &&
+			(entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE ||
+				entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE))
+	);
 }
 
 function orderedByTimestamp(a: SessionTreeNode, b: SessionTreeNode): number {
@@ -4157,19 +4171,14 @@ export class SessionManager {
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
-		const reparented = new Map<string, string | null>();
+		const droppedEntryParents = new Map<string, string | null>();
 		for (const entry of branchPath) {
 			const parentId =
-				entry.parentId !== null && reparented.has(entry.parentId)
-					? (reparented.get(entry.parentId) ?? null)
+				entry.parentId !== null && droppedEntryParents.has(entry.parentId)
+					? (droppedEntryParents.get(entry.parentId) ?? null)
 					: entry.parentId;
-			if (
-				entry.type === "label" ||
-				(entry.type === "custom" &&
-					(entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE ||
-						entry.customType === "hindsight_append_pending"))
-			) {
-				reparented.set(entry.id, parentId);
+			if (isLeftOutOfBranchCopy(entry)) {
+				droppedEntryParents.set(entry.id, parentId);
 				continue;
 			}
 			const needsClone = entry.activeLeafId !== undefined || parentId !== entry.parentId;

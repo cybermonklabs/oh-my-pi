@@ -9,7 +9,7 @@
  *   - retention transcript framing
  */
 
-import type { RecallIncludeOptions } from "./client";
+import type { RecallIncludeOptions, RecallResponse, RecallSourceFact } from "./client";
 
 export interface HindsightMessage {
 	role: string;
@@ -31,7 +31,7 @@ export interface RecallReferences {
 	/** Metadata keys to show, in this order; none shows nothing. */
 	keys: readonly string[];
 	/** The recall answer's `source_facts`, by id. */
-	sourceFacts?: Readonly<Record<string, { metadata?: Record<string, unknown> | null }>> | null;
+	sourceFacts?: Readonly<Record<string, Pick<RecallSourceFact, "metadata">>> | null;
 	/** The recall answer's `source_facts_truncated`. */
 	truncated?: boolean;
 }
@@ -85,6 +85,11 @@ export function recallIncludeOptions(referenceKeys: readonly string[] | undefine
 	return referenceKeys && referenceKeys.length > 0 ? { source_facts: { max_tokens: -1 } } : undefined;
 }
 
+/** What `formatMemories` shows of the sources of `response`'s memories for `hindsight.recallReferenceKeys`. */
+export function recallReferences(keys: readonly string[] | undefined, response: RecallResponse): RecallReferences {
+	return { keys: keys ?? [], sourceFacts: response.source_facts, truncated: response.source_facts_truncated };
+}
+
 /**
  * Format recall results into a bullet list for context injection. With `references.keys`, each
  * memory also shows the values of those keys: from its own metadata when it holds any of them,
@@ -121,7 +126,7 @@ function formatReferences(result: RecallResultLike, references: RecallReferences
 	const own = referenceOf(result.metadata, references.keys);
 	if (own) return ` — source: ${own}`;
 	const sourceIds = result.source_fact_ids ?? [];
-	const tuples: string[] = [];
+	const tuples = new Set<string>();
 	let missing = false;
 	for (const id of sourceIds) {
 		const fact = references.sourceFacts?.[id];
@@ -130,11 +135,11 @@ function formatReferences(result: RecallResultLike, references: RecallReferences
 			continue;
 		}
 		const tuple = referenceOf(fact.metadata, references.keys);
-		if (tuple && !tuples.includes(tuple)) tuples.push(tuple);
+		if (tuple) tuples.add(tuple);
 	}
 	const note = references.truncated && missing ? " (more sources were not returned)" : "";
-	if (tuples.length === 0) return note;
-	return ` — sources: ${tuples.join("; ")}${note}`;
+	if (tuples.size === 0) return note;
+	return ` — sources: ${[...tuples].join("; ")}${note}`;
 }
 
 /** Format current UTC time for the recall preamble. */

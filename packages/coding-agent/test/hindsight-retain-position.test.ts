@@ -398,7 +398,7 @@ async function pendingRecordGone(): Promise<Lifecycle & { goneId: string }> {
 		scopeCodes: codesOf(markerScope(omp.sessionManager)),
 		firstEntryCodes: codesOf("gone"),
 		lastEntryCodes: codesOf("gone"),
-		transcript: transcriptOf([["user", "question gone"]]),
+		transcriptParts: [transcriptOf([["user", "question gone"]])],
 		// A time no window was sent at: q1's window took this second's own number.
 		documentTime: Date.now() - 1,
 		sourceTime: Date.now(),

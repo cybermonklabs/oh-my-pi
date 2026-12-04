@@ -8,7 +8,7 @@
  */
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { memoryToolRefs } from "../memory-backend/tool-names";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
@@ -387,8 +387,8 @@ function hindsightConfigsEqual(a: HindsightConfig, b: HindsightConfig): boolean 
 			if (!Array.isArray(left) || !Array.isArray(right) || !stringArraysEqual(left, right)) return false;
 			continue;
 		}
-		if (isStringRecord(left) || isStringRecord(right)) {
-			if (!isStringRecord(left) || !isStringRecord(right) || !stringRecordsEqual(left, right)) return false;
+		if (isRecord(left) || isRecord(right)) {
+			if (!isRecord(left) || !isRecord(right) || !recordsEqual(left, right)) return false;
 			continue;
 		}
 		if (left !== right) return false;
@@ -396,12 +396,8 @@ function hindsightConfigsEqual(a: HindsightConfig, b: HindsightConfig): boolean 
 	return true;
 }
 
-function isStringRecord(value: unknown): value is Readonly<Record<string, string>> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Record equality by entries: `loadHindsightConfig` builds a new record on every read. */
-function stringRecordsEqual(a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>): boolean {
+function recordsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
 	const keys = Object.keys(a);
 	if (keys.length !== Object.keys(b).length) return false;
 	return keys.every(key => Object.hasOwn(b, key) && a[key] === b[key]);

@@ -1,10 +1,11 @@
 /**
  * Append-mode Hindsight retain (`hindsight.retainMode: append`), tool-action turns, configurable
- * metadata/entities, excluded-text cutting, and recall source references (R6 to R10).
+ * metadata and entities, excluded-text cutting, and recall source references.
  *
- * Every row builds its config through `loadHindsightConfig(Settings.isolated(...))` and uses
- * string literals for session entry types (decision 19), so this file loads cleanly on revisions
- * before commit 5 and fails on assertions rather than imports or hangs.
+ * Every test builds its config through `loadHindsightConfig(Settings.isolated(...))` and names
+ * session entry types by their string values, so this file loads on a tree whose client and
+ * settings lack the append mode, and a test there fails on an assertion, never on an import or
+ * a hang.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -19,6 +20,7 @@ import {
 	appendConfig,
 	appendSettings,
 	arrival,
+	assistantMessage,
 	type BankEntity,
 	branchAt,
 	cleanUp,
@@ -41,20 +43,12 @@ import {
 	switchDuringNextFlush,
 	switchTo,
 	tempDir,
+	transcriptBlocks,
 	turn,
 	UUID_RE,
 } from "./hindsight-retain-harness";
 
 afterEach(cleanUp);
-
-/** Extracts `[role: x]` blocks (role + body) in order from a retained transcript. */
-function transcriptBlocks(transcript: string): { role: string; text: string }[] {
-	const blocks: { role: string; text: string }[] = [];
-	for (const match of transcript.matchAll(/\[role: (\w+)\]\n(?:\[timestamp: [^\]\n]*\]\n)?([\s\S]*?)\n\[\1:end\]/g)) {
-		blocks.push({ role: match[1], text: match[2] });
-	}
-	return blocks;
-}
 
 /** Extracts `[role: action]` block bodies in order from a retained transcript. */
 function actionTexts(transcript: string): string[] {
@@ -151,23 +145,7 @@ function appendToolTurn(
 	for (const step of steps) {
 		content.push({ type: "toolCall", id: step.id, name: step.name, arguments: step.args });
 	}
-	omp.sessionManager.appendMessage({
-		role: "assistant",
-		content,
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "test",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "toolUse",
-		timestamp: Date.now(),
-	});
+	omp.sessionManager.appendMessage(assistantMessage(content, "toolUse"));
 	for (const step of steps) {
 		if (step.resultText === undefined && step.details === undefined) continue;
 		omp.sessionManager.appendMessage({
@@ -209,7 +187,6 @@ describe("Hindsight append retain", () => {
 	beforeEach(startClock);
 	afterEach(stopClock);
 
-	// A1
 	it("three user turns with a card's turn between them go to one document, each message once", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
@@ -243,7 +220,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), "reply to card one", ...turn("two"), ...turn("three")]);
 	});
 
-	// A2
 	it("a stop after the bank stored an append resends it under its operation id, and the document holds each message once", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -284,7 +260,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A3
 	it("a stop after an append the bank did not store sends it after the resume, and no message is missing", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -314,7 +289,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A4
 	it("a resume, /clear, a session switch and back, and a fork at a reply each go on in one document per session", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -382,7 +356,6 @@ describe("Hindsight append retain", () => {
 		]);
 	});
 
-	// A5
 	it("a session that last-turn retains marked starts its append document after the marker", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -409,7 +382,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
 	});
 
-	// A6
 	it("an operation id the bank answers 409 for makes the client send the document whole as a replace under a new operation id", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
@@ -441,7 +413,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A7
 	it("an append whose operation failed is read after its replay, and the client sends the document whole before its next window", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -498,7 +469,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A8
 	it("an append answered and later failed, with no replay, is read before the next window and the document is sent whole", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
@@ -537,7 +507,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A9
 	it("an operation still pending at the next retain stays open across a restart and is read again", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -595,7 +564,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three"), ...turn("four")]);
 	});
 
-	// A10
 	it("two repairs with the same text after two failures get different operation ids, and each resend keeps its own", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -653,7 +621,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
 	});
 
-	// A11
 	it("a bank that keeps no document text gets each retain as a whole replace", async () => {
 		const bank = new FakeBank();
 		bank.storeDocumentText = false;
@@ -679,7 +646,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A12
 	it("an append refused with 400 after the bank stops keeping text goes into a replace only once the append's own operation is final", async () => {
 		// Run (i): bank answers an append, then store_document_text turns false; next append gets 400, config is re-read, replace holds it.
 		{
@@ -759,7 +725,6 @@ describe("Hindsight append retain", () => {
 		}
 	});
 
-	// A13
 	it("an append refused with 413 is passed over, and the next turn reaches the document", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
@@ -789,7 +754,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("three")]);
 	});
 
-	// A14
 	it("/memory enqueue sends the document whole once, and the document holds no message twice", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
@@ -814,7 +778,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
 	});
 
-	// A15
 	it("a switch from append to last-turn sends no message the append document holds", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -840,7 +803,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A16
 	it("retainOverlapTurns repeats nothing in the document", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig({ "hindsight.retainOverlapTurns": 2 }));
@@ -857,7 +819,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A17
 	it("a window of more than 500,000 characters stays whole in its claim and its resend", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -886,7 +847,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), largeQuestion, `reply to ${largeQuestion}`]);
 	});
 
-	// A18
 	it("another tag set in the same bank has a document of its own", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -912,7 +872,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("alpha"), ...turn("beta")]);
 	});
 
-	// A19
 	it("a whole-file copy holding an unfinished append finishes it in the parent's document, also when its operation failed, then starts its own document", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -971,7 +930,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("in copy")]);
 	});
 
-	// A20
 	it("a session with an unfinished last-turn record finishes it under its own id before its append document starts", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -998,7 +956,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two"), ...turn("three")]);
 	});
 
-	// A21
 	it("a session switch during an append's flush sends nothing from the file it left, and that file's next retain sends the window once", async () => {
 		const dir = tempDir();
 		const otherFile = await otherSession(dir, appendConfig());
@@ -1028,7 +985,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
 	});
 
-	// A22
 	it("a replace waits for an earlier append that the bank will retry, and the document holds each message once", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
@@ -1065,7 +1021,6 @@ describe("Hindsight append retain", () => {
 		expectEachOnce(bank, [...turn("one"), ...turn("two")]);
 	});
 
-	// A23
 	it("an append waits for an earlier replace that the bank will retry, also across a restart, and the session's last turn reaches the document with no further turn", async () => {
 		const dir = tempDir();
 		const bank = new FakeBank();
@@ -1125,7 +1080,41 @@ describe("Hindsight append retain", () => {
 		}
 	});
 
-	// A24
+	it("a retry held for one session sends nothing after a switch to another session", async () => {
+		const dir = tempDir();
+		const otherFile = await otherSession(dir, appendConfig());
+		const bank = new FakeBank();
+		const omp = new Process(newSession(dir), bank, appendConfig());
+		omp.userTurn("question one");
+		await omp.endTurn();
+		const pending = bank.next("pending-retry");
+		omp.userTurn("question two");
+		await omp.endTurn();
+		await arrival(pending, "the pending-retry append of question two");
+
+		vi.useFakeTimers();
+		try {
+			const reqsBeforeEnqueue = bank.requests.length;
+			// `/memory enqueue` is held behind the open append: its replace waits for the timer.
+			await omp.enqueue();
+			expect(bank.requests).toHaveLength(reqsBeforeEnqueue);
+
+			await switchTo(omp, otherFile);
+			const otherHeaderId = headerIdOf(omp);
+			const fromSwitch = bank.requests.length;
+			vi.advanceTimersByTime(60_000);
+			vi.useRealTimers();
+			await omp.retainsSettled();
+
+			const afterSwitch = bank.requests.slice(fromSwitch);
+			expect(afterSwitch.filter(request => request.documentId?.startsWith(`${otherHeaderId}-a-`))).toEqual([]);
+			expect(afterSwitch.filter(request => request.updateMode === "replace")).toEqual([]);
+			await omp.exit();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("a session's first append-mode retain on a bank that does not exist yet creates it, reads its config and reaches the document", async () => {
 		const bank = new FakeBank();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig());
@@ -1169,7 +1158,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 			...overrides,
 		});
 
-	// X1
 	it("a turn that reads a file, edits a file and runs a command sends one action turn for each call, and none of the tools' output", async () => {
 		const dir = tempDir();
 		const headCommit = await initGitRepo(dir);
@@ -1234,7 +1222,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(sortEntities(bank.documentEntities.get(docId))).toEqual(sortEntities(req.entities));
 	});
 
-	// X2
 	it("a message that holds a matching text beside its own text sends only its own text; a message that is only a matching text is left out", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1284,7 +1271,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		]);
 	});
 
-	// X3
 	it("an assistant entry with tool calls and no text sends its action turns", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1310,7 +1296,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(actionTexts(bank.requests[0]?.content ?? "")).toEqual(["read src/only-tools.ts"]);
 	});
 
-	// X4
 	it("each tool names its targets", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1667,7 +1652,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		}
 	});
 
-	// X5
 	it("a later retain at a new head commit sends the new commit; the resend of a stopped window sends the values it was claimed with", async () => {
 		const dir = tempDir();
 		const commit1 = await initGitRepo(dir);
@@ -1697,7 +1681,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(resumed[1]?.metadata?.commit).toBe(commit2);
 	});
 
-	// X6
 	it("a metadata key whose source gives no value is left out", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1719,7 +1702,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(metadata?.repository).toBe("acme/demo");
 	});
 
-	// X7
 	it("a window with nothing left after the cut sends nothing and moves the position", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1762,7 +1744,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(nextReq.content).not.toContain("Working copy:");
 	});
 
-	// X8
 	it("an entry that does not compile is logged and ignored", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1791,7 +1772,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(patternWarns.length).toBeGreaterThanOrEqual(1);
 	});
 
-	// X9
 	it("a text that only quotes part of a matching line is sent whole", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1812,7 +1792,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(messageTexts(bank.requests[0]?.content ?? "")).toEqual([nearMiss, `reply to ${nearMiss}`]);
 	});
 
-	// X10
 	it("each write names every file entity of the document so far", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1859,7 +1838,6 @@ describe("Hindsight append retain: actions, metadata and cut texts", () => {
 		expect(sortEntities(bank.documentEntities.get(docId))).toEqual(expectedAll);
 	});
 
-	// X11
 	it("a command line that matches a cut entry is in no request, and the rest of the action turn is", async () => {
 		const dir = tempDir();
 		await initGitRepo(dir);
@@ -1905,7 +1883,7 @@ describe("Hindsight recall references", () => {
 	const fixtureObs = recallSourceFactsFixture.response.results[1]!;
 	const fixtureSourceFact = recallSourceFactsFixture.response.source_facts["00d86aac-ec0b-4efc-a1f4-89c87832839b"]!;
 
-	function q1Answer() {
+	function referencedAnswer() {
 		const sourceId = "src-fact-obs-1";
 		return {
 			results: [
@@ -1954,10 +1932,9 @@ describe("Hindsight recall references", () => {
 		};
 	}
 
-	// Q1
 	it("the recall output shows the issue, repository and commit of each memory that has them", async () => {
 		const bank = new FakeBank();
-		bank.recallResponse = q1Answer();
+		bank.recallResponse = referencedAnswer();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig({ "hindsight.recallReferenceKeys": REF_KEYS }));
 
 		const outcome = await omp.state.recallForContext("Acme widget");
@@ -1979,10 +1956,9 @@ describe("Hindsight recall references", () => {
 		expect(bullets[2]).not.toContain("acme/runner");
 	});
 
-	// Q2
 	it("with no reference keys the recall asks for no source facts and shows no reference", async () => {
 		const bank = new FakeBank();
-		bank.recallResponse = q1Answer();
+		bank.recallResponse = referencedAnswer();
 		const omp = new Process(newSession(tempDir()), bank, appendConfig({ "hindsight.recallReferenceKeys": [] }));
 
 		const outcome = await omp.state.recallForContext("Acme widget");
@@ -1997,7 +1973,6 @@ describe("Hindsight recall references", () => {
 		expect(outcome.context).not.toContain("1111111111111111111111111111111111111111");
 	});
 
-	// Q3
 	it("an observation with two source documents shows each reference once, and a cut source list says more were not returned", async () => {
 		const bank = new FakeBank();
 		const metaDoc1 = {
@@ -2065,10 +2040,9 @@ describe("Hindsight recall references", () => {
 		expect(cutBullet).toMatch(/not returned|more sources/i);
 	});
 
-	// Q4
 	it("a client that writes no metadata still shows the references the bank returns", async () => {
 		const bank = new FakeBank();
-		bank.recallResponse = q1Answer();
+		bank.recallResponse = referencedAnswer();
 		const omp = new Process(
 			newSession(tempDir()),
 			bank,
@@ -2087,7 +2061,6 @@ describe("Hindsight recall references", () => {
 		expectInOrder(bullets[1]!, ["ACME-2", "acme/runner", "2222222222222222222222222222222222222222"]);
 	});
 
-	// Q5
 	it("an observation whose only referenced source lies past the default source-fact budget still shows that reference", async () => {
 		const bank = new FakeBank();
 		const sourceFacts: Record<string, FakeSourceFact> = {};
@@ -2143,10 +2116,9 @@ describe("Hindsight recall references", () => {
 		expect(outcome.context).not.toContain("TARGET_SOURCE_BODY_MUST_NOT_APPEAR");
 	});
 
-	// Q6
 	it("the recall tool shows the same references as the first-turn recall", async () => {
 		const bank = new FakeBank();
-		bank.recallResponse = q1Answer();
+		bank.recallResponse = referencedAnswer();
 		const settings = appendSettings({ "hindsight.recallReferenceKeys": REF_KEYS });
 		const omp = new Process(newSession(tempDir()), bank, loadHindsightConfig(settings), { settings });
 		const toolSession = {
@@ -2157,7 +2129,7 @@ describe("Hindsight recall references", () => {
 
 		const tool = MemoryRecallTool.createIf(toolSession);
 		expect(tool).not.toBeNull();
-		const result = await tool!.execute("call-q6", { query: "Acme widget" });
+		const result = await tool!.execute("call-recall", { query: "Acme widget" });
 		await omp.exit();
 
 		expect(bank.recallRequests).toHaveLength(1);

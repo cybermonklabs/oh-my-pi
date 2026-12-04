@@ -1,10 +1,13 @@
 /**
- * The harness of the Hindsight retain rows: a fake bank that stores each retain under its
+ * The harness of the Hindsight retain tests: a fake bank that stores each retain under its
  * document id and can hold or lose a call, one omp process's Hindsight state over a session
  * manager, the test clock, the session helpers, and readers of the session's retain markers
- * and pending records. A row file calls {@link cleanUp} after each row.
+ * and pending records. A test file calls {@link cleanUp} after each test. The harness loads on
+ * a tree whose client and settings lack the append mode's options, so a test there fails on an
+ * assertion, never on a load error.
  */
 import { expect, setSystemTime, vi } from "bun:test";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { lookup as lookupSetting } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type {
@@ -75,7 +78,7 @@ export const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightC
 	...overrides,
 });
 
-/** Isolated settings configured for append mode; settings or values unknown to an older revision fall back cleanly (decision 19). */
+/** Isolated settings configured for append mode; a setting or a value the registry does not accept is left out, so the config takes its default. */
 export function appendSettings(overrides: Readonly<Record<string, unknown>> = {}): Settings {
 	const requested: Record<string, unknown> = {
 		"memory.backend": "hindsight",
@@ -96,9 +99,9 @@ export function appendSettings(overrides: Readonly<Record<string, unknown>> = {}
 		"hindsight.mentalModelAutoSeed": false,
 		...overrides,
 	};
-	// Settings.isolated validates keys and enum values via assertKnownSettingPaths/assertWritable;
-	// drop any key or value the revision under test does not register yet so loadHindsightConfig
-	// falls back to defaults (e.g. full-session) and rows fail on assertions rather than setup throws.
+	// Settings.isolated throws on a key or a value the registry does not accept: leave it out, so
+	// loadHindsightConfig falls back to its default (e.g. full-session) and a test on a tree whose
+	// registry lacks the setting fails on an assertion, not on its setup.
 	const accepted: Record<string, unknown> = {};
 	for (const [id, value] of Object.entries(requested)) {
 		const setting = lookupSetting(id);
@@ -126,9 +129,9 @@ export const APPEND_PENDING = "hindsight_append_pending";
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Matches an append-mode document id: `<header id>-a-<32 hex>`. */
 export const APPEND_DOC_ID_RE = /^(.+)-a-([0-9a-f]{32})$/;
-/** The instant each row of a block with the controlled clock starts at. */
+/** The instant each test of a block with the controlled clock starts at. */
 export const T0 = Date.UTC(2026, 10, 30, 12, 0, 0);
-/** Whether the harness moves the clock on before a call that can start a retain; off in a row that sets the clock itself. */
+/** Whether the harness moves the clock on before a call that can start a retain; off in a test that sets the clock itself. */
 let clockTicks = true;
 
 export function startClock(): void {
@@ -141,14 +144,14 @@ export function stopClock(): void {
 	setSystemTime();
 }
 
-/** The row sets the clock itself: the harness no longer moves it on, until the next {@link startClock} or {@link stopClock}. */
+/** The test sets the clock itself: the harness no longer moves it on, until the next {@link startClock} or {@link stopClock}. */
 export function stopTicking(): void {
 	clockTicks = false;
 }
 
 /**
  * One second on, before each call that can start a retain, so each send reads its own
- * millisecond: a document id built from the clock alone would otherwise repeat in a row.
+ * millisecond: a document id built from the clock alone would otherwise repeat in a test.
  */
 function tick(): void {
 	if (clockTicks) setSystemTime(new Date(Date.now() + 1000));
@@ -160,13 +163,13 @@ export interface BankEntity {
 	type: string;
 }
 
-/** Retain options extended with commit-5 fields without requiring them on the revision's `RetainOptions`. */
+/** Retain options with the append mode's fields, typed here so the harness loads on a tree whose `RetainOptions` lacks them. */
 type ExtendedRetainOptions = RetainOptions & {
 	operationId?: string;
 	entities?: BankEntity[];
 };
 
-/** Recall options extended with commit-5 `include` without requiring it on the revision's `RecallOptions`. */
+/** Recall options with `include`, typed here so the harness loads on a tree whose `RecallOptions` lacks it. */
 type ExtendedRecallOptions = RecallOptions & {
 	include?: {
 		source_facts?: { max_tokens?: number };
@@ -260,7 +263,7 @@ export type HoldMode = "store-and-hold" | "drop-and-hold";
 export type NextMode = HoldMode | "answer" | "fail-later" | "pending-retry" | `status:${number}`;
 
 /**
- * A retain call that {@link FakeBank.next} names: held until it is released (a row that models
+ * A retain call that {@link FakeBank.next} names: held until it is released (a test that models
  * a stop never releases it), or refused at once.
  */
 export interface HeldCall {
@@ -362,8 +365,8 @@ export class FakeBank extends HindsightApi {
 
 	constructor() {
 		super({ baseUrl: "http://localhost" });
-		// Attach commit-5 client methods dynamically so `FakeBank` passes `noImplicitOverride` both
-		// before and after `HindsightApi` declares `getOperation` and `getBankConfig`.
+		// Set `getOperation` and `getBankConfig` on the instance, so `FakeBank` type-checks under
+		// `noImplicitOverride` whether or not its `HindsightApi` declares them.
 		Reflect.set(this, "getOperation", (bankId: string, operationId: string) =>
 			this.#getOperation(bankId, operationId),
 		);
@@ -695,16 +698,45 @@ export class FakeBank extends HindsightApi {
 	}
 }
 
-/** The message texts a retained transcript holds (`[role: x]`, optional timestamp line, text, `[x:end]`). */
-export function messageTexts(transcript: string): string[] {
-	const texts: string[] = [];
+/** The `[role: x]` blocks of a retained transcript, in order: each one's role and text, without its timestamp line. */
+export function transcriptBlocks(transcript: string): { role: string; text: string }[] {
+	const blocks: { role: string; text: string }[] = [];
 	for (const match of transcript.matchAll(/\[role: (\w+)\]\n(?:\[timestamp: [^\]\n]*\]\n)?([\s\S]*?)\n\[\1:end\]/g)) {
-		texts.push(match[2]);
+		blocks.push({ role: match[1], text: match[2] });
 	}
-	return texts;
+	return blocks;
 }
 
-/** A transcript in the client's format, for a document a row puts in the bank by hand. */
+/** The message texts a retained transcript holds (`[role: x]`, optional timestamp line, text, `[x:end]`). */
+export function messageTexts(transcript: string): string[] {
+	return transcriptBlocks(transcript).map(block => block.text);
+}
+
+/** An assistant message of `content` from the test model, which stopped for `stopReason`. */
+export function assistantMessage(
+	content: AssistantMessage["content"],
+	stopReason: AssistantMessage["stopReason"],
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "test",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: Date.now(),
+	};
+}
+
+/** A transcript in the client's format, for a document a test puts in the bank by hand. */
 export function transcriptOf(messages: [role: string, text: string][]): string {
 	return messages.map(([role, text]) => `[role: ${role}]\n${text}\n[${role}:end]`).join("\n\n");
 }
@@ -770,23 +802,7 @@ export class Process {
 	}
 
 	reply(text: string): void {
-		this.sessionManager.appendMessage({
-			role: "assistant",
-			content: [{ type: "text", text }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "test",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		});
+		this.sessionManager.appendMessage(assistantMessage([{ type: "text", text }], "stop"));
 	}
 
 	/**
@@ -857,20 +873,20 @@ export async function settle(): Promise<void> {
 	for (let i = 0; i < 5; i++) await Bun.sleep(0);
 }
 
-/** How long a row waits for a held call: a tree without the change may never make it. */
+/** How long a test waits for a held call: a client that never makes it fails the test on an assertion. */
 export const ARRIVAL_BOUND_MS = 2_000;
 
 /**
- * Waits for `call` to arrive, bounded, so that a call that never comes fails the row on an
+ * Waits for `call` to arrive, bounded, so that a call that never comes fails the test on an
  * assertion. The bound is real time: the call comes from the state's own async work, which no
- * fake clock drives, and the row ends as soon as the call arrives.
+ * fake clock drives, and the test goes on as soon as the call arrives.
  */
 export async function arrival(call: HeldCall, what: string): Promise<void> {
 	const arrived = await Promise.race([call.received.then(() => true), Bun.sleep(ARRIVAL_BOUND_MS).then(() => false)]);
 	expect(arrived ? what : `${what} never arrived`).toBe(what);
 }
 
-/** The request `call` held; the row waited for its {@link arrival} first. */
+/** The request `call` held; the test waited for its {@link arrival} first. */
 export function heldRequest(call: HeldCall): BankRequest {
 	if (!call.request) throw new Error("the held retain never arrived");
 	return call.request;
@@ -878,7 +894,7 @@ export function heldRequest(call: HeldCall): BankRequest {
 
 const dirs: TempDir[] = [];
 
-/** After each row: restores every spy and timer and removes the row's temporary directories. */
+/** After each test: restores every spy and timer and removes the test's temporary directories. */
 export async function cleanUp(): Promise<void> {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
@@ -933,17 +949,16 @@ export function codesOf(text: string): number[] {
 }
 
 /**
- * A pending record's `data`, as the session file holds it. Its window's text is one string
- * (`transcript`), or parts that a resend joins (`transcriptParts`), so that no part reaches the
- * session file's limit on one stored string.
+ * A pending record's `data`, as the session file holds it. Its window's text is parts that a
+ * resend joins (`transcriptParts`), so that no part reaches the session file's limit on one
+ * stored string.
  */
 export interface PendingRecord {
 	version: number;
 	scopeCodes: number[];
 	firstEntryCodes: number[];
 	lastEntryCodes: number[];
-	transcript?: string;
-	transcriptParts?: string[];
+	transcriptParts: string[];
 	documentTime: number;
 	sourceTime: number;
 	sessionIdCodes: number[];
@@ -969,8 +984,8 @@ export function isPendingRecord(data: unknown): data is PendingRecord {
 		isCodes(data.firstEntryCodes) &&
 		"lastEntryCodes" in data &&
 		isCodes(data.lastEntryCodes) &&
-		(("transcript" in data && typeof data.transcript === "string") ||
-			("transcriptParts" in data && isTexts(data.transcriptParts))) &&
+		"transcriptParts" in data &&
+		isTexts(data.transcriptParts) &&
 		"documentTime" in data &&
 		typeof data.documentTime === "number" &&
 		"sourceTime" in data &&
@@ -1024,12 +1039,12 @@ export function markerScope(sessionManager: SessionManager): string {
 	throw new Error("the session holds no marker");
 }
 
-/** The scope a state of {@link Process} with `config` retains to, built as the member's `#retainScope()` builds it. */
+/** The scope a state of {@link Process} with `config` retains to, built as the state's `#retainScope()` builds it. */
 export function retainScope(config: Partial<HindsightConfig> = {}): string {
 	return JSON.stringify(["hindsight", makeConfig(config).hindsightApiUrl, "bank", []]);
 }
 
-/** The number that ends a document id (`<session>-r-<n>`, or `<session>-<n>` from a release without the change). */
+/** The number that ends a document id: `<session>-r-<n>` or `<session>-<n>`. */
 export function documentNumber(documentId: string | undefined): number | undefined {
 	const match = documentId === undefined ? null : /-(\d+)$/.exec(documentId);
 	return match ? Number(match[1]) : undefined;
@@ -1098,7 +1113,7 @@ export async function holdAndStop(
 	return { request: heldRequest(held), file };
 }
 
-/** Another session in `dir`, with one answered turn, written and closed. Its own bank keeps it out of the row's. */
+/** Another session in `dir`, with one answered turn, written and closed. Its own bank keeps it out of the test's. */
 export async function otherSession(dir: TempDir, config: Partial<HindsightConfig> = {}): Promise<string> {
 	const other = new Process(newSession(dir), new FakeBank(), config);
 	other.userTurn("other question");
@@ -1134,7 +1149,7 @@ export function requestsWhileOn(bank: FakeBank, sessionManager: SessionManager, 
 	return requests;
 }
 
-/** A session entry as a row reads it back: its id and its type. */
+/** A session entry as a test reads it back: its id and its type. */
 export interface StoredEntry {
 	readonly id: string;
 	readonly type: string;
@@ -1150,16 +1165,6 @@ export function entriesAfter(entries: readonly StoredEntry[], id: string): Store
 /** The ids of the pending records among `entries`, whatever their data's shape. */
 export function pendingEntryIds(entries: readonly StoredEntry[]): string[] {
 	return entries.filter(entry => customData(entry, RETAIN_PENDING) !== undefined).map(entry => entry.id);
-}
-
-/** The newest pending record among `entries`, with the id of its entry. */
-export function newestPending(entries: readonly StoredEntry[]): { id: string; record: PendingRecord } | undefined {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		const data = customData(entry, RETAIN_PENDING);
-		if (isPendingRecord(data)) return { id: entry.id, record: data };
-	}
-	return undefined;
 }
 
 /** The scope a marker's `data` names, read as the client reads it: its code units where it has them, else its string. */
