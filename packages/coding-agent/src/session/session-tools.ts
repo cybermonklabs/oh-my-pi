@@ -8,6 +8,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { getLeftOutTurns, messageAfterLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -1741,11 +1742,13 @@ export class SessionTools {
 	 */
 	#restoredTranscript: RestoredTranscript | undefined;
 	/**
-	 * The last primary model call, until its reply ends: its digests, the active tools when it captured them, and the
-	 * model it went to.
+	 * The last primary model call, until its reply ends: its digests, the active tools when it captured them, the
+	 * model it went to, and whether it reached provider dispatch (`onPayload`).
 	 */
-	#capturedCall: { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined } | undefined;
-	/** Digests of the call each primary reply with provider output was produced by. */
+	#capturedCall:
+		| { digests: ModelCallDigests; activeTools: AgentTool[]; model: Model | undefined; dispatched: boolean }
+		| undefined;
+	/** Digests of the call each primary reply (with output, or stopped after dispatch) was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
 	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
 	#recordedDigestScan: NewestRecordScan | undefined;
@@ -3640,7 +3643,19 @@ export class SessionTools {
 	}
 
 	#latestReply(): AgentMessage | undefined {
-		return this.#host.agent.state.messages.findLast(message => message.role === "assistant");
+		const messages = this.#host.agent.state.messages;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const message = messages[index];
+			const leftOut = getLeftOutTurns(message);
+			if (leftOut?.length && messageAfterLeftOutTurns(messages, index)?.role !== "assistant") {
+				for (let turn = leftOut.length - 1; turn >= 0; turn--) {
+					const candidate = leftOut[turn];
+					if (candidate?.role === "assistant") return candidate;
+				}
+			}
+			if (message?.role === "assistant") return message;
+		}
+		return undefined;
 	}
 
 	/**
@@ -3712,6 +3727,7 @@ export class SessionTools {
 			digests: { prompt: promptDigest, tools: toolsDigest },
 			activeTools: this.#host.agent.state.tools,
 			model: this.#host.model(),
+			dispatched: false,
 		};
 		if (this.#heldSettingsRebuild) return;
 		if (this.#host.model()?.thinking?.prefixBinding !== true) {
@@ -3723,6 +3739,11 @@ export class SessionTools {
 		const tools = new Map([...(continued?.tools ?? [])].filter(([name]) => stillDeclared.has(name)));
 		for (const tool of this.#host.agent.state.tools) tools.set(tool.name, toolDeclarationFields(tool));
 		this.#sentDeclarations = { promptDigest, toolsDigest, tools };
+	}
+
+	/** Marks the captured primary model call as dispatched to the provider (`onPayload`). */
+	markPrimaryCallDispatched(): void {
+		if (this.#capturedCall) this.#capturedCall.dispatched = true;
 	}
 
 	/**
@@ -3762,15 +3783,18 @@ export class SessionTools {
 
 	/**
 	 * Called synchronously when a primary reply ends. A reply carrying provider
-	 * output was produced by the last captured call; one without (a call
-	 * stopped before it was sent, an abort before the first event) binds nothing,
-	 * so the replies before it keep their prompt and tools.
+	 * output, or stopped after the request reached the provider (`dispatched`,
+	 * not a provider error such as 429 which caches nothing), binds the last
+	 * captured call so its prompt blocks and digests are recorded with it. A
+	 * call stopped before dispatch (a before-model-call gate, a failed
+	 * credential lookup) binds nothing, so earlier replies keep their prompt.
 	 */
 	bindReplyToCapturedPrompt(reply: AgentMessage): void {
 		const call = this.#capturedCall;
 		this.#capturedCall = undefined;
 		if (call === undefined || reply.role !== "assistant") return;
-		if (reply.content.some(block => block.type !== "text" || block.text.length > 0)) {
+		const hasOutput = reply.content.some(block => block.type !== "text" || block.text.length > 0);
+		if (hasOutput || (call.dispatched && reply.stopReason !== "error")) {
 			this.#replyCalls.set(reply, call.digests);
 		}
 	}
@@ -3781,7 +3805,7 @@ export class SessionTools {
 	 * they differ from the branch's, ahead of the reply so every path to the
 	 * reply carries them, with the definitions of the tools it declared where
 	 * the branch stores none or other ones ({@link #storeSentToolDefinitions}).
-	 * A reply without provider output binds no call, so it records no digest,
+	 * An unbound reply (e.g. an empty error turn) records no prompt digest,
 	 * but the definitions its request declared are stored all the same: the
 	 * agent keeps them as sent, and the live context keeps the reply's
 	 * declaration until a retry drops it.

@@ -5398,8 +5398,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// a session recreate. The single shared host keeps its evidence across
 		// toggles; per-turn coordinator close never touches it.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
-		/** The main request in flight: the provider it went to, and the model it went out as (the prompt cache's key). */
-		let mainRequest: { provider: string; cacheModelKey: string } | undefined;
+		/** The main request in flight: the provider it went to, the model it went out as, and whether it reached dispatch. */
+		let mainRequest: { provider: string; cacheModelKey: string; dispatched: boolean } | undefined;
 		// The image policy of the main loop's latest conversion, and of the request in flight: the
 		// setting can change before that request's reply is saved, so the reply carries its own.
 		let convertedImagePlaceholder: string | null = null;
@@ -5478,10 +5478,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
-				mainRequest = {
+				const request = {
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
+					dispatched: false,
 				};
+				mainRequest = request;
 				mainRequestImagePlaceholder = convertedImagePlaceholder;
 				const openAIResponsesPrefix = session.openAIResponsesPrefix(streamModel, context);
 				const stream = primaryStreamFn(streamModel, context, {
@@ -5489,6 +5491,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					openAIResponsesPrefix,
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 					onPayload: (payload, payloadModel, signal) => {
+						request.dispatched = true;
 						session.markPromptCacheDispatched(context);
 						session.recordDispatchedSystemPrompt(streamModel, context);
 						return onPayload?.(payload, payloadModel, signal);
@@ -5571,7 +5574,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				};
 				issued[kUsageLimitRequestProvider] = mainRequest.provider;
 				issued[kRequestImagePlaceholder] = mainRequestImagePlaceholder;
-				event.message.promptCacheModelKey = mainRequest.cacheModelKey;
+				if (
+					mainRequest.dispatched ||
+					event.message.content.some(block => block.type !== "text" || block.text.length > 0)
+				) {
+					event.message.promptCacheModelKey = mainRequest.cacheModelKey;
+				}
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequest = undefined;
 			}
