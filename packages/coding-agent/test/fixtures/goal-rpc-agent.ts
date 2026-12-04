@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
 import { getMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-types";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -35,6 +36,8 @@ import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 // While the open session file is named `goaltest-prompt-fails*.jsonl`, the system prompt rebuild throws.
 // /goaltest-hook-turn: the next session_switch hook starts a turn with a triggerTurn message; that turn's model call
 // stalls until /goaltest-release-hook.
+// /goaltest-hold-job: a background job of the session runs until /goaltest-release-job, so a run whose model loop ends
+// meanwhile stays open, paused on that job, without streaming.
 const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
@@ -54,6 +57,7 @@ const slowTurnStalled = Promise.withResolvers<void>();
 let hookTurnArmed = false;
 let hookStallPending = false;
 const hookRelease = Promise.withResolvers<void>();
+const heldJob = Promise.withResolvers<string>();
 // GOAL_RPC_PERSIST=1: a file-backed session, so /goaltest-reload really reopens it.
 const sessionManager = Bun.env.GOAL_RPC_PERSIST === "1" ? SessionManager.create(cwd) : SessionManager.inMemory(cwd);
 const { session } = await createAgentSession({
@@ -84,7 +88,8 @@ const { session } = await createAgentSession({
 	// Extension commands that change the session (/goaltest-new-session), navigate within it (/goaltest-navigate-here),
 	// end the "slow" script's stalled turn (/goaltest-release) or wait for it (/goaltest-await-stall), enter vibe mode,
 	// in which a new session is refused before anything is torn down (/goaltest-vibe), start a turn nobody prompted
-	// (/goaltest-wake), or have the next session_switch hook start one (/goaltest-hook-turn, /goaltest-release-hook).
+	// (/goaltest-wake), have the next session_switch hook start one (/goaltest-hook-turn, /goaltest-release-hook), or
+	// hold a run open on a background job (/goaltest-hold-job, /goaltest-release-job).
 	extensions: [
 		pi => {
 			pi.registerCommand("goaltest-vibe", {
@@ -149,6 +154,20 @@ const { session } = await createAgentSession({
 				description: "let the hook-started turn's stalled model call finish",
 				handler: async () => {
 					hookRelease.resolve();
+				},
+			});
+			pi.registerCommand("goaltest-hold-job", {
+				description: "start a background job of the session that runs until /goaltest-release-job",
+				handler: async () => {
+					const jobs = session.asyncJobManager;
+					if (!jobs) throw new Error("goaltest: the session has no background job manager");
+					jobs.register("bash", "goaltest held job", () => heldJob.promise, { ownerId: MAIN_AGENT_ID });
+				},
+			});
+			pi.registerCommand("goaltest-release-job", {
+				description: "let the held background job finish",
+				handler: async () => {
+					heldJob.resolve("goaltest held job done");
 				},
 			});
 			pi.on("session_switch", async () => {

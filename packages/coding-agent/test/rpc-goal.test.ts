@@ -249,7 +249,7 @@ describe("RPC goal command", () => {
 		expect(state).toMatchObject({ isStreaming: false, isSettled: true });
 	}, 30_000);
 
-	test.each([
+	const refusals = [
 		{
 			label: "an RPC new_session",
 			refuse: async (rpc: RpcClient) => {
@@ -269,7 +269,9 @@ describe("RPC goal command", () => {
 				expect(await refusal.text()).toContain("vibe mode is active");
 			},
 		},
-	])(
+	];
+
+	test.each(refusals)(
 		"$label refused mid-continuation keeps the running turn counted as a continuation",
 		async ({ refuse }) => {
 			const rpc = await start({ continuation: true, script: "slow-idle" });
@@ -283,6 +285,28 @@ describe("RPC goal command", () => {
 			expect((await rpc.getState()).sessionId).toBe(sessionBefore);
 			await untilSettled(rpc, "Released continuation turn", () => rpc.promptAndWait("/goaltest-release"));
 			// That turn made no progress, so the loop stops after it, as it does without the failed change.
+			expect(await continuationCount(rpc)).toBe(1);
+		},
+		30_000,
+	);
+
+	test.each(refusals)(
+		"$label refused while the continuation run waits on a background job keeps that turn counted",
+		async ({ refuse }) => {
+			const rpc = await start({ continuation: true, script: "idle" });
+			await rpc.promptAndWait("/goaltest-hold-job");
+			// The continuation turn's model loop ends, but the job keeps its run open: the wire reports the pause as
+			// an agent_end that awaits async work, and nothing streams.
+			using paused = nextEvent(rpc, event => "awaitingAsyncWork" in event && event.awaitingAsyncWork === true);
+			await rpc.goal("create", { objective: "long task" });
+			await withTimeout(paused.promise, 10_000, "Continuation run never paused on the job");
+			const stateBefore = await rpc.getState();
+			expect(stateBefore.isStreaming).toBe(false);
+			await rpc.promptAndWait("/goaltest-vibe");
+			await refuse(rpc);
+			expect((await rpc.getState()).sessionId).toBe(stateBefore.sessionId);
+			// The job ends, and the run with it. Its turn made no progress, so the loop stops after it.
+			await untilSettled(rpc, "Job-held continuation run", () => rpc.promptAndWait("/goaltest-release-job"));
 			expect(await continuationCount(rpc)).toBe(1);
 		},
 		30_000,
