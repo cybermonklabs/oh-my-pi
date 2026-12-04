@@ -4293,11 +4293,11 @@ export class SessionTools {
 
 	/**
 	 * Previews, for a prompt's pre-prompt context maintenance, the hidden `xd://` mount notice its request needs: the
-	 * only hidden notice that can carry substantial inline docs (up to XDEV_DOCS_TOTAL_BUDGET). Ends a deferral an
-	 * earlier prompt made ({@link takeXdevMountNotice}).
+	 * only hidden notice that can carry substantial inline docs (up to XDEV_DOCS_TOTAL_BUDGET). A prompt whose
+	 * policy is staged leaves any earlier deferral in place until it claims.
 	 */
-	peekXdevMountNotice(): XdevMountNoticePreview {
-		this.#xdevMountNoticeDeferred = false;
+	peekXdevMountNotice(resetDeferral = true): XdevMountNoticePreview {
+		if (resetDeferral) this.#xdevMountNoticeDeferred = false;
 		const history = this.#host.agent.state.messages;
 		const notice = this.#xdevMountNotice(history, this.#host.agent.state.systemPrompt);
 		return { notice, contentKey: this.#xdevNoticeContentKey(notice), history };
@@ -4310,11 +4310,16 @@ export class SessionTools {
 	 * from that context. Any other change to its rendered content was not estimated: a mount or unmount during the
 	 * await, a same-named MCP tool reconnecting with other docs (mount membership and the applied-tool signature stay
 	 * the same), or a rebuilt base catalog. Then no request carries a mount notice until the next prompt budgets it.
+	 * With no preview, the claim has just published a staged policy: use its live prompt and history and end any
+	 * earlier deferral.
 	 */
-	takeXdevMountNotice(preview: XdevMountNoticePreview): CustomMessage<XdevMountNoticeDetails> | undefined {
+	takeXdevMountNotice(preview?: XdevMountNoticePreview): CustomMessage<XdevMountNoticeDetails> | undefined {
+		if (!preview) this.#xdevMountNoticeDeferred = false;
 		const history = this.#host.agent.state.messages;
 		const notice = this.#xdevMountNotice(history, this.#host.agent.state.systemPrompt);
-		if (history !== preview.history || this.#xdevNoticeContentKey(notice) === preview.contentKey) return notice;
+		if (!preview || history !== preview.history || this.#xdevNoticeContentKey(notice) === preview.contentKey) {
+			return notice;
+		}
 		this.#xdevMountNoticeDeferred = true;
 		return undefined;
 	}
