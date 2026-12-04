@@ -158,7 +158,20 @@ export class RpcPromptResults {
 		// Older sessions omit `yielded`; only their terminal ends were yields.
 		if (!(event.yielded ?? event.isTerminal !== false)) return;
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
-		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
+		// A run its route hook ended before any request carries the stop: a cooling route is a retryable outcome
+		// with its route and deadline, not a completed run.
+		const outcome = event.stop
+			? {
+					status: "error" as const,
+					error: {
+						message: event.stop.reason,
+						retryable: event.stop.retryable,
+						code: event.stop.code,
+						route: event.stop.route,
+						...(event.stop.retryAtMs !== undefined ? { retryAtMs: event.stop.retryAtMs } : {}),
+					},
+				}
+			: (this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages));
 		// A still-queued steer/follow-up has not been read by the agent yet.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
