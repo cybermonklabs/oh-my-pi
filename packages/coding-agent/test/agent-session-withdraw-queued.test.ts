@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, type Mock, setSystemTime, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import {
 	Agent,
@@ -1424,7 +1424,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 		},
 	);
 
-	it("H1: no input admitted to the queue, withdrawn or deliberate, ends the cyber_policy hold or sends the advisor's batch it holds", async () => {
+	it("H1: no input admitted to the queue, withdrawn or deliberate, ends the cyber_policy hold; the advisor's held batch, review text intact, is its first request once the hold ends", async () => {
 		const live = Promise.withResolvers<void>();
 		const finish = Promise.withResolvers<void>();
 		const normalizing = Promise.withResolvers<void>();
@@ -1461,6 +1461,7 @@ describe("AgentSession tagged queue withdrawal", () => {
 
 		const running = session.agent.prompt("continue on the current route while review is held");
 		let sending: Promise<SendUserInputResult> | undefined;
+		let clock: Mock<() => number> | undefined;
 		const normalizeImages = imageLoading.normalizeModelContextImages;
 		const imageBoundary = spyOn(imageLoading, "normalizeModelContextImages");
 		try {
@@ -1501,11 +1502,31 @@ describe("AgentSession tagged queue withdrawal", () => {
 			expect(persistedTranscript(manager).map(item => item.tag)).toContain(OTHER_TAG);
 			expect(persistedTranscript(manager).map(item => item.tag)).not.toContain(TAG);
 			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(TARGET);
+
+			// The hold ends at its deadline, and only there. The advisor's held batch survived the withdrawal and the
+			// deliberate input: the first advisor request after the hold carries the review the hold stopped, and
+			// nothing of the withdrawn input.
+			const endsAt = session.cyberPolicyClosure.endsAt;
+			expect(endsAt).toBeDefined();
+			const base = performance.now();
+			setSystemTime(new Date(endsAt! + 1));
+			clock = spyOn(Date, "now").mockImplementation(() => endsAt! + 1 + Math.floor(performance.now() - base));
+			expect(session.cyberPolicyClosure.active).toBe(false);
+			await session.prompt("the first turn after the hold ends");
+			await session.waitForIdle();
+			await withTimeout(advisorStarted.promise, 2_000, "the advisor's held batch did not go out after the hold");
+			const firstReview = JSON.stringify(advisor.calls[0]?.context.messages);
+			expect(firstReview).toContain(firstInput);
+			expect(firstReview).toContain("first reply held for review");
+			expect(firstReview).not.toContain(TARGET);
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(TARGET);
 		} finally {
 			normalized.resolve();
 			finish.resolve();
 			await Promise.allSettled([running, sending]);
 			imageBoundary.mockRestore();
+			clock?.mockRestore();
+			setSystemTime();
 		}
 	});
 
