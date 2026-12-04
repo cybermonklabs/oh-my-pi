@@ -1396,9 +1396,11 @@ export function withoutLeftOutTurns<T extends AgentMessage>(message: T): T {
 /**
  * The first real continuation boundary after `messages[index]`; undefined when none follows.
  * Skips per-call context messages, rows excluded from model context (`excludeFromContext`), eval runtime snapshots,
- * and empty/malformed custom or hook rows that never reach the model. The live context still held the turns left out
- * after `messages[index]` ({@link getLeftOutTurns}) when it sent that boundary, unless it is an assistant turn: a
- * retry drops a failed turn before asking again, and the retry's answer comes next.
+ * empty/malformed custom or hook rows that never reach the model, and non-user `custom` messages that carry no
+ * durable `startedTurn: true` evidence (a `triggerTurn: false` note, and a legacy custom row an older build wrote,
+ * where it is ambiguous whether the row started a turn). The live context still held the turns left out after
+ * `messages[index]` ({@link getLeftOutTurns}) when it sent that boundary, unless it is an assistant turn: a retry
+ * drops a failed turn before asking again, and the retry's answer comes next.
  */
 export function messageAfterLeftOutTurns(messages: readonly AgentMessage[], index: number): AgentMessage | undefined {
 	for (let next = index + 1; next < messages.length; next++) {
@@ -1407,6 +1409,7 @@ export function messageAfterLeftOutTurns(messages: readonly AgentMessage[], inde
 			isPerCallContextMessage(message) ||
 			isExcludedFromContext(message) ||
 			((message.role === "custom" || message.role === "hookMessage") && !isCustomMessageContent(message.content)) ||
+			(message.role === "custom" && !isUserAuthoredMessage(message) && message.startedTurn !== true) ||
 			isEvalStateContext(message)
 		) {
 			continue;

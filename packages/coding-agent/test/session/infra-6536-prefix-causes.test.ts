@@ -2713,6 +2713,7 @@ async function withMaintenanceSession(
 		nativeCompaction?: boolean;
 		toolNames?: string[];
 		extensions?: readonly ExtensionFactory[];
+		beforeReopen?: (sessionFile: string) => Promise<void>;
 		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
 	},
 ): Promise<void> {
@@ -2788,6 +2789,7 @@ async function withMaintenanceSession(
 		if (options?.resume) {
 			const sessionFile = manager.getSessionFile();
 			if (!sessionFile) throw new Error("Expected a persisted session to resume");
+			await options.beforeReopen?.(sessionFile);
 			const { session: resumed } = await openSession(await SessionManager.open(sessionFile));
 			try {
 				await options.resume(resumed, requests);
@@ -3912,6 +3914,120 @@ it("N8: /context renders a restored partial-error reply with its own timestamp a
 				expect(restoredEntry?.timestamp).toBe(failedTimestamp);
 				expect(restoredEntry?.timestamp).not.toBe(userTimestamp);
 				expect(restoredEntry?.info).toBeUndefined();
+			},
+		},
+	);
+}, 60_000);
+
+it("N8: reopened bare Resume keeps the first empty failure and replaces the one after a turn-starting custom message", async () => {
+	const TRIGGER = "Custom message starting a turn at medium effort.";
+	const NOTE = "Trailing note without a turn.";
+	const captureResume = async (reopen: boolean) => {
+		let resumed: MessagesRequest | undefined;
+		let cwd = "";
+		const resume = async (session: AgentSession, requests: MessagesRequest[]) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.resume();
+			await session.waitForIdle();
+			expect(requests).toHaveLength(4);
+			resumed = requests[3];
+		};
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 2 || turn === 3 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Seed answer at high effort");
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.prompt("Prompt refused at low effort");
+				session.setThinkingLevel(ThinkingLevel.Medium);
+				await session.sendCustomMessage(
+					{ customType: "trigger-note", content: TRIGGER, display: false, attribution: "agent" },
+					{ triggerTurn: true },
+				);
+				await session.waitForIdle();
+				await session.sendCustomMessage(
+					{ customType: "non-turn-note", content: NOTE, display: false, attribution: "agent" },
+					{ triggerTurn: false },
+				);
+				expect(requests).toHaveLength(3);
+				if (!reopen) await resume(session, requests);
+			},
+			reopen ? { resume } : undefined,
+		);
+		if (!resumed) throw new Error("Expected a bare Resume request");
+		return { request: resumed, cwd };
+	};
+
+	const live = await captureResume(false);
+	const reopened = await captureResume(true);
+	const normalize = ({ request, cwd }: typeof live) => withoutCacheControl(request.messages).replaceAll(cwd, "<cwd>");
+	expect(normalize(reopened)).toBe(normalize(live));
+	expect(textOf(reopened.request.messages)).toContain(TRIGGER);
+	expect(textOf(reopened.request.messages)).toContain(NOTE);
+	const controls = JSON.stringify(reopened.request.messages.filter(message => message.role === "system"));
+	expect(controls).toContain('"effort":"low"');
+	expect(controls).not.toContain('"effort":"medium"');
+}, 60_000);
+
+it("N8: reopening a legacy file does not revive the partial reply that Retry replaced past a non-turn note", async () => {
+	const NOTE = "Legacy model-facing note appended without starting a turn.";
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			await session.prompt("Prompt whose answer fails");
+			await session.sendCustomMessage(
+				{ customType: "non-turn-note", content: NOTE, display: false, attribution: "agent" },
+				{ triggerTurn: false },
+			);
+			expect(await session.retry()).toBe(true);
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(textOf(requests[1]?.messages)).toContain(NOTE);
+			expect(textOf(requests[1]?.messages)).not.toContain(PARTIAL_ANSWER);
+		},
+		{
+			beforeReopen: async file => {
+				// Older files have neither the replacement record nor a turn-start marker.
+				const entries = (await Bun.file(file).text())
+					.trimEnd()
+					.split("\n")
+					.map(line => JSON.parse(line) as Record<string, unknown>);
+				const removed = new Map<string, unknown>();
+				const kept = entries.filter(entry => {
+					if (typeof entry.parentId === "string" && removed.has(entry.parentId)) {
+						entry.parentId = removed.get(entry.parentId);
+					}
+					if (
+						entry.type === "custom" &&
+						entry.customType === "retry-replaced-turn" &&
+						typeof entry.id === "string"
+					) {
+						removed.set(entry.id, entry.parentId);
+						return false;
+					}
+					if (entry.type === "custom_message") delete entry.startedTurn;
+					return true;
+				});
+				await Bun.write(file, `${kept.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+			},
+			resume: async (session, requests) => {
+				const branch = session.sessionManager.getBranch();
+				expect(branch.some(entry => entry.type === "custom" && entry.customType === "retry-replaced-turn")).toBe(
+					false,
+				);
+				expect(
+					branch.some(entry => entry.type === "message" && textOf(entry.message).includes(PARTIAL_ANSWER)),
+				).toBe(true);
+				await session.prompt("Continue after reopening the legacy file");
+				expect(requests).toHaveLength(3);
+				expectContinues(requests[1], requests[2]);
+				expect(textOf(requests[2]?.messages)).toContain(NOTE);
+				expect(textOf(requests[2]?.messages)).not.toContain(PARTIAL_ANSWER);
 			},
 		},
 	);
