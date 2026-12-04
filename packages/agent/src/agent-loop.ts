@@ -1362,11 +1362,35 @@ async function runLoopBody(
 				route = await config.chooseRoute(signal);
 			}
 			if ("blocked" in route) {
-				// The gate stop's ending before a turn opens: the input is recorded, nothing is sent.
-				logger.debug("Agent loop stopped before the model call", { reason: route.reason });
-				emitInputMessages(stream, messagesToEmit);
+				// The gate stop's ending before a turn opens: the input is recorded, nothing is sent. The run's end
+				// carries the stop, so the caller that started the run reads its code (a retryable cooldown, with
+				// its route and deadline). Input queued for the run while its hook chose (a steer, a follow-up, the
+				// batch a continuation opened on) is recorded with it: no queued input waits for a run the same stop
+				// would end, and each sender reads the stop at the run's end. A tail of unpaired tool calls keeps it
+				// queued, as a run that sends keeps it until the tail's results: input between the calls and their
+				// results would break their pairing.
+				logger.debug("Agent loop stopped before the model call", { reason: route.blocked.reason });
+				const queued: AgentMessage[] = [];
+				try {
+					for (const queue of resumeTail ? [] : (["getSteeringMessages", "getFollowUpMessages"] as const)) {
+						for (;;) {
+							const batch = signal?.aborted ? [] : ((await config[queue]?.(signal)) ?? []);
+							// A batch already taken: a host whose poll does not dequeue what it returns.
+							if (batch.length === 0 || batch.every(message => queued.includes(message))) break;
+							queued.push(...dequeued(batch));
+						}
+					}
+				} catch (error) {
+					if (!signal?.aborted) {
+						emitInputMessages(stream, messagesToEmit);
+						throw error;
+					}
+				}
+				newMessages.push(...queued);
+				emitInputMessages(stream, recordedInput([...messagesToEmit, ...queued]));
 				preserveSoftRequirementState = !signal?.aborted;
-				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
+				stream.push({ ...buildAgentEndEvent(newMessages, telemetry, stepCounter.count), stop: route.blocked });
+				stream.end(newMessages);
 				return;
 			}
 			if ("history" in route && route.history) {
@@ -1439,8 +1463,9 @@ async function runLoopBody(
 			});
 			turnOpen = false;
 			// A tool hook may mark its completed result as terminal (e.g. subagent
-			// yield) — same stop-before-next-model-call rule as the main loop.
-			if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON) {
+			// yield) — same stop-before-next-model-call rule as the main loop — and the
+			// host may end the run at this turn (`endsRunAfterTurn`).
+			if (signal?.reason === TERMINAL_TOOL_RESULT_ABORT_REASON || config.endsRunAfterTurn?.()) {
 				endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 				return;
 			}
@@ -1936,7 +1961,7 @@ async function runLoopBody(
 				});
 				turnOpen = false;
 
-				if (isDeadlineExceeded(config.deadline)) {
+				if (isDeadlineExceeded(config.deadline) || config.endsRunAfterTurn?.()) {
 					endAgentStream(stream, newMessages, telemetry, stepCounter.count);
 					return;
 				}
