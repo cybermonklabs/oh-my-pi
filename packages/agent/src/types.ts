@@ -517,6 +517,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * and follow-ups queued for it are taken and recorded as its input too, after those results, and its `agent_end`
 	 * carries the stop ({@link AgentRouteStop}); `history` replaces
 	 * the run's starting history, so the context becomes `history` followed by the run's new messages.
+	 */
 	chooseRoute?: (signal: AbortSignal | undefined) => Promise<AgentRunRoute>;
 
 	/**
