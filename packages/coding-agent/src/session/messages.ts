@@ -1178,6 +1178,11 @@ export function invalidateConvertToLlmArrayCache(messages: AgentMessage[]): void
 	convertArrayCache.delete(messages);
 }
 
+/** Replace a live message array in place and drop any cached conversion of it. */
+export function replaceLiveMessages(live: AgentMessage[], replacement: readonly AgentMessage[]): void {
+	live.splice(0, live.length, ...replacement);
+	invalidateConvertToLlmArrayCache(live);
+}
 registerMessageCacheInvalidator(message => {
 	forgetConvertMemo(message);
 	convertGeneration++;

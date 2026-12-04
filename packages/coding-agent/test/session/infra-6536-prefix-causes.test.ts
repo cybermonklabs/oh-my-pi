@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { type AgentToolCall, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
-import type { Message, Model, ToolCall } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model, ModelUsageHealth, ToolCall } from "@oh-my-pi/pi-ai";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
@@ -25,6 +25,7 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -41,6 +42,7 @@ import {
 	continuesCachedPrompt,
 	copiesIn,
 	firstPromptDifference,
+	GATEWAY,
 	gatewayModelsYml,
 	gatewaySessionOptions,
 	heldOpen,
@@ -88,6 +90,7 @@ async function sendCard(session: AgentSession, text: string): Promise<void> {
 interface ProcessOptions {
 	reply?: (turn: number) => Response;
 	settings?: Record<string, unknown>;
+	provider?: string;
 	model?: string;
 	compat?: Partial<Model<"anthropic-messages">["compat"]>;
 	contextFilesFromDisk?: boolean;
@@ -97,6 +100,8 @@ interface ProcessOptions {
 	toolNames?: string[];
 	extensions?: ExtensionFactory[];
 	replaceExtensions?: boolean;
+	setupAuth?: (authStorage: AuthStorage) => void;
+	bindExtensions?: boolean;
 }
 
 describe("an extension's before_agent_start system prompt at every kind of run start", () => {
@@ -117,7 +122,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	async function runProcess(
 		dir: TempDir,
 		sessionFile: string | undefined,
-		steps: (session: AgentSession, nextRequest: () => Promise<void>) => Promise<void>,
+		steps: (session: AgentSession, nextRequest: () => Promise<void>, requests: MessagesRequest[]) => Promise<void>,
 		options: ProcessOptions = {},
 	): Promise<{ requests: MessagesRequest[]; sessionFile: string }> {
 		const waiting: (() => void)[] = [];
@@ -132,10 +137,12 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			return arrived.promise;
 		};
 		const authStorage = createInMemoryAuthStorage();
+		options.setupAuth?.(authStorage);
 		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const providerId = options.provider ?? "anthropic";
 		const modelId = options.model ?? "claude-opus-5-5";
-		const model = modelRegistry.find("anthropic", modelId);
-		if (!model) throw new Error(`Expected the gateway's ${modelId}`);
+		const model = modelRegistry.find(providerId, modelId);
+		if (!model) throw new Error(`Expected the gateway's ${providerId}/${modelId}`);
 		if (options.compat) {
 			if (!isAnthropicMessagesModel(model)) throw new Error(`Expected the gateway's Anthropic ${modelId}`);
 			model.compat = { ...model.compat, ...options.compat };
@@ -162,7 +169,10 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				: [appendsGuide, ...(options.extensions ?? [])],
 		});
 		try {
-			await steps(session, nextRequest);
+			if (options.bindExtensions) {
+				await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {} });
+			}
+			await steps(session, nextRequest, requests);
 			const file = sessionManager.getSessionFile();
 			if (!file) throw new Error("Expected a persisted session");
 			return { requests, sessionFile: file };
@@ -485,6 +495,255 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 
 		const lastRequest = requests.at(-1);
 		expect(copiesIn(lastRequest?.system, `${GUIDE} #${wakeCalls}`)).toBe(1);
+	}, 60_000);
+
+	it("O1: a claimed follow-up withdrawn during preparation starts no run and leaves no stale preparation for an agent-only batch", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-withdrawn-followup-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let hookCalls = 0;
+		let wakeCalls = 0;
+		const freshOnEachHook: ExtensionFactory = pi => {
+			pi.on("before_agent_start", event => {
+				hookCalls++;
+				if (event.reason === "wake") wakeCalls++;
+				return { systemPrompt: [...event.systemPrompt, `${GUIDE} #${hookCalls}`] };
+			});
+		};
+		let agentStartsAfterPrompt = 0;
+		let withdrew = false;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async (session, nextRequest, sentRequests) => {
+				await session.prompt("task");
+				expect(sentRequests).toHaveLength(1);
+				// High thinking lets a `chillax` follow-up emit `thinking_level_changed` synchronously inside
+				// `preparation.commit()`, withdrawing the claimed follow-up before `Agent.#continue` enters `#runLoop`.
+				session.setThinkingLevel(ThinkingLevel.High);
+				session.subscribe(event => {
+					if (event.type === "agent_start") agentStartsAfterPrompt++;
+					if (!withdrew && event.type === "thinking_level_changed") {
+						withdrew = true;
+						session.clearQueue();
+					}
+				});
+				await session.followUp("chillax withdrawn follow-up");
+				await session.waitForIdle();
+				expect(withdrew).toBe(true);
+				expect(agentStartsAfterPrompt).toBe(0);
+				expect(sentRequests).toHaveLength(1);
+				expect(wakeCalls).toBe(0);
+
+				// The withdrawn attempt committed `#preparedRun` without `agent_start`; cleanup must have dropped it
+				// so the next agent-only batch gets a fresh wake preparation.
+				const batchSent = nextRequest();
+				await session.followUp("agent-only follow-up", undefined, { synthetic: true });
+				await batchSent;
+				await session.waitForIdle();
+				expect(wakeCalls).toBe(1);
+				expect(agentStartsAfterPrompt).toBe(1);
+			},
+			{
+				extensions: [freshOnEachHook],
+				replaceExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(requests).toHaveLength(2);
+		expect(copiesIn(requests[1]?.system, `${GUIDE} #${hookCalls}`)).toBe(1);
+	}, 60_000);
+
+	it("O1: a wake that switches to a model in reserve is checked and blocked under fail-closed usage policy", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-wake-fail-closed-");
+		await Bun.write(
+			dir.join("models.yml"),
+			`providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`,
+		);
+		const healthChecks: string[] = [];
+		const switchToReserveOnWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "wake") {
+					const reserveModel = ctx.modelRegistry.find("anthropic", "claude-sonnet-4-6");
+					if (!reserveModel) throw new Error("Expected claude-sonnet-4-6");
+					await pi.setModel(reserveModel);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalModelId: string | undefined;
+		let finalSystemPrompt: string[] = [];
+		let finalError: string | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await session.refreshBaseSystemPrompt();
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalSystemPrompt = [...session.systemPrompt];
+				finalError = session.agent.state.error;
+			},
+			{
+				extensions: [switchToReserveOnWake],
+				replaceExtensions: true,
+				bindExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
+						const inReserve = modelId === "claude-sonnet-4-6";
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.model).toBe("claude-opus-5-5");
+		expect(copiesIn(requests[0]?.system, GUIDE)).toBe(1);
+		expect(healthChecks).toContain("claude-sonnet-4-6");
+		expect(finalModelId).toBe("claude-sonnet-4-6");
+		expect(finalSystemPrompt).toContain(GUIDE);
+		expect(finalError).toContain("reserve policy is fail-closed");
+	}, 60_000);
+
+	it("O1: a wake that switches to a model that cannot read the last native compaction sends the rebuilt history", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-wake-compaction-");
+		await Bun.write(
+			dir.join("models.yml"),
+			`providers:
+  openai:
+    baseUrl: ${GATEWAY}
+    api: openai-responses
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: gpt-5.4, name: GPT-5.4, reasoning: true, input: [text], contextWindow: 400000, maxTokens: 128000, cost: {input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0}}
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+`,
+		);
+		const FACT = "COMPACTED-FACT: build target is arm64.";
+		const PLACEHOLDER = "Remote compaction preserved provider-native history for this session.";
+		const NATIVE_STATE = "opaque-native-state";
+		const gptAssistant = (
+			content: AssistantMessage["content"],
+			extra: Partial<AssistantMessage> = {},
+		): AssistantMessage => ({
+			role: "assistant",
+			content,
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-5.4",
+			usage: {
+				input: 100,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 110,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+			...extra,
+		});
+		const seedManager = SessionManager.create(dir.path(), dir.join("sessions"));
+		seedManager.appendMessage({ role: "user", content: FACT, timestamp: Date.now() });
+		const compactedId = seedManager.appendMessage(gptAssistant([{ type: "text", text: "Noted arm64." }]));
+		const compactionItem = { type: "compaction", encrypted_content: NATIVE_STATE };
+		seedManager.appendCompaction(PLACEHOLDER, "Remote compaction", compactedId, 800, {
+			method: "remote",
+			preserveData: {
+				openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+			},
+		});
+		seedManager.appendMessage({ role: "user", content: "After compaction.", timestamp: Date.now() });
+		seedManager.appendMessage(gptAssistant([{ type: "text", text: "Post-compaction reply." }]));
+		seedManager.appendMessage({ role: "user", content: "Retry this on Claude.", timestamp: Date.now() });
+		seedManager.appendMessage(
+			gptAssistant([], { stopReason: "error", errorStatus: 429, errorMessage: "Rate limited" }),
+		);
+		await seedManager.flush();
+		const sessionFile = seedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected a persisted seed session");
+
+		const switchToClaudeOnWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "wake") {
+					const claude = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
+					if (!claude) throw new Error("Expected claude-opus-5-5");
+					await pi.setModel(claude);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		const { requests } = await runProcess(
+			dir,
+			sessionFile,
+			async session => {
+				// Precondition: while on gpt-5.4, active history starts at the OpenAI remote compaction boundary.
+				const beforeWake = JSON.stringify(session.agent.state.messages);
+				expect(beforeWake).toContain(PLACEHOLDER);
+				expect(beforeWake).not.toContain(FACT);
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+			},
+			{
+				provider: "openai",
+				model: "gpt-5.4",
+				extensions: [switchToClaudeOnWake],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: { "compaction.enabled": false, "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(requests).toHaveLength(1);
+		const sent = requests[0];
+		expect(sent?.model).toBe("claude-opus-5-5");
+		expect(copiesIn(sent?.system, GUIDE)).toBe(1);
+		const history = JSON.stringify(sent?.messages);
+		expect(history).toContain(FACT);
+		expect(history).toContain("Post-compaction reply.");
+		expect(history).toContain("Retry this on Claude.");
+		expect(history).not.toContain(PLACEHOLDER);
+		expect(history).not.toContain(NATIVE_STATE);
 	}, 60_000);
 
 	// The agent edits a context file in the middle of a session, then a forced rebuild (here a skills refresh) reads it
