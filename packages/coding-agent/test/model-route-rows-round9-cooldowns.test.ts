@@ -84,18 +84,22 @@ describe("c-member-tests rows: review round 9 of the member (53d7e365), cooldown
 		const ySent = Promise.withResolvers<void>();
 		const yReplies = Promise.withResolvers<void>();
 		rows.onCleanup(() => yReplies.resolve());
-		const y = thread.session({
-			model: rows.sol,
-			chains: SOL_TO_OPUS,
-			maxRetries: 0,
-			sessionManager: SessionManager.create(dir.path(), dir.path()),
-			answer: (model, attempt) => {
+		const settings = { "retry.maxRetries": 0, "retry.modelFallback": true, "retry.fallbackChains": SOL_TO_OPUS };
+		// Y as startup builds a subagent's session in the worker: on the worker's mirror and its copy of Sol.
+		const y = await rows.start(
+			{
+				model: thread.worker.find("openai", "gpt-6.2-sol"),
+				modelRegistry: thread.worker,
+				sessionManager: SessionManager.create(dir.path(), dir.path()),
+			},
+			settings,
+			(model, attempt) => {
 				if (routeOf(model) !== SOL_ROUTE || attempt !== 1) return OK;
 				ySent.resolve();
 				// The mock provider awaits a reply that is a promise (`MockHandler`); the harness types a reply as sent.
 				return yReplies.promise.then(() => UPSTREAM_RESET) as unknown as MockResponse;
 			},
-		});
+		);
 		const t = Date.now();
 		clockAt(t);
 		const yTurn = turn(y.live, "Y on Sol");
@@ -105,11 +109,12 @@ describe("c-member-tests rows: review round 9 of the member (53d7e365), cooldown
 		await yTurn;
 		expect(routesOf(y.requests)).toEqual([SOL_ROUTE, OPUS_ROUTE]);
 
-		// Y alone, in a new process eleven minutes on: a fresh registry over the same models.yml and keys.
+		// Y alone, in a new process eleven minutes on: a fresh registry over the same models.yml and keys. Its
+		// transcript asks for Sol.
 		const stored = await reopen(y.sessionManager);
+		expect(stored.buildSessionContext().models.default).toBe(SOL_ROUTE);
 		await y.live.dispose();
 		clockAt(t + 11 * MINUTE_MS);
-		const settings = { "retry.maxRetries": 0, "retry.modelFallback": true, "retry.fallbackChains": SOL_TO_OPUS };
 		const fresh = new ModelRegistry(rows.authStorage, rows.registry.mirrorInputs().modelsPath);
 		const resumed = await rows.start({ sessionManager: stored, modelRegistry: fresh }, settings);
 		await turn(resumed.live, "Y eleven minutes on");
