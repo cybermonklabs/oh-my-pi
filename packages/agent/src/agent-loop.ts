@@ -1640,6 +1640,7 @@ async function runLoopBody(
 								)
 							);
 						},
+						toolFreeTurn,
 					);
 					harmonyRetryAttempt = 0;
 					harmonyTruncateResumeCount = 0;
@@ -2221,6 +2222,8 @@ async function streamAssistantResponse(
 	prepared?: PreparedProviderCall,
 	onProviderStart?: () => void,
 	canDispatchFinalToolCalls?: (message: AssistantMessage) => boolean,
+	/** The turn takes no tool call: a tool call it streams never runs, so none starts speculative work either. */
+	toolFreeTurn = false,
 ): Promise<AssistantMessage> {
 	const providerCall = prepared ?? (await prepareProviderCall(context, config, signal));
 	const {
@@ -2461,8 +2464,12 @@ async function streamAssistantResponse(
 				}
 				argStreams.clear();
 			};
+			// A turn that takes no tool call admits no speculative work: no stream session (a batch `task` call's
+			// subagents) and no finalized call starts work that no dispatch would keep.
 			const speculationConfig =
-				config.speculativeToolExecution?.enabled === true ? config.speculativeToolExecution : undefined;
+				!toolFreeTurn && config.speculativeToolExecution?.enabled === true
+					? config.speculativeToolExecution
+					: undefined;
 			const speculationCoordinator = speculationConfig
 				? new SpeculativeOperationCoordinator(speculationConfig, {
 						context,
