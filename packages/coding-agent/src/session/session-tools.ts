@@ -8,7 +8,7 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { getLeftOutTurns, messageAfterLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { getLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -119,6 +119,7 @@ import {
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
 import { cfgSystemPromptInputs, toolReadsSkillUris } from "../system-prompt";
 import { plainTurnAbortReason } from "./exit-diagnostics";
+import { messageAfterLeftOutTurns } from "./messages";
 
 import {
 	AppendOnlySystemPrompt,

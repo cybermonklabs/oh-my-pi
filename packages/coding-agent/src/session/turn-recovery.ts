@@ -67,13 +67,16 @@ import type {
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import { type CyberPolicyClosureApi, isRecordableCyberPolicyRefusal } from "./cyber-policy-closure";
+import { getLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	assistantTurnProducedOutput,
 	type CustomMessage,
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
+	isExcludedFromContext,
 	isUserAuthoredMessage,
 	operatorTitleText,
+	withoutLeftOutTurns,
 } from "./messages";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import {
@@ -190,8 +193,23 @@ function isTextOnlyTurn(message: AssistantMessage): boolean {
  */
 function conversationEnd(messages: readonly AgentMessage[]): number {
 	let end = messages.length;
-	while (end > 0 && messages[end - 1].role === "custom" && !isUserAuthoredMessage(messages[end - 1])) end--;
+	while (end > 0) {
+		const message = messages[end - 1];
+		if (!isExcludedFromContext(message) && (message.role !== "custom" || isUserAuthoredMessage(message))) break;
+		end--;
+	}
 	return end;
+}
+
+/** Strips carried left-out failed turns from `messages` at or after `fromIndex`; undefined when none are carried. */
+function stripTailLeftOutTurns(messages: readonly AgentMessage[], fromIndex: number): AgentMessage[] | undefined {
+	let changed = false;
+	const next = messages.map((message, index) => {
+		if (index < fromIndex || getLeftOutTurns(message) === undefined) return message;
+		changed = true;
+		return withoutLeftOutTurns(message);
+	});
+	return changed ? next : undefined;
 }
 
 /** `auto_retry_end.kind` for a failed retry: the error's `AIError` label, absent when the message carries no error id. */
@@ -4841,8 +4859,10 @@ export class TurnRecovery {
 				...messages.slice(0, decision.turnEnd - 1),
 				...messages.slice(conversationEnd(messages)),
 			]);
+		} else {
+			const stripped = stripTailLeftOutTurns(messages, Math.max(0, conversationEnd(messages) - 1));
+			if (stripped) this.#host.agent.replaceMessages(stripped);
 		}
-
 		// Reset retry budget for a fresh attempt
 		this.#retryAttempt = 0;
 		this.#continuingCommittedText = false;
@@ -4868,8 +4888,13 @@ export class TurnRecovery {
 		let tail = end;
 		while (tail > 0 && isCutOffAssistant(messages[tail - 1])) tail--;
 		const prompt = unansweredPrompt(messages, tail);
-		if (prompt && tail < end) {
-			this.#host.agent.replaceMessages([...messages.slice(0, tail), ...messages.slice(end)]);
+		if (prompt) {
+			if (tail < end) {
+				this.#host.agent.replaceMessages([...messages.slice(0, tail), ...messages.slice(end)]);
+			} else {
+				const stripped = stripTailLeftOutTurns(messages, Math.max(0, tail - 1));
+				if (stripped) this.#host.agent.replaceMessages(stripped);
+			}
 		}
 		return prompt;
 	}

@@ -1648,6 +1648,7 @@ async function withMaintenanceSession(
 		seedPrompt?: string;
 		nativeCompaction?: boolean;
 		toolNames?: string[];
+		extensions?: readonly ExtensionFactory[];
 		resume?: (session: AgentSession, requests: MessagesRequest[]) => Promise<void>;
 	},
 ): Promise<void> {
@@ -1699,6 +1700,7 @@ async function withMaintenanceSession(
 				customTools: [tool],
 				contextFiles: [],
 				skills: [],
+				extensions: options?.extensions ? [...options.extensions] : undefined,
 			});
 		let manager = SessionManager.create(dir.path(), dir.join("sessions"));
 		if (options?.seedPrompt !== undefined) {
@@ -2387,50 +2389,64 @@ it("O4: a resume keeps the declaration of a withdrawn tool", async () => {
 	);
 }, 60_000);
 
+// A pass-through `context` handler that clones `event.messages` (as extensions that return new message arrays do)
+// drops symbol-keyed properties. Restored failed turns must already be ordinary messages before the hook runs.
+const passThroughContext: ExtensionFactory = pi => {
+	pi.on("context", event => ({ messages: structuredClone(event.messages) }));
+};
+
 // The failed request at low effort stays in the live context, so the next request sends its low control before the
 // failed prompt and a high one before its own. The rebuild leaves the empty error turn out: the resumed request must
-// still send both controls where the live request sent them.
-it("O6: a warm resume after an empty 429 at another effort keeps the controls the live requests sent", async () => {
-	const controls = (request: MessagesRequest) =>
-		request.messages.flatMap((message, index) => (message.role === "system" ? [{ index, message }] : []));
-	await withMaintenanceSession(
-		{ "compaction.enabled": false },
-		"Probe result.",
-		turn => (turn === 2 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
-		async (session, requests) => {
-			session.setThinkingLevel(ThinkingLevel.High);
-			await session.prompt("Answer at high effort");
-			session.setThinkingLevel(ThinkingLevel.Low);
-			await promptWithEmptyRateLimit(session);
-			session.setThinkingLevel(ThinkingLevel.High);
-			await session.prompt("Answer at high effort again");
+// still send both controls where the live request sent them, including when a pass-through `context` hook runs.
+it.each([
+	["", undefined],
+	[" with a pass-through context handler", [passThroughContext]],
+] as const)(
+	"O6: a warm resume after an empty 429 at another effort keeps the controls the live requests sent%s",
+	async (_label, extensions) => {
+		const controls = (request: MessagesRequest) =>
+			request.messages.flatMap((message, index) => (message.role === "system" ? [{ index, message }] : []));
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 2 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Answer at high effort");
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await promptWithEmptyRateLimit(session);
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Answer at high effort again");
 
-			expect(requests).toHaveLength(3);
-			const live = requests[2]!;
-			const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
-			const highControl = { role: "system", content: [], output_config: { effort: "high" } };
-			expect(controls(live)).toEqual([
-				{ index: 2, message: lowControl },
-				{ index: 4, message: highControl },
-			]);
-			expect(textOf(live.messages[3]?.content)).toContain("Refused prompt");
-			expect(textOf(live.messages[5]?.content)).toContain("Answer at high effort again");
-		},
-		{
-			resume: async (session, requests) => {
-				expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
-				const before = requests.at(-1)!;
-				await session.prompt("Continue in the resumed process");
-
-				expect(requests).toHaveLength(4);
-				const after = requests[3]!;
-				expectContinues(before, after);
-				expect(controls(after)).toEqual(controls(before));
-				expect({ ...after, messages: [] }).toEqual({ ...before, messages: [] });
+				expect(requests).toHaveLength(3);
+				const live = requests[2]!;
+				const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
+				const highControl = { role: "system", content: [], output_config: { effort: "high" } };
+				expect(controls(live)).toEqual([
+					{ index: 2, message: lowControl },
+					{ index: 4, message: highControl },
+				]);
+				expect(textOf(live.messages[3]?.content)).toContain("Refused prompt");
+				expect(textOf(live.messages[5]?.content)).toContain("Answer at high effort again");
 			},
-		},
-	);
-}, 60_000);
+			{
+				extensions,
+				resume: async (session, requests) => {
+					expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+					const before = requests.at(-1)!;
+					await session.prompt("Continue in the resumed process");
+
+					expect(requests).toHaveLength(4);
+					const after = requests[3]!;
+					expectContinues(before, after);
+					expect(controls(after)).toEqual(controls(before));
+					expect({ ...after, messages: [] }).toEqual({ ...before, messages: [] });
+				},
+			},
+		);
+	},
+	60_000,
+);
 
 /** The text the reply below streams before it fails. */
 const PARTIAL_ANSWER = "Partial answer before the stream failed";
@@ -2463,39 +2479,47 @@ function failsAfterPartialAnswer(turn: number): Response {
 // fails, so only that failed request declared `read`. The process stops there, and the resumed process withdraws
 // `read` again before its first request, as an extension that added it for one run does: the request must still
 // declare `read` in the bytes the failed request sent it in, and send the failed turn where the live context held it.
-it("N7: a warm resume keeps the declaration of a tool only a failed request declared", async () => {
-	await withMaintenanceSession(
-		{ "compaction.enabled": false },
-		"Probe result.",
-		turn => (turn === 2 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
-		async (session, requests) => {
-			await session.setActiveToolsByName([PROBE]);
-			await session.prompt("Answer with the probe");
-			await session.setActiveToolsByName([PROBE, "read"]);
-			await session.prompt("Prompt whose answer fails");
-			expect(session.agent.state.messages.at(-1)).toMatchObject({
-				role: "assistant",
-				stopReason: "error",
-				requestControls: { tools: { declared: [PROBE, "read"] } },
-			});
-
-			expect(requests).toHaveLength(2);
-			const [first, failed] = requests;
-			expect(first.tools?.map(tool => tool.name)).toEqual([PROBE]);
-			expect(failed.tools?.map(tool => tool.name)).toEqual([PROBE, "read"]);
-		},
-		{
-			toolNames: [PROBE, "read"],
-			resume: async (session, requests) => {
+it.each([
+	["", undefined],
+	[" with a pass-through context handler", [passThroughContext]],
+] as const)(
+	"N7: a warm resume keeps the declaration of a tool only a failed request declared%s",
+	async (_label, extensions) => {
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 2 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
 				await session.setActiveToolsByName([PROBE]);
-				await session.prompt("Continue in the resumed process");
+				await session.prompt("Answer with the probe");
+				await session.setActiveToolsByName([PROBE, "read"]);
+				await session.prompt("Prompt whose answer fails");
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					requestControls: { tools: { declared: [PROBE, "read"] } },
+				});
 
-				expect(requests).toHaveLength(3);
-				expectContinues(requests[1], requests[2]);
+				expect(requests).toHaveLength(2);
+				const [first, failed] = requests;
+				expect(first.tools?.map(tool => tool.name)).toEqual([PROBE]);
+				expect(failed.tools?.map(tool => tool.name)).toEqual([PROBE, "read"]);
 			},
-		},
-	);
-}, 60_000);
+			{
+				toolNames: [PROBE, "read"],
+				extensions,
+				resume: async (session, requests) => {
+					await session.setActiveToolsByName([PROBE]);
+					await session.prompt("Continue in the resumed process");
+
+					expect(requests).toHaveLength(3);
+					expectContinues(requests[1], requests[2]);
+				},
+			},
+		);
+	},
+	60_000,
+);
 
 /** The control by which a request makes `read` active again. */
 const READ_ADDITION = {
@@ -2543,50 +2567,123 @@ it("N7: a resume after an empty 429 keeps the tools only that failed request dec
 
 // The second reply streams some text and fails. The live context keeps that error turn, so the next request sends its
 // text, and places the low effort control with the turn counted. The rebuild of a resumed process leaves the turn out
-// of its context: its first request must still send the turn and the control where the live request sent them.
-it("N8: a warm resume after a non-empty error turn keeps the live requests' bytes", async () => {
-	await withMaintenanceSession(
-		{ "compaction.enabled": false },
-		"Probe result.",
-		turn => (turn === 2 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
-		async (session, requests) => {
-			session.setThinkingLevel(ThinkingLevel.High);
-			await session.prompt("Answer at high effort");
-			await session.prompt("Prompt whose answer fails");
-			expect(session.agent.state.messages.at(-1)).toMatchObject({
-				role: "assistant",
-				stopReason: "error",
-				content: [{ type: "text", text: PARTIAL_ANSWER }],
-			});
-			session.setThinkingLevel(ThinkingLevel.Low);
-			await session.prompt("Answer at low effort");
+// of its context: its first request must still send the turn and the control where the live request sent them,
+// including when a pass-through `context` hook runs.
+it.each([
+	["", undefined],
+	[" with a pass-through context handler", [passThroughContext]],
+] as const)(
+	"N8: a warm resume after a non-empty error turn keeps the live requests' bytes%s",
+	async (_label, extensions) => {
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 2 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Answer at high effort");
+				await session.prompt("Prompt whose answer fails");
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					content: [{ type: "text", text: PARTIAL_ANSWER }],
+				});
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.prompt("Answer at low effort");
 
-			expect(requests).toHaveLength(3);
-			const live = requests[2]!;
-			// Precondition: the live request sends the failed turn's text, then the low effort control and its prompt.
-			expect(live.messages.map(message => message.role)).toEqual([
-				"user",
-				"assistant",
-				"user",
-				"assistant",
-				"system",
-				"user",
-			]);
-			expect(textOf(live.messages[3]?.content)).toContain(PARTIAL_ANSWER);
-			const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
-			expect(live.messages[4]).toEqual(lowControl);
-		},
-		{
-			resume: async (session, requests) => {
-				expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
-				const before = requests.at(-1)!;
-				await session.prompt("Continue in the resumed process");
-
-				expect(requests).toHaveLength(4);
-				expectContinues(before, requests[3]);
+				expect(requests).toHaveLength(3);
+				const live = requests[2]!;
+				// Precondition: the live request sends the failed turn's text, then the low effort control and its prompt.
+				expect(live.messages.map(message => message.role)).toEqual([
+					"user",
+					"assistant",
+					"user",
+					"assistant",
+					"system",
+					"user",
+				]);
+				expect(textOf(live.messages[3]?.content)).toContain(PARTIAL_ANSWER);
+				const lowControl = { role: "system", content: [], output_config: { effort: "low" } };
+				expect(live.messages[4]).toEqual(lowControl);
 			},
-		},
-	);
+			{
+				extensions,
+				resume: async (session, requests) => {
+					expect(session.getPromptCacheStatus()).toMatchObject({ state: "warm", inferred: true });
+					const before = requests.at(-1)!;
+					await session.prompt("Continue in the resumed process");
+
+					expect(requests).toHaveLength(4);
+					expectContinues(before, requests[3]);
+				},
+			},
+		);
+	},
+	60_000,
+);
+
+// A display-only `excludeFromContext` row (`!!` bash run) after a failed reply with partial text is outside the
+// conversation: on reopen + Retry it must not revive the failed partial reply, matching a live Retry.
+it("N8: reopen and Retry after a partial error turn and an excludeFromContext row matches live Retry", async () => {
+	const captureRetry = async (
+		reopenBeforeRetry: boolean,
+	): Promise<{ messages: MessagesRequest["messages"]; cwd: string }> => {
+		let retried: MessagesRequest | undefined;
+		let cwd = "";
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				await session.prompt("Prompt whose answer fails");
+				expect(session.agent.state.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					stopReason: "error",
+					content: [{ type: "text", text: PARTIAL_ANSWER }],
+				});
+				session.recordBashResult(
+					"pwd",
+					{
+						output: "/tmp",
+						exitCode: 0,
+						cancelled: false,
+						truncated: false,
+						totalLines: 1,
+						totalBytes: 4,
+						outputLines: 1,
+						outputBytes: 4,
+					},
+					{ excludeFromContext: true },
+				);
+				if (!reopenBeforeRetry) {
+					expect(await session.retry()).toBe(true);
+					await session.waitForIdle();
+					expect(requests).toHaveLength(2);
+					retried = requests[1];
+				}
+			},
+			reopenBeforeRetry
+				? {
+						resume: async (session, requests) => {
+							expect(await session.retry()).toBe(true);
+							await session.waitForIdle();
+							expect(requests).toHaveLength(2);
+							retried = requests[1];
+						},
+					}
+				: undefined,
+		);
+		if (!retried) throw new Error("Expected a retried request");
+		return { messages: retried.messages, cwd };
+	};
+
+	const live = await captureRetry(false);
+	const resumed = await captureRetry(true);
+	const normalize = (entry: { messages: MessagesRequest["messages"]; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(normalize(resumed)).toEqual(normalize(live));
+	expect(textOf(resumed.messages)).not.toContain(PARTIAL_ANSWER);
 }, 60_000);
 
 /** What Anthropic keys the cached messages on besides the prompt: the tool choice and the thinking settings. */
