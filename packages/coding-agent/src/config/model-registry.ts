@@ -4804,21 +4804,22 @@ export class ModelRegistry {
 	 * for it. The model router (`model-router.ts`) is the writer. Of two deadlines of one selector the later
 	 * stands, here and at the owner, which receives every worker's write and compares it with its own record,
 	 * so a shorter cooldown that arrives last never shortens a longer one. Every thread of the process reads
-	 * one record: a worker's mirror sends the write to its owner and keeps the owner's answer, the deadline
-	 * that stands there (a later one another thread recorded included, before the owner's change reaches the
-	 * mirror), and the owner sends each deadline it keeps to every mirror (`cooldowns` changes), so a subagent
-	 * in a worker thread and its root see each other's cooldowns. A mirror keeps the later of the owner's
-	 * deadline and its own for each selector: an owner change sent before the worker's write reached the owner
-	 * never hides that write.
+	 * one record: a worker's mirror sends every write to its owner, whatever its own record holds, and keeps the
+	 * owner's answer, the deadline that stands there (a later one another thread recorded included, before the
+	 * owner's change reaches the mirror), and the owner sends each deadline it keeps to every mirror
+	 * (`cooldowns` changes), so a subagent in a worker thread and its root see each other's cooldowns. A mirror
+	 * keeps the later of the owner's deadline and its own for each selector: an owner change sent before the
+	 * worker's write reached the owner never hides that write. A mirror whose link to the owner closed or timed
+	 * out keeps the later of its own deadline and the write.
 	 */
 	suppressSelector(selector: string, untilMs: number, cause?: string): { untilMs: number; cause?: string } {
 		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
+		const standing = this.#owner?.suppressSelector(key, untilMs, cause) ?? { untilMs, cause };
 		const existing = this.#suppressedSelectors.get(key);
-		if (existing && existing.untilMs >= untilMs && existing.untilMs > Date.now()) return existing;
-		const cooldown = this.#owner?.suppressSelector(key, untilMs, cause) ?? { untilMs, cause };
-		this.#suppressedSelectors.set(key, cooldown);
-		this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, cooldown]] });
-		return cooldown;
+		if (existing && existing.untilMs >= standing.untilMs && existing.untilMs > Date.now()) return existing;
+		this.#suppressedSelectors.set(key, standing);
+		this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, standing]] });
+		return standing;
 	}
 
 	/** Records the owner's cooldown of `key` unless a running one here ends as late or later. */
