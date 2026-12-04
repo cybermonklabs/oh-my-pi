@@ -14,8 +14,8 @@ import {
 	type GitLabDuoWorkflowWebSocketLike,
 	streamGitLabDuoWorkflow,
 } from "@oh-my-pi/pi-ai/providers/gitlab-duo-workflow";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
+import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import type { Context, DispatchHold, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { ProbedGate, resumeUntilSettled } from "./helpers/probed-gate";
 
@@ -221,5 +221,130 @@ describe("GitLab Duo Workflow token under a dispatch hold", () => {
 
 		expect(mints).toBe(1);
 		expect(openedWith).toEqual(["rails-1"]);
+	});
+
+	// Setup POSTs (`/direct_access`, `/workflows`) carry namespace and workflow identifiers, not the conversation.
+	// They must still pause under a closed dispatch hold, yet must not fire `DispatchHold.onDispatch`: an abort
+	// after `/direct_access` and before the WebSocket sends the model frame leaves the call undispatched, and a
+	// normal run reports dispatch only when the model frame goes out.
+	it("holds /direct_access under a closed gate and records dispatch only when the model frame goes out", async () => {
+		const gate = new ProbedGate();
+		gate.close();
+		const gateEntered = Promise.withResolvers<void>();
+		const events: string[] = [];
+		const abort = new AbortController();
+		const hold: DispatchHold = Object.assign(
+			() => {
+				gateEntered.resolve();
+				return gate.hold();
+			},
+			{
+				isClosed: () => gate.hold.isClosed?.() === true,
+				onDispatch: () => {
+					events.push("dispatch");
+				},
+			},
+		);
+
+		let directAccessCalls = 0;
+		let socketFrames = 0;
+		const fetch: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url.includes("/api/v4/ai/duo_workflows/direct_access")) {
+				directAccessCalls++;
+				events.push("direct_access");
+				// Abort right after /direct_access completes and before any workflow frame goes out.
+				abort.abort(new Error("aborted after direct_access"));
+				return Response.json({ gitlab_rails: { token: "rails-aborted" } });
+			}
+			if (url.includes("/api/v4/ai/duo_workflows/workflows") && init?.method === "POST") {
+				events.push("workflows");
+				return Response.json({ id: "workflow-aborted" });
+			}
+			return new Response("{}", { status: 404 });
+		};
+		const webSocketFactory: GitLabDuoWorkflowWebSocketFactory = () => {
+			const socket: GitLabDuoWorkflowWebSocketLike = {
+				onopen: null,
+				onmessage: null,
+				onerror: null,
+				onclose: null,
+				send() {
+					socketFrames++;
+					events.push("frame");
+				},
+				close() {},
+			};
+			queueMicrotask(() => socket.onopen?.(new Event("open")));
+			return socket;
+		};
+
+		const abortedRun = stream(workflowModel, context, {
+			apiKey: "gitlab-token",
+			rootNamespaceId: "gid://gitlab/Group/1",
+			fetch,
+			webSocketFactory,
+			beforeDispatch: hold,
+			signal: abort.signal,
+		}).result();
+
+		// While the gate stays closed, /direct_access is held.
+		await gateEntered.promise;
+		expect(directAccessCalls).toBe(0);
+		expect(events).toEqual([]);
+
+		gate.open();
+		const aborted = await abortedRun;
+		expect(aborted.stopReason).toBe("error");
+		expect(aborted.errorMessage).toContain("aborted after direct_access");
+		expect(directAccessCalls).toBe(1);
+		expect(socketFrames).toBe(0);
+		expect(events).toEqual(["direct_access"]);
+
+		// When the turn reaches the WebSocket and sends its model frame, dispatch is reported once, after the frame.
+		events.length = 0;
+		const sentFetch: FetchImpl = async (input, init) => {
+			const url = String(input);
+			if (url.includes("/api/v4/ai/duo_workflows/direct_access")) {
+				events.push("direct_access");
+				return Response.json({ gitlab_rails: { token: "rails-sent" } });
+			}
+			if (url.includes("/api/v4/ai/duo_workflows/workflows") && init?.method === "POST") {
+				events.push("workflows");
+				return Response.json({ id: "workflow-sent" });
+			}
+			return new Response("{}", { status: 404 });
+		};
+		const sentSocketFactory: GitLabDuoWorkflowWebSocketFactory = () => {
+			const socket: GitLabDuoWorkflowWebSocketLike = {
+				onopen: null,
+				onmessage: null,
+				onerror: null,
+				onclose: null,
+				send() {
+					socketFrames++;
+					events.push("frame");
+					queueMicrotask(() =>
+						socket.onmessage?.(
+							new MessageEvent("message", { data: JSON.stringify({ status: "INPUT_REQUIRED" }) }),
+						),
+					);
+				},
+				close() {},
+			};
+			queueMicrotask(() => socket.onopen?.(new Event("open")));
+			return socket;
+		};
+
+		const completed = await stream(workflowModel, context, {
+			apiKey: "gitlab-token",
+			rootNamespaceId: "gid://gitlab/Group/1",
+			fetch: sentFetch,
+			webSocketFactory: sentSocketFactory,
+			beforeDispatch: hold,
+		}).result();
+		expect(completed.stopReason).not.toBe("error");
+		expect(socketFrames).toBe(1);
+		expect(events).toEqual(["direct_access", "workflows", "frame", "dispatch"]);
 	});
 });

@@ -1,6 +1,11 @@
 import { expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { lastDispatchOrigin, transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
+import {
+	lastDispatchOrigin,
+	transportFetch,
+	withoutDispatchHold,
+	withoutDispatchReport,
+} from "@oh-my-pi/pi-ai/utils/transport-fetch";
 
 it("refuses a later HTTP attempt after the cost gate closes without recording a dispatch", async () => {
 	const model = buildModel({
@@ -96,4 +101,60 @@ it("reports DispatchHold.onDispatch only when a POST reaches the wire, and never
 	block = true;
 	await expect(wrapped("https://dispatch.invalid/v1/chat/completions", { method: "POST" })).rejects.toThrow("blocked");
 	expect(events).toEqual(["send"]);
+});
+
+it("withoutDispatchReport keeps the dispatch hold on POSTs without firing onDispatch", async () => {
+	const model = buildModel({
+		id: "setup-hold",
+		name: "Setup Hold",
+		api: "gitlab-duo-agent",
+		provider: "test-setup-hold-transport",
+		baseUrl: "https://setup.invalid",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 4096,
+		maxTokens: 1024,
+	});
+	let blocked = true;
+	let dispatches = 0;
+	let sent = 0;
+	const hold = Object.assign(
+		() => {
+			if (blocked) throw new Error("paused");
+		},
+		{
+			onDispatch: () => {
+				dispatches++;
+			},
+		},
+	);
+	const wrapped = transportFetch(
+		model,
+		async () => {
+			sent++;
+			return new Response("ok", { status: 200 });
+		},
+		hold,
+	);
+	const setupFetch = withoutDispatchReport(wrapped);
+
+	await expect(
+		setupFetch("https://setup.invalid/api/v4/ai/duo_workflows/direct_access", { method: "POST" }),
+	).rejects.toThrow("paused");
+	expect(sent).toBe(0);
+	expect(dispatches).toBe(0);
+
+	blocked = false;
+	const response = await setupFetch("https://setup.invalid/api/v4/ai/duo_workflows/direct_access", { method: "POST" });
+	expect(response.status).toBe(200);
+	expect(sent).toBe(1);
+	expect(dispatches).toBe(0);
+
+	// Derived unheld cleanup traffic still bypasses the hold cleanly.
+	blocked = true;
+	const cleanupResponse = await withoutDispatchHold(setupFetch)("https://setup.invalid/stop", { method: "PATCH" });
+	expect(cleanupResponse.status).toBe(200);
+	expect(sent).toBe(2);
+	expect(dispatches).toBe(0);
 });
