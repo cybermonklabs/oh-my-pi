@@ -183,15 +183,6 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 	"--max-cost": (result, value) => {
 		result.maxCost = parseCostUsd("--max-cost", value);
 	},
-	"--max-model-calls": (result, value) => {
-		const calls = Number(value.trim());
-		if (!Number.isSafeInteger(calls) || calls < 1) {
-			throw new CliUsageError(
-				`Invalid --max-model-calls value: ${JSON.stringify(value)}. Expected a positive integer.`,
-			);
-		}
-		result.maxModelCalls = calls;
-	},
 	"--service-tier": (result, value) => {
 		if (!isServiceTierOpenAISettingValue(value)) {
 			throw new CliUsageError(

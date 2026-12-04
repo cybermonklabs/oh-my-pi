@@ -205,7 +205,6 @@ import {
 	cfgPrewalkEnabled,
 	cfgPrewalkInto,
 	cfgSessionMaxCost,
-	cfgSessionMaxModelCalls,
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
 } from "./session/settings";
@@ -2254,8 +2253,6 @@ export async function runRootCommand(
 		// Runtime overrides (not persisted): the session's cost gate reads its thresholds from settings.
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
-		if (parsedArgs.maxModelCalls !== undefined)
-			cfgSessionMaxModelCalls.override(settingsInstance, parsedArgs.maxModelCalls);
 		if (parsedArgs.reduceMotion) {
 			cfgDisplayReduceMotion.override(settingsInstance, parsedArgs.reduceMotion);
 		}

@@ -12,7 +12,6 @@
 - `omp gc --apply` no longer archives cold sessions by default (`gc.archive` is now off): it no longer moves cold sessions into `archive/sessions`, where the session picker does not list them and an omp without `gc --restore` can neither find nor read them. A configuration that sets `gc.archive` true still enables the phase without `--archive`, and `--archive` still asks for it by name ([#17398](https://github.com/can1357/oh-my-pi/pull/17398) by [@sjawhar](https://github.com/sjawhar))
 - `omp gc --apply` no longer reclaims unreferenced blobs by default (`gc.blobs` is now off), so an ordinary maintenance run checkpoints the database WAL files and cannot delete a session's data at all. Deciding that a blob is unreferenced means reading every session that could refer to it, and a session can be created, forked, moved to a sibling or appended to while that reading happens, so the answer describes a tree that no longer exists; a guard strong enough to notice the change refuses whenever anything is writing, which is inert rather than safe. Pass `--blobs`, or set `gc.blobs`, on a machine whose sessions are quiescent ([#17398](https://github.com/can1357/oh-my-pi/pull/17398) by [@sjawhar](https://github.com/sjawhar))
 - RPC `prompt_result.error.code` can now be `"session_busy"`: a client built from an older generated Go, Rust or Python SDK reports a parse failure for a busy `prompt_result`, and the Rust SDK's `PromptError.code` field is now the `PromptErrorCode` enum, so Rust code that names `LitCostCap` must use `PromptErrorCode`
-- RPC `prompt_result.error.code` can now be `"model_call_cap"`. Older Go, Python and Rust SDKs reject this code, and exhaustive Rust matches on `PromptErrorCode` must handle the new `ModelCallCap` variant.
 - `SqlSessionStorage` with `createTable: false` and `claims: true` on PostgreSQL or MySQL refuses to start until the lease table (`omp_session_leases`, or the `leaseTable` option) exists; docs/session.md gives its DDL.
 - `SqlSessionStorage` on PostgreSQL refuses to start when one of its tables has a column it does not declare, a column of another type, a default, a trigger, a rule, row-level security, a constraint other than a key or not-null one, an expression or partial index, or an inheriting table, or when the lease table has no index on `holder` or something else holds the name `<leaseTable>_holder`, whatever `createTable` is; docs/session.md lists what it checks.
 - `SqlSessionStorage` on PostgreSQL names its tables `public.<table>`, whatever the login's `search_path` is: a login whose `search_path` puts another schema first, where an older Oh My Pi made and used the tables, now opens on (and makes, with `createTable`) the tables in `public` instead. Move the tables to `public`, or give the login a `search_path` that starts with `public`, before upgrading.
@@ -26,7 +25,6 @@
 
 ### Added
 
-- Added `--max-model-calls` and `session.maxModelCalls` to limit main-loop model calls per prompt, including retries, recoveries, and queue drains.
 - `--resume-in-cwd` keeps the launch directory for a named resume and its restored subagents that shared the original project, without moving session files.
 - Append-only Responses sessions keep their first tool declarations and reasoning across restarts until compaction. New tools are appended to the request history, and calls to removed tools return an error.
 - A `tool_call` handler can return `deadlineMs` to bound the tool's execution time; the smallest of several applies, and the approval prompt does not count. At the deadline the call's signal aborts, OMP stops waiting for the tool even if the tool ignores the signal, and the call ends with one error result; for a model-issued call the session then asks the model again. Calls the agent loop does not dispatch (nested `xd://` device calls, Cursor exec-channel calls) are bounded by the tool wrapper
@@ -83,7 +81,6 @@
 
 ### Fixed
 
-- Fixed `session.maxCost` repeatedly trying to drain a queued follow-up after a tool call. The follow-up now enters the conversation and the session settles.
 - OpenAI remote compaction preserves encrypted state larger than 500,000 characters when sessions are saved and reloaded
 - The `bash` tool's `jq` builtin no longer copies input at every filter step, avoiding excessive agent memory use when `jq -s` reads large files.
 - A `/tan` clone revived from disk keeps the spawn policy it ran with before parking, so its first request retains the spawn guidance in `eval`'s description. Older records without a spawn policy still deny spawning.

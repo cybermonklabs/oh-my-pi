@@ -538,18 +538,6 @@ const routes: Record<StopRoute, Case> = {
 			expect(passCount(f)).toBe(0);
 		},
 	},
-	"model-call-cap": {
-		name: "model call cap refuses continuation but notifies",
-		continuation: "refused",
-		async drive(answer) {
-			const f = await setup([{ ...reply(TARGET), stopDetails: { type: "pause_turn" } }, reply(NEXT)], answer, {
-				settings: { "session.maxModelCalls": 1 },
-			});
-			await prompt(f);
-			expect(f.session.requestCapRefusal?.code).toBe("model_call_cap");
-			await verifyRefused(f, answer, 1);
-		},
-	},
 	"skip-post-turn-maintenance": {
 		name: "manual handoff refuses continuation but notifies",
 		continuation: "refused",
@@ -1060,101 +1048,6 @@ it("publishes the terminal end when the cost cap refuses a hidden stop continuat
 	expect(f.mock.calls).toHaveLength(1);
 	expect(passCount(f)).toBe(1);
 	expect(f.events).toEqual([stop(TARGET), end(TARGET, true), end(TARGET)]);
-});
-
-it("reports an active stop hook when the model call cap refuses its continuation", async () => {
-	const stopHookActive: boolean[] = [];
-	const f = await setup([reply(TARGET), reply(FOLLOW_UP)], "continue", {
-		settings: { "session.maxModelCalls": 1 },
-		onStop: event => stopHookActive.push(event.stop_hook_active),
-	});
-
-	await prompt(f);
-
-	expect(stopHookActive).toEqual([false, true]);
-	expect(f.mock.calls).toHaveLength(1);
-});
-
-it.each([
-	{
-		name: "clears active stop feedback when a new prompt supersedes a deferred model call cap refusal",
-		finishDuringPreflight: false,
-	},
-	{
-		name: "clears active stop feedback when the job ends during the next prompt's preflight",
-		finishDuringPreflight: true,
-	},
-])("$name", async ({ finishDuringPreflight }) => {
-	const usage = mockHealthyUsage();
-	const jobs = new AsyncJobManager({});
-	cleanups.push(() => jobs.dispose().then(() => undefined));
-	const jobId = "held-job";
-	const finishJob = gate("Background result");
-	const finishHeldJob = async () => {
-		jobs.acknowledgeDeliveries([jobId]);
-		finishJob.resolve("Background result");
-		await jobs.waitForOwnerJobs("Main");
-	};
-	const startJob: AgentTool = {
-		name: "start_job",
-		label: "Start Job",
-		description: "Start a background job",
-		parameters: type({}),
-		async execute() {
-			jobs.register("bash", "Held background job", () => finishJob.promise, { id: jobId, ownerId: "Main" });
-			return { content: [{ type: "text", text: "Job started." }], details: {} };
-		},
-	};
-	const stops: { text: string; active: boolean }[] = [];
-	const f = await setup(
-		[
-			reply(TARGET),
-			{
-				...reply(FOLLOW_UP),
-				content: [FOLLOW_UP, { type: "toolCall", id: "start-job", name: startJob.name, arguments: {} }],
-				stopReason: "toolUse",
-			},
-			async () => {
-				if (!finishDuringPreflight) await finishHeldJob();
-				return reply(NEXT);
-			},
-		],
-		"continue",
-		{
-			jobs,
-			tools: [startJob],
-			settings: { ...FAIL_CLOSED_USAGE_SETTINGS, "session.maxModelCalls": 2 },
-			onStop: event => {
-				stops.push({ text: assistantText(event.last_assistant_message), active: event.stop_hook_active });
-			},
-		},
-	);
-
-	await prompt(f, "Start the first request.");
-
-	expect(jobs.getJob(jobId)?.status).toBe("running");
-	expect(f.mock.calls).toHaveLength(2);
-	expect(requestContains(f, 1, HIDDEN)).toBe(true);
-	expect(f.session.requestCapRefusal?.code).toBe("model_call_cap");
-	expect(f.events.at(-1)).toEqual(end(FOLLOW_UP, true, true));
-	expect(stops).toEqual([{ text: TARGET, active: false }]);
-
-	if (finishDuringPreflight) {
-		usage.mockImplementationOnce(async () => {
-			expect(f.mock.calls).toHaveLength(2);
-			await finishHeldJob();
-			return { state: "healthy", accounts: [] };
-		});
-	}
-	await prompt(f, "Answer the next user request.");
-
-	expect(jobs.getJob(jobId)?.status).toBe("completed");
-	expect(jobs.isDeliverySuppressed(jobId)).toBe(true);
-	expect(f.mock.calls).toHaveLength(3);
-	expect(stops).toEqual([
-		{ text: TARGET, active: false },
-		{ text: NEXT, active: false },
-	]);
 });
 
 it("publishes only the new run's terminal end when a user prompt overtakes the hidden continuation", async () => {

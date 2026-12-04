@@ -416,14 +416,7 @@ import {
 } from "./codex-auto-reset";
 import { approvedPlanFileOf } from "./cold-message";
 import { promptCacheEntryLapsed } from "./prompt-cache-entry";
-import {
-	COST_GATE_NOTICE_SOURCE,
-	type CostCapRefusal,
-	CostGate,
-	type CostGateApi,
-	MODEL_CALL_CAP_NOTICE_SOURCE,
-	type RequestCapRefusal,
-} from "./cost-gate";
+import { COST_GATE_NOTICE_SOURCE, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
 import { CyberPolicyClosure, type CyberPolicyClosureApi, installCyberPolicyGuard } from "./cyber-policy-closure";
 import { recordCredentialPin, seedCredentialPins } from "./credential-pin";
@@ -640,7 +633,6 @@ import {
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgSampling,
-	cfgSessionMaxModelCalls,
 	cfgSkillful,
 	cfgTierAdvisor,
 	cfgTierAnthropic,
@@ -899,7 +891,6 @@ type AgentEndEvent = Extract<AgentEvent, { type: "agent_end" }>;
 export type StopRoute =
 	| "normal"
 	| "no-assistant-message"
-	| "model-call-cap"
 	| "skip-post-turn-maintenance"
 	| "skip-superseded-speculative-maintenance"
 	| "successful-yield"
@@ -914,7 +905,6 @@ export type StopContinuation = "allowed" | "refused";
 const STOP_CONTINUATION: Record<StopRoute, StopContinuation> = {
 	normal: "allowed",
 	"no-assistant-message": "refused",
-	"model-call-cap": "refused",
 	"skip-post-turn-maintenance": "refused",
 	"skip-superseded-speculative-maintenance": "refused",
 	"successful-yield": "refused",
@@ -931,7 +921,6 @@ type DeferredAgentEnd = {
 	lastAssistantMessage: AssistantMessage | undefined;
 	generation: number;
 	promptSequence: number;
-	stopHookActive?: boolean;
 	stopAfterAsyncWork?: { route: StopRoute; continuation: StopContinuation };
 };
 
@@ -1360,10 +1349,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** False for a subagent, whose gate belongs to its session tree's root. */
 	readonly #ownsCostGate: boolean;
 	#costCapRefusal: CostCapRefusal | undefined;
-	#requestCapRefusal: RequestCapRefusal | undefined;
-	#modelCallsUsed = 0;
-	#requestCapRefusalInRun: RequestCapRefusal | undefined;
-	#detachModelCallCapGate: (() => void) | undefined;
 	/** The session tree's cyber-policy closure (`cyber-policy-closure.ts`). */
 	readonly #cyberPolicyClosure: CyberPolicyClosureApi;
 	/** Set when this session owns the closure (no root gave it one): only input from outside it ends it. */
@@ -2857,13 +2842,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.replaceQueues([...this.agent.peekSteeringQueue(), ...promoted], remaining);
 	}
 
-	/** Move every queued follow-up, in order, behind the existing steers. */
-	#promoteAllFollowUps(): void {
-		if (this.agent.state.isStreaming) return;
-		const followUp = this.agent.peekFollowUpQueue();
-		if (followUp.length > 0) this.agent.replaceQueues([...this.agent.peekSteeringQueue(), ...followUp], []);
-	}
-
 	/** Record a suppressed advisor concern as visible, persisted advice without
 	 *  triggering a turn. When the agent is idle (the normal post-interrupt case,
 	 *  including the post-prompt unwind window where the core loop has ended), emit
@@ -2902,9 +2880,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const pending = this.#pendingAgentEndEmit;
 		if (!pending) return;
 		this.#pendingAgentEndEmit = undefined;
-		// After a cap's refusal the next run's gate refuses before it polls follow-ups,
-		// so all of them move behind the steers, which that run takes first.
-		if (this.#requestCapRefusalInRun) this.#promoteAllFollowUps();
 		if (pending.type !== "agent_end" || pending.isTerminal === false) {
 			this.#emit(pending);
 			return;
@@ -2928,7 +2903,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The prompt can unwind before abort() reaches its own idle barrier. Once
 		// the core loop is idle its claimed inputs have been restored, so promote
 		// forced follow-ups before deciding whether this end is terminal.
-		if (!this.#requestCapRefusalInRun && this.#forcedQueuedMessageDeliveryCount > 0) this.#promoteForcedFollowUps();
+		if (this.#forcedQueuedMessageDeliveryCount > 0) this.#promoteForcedFollowUps();
 		const canDrain = this.#unsubscribeAgent !== undefined;
 		const queuedContinuation =
 			canDrain &&
@@ -4244,18 +4219,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!this.#cyberPolicyClosure.active) this.#advisors.resumeAfterClosedRoute();
 			}),
 		);
-		const syncModelCallCapGate = () => {
-			if (cfgSessionMaxModelCalls.get(this.settings) !== undefined) {
-				this.#detachModelCallCapGate ??= this.agent.addBeforeModelCall((_context, signal) =>
-					signal?.aborted ? undefined : this.#admitModelCall(),
-				);
-			} else if (this.#detachModelCallCapGate) {
-				this.#detachModelCallCapGate();
-				this.#detachModelCallCapGate = undefined;
-			}
-		};
-		syncModelCallCapGate();
-		cfgSessionMaxModelCalls.listen(this, syncModelCallCapGate);
 
 		const handoffHost: SessionHandoffHost = {
 			agent: this.agent,
@@ -4898,50 +4861,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#costGate;
 	}
 
-	/** The latest request the session's spend cap refused. */
+	/** The latest model request the cost gate refused; print and RPC modes report it as the run's stop reason. */
 	get costCapRefusal(): CostCapRefusal | undefined {
 		return this.#costCapRefusal;
 	}
 
-	/** The latest request a cap refused; print and RPC report it as the run's stop reason. */
-	get requestCapRefusal(): RequestCapRefusal | undefined {
-		return this.#requestCapRefusal;
-	}
-
-	/** Records and announces a spend cap refusal of this session's own requests. */
+	/** Records and announces a refused request of this session's own agent loop. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
-		// The gate and the late check in the stream both refuse inside a run.
-		if (this.agent.state.isStreaming) this.#requestCapRefusalInRun = refusal;
-		this.#reportRequestCapRefusal(refusal);
-	}
-
-	/** Records and announces a refused request of this session's own agent loop. */
-	#reportRequestCapRefusal(refusal: RequestCapRefusal): void {
-		this.#requestCapRefusal = refusal;
-		this.emitNotice(
-			"error",
-			refusal.message,
-			refusal.code === "model_call_cap" ? MODEL_CALL_CAP_NOTICE_SOURCE : COST_GATE_NOTICE_SOURCE,
-		);
-	}
-
-	#resetModelCallCount(): void {
-		this.#modelCallsUsed = 0;
-	}
-
-	#admitModelCall(): AgentPreModelCallStop | undefined {
-		const cap = cfgSessionMaxModelCalls.get(this.settings);
-		if (cap === undefined) return undefined;
-		if (this.#modelCallsUsed < cap) {
-			this.#modelCallsUsed++;
-			return undefined;
-		}
-		const reason = `Model call limit reached: this prompt used ${this.#modelCallsUsed} of its ${cap} model calls (--max-model-calls / session.maxModelCalls), so the next model call was not sent.`;
-		const refusal = { code: "model_call_cap", message: reason } as const;
-		this.#requestCapRefusalInRun = refusal;
-		this.#reportRequestCapRefusal(refusal);
-		return { stop: true, reason };
+		this.emitNotice("error", refusal.message, COST_GATE_NOTICE_SOURCE);
 	}
 
 	/** The session tree's cyber-policy closure; its subagents share it. */
@@ -6018,7 +5946,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// batch) executes that turn's calls without a new message_end.
 			this.#runToolCallIds = new Set(event.resumedToolCallIds);
 			this.#prunedTerminalFailure = undefined;
-			this.#requestCapRefusalInRun = undefined;
 			this.#advisors.onPrimaryAgentStart();
 			this.#emitRunState("running");
 			this.#maintenance.noteTurnStarted();
@@ -6452,17 +6379,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#settleStoppedAgentEnd(stopState, { ...end, messages }, route);
 			const settleContinuing = (options: { willContinue: true }) =>
 				this.#settleContinuingAgentEnd(stopState, end, options);
-			if (this.#requestCapRefusalInRun?.code === "model_call_cap") {
-				// The gate can stop with no new assistant message. Do not recover
-				// from the previous turn's stop reason.
-				this.#turnSettledSinceUserInterrupt = true;
-				this.#lastSuccessfulYieldToolCallId = undefined;
-				await this.#recovery.failRetry(this.#requestCapRefusalInRun.message);
-				end.stopHookActive = this.#sessionStopHookActive;
-				this.#resetSessionStopContinuationState();
-				await stop("model-call-cap");
-				return;
-			}
 			if (!msg) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 				logger.debug("agent_end maintenance routing", {
@@ -7645,9 +7561,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				last_assistant_message: lastAssistantMessage,
 				session_id: this.sessionId,
 				session_file: this.sessionFile,
-				stop_hook_active:
-					end.stopHookActive ??
-					((!refused || this.#promptSequence === promptSequence) && this.#sessionStopHookActive),
+				stop_hook_active: (!refused || this.#promptSequence === promptSequence) && this.#sessionStopHookActive,
 				signal: this.#postPromptTasksAbortController.signal,
 			},
 			refused ? { runEveryHandler: true } : undefined,
@@ -8700,8 +8614,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: plainTurnAbortReason("cutOff");
 		const postPromptDrain = this.#cancelPostPromptTasks(abortReason);
 		this.agent.abort(abortReason);
-		this.#detachModelCallCapGate?.();
-		this.#detachModelCallCapGate = undefined;
 		try {
 			await withTimeout(
 				postPromptDrain,
@@ -9002,8 +8914,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// calls, and error state. agent.reset() keeps the model and system prompt.
 		this.#releaseQueuedTtsrReservations();
 		this.agent.reset();
-		this.#resetModelCallCount();
-		this.#requestCapRefusalInRun = undefined;
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()). The reset has no rollback, so the
 		// queued records go with the bump and any end held open for a turn one of them promised settles now.
@@ -11350,11 +11260,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		let turnError: unknown;
 		let dispatched = false;
-		const refusalBeforeDispatch = this.#requestCapRefusal;
+		const refusalBeforeDispatch = this.#costCapRefusal;
 		try {
 			dispatched = await this.#promptWithMessage(message, expandedText, {
 				...options,
-				callerPrompt: true,
 				followUpBatch: followUps,
 				images: normalizedImages,
 				prependMessages:
@@ -11390,7 +11299,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			void this.#finishTurnObservation(observation, turnError);
 		}
 		outcome.sessionClaimed = dispatched;
-		const refusal = this.#requestCapRefusal !== refusalBeforeDispatch ? this.#requestCapRefusal : undefined;
+		const refusal = this.#costCapRefusal !== refusalBeforeDispatch ? this.#costCapRefusal : undefined;
 		if (!dispatched) {
 			// An abort (Esc), preflight denial or the cost cap raced turn setup: the
 			// prompt never reached the agent or the session file. Hand it back to the
@@ -11591,7 +11500,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		outcome.sessionClaimed = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
-			callerPrompt: true,
 			followUpBatch: followUps,
 			prependMessages:
 				keywordNotices.length > 0 || descriptionNotice
@@ -11858,7 +11766,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			PromptOptions,
 			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
 		> & {
-			callerPrompt?: true;
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
 			acceptTerminalEmptyStop?: boolean;
@@ -12140,7 +12047,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// client-owned run goes live (never on a busy-retry that
 					// waits behind an autonomous run) — wake steers parked on
 					// the dispatch so they admit into the run they targeted.
-					if (options?.callerPrompt) this.#resetModelCallCount();
 					this.#wakeDispatchLiveWaiters();
 					unstartedRun = undefined;
 					options?.followUpBatch?.release();
@@ -15155,8 +15061,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.refreshBaseSystemPrompt();
 
 			this.#reseedCostGate();
-			this.#resetModelCallCount();
-			this.#requestCapRefusalInRun = undefined;
 			// Emit session_switch event with reason "new" to hooks
 			if (this.#extensionRunner) {
 				await this.#extensionRunner.emit({
@@ -16917,13 +16821,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
-		const previousModelCallsUsed = this.#modelCallsUsed;
-		let committed = false;
-		using _modelCallCountOnAbort = {
-			[Symbol.dispose]: () => {
-				if (!committed) this.#modelCallsUsed = Math.max(this.#modelCallsUsed, previousModelCallsUsed);
-			},
-		};
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
@@ -17285,8 +17182,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);
 			}
-			if (switchingToDifferentSession) this.#resetModelCallCount();
-			committed = true;
 			return true;
 		} catch (error) {
 			// A switch an OMP_SESSION_EXCLUSIVE=1 stop refused changed nothing in the manager, which holds the stopped
@@ -17302,7 +17197,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#memory.restoreConversationTracking(previousMemoryTracking);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
-			this.#modelCallsUsed = Math.max(this.#modelCallsUsed, previousModelCallsUsed);
 			this.agent.replaceQueues(
 				this.#releaseHeldQueuedMessages(previousSteeringMessages),
 				this.#releaseHeldQueuedMessages(previousFollowUpMessages),

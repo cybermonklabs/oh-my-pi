@@ -1408,15 +1408,6 @@ export class TurnRecovery {
 		}
 	}
 
-	/** Close an automatic retry whose next model call was refused. */
-	async failRetry(finalError: string): Promise<void> {
-		if (this.#retryAttempt === 0) {
-			this.resolveRetry();
-			return;
-		}
-		await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError }, {});
-	}
-
 	/**
 	 * Ends the retry saga an abort cut short while its retried request ran. Nothing else closes it:
 	 * without this the announced retry never gets its `auto_retry_end`, and the next turn's saga
