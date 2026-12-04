@@ -5350,7 +5350,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
 	}
 
-	/** Writes the end of the tree's cyber_policy hold to the transcript, once for each hold this session made. */
+	/**
+	 * Writes the end of the cyber_policy hold this session owns to the transcript, once for each end it takes: a
+	 * refusal during the hold moves it later, and a session resumed from the transcript keeps the latest.
+	 */
 	#recordCyberPolicyHoldEntry(): void {
 		const endsAt = this.#ownedCyberPolicyClosure?.endsAt;
 		if (endsAt === undefined || endsAt === this.#recordedCyberPolicyEnd) return;

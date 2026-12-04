@@ -186,23 +186,17 @@ export class ModelRouter {
 	 * Cools `route` (a model, or the spelling that named it) after a failure and returns the cooldown's
 	 * end: `failure.untilMs`, else `retryAfterMs` from now, else the backoff the error text reads as
 	 * (5 minutes for a text that names no known limit), and never before a deadline the route has
-	 * already. The `onRecord` listener hears the deadline that holds the route, an earlier record's
-	 * when that one ends later (another session's, a provider's longer hint): the transcript of the
-	 * session that records keeps the route cooling as long, resumed alone in a new process too.
+	 * already. The `onRecord` listener hears the deadline that holds the route, the one the registry
+	 * keeps (`ModelRegistry.suppressSelector`), an earlier record's when that one ends later (another
+	 * session's, another thread's, a provider's longer hint): the transcript of the session that records
+	 * keeps the route cooling as long, resumed alone in a new process too.
 	 */
 	recordFailure(route: Model | string, failure: RouteFailure): number {
 		const key = typeof route === "string" ? route : formatModelStringWithRouting(route);
 		const untilMs = failure.untilMs ?? Date.now() + this.#cooldownMs(failure);
-		const existing = this.#registry.selectorSuppression(key);
-		let cooldown: RecordedCooldown;
-		if (existing && existing.untilMs >= untilMs) {
-			cooldown = { route: key, untilMs: existing.untilMs, cause: existing.cause };
-		} else {
-			cooldown = { route: key, untilMs, cause: this.#describeCause(failure) };
-			this.#registry.suppressSelector(key, untilMs, cooldown.cause);
-		}
-		this.#onRecord?.(cooldown);
-		return cooldown.untilMs;
+		const kept = this.#registry.suppressSelector(key, untilMs, this.#describeCause(failure));
+		this.#onRecord?.({ route: key, untilMs: kept.untilMs, cause: kept.cause });
+		return kept.untilMs;
 	}
 
 	#cooldownMs(failure: RouteFailure): number {

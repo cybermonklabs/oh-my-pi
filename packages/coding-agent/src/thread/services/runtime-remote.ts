@@ -200,7 +200,7 @@ export class RemoteCyberPolicyClosure implements CyberPolicyClosureApi {
 	#adopt(hold: CyberPolicyHoldState): void {
 		const before = this.#hold;
 		this.#hold = hold;
-		if (before?.active === hold.active) return;
+		if (before?.active === hold.active && before?.endsAt === hold.endsAt) return;
 		for (const listener of Array.from(this.#listeners)) {
 			try {
 				listener();
@@ -221,7 +221,7 @@ export class RemoteCyberPolicyClosure implements CyberPolicyClosureApi {
 		if (!this.#hold?.active) this.#adopt({ active: true, endsAt: null });
 	}
 
-	/** Listeners run after {@link active} has adopted the change. */
+	/** Listeners run after the mirror has adopted a change of main's hold: its start, a later end, or its end. */
 	onChange(onChange: () => void): () => void {
 		if (this.#hold === undefined) this.#watch();
 		this.#listeners.add(onChange);

@@ -4800,28 +4800,32 @@ export class ModelRegistry {
 
 	/**
 	 * Suppress a specific model selector (e.g., "provider/id") until a specific timestamp, for `cause`
-	 * (why it cools: the text a turn that cannot wait for it ends with). The model router
-	 * (`model-router.ts`) is the writer. Of two deadlines of one selector the later stands, here and at
-	 * the owner, which receives every worker's write and compares it with its own record, so a shorter
-	 * cooldown that arrives last never shortens a longer one. Every thread of the process reads one
-	 * record: a worker's mirror forwards the write to its owner, and the owner sends each deadline it
-	 * keeps to every mirror (`cooldowns` changes), so a subagent in a worker thread and its root see each
-	 * other's cooldowns. A mirror keeps the later of the owner's deadline and its own for each selector:
-	 * an owner change sent before the worker's write reached the owner never hides that write.
+	 * (why it cools: the text a turn that cannot wait for it ends with), and return the cooldown that stands
+	 * for it. The model router (`model-router.ts`) is the writer. Of two deadlines of one selector the later
+	 * stands, here and at the owner, which receives every worker's write and compares it with its own record,
+	 * so a shorter cooldown that arrives last never shortens a longer one. Every thread of the process reads
+	 * one record: a worker's mirror sends the write to its owner and keeps the owner's answer, the deadline
+	 * that stands there (a later one another thread recorded included, before the owner's change reaches the
+	 * mirror), and the owner sends each deadline it keeps to every mirror (`cooldowns` changes), so a subagent
+	 * in a worker thread and its root see each other's cooldowns. A mirror keeps the later of the owner's
+	 * deadline and its own for each selector: an owner change sent before the worker's write reached the owner
+	 * never hides that write.
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string): void {
+	suppressSelector(selector: string, untilMs: number, cause?: string): { untilMs: number; cause?: string } {
 		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
-		if (!this.#keepLaterCooldown(key, untilMs, cause)) return;
-		this.#owner?.suppressSelector(key, untilMs, cause);
-		this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, { untilMs, cause }]] });
+		const existing = this.#suppressedSelectors.get(key);
+		if (existing && existing.untilMs >= untilMs && existing.untilMs > Date.now()) return existing;
+		const cooldown = this.#owner?.suppressSelector(key, untilMs, cause) ?? { untilMs, cause };
+		this.#suppressedSelectors.set(key, cooldown);
+		this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, cooldown]] });
+		return cooldown;
 	}
 
-	/** Records `key`'s cooldown unless a running one ends as late or later; whether it recorded it. */
-	#keepLaterCooldown(key: string, untilMs: number, cause: string | undefined): boolean {
+	/** Records the owner's cooldown of `key` unless a running one here ends as late or later. */
+	#keepLaterCooldown(key: string, untilMs: number, cause: string | undefined): void {
 		const existing = this.#suppressedSelectors.get(key);
-		if (existing && existing.untilMs >= untilMs && existing.untilMs > Date.now()) return false;
+		if (existing && existing.untilMs >= untilMs && existing.untilMs > Date.now()) return;
 		this.#suppressedSelectors.set(key, { untilMs, cause });
-		return true;
 	}
 
 	/**
@@ -4886,8 +4890,11 @@ export class ModelRegistry {
 export interface ModelRegistryOwner {
 	/** Drop the owner's cached `!command` results for `provider` (every provider when omitted). */
 	invalidateCommandConfigs(provider?: string): void;
-	/** {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. */
-	suppressSelector(selector: string, untilMs: number, cause?: string): void;
+	/**
+	 * {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. Answers with the
+	 * cooldown that stands there, or undefined when the owner could not answer (its link closed or timed out).
+	 */
+	suppressSelector(selector: string, untilMs: number, cause?: string): { untilMs: number; cause?: string } | undefined;
 	/** {@link ModelRegistry.clearSuppressedSelectors} on the owner. */
 	clearSuppressedSelectors(): void;
 	/** {@link ModelRegistry.commandKeyRetryAfterMs} on the owner. */
