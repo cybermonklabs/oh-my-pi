@@ -2,6 +2,7 @@ import {
 	type Agent,
 	AgentBusyError,
 	type AgentMessage,
+	type AgentRouteStop,
 	isSyntheticToolResultMessage,
 	type ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -33,8 +34,12 @@ import { productIdentityKeys } from "@oh-my-pi/pi-catalog/identity";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
-import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import type { ModelRegistry } from "../config/model-registry";
+import {
+	formatModelStringWithRouting,
+	resolveModelOverride,
+	resolveSpawnModelIdentity,
+} from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { ContextUsage } from "../extensibility/extensions/types";
@@ -49,25 +54,15 @@ import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry
 import modelFallbackNoticeTemplate from "../prompts/system/model-fallback-notice.md" with { type: "text" };
 import { previewLine } from "@oh-my-pi/pi-tui/render/render-utils";
 import { escapeHarnessTags } from "./harness-tags";
-import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	clampThinkingLevelToCeiling,
-	modelSupportsEffortCeiling,
-	resolveProvisionalAutoLevel,
-	resolveThinkingLevelForModel,
-} from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import { createTurnAbortRecord } from "./exit-diagnostics";
-import type {
-	InitialRetryFallbackState,
-	UsageFallbackConfirmation,
-	UsageFallbackConfirmer,
-} from "./agent-session-types";
+import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { type CyberPolicyClosureApi, isRecordableCyberPolicyRefusal } from "./cyber-policy-closure";
-import type { ModelRouter, RouteCandidate } from "./model-router";
+import { isModelCooldownHold } from "./model-cooldown-guard";
+import type { ModelRouter, RouteAnswer, RouteCandidate, RouteFailure, RouteRequest } from "./model-router";
 import {
 	assistantTurnProducedOutput,
 	type CustomMessage,
@@ -78,28 +73,25 @@ import {
 } from "./messages";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import {
-	type ActiveRetryFallbackState,
 	calculateFullJitterRetryDelayMs,
 	calculateRetryBackoffDelayMs,
 	findRetryFallbackCandidates,
 	formatRetryFallbackBaseSelector,
 	formatRetryFallbackSelector,
 	getRetryFallbackChains,
-	getRetryFallbackRevertPolicy,
+	type ModelCandidates,
 	parseRetryFallbackSelector,
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
-	type RetryFallbackRevertPolicy,
 	type RetryFallbackSelector,
 	resolveRetryFallbackChainKey,
 	retryFallbackAdmits,
-	retryFallbackThinkingLevel,
 	type ServingModel,
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry, isTranscriptEntry } from "./session-context";
-import { EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
+import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -111,6 +103,7 @@ import {
 	cfgModelLoopGuardEnabled,
 	cfgRetry,
 	cfgRetryEnabled,
+	cfgRetryFallbackChains,
 	cfgRetryFallbackNotice,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
@@ -405,12 +398,16 @@ export interface TurnRecoveryHost {
 	/** Whether streamed text has already been committed to the active output sink. */
 	textOutputCommitted(): boolean;
 	thinkingLevel(): ThinkingLevel | undefined;
+	/** The effort the serving route runs at: the agent's, `off` when its reasoning is off. */
+	servingThinkingLevel?: () => ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
 	/** Hard per-session effort ceiling; fallback recovery must never raise thinking above it. */
 	thinkingLevelCeiling(): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
+	/** Whether a person can be asked to confirm reserve spending before a model call (`retry.usageReservePolicy: confirm`). */
+	hasUsageFallbackConfirmer?(): boolean;
 	/** The session tree's cyber-policy closure: fallback searches pass over the routes it closes. */
 	cyberPolicyClosure?(): CyberPolicyClosureApi;
 	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
@@ -452,7 +449,6 @@ export interface TurnRecoveryHost {
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
-	setModelWithProviderSessionReset(model: Model): Promise<void>;
 	/** Edit mode resolved for the active model and settings, captured before a fallback swap. */
 	resolveActiveEditMode(): EditModeSetting;
 	/**
@@ -486,9 +482,8 @@ export interface TurnRecoveryHost {
 	withBashBranchTransition<T>(operation: () => T): T;
 }
 
-/** Construction-time retry state restored from model selection. */
+/** Construction-time retry options. */
 export interface TurnRecoveryOptions {
-	initialRetryFallback?: InitialRetryFallbackState;
 	/** Skip construction-time fallback-chain validation; the owner runs {@link TurnRecovery.validateRetryFallbackChains}. */
 	deferFallbackChainValidation?: boolean;
 	/**
@@ -496,6 +491,8 @@ export interface TurnRecoveryOptions {
 	 * `default` chain applies to it. A hinted role (the advisor's) still resolves its own chain.
 	 */
 	exclusiveRetryFallbackRole?: string;
+	/** The candidates a list gave the session's requested model (`AgentSessionConfig.modelCandidates`). */
+	modelCandidates?: ModelCandidates;
 	/**
 	 * Override for the unexpected-stop judge verdict budget (default 15s).
 	 * Test seam so the slow-verdict boundary runs in milliseconds instead of
@@ -620,78 +617,20 @@ function isUsageSpent(health: ModelUsageHealth): boolean {
 	);
 }
 
-/** A fallback candidate and the chain key it was found under. */
-interface RetryFallbackEntry {
-	role: string;
-	selector: RetryFallbackSelector;
-}
-
 /**
- * The thinking level a fallback switch requests in place of the session's
- * when the fallback's selector names none. `level` may be `undefined`: a
- * switch onto a model with no thinking leaves no level, and the switch after
- * it takes none either.
+ * What the one record site chose after a failure that walks (`#routeAfterFailure`): go on in a new run
+ * on a route that can serve now (`switch`) or once one stops cooling (`await`), retry the failed model
+ * (`same`), end the turn on the error (`end`), or stop for an abort (`cancelled`).
  */
-interface InheritedThinkingLevel {
-	level: ConfiguredThinkingLevel | undefined;
-}
-
-/** The options of one fallback walk after a failed request. */
-interface RetryModelFallbackOptions {
-	excludeProvider?: string;
-	pinFallback?: boolean;
-	preserveFailedTurn?: boolean;
-	wrapAround?: boolean;
-	/**
-	 * This hop is a classifier-refusal walk. It gates only the refusal-credit
-	 * hold: while the refusal's fallback credit is live (the refused message
-	 * carries a credit handle that has not expired, and the refused model's
-	 * catalog policy names at least one redemption target), the walk passes over
-	 * a candidate that cannot redeem the credit when all of these hold, where
-	 * "the turn" is the refused turn when the retry keeps it
-	 * (`preserveFailedTurn`) and else the latest assistant turn before it: the
-	 * candidate's API is `anthropic-messages`; the turn's API is
-	 * `anthropic-messages`; the turn's provider is the candidate's; the turn's
-	 * model is not the candidate; and the turn carries a thinking block with a
-	 * non-blank signature or a redacted thinking block. It records each such
-	 * candidate in the held entries that `#switchFromSpentFallback` searches last.
-	 */
-	refusalWalk?: boolean;
-	/** The retry policy retries the failed model if this hop does not switch. */
-	sameModelRetryAvailable?: boolean;
-}
-
-/** What the fallback walk hands over when it reaches a fallback whose usage is spent. */
-interface SpentRetryFallback {
-	/** The model the spent fallback's selector resolves to. */
-	candidate: Model;
-	/** The spent fallback's selector in the walk's chain. */
-	selector: RetryFallbackSelector;
-	/** The walk's chain key the spent fallback was found under. */
-	role: string;
-	/** The selector of the model the request failed on. */
-	currentSelector: string;
-	/** The message the searches fit the context without: the failed turn, unless the retry keeps it. */
-	excludedMessage: AssistantMessage | undefined;
-	/** The reason a switch records: the failed request's error. */
-	reason: string;
-	/** The candidates the refusal-credit hold passed over, in chain order. */
-	heldEntries: readonly RetryFallbackEntry[];
-	/** The provider whose models the walk passes over after a long usage limit; else undefined. */
-	excludeProvider: string | undefined;
-	/** True when the walk wraps around each chain to the entries before the failed model. */
-	wrapAround: boolean;
-	/** True once the walk is stale; a stale search ends the walk with no switch. */
-	usageReadStale: () => boolean;
-	/** Runs a read under the walk's abort controller, which `abortRetry()` stops. */
-	withUsageReadSignal: <T>(read: (signal: AbortSignal) => Promise<T>) => Promise<T>;
-}
+type RouteAfterFailure = "switch" | "await" | "same" | "end" | "cancelled";
 
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	readonly #exclusiveRetryFallbackRole: string | undefined;
+	/** The session's own list candidates ({@link modelCandidates}); a session switch replaces them. */
+	#modelCandidates: ModelCandidates | undefined;
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
@@ -757,7 +696,26 @@ export class TurnRecovery {
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
-	#activeRetryFallback: ActiveRetryFallbackState | undefined;
+	/**
+	 * Set while the session serves on a route other than its requested model (`onRouteInstalled`): the
+	 * chain key that names it, and whether a turn on it has settled (gates the one-shot
+	 * `retry_fallback_succeeded`).
+	 */
+	#routedFallback: { role: string; served: boolean } | undefined;
+	/**
+	 * Routes the saga's walk held back (`#routeAfterFailure`): each route it walked away from (the requested
+	 * model only until the next walk, which may go back to it once its cooldown ends), and each route it held
+	 * for a signer retry or a refusal credit. Every run of the saga passes over them (`routeRequest`). Cleared
+	 * when the saga ends, with the refusal walk.
+	 */
+	readonly #heldRoutes = new Set<string>();
+	/** Why the session last left a route: the failure the record site recorded, for the move's notice and event. */
+	#lastFailureReason: string | undefined;
+	/**
+	 * When the requested model last changed (epoch ms). A request sent before it went out on the route the run chose
+	 * for the model asked for then: its usage limit is the old provider's, not one the new requested model shares.
+	 */
+	#requestedChangedAt: number | undefined;
 	#activeFallbackCreditRedemption?: {
 		targetSelector: string;
 		handle: AnthropicFallbackCreditHandle;
@@ -791,8 +749,8 @@ export class TurnRecovery {
 	#keyCommandRetryCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
 	// Three fields sit near the word "serve" and are deliberately distinct:
-	// `#activeRetryFallback.served` gates the one-shot `retry_fallback_succeeded`
-	// event for the current arm, `#fallbackRouted` says how the CURRENT model was
+	// `#routedFallback.served` gates the one-shot `retry_fallback_succeeded`
+	// event for the current route, `#fallbackRouted` says how the CURRENT model was
 	// reached, and `#lastServed` is the session's attribution. A fallback flipping
 	// to served does not by itself move attribution — only a settled turn does.
 	/**
@@ -821,8 +779,7 @@ export class TurnRecovery {
 	/**
 	 * Session whose current model was reached by fallback routing rather than by
 	 * the configured primary, or `undefined` when it was not. Tracked separately
-	 * from {@link #activeRetryFallback} because the Fireworks Fast degrade swaps
-	 * models without arming a chain, and anchored like {@link #lastServed}:
+	 * from {@link #routedFallback}, and anchored like {@link #lastServed}:
 	 * switching transcripts in place must not describe a fresh session's model
 	 * with how the previous one was routed.
 	 */
@@ -846,20 +803,26 @@ export class TurnRecovery {
 		this.#host = host;
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		this.#exclusiveRetryFallbackRole = options.exclusiveRetryFallbackRole;
-		if (options.initialRetryFallback) {
-			this.#activeRetryFallback = {
-				...options.initialRetryFallback,
-				lastAppliedFallbackThinkingLevel: host.configuredThinkingLevel(),
-				pinned: options.initialRetryFallback.pinned ?? false,
-			};
-			this.#markFallbackRouted();
-		}
+		this.#modelCandidates = options.modelCandidates;
 		if (!options.deferFallbackChainValidation) this.validateRetryFallbackChains();
 	}
 
 	/** Current automatic retry attempt. */
 	get attempt(): number {
 		return this.#retryAttempt;
+	}
+
+	/**
+	 * The candidates a list gave the session's requested model: they lead that model's chains while the session's
+	 * last model change records their role, and their tail follows them ({@link routeCandidates}). They are this
+	 * session's alone; a session switch sets the destination transcript's (`model-candidates`), or none.
+	 */
+	get modelCandidates(): ModelCandidates | undefined {
+		return this.#modelCandidates;
+	}
+
+	set modelCandidates(candidates: ModelCandidates | undefined) {
+		this.#modelCandidates = candidates;
 	}
 
 	/** Promise settled when the active retry saga finishes. */
@@ -876,6 +839,10 @@ export class TurnRecovery {
 
 	#markFallbackRouted(): void {
 		this.#fallbackRoutedFor = this.#host.sessionManager.getSessionId();
+	}
+
+	#servingThinkingLevel(): ThinkingLevel | undefined {
+		return this.#host.servingThinkingLevel ? this.#host.servingThinkingLevel() : this.#host.thinkingLevel();
 	}
 
 	/**
@@ -897,7 +864,7 @@ export class TurnRecovery {
 		if (!model) return undefined;
 		// Polled per streaming event and per render, so the pre-first-turn window
 		// must not format a selector on every call.
-		const level = this.#host.thinkingLevel();
+		const level = this.#servingThinkingLevel();
 		const cached = this.#bootstrapCache;
 		if (cached && cached.model === model && cached.level === level && cached.routed === this.#fallbackRouted) {
 			return cached.value;
@@ -993,7 +960,7 @@ export class TurnRecovery {
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
 		const model = this.#host.model();
 		if (model) {
-			const level = this.#host.thinkingLevel();
+			const level = this.#servingThinkingLevel();
 			this.#lastServed = {
 				attribution: {
 					selector: formatRetryFallbackSelector(model, level),
@@ -1010,13 +977,14 @@ export class TurnRecovery {
 		// before a request without ever incrementing `#retryAttempt`, and it still
 		// owns every turn it serves. Gating this on the saga left such a fallback
 		// permanently unproven, hiding it from observers for the whole session.
-		if (this.#activeRetryFallback && !this.#activeRetryFallback.served && model) {
-			this.#activeRetryFallback.served = true;
+		if (this.#routedFallback && !this.#routedFallback.served && model) {
+			this.#routedFallback.served = true;
 			await this.#host.emitSessionEvent({
 				type: "retry_fallback_succeeded",
 				model:
-					this.#lastServed?.attribution.selector ?? formatRetryFallbackSelector(model, this.#host.thinkingLevel()),
-				role: this.#activeRetryFallback.role,
+					this.#lastServed?.attribution.selector ??
+					formatRetryFallbackSelector(model, this.#servingThinkingLevel()),
+				role: this.#routedFallback.role,
 			});
 		}
 		if (this.#retryAttempt === 0) {
@@ -1278,16 +1246,9 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Restores the configured primary after fallback cooldown expiry.
-	 * @returns true when the active model was actually switched back to the
-	 * primary, so callers can re-run the pre-send context-fit check against the
-	 * reverted (possibly smaller) window before issuing the next request.
+	 * Applies model fallback policy from live usage health before a model call: a spent route is cooled
+	 * (no switch), so the guard holds the call and the next run's route hook serves on the fallback.
 	 */
-	maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		return this.#maybeRestoreRetryFallbackPrimary();
-	}
-
-	/** Applies model fallback policy from live usage health before a turn starts. */
 	maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		return this.#maybeApplyUsageAwareFallback(signal, confirmer);
 	}
@@ -1295,6 +1256,23 @@ export class TurnRecovery {
 	/** Applies automatic retry, credential rotation, and model fallback policy. */
 	handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		return this.#handleRetryableError(message, options);
+	}
+
+	/**
+	 * Whether the session left `provider`, the provider `message`'s request went to: the route now serving is
+	 * another provider's, or the requested model changed after that request went out (a person's choice during the
+	 * run, which keeps the run's route) and names another provider, which the next run goes to. A usage limit of
+	 * such a request is the old provider's: it marks no credential the session uses and spends none of its retries.
+	 */
+	#sessionLeftProvider(provider: string, message: AssistantMessage, serving: Model): boolean {
+		if (provider !== serving.provider) return true;
+		const requested = this.#host.requestedModel();
+		return (
+			requested !== undefined &&
+			requested.provider !== provider &&
+			this.#requestedChangedAt !== undefined &&
+			this.#requestedChangedAt >= message.timestamp
+		);
 	}
 
 	/**
@@ -1309,7 +1287,7 @@ export class TurnRecovery {
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
-		if (requestProvider !== undefined && requestProvider !== activeModel.provider) return false;
+		if (requestProvider !== undefined && this.#sessionLeftProvider(requestProvider, message, activeModel)) return false;
 
 		let recorded = this.#usageLimitOutcomes.get(message);
 		if (!recorded) {
@@ -1401,6 +1379,7 @@ export class TurnRecovery {
 	 */
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
+		this.#heldRoutes.clear();
 		this.#refusedModels.clear();
 		this.#refusedIdentities.clear();
 		this.#walkExcludedProvider = undefined;
@@ -2511,12 +2490,30 @@ export class TurnRecovery {
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
 		return {
 			chains: this.#getRetryFallbackChains(),
-			getModelRole: role => this.#host.settings.getModelRole(role),
+			getModelRole: role => this.#roleSelector(role),
 			modelLookup: this.#host.modelRegistry,
 		};
 	}
+
+	/**
+	 * The configured chains, with the session's own list ({@link modelCandidates}) leading them under its role, as
+	 * a role installed ahead of every configured chain: another role assigned the same model cannot capture it.
+	 */
 	#getRetryFallbackChains(): RetryFallbackChains {
-		return getRetryFallbackChains(this.#host.settings);
+		const configured = getRetryFallbackChains(this.#host.settings);
+		const candidates = this.#modelCandidates;
+		if (!candidates) return configured;
+		const chains: RetryFallbackChains = { [candidates.role]: candidates.chain };
+		for (const key in configured) {
+			if (key !== candidates.role) chains[key] = configured[key];
+		}
+		return chains;
+	}
+
+	/** The selector `role` is assigned: the session's own list's requested model for its role, else the setting's. */
+	#roleSelector(role: string): string | undefined {
+		const candidates = this.#modelCandidates;
+		return candidates?.role === role ? candidates.primary : this.#host.settings.getModelRole(role);
 	}
 
 	/**
@@ -2585,40 +2582,6 @@ export class TurnRecovery {
 		return changed;
 	}
 
-	#getRetryFallbackRevertPolicy(): RetryFallbackRevertPolicy {
-		return getRetryFallbackRevertPolicy(this.#host.settings);
-	}
-
-	/**
-	 * Clears fallback ownership after an explicit model change or a restore. A runtime move no turn
-	 * served yet goes with it: the model that serves next was not chosen by that fallback (`/model`,
-	 * a prewalk), and a restore notes its own move after clearing.
-	 */
-	clearActiveRetryFallback(): void {
-		this.#activeRetryFallback = undefined;
-		this.#fallbackRoutedFor = undefined;
-		this.#servingChange = undefined;
-	}
-
-	/**
-	 * Whether a fallback entry is passed over: in cooldown, by its own string or by the key of
-	 * `model`, the model it resolves to, or a route a `cyber_policy` refusal cooled
-	 * (`cyber-policy-closure.ts`). A cooldown is keyed by the model that
-	 * failed, its `provider/id` and route (`noteRetryFallbackCooldown`), so any other spelling that
-	 * resolves to it (an alias such as `pi/<role>`, an id without the catalog revision suffix) is in
-	 * cooldown while that model is.
-	 */
-	isRetryFallbackEntrySuppressed(selector: RetryFallbackSelector, model: Model): boolean {
-		if (
-			this.#host.modelRegistry.isSelectorSuppressed(selector.raw) ||
-			this.#host.modelRegistry.isSelectorSuppressed(formatModelStringWithRouting(model))
-		) {
-			return true;
-		}
-		const closure = this.#host.cyberPolicyClosure?.();
-		return closure?.active === true && closure.isClosed(model);
-	}
-
 	/**
 	 * Records an OpenAI `cyber_policy` refusal (a failed assistant message or a thrown error). The
 	 * refusal judges the request's content, and every copy sent again to OpenAI adds a refusal to the
@@ -2633,51 +2596,198 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The routes a run may go to, in order: `requested`, then the models of its fallback chain that
-	 * resolve and have configured auth, each with the spelling that named it and the effort that
-	 * spelling names. With model fallback off (or disabled for the session), `requested` alone.
+	 * The routes a run may go to, in order: `requested`; for a Fireworks Fast model its Standard model
+	 * (Fast and Standard are one candidate pair, whatever `retry.modelFallback` says, except for a session
+	 * held to its own chain); then the models of `requested`'s fallback chain that resolve and have
+	 * configured auth, each with the spelling that named it and the effort that spelling names, and after
+	 * them the models of each named model's own chain, so a chain is reachable from the end of another.
+	 * A route appears once (routes compare as strings, `@upstream` included). With model fallback off (or
+	 * disabled for the session), `requested` and its Standard model alone.
 	 */
 	routeCandidates(requested: Model): RouteCandidate[] {
 		const requestedSelector = formatRetryFallbackSelector(requested, this.#host.thinkingLevel());
-		const candidates: RouteCandidate[] = [{ model: requested, spelling: requestedSelector }];
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return candidates;
-		const role = this.resolveRetryFallbackRole(requestedSelector, requested);
-		if (!role) return candidates;
+		const candidates: RouteCandidate[] = [{ model: requested, spelling: requestedSelector, requested: true }];
+		const routes = new Set([formatModelStringWithRouting(requested)]);
+		const add = (candidate: RouteCandidate): boolean => {
+			const route = formatModelStringWithRouting(candidate.model);
+			if (routes.has(route)) return false;
+			routes.add(route);
+			candidates.push(candidate);
+			return true;
+		};
 		const registry = this.#host.modelRegistry;
-		for (const entry of this.findRetryFallbackCandidates(role, requestedSelector, requested)) {
+		if (
+			this.#exclusiveRetryFallbackRole === undefined &&
+			requested.provider === "fireworks" &&
+			isFireworksFastModelId(requested.id)
+		) {
+			const standard = registry.find("fireworks", toFireworksBaseModelId(requested.id));
+			if (standard) add({ model: standard, spelling: formatModelStringWithRouting(standard) });
+		}
+		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return candidates;
+		const walked: Array<{ selector: string; model: Model }> = [{ selector: requestedSelector, model: requested }];
+		// The session's own role (a list's or a spawn's, recorded with the requested model) leads the requested
+		// model's chains: its own chain key, possibly empty, does not hide the candidates the list gave it.
+		const sessionRole = this.#sessionListRole();
+		for (let index = 0; index < walked.length; index++) {
+			const { selector, model: from } = walked[index];
+			const roles =
+				index === 0 && sessionRole
+					? this.retryFallbackChainKeys(selector, from, { pinnedRole: sessionRole })
+					: this.retryFallbackChainKeys(selector, from);
+			for (const role of roles) {
+				for (const entry of this.findRetryFallbackCandidates(role, selector, from)) {
+					const model =
+						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
+						registry.find(entry.provider, entry.id);
+					if (!model || !registry.hasConfiguredAuth(model)) continue;
+					const autoThinking = entry.thinkingLevel === AUTO_THINKING;
+					const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
+					if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
+						walked.push({ selector: entry.raw, model });
+				}
+			}
+		}
+		// After the requested model's chains: the list's tail (a spawn's default chain, the parent's model). A session
+		// held to its own chain walks that chain and no other, so it takes no tail.
+		const tail = this.#exclusiveRetryFallbackRole === undefined ? this.#modelCandidates?.tail : undefined;
+		for (const selector of tail ?? []) {
 			const model =
-				resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
-				registry.find(entry.provider, entry.id);
-			if (!model || !registry.hasConfiguredAuth(model)) continue;
-			const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
-			candidates.push({ model, spelling: entry.raw, thinkingLevel });
+				resolveModelOverride([selector], registry, this.#host.settings).model ??
+				resolveSpawnModelIdentity(selector, registry);
+			if (model && registry.hasConfiguredAuth(model)) add({ model, spelling: selector });
 		}
 		return candidates;
 	}
 
 	/**
-	 * Goes on with a turn OpenAI refused (`cyber_policy`), or whose call the hold then held, while the
-	 * hold closes the route serving it. The refusal already cooled every OpenAI route
-	 * ({@link recordCyberPolicyRefusal}), and no same-model retry applies to it. The refused reply and
-	 * the synthetic result of each tool call in it leave the context and the stored branch
-	 * ({@link #dropRefusedTurn}), and the turn goes on in a new run of the retry saga: that run's route
-	 * hook chooses the next model of the requested model's chain that is not cooling. False, and the
-	 * turn ends on the refusal as before, when model fallback is off or no model of the chain is open or
-	 * comes open within `retry.maxDelayMs`.
+	 * The role a list or a spawn installed the requested model's candidates under (`session:list`, a
+	 * `subagent:` role), when the session's last model change records the session's own list's role or one
+	 * with a configured chain; a session held to its named models answers its own role.
 	 */
-	async continueAfterCyberPolicyRefusal(message: AssistantMessage): Promise<boolean> {
-		if (message.stopReason !== "error" || !AIError.isCyberPolicyRefusal(message)) return false;
-		const retrySettings = cfgRetry.get(this.#host.settings);
-		if (!retrySettings.enabled || !retrySettings.modelFallback || this.#host.modelFallbackDisabled?.()) return false;
-		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
-		const serving = this.#host.model();
-		if (!serving || !this.#host.cyberPolicyClosure?.().isClosed(serving)) return false;
-		const open = await this.#host.modelRouter().choose({
-			candidates: this.routeCandidates(this.#host.requestedModel() ?? serving),
+	#sessionListRole(): string | undefined {
+		if (this.#exclusiveRetryFallbackRole !== undefined) return this.#exclusiveRetryFallbackRole;
+		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
+		if (!role || role === "default") return undefined;
+		if (role === this.#modelCandidates?.role) return role;
+		return Object.hasOwn(cfgRetryFallbackChains.get(this.#host.settings), role) ? role : undefined;
+	}
+
+	/**
+	 * What the router is asked for a run whose requested model is `requested`: its candidates
+	 * ({@link routeCandidates}), the session's effort cap, and the turn's own tests of a candidate. A
+	 * candidate the turn passes over (`excludes`): a model that made a classifier refusal in the turn
+	 * (under any name: `#refusedInTurn`), a model of the provider a long usage limit left
+	 * (`#walkExcludedProvider`), and a route the turn's walk held back (`#heldRoutes`: a fallback it left,
+	 * the requested model it left until the next walk, a same-provider Anthropic model while the signer of
+	 * the replayed thinking is retried, or a model that would forfeit a live refusal credit). With
+	 * `retry.usageAwareFallback` on, a candidate whose usage is spent does not
+	 * serve (`admits`). The agent's route hook, the side requests and the record site all ask this one
+	 * request, so the route the record site counts on is the route the next run takes.
+	 */
+	routeRequest(requested: Model, failed?: AssistantMessage): Omit<RouteRequest<RouteCandidate>, "signal"> {
+		const usageAware = cfgRetryUsageAwareFallback.get(this.#host.settings);
+		const candidates = this.routeCandidates(requested);
+		// A candidate whose window cannot hold the context is passed over while another candidate that can serve
+		// (not cooling, not held back by the turn) holds it; when none does, each stays a candidate and the run
+		// compacts to fit the route it takes (or stops on the overflow).
+		const turnExcludes = (model: Model): boolean =>
+			this.#refusedInTurn(model) ||
+			this.#walkExcludedProvider === model.provider ||
+			this.#heldRoutes.has(formatModelStringWithRouting(model));
+		const fitting = new Map<string, boolean>();
+		const fits = (model: Model): boolean => {
+			const route = formatModelStringWithRouting(model);
+			let fit = fitting.get(route);
+			if (fit === undefined) {
+				// Measured as the next run sends it: without the failed reply the record site drops (`failed`).
+				fit = this.#host.contextFitsModel(model, failed);
+				fitting.set(route, fit);
+			}
+			return fit;
+		};
+		let anotherFits: boolean | undefined;
+		const unfit = (model: Model): boolean => {
+			if (fits(model)) return false;
+			const router = this.#host.modelRouter();
+			anotherFits ??= candidates.some(
+				candidate =>
+					!turnExcludes(candidate.model) &&
+					// The route the failure came from serves no retry the record site walks away from.
+					(failed === undefined ||
+						candidate.model.provider !== failed.provider ||
+						candidate.model.id !== failed.model) &&
+					router.cooldown(candidate.model, candidate.spelling) === undefined &&
+					fits(candidate.model),
+			);
+			return anotherFits;
+		};
+		return {
+			candidates,
 			ceiling: this.#host.thinkingLevelCeiling(),
-			key: false,
-		});
-		if (open.kind !== "model" && open.kind !== "wait") return false;
+			// The requested model is asked first whatever its occupancy: a context over its window compacts for it.
+			excludes: candidate =>
+				turnExcludes(candidate.model) || (candidate.requested !== true && unfit(candidate.model)),
+			// The usage check of a candidate: a spent plan passes over until its reset time; a plan at its reserve,
+			// or held by a short account-policy block, serves only when no candidate after it can (`"reserve"`),
+			// unless a person confirms reserve spending before the call.
+			admits: usageAware
+				? async (candidate, signal) => {
+						const health = await this.#readCandidateUsage(
+							candidate.model,
+							() => signal?.aborted === true,
+							signal,
+						);
+						if (health === "stale" || health === undefined) return true;
+						if (isUsageSpent(health)) {
+							const now = Date.now();
+							return health.accounts.every(
+								account =>
+									account.state === "healthy" || (account.resetsAt !== undefined && account.resetsAt <= now),
+							);
+						}
+						if (health.state === "depleted") return "reserve";
+						if (health.state !== "reserve") return true;
+						// Fail-closed refuses reserve spending outright; confirm with a person to ask admits it (the check
+						// before the call asks); otherwise the reserve serves only after the candidates after it.
+						const policy = cfgRetryUsageReservePolicy.get(this.#host.settings);
+						if (policy === "fail-closed") return false;
+						return policy === "confirm" && this.#host.hasUsageFallbackConfirmer?.() === true ? true : "reserve";
+					}
+				: undefined,
+		};
+	}
+
+	/**
+	 * Goes on with a turn whose route cannot take another request now: OpenAI refused it
+	 * (`cyber_policy`) or the hold then held its call, while the hold closes the route serving it; or the
+	 * process's guard held its call because the route cools (`model-cooldown-guard.ts`). The refusal
+	 * already cooled every OpenAI route ({@link recordCyberPolicyRefusal}), a held call's route already
+	 * cools, and no same-model retry applies to either. The failed reply and the synthetic result of each
+	 * tool call in it leave the context and the stored branch ({@link #dropRefusedTurn}), and the turn goes
+	 * on in a new run of the retry saga: that run's route hook chooses the next model of the requested
+	 * model's chain that is not cooling, waits for the soonest within `retry.maxDelayMs`, or ends the turn
+	 * with the retryable `model_cooldown` stop past it. False, and the turn ends on the error as before,
+	 * when retries or model fallback are off, or no model of the chain can serve and none is cooling.
+	 */
+	async continueOnNextRoute(message: AssistantMessage): Promise<boolean> {
+		if (message.stopReason !== "error") return false;
+		const serving = this.#host.model();
+		if (!serving) return false;
+		const cyberPolicy = AIError.isCyberPolicyRefusal(message);
+		if (cyberPolicy) {
+			if (!this.#host.cyberPolicyClosure?.().isClosed(serving)) return false;
+		} else if (!isModelCooldownHold(message)) {
+			return false;
+		}
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled) return false;
+		if (cyberPolicy && (!retrySettings.modelFallback || this.#host.modelFallbackDisabled?.())) return false;
+		if (this.#host.abortInProgress() || this.#host.isDisposed()) return false;
+		const open = await this.#host
+			.modelRouter()
+			.choose({ ...this.routeRequest(this.#host.requestedModel() ?? serving), admits: undefined, key: false });
+		if (open.kind === "none" || open.kind === "aborted") return false;
 
 		const generation = this.#host.promptGeneration();
 		this.#beginRetryAttempt();
@@ -2699,9 +2809,104 @@ export class TurnRecovery {
 			if (this.#retryAbortController !== retryAbortController) return false;
 			return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
 		}
+		this.#lastFailureReason = `Request failed: ${message.errorMessage ?? "provider returned an error without details"}`;
 		await this.#dropRefusedTurn(message);
 		this.#scheduleRetryContinue(message, generation, retryAbortController);
 		return true;
+	}
+
+	/**
+	 * Follows a route the run's hook installed in place of the one before (`from`): while the session
+	 * serves on a route other than its requested model, its turns are fallback-routed; the move is noted
+	 * for `retry.fallbackNotice` and announced as `retry_fallback_applied`, with the failure the record site
+	 * recorded as its reason, else why the router passed over the routes before `to` (`passedOver`). A run
+	 * back on the requested model ends the fallback. A refusal credit the walk queued for `to` stays only
+	 * while the run sends the request surface (system prompt, tools) it was refused with (`surfaceKept`,
+	 * read after the event's listeners ran: one may rebuild the prompt).
+	 */
+	async onRouteInstalled(
+		from: Model,
+		to: Model,
+		requested: Model | undefined,
+		surfaceKept: () => boolean,
+		passedOver?: string,
+	): Promise<void> {
+		this.#usageLimitFailedCredentialIds.clear();
+		try {
+			await this.#announceRouteInstalled(from, to, requested, passedOver);
+		} finally {
+			const credit = this.#activeFallbackCreditRedemption;
+			if (credit && (credit.targetSelector !== `${to.provider}/${to.id}` || !surfaceKept())) {
+				this.#activeFallbackCreditRedemption = undefined;
+			}
+		}
+	}
+
+	async #announceRouteInstalled(
+		from: Model,
+		to: Model,
+		requested: Model | undefined,
+		passedOver: string | undefined,
+	): Promise<void> {
+		const fromSelector = formatRetryFallbackSelector(from, this.#host.thinkingLevel());
+		const toRoute = formatModelStringWithRouting(to);
+		if (!requested || toRoute === formatModelStringWithRouting(requested)) {
+			// A return is a move only from a fallback this transcript served on (a new session starts fresh).
+			const returning = this.#fallbackRouted;
+			this.#fallbackRoutedFor = undefined;
+			this.#routedFallback = undefined;
+			if (returning) this.#noteServingChange(fromSelector, from, "The primary model is available again.");
+			return;
+		}
+		this.#markFallbackRouted();
+		const reason = this.#lastFailureReason ?? passedOver;
+		this.#lastFailureReason = undefined;
+		this.#routedFallback = { role: this.resolveRetryFallbackRole(fromSelector, from) ?? "fallback", served: false };
+		this.#noteServingChange(fromSelector, from, reason);
+		await this.#host.emitSessionEvent({
+			type: "retry_fallback_applied",
+			from: fromSelector,
+			to: toRoute,
+			role: this.#routedFallback.role,
+			reason,
+		});
+	}
+
+	/**
+	 * Follows the route a run's hook kept (`route`, the agent's model already): one that a choice between runs, a
+	 * resume or startup installed without a hook. The run's attribution then matches its route, as an installed
+	 * route's does ({@link onRouteInstalled}): a route other than the requested model is a fallback of it, the move
+	 * announced from the requested model as `retry_fallback_applied`, and a route that is the requested model ends
+	 * any fallback.
+	 */
+	async onRouteKept(route: Model, requested: Model | undefined, passedOver?: string): Promise<void> {
+		if (requested && formatModelStringWithRouting(route) !== formatModelStringWithRouting(requested)) {
+			if (!this.#fallbackRouted) await this.#announceRouteInstalled(requested, route, requested, passedOver);
+			return;
+		}
+		this.#fallbackRoutedFor = undefined;
+		this.#routedFallback = undefined;
+	}
+
+	/**
+	 * The requested model changed (a person's, an extension's or prewalk's choice): the session no longer
+	 * serves on a fallback of the model before, and a move no turn was served on owes no notice.
+	 */
+	onRequestedModelChanged(): void {
+		this.#fallbackRoutedFor = undefined;
+		this.#routedFallback = undefined;
+		this.#servingChange = undefined;
+		this.#lastFailureReason = undefined;
+		this.#requestedChangedAt = Date.now();
+	}
+
+	/** Ends a retry saga whose continued run the route hook stopped before any request (`model_cooldown`). */
+	async endRetryOnRouteStop(stop: AgentRouteStop): Promise<void> {
+		if (this.#retryAttempt === 0) return;
+		await this.#closeRetrySaga(
+			{ success: false, attempt: this.#retryAttempt, finalError: stop.reason, resetAtMs: stop.retryAtMs },
+			{},
+		);
 	}
 
 	/**
@@ -2736,16 +2941,6 @@ export class TurnRecovery {
 			.slice(branch.findIndex(entry => entry.id === droppedEntryId) + 1)
 			.filter(entry => entry.type !== "message" || !isRefusedCallResult(entry.message));
 		if (kept.length > 0) this.#host.sessionManager.appendEntryCopies(kept);
-	}
-
-	/** Records the cooldown that should suppress a failing selector. */
-	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void {
-		let cooldownMs = retryAfterMs;
-		if (!cooldownMs || cooldownMs <= 0) {
-			const reason = parseRateLimitReason(errorMessage);
-			cooldownMs = reason === "UNKNOWN" ? 5 * 60 * 1000 : calculateRateLimitBackoffMs(reason);
-		}
-		this.#host.modelRegistry.suppressSelector(currentSelector, Date.now() + cooldownMs);
 	}
 
 	/**
@@ -2794,7 +2989,7 @@ export class TurnRecovery {
 		currentModel: Model | null | undefined = this.#host.model(),
 		options?: { pinnedRole?: string; roleHint?: string },
 	): string[] {
-		const pinned = options?.pinnedRole ?? this.#activeRetryFallback?.role;
+		const pinned = options?.pinnedRole;
 		const current = this.resolveRetryFallbackRole(currentSelector, currentModel, options?.roleHint);
 		if (!pinned) return current ? [current] : [];
 		return current && current !== pinned ? [pinned, current] : [pinned];
@@ -2808,7 +3003,7 @@ export class TurnRecovery {
 	#liveRetryRoleHint(currentModel: Model | null | undefined): string | undefined {
 		const role = this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true });
 		if (!role || !currentModel) return undefined;
-		const configured = this.#host.settings.getModelRole(role);
+		const configured = this.#roleSelector(role);
 		if (!configured) return undefined;
 		const resolved = resolveModelOverride([configured], this.#host.modelRegistry, this.#host.settings);
 		return resolved.model && modelsAreEqual(resolved.model, currentModel) ? role : undefined;
@@ -2831,9 +3026,6 @@ export class TurnRecovery {
 	}
 
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
-		// The walk's exclusion binds this one check, so it is read and cleared first.
-		const excludeProvider = this.#walkExcludedProvider;
-		this.#walkExcludedProvider = undefined;
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
@@ -2892,8 +3084,30 @@ export class TurnRecovery {
 		}
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
 
-		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal, excludeProvider);
-		if (!fallback) return false;
+		// Whether another candidate of the requested model's chain can take the turn: the check before a
+		// model call passes over a depleted or reserve fallback, and the model in use.
+		const currentRoute = formatModelStringWithRouting(currentModel);
+		const request = this.routeRequest(this.#host.requestedModel() ?? currentModel);
+		const fallback = await this.#host.modelRouter().choose({
+			...request,
+			excludes: candidate =>
+				formatModelStringWithRouting(candidate.model) === currentRoute || request.excludes?.(candidate) === true,
+			admits: async (candidate, candidateSignal) => {
+				const candidateHealth = await this.#readCandidateUsage(
+					candidate.model,
+					() => candidateSignal?.aborted === true,
+					candidateSignal,
+				);
+				return (
+					candidateHealth === "stale" ||
+					candidateHealth === undefined ||
+					(candidateHealth.state !== "depleted" && candidateHealth.state !== "reserve")
+				);
+			},
+			signal,
+		});
+		if (signal.aborted || fallback.kind !== "model") return false;
+		const fallbackSelector = fallback.candidate.spelling ?? formatModelStringWithRouting(fallback.candidate.model);
 
 		let shouldFallback = health.state === "depleted" || reservePolicy === "auto" || !confirmer;
 		if (!shouldFallback && health.state === "reserve" && confirmer) {
@@ -2907,7 +3121,7 @@ export class TurnRecovery {
 				confirmer,
 				{
 					from: currentSelector,
-					to: fallback.selector.raw,
+					to: fallbackSelector,
 					remainingPercent: remainingFraction === undefined ? undefined : Math.max(0, remainingFraction * 100),
 				},
 				signal,
@@ -2925,31 +3139,38 @@ export class TurnRecovery {
 			return false;
 		}
 		this.#usageReserveApproval = undefined;
-		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
-			pinFallback: true,
-			apiKey: fallback.apiKey,
-			signal,
-			reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
+		// No switch here: the spent usage cools the route, so the process's guard sends it no request and the
+		// next run's route hook serves the turn on the fallback (the one choice of a run's route).
+		this.#lastFailureReason = describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings));
+		// The route serves again when its first account's usage resets, when the provider says when that is.
+		const resets = health.accounts.flatMap(account =>
+			account.resetsAt !== undefined && account.resetsAt > Date.now() ? [account.resetsAt] : [],
+		);
+		this.#host.modelRouter().recordFailure(currentModel, {
+			cause: "usage",
+			errorMessage: this.#lastFailureReason,
+			untilMs: resets.length > 0 ? Math.min(...resets) : undefined,
 		});
+		return true;
 	}
 
 	/**
-	 * Switches off a model whose provider has no usable credential onto the first
-	 * keyed fallback candidate. Unpinned, so the primary is restored once its
-	 * credential returns.
+	 * Whether the next run can be served though `keyless`, the route prompt setup read a key for (the one
+	 * serving the session), has no usable credential: the router's answer for the run, its requested model
+	 * first, passing over `keyless` alone, finds a candidate with a key, or one that is cooling (the run then
+	 * waits for it, or ends with the retryable stop). A requested model that serves again after a fallback
+	 * served it counts. Prompt setup reports the missing key only when no candidate can serve.
 	 */
-	async applyMissingCredentialFallback(signal: AbortSignal): Promise<boolean> {
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
-		const currentModel = this.#host.model();
-		if (!currentModel) return false;
-		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
-		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal, undefined);
-		if (!fallback) return false;
-		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
-			apiKey: fallback.apiKey,
+	async hasRouteWithoutKeyOf(keyless: Model, signal: AbortSignal): Promise<boolean> {
+		const request = this.routeRequest(this.#host.requestedModel() ?? keyless);
+		const keylessRoute = formatModelStringWithRouting(keyless);
+		const answer = await this.#host.modelRouter().choose({
+			...request,
+			excludes: candidate =>
+				formatModelStringWithRouting(candidate.model) === keylessRoute || request.excludes?.(candidate) === true,
 			signal,
-			reason: `no credential for ${currentModel.provider}`,
 		});
+		return answer.kind === "model" || answer.kind === "wait" || answer.kind === "blocked";
 	}
 
 	/**
@@ -2989,94 +3210,6 @@ export class TurnRecovery {
 			// Unknown usage fails open for an otherwise valid fallback.
 			return stale() ? "stale" : undefined;
 		}
-	}
-
-	/** First keyed, eligible fallback candidate; undefined when none or when the walk went stale. */
-	#findKeyedRetryFallback(
-		currentSelector: string,
-		currentModel: Model,
-		signal: AbortSignal,
-		excludeProvider: string | undefined,
-	): Promise<(RetryFallbackEntry & { apiKey: string }) | undefined> {
-		return this.#searchKeyedRetryFallback(
-			this.#retryFallbackEntries(
-				this.retryFallbackChainKeys(currentSelector, currentModel),
-				currentSelector,
-				currentModel,
-			),
-			() => signal.aborted || !modelsAreEqual(this.#host.model(), currentModel),
-			undefined,
-			signal,
-			// The check before a model call and the switch off a model with no
-			// credential pass over a depleted or reserve fallback.
-			health => health.state === "depleted" || health.state === "reserve",
-			excludeProvider,
-		);
-	}
-
-	/** The candidates after `currentSelector` in each chain of `roles`, in order. */
-	*#retryFallbackEntries(
-		roles: string[],
-		currentSelector: string,
-		currentModel: Model,
-		options?: { wrapAround?: boolean },
-	): Generator<RetryFallbackEntry> {
-		for (const role of roles) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, currentModel, options)) {
-				yield { role, selector };
-			}
-		}
-	}
-
-	/**
-	 * The check before a model call and the fallback walk share this search. It
-	 * answers the first entry that resolves to a model with configured auth, is
-	 * not in cooldown by its own string or by that model
-	 * (`isRetryFallbackEntrySuppressed`, so another spelling of a model in
-	 * cooldown, such as an alias `pi/<role>`, is passed over), resolves to no
-	 * model that refused in the turn (`#refusedInTurn`) and to no model of
-	 * `excludeProvider`, fits the effort ceiling and the context without
-	 * `excludedMessage`, reads no usage `passOverUsage` passes over, and gives a
-	 * key, with that key and the model the entry resolves to. A key read that
-	 * throws passes over the entry.
-	 * Undefined when no entry passes, or once `stale()` is true.
-	 */
-	async #searchKeyedRetryFallback(
-		entries: Iterable<RetryFallbackEntry>,
-		stale: () => boolean,
-		excludedMessage: AssistantMessage | undefined,
-		signal: AbortSignal,
-		passOverUsage: (health: ModelUsageHealth) => boolean,
-		excludeProvider: string | undefined,
-	): Promise<(RetryFallbackEntry & { apiKey: string; model: Model }) | undefined> {
-		const ceiling = this.#host.thinkingLevelCeiling();
-		for (const { role, selector: candidate } of entries) {
-			const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
-			const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
-			if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
-			if (this.isRetryFallbackEntrySuppressed(candidate, candidateModel)) continue;
-			if (this.#refusedInTurn(candidateModel)) continue;
-			if (excludeProvider === candidateModel.provider) continue;
-			if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
-			// Skip a candidate whose window cannot hold the live context so we
-			// never switch onto an oversized request (issue #8065).
-			if (!this.#host.contextFitsModel(candidateModel, excludedMessage)) continue;
-			const candidateHealth = await this.#readCandidateUsage(candidateModel, stale, signal);
-			if (candidateHealth === "stale") return undefined;
-			if (candidateHealth && passOverUsage(candidateHealth)) continue;
-			if (stale()) return undefined;
-			let apiKey: string | undefined;
-			try {
-				apiKey = await this.#host.modelRegistry.getApiKey(candidateModel, this.#host.sessionId(), { signal });
-			} catch {
-				if (stale()) return undefined;
-				continue;
-			}
-			if (stale()) return undefined;
-			if (!apiKey) continue;
-			return { role, selector: candidate, apiKey, model: candidateModel };
-		}
-		return undefined;
 	}
 
 	/**
@@ -3142,497 +3275,170 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Whether applying `candidate` at `selector`'s thinking level would leave the
-	 * request unchanged: the same routed model identity (provider, id AND the
-	 * `@upstream` route `formatModelStringWithRouting` preserves) and the same
-	 * effective thinking level after the ceiling clamp in
-	 * {@link applyRetryFallbackCandidate} and the per-model clamp in
-	 * `setThinkingLevel`. A different route or a different effective level is a
-	 * real change of request and stays eligible. A selector that names no level
-	 * keeps the session's level.
+	 * The one record site's choice after a failure that walks (sami's rule decides which do), made
+	 * before anything is recorded, so no same-model retry goes to a route it just cooled:
+	 * - `switch`: another candidate of the requested model's chain can serve now (not cooling, its
+	 *   effort within the cap, a key): the failed route's cooldown is recorded, and the next run's route
+	 *   hook serves the turn on that candidate;
+	 * - `await`: none can now but one is cooling, and no same-model retry is worth taking: the cooldown
+	 *   is recorded and the next run's hook waits for the soonest cooldown within `retry.maxDelayMs`, or
+	 *   ends the turn with the retryable `model_cooldown` stop past it. Like a switch, it takes no
+	 *   same-model retry budget: the wait bound and the cooldowns end a saga whose models keep failing;
+	 * - `same`: none can serve now and sami's rule retries the failed model: rather than wait for a
+	 *   cooling one (`sameModelRetry`), or when no other route can serve at all (`retriesFailedRoute`,
+	 *   also for a rate limit that `retry.rateLimitWalksChain` walks): nothing is recorded, since the
+	 *   guard would refuse that retry on a cooling route, and the policy retries the failed model;
+	 * - `end`: no other route can serve and none is cooling (or there is no other candidate at all), and
+	 *   no same-model retry follows: the walk found nothing, the cooldown is recorded, and the policy ends
+	 *   the turn. With no other candidate at all, a usage limit (a billing cap included) records none: the
+	 *   account is the credential store's to hold until its reset, a saved reset or a top-up, and the
+	 *   session's next request on that model is sami's same-model recovery from it, which a route cooldown
+	 *   would outlast;
+	 * - `cancelled`: an abort stopped the key reads.
+	 * The failed route is the serving model's `provider/id` with its `@upstream`; a classifier refusal
+	 * cools it too (`cause: "refusal"`, the fixed 5 minutes), and keeps the refused model out of the rest
+	 * of the saga besides. The route the walk leaves is held back (`#heldRoutes`), so the run the walk
+	 * chose takes the turn: a fallback for the rest of the saga, so a turn whose fallbacks keep failing
+	 * ends; the requested model only until the next walk, which goes back to it once its cooldown ends
+	 * (or waits for it within `retry.maxDelayMs`, as for any cooling candidate). While the signer of the
+	 * latest reply's thinking is retried, or a live refusal credit can be redeemed, a same-provider
+	 * Anthropic model that cannot read that thinking is held back too, and a switch to a credit target
+	 * queues the credit's redemption.
 	 */
-	#isNoOpRetryFallback(candidate: Model, selector: RetryFallbackSelector): boolean {
-		const active = this.#host.model();
-		if (!active || formatModelStringWithRouting(candidate) !== formatModelStringWithRouting(active)) return false;
-		const configured = this.#host.configuredThinkingLevel();
-		const requested = selector.thinkingLevel ?? configured;
-		return this.#configuredLevelAfterSwitch(candidate, requested) === configured;
-	}
-
-	/**
-	 * The configured level a switch onto `model` that requests `requested`
-	 * leaves, as `applyRetryFallbackCandidate` and `setThinkingLevel` set it:
-	 * `auto` stays `auto`; another level is clamped to the effort ceiling and
-	 * then to what `model` supports (none when `model` has no thinking).
-	 */
-	#configuredLevelAfterSwitch(
-		model: Model,
-		requested: ConfiguredThinkingLevel | undefined,
-	): ConfiguredThinkingLevel | undefined {
-		if (requested === AUTO_THINKING) return AUTO_THINKING;
-		return resolveThinkingLevelForModel(
-			model,
-			clampThinkingLevelToCeiling(model, requested, this.#host.thinkingLevelCeiling()),
-		);
-	}
-
-	async applyRetryFallbackCandidate(
-		role: string,
-		selector: RetryFallbackSelector,
-		currentSelector: string,
-		options?: {
-			pinFallback?: boolean;
-			apiKey?: string;
-			signal?: AbortSignal;
-			reason?: string;
-			/** The level to request when `selector` names none, in place of the session's. */
-			inheritedThinkingLevel?: InheritedThinkingLevel;
+	async #routeAfterFailure(
+		failed: AssistantMessage,
+		serving: Model,
+		options: {
+			/** sami's rule takes another attempt on the failed route rather than wait for a cooling one. */
+			sameModelRetry: boolean;
+			/** sami's rule takes another attempt on the failed route when no other route can serve. */
+			retriesFailedRoute: boolean;
+			failure: RouteFailure;
+			refusalWalk: boolean;
+			preserveFailedTurn: boolean;
 		},
-	): Promise<boolean> {
-		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-		if (!candidate) {
-			throw new Error(`Retry fallback model not found: ${selector.raw}`);
+	): Promise<RouteAfterFailure> {
+		const failedRoute = formatModelStringWithRouting(serving);
+		const requested = this.#host.requestedModel() ?? serving;
+		// The requested model the last walk left is held back only until this walk: the run that walk chose has
+		// taken the turn, and this one may go back to it.
+		this.#heldRoutes.delete(formatModelStringWithRouting(requested));
+		const request = this.routeRequest(requested, options.preserveFailedTurn ? undefined : failed);
+		const candidates = [...request.candidates];
+		if (!candidates.some(candidate => formatModelStringWithRouting(candidate.model) !== failedRoute)) {
+			if (options.retriesFailedRoute) return "same";
+			if (options.failure.cause !== "usage") this.#host.modelRouter().recordFailure(serving, options.failure);
+			return "end";
 		}
-		const apiKey =
-			options?.apiKey ??
-			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options?.signal }));
-		if (!apiKey) {
-			throw new Error(`No API key for retry fallback ${selector.raw}`);
-		}
-		if (options?.signal?.aborted) return false;
-
-		// Capture the configured selector (auto-aware) so a fallback chain preserves
-		// `auto` instead of collapsing it to the level it resolved to this turn.
-		const currentThinkingLevel = this.#host.configuredThinkingLevel();
-		const requestedThinkingLevel =
-			selector.thinkingLevel ??
-			(options?.inheritedThinkingLevel ? options.inheritedThinkingLevel.level : currentThinkingLevel);
-		// A fallback selector's explicit level (or the carried level after the
-		// replacement model's floor clamp) must never exceed the session's
-		// per-spawn effort ceiling.
-		const nextThinkingLevel = retryFallbackThinkingLevel(
-			candidate,
-			requestedThinkingLevel,
-			this.#host.thinkingLevelCeiling(),
-		);
-		const candidateSelector = formatModelStringWithRouting(candidate);
-		const previousModel = this.#host.model();
-		// Capture the edit mode under the outgoing model so the base system prompt
-		// can be re-synced once the swap commits — `edit.modelVariants` and other
-		// model-dependent prompt policy would otherwise stay pinned to the
-		// chain-head model after an auto-fallback (issue #11983).
-		const previousEditMode = this.#host.resolveActiveEditMode();
-		// Mark routing BEFORE the swap: `setModelWithProviderSessionReset` moves the
-		// model and fans `model_changed` out to subscribers synchronously, and a
-		// listener reading attribution in that window must already see the incoming
-		// candidate as fallback-routed. Attribution itself is safe regardless — it
-		// names the last model that served, which this swap has not changed.
-		const routedBeforeSwap = this.#fallbackRoutedFor;
-		const servedBeforeSwap = this.#activeRetryFallback?.served;
-		this.#markFallbackRouted();
-		if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
-		await this.#host.setModelWithProviderSessionReset(candidate);
-		if (options?.signal?.aborted) {
-			this.#fallbackRoutedFor = routedBeforeSwap;
-			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
-			if (previousModel && this.#host.model() === candidate) {
-				await this.#host.setModelWithProviderSessionReset(previousModel);
-			}
-			return false;
-		}
-		if (this.#host.model() !== candidate) {
-			this.#fallbackRoutedFor = routedBeforeSwap;
-			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
-			return false;
-		}
-		this.#usageLimitFailedCredentialIds.clear();
-		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
-		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
-		this.#host.setThinkingLevel(nextThinkingLevel);
-		if (!this.#activeRetryFallback) {
-			this.#activeRetryFallback = {
-				role,
-				originalSelector: currentSelector,
-				originalThinkingLevel: currentThinkingLevel,
-				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
-				pinned: options?.pinFallback === true,
-			};
-		} else {
-			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
-			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options?.pinFallback === true;
-		}
-		this.#noteServingChange(currentSelector, previousModel, options?.reason);
-		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
-		await this.#host.emitSessionEvent({
-			type: "retry_fallback_applied",
-			from: currentSelector,
-			to: selector.raw,
-			role,
-			reason: options?.reason,
-		});
-		return true;
-	}
-
-	async #tryRetryModelFallback(
-		currentSelector: string,
-		failedMessage: AssistantMessage,
-		options?: RetryModelFallbackOptions,
-	): Promise<boolean> {
-		const ceiling = this.#host.thinkingLevelCeiling();
-		const latestAssistant = options?.preserveFailedTurn
-			? failedMessage
+		const latestAssistant = options.preserveFailedTurn
+			? failed
 			: this.#host.agent.state.messages.findLast(
-					(message): message is AssistantMessage => message.role === "assistant" && message !== failedMessage,
+					(message): message is AssistantMessage => message.role === "assistant" && message !== failed,
 				);
 		// Permitted redemption targets are catalog policy on the refused model.
-		const creditHandle = failedMessage.fallbackCreditHandle;
-		const failedModel = creditHandle
-			? this.#host.modelRegistry.find(failedMessage.provider, failedMessage.model)
-			: undefined;
+		const creditHandle = failed.fallbackCreditHandle;
+		const failedModel = creditHandle ? this.#host.modelRegistry.find(failed.provider, failed.model) : undefined;
 		const creditTargets = failedModel ? fallbackCreditTargets(failedModel) : [];
-		// Deferring a sibling Anthropic candidate below is only worth it while
-		// another attempt on the model that signed the replayed thinking follows:
-		// the active model is that model, and the retry policy will retry it. Any
-		// other failure — on a model that did not sign the thinking, or one the
-		// policy does not retry (a refusal, a policy denial, a non-retryable error,
-		// a wait past the delay cap, a spent budget) — has no source model to go
-		// back to, so deferring left the whole chain untried and ended the turn.
-		// Under retry.rateLimitWalksChain a rate limit on the signer counts as no
-		// attempt too: the retry re-hits the same cap, while a chain entry may sit
-		// under a different one.
-		const sourceModel = this.#host.model();
+		const canRedeem = (model: Model): boolean =>
+			creditHandle !== undefined &&
+			model.api === "anthropic-messages" &&
+			model.provider === failed.provider &&
+			creditTargets.includes(model.id) &&
+			Date.now() < creditHandle.expiresAt;
+		const refusalCreditLive =
+			options.refusalWalk &&
+			creditHandle !== undefined &&
+			creditTargets.length > 0 &&
+			Date.now() < creditHandle.expiresAt;
 		const signerRetryRemains =
-			options?.sameModelRetryAvailable === true &&
+			options.sameModelRetry &&
 			latestAssistant !== undefined &&
-			!!sourceModel &&
-			sourceModel.provider === latestAssistant.provider &&
-			sourceModel.id === latestAssistant.model;
-		// Read once, so one walk applies one rule to every candidate.
-		const usageAwareFallback = cfgRetryUsageAwareFallback.get(this.#host.settings);
-		const generation = this.#host.promptGeneration();
-		// The usage reads of this walk, and the searches after a spent fallback
-		// (their key reads too), share one controller, made at the first one. It
-		// is the retry controller while one runs, so abortRetry() stops it. A
-		// stale read or search ends the walk with no switch.
-		let usageReadController: AbortController | undefined;
-		const usageReadStale = (): boolean =>
-			usageReadController?.signal.aborted === true ||
-			this.#host.abortInProgress() ||
-			this.#host.promptGeneration() !== generation ||
-			!modelsAreEqual(this.#host.model(), sourceModel);
-		const withUsageReadSignal = async <T>(read: (signal: AbortSignal) => Promise<T>): Promise<T> => {
-			usageReadController ??= new AbortController();
-			this.#retryAbortController?.abort();
-			this.#retryAbortController = usageReadController;
-			try {
-				return await read(usageReadController.signal);
-			} finally {
-				if (this.#retryAbortController === usageReadController) this.#retryAbortController = undefined;
-			}
-		};
-		// Every context fit of this walk, the searches after a spent fallback
-		// included, uses `excludedMessage`, and every switch it makes records
-		// the failed request's error.
-		const excludedMessage = options?.preserveFailedTurn ? undefined : failedMessage;
-		const reason = `Request failed: ${failedMessage.errorMessage ?? "provider returned an error without details"}`;
-		// The candidates the credit hold below passes over while a refusal's
-		// fallback credit is live, in chain order.
-		const heldEntries: RetryFallbackEntry[] = [];
-		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
-				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-				if (!candidate) continue;
-				// No walk sends a request to a model that refused in the turn, under
-				// any name: the walk passes over an entry whose resolved model refused
-				// (`#refusedInTurn`), whether the entry names it by an alias, another
-				// spelling, another route, or as the same model on another provider, and
-				// whether this walk follows the refusal or a later failure of another
-				// kind. Without this a pair of chains naming each other alternates in a
-				// refusal walk: each hop is a model the walk has already been refused
-				// on, and the budget no longer stops it.
-				if (this.#refusedInTurn(candidate)) continue;
-				if (this.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
-				// A candidate that would leave the request exactly as it is — same
-				// routed model, same effective thinking level — is not a switch, and
-				// must never be applied as one: `findRetryFallbackCandidates` excludes
-				// the current model by selector STRING, while what gets applied is what
-				// `resolveModelOverride` resolves that string to, clamped. When those
-				// disagree, the swap "succeeds" onto the failing request, the caller
-				// sets `switchedModel`, and the retry budget is reset to 1 on every
-				// failure — an unbounded retry loop against a model that cannot work.
-				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
-				if (options?.excludeProvider === candidate.provider) continue;
-				// Redeeming Anthropic fallback credit replays the refused request's frozen
-				// body; the server validates thinking blocks across the boundary itself
-				// using the credit token.
-				const canRedeemFallbackCredit =
-					creditHandle !== undefined &&
-					candidate.api === "anthropic-messages" &&
-					candidate.provider === failedMessage.provider &&
-					creditTargets.includes(candidate.id) &&
-					Date.now() < creditHandle.expiresAt;
-				// Anthropic signatures and redacted blocks are model-bound, while the
-				// latest assistant response must remain byte-identical. While another
-				// attempt on the model that signed them is still allowed, prefer it to a
-				// same-provider model switch, which satisfies neither constraint; a later
-				// cross-provider candidate's message transform can demote the foreign
-				// thinking safely. A refusal, an account-policy denial, a non-retryable
-				// error, a wait past `retry.maxDelayMs` or a spent budget makes no such
-				// attempt, and, when `retry.rateLimitWalksChain` is on, a rate limit on
-				// the signer makes only a futile one, so the chain moves to the
-				// candidate.
-				// A classifier refusal is one of those: the walk runs only once the refused
-				// model's own retries are spent, and Anthropic's documented retry for a
-				// refusal resends the history unchanged on another Claude model, which drops
-				// the thinking blocks it cannot read (preserved thinking, "Switching models
-				// mid-conversation").
-				// While the refusal's fallback credit can still be redeemed, only its
-				// targets pass, so an earlier non-target entry cannot forfeit the credit.
-				// An Anthropic-compatible proxy that will not verify a sibling model's
-				// signature is covered by the transport, not by skipping the hop: the
-				// `Invalid signature in thinking block` 400 escalates to a retry that
-				// replays no thinking and succeeds, and the session stops replaying it
-				// afterwards.
-				const creditLive =
-					creditHandle !== undefined && creditTargets.length > 0 && Date.now() < creditHandle.expiresAt;
-				const refusalKeepsCredit = options?.refusalWalk === true && creditLive;
-				if (
-					(signerRetryRemains || refusalKeepsCredit) &&
-					!canRedeemFallbackCredit &&
-					candidate.api === "anthropic-messages" &&
-					latestAssistant?.api === "anthropic-messages" &&
-					latestAssistant.provider === candidate.provider &&
-					latestAssistant.model !== candidate.id &&
-					latestAssistant.content.some(
-						block =>
-							(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
-							block.type === "redactedThinking",
-					)
-				) {
-					if (refusalKeepsCredit) heldEntries.push({ role, selector });
-					continue;
-				}
-				// A candidate whose effort floor exceeds the per-spawn ceiling would be
-				// clamped UP past the cap by its model floor — skip it entirely.
-				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
-				// Skip a candidate whose window cannot hold the retry context. The
-				// failed assistant is excluded only when retry removes it; preserved
-				// unexecuted-tool turns remain part of the request (issue #8065).
-				if (!this.#host.contextFitsModel(candidate, excludedMessage)) {
-					continue;
-				}
-				// A session restricted to an OAuth account pool throws for a provider
-				// none of its pooled accounts can serve; that candidate is unavailable,
-				// exactly like one without a credential.
-				const apiKey = await probeModelApiKey(this.#host.modelRegistry, candidate, this.#host.sessionId());
-				if (!apiKey) continue;
-				// With retry.usageAwareFallback on, the walk sends no request to a
-				// candidate whose usage is spent; the key read above does not stop it,
-				// since key selection gives back a blocked account as a last resort.
-				// An account-policy, model-policy (plan) or 401 block is not spent
-				// usage: it lasts minutes rather than a quota window, and the refusal
-				// steps must still reach the provider's other accounts and models.
-				if (usageAwareFallback) {
-					const candidateUsage = await withUsageReadSignal(signal =>
-						this.#readCandidateUsage(candidate, usageReadStale, signal),
-					);
-					if (candidateUsage === "stale") return false;
-					if (candidateUsage && isUsageSpent(candidateUsage)) {
-						return this.#switchFromSpentFallback({
-							candidate,
-							selector,
-							role,
-							currentSelector,
-							excludedMessage,
-							reason,
-							heldEntries,
-							excludeProvider: options?.excludeProvider,
-							wrapAround: options?.wrapAround === true,
-							usageReadStale,
-							withUsageReadSignal,
-						});
-					}
-				}
-				const previousEditMode = this.#host.resolveActiveEditMode();
-				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
-				const previousTools = [...this.#host.agent.state.tools];
-				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
-					...options,
-					reason,
-				});
-				// Redemption replays the refused request's frozen `system` and `tools`. If the
-				// swap rebuilt either, the fallback model would be prompted with, and call tools
-				// through, a surface the agent no longer runs: send a fresh request instead.
-				const { systemPrompt, tools } = this.#host.agent.state;
-				const requestSurfaceUnchanged =
-					this.#host.resolveActiveEditMode() === previousEditMode &&
-					Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
-					tools.length === previousTools.length &&
-					tools.every((tool, index) => tool === previousTools[index]);
-				if (
-					applied &&
-					options?.pinFallback === true &&
-					creditHandle !== undefined &&
-					canRedeemFallbackCredit &&
-					requestSurfaceUnchanged
-				) {
-					this.#activeFallbackCreditRedemption = {
-						targetSelector: `${candidate.provider}/${candidate.id}`,
-						handle: creditHandle,
-					};
-				}
-				return applied;
-			}
+			serving.provider === latestAssistant.provider &&
+			serving.id === latestAssistant.model;
+		const controller = new AbortController();
+		this.#retryAbortController?.abort();
+		this.#retryAbortController = controller;
+		const otherwiseExcluded = (candidate: RouteCandidate): boolean =>
+			formatModelStringWithRouting(candidate.model) === failedRoute || request.excludes?.(candidate) === true;
+		let held: (model: Model) => boolean = () => false;
+		let answer: RouteAnswer<RouteCandidate>;
+		try {
+			// A refusal credit keeps the refused reply's signed thinking only while one of its targets can serve
+			// (not spent, keyed, within the cap, holding the context): with every target passed over, the credit
+			// counts as absent and holds no same-provider model back.
+			const refusalKeepsCredit =
+				refusalCreditLive &&
+				(
+					await this.#host.modelRouter().choose({
+						...request,
+						candidates,
+						excludes: candidate => !canRedeem(candidate.model) || otherwiseExcluded(candidate),
+						signal: controller.signal,
+					})
+				).kind === "model";
+			// Anthropic signatures and redacted blocks are model-bound: while another attempt on the model that
+			// signed them follows, or a refusal credit keeps them, a same-provider model switch satisfies neither.
+			held = model =>
+				(signerRetryRemains || refusalKeepsCredit) &&
+				!canRedeem(model) &&
+				model.api === "anthropic-messages" &&
+				latestAssistant?.api === "anthropic-messages" &&
+				latestAssistant.provider === model.provider &&
+				latestAssistant.model !== model.id &&
+				latestAssistant.content.some(
+					block =>
+						(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+						block.type === "redactedThinking",
+				);
+			const admits = request.admits;
+			answer = await this.#host.modelRouter().choose({
+				...request,
+				candidates,
+				excludes: candidate => otherwiseExcluded(candidate) || held(candidate.model),
+				// A walk that passes over a spent model ends a person's approval of the reserve, as the check before a
+				// model call does when it reads one: the reserve is asked about again.
+				admits:
+					admits &&
+					(async (candidate, candidateSignal) => {
+						const admitted = await admits(candidate, candidateSignal);
+						if (admitted === false) this.#usageReserveApproval = undefined;
+						return admitted;
+					}),
+				signal: controller.signal,
+			});
+		} finally {
+			if (this.#retryAbortController === controller) this.#retryAbortController = undefined;
 		}
-
-		return false;
-	}
-
-	/**
-	 * The fallback walk's answer at `candidate`, a fallback whose usage is
-	 * spent: it sends that model no request and switches instead to a fallback
-	 * found from it, as the check before a model call searches after a switch
-	 * onto it. That check reads the spent model as depleted, which ends a
-	 * reserve approval, and searches from the model's selector at the thinking
-	 * level the switch would set, in the chain the switch would pin and then the
-	 * model's own chain. It passes over a key read that throws and holds nothing
-	 * back for a refusal credit. The context it fits is the retry's. Unlike that
-	 * check, it passes over only a fallback whose usage is spent
-	 * (`isUsageSpent`): one at the reserve or with unknown usage is taken, and
-	 * the check before its model call then applies `retry.usageReservePolicy`
-	 * to it, as after any switch. It passes over every model that refused in
-	 * the turn (`#refusedInTurn`), as every fallback search does. And unlike
-	 * that check, which picks nothing for a depleted model under
-	 * `retry.usageReservePolicy: "fail-closed"` (it throws), the walk switches to
-	 * what the search finds under every reserve policy.
-	 * It also keeps two rules of the walk after a long usage limit, which that
-	 * check does not have: it passes over every model of the walk's excluded
-	 * provider (`excludeProvider`), and it wraps around each chain it reads to
-	 * the entries before the spent model (`wrapAround`), as the walk's own
-	 * search does.
-	 *
-	 * When that search finds nothing, a live refusal credit counts as absent:
-	 * the candidates its hold passed over are searched the same way, in chain
-	 * order. When neither finds one, the walk switches to no model, as when no
-	 * candidate passes.
-	 */
-	async #switchFromSpentFallback({
-		candidate,
-		selector,
-		role,
-		currentSelector,
-		excludedMessage,
-		reason,
-		heldEntries,
-		excludeProvider,
-		wrapAround,
-		usageReadStale,
-		withUsageReadSignal,
-	}: SpentRetryFallback): Promise<boolean> {
-		this.#usageReserveApproval = undefined;
-		const ceiling = this.#host.thinkingLevelCeiling();
-		const requestedThinkingLevel = selector.thinkingLevel ?? this.#host.configuredThinkingLevel();
-		// The configured level the switch onto the spent model would leave: a
-		// switch to a route found from it takes this level when its selector
-		// names none.
-		const spentThinkingLevel = this.#configuredLevelAfterSwitch(candidate, requestedThinkingLevel);
-		const spentSelector = formatRetryFallbackSelector(
-			candidate,
-			spentThinkingLevel === AUTO_THINKING
-				? clampThinkingLevelToCeiling(candidate, resolveProvisionalAutoLevel(candidate), ceiling)
-				: spentThinkingLevel,
-		);
-		const spentRoles = this.retryFallbackChainKeys(spentSelector, candidate, {
-			pinnedRole: this.#activeRetryFallback?.role ?? role,
-		});
-		// First, a route found from the spent model. Both searches pass over
-		// only a spent fallback (`isUsageSpent`), so a later one at the reserve
-		// reaches the check before its model call, as at a switch onto it.
-		if (usageReadStale()) return false;
-		const route = await withUsageReadSignal(signal =>
-			this.#searchKeyedRetryFallback(
-				this.#retryFallbackEntries(spentRoles, spentSelector, candidate, { wrapAround }),
-				usageReadStale,
-				excludedMessage,
-				signal,
-				isUsageSpent,
-				excludeProvider,
-			),
-		);
-		if (route) {
-			// The switch records the walk's role when no fallback is active yet,
-			// as a switch onto the spent model would.
-			return this.#applyPickAfterSpentFallback(
-				route,
-				this.#activeRetryFallback ? route.role : role,
-				currentSelector,
-				reason,
-				{ level: spentThinkingLevel },
-			);
+		if (answer.kind === "aborted" || controller.signal.aborted) return "cancelled";
+		const outcome: RouteAfterFailure =
+			answer.kind === "model"
+				? "switch"
+				: options.sameModelRetry
+					? "same"
+					: answer.kind !== "none"
+						? "await"
+						: options.retriesFailedRoute
+							? "same"
+							: "end";
+		// sami's same-model retry comes first: a route it retries next takes no cooldown, which the guard would hold it
+		// by. Every other walk cools the failed route, also one that found no route to go to.
+		if (outcome === "same") return outcome;
+		this.#host.modelRouter().recordFailure(serving, options.failure);
+		if (outcome === "end") return outcome;
+		this.#lastFailureReason = `Request failed: ${failed.errorMessage ?? "provider returned an error without details"}`;
+		// The saga does not go back to a fallback it walked away from, even once that route's cooldown ends: a turn
+		// whose fallbacks keep failing ends. The requested model is held until the next walk (above).
+		this.#heldRoutes.add(failedRoute);
+		for (const candidate of candidates) {
+			if (held(candidate.model)) this.#heldRoutes.add(formatModelStringWithRouting(candidate.model));
 		}
-
-		// Then the candidates the credit hold passed over. A held candidate keeps
-		// the session's level and its own walk role. The credit holds candidates
-		// only in a refusal walk, whose searches pass over the model in use (it
-		// refused), so this pick is never the model in use. The walk passes over
-		// a candidate of its excluded provider before the hold, so no held entry
-		// is of that provider.
-		if (usageReadStale()) return false;
-		const held = await withUsageReadSignal(signal =>
-			this.#searchKeyedRetryFallback(heldEntries, usageReadStale, excludedMessage, signal, isUsageSpent, undefined),
-		);
-		if (held) return this.#applyPickAfterSpentFallback(held, held.role, currentSelector, reason);
-		return false;
-	}
-
-	/**
-	 * How both searches after a spent fallback end: with the switch to `pick`,
-	 * recorded under `role`, or with no switch, and a false answer, when `pick`
-	 * is the model in use at the level its selector names, or at the session's
-	 * level when it names none, as the walk's own search reads it. The switch
-	 * takes `inheritedThinkingLevel` in place of the session's level when
-	 * `pick`'s selector names none.
-	 */
-	async #applyPickAfterSpentFallback(
-		pick: { selector: RetryFallbackSelector; apiKey: string; model: Model },
-		role: string,
-		currentSelector: string,
-		reason: string,
-		inheritedThinkingLevel?: InheritedThinkingLevel,
-	): Promise<boolean> {
-		if (this.#isNoOpRetryFallback(pick.model, pick.selector)) {
-			// The check reads the session's level, not `inheritedThinkingLevel`,
-			// as the walk's own search does, so the walk answers false. It still
-			// pins the active fallback's record, as the switch onto the spent
-			// model and the check's switch back would pin it, so `cooldown-expiry`
-			// does not bring back a primary the turn moved off; with no record,
-			// the model in use is no fallback and none is made. The retry policy
-			// then treats the failure as with no fallback left: the same model's
-			// retry budget and backoff apply, and a spent budget ends the turn. A
-			// refusal walk never picks the model in use: it refused, and the
-			// searches pass over every model that refused in the turn. Any other
-			// failure put the model in use in cooldown
-			// (`noteRetryFallbackCooldown`) before its walk, and the search, as
-			// every fallback walk, passes over an entry whose resolved model is in
-			// cooldown (`isRetryFallbackEntrySuppressed`), so another spelling of
-			// the model in use, such as an alias `pi/<role>`, is skipped too. The
-			// pick is the model in use only when that cooldown, which can be as
-			// short as a provider's retry-after hint, ended while the walk read
-			// keys and usage.
-			if (this.#activeRetryFallback) this.#activeRetryFallback.pinned = true;
-			return false;
+		if (answer.kind === "model" && creditHandle && canRedeem(answer.candidate.model)) {
+			this.#activeFallbackCreditRedemption = {
+				targetSelector: `${answer.candidate.model.provider}/${answer.candidate.model.id}`,
+				handle: creditHandle,
+			};
 		}
-		// Like the check before a model call, this switch is pinned, so
-		// `cooldown-expiry` does not bring the primary back after it, and sets
-		// no credit redemption.
-		return this.applyRetryFallbackCandidate(role, pick.selector, currentSelector, {
-			pinFallback: true,
-			apiKey: pick.apiKey,
-			inheritedThinkingLevel,
-			reason,
-		});
+		return outcome;
 	}
 
 	/** The active model when it is a Fireworks Fast (`-fast`) variant, else undefined. */
@@ -3714,125 +3520,6 @@ export class TurnRecovery {
 		return this.retryFallbackChainKeys(currentSelector).some(
 			role => this.findRetryFallbackCandidates(role, currentSelector).length > 0,
 		);
-	}
-
-	/**
-	 * Switch the active model from a Fireworks Fast (`-fast`) variant to its base
-	 * (Standard) id and stick there for the rest of the session — the auto
-	 * fallback that makes Fast a safe default. Returns false when the current
-	 * model is not a fast variant, the base id is missing, or it has no key.
-	 */
-	async #tryFireworksFastFallback(currentSelector: string): Promise<boolean> {
-		const model = this.#activeFireworksFastModel();
-		if (!model) return false;
-		const baseModel = this.#host.modelRegistry.find("fireworks", toFireworksBaseModelId(model.id));
-		if (!baseModel) return false;
-		const apiKey = await this.#host.modelRegistry.getApiKey(baseModel, this.#host.sessionId());
-		if (!apiKey) return false;
-		const baseSelector = formatModelStringWithRouting(baseModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
-		// A capability degrade is fallback routing too, even though it arms no
-		// chain: the base model must not be reported as the configured primary.
-		this.#markFallbackRouted();
-		await this.#host.setModelWithProviderSessionReset(baseModel);
-		this.#host.sessionManager.appendModelChange(baseSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
-		this.#host.settings.getStorage()?.recordModelUsage(baseSelector);
-		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
-		this.#noteServingChange(
-			currentSelector,
-			model,
-			"Request rejected by the Fast tier. Retrying on the Standard tier.",
-		);
-		await this.#host.emitSessionEvent({
-			type: "retry_fallback_applied",
-			from: currentSelector,
-			to: baseSelector,
-			role: "fireworks-fast",
-			reason: "Request rejected by the Fast tier. Retrying on the Standard tier.",
-		});
-		return true;
-	}
-
-	async #maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		if (!this.#activeRetryFallback) return false;
-		if (this.#activeRetryFallback.pinned) return false;
-		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
-
-		const {
-			originalSelector: originalSelectorRaw,
-			originalThinkingLevel,
-			resolveOriginalThinkingLevel,
-			lastAppliedFallbackThinkingLevel,
-		} = this.#activeRetryFallback;
-		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
-		if (!originalSelector) {
-			// Defensive: the stored selector is a model's `formatRetryFallbackSelector`
-			// string or, for a fallback picked at startup, the configured role
-			// string. If it does not parse, nothing is restored and the session keeps
-			// running on the fallback — so drop the chain record but NOT
-			// `#fallbackRouted`, whose clearing would report the fallback's remaining
-			// turns as the primary.
-			this.#activeRetryFallback = undefined;
-			return false;
-		}
-
-		const currentModel = this.#host.model();
-		if (!currentModel) return false;
-		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
-		if (currentSelector === originalSelector.raw) {
-			if (!this.isRetryFallbackEntrySuppressed(originalSelector, currentModel)) {
-				this.clearActiveRetryFallback();
-			}
-			return false;
-		}
-
-		const resolvedPrimary = resolveModelOverride(
-			[originalSelector.raw],
-			this.#host.modelRegistry,
-			this.#host.settings,
-		);
-		const primaryModel =
-			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		// A primary recorded at startup is the configured spelling (an alias such as
-		// `pi/<role>`, an id without the revision suffix), so its resolved model's key is read.
-		if (primaryModel && this.isRetryFallbackEntrySuppressed(originalSelector, primaryModel)) return false;
-		if (!primaryModel) return false;
-		// A primary the session never ran on (startup chose its fallback) may have
-		// no effort at or below the session's ceiling; fallback selection skips
-		// such models, so restoration does too.
-		const ceiling = this.#host.thinkingLevelCeiling();
-		if (ceiling !== undefined && !modelSupportsEffortCeiling(primaryModel, ceiling)) return false;
-		// Restoring is optional, so a primary the session's account pool cannot
-		// serve is simply not restorable; its rejection must not fail the prompt.
-		const apiKey = await probeModelApiKey(this.#host.modelRegistry, primaryModel, this.#host.sessionId());
-		if (!apiKey) return false;
-
-		const currentThinkingLevel = this.#host.configuredThinkingLevel();
-		// A primary unknown at startup gets its level picked now, on the model,
-		// as session creation picks one for the model it starts on. The ceiling
-		// check above keeps a task effort mapping from finding nothing.
-		const primaryThinkingLevel = resolveOriginalThinkingLevel
-			? resolveOriginalThinkingLevel(primaryModel)
-			: originalThinkingLevel;
-		const thinkingToApply =
-			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? primaryThinkingLevel : currentThinkingLevel;
-		const primarySelector = formatModelStringWithRouting(primaryModel);
-		const previousEditMode = this.#host.resolveActiveEditMode();
-		// Clear before the swap: `setModelWithProviderSessionReset` and
-		// `setThinkingLevel` both notify subscribers, and an observer reading
-		// attribution in that window would see the restored primary still tagged
-		// as fallback-served.
-		this.clearActiveRetryFallback();
-		await this.#host.setModelWithProviderSessionReset(primaryModel);
-		this.#usageLimitFailedCredentialIds.clear();
-		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
-		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
-		this.#host.setThinkingLevel(thinkingToApply);
-		// The plain comparison: a hop kept the primary's prompt, so this is a no-op, unless a rebuild
-		// while on the fallback rendered the fallback's policy, which the primary must not keep.
-		await this.#host.syncAfterModelChange(previousEditMode);
-		this.#noteServingChange(currentSelector, currentModel, "The primary model is available again.");
-		return true;
 	}
 
 	/** Records that a runtime move left `fromSelector`; ignored unless `retry.fallbackNotice` is on. */
@@ -3990,7 +3677,7 @@ export class TurnRecovery {
 			requestProvider !== undefined &&
 			model !== undefined &&
 			AIError.is(id, AIError.Flag.UsageLimit) &&
-			requestProvider !== model.provider;
+			this.#sessionLeftProvider(requestProvider, message, model);
 		const preserveFailedTurn =
 			options?.preserveFailedTurn === true ||
 			options?.continueCommittedText === true ||
@@ -4060,6 +3747,8 @@ export class TurnRecovery {
 		}
 		let switchedCredential = false;
 		let switchedModel = false;
+		// What the one record site chose after this failure (`#routeAfterFailure`), when the failure walks.
+		let routeAfterFailure: RouteAfterFailure | undefined;
 		// Set when a usage-limit error pinned the wait to credential
 		// availability — suppresses the generic retry-after bump below.
 		let usageLimitWaitMs: number | undefined;
@@ -4389,51 +4078,54 @@ export class TurnRecovery {
 			};
 			const rateLimitHoldsModel = (): boolean =>
 				rateLimited && (deferToSameModel || sentContextTokens() > retrySettings.rateLimitFallbackMaxContextTokens);
-			if (
+			// Which failures walk is sami's rule, unchanged. A Fireworks Fast failure walks to its Standard model
+			// (one candidate pair), whatever the role-fallback setting says: degrading to Standard is intrinsic to
+			// the Fast contract and triggers on hard router errors the generic classifier would otherwise reject.
+			const walks =
 				allowModelFallback &&
-				retrySettings.modelFallback &&
-				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
-				!staleUsageLimit &&
-				!thinkingLoop &&
-				!sameModelSteerReplay &&
-				!waitForSiblingCredential &&
-				!refusalWalkRepeats &&
-				!rateLimitHoldsModel() &&
-				!connectionHold
-			) {
+				((retrySettings.modelFallback &&
+					retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
+					!staleUsageLimit &&
+					!thinkingLoop &&
+					!sameModelSteerReplay &&
+					!waitForSiblingCredential &&
+					!refusalWalkRepeats &&
+					!rateLimitHoldsModel() &&
+					!connectionHold) ||
+					options?.fireworksFastFallback === true);
+			if (walks && currentModel) {
 				if (classifierRefusal) {
 					this.#refusalWalkTried.add(refusalWalkKey);
 					// The walk passes over an entry by the model it resolves to, so the
 					// model in use is recorded, not only its selector.
-					if (currentModel) this.#recordRefusedModel(currentModel);
-				} else {
-					// A usage-limit wait already knows when this provider can serve
-					// the session again (report reset, merged credential block,
-					// sibling unblock); cooling down for less sends the revert back
-					// to a still-exhausted primary. A switched credential means a
-					// sibling is free now, and that wait covers only the spent one.
-					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
-					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
+					this.#recordRefusedModel(currentModel);
 				}
-				const excludeProvider = longUsageLimitFallback ? currentModel.provider : undefined;
-				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-					excludeProvider,
-					pinFallback: classifierRefusal,
+				// After a long usage limit, every run of the saga passes over that provider's models.
+				if (longUsageLimitFallback) this.#walkExcludedProvider = currentModel.provider;
+				// A usage-limit wait already knows when this provider can serve
+				// the session again (report reset, merged credential block,
+				// sibling unblock); cooling down for less sends the return back
+				// to a still-exhausted primary. A switched credential means a
+				// sibling is free now, and that wait covers only the spent one.
+				const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
+				routeAfterFailure = await this.#routeAfterFailure(message, currentModel, {
+					sameModelRetry: deferToSameModel && !retryBudgetExhausted,
+					retriesFailedRoute: sameModelRetryAvailable,
+					// A classifier refusal cools the refused route like any failure that walks, for the fixed time.
+					failure: classifierRefusal
+						? { cause: "refusal", errorMessage }
+						: {
+								cause: AIError.is(id, AIError.Flag.UsageLimit) ? "usage" : "error",
+								retryAfterMs: usageCooldownMs ?? parsedRetryAfterMs,
+								errorMessage,
+							},
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
-					wrapAround: longUsageLimitFallback,
-					sameModelRetryAvailable: deferToSameModel,
 				});
-				// After a long usage limit, the check before the call this switch
-				// leads to keeps the walk's exclusion.
-				if (switchedModel && excludeProvider !== undefined) this.#walkExcludedProvider = excludeProvider;
-			}
-			// Auto fallback from a Fireworks Fast variant to its base model. Independent
-			// of the role-fallback setting: it's intrinsic to the Fast contract (speed
-			// best-effort, degrade to Standard on failure) and triggers on hard router
-			// errors the generic retry classifier would otherwise reject.
-			if (!switchedModel && allowModelFallback && options?.fireworksFastFallback) {
-				switchedModel = await this.#tryFireworksFastFallback(currentSelector);
+				if (routeAfterFailure === "cancelled") {
+					return this.#endCancelledRetry(message, this.#retryCancelStopsTurn);
+				}
+				switchedModel = routeAfterFailure === "switch" || routeAfterFailure === "await";
 			}
 			if (switchedModel) {
 				this.#usageLimitFailedCredentialIds.clear();
@@ -4479,10 +4171,11 @@ export class TurnRecovery {
 				);
 				return false;
 			}
-			// A fallback model gets a fresh retry budget. Credential rotation
+			// A fallback model that can serve now gets a fresh retry budget; a wait for a cooling one
+			// keeps the count. Credential rotation
 			// instead keeps the cumulative attempt count while bypassing the
 			// same-route budget: every distinct account must be tried first.
-			if (switchedModel) {
+			if (routeAfterFailure === "switch") {
 				this.#retryAttempt = 1;
 				this.#genericAbortStreak = 0;
 			}

@@ -934,27 +934,6 @@ export const cfgRetryFallbackChains = register({
 	},
 });
 
-export const cfgRetryFallbackRevertPolicy = register({
-	id: "retry.fallbackRevertPolicy",
-	type: "enum",
-	values: ["cooldown-expiry", "never"] as const,
-	default: "cooldown-expiry",
-	ui: {
-		tab: "model",
-		group: "Retry & Fallback",
-		label: "Fallback Revert Policy",
-		description: "When to return to the primary model after a fallback",
-		options: [
-			{
-				value: "cooldown-expiry",
-				label: "Cooldown expiry",
-				description: "Return to the primary model after its suppression window ends",
-			},
-			{ value: "never", label: "Never", description: "Stay on the fallback model until manually changed" },
-		],
-	},
-});
-
 export const cfgRetryCyberPolicyCooldownMs = register({
 	id: "retry.cyberPolicyCooldownMs",
 	type: "number",

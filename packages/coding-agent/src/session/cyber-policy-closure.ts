@@ -56,9 +56,12 @@ export interface CyberPolicyClosureApi {
 	readonly endsAt: number | undefined;
 	/** Whether a request to `model` must not be sent now. */
 	isClosed(model: Pick<Model, "identity"> | undefined): boolean;
-	/** Records a `cyber_policy` refusal: OpenAI refused, whichever route carried the request. */
+	/**
+	 * Records a `cyber_policy` refusal: OpenAI refused, whichever route carried the request. Each refusal holds the
+	 * routes for the cooldown from its own time; of two ends the later stands.
+	 */
 	record(): void;
-	/** Calls `onChange` after {@link active} changes; returns the unsubscribe. */
+	/** Calls `onChange` after the hold changes: it starts, its end moves later, or it ends; returns the unsubscribe. */
 	onChange(onChange: () => void): () => void;
 }
 
@@ -74,9 +77,11 @@ const MAX_TIMER_MS = 2_147_483_647;
  * can revoke its access. The closure holds every route {@link closedByCyberPolicy} closes for a
  * cooldown of fixed length (`retry.cyberPolicyCooldownMs`), as every fallback's failed model takes
  * one: the turn goes on on the next open route of its chain meanwhile, and once the cooldown ends
- * the next turn may return to OpenAI. Only its time ends it: no input, prompt or message does. The
- * root session owns it; its subagents share it. {@link installCyberPolicyGuard} enforces it at the
- * process's model-call checkpoint and records the refusals that checkpoint sees.
+ * the next turn may return to OpenAI. Each refusal starts its own cooldown, so a refusal during the
+ * hold (a request already in flight, another session's of the tree) holds the routes one cooldown
+ * past it. Only its time ends it: no input, prompt or message does. The root session owns it; its
+ * subagents share it. {@link installCyberPolicyGuard} enforces it at the process's model-call
+ * checkpoint and records the refusals that checkpoint sees.
  */
 export class CyberPolicyClosure implements CyberPolicyClosureApi {
 	readonly #cooldownMs: () => number;
@@ -107,8 +112,22 @@ export class CyberPolicyClosure implements CyberPolicyClosureApi {
 	}
 
 	record(): void {
-		if (this.active) return;
-		this.#endsAt = this.#now() + Math.max(0, this.#cooldownMs());
+		this.#holdUntil(this.#now() + Math.max(0, this.#cooldownMs()));
+	}
+
+	/**
+	 * Takes up a hold a transcript recorded (a session resumed after a restart): the routes stay closed
+	 * until `endsAt`, the end the refusal set, unless the hold that stands ends later.
+	 */
+	restore(endsAt: number): void {
+		if (endsAt <= this.#now()) return;
+		this.#holdUntil(endsAt);
+	}
+
+	/** Moves the hold's end to `endsAt` unless it ends as late or later, and tells the listeners. */
+	#holdUntil(endsAt: number): void {
+		if (endsAt <= this.#endsAt) return;
+		this.#endsAt = endsAt;
 		this.#scheduleExpiry();
 		this.#notify();
 	}
