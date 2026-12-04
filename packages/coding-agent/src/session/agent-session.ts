@@ -50,7 +50,6 @@ import {
 	ThinkingLevel,
 	type ToolChoiceDirective,
 	type ToolExecution,
-	unpairedToolCallTail,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	type CompactionPreparation,
@@ -1698,6 +1697,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * it too, so a batch that starts a later run is prepared for that run.
 	 */
 	#preparedRun: { systemPrompt: string[] | undefined } | undefined;
+	/** Monotonic count of `agent_start` events emitted on this session; detects attempts that end without starting a run. */
+	#runEpoch = 0;
+	/**
+	 * Whether the `agent.continue()` run currently starting still needs a wake preparation if no delivered batch
+	 * prepared it before its first model call. Cleared once that first call is prepared or when the attempt ends.
+	 */
+	#continueNeedsWakePreparation = false;
 	/**
 	 * Next-run steers (`SteerOptions.holdUntilNextRun`): they wait on the steering
 	 * queue until a run's steering poll takes them, and no queued-message drain
@@ -3419,6 +3425,37 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				throw new DOMException("Usage preflight cancelled", "AbortError");
 			}
 		});
+		this.addDisposer(
+			this.agent.addBeforeModelCallHook(async (signal, context) => {
+				if (!this.#continueNeedsWakePreparation) return;
+				this.#continueNeedsWakePreparation = false;
+				const tail = context.messages.at(-1);
+				if (!tail) return;
+				// A run that `agent.continue()` starts with no governing preparation (neither a still-open turn's
+				// preparation nor a batch dequeued before this first call) applies the extensions' system prompt as a
+				// wake. Checked here rather than before `continue()` so a pending steer taken back before delivery still
+				// gets a wake, and an attempt that starts no run never commits a stale preparation.
+				for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
+					if (this.#tools.turnPromptPrepared || signal?.aborted || this.#isDisposed) return;
+					const preparation = await this.#prepareAgentStart(
+						tail,
+						"",
+						undefined,
+						this.#promptGeneration,
+						signal,
+						"direct",
+						"wake",
+					);
+					if (this.#tools.turnPromptPrepared) return;
+					if (preparation.commit() !== undefined) return;
+					if (signal?.aborted || this.#isDisposed) {
+						signal?.throwIfAborted();
+						return;
+					}
+				}
+				throw new AgentStartPolicyChangedError();
+			}),
+		);
 		const statsHost: SessionStatsTrackerHost = {
 			session: this,
 			agent: this.agent,
@@ -3845,7 +3882,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A guard's recovery run is a run of the session's own: what a queued batch it takes prepares ends with it.
 				const epoch = this.#beginInFlight();
 				try {
-					await this.agent.continue();
+					await this.#continueAgent();
 				} finally {
 					this.#endInFlight(epoch);
 				}
@@ -5965,6 +6002,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A fresh run supersedes the previously settled (and pruned) refusal
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
+			this.#runEpoch++;
 			this.#agentRunStopState.deferredEnd = undefined;
 			stopState.hiddenContinuationEnd = undefined;
 			this.#agentRunStopState = {};
@@ -6892,19 +6930,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The transcript tail that a run `agent.continue()` starts answers, when that run needs a preparation of its own, a
-	 * wake's: none committed the system prompt of the turn in progress. A continuation that a prepared prompt or wake
-	 * schedules runs under what that preparation applied; one that starts after the turn ended (a retry, a resume) would
-	 * send the agent's prompt as it is, which a base rebuild while the session was idle leaves without the extensions'
-	 * system prompt. A run that opens on a queued batch is prepared as the batch is dequeued: queued steering, which the
-	 * run takes before its first request, and a continue from a settled reply, which has no transcript to answer.
+	 * Runs `agent.continue()` under the single continuation preparation rule: if the run reaches its first model call
+	 * with no governing preparation (neither an open turn's nor a delivered batch's), the before-model-call hook applies
+	 * a wake preparation; if the attempt ends without starting a run (`agent_start`), any preparation it committed is
+	 * cleared so a later agent-only batch never reuses it.
 	 */
-	#unpreparedContinueTail(): AgentMessage | undefined {
-		if (this.#tools.turnPromptPrepared || this.agent.peekSteeringQueue().length > 0) return undefined;
-		const messages = this.agent.state.messages;
-		const tail = messages.at(-1);
-		if (tail?.role === "assistant" && !unpairedToolCallTail(messages)) return undefined;
-		return tail;
+	async #continueAgent(signal?: AbortSignal): Promise<void> {
+		if (this.agent.state.isStreaming) {
+			throw new AgentBusyError();
+		}
+		const epochBefore = this.#runEpoch;
+		const preparedBefore = this.#preparedRun;
+		this.#continueNeedsWakePreparation = true;
+		try {
+			await this.agent.continue(signal);
+		} finally {
+			this.#continueNeedsWakePreparation = false;
+			// An attempt that ended without emitting `agent_start` (e.g. a queued batch whose preparation committed right
+			// before cancellation) leaves no run for its preparation to govern; drop it unless another run started.
+			if (this.#runEpoch === epochBefore && this.#preparedRun !== preparedBefore) {
+				this.#preparedRun = undefined;
+				this.#tools.clearTurnSystemPromptOverride();
+			}
+		}
 	}
 
 	async #runAgentContinue(
@@ -6946,17 +6994,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			for (;;) {
 				try {
-					// A run no preparation governs applies the extensions' system prompt, as a run a message starts does.
-					const tail = this.#unpreparedContinueTail();
-					const preparation = tail
-						? await this.#prepareAgentStart(tail, "", undefined, this.#promptGeneration, signal, "direct", "wake")
-						: undefined;
-					if (
-						preparation &&
-						(signal.aborted || this.#isDisposed || this.#abortInProgress || this.#maintenance.isRewritingHistory)
-					) {
-						return { status: "skipped", reason: "session-unavailable" };
-					}
 					if (!this.agent.state.isStreaming) onStart?.();
 					// An Esc can abort an automatic retry after it passed scheduling checks but before
 					// `continue()` claims the agent. Recheck that retry's controller at this final boundary.
@@ -6966,26 +7003,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
-					// No await separates the commit from the dispatch. A run that took the agent meanwhile keeps its own
-					// prompt: `continue()` refuses below, and this run is prepared again once that one ends. A preparation
-					// another turn committed meanwhile governs this run as it stands.
-					if (
-						preparation &&
-						!this.agent.state.isStreaming &&
-						!this.#tools.turnPromptPrepared &&
-						preparation.commit() === undefined
-					) {
-						// An abort or a dispose ended this request above. One bound to a generation that moved on is
-						// stale; another is prepared again, for the base or the generation it now runs under.
-						if (
-							request.options.generation !== undefined &&
-							this.#promptGeneration !== request.options.generation
-						) {
-							return { status: "skipped", reason: "stale-generation" };
-						}
-						continue;
-					}
-					await this.agent.continue(signal);
+					await this.#continueAgent(signal);
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
@@ -11722,9 +11740,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * queued turns.
 	 * `origin` decides the disposal contract: a direct prompt admitted before {@link beginDispose}
 	 * still runs to a settled turn, while a queued turn never starts on a disposed session.
-	 * `reason: "wake"` prepares a run that a message starts, not a prompt, or that `agent.continue()` starts after its
-	 * turn's preparation ended ({@link #unpreparedContinueTail}): it builds no memory recall, gives the handlers an empty
-	 * `prompt` on the base system prompt, and applies their system prompt without their messages.
+	 * `reason: "wake"` prepares a run that a message starts, not a prompt, or that `agent.continue()` starts with no
+	 * governing preparation ({@link #continueAgent}): it builds no memory recall, gives the handlers an empty `prompt`
+	 * on the base system prompt, and applies their system prompt without their messages.
 	 */
 	async #prepareAgentStart(
 		message: AgentMessage,
