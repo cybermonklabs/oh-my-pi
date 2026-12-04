@@ -1,0 +1,11 @@
+diff --git a/packages/coding-agent/src/session/agent-session.ts b/packages/coding-agent/src/session/agent-session.ts
+--- a/packages/coding-agent/src/session/agent-session.ts
++++ b/packages/coding-agent/src/session/agent-session.ts
+@@ -15337,7 +15337,6 @@
+ 			try {
+ 				if (undelivered.size > 0) this.agent.withdrawUndeliveredQueuedMessages(message => undelivered.has(message));
+ 				if (pending.size > 0) {
+-					this.agent.removePendingQueuedMessages(pending);
+ 					this.#reconcileQueuedMessageDrain();
+ 				}
+ 			} finally {

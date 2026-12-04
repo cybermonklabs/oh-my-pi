@@ -1,0 +1,11 @@
+diff --git a/packages/coding-agent/src/sdk.ts b/packages/coding-agent/src/sdk.ts
+--- a/packages/coding-agent/src/sdk.ts
++++ b/packages/coding-agent/src/sdk.ts
+@@ -2898,7 +2898,6 @@
+ 			agentLifecycle: options.agentRegistry ? undefined : () => AgentLifecycleManager.global(),
+ 			getSessionSpawns: () => options.spawns ?? "*",
+ 			getSessionAgents: () => session?.getSessionAgents() ?? [],
+-			authorizeModelAliasForToolCall: name => session?.authorizeModelAliasForToolCall(name),
+ 			advertisedSessionAgents: () => session?.getAdvertisedSessionAgents() ?? [],
+ 			advertisedDiscoveredAgents: () => session?.getAdvertisedDiscoveredAgents(),
+ 			advertisedPerCallModels: () => session?.getAdvertisedPerCallModels(),

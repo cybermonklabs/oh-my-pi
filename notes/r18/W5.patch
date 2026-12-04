@@ -1,0 +1,14 @@
+diff --git a/packages/coding-agent/src/session/irc-bridge.ts b/packages/coding-agent/src/session/irc-bridge.ts
+--- a/packages/coding-agent/src/session/irc-bridge.ts
++++ b/packages/coding-agent/src/session/irc-bridge.ts
+@@ -186,8 +186,8 @@
+ 
+ 	/** Take matching asides and their hidden companions, leaving unrelated IRC records queued. */
+ 	withdrawAsides(matches: (record: AgentMessage) => boolean): AgentMessage[] {
+-		const removed = takeQueuedGroups(this.#asides, matches);
+-		removed.push(...takeQueuedGroups(this.#deferredWakes, matches));
++		const removed = takeQueuedGroups(this.#asides.slice(), matches);
++		removed.push(...takeQueuedGroups(this.#deferredWakes.slice(), matches));
+ 		return removed;
+ 	}
+ 

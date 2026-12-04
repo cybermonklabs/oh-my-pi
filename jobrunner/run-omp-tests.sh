@@ -63,6 +63,14 @@ if [ -n "$MERGE_SHA" ]; then
   git -C omp -c user.name=job -c user.email=job@localhost merge -q --no-edit "$MERGE_SHA"
   git -C omp log -1 --format='MERGED %H tree %T'
 fi
+# PATCH_B64 (optional): a unified diff, base64, applied to the index and tree here (a control that is
+# never pushed); the log prints the diff and the tree it gives.
+if [ -n "$PATCH_B64" ]; then
+  printf '%s' "$PATCH_B64" | base64 -d > "$W/control.patch"
+  echo "=== CONTROL PATCH ==="; cat "$W/control.patch"; echo "=== END CONTROL PATCH ==="
+  git -C omp apply --index "$W/control.patch"
+  echo "PATCHED tree $(git -C omp write-tree)"
+fi
 
 step "bun install --frozen-lockfile"
 (cd omp && bun install --frozen-lockfile)
@@ -86,10 +94,13 @@ ls -l "$W"/natives/*/pi_natives.*.node
 rm -rf rel rel.tgz
 
 cd "$W/omp"
-step "bun test $*"
+# BUN_TEST_FILTER (optional): passed as `bun test -t`, a pattern of test names.
+filter=()
+[ -z "$BUN_TEST_FILTER" ] || filter=(-t "$BUN_TEST_FILTER")
+step "bun test ${filter[*]+${filter[*]} }$*"
 echo "=== JOB BEGIN bun test ==="
 rc=0
-bun test "$@" || rc=$?
+bun test ${filter[@]+"${filter[@]}"} "$@" || rc=$?
 echo "=== JOB END bun test: exit $rc ==="
 
 crc=skipped
@@ -109,7 +120,8 @@ POD
 
 job_setup
 env=$(job_env REPO_URL "https://github.com/$REPO" SHA "$sha" OMP_CHECK "$check" \
-  NATIVES_TAG "$NATIVES_TAG" NATIVES_SHA256 "$NATIVES_SHA256" MERGE_SHA "${MERGE_SHA:-}")
+  NATIVES_TAG "$NATIVES_TAG" NATIVES_SHA256 "$NATIVES_SHA256" MERGE_SHA "${MERGE_SHA:-}" \
+  PATCH_B64 "${PATCH_B64:-}" BUN_TEST_FILTER "${BUN_TEST_FILTER:-}")
 job_manifest linux-2309-omp-test- omp-bun-test "LINUX-2309 oh-my-pi bun tests: $label" "$env" "$POD_SCRIPT" "${files[@]}" > "$base.job.json"
 job_run "$base.job.json" "commit $sha, label $label"
 

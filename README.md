@@ -255,3 +255,11 @@ cybermonklabs/legion:
 - 31 conflict blocks in 7 files; sami's #applyQueuedUsageFallback and releaseClosureOnAdmission removed for R3; 29 member files changed.
 - Tests at d40fa4e1: rows 191/0 (n2xrx); list 301 files 4,809/1/317 (snapcompact timeout; alone fails at sami's tip and ba27aa1d too), types 0.
 - Reply: dispatch://LINUX-2309/comment/06962bd6-4295-4f79-919e-6cca88efedc0. No release cut. Running Jobs: none.
+
+## H1, CHANGELOG, LINUX-2425 items 1 and 3, v17 control at 0a63f7b903 (16:15Z)
+- legion/LINUX-2309-v6 = 3465ba014ee0c1c487f57a92123e5e1b854b7cdf (plain push over d40fa4e1): H1 shows the held advisor
+  batch goes out after the hold ends; CHANGELOG lines 48 and 116 follow R3. Reply: dispatch://LINUX-2309/comment/794fa219-0c86-44a5-9458-5075416930d2.
+- Control legion/LINUX-2309-v11-ctl-0a63f7b903 = e3c69753b4: rows (a)-(g),(j) fail, (i) passes (Job r18ctl-0a63, 7hfg8).
+- run-omp-tests.sh takes PATCH_B64 (a diff applied in the Job, never pushed) and BUN_TEST_FILTER (bun test -t).
+  The W1/W5/T1 control patches and the H1 pre-run patches are in notes/r18/.
+- Not changed (outside the allowed files): src comments that say an outside input ends the hold (listed in the reply).
