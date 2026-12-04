@@ -2956,6 +2956,24 @@ it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
 	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
 }, 60_000);
 
+// The same on a session's first prompt, before any reply: with no tool attached that the provider runs itself, the
+// request sends no `tool_choice` and asks for no tool call in its messages.
+it("O7: a session's first prompt that takes no tool call sends no tool_choice", async () => {
+	const requests = await withForcedChoiceSession(
+		"claude-opus-5-5",
+		gatewayModelsYml(),
+		ThinkingLevel.High,
+		turn => answer(turn, { cacheWriteTokens: 100 }),
+		async session => {
+			await session.prompt("wrap up", { toolChoice: "none" });
+		},
+	);
+
+	expect(requests).toHaveLength(1);
+	expect(requests[0]?.tool_choice).toBeUndefined();
+	expect(textOf(requests[0]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+}, 60_000);
+
 // While an attached tool is one the provider runs itself (such as Umans' gateway `web_search`), omitting
 // `tool_choice: none` would let the provider run it before the client sees any tool call. The no-tools turn must keep
 // the wire-level `tool_choice: none` in that case.

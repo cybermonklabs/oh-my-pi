@@ -1515,15 +1515,11 @@ async function runLoopBody(
 						}
 						const choice = hostToolChoice ?? softRequirementState.forcedToolChoice ?? config.toolChoice;
 						// Anthropic Messages keys its messages cache on `tool_choice`, and the requests around a turn
-						// that takes no tool call send none. Once the conversation holds an earlier reply, that turn
-						// sends none either unless the provider runs an attached tool itself (decided on the prepared
-						// request below), asks for no tool call in a hidden reminder, and declines a tool call its
-						// reply makes anyway: it is paired with a skipped result, and nothing of it runs while it
-						// streams (see below).
-						toolFreeTurn =
-							choice === "none" &&
-							isAnthropicMessagesModel(config.getModel?.() ?? config.model) &&
-							currentContext.messages.some(message => message.role === "assistant");
+						// that takes no tool call send none. That turn sends none either unless the provider runs an
+						// attached tool itself (decided on the prepared request below), asks for no tool call in a
+						// hidden reminder, and declines a tool call its reply makes anyway: it is paired with a
+						// skipped result, and nothing of it runs while it streams (see below).
+						toolFreeTurn = choice === "none" && isAnthropicMessagesModel(config.getModel?.() ?? config.model);
 						turnToolChoice = choice;
 						if (toolFreeTurn) {
 							const reminder = createAdditionalContextMessage(toolFreeTurnPrompt);
