@@ -1924,12 +1924,13 @@ mod tests {
 	/// A process group id is a pid number, which a new group can take once
 	/// the last member of the group is reaped. So the hard wave of
 	/// `terminate_tree` signals the root's group only while the root or a
-	/// pinned member captured before TERM is still in it. Here the root exits
-	/// on TERM, and its one descendant ignores TERM in a session of its own.
-	/// `stranger` joins `root_pid`'s group only during the grace wait, after
-	/// the initial group members were captured and the root exited, modeling an
-	/// unrelated group taking the id over. The descendant gets the KILL, the
-	/// newcomer does not.
+	/// pinned member captured before TERM still holds it (running or as an
+	/// unreaped zombie). Here the root exits on TERM, its one descendant
+	/// ignores TERM in a session of its own, `stranger` joins `root_pid`'s
+	/// group during the grace wait, and `root` is reaped before the hard wave
+	/// — leaving no pinned process holding `root_pid`, which is what a reused
+	/// group id looks like to the code. The descendant dies; `stranger` does
+	/// not.
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn the_hard_wave_signals_the_group_only_while_a_pinned_process_is_in_it() {
@@ -1985,10 +1986,10 @@ mod tests {
 					while pinned.status() == ProcessStatus::Running && Instant::now() < exit_deadline {
 						tokio::time::sleep(Duration::from_millis(10)).await;
 					}
-					// `root` exited on TERM (still unreaped, so Linux allows joining
-					// `root_pid`'s pgid). Joining now models a newcomer reusing the
-					// group id after every pinned member of the original group
-					// exited.
+					// `root` exited on TERM; join `root_pid`'s pgid while Linux
+					// still allows it, then reap `root` before the grace wait ends
+					// so no pinned process (living or zombie) holds `root_pid` at
+					// the hard wave.
 					let mut stranger = Command::new("sh")
 						.args(["-c", "trap '' TERM; echo; exec sleep 30"])
 						.process_group(root_pid)
@@ -1999,6 +2000,7 @@ mod tests {
 					BufReader::new(stranger.stdout.take().unwrap())
 						.read_line(&mut ready)
 						.unwrap();
+					let _ = root.wait();
 					let before_done = !term_done.load(Ordering::Acquire);
 					(stranger, before_done)
 				}
@@ -2009,11 +2011,98 @@ mod tests {
 			let _ = stranger.kill();
 			let _ = stranger.wait();
 			let _ = detached.signal(KILL_SIGNAL);
-			let _ = root.wait();
-			assert!(spawned_before_done, "errno {errno}: newcomer joined during the grace wait");
+			assert!(spawned_before_done, "errno {errno}: root reaped during the grace wait");
 			assert!(exited, "errno {errno}: the tree exited");
 			assert_eq!(detached_status, ProcessStatus::Exited, "errno {errno}: the descendant died");
 			assert!(stranger_runs, "errno {errno}: the group's KILL spared the stranger");
+		}
+	}
+
+	/// While the root has exited on TERM but stays unreaped (a zombie), Linux
+	/// keeps its original process group alive, so a process joining `root_pid`
+	/// during the grace wait is an original group member, not a recycled group.
+	/// The hard wave must still kill the group and wait for that member so
+	/// `terminate_tree` does not resolve `true` while it runs.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn the_hard_wave_kills_a_group_newcomer_while_an_unreaped_root_holds_the_group() {
+		use std::{
+			io::{BufRead as _, BufReader},
+			os::unix::process::CommandExt as _,
+			process::{Command, Stdio},
+			sync::atomic::{AtomicBool, Ordering},
+			time::Instant,
+		};
+
+		// 0 keeps `pidfd_open` working: a pidfd reads a zombie as exited too.
+		for errno in [libc::ENOSYS, 0] {
+			let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
+			let mut root = Command::new("sh")
+				.args(["-c", "trap '' TERM; setsid sleep 30 & trap - TERM; echo $!; wait"])
+				.process_group(0)
+				.stdout(Stdio::piped())
+				.spawn()
+				.expect("spawn sh");
+			let mut line = String::new();
+			BufReader::new(root.stdout.take().unwrap())
+				.read_line(&mut line)
+				.unwrap();
+			let detached_pid: i32 = line.trim().parse().unwrap();
+			let root_pid = i32::try_from(root.id()).unwrap();
+			let deadline = Instant::now() + Duration::from_secs(5);
+			// SAFETY: plain syscall without pointer arguments.
+			while unsafe { libc::getpgid(detached_pid) } == root_pid && Instant::now() < deadline {
+				std::thread::sleep(Duration::from_millis(10));
+			}
+			let pinned = Process::from_pid(root_pid).expect("pin root");
+			let detached = Process::from_pid(detached_pid).expect("pin detached");
+			let term_done = AtomicBool::new(false);
+			let (term_res, (mut newcomer, newcomer_pinned, joined_before_done)) = tokio::join!(
+				async {
+					let res = pinned
+						.terminate_tree(true, 600, 5_000, CancelToken::default())
+						.await;
+					term_done.store(true, Ordering::Release);
+					res
+				},
+				async {
+					let exit_deadline = Instant::now() + Duration::from_secs(2);
+					while pinned.status() == ProcessStatus::Running && Instant::now() < exit_deadline {
+						tokio::time::sleep(Duration::from_millis(10)).await;
+					}
+					// `root` stays unreaped (a zombie holding `root_pid`'s group)
+					// until after `terminate_tree` finishes.
+					let mut newcomer = Command::new("sh")
+						.args(["-c", "trap '' TERM; echo; exec sleep 30"])
+						.process_group(root_pid)
+						.stdout(Stdio::piped())
+						.spawn()
+						.expect("spawn newcomer");
+					let mut ready = String::new();
+					BufReader::new(newcomer.stdout.take().unwrap())
+						.read_line(&mut ready)
+						.unwrap();
+					let newcomer_pid = i32::try_from(newcomer.id()).unwrap();
+					let newcomer_pinned = Process::from_pid(newcomer_pid).expect("pin newcomer");
+					let before_done = !term_done.load(Ordering::Acquire);
+					(newcomer, newcomer_pinned, before_done)
+				}
+			);
+			let exited = term_res.expect("terminate the tree");
+			let newcomer_status = newcomer_pinned.status();
+			let detached_status = detached.status();
+			let _ = newcomer.kill();
+			let _ = newcomer.wait();
+			let _ = detached.signal(KILL_SIGNAL);
+			let _ = root.wait();
+			assert!(joined_before_done, "errno {errno}: newcomer joined during the grace wait");
+			assert!(exited, "errno {errno}: the tree exited");
+			assert_eq!(detached_status, ProcessStatus::Exited, "errno {errno}: the descendant died");
+			assert_eq!(
+				newcomer_status,
+				ProcessStatus::Exited,
+				"errno {errno}: newcomer in unreaped root's group died"
+			);
 		}
 	}
 
