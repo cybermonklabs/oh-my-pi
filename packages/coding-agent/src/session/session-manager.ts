@@ -977,6 +977,16 @@ export type ReadonlySessionManager = Pick<
 	| "putBlobSync"
 >;
 
+/**
+ * Ownership lease handle detached from {@link SessionManager} during a transactional switch
+ * (see {@link SessionManager.takeSessionClaim}, {@link SessionManager.commitSessionClaim},
+ * and {@link SessionManager.restoreSessionClaim}).
+ */
+export interface SessionClaimHandle {
+	readonly sessionId: string;
+	release: (() => void) | undefined;
+}
+
 interface SessionManagerStateSnapshot {
 	cwd: string;
 	sessionDir: string;
@@ -1279,7 +1289,7 @@ export class SessionManager {
 	 * `release` is unset while another live process holds the session, and
 	 * after {@link close} gave the claim up.
 	 */
-	#sessionClaim: { sessionId: string; release: (() => void) | undefined } | undefined;
+	#sessionClaim: SessionClaimHandle | undefined;
 	/**
 	 * The background artifact copy a move or branch to `sessionFile` started (see
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
@@ -2701,6 +2711,42 @@ export class SessionManager {
 	}
 
 	/**
+	 * Detach the current session's ownership lease without releasing its OS lock, so a
+	 * transactional switch (`AgentSession.switchSession`) can hold the outgoing lease until
+	 * commit and restore it on rollback with no gap another process could claim.
+	 */
+	takeSessionClaim(): SessionClaimHandle | undefined {
+		const claim = this.#sessionClaim;
+		this.#sessionClaim = undefined;
+		return claim;
+	}
+
+	/**
+	 * Finalize a claim taken by {@link takeSessionClaim} once a switch commits: releases the
+	 * previous session's lease when switching to another session, or retains it across a
+	 * same-session reload without duplicating its holder count.
+	 */
+	commitSessionClaim(previousClaim: SessionClaimHandle | undefined): void {
+		if (!previousClaim) return;
+		if (previousClaim.release && previousClaim.sessionId === this.#sessionId && !this.#sessionClaim?.release) {
+			this.#sessionClaim = previousClaim;
+			return;
+		}
+		previousClaim.release?.();
+	}
+
+	/**
+	 * Undo a switch's claim change on rollback: releases any claim acquired on the aborted
+	 * target and restores the outgoing claim taken by {@link takeSessionClaim}.
+	 */
+	restoreSessionClaim(previousClaim: SessionClaimHandle | undefined): void {
+		if (this.#sessionClaim && this.#sessionClaim !== previousClaim) {
+			this.#sessionClaim.release?.();
+		}
+		this.#sessionClaim = previousClaim;
+	}
+
+	/**
 	 * Undo a {@link moveTo} using a {@link captureState} snapshot: rename the
 	 * session and artifacts back into the captured bucket, then restore the
 	 * captured metadata (cwd, header, additionalDirectories) and the stashed
@@ -2751,11 +2797,6 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#draftOnlySessionCleanupArmed = false;
-		// A switch gives up the previous file. Opening claims nothing: the first
-		// write does, so inspecting a session never counts as owning it.
-		this.#sessionClaim?.release?.();
-		this.#sessionClaim = undefined;
-
 		const resolvedSessionFile = path.resolve(sessionFile);
 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
 		const sourceSize =
@@ -2769,6 +2810,11 @@ export class SessionManager {
 				`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
 			);
 		}
+
+		// A switch gives up the previous file only once the target has loaded with a valid header.
+		// Opening claims nothing: the first write does, so inspecting a session never counts as owning it.
+		this.#sessionClaim?.release?.();
+		this.#sessionClaim = undefined;
 
 		this.#sessionFile = resolvedSessionFile;
 		this.#rememberBreadcrumb(this.#cwd, resolvedSessionFile);
