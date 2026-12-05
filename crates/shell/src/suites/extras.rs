@@ -1007,3 +1007,55 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
 }
+
+/// Probe for the reviewer, not for upstream: what each wrapper gives under a
+/// real `cwd` longer than `PATH_MAX` bytes with a relative `PATH` entry.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_relative_path_under_overlong_cwd() {
+	use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	let mut fd: OwnedFd = std::fs::File::open(&root).unwrap().into();
+	let mut deep = root.clone();
+	let seg = "d".repeat(200);
+	let c_seg = std::ffi::CString::new(seg.as_str()).unwrap();
+	while deep.as_os_str().as_encoded_bytes().len() <= crate::sys::PATH_MAX {
+		// SAFETY: `fd` is an open directory fd and `c_seg` is NUL-terminated.
+		let rc = unsafe { libc::mkdirat(fd.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+		assert_eq!(rc, 0);
+		// SAFETY: `fd` is an open directory fd and `c_seg` is NUL-terminated.
+		let next = unsafe {
+			libc::openat(
+				fd.as_raw_fd(),
+				c_seg.as_ptr(),
+				libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+			)
+		};
+		assert!(next >= 0);
+		// SAFETY: `next` is a fresh open fd owned here.
+		fd = unsafe { OwnedFd::from_raw_fd(next) };
+		deep.push(&seg);
+	}
+	drop(fd);
+	let long_name = "n".repeat(300);
+	let mut s = session_in(&deep, &[("LC_ALL", "C")]);
+	for command in [
+		"PATH=.:/bin env sh -c :".to_owned(),
+		"PATH=:/bin env sh -c :".to_owned(),
+		"PATH=.:/bin xargs sh -c :".to_owned(),
+		"PATH=.:/bin timeout 5 sh -c :".to_owned(),
+		"PATH=.:/bin nohup sh -c :".to_owned(),
+		"PATH=.:/nonexistent nohup sh -c :".to_owned(),
+		"PATH=.:/nonexistent timeout 5 no-such-cmd".to_owned(),
+		"PATH=.:/nonexistent nohup no-such-cmd".to_owned(),
+		"PATH=.:/nonexistent timeout 5 ps -eo pid,args --forest".to_owned(),
+		"PATH=.:/nonexistent nohup ps -eo pid,args --forest".to_owned(),
+		format!("PATH=. env {long_name}"),
+		format!("PATH=. timeout 5 {long_name}"),
+	] {
+		let ran = run(&mut s, &command).await;
+		eprintln!("PROBE {command:?} -> {:?}", (ran.status, ran.stdout, ran.stderr));
+	}
+}
