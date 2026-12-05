@@ -58,7 +58,7 @@ use crate::bash::{
 /// Version of the [`Image`] layout; part of the header and the build id.
 /// Also bumped when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains a
 /// variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 33;
+pub const FRAMES_VERSION: u32 = 34;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -73,29 +73,33 @@ struct Header {
 
 #[derive(Serialize, Deserialize)]
 struct Image {
-	seq:       u64,
-	next_run:  u64,
-	next_call: u64,
-	next_cmd:  u64,
-	paused:    bool,
-	mask:      u64,
-	rr:        u32,
+	seq:           u64,
+	next_run:      u64,
+	next_call:     u64,
+	next_cmd:      u64,
+	paused:        bool,
+	mask:          u64,
+	rr:            u32,
 	/// The scheduler's unfinished slice (vproc, ops left).
-	slice:     Option<(Vpid, u32)>,
+	slice:         Option<(Vpid, u32)>,
 	/// The control's wake count (the `at` marks of blocked vprocs refer
 	/// to it).
-	wakes:     u64,
-	done:      Vec<(RunId, i32)>,
-	results:   Vec<(CallId, CallOutcome)>,
-	procs:     Vec<ProcImage>,
+	wakes:         u64,
+	done:          Vec<(RunId, i32)>,
+	results:       Vec<(CallId, CallOutcome)>,
+	/// Errors of failed `exec`s replacing runs submitted with
+	/// [`Script::refusal_to_host`](super::Script::refusal_to_host),
+	/// pending completion ([`Kernel::exec_refusals`]).
+	exec_refusals: Vec<(RunId, i32)>,
+	procs:         Vec<ProcImage>,
 	/// Fd objects, referred to by index.
-	fd_objs:   Vec<FdObjImage>,
+	fd_objs:       Vec<FdObjImage>,
 	/// Engine memory objects, referred to by index.
-	mems:      Vec<MemImage>,
+	mems:          Vec<MemImage>,
 	/// Background jobs still deciding on their pid ([`Kernel::bangs`]).
-	bangs:     Vec<super::proc::Bang>,
+	bangs:         Vec<super::proc::Bang>,
 	/// Their commands' redirections still deciding ([`Kernel::deferrals`]).
-	deferrals: Vec<super::proc::Deferral>,
+	deferrals:     Vec<super::proc::Deferral>,
 }
 
 /// One fd object.
@@ -311,6 +315,7 @@ struct RunImage {
 	started:           bool,
 	exit_trap_started: bool,
 	default_path:      bool,
+	refusal_to_host:   bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -658,6 +663,11 @@ impl Shell {
 			wakes: k.ctl.wakes(),
 			done: k.done.iter().copied().collect(),
 			results: k.results.iter().map(|(id, o)| (*id, o.clone())).collect(),
+			exec_refusals: k
+				.exec_refusals
+				.iter()
+				.map(|(&id, &errno)| (id, errno))
+				.collect(),
 			procs,
 			fd_objs: fds.objs,
 			mems: fds.mems,
@@ -797,6 +807,7 @@ impl Shell {
 		k.ctl.restore_wakes(img.wakes);
 		k.done = img.done.into();
 		k.results = img.results.into_iter().collect();
+		k.exec_refusals = img.exec_refusals.into_iter().collect();
 		// Only a restored vproc still decides (a job that never settles
 		// would hold its `$!` readers forever).
 		k.bangs = img
@@ -913,6 +924,7 @@ impl Shell {
 					started:           r.started,
 					exit_trap_started: r.exit_trap_started,
 					default_path:      r.default_path,
+					refusal_to_host:   r.refusal_to_host,
 				});
 			}
 			report.runs += vp.runs.len() as u32;
@@ -1154,6 +1166,7 @@ fn run_image(r: &Run) -> RunImage {
 		started:           r.started,
 		exit_trap_started: r.exit_trap_started,
 		default_path:      r.default_path,
+		refusal_to_host:   r.refusal_to_host,
 	}
 }
 
