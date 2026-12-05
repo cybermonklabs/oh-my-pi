@@ -205,6 +205,13 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 export const RESUME_RECORD_VERSION = 1;
 
 /**
+ * `customType` of a resume record's stand-in for an entry it carries only for its place on the path (a compaction's
+ * replay-through entry, the entry that holds the path's newest time) when an extension's fold already holds the
+ * entry's value in another copy: its id, parent and time, which no reader reads as the entry's kind.
+ */
+export const RESUME_STAND_IN_CUSTOM_TYPE = "resume-stand-in";
+
+/**
  * The state a resume derives from the entries before a compaction's cut (the first entry its
  * context keeps), so that a resume can read the session header and the entries from the cut on
  * alone. Its scope is every entry before the cut in file order, on every branch. "The path" is the
@@ -233,6 +240,13 @@ export interface ResumeRecord {
 	pathTime?: number;
 	/** `compaction` entries in the scope, which the transcript's "compacted N times" line counts. */
 	compactionCount: number;
+	/** User messages in the scope that count as user turns (`isUserTurn`), which Hindsight's `countUserTurns` counts. */
+	userTurns: number;
+	/**
+	 * The id of the first entry from the cut on in file order (the compaction's first kept entry, or the compaction
+	 * itself where it keeps none): a count over the entries from it on, with this record's, counts every entry.
+	 */
+	cutEntryId: string;
 	/** Usage and cost of the entries in the scope, summed as `SessionManager.getUsageStatistics` sums them. */
 	usage: UsageStatistics;
 	/**
@@ -264,10 +278,21 @@ export interface ResumeCarriedEntry {
 	/** For an entry on the path: the `message` entries on the path up to and including it. */
 	pathMessages?: number;
 	/**
+	 * For an entry on the path whose kind an extension's rule names: what that rule's functions read as its
+	 * `CarryContext.pathTime`, the newest time of a `message` or `custom_message` on the path up to and including it.
+	 */
+	pathTime?: number;
+	/**
 	 * The copy an extension's rule projected or folded (`CarryRuleSpec.project`, `fold`): it is no session line, and
 	 * a later record or a rewrite keeps it as it is.
 	 */
 	derived?: true;
+	/** For a `derived` copy: the key of the entry it was made from (`EntryCarry.key`), whatever fields it holds. */
+	key?: string;
+	/** For a `derived` copy of an entry with several keys: each of them. */
+	keys?: string[];
+	/** For a `derived` copy: the Unix ms the entry it was made from stays in force until, where its rule gives one. */
+	until?: number;
 }
 
 /**

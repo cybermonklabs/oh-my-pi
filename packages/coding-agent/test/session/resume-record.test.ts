@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
@@ -17,6 +17,7 @@ import {
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { approvedPlanFileOf } from "@oh-my-pi/pi-coding-agent/session/cold-message";
 import {
+	type CarryRuleSpec,
 	carryOf,
 	compactionRolloverRequest,
 	registerCarryRule,
@@ -37,6 +38,7 @@ import {
 	CURRENT_SESSION_VERSION,
 	entriesAfterLatestReset,
 	RESUME_RECORD_VERSION,
+	RESUME_STAND_IN_CUSTOM_TYPE,
 	type ResumeRecord,
 	type SessionEntry,
 	type SessionHeader,
@@ -383,6 +385,7 @@ const READER_SELECTED: ReadonlySet<string> = new Set([
 	"custom:hindsight_append",
 	"custom:hindsight_retain_pending",
 	"custom:hindsight_append_pending",
+	"custom:tool_execution_start",
 ]);
 const isCustom = (customType: string) => (entry: SessionEntry) =>
 	(entry.type === "custom" || entry.type === "custom_message") && entry.customType === customType;
@@ -428,9 +431,9 @@ function expectResumeMatchesFullRead(session: SessionManager, compactionId: stri
 		expect(carried.entry).toEqual(JSON.parse(JSON.stringify(entry)));
 		expect(carried.onPath).toBe(pathIds.has(entry.id));
 		expect(carried.pathMessages).toBe(carried.onPath ? counts.get(entry.id) : undefined);
-		// Each copy is chosen by a carry rule, by a reader's selection (a message, a side call or the entry bounding the
-		// usage window, a model change of the fallback walk, a Hindsight record, a recall or a hidden recall), or named
-		// by the compaction (the rollover request).
+		// Each copy is chosen by a carry rule, by a reader's selection (a message, a tool start marker after the newest
+		// reply, a side call or the entry bounding the usage window, a model change of the fallback walk, a Hindsight
+		// record, a recall or a hidden recall), or named by the compaction (the rollover request).
 		expect(carryOf(entry).rule !== "none" || READER_SELECTED.has(kindOf(entry)) || entry.id === view.requestId).toBe(
 			true,
 		);
@@ -996,6 +999,137 @@ describe("compaction resume records", () => {
 		expect(JSON.parse(JSON.stringify(resumed.getEntries()))).toEqual(whole);
 		expect(resumed.buildSessionContext()).toEqual(context);
 		await resumed.close();
+	});
+
+	it("writes a compaction without its record, naming the rule, when an extension's carry function throws", () => {
+		const warn = vi.spyOn(logger, "warn");
+		const broken = (part: string) => () => {
+			throw new Error(`${part} broke`);
+		};
+		const rules: [string, "accepts" | "key" | "project" | "fold", CarryRuleSpec][] = [
+			["test.resume-record.throwing-accepts", "accepts", { rule: "newest", accepts: broken("accepts") }],
+			["test.resume-record.throwing-key", "key", { rule: "newest", key: broken("key") }],
+			["test.resume-record.throwing-project", "project", { rule: "all", project: broken("project") }],
+			["test.resume-record.throwing-fold", "fold", { rule: "newest", fold: broken("fold") }],
+		];
+		for (const [kind, part, spec] of rules) {
+			registerCarryRule(kind, spec);
+			const session = SessionManager.inMemory();
+			session.appendModelChange("anthropic/claude-sonnet-4-5");
+			session.appendCustomEntry(kind, { n: 1 });
+			const kept = session.appendMessage(user("kept", NOW));
+			warn.mockClear();
+			const id = session.appendCompaction("summary", undefined, kept, 10);
+			const compaction = session.getEntry(id)!;
+			expect(compaction.type).toBe("compaction");
+			expect(Object.hasOwn(compaction, "resume")).toBe(false);
+			const call = warn.mock.calls.find(([message]) => String(message).includes("without its resume record"));
+			expect(call?.[0]).toContain(`"${kind}"`);
+			expect(call?.[1]).toMatchObject({ rule: kind, part, error: expect.stringContaining(`${part} broke`) });
+			// The session goes on: a later compaction is written too.
+			const later = session.appendMessage(user("later", NOW + 1));
+			expect(session.getEntry(session.appendCompaction("two", undefined, later, 10))?.type).toBe("compaction");
+		}
+	});
+
+	it("carries the entry that holds the path's newest time where the clock went back, and none where it did not", () => {
+		const card = "test.resume-record.card";
+		/** An extension's reader dating `event`'s first card on `branch` by the newest message time up to it. */
+		const cardTime = (branch: readonly SessionEntry[], event: string) => {
+			let newest = Number.NEGATIVE_INFINITY;
+			for (const entry of branch) {
+				if (entry.type !== "message" && entry.type !== "custom_message") continue;
+				newest = Math.max(newest, Date.parse(entry.timestamp));
+				if (isCustom(card)(entry) && entry.type === "custom_message" && dataOf(entry).event === event)
+					return newest;
+			}
+			return undefined;
+		};
+		const carriedIds = (record: ResumeRecord) => record.carried.map(item => item.entry.id);
+		for (const clockGoesBack of [true, false]) {
+			setSystemTime(new Date(NOW + HOUR));
+			const session = SessionManager.inMemory();
+			session.appendModelChange("anthropic/claude-sonnet-4-5");
+			// A tool result, which no other selection carries, holds the newest time when the clock goes back after it.
+			const high = session.appendMessage(toolResult("read", {}, NOW + HOUR));
+			setSystemTime(new Date(clockGoesBack ? NOW - 30 * HOUR : NOW + 2 * HOUR));
+			session.appendMessage(assistant("the reply", "anthropic", NOW));
+			session.appendCustomMessageEntry(card, "a card", true, { event: "e1" });
+			session.appendMessage(user("after the card", NOW));
+			const kept = session.appendMessage(user("kept", NOW));
+			const id = session.appendCompaction("summary", undefined, kept, 10);
+			session.appendCustomMessageEntry(card, "the card again", true, { event: "e1" });
+			setSystemTime();
+			const view = resumedView(session, id);
+			expect(cardTime(view.resumedPath, "e1")).toBe(cardTime(view.path, "e1"));
+			expect(carriedIds(view.record).includes(high)).toBe(clockGoesBack);
+		}
+	});
+
+	it("carries a stand-in for an entry that holds the newest time whose value a fold already holds", () => {
+		const card = "test.resume-record.folded-card";
+		registerCarryRule(card, {
+			rule: "newest",
+			fold: (kept, entry) =>
+				({
+					...entry,
+					details: { seen: [...((kept && (dataOf(kept).seen as number[])) ?? []), dataOf(entry).n] },
+				}) as SessionEntry,
+		});
+		setSystemTime(new Date(NOW + HOUR));
+		const session = SessionManager.inMemory();
+		session.appendModelChange("anthropic/claude-sonnet-4-5");
+		const first = session.appendCustomMessageEntry(card, "card one", true, { n: 1 });
+		setSystemTime(new Date(NOW - 30 * HOUR));
+		const second = session.appendCustomMessageEntry(card, "card two", true, { n: 2 });
+		const kept = session.appendMessage(user("kept", NOW));
+		const id = session.appendCompaction("summary", undefined, kept, 10);
+		setSystemTime();
+		const view = resumedView(session, id);
+		const copies = view.record.carried.filter(item => item.entry.id === first || item.entry.id === second);
+		expect(
+			copies.map(item => [item.entry.id, item.entry.type === "custom_message" && item.entry.customType]),
+		).toEqual([
+			[first, RESUME_STAND_IN_CUSTOM_TYPE],
+			[second, card],
+		]);
+		// The fold's reader reads each value once, and the newest time on the path is the first card's.
+		const seen = (entries: readonly SessionEntry[]) =>
+			entries
+				.filter(isCustom(card))
+				.flatMap(entry => (dataOf(entry).seen as number[] | undefined) ?? [dataOf(entry).n]);
+		expect(seen(view.resumedEntries)).toEqual([1, 2]);
+		const newestTime = (branch: readonly SessionEntry[]) =>
+			Math.max(
+				...branch.flatMap(entry =>
+					entry.type === "message" || entry.type === "custom_message" ? [Date.parse(entry.timestamp)] : [],
+				),
+			);
+		expect(newestTime(view.resumedPath)).toBe(newestTime(view.path));
+		// A record built on this one keeps the stand-in and the fold as they are.
+		const later = session.appendMessage(user("later", NOW));
+		const next = resumedView(session, session.appendCompaction("two", undefined, later, 10)).record;
+		expect(next.carried.filter(item => item.entry.id === first || item.entry.id === second)).toEqual(
+			JSON.parse(JSON.stringify(copies)),
+		);
+	});
+
+	it("reads a record only under the version its rule declared when it was built", () => {
+		const kind = "test.resume-record.versioned";
+		registerCarryRule(kind, "newest", { version: 1 });
+		const session = SessionManager.inMemory();
+		session.appendModelChange("anthropic/claude-sonnet-4-5");
+		session.appendCustomEntry(kind, { n: 1 });
+		const id = session.appendCompaction("summary", undefined, session.appendMessage(user("kept", NOW)), 10);
+		const compaction = session.getEntry(id) as CompactionEntry;
+		expect(readResumeRecord(compaction, session.getSessionId())).toBeDefined();
+		// The same rule declared again, with the same version: what its functions give is the same.
+		registerCarryRule(kind, "newest", { version: 1 });
+		expect(readResumeRecord(compaction, session.getSessionId())).toBeDefined();
+		// The extension's helper changed, and it raised the version.
+		registerCarryRule(kind, "newest", { version: 2 });
+		expect(readResumeRecord(compaction, session.getSessionId())).toBeUndefined();
+		expect(() => registerCarryRule(kind, "newest", { version: "" })).toThrow(TypeError);
 	});
 
 	it("carries a custom type by the rule an extension declares for it", async () => {

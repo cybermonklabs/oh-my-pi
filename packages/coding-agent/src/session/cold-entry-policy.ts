@@ -33,6 +33,7 @@ import {
 	type CompactionEntry,
 	GOAL_COMPLETED_CUSTOM_TYPE,
 	MODEL_CANDIDATES_ENTRY_TYPE,
+	RESUME_STAND_IN_CUSTOM_TYPE,
 	type SessionEntry,
 	TITLE_CHANGE_ENTRY_TYPE,
 	TODO_HUD_STATE_CUSTOM_TYPE,
@@ -156,12 +157,13 @@ const CARRY_RULES: Record<CarryRule, true> = {
  * `data` or a `custom_message`'s `details` whose value keeps one newest entry apart for each value (a newest rule);
  * `untilField` names such a field holding the Unix ms the entry stays in force until, and `maxAgeMs` keeps an entry
  * in force for that long from its `timestamp`: an entry no longer in force at the compaction is not carried, the
- * earlier of the two counting where both are given.
+ * earlier of the two counting where both are given. `version` as in {@link CarryRuleSpec}.
  */
 export interface CarryRuleOptions {
 	readonly key?: string;
 	readonly untilField?: string;
 	readonly maxAgeMs?: number;
+	readonly version?: number | string;
 }
 
 /** What a carry rule's functions know of the record being built and of the entry they read. */
@@ -187,7 +189,11 @@ export interface CarryContext {
  *   is neither carried nor displaces an older one.
  * - `key`: for a newest rule, one entry is kept for each value: a `data`/`details` field name, or a function of the
  *   entry giving one key or several (an entry with several keys is kept while it is the newest of any of them).
- * - `limit`: at most this many entries of the kind are kept, the newest.
+ * - `limit`: at most this many entries of the kind are kept, the newest. With an expiry (`untilField`, `maxAgeMs`) an
+ *   older entry is kept too while fewer than `limit` newer kept ones stay in force as long as it does, since it is
+ *   among the newest in force again once they end; with a newest rule and an expiry, where a newer entry of a key may
+ *   end sooner than the one it replaces, every newest in force is kept. So a record built on the previous one keeps
+ *   what one built from every entry keeps, and the extension's readers apply the limit.
  * - `project`: the copy the record keeps, holding only what the readers read; the record keeps the entry's `type`,
  *   `id`, `parentId`, `timestamp` and `customType` whatever it returns. A projected copy is projected again when a
  *   later record is built on this one, so `project` must give its own output back unchanged.
@@ -195,10 +201,15 @@ export interface CarryContext {
  *   order (`kept` is the previous result, undefined at first, then each entry's copy): derived state the
  *   extension's readers read in place of those entries, such as a map of the newest value of each event. A later
  *   record folds the newer entries onto this one's result, so `fold` must take its own output as `kept`; an
- *   undefined result keeps nothing for the key.
+ *   undefined result keeps nothing for the key. A fold's copy is kept whether its key's newest entry is in force or
+ *   not, as a later entry of the key folds onto every earlier one; the extension's readers apply the expiry. A
+ *   projected or folded copy keeps the key and expiry of the entry it was made from, whatever fields it holds.
+ * - `version`: a value the extension raises whenever what a function gives changes without its source text changing
+ *   (a helper it calls, imported code, captured configuration). The record holds a digest of every rule, the source
+ *   text of each function and the version included, and a record is built on, and read, only under the same rules.
  *
- * The record holds a digest of every rule, the source text of each function included, and a record is built on
- * only under the same rules.
+ * A function that throws leaves the compaction's record out, with a warning naming the rule
+ * ({@link CarryRuleError}); the compaction itself is written.
  */
 export interface CarryRuleSpec {
 	readonly rule: CarryRule;
@@ -207,6 +218,7 @@ export interface CarryRuleSpec {
 	readonly untilField?: string;
 	readonly maxAgeMs?: number;
 	readonly limit?: number;
+	readonly version?: number | string;
 	readonly project?: (entry: SessionEntry) => SessionEntry;
 	readonly fold?: (
 		kept: SessionEntry | undefined,
@@ -228,6 +240,39 @@ export interface EntryCarry {
 	readonly until?: number;
 	/** An extension's rule of the entry's kind, for its `limit`, `project` and `fold` ({@link CarryRuleSpec}). */
 	readonly spec?: CarryRuleSpec;
+	/** The name the extension declared {@link spec} under: a `customType` or a tool's name. */
+	readonly name?: string;
+}
+
+/**
+ * The key and expiry a previous record stored for a copy an extension's rule made (`ResumeCarriedEntry.derived`):
+ * those of the entry it was made from, which the made copy need not hold the fields of.
+ */
+export interface DerivedCarry {
+	readonly key: string;
+	readonly keys?: readonly string[];
+	readonly until?: number;
+}
+
+/** A function of the extension rule `rule` threw while a record was built: the record is left out. */
+export class CarryRuleError extends Error {
+	constructor(
+		readonly rule: string,
+		readonly part: "accepts" | "key" | "project" | "fold",
+		readonly reason: unknown,
+	) {
+		super(`the carry rule of "${rule}" threw in its \`${part}\`: ${String(reason)}`);
+		this.name = "CarryRuleError";
+	}
+}
+
+/** `call()`, a call of the `part` function of the extension rule `rule`; what it throws becomes a {@link CarryRuleError}. */
+export function callCarryRule<T>(rule: string, part: CarryRuleError["part"], call: () => T): T {
+	try {
+		return call();
+	} catch (error) {
+		throw new CarryRuleError(rule, part, error);
+	}
 }
 
 /**
@@ -451,12 +496,15 @@ function carryKinds(): CarryTable {
 			[MEMORY_RECALL_CHANGES_MESSAGE_TYPE, ALL_ON_PATH],
 			[MEMORY_RECALL_MESSAGE_TYPE, NONE],
 			// Records whose targets lie before them, so before the cut too, and
-			// tool start markers, read only for calls still pending at the end.
+			// tool start markers, read only for calls still pending at the end,
+			// which `resume-record.ts` keeps from the newest assistant reply on.
 			[PATCH_RECORD_CUSTOM_TYPE, NONE],
 			[TOOL_RESULT_PRUNE_CUSTOM_TYPE, NONE],
 			[TOOL_EXECUTION_START_CUSTOM_TYPE, NONE],
 			// agent-session.ts: read back to the newest compaction only.
 			["plan-reference-prompt", NONE],
+			// A record's stand-in, carried only where its place is read (`resume-record.ts`).
+			[RESUME_STAND_IN_CUSTOM_TYPE, NONE],
 		]),
 		messages: [
 			{ rule: "newest-on-path", kind: "checkpoint", takes: isSuccessfulCheckpointEntry },
@@ -474,6 +522,8 @@ function carryKinds(): CarryTable {
 
 /** Carry rules extensions declared for their own `customType`s and tools ({@link registerCarryRule}). */
 const registeredCarryRules = new Map<string, CarryRuleSpec>();
+/** The build of the extension that declared each rule, where its loader gave one ({@link registerCarryRule}). */
+const registeredBuilds = new Map<string, string>();
 /** Tools whose `onSession` reads the session: their results, with no rule declared, are carried wherever they lie. */
 const sessionReadingTools = new Set<string>();
 
@@ -486,29 +536,39 @@ const sessionReadingTools = new Set<string>();
  * lies, and so are the results of a tool whose `onSession` reads the session
  * ({@link noteSessionReadingTool}). A later declaration for the same name
  * replaces an earlier one; a record built under other declarations is not
- * built on ({@link carryRulesDigest}). Throws for a rule that is none of them,
- * for options of another shape, and for a type the core writes, which keeps
- * the core's rule.
+ * built on ({@link carryRulesDigest}). `build` identifies the code of the
+ * extension that declares the rule (the extension loader gives a hash of its
+ * module file's bytes): a record built under another build of the extension
+ * is not read either, whatever its functions' source text. Throws for a rule
+ * that is none of them, for options of another shape, and for a type the core
+ * writes, which keeps the core's rule.
  */
-export function registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options: CarryRuleOptions = {}): void {
+export function registerCarryRule(
+	name: string,
+	rule: CarryRule | CarryRuleSpec,
+	options: CarryRuleOptions = {},
+	build?: string,
+): void {
 	const spec: CarryRuleSpec = typeof rule === "string" ? { rule, ...options } : rule;
 	if (!Object.hasOwn(CARRY_RULES, spec.rule)) {
 		throw new TypeError(`registerCarryRule: "${spec.rule}" is not one of ${Object.keys(CARRY_RULES).join(", ")}`);
 	}
-	const { key, untilField, maxAgeMs, limit, accepts, project, fold } = spec;
+	const { key, untilField, maxAgeMs, limit, version, accepts, project, fold } = spec;
 	const isFunction = (value: unknown) => value === undefined || typeof value === "function";
 	if (
 		(key !== undefined && typeof key !== "function" && (typeof key !== "string" || key === "")) ||
 		(untilField !== undefined && (typeof untilField !== "string" || untilField === "")) ||
 		(maxAgeMs !== undefined && !(typeof maxAgeMs === "number" && maxAgeMs > 0 && Number.isFinite(maxAgeMs))) ||
 		(limit !== undefined && !(Number.isSafeInteger(limit) && limit > 0)) ||
+		(version !== undefined && !(Number.isFinite(version) || (typeof version === "string" && version !== ""))) ||
 		!isFunction(accepts) ||
 		!isFunction(project) ||
 		!isFunction(fold)
 	) {
 		throw new TypeError(
 			"registerCarryRule: `key` must be a field name or a function, `untilField` a field name, `maxAgeMs` a " +
-				"positive number, `limit` a positive whole number, and `accepts`, `project` and `fold` functions",
+				"positive number, `limit` a positive whole number, `version` a number or a string, and `accepts`, " +
+				"`project` and `fold` functions",
 		);
 	}
 	if (fold !== undefined && spec.rule !== "newest" && spec.rule !== "newest-on-path") {
@@ -518,6 +578,8 @@ export function registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec,
 		throw new Error(`registerCarryRule: "${name}" is a core entry type, whose carry rule is fixed`);
 	}
 	registeredCarryRules.set(name, { ...spec });
+	if (build === undefined) registeredBuilds.delete(name);
+	else registeredBuilds.set(name, build);
 	registeredRulesDigest = undefined;
 }
 
@@ -534,31 +596,39 @@ export function noteSessionReadingTool(name: string): void {
 let registeredRulesDigest: string | undefined;
 
 /**
- * A digest of the carry rules extensions declared ({@link registerCarryRule}), each function by its source text, and
- * of the tools whose results are carried for their `onSession` ({@link noteSessionReadingTool}): a record holds the
- * digest it was built under, and a later record builds on it only under the same rules.
+ * A digest of the carry rules extensions declared ({@link registerCarryRule}), each function by its source text, with
+ * each rule's `version` and the build of the extension that declared it, and of the tools whose results are carried
+ * for their `onSession` ({@link noteSessionReadingTool}): a record holds the digest it was built under, and a later
+ * record builds on it, and a reader reads it, only under the same rules.
  */
 export function carryRulesDigest(): string {
 	registeredRulesDigest ??= Bun.hash(
 		JSON.stringify(
-			[[...registeredCarryRules].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)), [...sessionReadingTools].sort()],
+			[
+				[...registeredCarryRules].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+				[...sessionReadingTools].sort(),
+				[...registeredBuilds].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+			],
 			(_key, value: unknown) => (typeof value === "function" ? `function:${String(value)}` : value),
 		),
 	).toString(16);
 	return registeredRulesDigest;
 }
 
-/** The table form of an extension's declared rule ({@link registerCarryRule}), for `context`. */
-function registeredSpec(spec: CarryRuleSpec, context: CarryContext): CarrySpec {
+/**
+ * The table form of the rule an extension declared under `name` ({@link registerCarryRule}), for `context`: what its
+ * `accepts` and `key` throw becomes a {@link CarryRuleError}.
+ */
+function registeredSpec(name: string, spec: CarryRuleSpec, context: CarryContext): CarrySpec {
 	const { key, untilField, maxAgeMs, accepts } = spec;
 	return {
 		rule: spec.rule,
-		takes: accepts && (entry => accepts(entry, context)),
+		takes: accepts && (entry => callCarryRule(name, "accepts", () => accepts(entry, context))),
 		key:
 			key === undefined
 				? undefined
 				: typeof key === "function"
-					? entry => key(entry, context)
+					? entry => callCarryRule(name, "key", () => key(entry, context))
 					: entry => stringifyJson(payloadField(entry, key)) ?? "",
 		until:
 			untilField === undefined && maxAgeMs === undefined
@@ -572,6 +642,34 @@ function registeredSpec(spec: CarryRuleSpec, context: CarryContext): CarrySpec {
 	};
 }
 
+/** The kind of `entry`, the rule it falls under and, where an extension declared that rule, the rule and its name. */
+function carryRuleOf(entry: SessionEntry): { kind: string; spec?: CarrySpec; declared?: CarryRuleSpec; name?: string } {
+	const table = carryKinds();
+	if (entry.type === "message") {
+		const spec = table.messages.find(candidate => candidate.takes?.(entry));
+		const message = entry.message;
+		if (spec || message.role !== "toolResult") return { kind: spec?.kind ?? entry.type, spec };
+		const name = message.toolName;
+		const declared = registeredCarryRules.get(name);
+		if (declared) return { kind: `toolResult:${name}`, declared, name };
+		return { kind: `toolResult:${name}`, spec: sessionReadingTools.has(name) ? ALL : undefined };
+	}
+	if (entry.type === "custom" || entry.type === "custom_message") {
+		const kind = `${entry.type}:${entry.customType}`;
+		const spec = table.customTypes.get(entry.customType);
+		if (spec) return { kind: spec.kind ?? kind, spec };
+		const declared = registeredCarryRules.get(entry.customType);
+		return declared ? { kind, declared, name: entry.customType } : { kind, spec: ALL };
+	}
+	const spec = table.entryTypes.get(entry.type);
+	return { kind: spec?.kind ?? entry.type, spec };
+}
+
+/** The kind a record over its size cap, or a warning, names `entry` by ({@link EntryCarry.kind}); calls no extension's function. */
+export function carryKindOf(entry: SessionEntry): string {
+	return carryRuleOf(entry).kind;
+}
+
 const NO_CONTEXT: CarryContext = { sessionId: "", now: 0 };
 
 /**
@@ -583,7 +681,9 @@ const NO_CONTEXT: CarryContext = { sessionId: "", now: 0 };
  * `custom_message` of a type neither the table nor an extension
  * ({@link registerCarryRule}) names is carried wherever it lies, and so is a
  * result of a tool whose `onSession` reads the session and that declares no
- * rule. Where a reader derives its answer from several entries,
+ * rule. A previous record's copy an extension's rule made (`derived`) keeps
+ * the key and expiry the record stored for it, and the rule took it when it
+ * made it. Where a reader derives its answer from several entries,
  * `resume-record.ts` selects past this table, as that reader reads them: the
  * model changes a fallback restore walks back through, the HUD choice of the
  * carried snapshot, the prompt transitions bounding a hold, the change reports
@@ -592,46 +692,36 @@ const NO_CONTEXT: CarryContext = { sessionId: "", now: 0 };
  * the side calls in the context's usage window, the reply the prompt cache
  * observation reads, and the request an `experimental-context-rollover`
  * compaction takes from before its kept entries
- * ({@link compactionRolloverRequest}).
+ * ({@link compactionRolloverRequest}). An extension's function that throws
+ * throws a {@link CarryRuleError}.
  */
-export function carryOf(entry: SessionEntry, context: CarryContext = NO_CONTEXT, derived = false): EntryCarry {
-	const table = carryKinds();
-	let kind: string = entry.type;
-	let spec: CarrySpec | undefined;
-	let declared: CarryRuleSpec | undefined;
-	if (entry.type === "message") {
-		spec = table.messages.find(candidate => candidate.takes?.(entry));
-		const message = entry.message;
-		if (!spec && message.role === "toolResult") {
-			kind = `toolResult:${message.toolName}`;
-			declared = registeredCarryRules.get(message.toolName);
-			if (declared) spec = registeredSpec(declared, context);
-			else if (sessionReadingTools.has(message.toolName)) spec = ALL;
-		}
-	} else if (entry.type === "custom" || entry.type === "custom_message") {
-		kind = `${entry.type}:${entry.customType}`;
-		spec = table.customTypes.get(entry.customType);
-		if (!spec) {
-			declared = registeredCarryRules.get(entry.customType);
-			spec = declared ? registeredSpec(declared, context) : ALL;
-		}
-	} else {
-		spec = table.entryTypes.get(entry.type);
+export function carryOf(entry: SessionEntry, context: CarryContext = NO_CONTEXT, derived?: DerivedCarry): EntryCarry {
+	const rule = carryRuleOf(entry);
+	const { kind, declared, name } = rule;
+	const spec = declared ? registeredSpec(name!, declared, context) : rule.spec;
+	if (!spec || spec.rule === "none") return { rule: "none", kind, key: "" };
+	if (derived && declared) {
+		return {
+			rule: spec.rule,
+			kind,
+			key: derived.key,
+			keys: derived.keys,
+			until: derived.until,
+			spec: declared,
+			name,
+		};
 	}
-	// A previous record's derived copy (`ResumeCarriedEntry.derived`): its extension's rule took it when it made it.
-	if (!spec || spec.rule === "none" || (!(derived && declared) && spec.takes && !spec.takes(entry))) {
-		return { rule: "none", kind, key: "" };
-	}
+	if (spec.takes && !spec.takes(entry)) return { rule: "none", kind, key: "" };
 	const keyed = spec.key?.(entry);
 	const keys = Array.isArray(keyed) ? keyed.map(String) : undefined;
 	if (keys?.length === 0) return { rule: "none", kind, key: "" };
 	return {
 		rule: spec.rule,
-		kind: spec.kind ?? kind,
+		kind,
 		key: keys ? keys[0]! : String(keyed ?? ""),
 		keys,
 		until: spec.until?.(entry),
-		spec: declared,
+		...(declared && { spec: declared, name }),
 	};
 }
 

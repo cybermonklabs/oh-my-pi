@@ -63,7 +63,6 @@ import {
 	wholeTargetsOf,
 } from "./cold-entries";
 import {
-	carryOf,
 	type ColdBoundary,
 	coldBoundary,
 	coldCutPathIndex,
@@ -7670,37 +7669,20 @@ export class SessionManager {
 	/**
 	 * The resume record of `compaction`, about to be appended at the leaf ({@link buildResumeRecord}), for the session
 	 * the header names: each entry it copies as this manager writes the entry's line, with its patches. Undefined
-	 * where this manager no longer holds its entries, where the record passes its size cap, and where an entry's line
-	 * cannot be written (a blob store that refuses an image): the compaction is then written without a record, with a
-	 * warning naming that entry, and a resume reads the whole session.
+	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
+	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
+	 * record, with a warning naming the cause, and a resume reads the whole session.
 	 */
 	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
 		if (this.#released || this.#entriesReleased) return undefined;
-		let uncopied: { entryId: string; kind: string; error: string } | undefined;
-		try {
-			return buildResumeRecord({
-				sessionId: this.#header.id,
-				entries: this.#entries,
-				path: this.#index.branchView(),
-				compaction,
-				copy: entry => {
-					try {
-						return JSON.parse(this.#lineFor(entry)) as SessionEntry;
-					} catch (error) {
-						uncopied = { entryId: entry.id, kind: carryOf(entry).kind, error: String(error) };
-						throw error;
-					}
-				},
-				held: id => this.#index.get(id),
-			});
-		} catch (error) {
-			if (!uncopied) throw error;
-			logger.warn(
-				`Compaction written without its resume record: entry ${uncopied.entryId} (${uncopied.kind}) before its cut could not be copied`,
-				uncopied,
-			);
-			return undefined;
-		}
+		return buildResumeRecord({
+			sessionId: this.#header.id,
+			entries: this.#entries,
+			path: this.#index.branchView(),
+			compaction,
+			copy: entry => JSON.parse(this.#lineFor(entry)) as SessionEntry,
+			held: id => this.#index.get(id),
+		});
 	}
 
 	/**

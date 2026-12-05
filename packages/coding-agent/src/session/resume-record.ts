@@ -25,16 +25,20 @@ import {
 	cfgHindsightRecallMaxQueryChars,
 	cfgHindsightRetainOverlapTurns,
 } from "../hindsight/settings";
-import { messageEntryAt } from "../hindsight/transcript";
+import { isUserTurn, messageEntryAt } from "../hindsight/transcript";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiRecallContextTurns, cfgMnemopiRecallMaxQueryChars } from "../mnemopi/settings";
 import { observedPromptCacheTtlMs } from "./cache-warmer";
 import {
 	type CarryContext,
+	CarryRuleError,
+	callCarryRule,
+	carryKindOf,
 	carryOf,
 	carryRulesDigest,
 	compactionRolloverRequest,
 	DEFAULT_MODEL_INFERENCE_KIND,
+	type DerivedCarry,
 	type EntryCarry,
 	HIDDEN_RECALL_KIND,
 	MEMORY_CHANGES_KIND,
@@ -43,9 +47,11 @@ import {
 	PROMPT_HOLD_KINDS,
 	TODO_SNAPSHOT_KIND,
 } from "./cold-entry-policy";
+import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "./exit-diagnostics";
 import {
 	type CompactionEntry,
 	RESUME_RECORD_VERSION,
+	RESUME_STAND_IN_CUSTOM_TYPE,
 	type ResumeCarriedEntry,
 	type ResumeIdFilter,
 	type ResumeIdSet,
@@ -217,9 +223,12 @@ interface Candidate {
 	readonly pathMessages: number | undefined;
 	/** A previous record's copy of an entry the session does not hold, in its stored form already. */
 	readonly stored: boolean;
-	/** A previous record's copy an extension's rule made ({@link ResumeCarriedEntry.derived}). */
-	readonly derived: boolean;
-	/** For an entry on the path after the previous record's cut: {@link CarryContext.pathTime}. */
+	/**
+	 * A previous record's copy an extension's rule made ({@link ResumeCarriedEntry.derived}): the key and expiry it
+	 * stored for it.
+	 */
+	readonly derived: DerivedCarry | undefined;
+	/** For an entry on the path: {@link CarryContext.pathTime}, as a previous record stored it for its copies. */
 	readonly pathTime: number | undefined;
 }
 
@@ -238,9 +247,44 @@ interface Candidate {
  * the cut. A record whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is
  * written without its id set when that brings it within the cap (and one built
  * on such a record has none either), else not at all; either way a warning
- * names what overflowed.
+ * names what overflowed. Any error while it is built leaves the record out,
+ * with a warning naming its cause: the entry and kind of an entry `copy` could
+ * not copy, or the extension rule whose function threw ({@link CarryRuleError}).
  */
 export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | undefined {
+	let uncopied: { entryId: string; kind: string } | undefined;
+	const copy = (entry: SessionEntry): SessionEntry => {
+		try {
+			return source.copy(entry);
+		} catch (error) {
+			uncopied ??= { entryId: entry.id, kind: carryKindOf(entry) };
+			throw error;
+		}
+	};
+	try {
+		return buildRecord({ ...source, copy });
+	} catch (error) {
+		const message = "Compaction written without its resume record";
+		if (uncopied) {
+			logger.warn(`${message}: entry ${uncopied.entryId} (${uncopied.kind}) before its cut could not be copied`, {
+				...uncopied,
+				error: String(error),
+			});
+		} else if (error instanceof CarryRuleError) {
+			logger.warn(`${message}: the carry rule of "${error.rule}" threw in its \`${error.part}\``, {
+				rule: error.rule,
+				part: error.part,
+				error: String(error.reason),
+			});
+		} else {
+			logger.warn(`${message}: building it failed`, { error: String(error) });
+		}
+		return undefined;
+	}
+}
+
+/** {@link buildResumeRecord}, throwing what goes wrong. */
+function buildRecord(source: ResumeRecordSource): ResumeRecord | undefined {
 	const { entries, path, copy, sessionId } = source;
 	const now = source.now ?? Date.now();
 	const memory = source.memory ?? resumeMemoryReads();
@@ -254,6 +298,7 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 	let pathMessageCount = base?.record.pathMessageCount ?? 0;
 	let pathTime = base?.record.pathTime;
 	let compactionCount = base?.record.compactionCount ?? 0;
+	let userTurns = base?.record.userTurns ?? 0;
 	const usage = base ? { ...base.record.usage } : emptyUsageStatistics();
 	const pins = new Map<string, number>(base ? Object.entries(base.record.pinLastUsedAt) : []);
 	// The path's entries in the scope that the base does not cover: those from the base's cut to this one.
@@ -286,7 +331,9 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 	// The candidates in file order: the previous record's copies, then every entry from its cut to this one.
 	const candidates: Candidate[] = [];
 	for (const carried of base?.record.carried ?? []) {
-		const derived = carried.derived === true;
+		const derived: DerivedCarry | undefined = carried.derived
+			? { key: carried.key ?? "", keys: carried.keys, until: carried.until }
+			: undefined;
 		const held = derived ? undefined : source.held?.(carried.entry.id);
 		candidates.push({
 			order: candidates.length,
@@ -295,7 +342,7 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 			pathMessages: carried.pathMessages,
 			stored: held === undefined,
 			derived,
-			pathTime: undefined,
+			pathTime: carried.pathTime,
 		});
 	}
 	let baseCandidates = candidates.length;
@@ -305,6 +352,7 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 		addEntryUsage(usage, entry);
 		ids?.add(entry.id);
 		if (entry.type === "compaction") compactionCount++;
+		if (isUserTurn(entry)) userTurns++;
 		const entryOnPath = onPath.has(entry);
 		if (entryOnPath) {
 			if (entry.type === "message") pathMessageCount++;
@@ -320,7 +368,7 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 			onPath: entryOnPath,
 			pathMessages: entryOnPath ? pathMessageCount : undefined,
 			stored: false,
-			derived: false,
+			derived: undefined,
 			pathTime: entryOnPath ? pathTime : undefined,
 		});
 	}
@@ -332,15 +380,23 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 		let at = 0;
 		while (at < baseCandidates && entries.findIndex(other => other.id === candidates[at]!.entry.id) < fileIndex) at++;
 		let pathMessages = 0;
-		for (let index = 0; index <= pathIndex; index++) if (path[index]!.type === "message") pathMessages++;
+		let namedTime: number | undefined;
+		for (let index = 0; index <= pathIndex; index++) {
+			const before = path[index]!;
+			if (before.type === "message") pathMessages++;
+			if (before.type === "message" || before.type === "custom_message") {
+				const time = Date.parse(before.timestamp);
+				if (!Number.isNaN(time)) namedTime = Math.max(namedTime ?? time, time);
+			}
+		}
 		candidates.splice(at, 0, {
 			order: 0,
 			entry,
 			onPath: true,
 			pathMessages,
 			stored: false,
-			derived: false,
-			pathTime: undefined,
+			derived: undefined,
+			pathTime: namedTime,
 		});
 		candidates.forEach((item, index) => {
 			item.order = index;
@@ -356,13 +412,23 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 		compaction: source.compaction,
 		memory,
 		copy,
-	}).map(({ candidate, entry, derived }) => {
+	}).map(({ candidate, carry, entry, made, standIn }) => {
 		const kept: ResumeCarriedEntry = {
 			entry: withoutRecord(entry ?? (candidate.stored ? candidate.entry : copy(candidate.entry))),
 			onPath: candidate.onPath,
 		};
-		if (candidate.onPath) kept.pathMessages = candidate.pathMessages;
-		if (derived) kept.derived = true;
+		if (candidate.onPath) {
+			kept.pathMessages = candidate.pathMessages;
+			if (carry.spec && !standIn && candidate.pathTime !== undefined) kept.pathTime = candidate.pathTime;
+		}
+		// A previous record's stand-in goes on as it is.
+		if (made || standIn || candidate.derived) kept.derived = true;
+		if (made) {
+			if (carry.key !== "") kept.key = carry.key;
+			if (carry.keys) kept.keys = [...carry.keys];
+			// An expiry that never came (`-Infinity`: no time to read) is stored as the epoch, which has passed too.
+			if (carry.until !== undefined && carry.until !== Infinity) kept.until = Math.max(carry.until, 0);
+		}
 		return kept;
 	});
 	const idSet = ids?.finish();
@@ -375,6 +441,8 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 		pathMessageCount,
 		...(pathTime !== undefined && { pathTime }),
 		compactionCount,
+		userTurns,
+		cutEntryId: cut.fileIndex < entries.length ? entries[cut.fileIndex]!.id : source.compaction.id,
 		usage,
 		pinLastUsedAt: Object.fromEntries(pins),
 		...(idSet && { ids: idSet }),
@@ -424,47 +492,67 @@ interface Scope {
 	readonly copy: (entry: SessionEntry) => SessionEntry;
 }
 
-/** A candidate the record carries, with the copy an extension's rule made of it where it made one. */
+/**
+ * A candidate the record carries, with its carry ({@link carryOf}): its copy, the copy an extension's rule made of it
+ * (`made`), or a stand-in (`standIn`, {@link standInOf}).
+ */
 interface Selected {
 	readonly candidate: Candidate;
+	readonly carry: EntryCarry;
 	readonly entry?: SessionEntry;
-	readonly derived?: boolean;
-}
-
-/** The candidates' selection as it is made: the candidates kept, and the copies extensions' rules made. */
-interface Selection {
-	readonly kept: Set<Candidate>;
-	readonly made: Map<Candidate, SessionEntry>;
+	readonly made?: boolean;
+	readonly standIn?: boolean;
 }
 
 /**
- * The candidates the record carries, in file order: the entries the compaction names by position (`Scope.named`),
- * those the carry table keeps ({@link carryOf}, {@link keepByRules}), and those the readers that read several entries
- * take, each selected as its reader reads them: {@link keepFallbackWalk}, {@link keepRecalls},
- * {@link keepConversation}, {@link keepPromptCacheObservation}, {@link keepHindsight} and {@link keepRecallQuery}.
- * Each selection keeps, of the entries before a previous record's cut, only entries that record keeps, so a record
- * built on the previous record is the record built from every entry.
+ * The candidates' selection as it is made: the candidates kept for their readers, those carried only for their place
+ * on the path (`positional`: read by id or by time, not by kind), the copies extensions' rules made, and for each
+ * entry an extension's fold folded into another candidate's copy, that candidate.
+ */
+interface Selection {
+	readonly kept: Set<Candidate>;
+	readonly positional: Set<Candidate>;
+	readonly made: Map<Candidate, SessionEntry>;
+	readonly foldedInto: Map<Candidate, Candidate>;
+}
+
+/**
+ * The candidates the record carries, in file order: those the carry table keeps ({@link carryOf},
+ * {@link keepByRules}), those the readers that read several entries take, each selected as its reader reads them
+ * ({@link keepFallbackWalk}, {@link keepRecalls}, {@link keepConversation}, {@link keepPromptCacheObservation},
+ * {@link keepHindsight}, {@link keepRecallQuery}), and those carried for their place on the path: the entries the
+ * compaction names by position (`Scope.named`) and the entries that hold the path's newest time
+ * ({@link keepTimeHolders}). An entry carried only for its place whose value an extension's fold already holds in
+ * another copy is carried as a stand-in, so that no reader of its kind reads its value twice. Each selection keeps,
+ * of the entries before a previous record's cut, only entries that record keeps, so a record built on the previous
+ * record is the record built from every entry.
  */
 function selectCarried(scope: Scope): Selected[] {
 	const { candidates } = scope;
 	const carries = candidates.map(candidate =>
 		carryOf(candidate.entry, contextOf(scope, candidate), candidate.derived),
 	);
-	const selection: Selection = { kept: new Set(), made: new Map() };
+	const selection: Selection = { kept: new Set(), positional: new Set(), made: new Map(), foldedInto: new Map() };
 	const path = candidates.filter(candidate => candidate.onPath);
 	keepByRules(scope, carries, selection);
-	const { kept } = selection;
+	const { kept, positional, made, foldedInto } = selection;
 	keepFallbackWalk(candidates, path, kept);
 	keepRecalls(path, carries, kept);
 	keepConversation(candidates, path, kept);
 	keepPromptCacheObservation(path, kept);
 	keepHindsight(scope, kept);
 	keepRecallQuery(scope, kept);
-	return [...kept]
+	keepTimeHolders(path, kept, positional);
+	return [...new Set([...kept, ...positional])]
 		.sort((a, b) => a.order - b.order)
-		.map(candidate => {
-			const made = selection.made.get(candidate);
-			return made ? { candidate, entry: made, derived: true } : { candidate };
+		.map((candidate): Selected => {
+			const carry = carries[candidate.order]!;
+			const copy = made.get(candidate);
+			if (copy) return { candidate, carry, entry: copy, made: true };
+			if (!kept.has(candidate) && foldedInto.has(candidate)) {
+				return { candidate, carry, entry: standInOf(candidate.entry), standIn: true };
+			}
+			return { candidate, carry };
 		});
 }
 
@@ -485,22 +573,39 @@ function framed(entry: SessionEntry, made: SessionEntry): SessionEntry {
 }
 
 /**
+ * A stand-in for `entry` ({@link RESUME_STAND_IN_CUSTOM_TYPE}): its id, parent and time, as a `custom` entry for a
+ * `custom` entry and a hidden `custom_message` for any other, which no reader reads as `entry`'s kind. A context build
+ * finds a compaction's kept start by its id; a reader of the path's newest time reads its time; a usage window ends
+ * at it where it ends at `entry`.
+ */
+function standInOf(entry: SessionEntry): SessionEntry {
+	const frame = { id: entry.id, parentId: entry.parentId, timestamp: entry.timestamp };
+	return entry.type === "custom"
+		? { type: "custom", customType: RESUME_STAND_IN_CUSTOM_TYPE, ...frame }
+		: { type: "custom_message", customType: RESUME_STAND_IN_CUSTOM_TYPE, content: "", display: false, ...frame };
+}
+
+/**
  * The entries the carry table keeps: every one in force for an `all` rule; for a newest rule, the newest of each of
  * its keys that its readers take, while that newest is in force (one that a newer entry of its key ended is not
  * carried); a `*-on-path` rule only on the path. Then the readers' own choices among them: the default model's
  * assistant reply only where no default model change is carried, the HUD choice of the carried to-do snapshot, the
  * newest two prompt digests of distinct digests and the hold records from the second of them on, and the memory
  * change reports that no recall of their scope or `/clear` follows. Last, an extension's `fold`, `limit` and
- * `project` ({@link CarryRuleSpec}).
+ * `project` ({@link CarryRuleSpec}): a fold's copy is kept whether or not its newest entry is in force, as a later
+ * entry of its key folds onto every earlier one; a `limit` with an expiry keeps an entry while fewer than `limit`
+ * newer kept ones stay in force as long as it does (with a newest rule, every newest in force, since a newer entry
+ * of another key may end sooner than the one it replaces). The entries the compaction names by position are carried
+ * for their place (`Selection.positional`).
  */
 function keepByRules(scope: Scope, carries: readonly EntryCarry[], selection: Selection): void {
 	const { candidates, named, context } = scope;
-	const { kept, made } = selection;
+	const { kept, positional, made, foldedInto } = selection;
 	const newest = new Map<string, Candidate>();
 	const folds = new Map<string, Candidate[]>();
 	candidates.forEach((candidate, index) => {
 		const carry = carries[index]!;
-		if (named.has(candidate.entry.id)) kept.add(candidate);
+		if (named.has(candidate.entry.id)) positional.add(candidate);
 		if (carry.rule === "none") return;
 		if (!candidate.onPath && (carry.rule === "newest-on-path" || carry.rule === "all-on-path")) return;
 		if (carry.rule === "all" || carry.rule === "all-on-path") {
@@ -519,7 +624,7 @@ function keepByRules(scope: Scope, carries: readonly EntryCarry[], selection: Se
 		for (const key of carry.keys ?? [carry.key]) newest.set(`${carry.kind}\0${key}`, candidate);
 	});
 	for (const [key, candidate] of newest) {
-		if (!inForce(carries[candidate.order]!, context.now)) newest.delete(key);
+		if (!folds.has(key) && !inForce(carries[candidate.order]!, context.now)) newest.delete(key);
 	}
 
 	// An assistant reply names the default model only on a path with no explicit default model change.
@@ -544,6 +649,7 @@ function keepByRules(scope: Scope, carries: readonly EntryCarry[], selection: Se
 		if (result) {
 			kept.add(candidate);
 			made.set(candidate, framed(candidate.entry, result));
+			for (const member of folded) if (member !== candidate) foldedInto.set(member, candidate);
 		}
 	}
 	for (const candidate of kept) {
@@ -581,18 +687,39 @@ function keepByRules(scope: Scope, carries: readonly EntryCarry[], selection: Se
 		else limited.set(carry.kind, [candidate]);
 	}
 	for (const list of limited.values()) {
-		const limit = carries[list[0]!.order]!.spec!.limit!;
-		for (const candidate of list.sort((a, b) => b.order - a.order).slice(limit)) {
+		for (const candidate of overLimit(list, carries)) {
 			kept.delete(candidate);
 			made.delete(candidate);
 		}
 	}
 	// An extension's `project`: the copy holds what its readers read.
 	for (const candidate of kept) {
-		const project = carries[candidate.order]!.spec?.project;
+		const carry = carries[candidate.order]!;
+		const project = carry.spec?.project;
 		if (!project || made.has(candidate)) continue;
-		made.set(candidate, framed(candidate.entry, project(copyOf(scope, candidate))));
+		const projected = callCarryRule(carry.name!, "project", () => project(copyOf(scope, candidate)));
+		made.set(candidate, framed(candidate.entry, projected));
 	}
+}
+
+/**
+ * The kept candidates of one kind, `list`, that its rule's `limit` leaves out: past the newest `limit`; with an expiry
+ * (`untilField`, `maxAgeMs`), an entry `limit` newer kept ones outlive (they stay in force at least as long), and
+ * with a newest rule and an expiry, none.
+ */
+function overLimit(list: readonly Candidate[], carries: readonly EntryCarry[]): Candidate[] {
+	const { limit, rule, untilField, maxAgeMs } = carries[list[0]!.order]!.spec!;
+	const newestFirst = [...list].sort((a, b) => b.order - a.order);
+	if (untilField === undefined && maxAgeMs === undefined) return newestFirst.slice(limit);
+	if (rule === "newest" || rule === "newest-on-path") return [];
+	const until = (candidate: Candidate) => carries[candidate.order]!.until ?? Infinity;
+	return newestFirst.filter((candidate, index) => {
+		let outliving = 0;
+		for (let newer = 0; newer < index && outliving < limit!; newer++) {
+			if (until(newestFirst[newer]!) >= until(candidate)) outliving++;
+		}
+		return outliving >= limit!;
+	});
 }
 
 /** The scope a valid memory recall record read. */
@@ -619,7 +746,8 @@ function foldEntries(
 	folded: readonly Candidate[],
 	carries: readonly EntryCarry[],
 ): SessionEntry | undefined {
-	const fold = carries[folded[0]!.order]!.spec!.fold!;
+	const { spec, name } = carries[folded[0]!.order]!;
+	const fold = spec!.fold!;
 	let result: SessionEntry | undefined;
 	for (const candidate of folded) {
 		if (candidate.derived && result === undefined) {
@@ -627,9 +755,36 @@ function foldEntries(
 			continue;
 		}
 		const context = contextOf(scope, candidate);
-		result = fold(result, copyOf(scope, candidate), context);
+		const entry = copyOf(scope, candidate);
+		const kept = result;
+		result = callCarryRule(name!, "fold", () => fold(kept, entry, context));
 	}
 	return result;
+}
+
+/**
+ * The entries that hold the path's newest time (the greatest `timestamp` of a `message` or `custom_message` on the
+ * path, the newest such entry of equal times) at each `message` and `custom_message` the record carries on the path,
+ * and at the cut: a reader of that running time (an extension dating a card by the newest message before it) reads
+ * on the record's copies what it reads on the whole path, where a clock that went back left an older entry holding
+ * it. With a clock that only goes forward, an entry holds the time at itself, and none is added.
+ */
+function keepTimeHolders(path: readonly Candidate[], kept: ReadonlySet<Candidate>, positional: Set<Candidate>): void {
+	let newestTime = Number.NEGATIVE_INFINITY;
+	let holder: Candidate | undefined;
+	const holders = new Set<Candidate>();
+	for (const candidate of path) {
+		const { entry } = candidate;
+		if (entry.type !== "message" && entry.type !== "custom_message") continue;
+		const time = Date.parse(entry.timestamp);
+		if (!Number.isNaN(time) && time >= newestTime) {
+			newestTime = time;
+			holder = candidate;
+		}
+		if (holder && (kept.has(candidate) || positional.has(candidate))) holders.add(holder);
+	}
+	if (holder) holders.add(holder);
+	for (const candidate of holders) positional.add(candidate);
 }
 
 /** Whether `entry`, a model change, is a live retry fallback (`role: "fallback"` to a fallback model). */
@@ -719,8 +874,10 @@ function isAssistantMessage(entry: SessionEntry): boolean {
 /**
  * The newest entries of the conversation that readers at open read:
  * - on the path, the newest message (`conversationTail`, which the interrupted-turn recovery, `hasRestorableTurn`
- *   and `sessionExitFollowsLastMessage` read, and the turn after a recall) and the newest assistant reply (the
- *   abort record's model);
+ *   and `sessionExitFollowsLastMessage` read, and the turn after a recall), and every message and tool start marker
+ *   from the newest assistant reply on, that reply included (`createInterruptedToolResults` and
+ *   `collectPendingToolCalls`, which pair that reply's tool calls with the results and start markers after it, and
+ *   the abort record's model);
  * - the newest assistant reply anywhere (`#recordSessionExit`) and the newest user or assistant message
  *   (`hasConversationalHistory`);
  * - the newest conversation entry on the path and anywhere (`getConversationTip`);
@@ -732,7 +889,16 @@ function keepConversation(candidates: readonly Candidate[], path: readonly Candi
 		if (candidate) kept.add(candidate);
 	};
 	keep(newestOf(path, entry => entry.type === "message"));
-	keep(newestOf(path, isAssistantMessage));
+	const reply = newestOf(path, isAssistantMessage);
+	for (let index = reply ? path.indexOf(reply) : path.length; index < path.length; index++) {
+		const { entry } = path[index]!;
+		if (
+			entry.type === "message" ||
+			(entry.type === "custom" && entry.customType === TOOL_EXECUTION_START_CUSTOM_TYPE)
+		) {
+			kept.add(path[index]!);
+		}
+	}
 	keep(newestOf(candidates, isAssistantMessage));
 	keep(
 		newestOf(
@@ -784,19 +950,15 @@ function keepPromptCacheObservation(path: readonly Candidate[], kept: Set<Candid
 	if (refresh) kept.add(refresh);
 }
 
-/** Whether `entry` is a message Hindsight's transcript reads (`messageEntryAt`). */
-function isMemoryMessage(entry: SessionEntry): boolean {
-	return messageEntryAt([entry], 0) !== undefined;
-}
-
 /**
  * What Hindsight's retain readers read before the cut, for each scope a marker or pending record names
  * (`retain-entry.ts`, `append-entry.ts`), as they read the record's copies and the entries from the cut on:
  * - the position: the newest marker whose entry is held, of the copies and the entries from the cut to the
  *   compaction, and that entry;
- * - with retain, every message after the position (the next window, and the entries a later marker can name), and
- *   the messages of the overlap's user turns before it, with every marker after the first of them (refused
- *   windows); after a start marker, every message;
+ * - with retain, every message after the position (the next window: the last-turn mode's text messages and the
+ *   append mode's assistant tool calls and the tool results that name their files, `extractAppendRecords`; and the
+ *   entries a later marker can name), and the messages of the overlap's user turns before it, with every marker after
+ *   the first of them (refused windows); after a start marker, every message;
  * - the newest pending record whose window's last entry is held and that no marker follows, the newest such record,
  *   and the entries each names.
  */
@@ -829,7 +991,7 @@ function keepHindsight(scope: Scope, kept: Set<Candidate>): void {
 			const from = start ? -1 : at;
 			if (from !== undefined || (position !== undefined && !byId.has(position))) {
 				for (let index = (from ?? candidates.length - 1) + 1; index < candidates.length; index++) {
-					if (isMemoryMessage(candidates[index]!.entry)) kept.add(candidates[index]!);
+					if (candidates[index]!.entry.type === "message") kept.add(candidates[index]!);
 				}
 				let users = 0;
 				let first = from === undefined ? candidates.length : from + 1;
@@ -892,7 +1054,8 @@ function keepRecallQuery(scope: Scope, kept: Set<Candidate>): void {
  * others): one of {@link RESUME_RECORD_VERSION}, of the shape it writes. Undefined for an entry an older build wrote,
  * a record of another version, session, rules or memory reads, and one that does not hold that shape: a count that
  * is not a whole number of zero or more, an id set whose filters do not hold the bits their capacities give or do
- * not count every entry (an empty set for entries among them), a copy that is no entry. A record may hold no id set
+ * not count every entry (an empty set for entries among them), a copy that is no entry, a key, keys, expiry or path
+ * time of a copy that is not of their type. A record may hold no id set
  * (one past its cap): the older entries are then loaded before an id is minted.
  */
 export function readResumeRecord(
@@ -908,9 +1071,12 @@ export function readResumeRecord(
 	if (record.rules !== (expected?.rules ?? carryRulesDigest())) return undefined;
 	const memory = record.memory;
 	if (!isMemoryReads(memory) || !sameMemoryReads(memory, expected?.memory ?? resumeMemoryReads())) return undefined;
-	const { entryCount, pathMessageCount, pathTime, compactionCount, usage, pinLastUsedAt, ids, carried } = record;
+	const { entryCount, pathMessageCount, pathTime, compactionCount, userTurns, cutEntryId } = record;
+	const { usage, pinLastUsedAt, ids, carried } = record;
 	if (!isCount(entryCount) || !isCount(pathMessageCount) || pathMessageCount > entryCount) return undefined;
 	if (!isCount(compactionCount) || compactionCount > entryCount) return undefined;
+	if (!isCount(userTurns) || userTurns > entryCount) return undefined;
+	if (typeof cutEntryId !== "string" || cutEntryId === "") return undefined;
 	if (pathTime !== undefined && !Number.isFinite(pathTime)) return undefined;
 	if (!isRecord(usage) || !Object.keys(emptyUsageStatistics()).every(key => Number.isFinite(usage[key]))) {
 		return undefined;
@@ -922,6 +1088,12 @@ export function readResumeRecord(
 		if (!isRecord(item) || !isRecord(item.entry) || typeof item.onPath !== "boolean") return undefined;
 		if (typeof item.entry.id !== "string" || typeof item.entry.type !== "string") return undefined;
 		if (item.derived !== undefined && item.derived !== true) return undefined;
+		if (item.key !== undefined && typeof item.key !== "string") return undefined;
+		if (item.keys !== undefined && !(Array.isArray(item.keys) && item.keys.every(key => typeof key === "string"))) {
+			return undefined;
+		}
+		if (item.until !== undefined && !Number.isFinite(item.until)) return undefined;
+		if (item.pathTime !== undefined && !Number.isFinite(item.pathTime)) return undefined;
 		const { pathMessages } = item;
 		if (item.onPath ? !isCount(pathMessages) || pathMessages > pathMessageCount : pathMessages !== undefined) {
 			return undefined;
@@ -1116,7 +1288,7 @@ function notePinUse(pins: Map<string, number>, entry: SessionEntry): void {
 function overflowedKinds(record: ResumeRecord, bytes: number): string[] {
 	const byKind = new Map<string, number>();
 	for (const carried of record.carried) {
-		const kind = carryOf(carried.entry).kind;
+		const kind = carryKindOf(carried.entry);
 		byKind.set(kind, (byKind.get(kind) ?? 0) + Buffer.byteLength(stringifyDeepJson(carried) ?? "", "utf8"));
 	}
 	if (record.ids) byKind.set("ids (the id set)", jsonBytes(record.ids));

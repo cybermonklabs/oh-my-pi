@@ -346,9 +346,10 @@ function omittedDetail(type: string, bytes: number | null): string {
 
 /**
  * `entry` without a compaction's resume record: its copies hold entries the host sends guests none of (extension
- * state, the system prompt of `session_init`), and a guest resumes nothing from the host's record.
+ * state, the system prompt of `session_init`), and a guest resumes nothing from the host's record. Both send paths
+ * take their entries through it (`entryForGuests` in host.ts), and so does {@link serializeReplicatedEntry}.
  */
-function withoutResumeRecord(entry: ReplicatedEntry): ReplicatedEntry {
+export function withoutResumeRecord(entry: ReplicatedEntry): ReplicatedEntry {
 	if (entry.type !== "compaction" || !("resume" in entry)) return entry;
 	const { resume: _resume, ...rest } = entry;
 	return rest as ReplicatedEntry;

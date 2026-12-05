@@ -2,6 +2,7 @@
  * Extension loader - loads TypeScript extension modules using native Bun import.
  */
 import type * as fs1 from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -438,7 +439,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void {
-		registerEntryCarryRule(name, rule, options);
+		registerEntryCarryRule(name, rule, options, extensionBuild(this.extension.resolvedPath));
 	}
 
 	agentsList() {
@@ -516,6 +517,29 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	unregisterProvider(name: string): void {
 		this.runtime.unregisterProvider(name, this.extension.path);
 	}
+}
+
+/** Hashes of extension module files, by path and modification time: an extension's build ({@link extensionBuild}). */
+const extensionBuilds = new Map<string, { mtimeMs: number; size: number; build: string }>();
+
+/**
+ * The build of the extension whose module is `resolvedPath`: a hash of the module file's bytes (an installed bundle
+ * holds all its code), so a compaction's resume record built under another build of the extension is not read
+ * (`registerCarryRule` in cold-entry-policy.ts). Undefined for an inline extension, which has no module file.
+ */
+function extensionBuild(resolvedPath: string): string | undefined {
+	let stat: fs1.Stats;
+	try {
+		stat = statSync(resolvedPath);
+	} catch {
+		return undefined;
+	}
+	if (!stat.isFile()) return undefined;
+	const known = extensionBuilds.get(resolvedPath);
+	if (known && known.mtimeMs === stat.mtimeMs && known.size === stat.size) return known.build;
+	const build = Bun.hash(readFileSync(resolvedPath)).toString(16);
+	extensionBuilds.set(resolvedPath, { mtimeMs: stat.mtimeMs, size: stat.size, build });
+	return build;
 }
 
 /**
