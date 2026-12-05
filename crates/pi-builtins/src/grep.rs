@@ -8584,6 +8584,57 @@ mod tests {
 		}
 	}
 
+	/// A back-reference names only a group closed before it in its own
+	/// alternative, as GNU grep 3.11 reads a BRE and an ERE: `\(a\)\|\(b\)\1`
+	/// and `(a)|(b)\1`, where group 1 is in the other alternative, and
+	/// `\(a\1\)` and `(a\1)`, inside the group they name, are refused, exit 2,
+	/// under any option, while a group closed in an alternative of a group
+	/// that has closed counts. Each pattern numbers its own groups. Failure
+	/// mode: the back-reference was run, so `\(a\)\|\(b\)\1` counted 0 on
+	/// `bb`, exit 1, and so did `(a)|(b)\1`, which the release refused, exit
+	/// 2. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_back_reference_to_a_group_not_closed_in_its_alternative_is_refused() {
+		let refused = (2, &b""[..], "grep: Invalid back reference\n");
+		let rows: [(&str, &[&[u8]], &[u8], (i32, &[u8], &str)); 24] = [
+			("C", &[b"-c", br"\(a\)\|\(b\)\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-c", br"\(a\)\|\(b\)\1"], b"bb\n", refused),
+			("C", &[b"-c", br"\(a\1\)"], b"aa\n", refused),
+			("C.UTF-8", &[b"-c", br"\(a\1\)"], b"aa\n", refused),
+			("C.UTF-8", &[b"-c", br"\(a\)\|b\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-c", br"\(\(a\)\|\(b\)\2\)"], b"bb\n", refused),
+			("C.UTF-8", &[b"-cw", br"\(a\)\|\(b\)\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-cx", br"\(a\)\|\(b\)\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-ci", br"\(a\)\|\(b\)\1"], b"BB\n", refused),
+			("C.UTF-8", &[b"-o", br"\(a\)\|\(b\)\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-c", br"\(\(a\)\|b\)\2"], b"ab\n", (1, b"0\n", "")),
+			("C.UTF-8", &[b"-c", br"\(\(a\)\|b\)\1"], b"aa\n", (0, b"1\n", "")),
+			("C.UTF-8", &[b"-c", br"\(a\)\|\(b\)\2"], b"bb\n", (0, b"1\n", "")),
+			("C.UTF-8", &[b"-c", b"-e", br"\(a\)", b"-e", br"\(b\)\1"], b"bb\n", (0, b"1\n", "")),
+			("C", &[b"-cE", br"(a)|(b)\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-cE", br"(a)|(b)\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-cE", br"(a\1)"], b"aa\n", refused),
+			("C.UTF-8", &[b"-cE", br"(a)|b\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-cE", br"((a)|(b)\2)"], b"bb\n", refused),
+			("C.UTF-8", &[b"-oE", br"(a)|(b)\1"], b"bb\n", refused),
+			("C.UTF-8", &[b"-cE", br"((a)|b)\2"], b"ab\n", (1, b"0\n", "")),
+			("C.UTF-8", &[b"-cE", br"((a)|b)\1"], b"aa\n", (0, b"1\n", "")),
+			("C.UTF-8", &[b"-cE", br"(a)|(b)\2"], b"bb\n", (0, b"1\n", "")),
+			("C.UTF-8", &[b"-cE", br"(a)*\1"], b"aa\n", (0, b"1\n", "")),
+		];
+		for (locale, args, stdin, expected) in rows {
+			let (code, out, err) = run_bytes(args, stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!(
+				(code, out.as_slice(), err.as_str()),
+				expected,
+				"LC_ALL={locale} grep {shown:?} on {}",
+				stdin.escape_ascii()
+			);
+		}
+	}
+
 	/// In a pattern list where some patterns hold a back-reference and some
 	/// do not, `-o` prints at each place the match that starts first, of
 	/// either kind, and the longer one where both start at the same place,
