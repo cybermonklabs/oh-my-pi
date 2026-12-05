@@ -109,6 +109,19 @@ export function loadExtensions(db: Database, extensions: string | readonly strin
 }
 
 export function transaction<T>(db: Database, fn: () => T): T {
+	return runTransaction(db, fn, "BEGIN DEFERRED");
+}
+
+/**
+ * {@link transaction}, but it takes the write lock as it begins (waiting up to the busy timeout), for work that reads
+ * and then writes: a deferred one that read first cannot take the lock once another process committed meanwhile, and
+ * fails with `database is locked` at once. Nested in another transaction it joins that one.
+ */
+export function immediateTransaction<T>(db: Database, fn: () => T): T {
+	return runTransaction(db, fn, "BEGIN IMMEDIATE");
+}
+
+function runTransaction<T>(db: Database, fn: () => T, begin: "BEGIN DEFERRED" | "BEGIN IMMEDIATE"): T {
 	const txDb = db as TxDatabase;
 	let state = txDb[TX_STATE];
 	if (state !== undefined && state.depth > 0) {
@@ -122,7 +135,7 @@ export function transaction<T>(db: Database, fn: () => T): T {
 	// Caller-owned Bun/SQLite transactions already batch these writes; do not
 	// commit or roll them back from this helper.
 	if (db.inTransaction) return fn();
-	db.exec("BEGIN DEFERRED");
+	db.exec(begin);
 	state = { depth: 1 };
 	txDb[TX_STATE] = state;
 	try {

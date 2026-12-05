@@ -442,7 +442,7 @@ export class Mnemopi {
 			if (options.db !== undefined) {
 				const opened = this.beam.db;
 				initBeam(options.db);
-				Object.defineProperty(this.beam, "db", { value: options.db });
+				this.beam.moveContentHashBackfill(options.db);
 				Object.defineProperty(this.beam, "annotations", {
 					value: buildBeamAnnotations(options.db, this.dbPath),
 				});
@@ -472,6 +472,7 @@ export class Mnemopi {
 			if (this.#closed) return;
 			this.#closed = true;
 			if (this.#ownsDb) this.beam.close();
+			else this.beam.moveContentHashBackfill(null);
 		});
 	}
 
