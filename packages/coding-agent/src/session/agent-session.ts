@@ -1375,6 +1375,21 @@ function keptToolExecutionUpdate(event: ToolExecutionUpdateEvent): ToolExecution
 	return { ...event, partialResult: { ...event.partialResult, details: settledTaskDetails(details) } };
 }
 
+/**
+ * The log context of the agent whose session's transcript `sessionManager` writes: its records name the session, and
+ * the getter follows every re-key (new session, resume, fork, relocation off a contended file). Made outside the
+ * session's constructor so that the getter keeps the manager and nothing else: a timer set while the agent's records
+ * are logged (the logger's batch flush) keeps the async context it was set in, this object included, and a getter made
+ * in the constructor keeps the constructor's whole scope, with what the session was built from, until that timer runs.
+ */
+function agentLogContext(sessionManager: SessionManager): Readonly<Record<string, unknown>> {
+	return {
+		get sessionId() {
+			return sessionManager.getSessionId();
+		},
+	};
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -3990,14 +4005,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 		});
 		onProviderFallback(this.#providerSessionState, () => this.#onProviderFallback());
-		// Records this session's work writes name it; the getter follows every
-		// re-key (new session, resume, fork, relocation off a contended file).
-		const sessionManager = this.sessionManager;
-		this.agent.logContext = {
-			get sessionId() {
-				return sessionManager.getSessionId();
-			},
-		};
+		// Records this session's work writes name it.
+		this.agent.logContext = agentLogContext(this.sessionManager);
 		this.#syncAgentSessionId();
 		this.#todo.syncFromBranch();
 		this.#modelMentions.syncFromBranch();
