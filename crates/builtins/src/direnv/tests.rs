@@ -250,6 +250,48 @@ async fn exec_runs_the_command_in_the_restored_environment() {
 	assert!(err.contains("direnv: error stat missing-dir: no such file or directory"), "{err}");
 }
 
+/// A program that `execve` refuses with `EPERM`, in the tree's `bin`, or
+/// `None` where [`eperm_program`](crate::host::eperm_program) cannot make
+/// one.
+#[cfg(target_os = "linux")]
+fn eperm_program(tree: &Sandbox) -> Option<PathBuf> {
+	std::fs::create_dir_all(tree.path("bin")).expect("program directory");
+	crate::host::eperm_program(&tree.path("bin"))
+}
+
+/// Contract: a command `exec` finds but `execve` refuses with `EPERM` is
+/// that error in Go's words, `operation not permitted`, as Go's direnv
+/// prints what `syscall.Exec` returns; only a command `LookPath` would pass
+/// over is "not found on PATH".
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exec_reports_eperm_from_execve_in_gos_words() {
+	let tree = Sandbox::new();
+	let Some(program) = eperm_program(&tree) else { return };
+	let name = program.to_str().expect("utf-8 path");
+	let (code, _, err) = tree.direnv("plain", &["exec", ".", name]).await;
+	assert_eq!(code, 1);
+	assert!(err.contains("direnv: error operation not permitted"), "{err}");
+}
+
+/// Contract: a Bash that `execve` refuses with `EPERM` when an allowed
+/// `.envrc` is evaluated is that error in Go's words, `operation not
+/// permitted`, not `EACCES`'s `permission denied`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn evaluation_reports_eperm_from_execve_in_gos_words() {
+	let tree = Sandbox::new();
+	let Some(program) = eperm_program(&tree) else { return };
+	std::os::unix::fs::symlink(&program, tree.path("bin/bash")).expect("bash link");
+	tree.write("proj/.envrc", "export A=1\n");
+	let (code, _, err) = tree.direnv("proj", &["allow"]).await;
+	assert_eq!((code, err.as_str()), (0, ""));
+	let bin = tree.text("bin");
+	let (code, _, err) = tree.run("proj", tree.env(&[("PATH", bin.as_str())]), &["export", "json"]).await;
+	assert_eq!(code, 1);
+	assert!(err.contains("direnv: error operation not permitted"), "{err}");
+}
+
 /// Contract: `direnv.toml` decides what loads without `allow`
 /// (`whitelist.prefix`), whether a bare `.env` counts (`load_dotenv`), and
 /// the settings `status` reports; a setting of the wrong type is an error.

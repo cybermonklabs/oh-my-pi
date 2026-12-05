@@ -1614,6 +1614,21 @@ mod tests {
 		}
 	}
 
+	/// `EPERM` from `execve` prints `strerror`'s text, `Operation not
+	/// permitted`, as GNU's `env` does, though Rust's `ErrorKind` for it is
+	/// `PermissionDenied`, as for `EACCES`. Returns early where
+	/// [`eperm_program`](crate::host::eperm_program) cannot make the program.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn eperm_from_execve_is_operation_not_permitted() {
+		let dir = tempfile::tempdir().unwrap();
+		let Some(program) = crate::host::eperm_program(dir.path()) else { return };
+		let name = program.to_str().unwrap();
+		let (code, _, err) = env(&[name]).await;
+		let want = format!("env: '{name}': Operation not permitted\n");
+		assert_eq!((code, err.as_str()), (126, want.as_str()));
+	}
+
 	#[tokio::test]
 	async fn command_status_and_stdin_pass_through() {
 		#[cfg(unix)]

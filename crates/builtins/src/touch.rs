@@ -1055,6 +1055,32 @@ mod tests {
 		assert_eq!(unix_seconds(times_of(&root.join("stamp")).1), 981_140_706);
 	}
 
+	/// `EPERM` prints the OS's text, `Operation not permitted`, as GNU's
+	/// `touch` does, not `EACCES`'s `Permission denied`, though Rust's
+	/// `ErrorKind` for both is `PermissionDenied`. Explicit times on a file
+	/// another user owns need `CAP_FOWNER`, and `utimensat` refuses them with
+	/// `EPERM`. As root, the test takes `nobody`'s file system user ID on its
+	/// own thread around the run with [`AsNobody`](crate::host::AsNobody),
+	/// which also clears `CAP_FOWNER` from that thread's effective set and
+	/// gives both back when dropped; `-h` makes `touch` set the times by
+	/// path, with `utimensat` on this thread. It returns early in a process
+	/// that is not root, which cannot take another file system user ID.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn eperm_from_utimensat_is_operation_not_permitted() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let (_dir, root) = canonical_tempdir();
+		// `nobody` must reach the file for its times to be refused.
+		fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+		fs::write(root.join("f"), b"x").unwrap();
+		let Some(nobody) = crate::host::AsNobody::new() else { return };
+		let (code, capture) = run_util::<Touch>(&["-h", "-d", "@0", "f"], "", &root);
+		drop(nobody);
+		let err = capture.err();
+		assert_eq!((code, err.as_str()), (1, "touch: setting times of 'f': Operation not permitted\n"));
+	}
+
 	#[test]
 	fn missing_operand_is_usage_error() {
 		let (code, capture) = run_util::<Touch>(&[], "", ".");
