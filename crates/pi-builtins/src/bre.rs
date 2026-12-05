@@ -1614,6 +1614,22 @@ pub(crate) fn utf8_letter_classes(
 	std::borrow::Cow::Owned(written)
 }
 
+/// What GNU grep reads an ERE interval with nothing before it as, at the
+/// start of a branch (`{1}`, `({3,})`, `a|{,2}`), measured on GNU grep 3.11 in
+/// C and C.UTF-8.
+#[cfg(feature = "util.grep")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StartInterval {
+	/// Nothing, which matches the empty string, as GNU grep reads it where it
+	/// selects lines: `grep -E -c '{1}'`, `'({1})'` and `'(*{1})'` count every
+	/// line, and `grep -E -cx '{1}'` only an empty one.
+	Nothing,
+	/// glibc's reading, the `{` skipped and the rest text, as GNU grep reads it
+	/// where it prints the matches (`-o '{1}y'` prints `1}y`), and under `-w`
+	/// in a UTF-8 locale (`-cw '{1}'` counts the lines `1}` and `{1}`).
+	Text,
+}
+
 /// What precedes a repetition operator in an ERE.
 #[cfg(feature = "util.grep")]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1642,8 +1658,11 @@ enum Operand {
 ///   written, up to its `}`, which reads its counts or refuses them. Any other
 ///   `{` that makes no interval is text (`a{`, `{a}`, `a{,2}`, `a{}`,
 ///   `a{1\0}`, `^{1,2,3}`).
-/// - At the start of a branch glibc skips a `{` that opens an interval and
-///   reads the rest as text, which GNU prints for `-o`: `{1}y` is `1}y`.
+/// - At the start of a branch an interval (`{1}`, `{3,}`, `{,2}`) is what
+///   `start_interval` says: where GNU grep selects lines, nothing, so that
+///   `grep -E -c '{1}'` and `'({1})'` count every line; where it prints
+///   matches, or under `-w` in a UTF-8 locale, glibc's reading, which skips
+///   the `{` and reads the rest as text: `{1}y` is `1}y`.
 /// - Where glibc parses no interval, GNU grep still reads one and refuses a
 ///   count above 32767.
 /// - A backslash before an ordinary character is that character, and `` \` ``
@@ -1670,6 +1689,7 @@ pub(crate) fn ere_to_rust(
 	pattern: &str,
 	escape_interval: EscapeInterval,
 	open_bracket: OpenBracket,
+	start_interval: StartInterval,
 ) -> Result<std::borrow::Cow<'_, str>, BreError> {
 	let brackets = match open_bracket {
 		OpenBracket::Escaped => BracketMode::Normalize,
@@ -1820,6 +1840,17 @@ pub(crate) fn ere_to_rust(
 					(Operand::Anchor, Interval::Counts(least, most)) => {
 						push_counts(&mut result, least, most);
 						chars = interval;
+					},
+					(Operand::None, Interval::Counts(..))
+						if start_interval == StartInterval::Nothing =>
+					{
+						chars = interval;
+					},
+					(Operand::None, Interval::Malformed)
+						if start_interval == StartInterval::Nothing
+							&& opens_interval_without_least(chars.clone(), false) =>
+					{
+						chars.find(|&c| c == '}');
 					},
 					(Operand::None, Interval::Counts(..)) => skipped = true,
 					_ => {
@@ -2214,22 +2245,58 @@ mod tests {
 			// reads it.
 			("^+", "^+"),
 			("^{2}", "^{2}"),
-			// At the start of a branch glibc skips the `{` of an interval.
+			// At the start of a branch glibc skips the `{` of an interval, as GNU grep
+			// reads it where it prints the matches.
 			("{1}", "1}"),
 			("{3,}", "3,}"),
 			("(|{6})", "(|6})"),
 		] {
-			let result = ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped);
+			let result =
+				ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped, StartInterval::Text);
 			assert_eq!(result.as_deref(), Ok(translated), "{pattern}");
 		}
 		// A `)` right after a skipped operator is text, so the group stays open,
 		// which is refused with GNU grep 3.11's message, as GNU refuses it.
 		for pattern in ["(+)", "(|+)"] {
-			let result = ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped);
+			let result =
+				ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped, StartInterval::Text);
 			assert_eq!(result, Err(BreError::UnmatchedOpenGroup), "{pattern}");
 		}
 		assert_eq!(
-			ere_to_rust("^{32768}", EscapeInterval::Repeated, OpenBracket::Escaped),
+			ere_to_rust("^{32768}", EscapeInterval::Repeated, OpenBracket::Escaped, StartInterval::Text),
+			Err(BreError::TooBig)
+		);
+	}
+
+	/// Where GNU grep selects lines, an interval with nothing before it, at the
+	/// start of a branch, is nothing: `grep -E -c '{1}'` counts every line, as
+	/// GNU grep 3.11 does. Failure mode: it was glibc's reading, `1}`, so that
+	/// count was 0. An interval after an anchor or an atom reads as before, and
+	/// a count above 32767 is refused.
+	#[cfg(feature = "util.grep")]
+	#[test]
+	fn ere_reads_an_interval_with_nothing_before_it_as_nothing_where_lines_are_selected() {
+		for (pattern, translated) in [
+			("{1}", ""),
+			("{0}", ""),
+			("{3,}", ""),
+			("{1,2}", ""),
+			("{,2}", ""),
+			("{2}{3}", ""),
+			("{1}y", "y"),
+			("({1})", "()"),
+			("(*{1})", "()"),
+			("a|{1}", "a|"),
+			("(|{6})", "(|)"),
+			("^{2}", "^{2}"),
+			("a{1}", "a{1}"),
+		] {
+			let result =
+				ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped, StartInterval::Nothing);
+			assert_eq!(result.as_deref(), Ok(translated), "{pattern}");
+		}
+		assert_eq!(
+			ere_to_rust("{99999}", EscapeInterval::Repeated, OpenBracket::Escaped, StartInterval::Nothing),
 			Err(BreError::TooBig)
 		);
 	}
@@ -2264,7 +2331,8 @@ mod tests {
 			"{1a}",
 		] {
 			assert!(
-				ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped).is_ok(),
+				ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped, StartInterval::Nothing)
+					.is_ok(),
 				"should accept {pattern}"
 			);
 		}

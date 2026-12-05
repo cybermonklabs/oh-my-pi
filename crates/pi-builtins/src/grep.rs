@@ -3245,12 +3245,19 @@ fn build_matcher(
 
 	// The `regex` crate reads an ERE's repetition otherwise than GNU grep: it
 	// refuses `{a}` and `*x`. The translation reads each as GNU does, and a
-	// bracket expression GNU refuses is refused first.
+	// bracket expression GNU refuses is refused first. An interval with nothing
+	// before it is nothing where GNU grep selects lines, and glibc's reading
+	// where it prints the matches and under `-w` in a UTF-8 locale.
+	let start_interval = if prints_matches || (cli.word && utf8) {
+		bre::StartInterval::Text
+	} else {
+		bre::StartInterval::Nothing
+	};
 	let patterns = patterns
 		.iter()
 		.map(|pattern| {
 			bre::check_brackets(pattern, ignore_case, !unicode)?;
-			bre::ere_to_rust(pattern, escape_interval, open_bracket)
+			bre::ere_to_rust(pattern, escape_interval, open_bracket, start_interval)
 				.map(|ere| read_in_locale(ere, utf8, unicode, ignore_case))
 		})
 		.collect::<Result<Vec<_>, _>>()
@@ -8963,6 +8970,63 @@ mod tests {
 		] {
 			let (code, printed, err) = run_bytes(&[b"-E", b"-c", b"--", pattern], lines, "C.UTF-8").await;
 			assert_eq!((code, printed.as_slice()), (0, out), "grep -E -c {}: {err}", pattern.escape_ascii());
+		}
+	}
+
+	/// In an ERE an interval with nothing before it, at the start of a branch
+	/// (`{1}`, `{3,}`, `{,2}`, `({1})`, `(*{1})`, `a|{1}`), is nothing where
+	/// GNU grep 3.11 selects lines, so `grep -E -c '{1}'` counts every line,
+	/// and only an empty one under `-x`; where it prints the matches (`-o`),
+	/// and under `-w` in a UTF-8 locale, it is glibc's reading, the `{`
+	/// skipped and the rest text, so `-o '{1}y'` prints `1}y`. An interval
+	/// after an atom or an anchor reads as before. Failure mode: glibc's
+	/// reading selected the lines too, so `grep -E -c '{1}'` counted only the
+	/// lines holding `1}`, exit 1 and `0` on the kit's input, where the release
+	/// refused the pattern, exit 2, and GNU counts every line. Each
+	/// expectation is GNU grep 3.11's exit status and stdout (GNU warns of an
+	/// interval at the start of an expression on stderr).
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_interval_with_nothing_before_it_selects_as_gnu_in_an_ere() {
+		let kit: &[u8] = b"a\nab\n*\n+\n?\n()\nx\n";
+		let lines: &[u8] = b"a\nab\n*\n+\n?\n()\nx\n{1}\n1}\n1}y\naa\n{\n";
+		let patterns: [&[u8]; 4] = [b"{1}", b"{3,}", b"({1})", b"(*{1})"];
+		let four: [[&[u8]; 4]; 4] = patterns.map(|pattern| [&b"-E"[..], b"-c", b"--", pattern]);
+		let class: [(&[&[u8]], (i32, &[u8])); 22] = [
+			(&[b"-E", b"-c", b"--", b"{0}"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"--", b"{,2}"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"--", b"{2}{3}"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"--", b"{1}y"], (0, b"1\n")),
+			(&[b"-E", b"-c", b"--", b"({1,2})"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"--", b"a|{1}"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"--", b"({1}|a)"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"--", b"x|{1}y"], (0, b"2\n")),
+			(&[b"-E", b"-c", b"--", b"(({1}))"], (0, b"12\n")),
+			(&[b"-E", b"-cx", b"--", b"{1}"], (1, b"0\n")),
+			(&[b"-E", b"-ci", b"--", b"{1}"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"-e", b"a", b"-e", b"{1}"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"-e", b"{1}", b"-e", b"b"], (0, b"12\n")),
+			(&[b"-E", b"-o", b"--", b"{1}"], (0, b"1}\n1}\n1}\n")),
+			(&[b"-E", b"-o", b"--", b"{1}y"], (0, b"1}y\n")),
+			(&[b"-E", b"-o", b"--", b"({1})"], (0, b"1}\n1}\n1}\n")),
+			(&[b"-E", b"-c", b"--", b"a{1}"], (0, b"3\n")),
+			(&[b"-E", b"-c", b"--", b"a{3,}"], (1, b"0\n")),
+			(&[b"-E", b"-c", b"--", b"(a){2}"], (0, b"1\n")),
+			(&[b"-E", b"-c", b"--", b"^{2}"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"--", b"(^{2})"], (0, b"12\n")),
+			(&[b"-E", b"-c", b"--", b"(|{6})"], (0, b"12\n")),
+		];
+		let mut rows: Vec<(&str, &[&[u8]], &[u8], (i32, &[u8]))> = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			rows.extend(four.iter().map(|args| (locale, &args[..], kit, (0, &b"7\n"[..]))));
+			rows.extend(class.iter().map(|&(args, expected)| (locale, args, lines, expected)));
+		}
+		rows.push(("C", &[b"-E", b"-cw", b"--", b"{1}"], lines, (0, b"7\n")));
+		rows.push(("C.UTF-8", &[b"-E", b"-cw", b"--", b"{1}"], lines, (0, b"2\n")));
+		for (locale, args, stdin, expected) in rows {
+			let (code, out, err) = run_bytes(args, stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!((code, out.as_slice()), expected, "LC_ALL={locale} grep {shown:?}: {err}");
 		}
 	}
 }
