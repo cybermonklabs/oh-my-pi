@@ -1,8 +1,18 @@
 import type { Database } from "bun:sqlite";
+import { logger } from "@oh-my-pi/pi-utils";
+import { sha256Hex16 } from "../../util/ids";
 
 type PragmaTableInfoRow = {
 	name: string;
 };
+
+type ContentRow = {
+	row_id: string;
+	content: unknown;
+};
+
+/** Rows hashed per statement when an older store gains `working_memory.content_hash`. */
+const CONTENT_HASH_BACKFILL_BATCH = 500;
 
 function addColumnIfMissing(db: Database, table: string, column: string, definition: string): boolean {
 	const rows = db.query(`PRAGMA table_info(${table})`).all() as PragmaTableInfoRow[];
@@ -19,6 +29,51 @@ function runAll(db: Database, statements: readonly string[]): void {
 	for (const statement of statements) {
 		db.run(statement);
 	}
+}
+
+/**
+ * The `working_memory.content_hash` of a content value: the first 64 bits of the SHA-256 of a text,
+ * or NULL for a value that is not text. Duplicates are looked up by `(session_id, content_hash)`.
+ */
+export function workingContentHash(content: unknown): string | null {
+	return typeof content === "string" ? sha256Hex16(content) : null;
+}
+
+/**
+ * Hash every `working_memory` row of a store made before `content_hash` existed, one `UPDATE` per
+ * batch, in rowid order. Rowids travel as decimal text: a rowid is a signed 64-bit integer, which a
+ * JS number rounds past 2^53. The text column is not named `rowid`, since `ORDER BY rowid` would
+ * then sort by the text.
+ */
+function backfillContentHashes(db: Database): void {
+	using firstBatch = db.prepare(
+		"SELECT CAST(rowid AS TEXT) AS row_id, content FROM working_memory ORDER BY rowid LIMIT ?",
+	);
+	using nextBatch = db.prepare(
+		"SELECT CAST(rowid AS TEXT) AS row_id, content FROM working_memory WHERE rowid > CAST(? AS INTEGER) ORDER BY rowid LIMIT ?",
+	);
+	using update = db.prepare(`
+		UPDATE working_memory SET content_hash = json_extract(item.value, '$[1]')
+		FROM json_each(?) AS item
+		WHERE working_memory.rowid = CAST(json_extract(item.value, '$[0]') AS INTEGER)
+	`);
+	let rows = firstBatch.all(CONTENT_HASH_BACKFILL_BATCH) as ContentRow[];
+	while (rows.length > 0) {
+		update.run(JSON.stringify(rows.map(row => [row.row_id, workingContentHash(row.content)])));
+		const last = rows.at(-1);
+		if (last === undefined || rows.length < CONTENT_HASH_BACKFILL_BATCH) break;
+		rows = nextBatch.all(last.row_id, CONTENT_HASH_BACKFILL_BATCH) as ContentRow[];
+	}
+}
+
+/**
+ * The entries of a comma-separated `episodic_memory.summary_of` value, as a `json_each` table
+ * whose `value` column is each entry. `json_quote` turns the text into one JSON string, in which
+ * every comma is a literal one, so replacing each comma with `","` makes a JSON array of the
+ * entries. A NULL value quotes to `null` and yields one NULL entry.
+ */
+function summaryEntries(summaryOf: string): string {
+	return `json_each('[' || replace(json_quote(CAST(${summaryOf} AS TEXT)), ',', '","') || ']')`;
 }
 
 export function initBeam(db: Database): void {
@@ -51,7 +106,8 @@ export function initBeam(db: Database): void {
 			event_date_precision TEXT DEFAULT 'unknown',
 			temporal_tags TEXT DEFAULT '[]',
 			corrected_by INTEGER DEFAULT NULL,
-			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			content_hash TEXT DEFAULT NULL
 		)
 	`);
 
@@ -116,6 +172,23 @@ export function initBeam(db: Database): void {
 	db.run(
 		"CREATE INDEX IF NOT EXISTS idx_wm_unconsolidated ON working_memory(session_id, timestamp) WHERE consolidated_at IS NULL",
 	);
+	// Duplicates are found by `(session_id, content_hash)`. An older store gets the column and the
+	// hash of every row in one transaction, so a failed open leaves no half-hashed table behind. Each
+	// such migration step takes the write lock when it begins (`immediate`): a second process opening
+	// the same store waits for the step to commit and then finds it done, where a deferred transaction
+	// that had read the old schema would fail to upgrade its lock.
+	db.transaction(() => {
+		if (addColumnIfMissing(db, "working_memory", "content_hash", "TEXT DEFAULT NULL")) backfillContentHashes(db);
+	}).immediate();
+	runAll(db, [
+		"CREATE INDEX IF NOT EXISTS idx_wm_session_content_hash ON working_memory(session_id, content_hash)",
+		// A writer that changes `content` without `content_hash` (such as an older release sharing the
+		// file) leaves the hash NULL rather than stale; `findDuplicate` still compares NULL-hash rows.
+		`CREATE TRIGGER IF NOT EXISTS wm_content_hash_au AFTER UPDATE OF content ON working_memory
+		WHEN new.content IS NOT old.content AND new.content_hash IS old.content_hash BEGIN
+			UPDATE working_memory SET content_hash = NULL WHERE rowid = new.rowid;
+		END`,
+	]);
 
 	db.run(`
 		CREATE TABLE IF NOT EXISTS scratchpad (
@@ -165,6 +238,46 @@ export function initBeam(db: Database): void {
 			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
 		END`,
 	]);
+
+	// One row per (episodic summary, memory it summarizes), so a memory finds its summaries through
+	// an index instead of a search inside every comma-separated `summary_of`. Triggers keep it in
+	// step with every write of `summary_of`; a store made before the table existed gets its rows from
+	// the existing summaries in the same transaction that makes the table.
+	const linkNewSummary = `INSERT OR IGNORE INTO episodic_summary_sources(summary_id, source_id)
+		SELECT new.id, value FROM ${summaryEntries("new.summary_of")} WHERE value <> '';`;
+	db.transaction(() => {
+		const linksExisted =
+			db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'episodic_summary_sources'").get() !==
+			null;
+		runAll(db, [
+			`CREATE TABLE IF NOT EXISTS episodic_summary_sources (
+				summary_id TEXT NOT NULL,
+				source_id TEXT NOT NULL,
+				PRIMARY KEY (summary_id, source_id)
+			) WITHOUT ROWID`,
+			"CREATE INDEX IF NOT EXISTS idx_summary_sources_source ON episodic_summary_sources(source_id)",
+			// The DELETE also drops the links of a row that INSERT OR REPLACE removed, which fires no
+			// delete trigger.
+			`CREATE TRIGGER IF NOT EXISTS em_summary_ai AFTER INSERT ON episodic_memory BEGIN
+				DELETE FROM episodic_summary_sources WHERE summary_id = new.id;
+				${linkNewSummary}
+			END`,
+			`CREATE TRIGGER IF NOT EXISTS em_summary_au AFTER UPDATE OF id, summary_of ON episodic_memory BEGIN
+				DELETE FROM episodic_summary_sources WHERE summary_id = old.id;
+				${linkNewSummary}
+			END`,
+			`CREATE TRIGGER IF NOT EXISTS em_summary_ad AFTER DELETE ON episodic_memory BEGIN
+				DELETE FROM episodic_summary_sources WHERE summary_id = old.id;
+			END`,
+		]);
+		if (!linksExisted) {
+			db.run(`
+				INSERT OR IGNORE INTO episodic_summary_sources(summary_id, source_id)
+				SELECT e.id, entry.value FROM episodic_memory AS e, ${summaryEntries("e.summary_of")} AS entry
+				WHERE e.summary_of <> '' AND entry.value <> ''
+			`);
+		}
+	}).immediate();
 
 	db.run(`
 		CREATE TABLE IF NOT EXISTS memoria_facts (
@@ -261,6 +374,14 @@ export function initBeam(db: Database): void {
 	for (const table of ["memoria_timelines", "memoria_instructions", "memoria_preferences", "memoria_kg"] as const) {
 		addColumnIfMissing(db, table, "source_memory_id", "TEXT");
 	}
+	// Deleting a working memory deletes the memoria rows extracted from it by `source_memory_id`.
+	runAll(db, [
+		"CREATE INDEX IF NOT EXISTS idx_memoria_facts_source ON memoria_facts(source_memory_id)",
+		"CREATE INDEX IF NOT EXISTS idx_memoria_timelines_source ON memoria_timelines(source_memory_id)",
+		"CREATE INDEX IF NOT EXISTS idx_memoria_instructions_source ON memoria_instructions(source_memory_id)",
+		"CREATE INDEX IF NOT EXISTS idx_memoria_preferences_source ON memoria_preferences(source_memory_id)",
+		"CREATE INDEX IF NOT EXISTS idx_memoria_kg_source ON memoria_kg(source_memory_id)",
+	]);
 
 	db.run(`
 		CREATE TABLE IF NOT EXISTS consolidation_log (
@@ -294,6 +415,7 @@ export function initBeam(db: Database): void {
 		"CREATE INDEX IF NOT EXISTS idx_em_scope_imp ON episodic_memory(scope, importance) WHERE superseded_by IS NULL",
 		"CREATE INDEX IF NOT EXISTS idx_wm_session_recall ON working_memory(session_id, last_recalled) WHERE valid_until IS NULL",
 		"CREATE INDEX IF NOT EXISTS idx_mem_emb_type ON memory_embeddings(memory_id, model)",
+		"CREATE INDEX IF NOT EXISTS idx_mem_emb_model ON memory_embeddings(model)",
 	]);
 
 	for (const table of ["working_memory", "episodic_memory"] as const) {
@@ -375,6 +497,42 @@ export function initBeam(db: Database): void {
 			VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
 		END`,
 	]);
+	// Substring search over facts: a trigram index finds the rows whose subject, predicate or object
+	// contains a string of three or more characters. It folds case, as the `LIKE` it serves does for
+	// ASCII. The triggers keep it in step with `facts`; a store made before it existed gets the
+	// existing facts indexed in the same transaction that makes it. The index is optional: when the
+	// step fails (a SQLite built without the trigram tokenizer), it rolls back whole, the store opens
+	// without it, and `factRecall` scans `facts` with `LIKE` as before; the next open tries again.
+	try {
+		db.transaction(() => {
+			const trigramExisted =
+				db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fts_facts_trigram'").get() !== null;
+			runAll(db, [
+				`CREATE VIRTUAL TABLE IF NOT EXISTS fts_facts_trigram USING fts5(
+					subject, predicate, object, content='facts', tokenize='trigram case_sensitive 0'
+				)`,
+				`CREATE TRIGGER IF NOT EXISTS facts_trigram_ai AFTER INSERT ON facts BEGIN
+					INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
+					VALUES (new.rowid, new.subject, new.predicate, new.object);
+				END`,
+				`CREATE TRIGGER IF NOT EXISTS facts_trigram_ad AFTER DELETE ON facts BEGIN
+					INSERT INTO fts_facts_trigram(fts_facts_trigram, rowid, subject, predicate, object)
+					VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
+				END`,
+				`CREATE TRIGGER IF NOT EXISTS facts_trigram_au AFTER UPDATE OF subject, predicate, object ON facts BEGIN
+					INSERT INTO fts_facts_trigram(fts_facts_trigram, rowid, subject, predicate, object)
+					VALUES ('delete', old.rowid, old.subject, old.predicate, old.object);
+					INSERT INTO fts_facts_trigram(rowid, subject, predicate, object)
+					VALUES (new.rowid, new.subject, new.predicate, new.object);
+				END`,
+			]);
+			if (!trigramExisted) db.run("INSERT INTO fts_facts_trigram(fts_facts_trigram) VALUES ('rebuild')");
+		}).immediate();
+	} catch (error) {
+		logger.warn("mnemopi: fact trigram index unavailable; fact substring recall scans the facts table", {
+			error: String(error),
+		});
+	}
 
 	for (const table of ["working_memory", "episodic_memory"] as const) {
 		addColumnIfMissing(db, table, "event_date", "TEXT DEFAULT NULL");

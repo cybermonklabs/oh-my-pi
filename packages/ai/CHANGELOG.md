@@ -79,6 +79,7 @@
 - Anthropic rate limits sent inside a streaming response now follow that response's `retry-after-ms`, `x-should-retry` and slow-mode headers, like a rate limit returned as an HTTP response, and are retried when they arrive after a content block that showed no output, where the turn used to fail empty
 - Fixed OpenAI Responses requests failing with `400 Unknown parameter: input[N].created_by` after a session replays stored output items: the `created_by` field that the API sets on output items (tool calls and outputs, compaction items, shell output entries) is now dropped from every replayed item, whatever its value, on the HTTP, Azure, Codex and WebSocket routes.
 - Fixed Claude refusing requests (`reasoning_extraction`) after a session moved to another model and back: Claude models, Devin's included, and any model Devin's `adaptive` router picks no longer receive another model's thinking, signed or not, other Claude models' included. That model's replies and tool calls are still sent, and Claude's own thinking replays as before. The rule (`dropsForeignThinking`) follows the `classifier-cot-extraction` catalog axis, and treats a model router as possibly Claude.
+- Clearing a group of cached credential entries (a provider's sticky sessions, its cached usage reports) finds them through the cache key's index instead of reading every cached entry, and a prefix holding a character beyond U+FFFF (such as an emoji) now clears every entry that starts with it, not only the entry equal to it
 
 ## [18.18.4] - 2026-11-09
 

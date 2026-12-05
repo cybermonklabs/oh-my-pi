@@ -1,6 +1,7 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { workingContentHash } from "./beam/schema";
 
 export const ALLOWED_DELTA_TABLES = new Set(["working_memory", "episodic_memory"] as const);
 export type DeltaTable = "working_memory" | "episodic_memory";
@@ -287,6 +288,12 @@ function assertDeltaTable(table: unknown): asserts table is DeltaTable {
 	if (typeof table !== "string" || !ALLOWED_DELTA_TABLES.has(table as DeltaTable))
 		throw new RangeError(`Delta table ${String(table)} is not in the allowlist`);
 }
+/** A `working_memory` write of `content` also writes its `content_hash`, by which duplicates are found. */
+function addContentHash(table: DeltaTable, entries: [string, SQLQueryBindings][]): void {
+	if (table !== "working_memory") return;
+	const content = entries.find(([key]) => key === "content");
+	if (content !== undefined) entries.push(["content_hash", workingContentHash(content[1])]);
+}
 function checkpointRoot(host: MemoryHost): string {
 	const path = host.dbPath ?? host.db_path;
 	return path === undefined || path === ":memory:"
@@ -335,9 +342,12 @@ export class DeltaSync {
 		assertDeltaTable(table);
 		const checkpoint = this.getCheckpoint(peerId, table);
 		const minRowid = checkpoint?.lastRowid ?? 0;
-		return this.db
+		const rows = this.db
 			.query(`SELECT rowid, * FROM ${QUALIFIED_TABLE_NAMES[table]} WHERE rowid > ? ORDER BY rowid ASC`)
 			.all(minRowid) as Record<string, unknown>[];
+		// `content_hash` is derived from `content`; a peer computes its own, so the delta does not carry it.
+		if (table === "working_memory") return rows.map(({ content_hash: _, ...row }) => row);
+		return rows;
 	}
 	applyDelta(
 		peerId: string,
@@ -374,6 +384,7 @@ export class DeltaSync {
 					skipped++;
 					continue;
 				}
+				addContentHash(table, entries);
 				const setSql = entries.map(([key]) => `${key} = ?`).join(", ");
 				const params: SQLQueryBindings[] = [...entries.map(([, value]) => value), id];
 				this.db.run(`UPDATE ${qname} SET ${setSql} WHERE id = ?`, params);
@@ -392,6 +403,7 @@ export class DeltaSync {
 					skipped++;
 					continue;
 				}
+				addContentHash(table, entries);
 				const columns = entries.map(([key]) => key);
 				const placeholders = columns.map(() => "?").join(", ");
 				const params: SQLQueryBindings[] = entries.map(([, value]) => value);

@@ -11,6 +11,7 @@
 
 - When `OMP_CONFIG_ROOT` is set, mnemopi keeps its data, blobs, plugins and cost log under `<OMP_CONFIG_ROOT>/mnemopi` and never copies in the legacy `~/.hermes` triples database; downloaded models stay in the home directory
 - The default extraction prompt records an `instructions` item as who asked for what, when and why, not as a bare command
+- Storing a memory, invalidating one that an episodic summary covers, deleting one, checking stored embeddings against the active model, and fact recall's substring fallback no longer read every row of their tables: each goes through an index, which an existing memory store builds the first time it opens
 
 ### Fixed
 

@@ -126,6 +126,30 @@ const CREDENTIAL_BLOCK_SWEEP_INTERVAL_MS = 60_000;
 // pre-existing `@oh-my-pi/pi-ai/auth-storage` surface.
 export { isSqliteBusyError, isSqliteCorruptionError };
 
+/** Sorts after every TEXT value in SQLite: the upper bound of a key prefix no string succeeds. */
+const ABOVE_ALL_TEXT = new Uint8Array(0);
+
+/**
+ * The least string above every string that starts with `prefix` under SQLite's BINARY collation
+ * (UTF-8 byte order, which is code point order), or `null` when there is none: the prefix with its
+ * last code point incremented, U+D7FF stepping over the surrogate range to U+E000. Trailing U+10FFFF
+ * code points cannot grow and are dropped first. `prefix` must be well formed.
+ */
+function prefixSuccessor(prefix: string): string | null {
+	let end = prefix.length;
+	while (end > 0) {
+		const last = prefix.charCodeAt(end - 1);
+		// A low surrogate ends a supplementary code point that starts one unit earlier.
+		const start = last >= 0xdc00 && last <= 0xdfff ? end - 2 : end - 1;
+		const codePoint = prefix.codePointAt(start) as number;
+		if (codePoint !== 0x10ffff) {
+			return prefix.slice(0, start) + String.fromCodePoint(codePoint === 0xd7ff ? 0xe000 : codePoint + 1);
+		}
+		end = start;
+	}
+	return null;
+}
+
 function normalizeStoredAccountId(accountId: string | null | undefined): string | null {
 	const normalized = accountId?.trim();
 	return normalized && normalized.length > 0 ? normalized : null;
@@ -525,7 +549,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#upsertCacheStmt = this.#db.prepare(
 			"INSERT INTO cache (key, value, expires_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
 		);
-		this.#deleteCachePrefixStmt = this.#db.prepare("DELETE FROM cache WHERE substr(key, 1, ?) = ?");
+		// A key range the primary key serves; `deleteCachePrefix` binds its bounds.
+		this.#deleteCachePrefixStmt = this.#db.prepare("DELETE FROM cache WHERE key >= ? AND key < ?");
 		this.#deleteExpiredCacheStmt = this.#db.prepare(`DELETE FROM cache WHERE expires_at <= ${SQLITE_NOW_EPOCH}`);
 		this.#getCredentialBlockStmt = this.#db.prepare(
 			"SELECT blocked_until_ms, updated_at FROM auth_credential_blocks WHERE credential_id = ? AND provider_key = ? AND block_scope = ? AND blocked_until_ms > ?",
@@ -1678,7 +1703,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	/** Drop all cache rows whose keys start with the supplied prefix. */
 	deleteCachePrefix(prefix: string): void {
 		try {
-			this.#deleteCachePrefixStmt.run(prefix.length, prefix);
+			// A bound string stores each lone surrogate as U+FFFD, so the range starts from that form.
+			const start = prefix.toWellFormed();
+			this.#deleteCachePrefixStmt.run(start, prefixSuccessor(start) ?? ABOVE_ALL_TEXT);
 		} catch {
 			// Ignore cache delete failures
 		}

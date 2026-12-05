@@ -11,6 +11,7 @@
 - The dashboard's JSON views (the span drawer's raw entry and copy button, the request drawer's payloads) show an entry nested more than 1,000 levels deep on one line instead of indented; an entry nested past the browser's `JSON.stringify` stack limit is shown instead of failing to render; a shallower entry is indented as before
 - The Frustration page's per-model table counts every answered message again; since agent notices began landing before replies, about half went uncounted
 - `omp stats` credits a prompt to the retry that answered it when the session discarded the failed reply; the first sync after upgrading re-reads every session once to repair stored credits
+- `omp stats` writes its one-time cost and agent-type repairs a batch of rows per statement instead of one statement per message or session, and syncing a Spotlight session's needed lines finds each tool call through an index instead of reading every stored needed-lines row
 
 ## [18.18.4] - 2026-11-09
 

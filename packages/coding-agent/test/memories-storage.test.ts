@@ -111,6 +111,53 @@ describe("memories/storage", () => {
 		closeMemoryDb(db);
 	});
 
+	// If this regresses, startup processes the wrong past sessions, runs more stage-1 jobs at once
+	// than the concurrency cap allows, or two jobs share an ownership token.
+	test("claimStage1Jobs claims newest eligible threads first, within the concurrency cap", () => {
+		const db = openMemoryDb(dbPath);
+		const nowSec = 1_800_000_000;
+		const hoursAgo = (hours: number) => nowSec - hours * 60 * 60;
+		const thread = (id: string, updatedAt: number) => ({
+			id,
+			updatedAt,
+			rolloutPath: `/tmp/${id}.jsonl`,
+			cwd: "/repo",
+			sourceKind: "cli",
+		});
+		upsertThreads(db, [
+			thread("oldest", hoursAgo(40)),
+			thread("older", hoursAgo(30)),
+			thread("old", hoursAgo(20)),
+			thread("summarized", hoursAgo(16)),
+			thread("leased", hoursAgo(15)),
+			thread("expired", hoursAgo(24 * 40)),
+		]);
+		db.prepare(
+			"INSERT INTO stage1_outputs (thread_id, source_updated_at, raw_memory, rollout_summary, rollout_slug, generated_at) VALUES (?, ?, ?, ?, ?, ?)",
+		).run("summarized", hoursAgo(16), "raw", "summary", null, nowSec);
+		db.prepare(
+			"INSERT INTO jobs (kind, job_key, status, retry_remaining, input_watermark, last_success_watermark, lease_until) VALUES ('memory_stage1', 'leased', 'running', 3, 0, 0, ?)",
+		).run(nowSec + 600);
+		const params = {
+			nowSec,
+			threadScanLimit: 100,
+			maxRolloutsPerStartup: 10,
+			maxRolloutAgeDays: 30,
+			minRolloutIdleHours: 12,
+			leaseSeconds: 120,
+			runningConcurrencyCap: 3,
+			workerId: "test-worker",
+		};
+
+		const first = claimStage1Jobs(db, params);
+		const second = claimStage1Jobs(db, { ...params, runningConcurrencyCap: 10 });
+
+		expect(first.map(claim => claim.threadId)).toEqual(["old", "older"]);
+		expect(second.map(claim => claim.threadId)).toEqual(["oldest"]);
+		expect(new Set([...first, ...second].map(claim => claim.ownershipToken)).size).toBe(3);
+		closeMemoryDb(db);
+	});
+
 	test("markGlobalPhase2FailedUnowned recovers lost ownership", () => {
 		const db = openMemoryDb(dbPath);
 		const nowSec = 1_800_000_000;

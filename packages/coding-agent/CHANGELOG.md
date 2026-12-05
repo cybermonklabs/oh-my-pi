@@ -56,6 +56,7 @@
 
 ### Changed
 
+- Memory startup reads the header of only the past sessions it has not seen before, not of every session on each start, and its job claims, project clears and consolidation reads use indexes instead of reading every stored thread; prompt-history search finds words inside words of three or more characters through a new trigram index (built once from the existing history at the first start after the upgrade) instead of reading every stored prompt, and the project and session prompt lists and searches use indexes
 - Secret obfuscation and the stream redaction of `omp stream` and `/record` no longer take `GIT_CONFIG_KEY_<n>` and `SSH_ASKPASS` from the environment: they hold git configuration key names and an askpass program path, not secrets, so text that holds those common strings reaches the model provider, stream viewers and recordings unchanged
 - `async.maxJobs` now sets the cap on background jobs running at once in a session and its subagents without the fixed 100 ceiling, and `0` means no limit; the default stays 100
 - A session left working in a detached tmux pane no longer spends a slice of a core animating a screen nobody can see: the status line drops to one frame a second and the terminal-title spinner pauses until a client is watching again ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))

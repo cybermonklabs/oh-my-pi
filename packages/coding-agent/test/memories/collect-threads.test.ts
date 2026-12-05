@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { collectThreads } from "@oh-my-pi/pi-coding-agent/memories";
+import { closeMemoryDb, openMemoryDb, upsertThreads } from "@oh-my-pi/pi-coding-agent/memories/storage";
 
 function makeFakeSession(sessionDir: string): AgentSession {
 	return {
@@ -108,6 +109,35 @@ describe("collectThreads", () => {
 			expect(threads[0]?.cwd).toBe("/big/project");
 		} finally {
 			fileSpy.mockRestore();
+		}
+	});
+
+	// If this regresses, every memory startup reads every past session again, or a session first
+	// seen before its header was written keeps its file name as id and no project for good.
+	it("reads only the sessions the memory store lacks, and again a session stored without a header", async () => {
+		const knownFile = path.join(tempDir, "known.jsonl");
+		await Bun.write(knownFile, '{"type":"session","id":"known-id","cwd":"/work"}\n');
+		const lateFile = path.join(tempDir, "late.jsonl");
+		await Bun.write(lateFile, "");
+		const storage = new FileSessionStorage();
+		const session = {
+			sessionManager: { getSessionDir: () => tempDir, getStorage: () => storage },
+		} as unknown as AgentSession;
+		const db = openMemoryDb(path.join(tempDir, "state.db"));
+		try {
+			upsertThreads(db, await collectThreads(session, undefined, db));
+			await Bun.write(lateFile, '{"type":"session","id":"late-id","cwd":"/late"}\n');
+			const textReads = spyOn(storage, "readText");
+
+			const threads = await collectThreads(session, undefined, db);
+
+			expect(textReads.mock.calls.map(call => call[0])).toEqual([lateFile]);
+			expect(threads.map(thread => [thread.id, thread.cwd]).sort()).toEqual([
+				["known-id", "/work"],
+				["late-id", "/late"],
+			]);
+		} finally {
+			closeMemoryDb(db);
 		}
 	});
 });

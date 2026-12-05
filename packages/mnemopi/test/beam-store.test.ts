@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
+import { factRecall, recallEnhanced } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
 import {
 	exportToDict,
@@ -379,6 +379,47 @@ describe("beam store free functions", () => {
 				}
 			).count;
 		expect(staleArtifacts).toBe(0);
+	});
+});
+
+describe("store written by an earlier release", () => {
+	it("retires summaries, finds duplicates and recalls facts by substring once it opens", () => {
+		const beam = makeState("session-a");
+		// Remove what this release adds, leaving the schema an earlier release wrote.
+		for (const statement of [
+			"DROP TRIGGER em_summary_ai",
+			"DROP TRIGGER em_summary_au",
+			"DROP TRIGGER em_summary_ad",
+			"DROP TABLE episodic_summary_sources",
+			"DROP TRIGGER wm_content_hash_au",
+			"DROP INDEX idx_wm_session_content_hash",
+			"ALTER TABLE working_memory DROP COLUMN content_hash",
+			"DROP TRIGGER facts_trigram_ai",
+			"DROP TRIGGER facts_trigram_ad",
+			"DROP TRIGGER facts_trigram_au",
+			"DROP TABLE fts_facts_trigram",
+		]) {
+			beam.db.run(statement);
+		}
+		const timestamp = new Date().toISOString();
+		const insertWorking = beam.db.prepare(
+			"INSERT INTO working_memory (id, content, timestamp, session_id) VALUES (?, ?, ?, 'session-a')",
+		);
+		insertWorking.run("wm-a", "Orchid deploys from the violet branch", timestamp);
+		insertWorking.run("wm-b", "Jasmine releases need signed artifacts", timestamp);
+		beam.db.run(
+			"INSERT INTO episodic_memory (id, content, session_id, summary_of) VALUES ('ep-ab', 'Orchid and jasmine release notes', 'session-a', 'wm-a,wm-b')",
+		);
+		beam.db.run(
+			"INSERT INTO facts (fact_id, session_id, subject, predicate, object) VALUES ('fact-rollout', 'session-a', 'team', 'runs', 'weekly rollouts')",
+		);
+
+		initBeam(beam.db);
+
+		expect(remember(beam, "Orchid deploys from the violet branch")).toBe("wm-a");
+		expect(invalidate(beam, "wm-b", "wm-b2")).toBe(true);
+		expect(get(beam, "ep-ab")?.superseded_by).toBe("wm-b2");
+		expect(factRecall(beam, "rollout", 5).map(fact => fact.fact_id)).toEqual(["fact-rollout"]);
 	});
 });
 

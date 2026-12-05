@@ -149,6 +149,39 @@ it("adds use_count to a rebuilt store in place, without another rebuild", async 
 	}
 });
 
+// If this regresses, infix search misses every prompt stored before the upgrade.
+it("finds infix matches among the prompts of a store made before the trigram index", () => {
+	tempDir = TempDir.createSync("@omp-history-storage-trigram-");
+	const dbPath = tempDir.join("history.db");
+	const previous = new Database(dbPath);
+	previous.exec(`
+		CREATE TABLE history (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			prompt TEXT NOT NULL UNIQUE,
+			created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)),
+			cwd TEXT,
+			session_id TEXT,
+			use_count INTEGER NOT NULL DEFAULT 1
+		);
+		CREATE INDEX idx_history_created_at ON history(created_at DESC);
+		CREATE VIRTUAL TABLE history_fts USING fts5(prompt, content='history', content_rowid='id');
+		CREATE TRIGGER history_ai AFTER INSERT ON history BEGIN
+			INSERT INTO history_fts(rowid, prompt) VALUES (new.id, new.prompt);
+		END;
+		PRAGMA user_version = 1;
+	`);
+	const insert = previous.prepare("INSERT INTO history (prompt, created_at, cwd) VALUES (?, ?, ?)");
+	insert.run("run git commit later", LEGACY_TIMESTAMP, "/repo");
+	insert.run("unrelated text", LEGACY_TIMESTAMP + 1, "/repo");
+	insert.run("recommit the patch", LEGACY_TIMESTAMP + 2, "/other");
+	insert.finalize();
+	previous.close();
+
+	const storage = HistoryStorage.open(dbPath);
+	expect(storage.search("mit", 10).map(entry => entry.prompt)).toEqual(["recommit the patch", "run git commit later"]);
+	expect(storage.search("mit", 10, { cwd: "/repo" }).map(entry => entry.prompt)).toEqual(["run git commit later"]);
+});
+
 it("normalizes per-line trailing whitespace so padded resubmissions upsert instead of duplicating", async () => {
 	tempDir = TempDir.createSync("@omp-history-storage-normalize-");
 	const storage = HistoryStorage.open(tempDir.join("history.db"));

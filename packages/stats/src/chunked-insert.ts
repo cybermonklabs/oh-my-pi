@@ -1,7 +1,7 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 
 /** Bind parameters per statement; SQLite builds older than 3.32 cap a statement at 999. */
-const MAX_BINDS = 999;
+export const MAX_BINDS = 999;
 
 /** Shape of one ingest table write; see {@link ChunkedInsert}. */
 export interface ChunkedInsertSpec {
