@@ -4,7 +4,8 @@
  * - target with a missing or malformed header;
  * - refused switch to another project's session (both without `onCwdChange` and when `onCwdChange` returns `false`);
  * - target whose saved model cannot be restored.
- * A switch that commits to another session still releases the outgoing session's lease.
+ * A switch that commits to another session still releases the outgoing session's lease, and so does a dispose while a
+ * switch waits, whether that switch then rolls back or commits a reload of the same session.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fsp from "node:fs/promises";
@@ -46,6 +47,20 @@ process.stdout.write(release ? "claimed" : "refused");
 	]);
 	expect(code, stderr).toBe(0);
 	return stdout;
+}
+
+/** A switch hook that holds the switch until the test answers; `reached` settles once the switch waits in it. */
+function gatedHook<T>(): { hook: () => Promise<T>; reached: Promise<void>; answer: (value: T) => void } {
+	const reached = Promise.withResolvers<void>();
+	const answer = Promise.withResolvers<T>();
+	return {
+		hook: () => {
+			reached.resolve();
+			return answer.promise;
+		},
+		reached: reached.promise,
+		answer: answer.resolve,
+	};
 }
 
 describe("switchSession failure keeps the current session's lease", () => {
@@ -299,6 +314,81 @@ describe("switchSession failure keeps the current session's lease", () => {
 			ownedAfterReload: true,
 			claimDuringReload: "refused",
 			ownedAfterDispose: false,
+		});
+	});
+
+	it("releases the lease when disposed while a refused switch waits in onCwdChange", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-dispose-rollback-");
+		temps.push(temp);
+		const cwd = path.join(temp.path(), "project-a");
+		const otherCwd = path.join(temp.path(), "project-b");
+		await fsp.mkdir(cwd, { recursive: true });
+		await fsp.mkdir(otherCwd, { recursive: true });
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"));
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		const target = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const gate = gatedHook<boolean>();
+		const switching = session.switchSession(target.file, { onCwdChange: gate.hook });
+		await gate.reached;
+		await session.dispose();
+		sessions.pop();
+		const ownedAfterDispose = isSessionLeaseHeld(currentId);
+		gate.answer(false);
+		const switched = await switching;
+
+		expect({
+			switched,
+			ownedBefore,
+			ownedAfterDispose,
+			ownedAfterRollback: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			switched: false,
+			ownedBefore: true,
+			ownedAfterDispose: false,
+			ownedAfterRollback: false,
+			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("releases the lease when disposed while a same-session reload waits, then commits", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-dispose-reload-");
+		temps.push(temp);
+		const cwd = temp.path();
+		const session = await createOwnedSession(cwd, path.join(cwd, "sessions"));
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// Held in the session-switch reconciler (interactive mode sets one), which runs after the switch loaded the
+		// session's secrets and before it commits. A reload held in `onCwdChange` cannot commit once disposed: the
+		// dispose closes the session's secrets, so loading them throws "This session is closed" and rolls the
+		// switch back.
+		const gate = gatedHook<void>();
+		session.setSessionSwitchReconciler(gate.hook);
+		const switching = session.switchSession(currentFile);
+		await gate.reached;
+		await session.dispose();
+		sessions.pop();
+		const ownedAfterDispose = isSessionLeaseHeld(currentId);
+		gate.answer();
+		const switched = await switching;
+
+		expect({
+			switched,
+			ownedBefore,
+			ownedAfterDispose,
+			ownedAfterCommit: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			switched: true,
+			ownedBefore: true,
+			ownedAfterDispose: false,
+			ownedAfterCommit: false,
+			otherProcessClaim: "claimed",
 		});
 	});
 });
