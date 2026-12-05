@@ -14,8 +14,8 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { SessionStorageIndexEntry } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { type SessionStorage, storedSessionId } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { parseTitleSlotLine, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -71,6 +71,78 @@ function turn(text: string): string {
 function titled(id: string, text: string): string {
 	return `${serializeTitleSlot({ title: "Titled", source: "user", updatedAt: "2026-12-05T00:00:02.000Z" })}${header(id)}${turn(text)}`;
 }
+
+/** The title slot a titled session's first line holds. */
+const TITLE_SLOT = serializeTitleSlot({ title: "Titled", source: "user", updatedAt: "2026-12-05T00:00:02.000Z" });
+
+/** A session header naming `id`, with `fields` added or replaced, as its line. */
+function headerWith(id: string, fields: Record<string, unknown>): string {
+	const timestamp = "2026-12-05T00:00:00.000Z";
+	return `${JSON.stringify({ type: "session", version: 3, id, timestamp, cwd: "/project", ...fields })}\n`;
+}
+
+/** A header line naming `id`, padded with ASCII so that its newline is byte `end` of a file that starts with `before`. */
+function headerEndingAt(id: string, before: string, end: number): string {
+	return headerWith(id, { note: "x".repeat(end - Buffer.byteLength(before + headerWith(id, { note: "" }))) });
+}
+
+/** A session header line naming `id` with `fields`, written as raw JSON text (which `JSON.parse` may refuse). */
+function rawHeader(id: string, fields: string): string {
+	return `{"type":"session","version":3,"id":"${id}","cwd":"/project",${fields}}\n`;
+}
+
+/** Files at the edges of the id row rule (`storedSessionHeader`), each with the row it calls for. */
+const HEADER_BODIES: Record<string, { body: string; id: string | undefined }> = {
+	"a header line that ends at byte 65,536": { body: `${headerEndingAt(ID_A, "", 65_536)}${turn("t")}`, id: ID_A },
+	"a header line that ends at byte 65,537": { body: `${headerEndingAt(ID_A, "", 65_537)}${turn("t")}`, id: undefined },
+	"a title slot, then a header line that ends at byte 65,536": {
+		body: `${TITLE_SLOT}${headerEndingAt(ID_B, TITLE_SLOT, 65_536)}${turn("t")}`,
+		id: ID_B,
+	},
+	"a title slot, then a header line that ends at byte 65,537": {
+		body: `${TITLE_SLOT}${headerEndingAt(ID_B, TITLE_SLOT, 65_537)}`,
+		id: undefined,
+	},
+	"30,000 two-byte characters, ending within 64 KiB": {
+		body: `${headerWith(ID_C, { note: "é".repeat(30_000) })}${turn("t")}`,
+		id: ID_C,
+	},
+	"40,000 two-byte characters, ending past 64 KiB": {
+		body: `${headerWith(ID_C, { note: "é".repeat(40_000) })}${turn("t")}`,
+		id: undefined,
+	},
+	"a title slot whose title holds a lone surrogate": {
+		body: `${serializeTitleSlot({ title: "cut \ud83d", source: "auto", updatedAt: "2026-12-05T00:00:02.000Z" })}${header(ID_F)}${turn("t")}`,
+		id: ID_F,
+	},
+	"a header whose cwd holds a lone surrogate": {
+		body: `${headerWith(ID_G, { cwd: "/project/\ud83d" })}${turn("t")}`,
+		id: ID_G,
+	},
+	"an id of 127 astral characters": { body: header("😀".repeat(127)), id: "😀".repeat(127) },
+	"an id of 128 astral characters": { body: header("😀".repeat(128)), id: undefined },
+	// Words and numbers JSON allows, and text JSON.parse refuses (and cjson, as it is set, takes).
+	"numbers and words JSON allows": {
+		body: `${rawHeader(ID_B, '"n":-0.5e+3,"m":[0,10,1E2,true,false,null]')}${turn("t")}`,
+		id: ID_B,
+	},
+	"a header with NaN": { body: `${rawHeader(ID_A, '"n":NaN')}${turn("t")}`, id: undefined },
+	"a header with Infinity": { body: `${rawHeader(ID_A, '"n":Infinity')}${turn("t")}`, id: undefined },
+	"a header with -Infinity": { body: `${rawHeader(ID_A, '"n":-Infinity')}${turn("t")}`, id: undefined },
+	"a header with a hex number": { body: `${rawHeader(ID_A, '"n":0x1F')}${turn("t")}`, id: undefined },
+	"a header with 1.": { body: `${rawHeader(ID_A, '"n":1.')}${turn("t")}`, id: undefined },
+	"a header with 01": { body: `${rawHeader(ID_A, '"n":01')}${turn("t")}`, id: undefined },
+	"a header with +1": { body: `${rawHeader(ID_A, '"n":+1')}${turn("t")}`, id: undefined },
+	"a header with a raw tab in a string": { body: `${rawHeader(ID_A, '"note":"a\tb"')}${turn("t")}`, id: undefined },
+};
+
+/** The major version of the Redis server `client` talks to, from its `INFO server`. */
+async function redisMajor(client: RedisClient): Promise<number> {
+	return Number(/redis_version:(\d+)/.exec(String(await client.send("INFO", ["server"])))?.[1]);
+}
+
+/** A command Redis refuses its user: NOPERM, or inside a script on Redis 6, a message of its own. */
+const REDIS_REFUSAL = /NOPERM|The user executing the script can't run this command/;
 
 /**
  * The id the header of `text` names, in lower case, read without the store's
@@ -238,6 +310,43 @@ function failing(client: SqlSessionStorageClient): FailingClient {
 		sent,
 		arm(match, error) {
 			armed = { match, error };
+		},
+		client: {
+			options: client.options,
+			unsafe: (query, values) => exec(client).unsafe(query, values),
+			transaction: callback => client.transaction(transaction => callback(exec(transaction))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, exec),
+		},
+	};
+}
+
+/** A client from {@link hooked}, and the work to arm for its next matching statement. */
+interface HookedClient {
+	readonly client: SqlSessionStorageClient;
+	arm(match: RegExp, run: () => Promise<void>): void;
+}
+
+/**
+ * `client`, which runs what `arm` was given, once, before it sends the next
+ * statement that matches, in a transaction or not: another store's write
+ * then lands between two statements of a transaction.
+ */
+function hooked(client: SqlSessionStorageClient): HookedClient {
+	let armed: { match: RegExp; run: () => Promise<void> } | undefined;
+	const exec = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (armed?.match.test(query)) {
+				const { run } = armed;
+				armed = undefined;
+				await run();
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		arm(match, run) {
+			armed = { match, run };
 		},
 		client: {
 			options: client.options,
@@ -528,7 +637,7 @@ describe("session id rows", () => {
 						type: type?.toLowerCase(),
 						not_null: name === "session_id" ? not_null === notNull : undefined,
 					})),
-					index: await read(shape.index, ids),
+					index: (await read(shape.index, ids)).sort((a, b) => ((a.name ?? "") < (b.name ?? "") ? -1 : 1)),
 					foreign: await read(shape.foreign, ids, db.table),
 					triggers: await read(shape.triggers, ids),
 				}).toEqual({
@@ -537,7 +646,11 @@ describe("session id rows", () => {
 						{ name: "path", type: db.adapter === "mysql" ? "varchar(512)" : "text", not_null: undefined },
 						{ name: "session_id", type: db.adapter === "mysql" ? "varchar(255)" : "text", not_null: true },
 					],
-					index: [{ name: `${db.table}_sid`, column: "session_id" }],
+					// On PostgreSQL also the index on path COLLATE "C" a directory delete takes its range by.
+					index: [
+						...(db.adapter === "postgres" ? [{ name: `${ids}_cpath`, column: "path" }] : []),
+						{ name: `${db.table}_sid`, column: "session_id" },
+					],
 					foreign: [],
 					triggers: [],
 				});
@@ -840,7 +953,7 @@ describe("session id rows", () => {
 
 	for (const backend of BACKENDS.filter(({ name }) => name !== "redis")) {
 		it.skipIf(!backend.url)(
-			`deletes every id row under a deleted session's directory, those whose file is gone too, on ${backend.name}`,
+			`deletes the id rows under a deleted session's directory by a range or by key, never by a scan of the id table, on ${backend.name}`,
 			async () => {
 				await using db = await openLeaseDb(backend.name as SqlSessionStorageAdapter, backend.url ?? "");
 				const ids = `${db.table}_ids`;
@@ -852,36 +965,336 @@ describe("session id rows", () => {
 					`${stem}-a/Kept.jsonl`,
 					`${stem}.jsonl.bak`,
 				];
+				// The id rows of files whose session rows are gone (deleted by a build that kept no id rows).
+				const gone = [`${stem}/Gone.jsonl`, `${stem}/deep/Gone.jsonl`];
 				// In code-point order, whatever the column's collation.
 				const rows = async () => (await db.sql(`SELECT path FROM ${ids}`)).map(row => String(row.path)).sort();
-				// The id rows of files whose session rows are gone (deleted by a build that kept no id rows), under the
-				// session's directory and beside it.
-				const orphans = async () => {
-					for (const path of [`${stem}/Gone.jsonl`, `${stem}/deep/Gone.jsonl`, ...neighbours]) {
-						await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [path, SUB]);
-					}
-				};
-				const deleteWithArtifacts = async (storage: SqlSessionStorage) => {
+				/** A delete with the artifacts directory: the id rows it leaves, and its statements on the id table. */
+				const deleteWithArtifacts = async (): Promise<{ left: string[]; statements: string[] }> => {
+					let wrapper: FailingClient | undefined;
+					const storage = await db.open({
+						wrap: client => {
+							wrapper = failing(client);
+							return wrapper.client;
+						},
+					});
 					await storage.writeText(session, `${header(ID_S)}${turn("s")}`);
 					await storage.writeText(`${stem}/One.jsonl`, `${header(SUB2)}${turn("one")}`);
+					await storage.writeText(`${stem}/deep/Two.jsonl`, titled(SUB3, "two"));
 					await storage.drain();
-					await orphans();
+					for (const path of [...gone, ...neighbours]) {
+						await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [path, SUB]);
+					}
+					const sent = wrapper?.sent ?? [];
+					sent.length = 0;
 					await storage.deleteSessionWithArtifacts(session);
 					await storage.drain();
-					expect(await rows()).toEqual([...neighbours].sort());
-					for (const path of neighbours) await db.sql(`DELETE FROM ${ids} WHERE path = @1`, [path]);
+					const left = await rows();
+					for (const path of left) await db.sql(`DELETE FROM ${ids} WHERE path = @1`, [path]);
+					return { left, statements: sent.filter(query => query.includes(ids)) };
 				};
-				await deleteWithArtifacts(await db.open());
-				// PostgreSQL deletes them by a key range only where the id table's path collation keeps one (the
-				// scratch database's en_US.UTF-8 does not, so the delete above compared the prefix alone).
-				if (db.adapter === "postgres") {
-					await db.sql(`ALTER TABLE ${ids} ALTER COLUMN path TYPE text COLLATE "C"`);
-					await deleteWithArtifacts(await db.open());
+				// Each statement on the id table finds its rows by a key or a range of an index (an insert, of a row the
+				// delete put back, by its key); on PostgreSQL its plan, with sequential scans priced out, scans neither
+				// the id table nor the session table.
+				const expectNoScan = async (statements: string[]): Promise<void> => {
+					expect(statements.length).toBeGreaterThan(0);
+					for (const query of statements) {
+						const keyed = /^INSERT INTO |WHERE (i\.)?path (= |>= |COLLATE "C" >= |IN \()/.test(query);
+						expect({ query, keyed }).toEqual({ query, keyed: true });
+					}
+					if (db.adapter !== "postgres") return;
+					const planner = new SQL({ url: db.dsn, max: 1 });
+					try {
+						for (const query of statements) {
+							const plan = await planner.transaction(async transaction => {
+								await transaction.unsafe("SET LOCAL enable_seqscan = off");
+								return (await transaction.unsafe(`EXPLAIN (GENERIC_PLAN) ${query}`).simple()) as Array<{
+									"QUERY PLAN": string;
+								}>;
+							});
+							const text = plan.map(row => row["QUERY PLAN"]).join("\n");
+							expect({ query, scans: /Seq Scan on/.test(text) ? text : undefined }).toEqual({
+								query,
+								scans: undefined,
+							});
+						}
+					} finally {
+						await planner.end();
+					}
+				};
+				// A store that makes its tables: on PostgreSQL with the index on path COLLATE "C", whose range takes the
+				// rows under the directory, those whose file is gone too; on MySQL and SQLite by the primary key's range.
+				const made = await deleteWithArtifacts();
+				expect(made.left).toEqual([...neighbours].sort());
+				await expectNoScan(made.statements);
+				if (db.adapter !== "postgres") return;
+				expect(made.statements.some(query => query.includes('path COLLATE "C" >= '))).toBe(true);
+				// Without that index (an id table made before it, say) each row the delete found goes by its key: the
+				// rows of files an older build deleted stay, and the id table is not scanned.
+				await db.sql(`DROP INDEX ${`${ids}_cpath`.slice(0, 63)}`);
+				const keyed = await deleteWithArtifacts();
+				expect(keyed.left).toEqual([...gone, ...neighbours].sort());
+				expect(keyed.statements.some(query => query.includes("COLLATE"))).toBe(false);
+				await expectNoScan(keyed.statements);
+				// An index on path in the C collation serves under any name, as an owner's migration may name it.
+				await db.sql(`CREATE INDEX ${db.table}_owners ON ${ids} (path COLLATE "C")`);
+				const named = await deleteWithArtifacts();
+				expect(named.left).toEqual([...neighbours].sort());
+				expect(named.statements.some(query => query.includes('path COLLATE "C" >= '))).toBe(true);
+				await expectNoScan(named.statements);
+			},
+			60_000,
+		);
+	}
+
+	it.skipIf(!POSTGRES_URL)(
+		"keeps the id row of a file another store writes under a directory while it is deleted, with the C index and without it, on postgres",
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
+			const ids = `${db.table}_ids`;
+			const writer = await db.open({ claims: false });
+			for (const withIndex of [true, false]) {
+				if (!withIndex) await db.sql(`DROP INDEX ${`${ids}_cpath`.slice(0, 63)}`);
+				let wrapper: HookedClient | undefined;
+				const deleter = await db.open({
+					wrap: client => {
+						wrapper = hooked(client);
+						return wrapper.client;
+					},
+				});
+				const session = sessionPath(withIndex ? 1 : 2, ID_S);
+				const stem = session.slice(0, -".jsonl".length);
+				const late = `${stem}/Late.jsonl`;
+				await deleter.writeText(session, `${header(ID_S)}${turn("s")}`);
+				await deleter.writeText(`${stem}/One.jsonl`, `${header(SUB)}${turn("one")}`);
+				await deleter.drain();
+				// Another store writes a subagent's file under the directory after the delete's session statements,
+				// before its first statement on the id table.
+				let wrote = false;
+				wrapper?.arm(new RegExp(`^DELETE FROM \\S*${ids}\\b`), async () => {
+					await writer.writeText(late, `${header(SUB2)}${turn("late")}`);
+					await writer.drain();
+					wrote = true;
+				});
+				await deleter.deleteSessionWithArtifacts(session);
+				await deleter.drain();
+				const left = (await db.sql(`SELECT path, session_id FROM ${ids}`)).map(row => [
+					String(row.path),
+					String(row.session_id),
+				]);
+				expect({ withIndex, wrote, stored: await db.row(late).then(row => row?.content), left }).toEqual({
+					withIndex,
+					wrote: true,
+					stored: `${header(SUB2)}${turn("late")}`,
+					left: [[late, SUB2]],
+				});
+				await writer.refresh();
+				await writer.unlink(late);
+			}
+		},
+		60_000,
+	);
+
+	const OLDER_ROW_RACES: ReadonlyArray<{
+		name: string;
+		adapter: SqlSessionStorageAdapter;
+		url: string | undefined;
+		cIndex?: boolean;
+		isolation?: string;
+	}> = [
+		{ name: "postgres with the C index", adapter: "postgres", url: POSTGRES_URL, cIndex: true },
+		{ name: "postgres without the C index", adapter: "postgres", url: POSTGRES_URL, cIndex: false },
+		{ name: "mysql at READ COMMITTED", adapter: "mysql", url: MYSQL_URL, isolation: "READ COMMITTED" },
+		{ name: "mysql at REPEATABLE READ", adapter: "mysql", url: MYSQL_URL, isolation: "REPEATABLE READ" },
+	];
+	const OLDER_ROW_DELETES = ["directory delete", "delete of the path"] as const;
+	for (const { name, adapter, url, cIndex, isolation, kind } of OLDER_ROW_RACES.flatMap(race =>
+		OLDER_ROW_DELETES.map(kind => ({ ...race, kind })),
+	)) {
+		it.skipIf(!url)(
+			`keeps the id row of a file another store writes at the path of an older id row while a ${kind} waits for it, on ${name}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const ids = `${db.table}_ids`;
+				const [before] = isolation ? await db.sql("SELECT @@global.transaction_isolation AS level") : [];
+				if (isolation) await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${isolation}`);
+				try {
+					await (await db.open({ claims: false })).drain();
+					if (adapter === "postgres" && !cIndex) await db.sql(`DROP INDEX ${`${ids}_cpath`.slice(0, 63)}`);
+					let deleterHook: HookedClient | undefined;
+					let writerHook: HookedClient | undefined;
+					const deleter = await db.open({
+						claims: false,
+						wrap: client => {
+							deleterHook = hooked(client);
+							return deleterHook.client;
+						},
+					});
+					const writer = await db.open({
+						claims: false,
+						wrap: client => {
+							writerHook = hooked(client);
+							return writerHook.client;
+						},
+					});
+					const session = sessionPath(1, ID_S);
+					const stem = session.slice(0, -".jsonl".length);
+					const back = `${stem}/Back.jsonl`;
+					const body = `${header(SUB2)}${turn("written again")}`;
+					await deleter.writeText(session, `${header(ID_S)}${turn("s")}`);
+					await deleter.writeText(`${stem}/One.jsonl`, `${header(SUB)}${turn("one")}`);
+					if (kind === "delete of the path") await deleter.writeText(back, `${header(SUB3)}${turn("older")}`);
+					await deleter.drain();
+					// An older build deleted Back.jsonl: its session row and parts are gone, and its id row stays. (The
+					// delete of the path is a store's that still lists it.)
+					if (kind === "delete of the path") {
+						await db.sql(`DELETE FROM ${db.table}_parts WHERE path = @1`, [back]);
+						await db.sql(`DELETE FROM ${db.table} WHERE path = @1`, [back]);
+					} else {
+						await db.sql(`INSERT INTO ${ids} (path, session_id) VALUES (@1, @2)`, [back, SUB3]);
+					}
+					// A statement of this test's stores waits for a lock (another transaction's), until `settled` settles;
+					// at most 10 s, as the server's state is read by polling it. MariaDB refreshes INNODB_TRX only when
+					// it was not read for 0.1 s, so it is read at most every 0.15 s.
+					const lockWait = async (settled: Promise<unknown>): Promise<void> => {
+						let done = false;
+						void settled.then(
+							() => (done = true),
+							() => (done = true),
+						);
+						const query =
+							adapter === "postgres"
+								? "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE @1"
+								: "SELECT count(*) AS n FROM information_schema.INNODB_TRX WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE @1";
+						for (const deadline = Date.now() + 10_000; !done && Date.now() < deadline;) {
+							const [row] = await db.sql(query, [`%${db.table}%`]);
+							if (Number(row?.n) > 0) return;
+							await Bun.sleep(adapter === "postgres" ? 5 : 150);
+						}
+					};
+					const holding = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const started = Promise.withResolvers<{ writing: Promise<void> }>();
+					// The writer holds its transaction open after its id row's upsert, before its next statement.
+					writerHook?.arm(new RegExp(`^INSERT INTO \\S*${ids}\\b`), async () => {
+						writerHook?.arm(/./, async () => {
+							holding.resolve();
+							await release.promise;
+						});
+					});
+					// The delete, after its statements on the session table, lets the writer write the file again first:
+					// until it holds its id row, or waits for a lock of the delete's (a gap the delete holds).
+					deleterHook?.arm(new RegExp(`\\b${ids}\\b`), async () => {
+						const writing = writer.writeText(back, body);
+						started.resolve({ writing });
+						await Promise.race([holding.promise, lockWait(holding.promise)]);
+					});
+					const deleting =
+						kind === "directory delete" ? deleter.deleteSessionWithArtifacts(session) : deleter.unlink(back);
+					const { writing } = await started.promise;
+					await Promise.race([holding.promise, deleting]);
+					// Then the delete reaches the id row the writer holds, and waits for it; or it is done.
+					await lockWait(deleting);
+					release.resolve();
+					await writing;
+					await writer.drain();
+					await deleting;
+					await deleter.drain();
+					const stored = (await db.row(back))?.content;
+					const rows = (await db.sql(`SELECT path, session_id FROM ${ids} WHERE path = @1`, [back])).map(row => [
+						String(row.path),
+						String(row.session_id),
+					]);
+					console.log("OLDER_ROW_RACE", kind, name, JSON.stringify({ stored: stored !== undefined, rows }));
+					// The file is stored with its row, or (a delete that waited for the writer's session row) gone with it.
+					expect({ stored, rows }).toEqual(
+						stored === undefined ? { stored, rows: [] } : { stored: body, rows: [[back, SUB2]] },
+					);
+				} finally {
+					if (isolation) {
+						await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${String(before?.level).replace("-", " ")}`);
+					}
 				}
 			},
 			60_000,
 		);
 	}
+
+	it.skipIf(!POSTGRES_URL)(
+		"counts the newlines before a PostgreSQL append after the session row's lock, so a full write committed meanwhile cannot keep the header from its row",
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
+			const file = sessionPath(1, ID_A);
+			const writer = await db.open({ claims: false });
+			let wrapper: FailingClient | undefined;
+			const appender = await db.open({
+				claims: false,
+				wrap: client => {
+					wrapper = failing(client);
+					return wrapper.client;
+				},
+			});
+			// The statement that reads the newlines on its own, after the lock (IdQueries.newlinesBefore).
+			const counts = () => (wrapper?.sent ?? []).filter(query => query.endsWith(" AS newlines")).length;
+			// Unchallenged, the append statement counts them itself: no statement more, also for the header's append.
+			const quiet = appender.openWriter(sessionPath(2, ID_B));
+			await quiet.append(TITLE_SLOT);
+			await quiet.append(header(ID_B));
+			await quiet.append(turn("ordinary"));
+			await quiet.close();
+			await appender.drain();
+			expect(counts()).toBe(0);
+			await writer.writeText(file, `${TITLE_SLOT}${header(ID_A)}${turn("first")}`);
+			await appender.refresh();
+			// A third connection holds the session row, as a slow statement would.
+			const locker = new SQL(db.dsn);
+			const locked = Promise.withResolvers<void>();
+			const unlock = Promise.withResolvers<void>();
+			const held = locker.transaction(async transaction => {
+				await transaction.unsafe(`SELECT path FROM ${db.table} WHERE path = $1 FOR UPDATE`, [file]);
+				locked.resolve();
+				await unlock.promise;
+			});
+			await locked.promise;
+			const waiters = async (count: number): Promise<void> => {
+				for (let i = 0; i < 500; i++) {
+					const [row] = await db.sql(
+						"SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE @1",
+						[`%${db.table}%`],
+					);
+					if (Number(row?.n) >= count) return;
+					await Bun.sleep(10);
+				}
+				throw new Error(`no ${count} statements wait for a lock`);
+			};
+			try {
+				// Another store rewrites the file to a title slot alone, and waits; this one appends a header, and waits.
+				const rewriting = writer.writeText(file, TITLE_SLOT);
+				await waiters(1);
+				const appending = appender.openWriter(file);
+				const appended = appending.append(header(ID_B));
+				await waiters(2);
+				// The rewrite commits first; the append's statement then lands on bytes its snapshot does not hold.
+				unlock.resolve();
+				await held;
+				await rewriting;
+				await appended;
+				await appending.close();
+			} finally {
+				unlock.resolve();
+				await held.catch(() => undefined);
+				await locker.end();
+			}
+			await writer.drain();
+			await appender.drain();
+			expect({
+				text: (await db.row(file))?.content,
+				row: (await db.sql(`SELECT session_id FROM ${db.table}_ids WHERE path = @1`, [file]))[0]?.session_id,
+				counted: counts(),
+			}).toEqual({ text: `${TITLE_SLOT}${header(ID_B)}`, row: ID_B, counted: 1 });
+		},
+		60_000,
+	);
 
 	it.skipIf(!REDIS_URL)(
 		"Redis scripts refuse before they change anything: a hash of another type, and a write or delete the user may not run",
@@ -910,16 +1323,26 @@ describe("session id rows", () => {
 			url.password = secret;
 			const limited = new RedisClient(url.toString());
 			try {
+				const major = await redisMajor(client);
+				// Redis 6 refuses a command inside a script with a message of its own, not NOPERM.
+				const refusal = major < 7 ? REDIS_REFUSAL : /NOPERM/;
 				const refused = await RedisSessionStorage.create({ client: limited, prefix });
 				const other = sessionPath(2, ID_B);
-				await expect(refused.writeText(other, header(ID_B))).rejects.toThrow(/NOPERM/);
-				await expect(refused.unlink(file)).rejects.toThrow(/NOPERM/);
+				await expect(refused.writeText(other, header(ID_B))).rejects.toThrow(refusal);
+				await expect(refused.unlink(file)).rejects.toThrow(refusal);
 				await refused.drain().catch(() => undefined);
-				expect({
+				const after = {
 					other: await client.exists(`${prefix}file:${other}`),
 					stored: await stored(),
 					rows: await harness.rows(),
-				}).toEqual({ other: false, stored: true, rows: [[file, ID_A]] });
+				};
+				if (major < 7) {
+					// Redis 6 has no redis.acl_check_cmd: item 2 of the round-2 review of the id table allows an extra id row, never a stored file without its row.
+					expect({ other: after.other, rows: after.rows }).toEqual({ other: false, rows: [[file, ID_A]] });
+					if (!after.stored) expect(await storage.findPathsById(ID_A)).toEqual([]);
+				} else {
+					expect(after).toEqual({ other: false, stored: true, rows: [[file, ID_A]] });
+				}
 			} finally {
 				limited.close();
 				await client.send("ACL", ["DELUSER", user]);
@@ -958,6 +1381,253 @@ describe("session id rows", () => {
 			await older(client, prefix, late, `${header(ID_B)}${turn("late")}`);
 			await RedisSessionStorage.create({ client, prefix });
 			expect(await client.hget(`${prefix}ids`, late)).toBeNull();
+		},
+		60_000,
+	);
+
+	it.skipIf(!REDIS_URL)(
+		"a Redis script that fails at a write its user may not run leaves no stored file without its row, and on Redis 7 and later changes nothing",
+		async () => {
+			const admin = new RedisClient(REDIS_URL ?? "");
+			const major = await redisMajor(admin);
+			const P0 = sessionPath(1, ID_A);
+			const P1 = sessionPath(2, ID_B);
+			const P2 = sessionPath(3, ID_C);
+			const P3 = sessionPath(4, ID_F);
+			const P4 = sessionPath(5, ID_G);
+			const append = async (storage: RedisSessionStorage, path: string, line: string): Promise<void> => {
+				const writer = storage.openWriter(path);
+				try {
+					await writer.append(line);
+				} finally {
+					await writer.close().catch(() => undefined);
+				}
+			};
+			const ops: Record<string, (storage: RedisSessionStorage) => Promise<unknown>> = {
+				write: storage => storage.writeText(P0, `${header(ID_B)}${turn("b")}`),
+				writeNoId: storage => storage.writeText(P0, `${JSON.stringify({ type: "note" })}\n`),
+				staged: storage => storage.writeLinesAtomic(P0, [header(ID_C), turn("c")]),
+				appendAt0: storage => append(storage, P2, header(ID_C)),
+				appendCompletes: storage => append(storage, P3, header(ID_F)),
+				move: storage => storage.rename(P0, P4),
+				replacingMove: storage => storage.rename(P1, P0),
+				unlink: storage => storage.unlink(P0),
+				deleteWithArtifacts: storage => storage.deleteSessionWithArtifacts(P0),
+			};
+			const commands = ["set", "append", "rename", "hset", "hdel", "sadd", "srem", "zadd", "zrem", "del", "persist"];
+			// Every key under the prefix, by its type, but a streamed write's staging key.
+			const snapshot = async (prefix: string): Promise<string> => {
+				const keys = ((await admin.send("KEYS", [`${prefix}*`])) as string[])
+					.filter(key => !key.startsWith(`${prefix}staging:`))
+					.sort();
+				const out: Record<string, unknown> = {};
+				for (const key of keys) {
+					const type = String(await admin.send("TYPE", [key]));
+					out[key] =
+						type === "string"
+							? await admin.get(key)
+							: type === "hash"
+								? await admin.hgetall(key)
+								: type === "set"
+									? ((await admin.send("SMEMBERS", [key])) as string[]).sort()
+									: await admin.send("ZRANGE", [key, "0", "-1"]);
+				}
+				return JSON.stringify(out);
+			};
+			// The stored files an id read would miss: those whose header names an id whose set or order lacks them.
+			const withoutRows = async (prefix: string): Promise<string[]> => {
+				const missing: string[] = [];
+				for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
+					const path = key.slice(`${prefix}file:`.length);
+					const id = storedSessionId((await admin.get(key)) ?? "");
+					if (id === undefined) continue;
+					const member = Number(await admin.send("SISMEMBER", [`${prefix}id:${id}`, path]));
+					const ordered = await admin.send("ZSCORE", [`${prefix}id:`, id]);
+					if (member !== 1 || ordered === null) missing.push(path);
+				}
+				return missing;
+			};
+			const failures: string[] = [];
+			let refused = 0;
+			try {
+				for (const [name, op] of Object.entries(ops)) {
+					for (const command of commands) {
+						const prefix = `omp-test:id-rows-acl:${crypto.randomUUID()}:`;
+						const seeding = await RedisSessionStorage.create({ client: admin, prefix });
+						await seeding.writeText(P0, `${header(ID_A)}${turn("a")}`);
+						await seeding.writeText(`${P0.slice(0, -".jsonl".length)}/Sub.jsonl`, `${header(SUB)}${turn("sub")}`);
+						await seeding.writeText(P1, `${header(ID_B)}${turn("p1")}`);
+						await seeding.writeText(P3, TITLE_SLOT);
+						await seeding.drain();
+						const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
+						const secret = Bun.randomUUIDv7();
+						await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
+						const url = new URL(REDIS_URL ?? "");
+						url.username = user;
+						url.password = secret;
+						const limited = new RedisClient(url.toString());
+						try {
+							const before = await snapshot(prefix);
+							const storage = await RedisSessionStorage.create({ client: limited, prefix });
+							const failed = await op(storage).then(
+								() => false,
+								() => true,
+							);
+							await storage.drain().catch(() => undefined);
+							if (failed) refused++;
+							const missing = await withoutRows(prefix);
+							if (missing.length > 0) failures.push(`${name} -${command}: stored without a row: ${missing}`);
+							if (major >= 7 && failed && (await snapshot(prefix)) !== before)
+								failures.push(`${name} -${command}: changed keys`);
+						} finally {
+							limited.close();
+							await admin.send("ACL", ["DELUSER", user]);
+							const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
+							if (keys.length > 0) await admin.send("DEL", keys);
+						}
+					}
+				}
+			} finally {
+				admin.close();
+			}
+			expect({ failures, refusedSome: refused > 0 }).toEqual({ failures: [], refusedSome: true });
+		},
+		300_000,
+	);
+
+	it.skipIf(!REDIS_URL)(
+		"a Redis user that may not write opens a prefix whose rows are not filled yet, and reads it",
+		async () => {
+			const admin = new RedisClient(REDIS_URL ?? "");
+			const prefix = `omp-test:id-rows-reader:${crypto.randomUUID()}:`;
+			const file = sessionPath(1, ID_A);
+			const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
+			const secret = Bun.randomUUIDv7();
+			// As an older build writes: the file key and its time, no id row and no fill mark.
+			await admin.set(`${prefix}file:${file}`, `${header(ID_A)}${turn("older")}`);
+			await admin.hset(`${prefix}meta`, file, "1796462400000");
+			await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@read", "+@connection", "+eval"]);
+			const url = new URL(REDIS_URL ?? "");
+			url.username = user;
+			url.password = secret;
+			const reader = new RedisClient(url.toString());
+			try {
+				const storage = await RedisSessionStorage.create({ client: reader, prefix });
+				expect({
+					text: await storage.readText(file),
+					filled: await admin.get(`${prefix}ids-filled`),
+					rows: await admin.hgetall(`${prefix}ids`),
+				}).toEqual({ text: `${header(ID_A)}${turn("older")}`, filled: null, rows: {} });
+				// A store that may write fills the rows at its open; the reader then finds the file by its id.
+				await RedisSessionStorage.create({ client: admin, prefix });
+				expect((await storage.findPathsById(ID_A))?.map(entry => entry.path)).toEqual([file]);
+			} finally {
+				reader.close();
+				await admin.send("ACL", ["DELUSER", user]);
+				const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
+				if (keys.length > 0) await admin.send("DEL", keys);
+				admin.close();
+			}
+		},
+		60_000,
+	);
+
+	for (const backend of BACKENDS) {
+		it.skipIf(!backend.url)(
+			`stores a file whose header names an id no store can hold as it is, with no row, on ${backend.name}`,
+			async () => {
+				await using harness = await backend.open(backend.url ?? "");
+				const { storage } = harness;
+				const bodies: Array<[string, string]> = [
+					[sessionPath(1, ID_A), `${header("a\u0000b")}${turn("a U+0000")}`],
+					[sessionPath(2, ID_B), `${header("a\ud800b")}${turn("a lone surrogate")}`],
+					[sessionPath(3, ID_C), `${TITLE_SLOT}${header("c\u0000d")}${turn("titled")}`],
+				];
+				for (const [path, body] of bodies) await storage.writeText(path, body);
+				// The same ids completed by an append after a title slot.
+				const appended = sessionPath(4, ID_F);
+				const writer = storage.openWriter(appended);
+				await writer.append(TITLE_SLOT);
+				await writer.append(header("f\u0000"));
+				await writer.close();
+				await storage.drain();
+				const other = await harness.another();
+				const stored: Record<string, string> = {};
+				for (const path of [...bodies.map(([path]) => path), appended]) stored[path] = await other.readText(path);
+				expect(stored).toEqual(Object.fromEntries([...bodies, [appended, `${TITLE_SLOT}${header("f\u0000")}`]]));
+				expect(await harness.rows()).toEqual([]);
+				expect(await storage.findPathsById("a\u0000b")).toEqual([]);
+				expect(await storage.findPathsById("a\ud800b")).toEqual([]);
+			},
+			60_000,
+		);
+	}
+
+	for (const backend of BACKENDS) {
+		it.skipIf(!backend.url)(
+			`gives the row storedSessionHeader gives, by one window in bytes, whatever way the bytes are written, on ${backend.name}`,
+			async () => {
+				await using harness = await backend.open(backend.url ?? "");
+				const { storage } = harness;
+				const differ: unknown[] = [];
+				let index = 0;
+				for (const [name, { body, id }] of Object.entries(HEADER_BODIES)) {
+					// The rule's own answer, and the one each body is built for.
+					expect({ name, rule: storedSessionId(body) }).toEqual({ name, rule: id });
+					const firstLine = body.indexOf("\n") + 1;
+					// The header line's newline: the first line's, or the second's after a title slot.
+					const headerEnd = parseTitleSlotLine(body.slice(0, firstLine - 1))
+						? body.indexOf("\n", firstLine)
+						: firstLine - 1;
+					const ways: Record<string, number[] | "lines"> = {
+						full: [],
+						lines: "lines",
+						"first line alone": [firstLine],
+						"cut at 300": [300],
+						"cut at 30000": [30_000],
+						"cut before the header line's newline": [headerEnd],
+					};
+					for (const [way, cuts] of Object.entries(ways)) {
+						const path = `${DIR}/window-${index++}.jsonl`;
+						if (cuts === "lines") {
+							await storage.writeLinesAtomic(path, body.split(/(?<=\n)/));
+						} else if (cuts.length === 0) {
+							await storage.writeText(path, body);
+						} else {
+							const writer = storage.openWriter(path);
+							let from = 0;
+							for (const cut of [...cuts, body.length]) {
+								if (cut <= from) continue;
+								await writer.append(body.slice(from, cut));
+								from = cut;
+							}
+							await writer.close();
+						}
+						await storage.drain();
+						const row = (await harness.rows()).find(([rowPath]) => rowPath === path)?.[1];
+						if (row !== id) differ.push({ name, way, row, rule: id });
+					}
+				}
+				expect(differ).toEqual([]);
+			},
+			120_000,
+		);
+	}
+
+	it.skipIf(!REDIS_URL)(
+		"Redis fills each older file with the row storedSessionHeader gives its bytes",
+		async () => {
+			const paths = Object.keys(HEADER_BODIES).map((name, index) => [name, `${DIR}/older-${index}.jsonl`] as const);
+			await using harness = await redisHarness(REDIS_URL ?? "", async (client, prefix) => {
+				for (const [name, path] of paths) {
+					await client.set(`${prefix}file:${path}`, HEADER_BODIES[name]?.body ?? "");
+					await client.hset(`${prefix}meta`, path, "1796462400000");
+				}
+			});
+			const rows = new Map(await harness.rows());
+			expect(paths.map(([name, path]) => ({ name, row: rows.get(path) }))).toEqual(
+				paths.map(([name]) => ({ name, row: HEADER_BODIES[name]?.id })),
+			);
 		},
 		60_000,
 	);

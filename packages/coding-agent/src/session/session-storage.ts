@@ -24,6 +24,7 @@ import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
 	overlayTitleSlotContent,
 	parseTitleSlotFromContent,
+	parseTitleSlotLine,
 	type SessionTitleUpdate,
 	serializeTitleSlot,
 } from "./session-title-slot";
@@ -1037,8 +1038,13 @@ export function sessionHeaderIdInPrefix(prefix: string): string | undefined {
 	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
 	const end = prefix.indexOf("\n");
 	if (end === -1) return undefined;
+	return sessionHeaderLineId(prefix.slice(0, end));
+}
+
+/** The id a session header line (without its newline) names, or `undefined` when it is no session header or names none. */
+function sessionHeaderLineId(line: string): string | undefined {
 	try {
-		const entry: unknown = JSON.parse(prefix.slice(0, end));
+		const entry: unknown = JSON.parse(line);
 		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" && "id" in entry) {
 			return typeof entry.id === "string" ? entry.id : undefined;
 		}
@@ -1047,24 +1053,12 @@ export function sessionHeaderIdInPrefix(prefix: string): string | undefined {
 }
 
 /**
- * Most characters an id row holds: MySQL's `session_id` column is
- * `VARCHAR(255)`. A header that names a longer id gets no row in any store,
- * so the id table never fails a write.
+ * Most characters (UTF-16 code units) of an id that gets an id row: the
+ * store's own cap, the same on every engine and on Redis, so no id row
+ * depends on the engine. MySQL's `session_id` column is `VARCHAR(255)` to
+ * hold it. A header that names a longer id gets no row in any store.
  */
 export const MAX_STORED_SESSION_ID_CHARS = 255;
-
-/**
- * Whether the first {@link SESSION_HEADER_PREFIX_BYTES} characters of
- * `head` hold the whole session header line, past a title slot: the line
- * {@link sessionHeaderIdInPrefix} reads, ended by its newline, whatever it
- * names. A write that leaves a file's head without it leaves the file with no
- * id row; the append that completes it gives the file its row.
- */
-export function sessionHeaderComplete(head: string): boolean {
-	let prefix = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
-	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
-	return prefix.includes("\n");
-}
 
 /**
  * `id` as an id table holds it and an id read looks it up: its ASCII letters
@@ -1076,21 +1070,62 @@ export function sessionIdKey(id: string): string {
 }
 
 /**
- * The id a store's id table (SQL storage's `<table>_ids`, Redis storage's
- * `<prefix>ids`) holds for a file whose bytes start with `head`: the id its
- * session header names ({@link sessionHeaderIdInPrefix}, which steps over a
- * title slot), as {@link sessionIdKey} folds it. `undefined` when the header
- * names none, an empty one, or one longer than
- * {@link MAX_STORED_SESSION_ID_CHARS}: such a file has no row. Reads at most
- * the first {@link SESSION_HEADER_PREFIX_BYTES} characters of `head`, as the
- * readers of a session's header do: a longer header line gives no row.
+ * The key of `id`'s rows ({@link sessionIdKey}), or `undefined` for an id
+ * that gets no row: an empty one, one longer than
+ * {@link MAX_STORED_SESSION_ID_CHARS}, and one that some store cannot hold
+ * as it is, with a U+0000 (PostgreSQL's `text` refuses it) or a lone
+ * surrogate (UTF-8 has no form for it). A file whose header names such an id
+ * is stored as it is with no id table.
+ */
+export function sessionIdRowKey(id: string): string | undefined {
+	if (id === "" || id.length > MAX_STORED_SESSION_ID_CHARS || id.includes("\0") || !id.isWellFormed()) {
+		return undefined;
+	}
+	return sessionIdKey(id);
+}
+
+/**
+ * The id row rule, one helper for every store and every path that sets a
+ * file's bytes (a full or streamed write, an append, a batch of appends):
+ * what the id table (SQL storage's `<table>_ids`, Redis storage's
+ * `<prefix>ids`) holds for a file whose bytes start with `head`. The header
+ * line is the file's first line, or its second when the first is a title
+ * slot ({@link parseTitleSlotLine}); only that line is read for the id, so
+ * the title slot's text never decides the row. The line counts only when its
+ * newline lies within the file's first {@link SESSION_HEADER_PREFIX_BYTES}
+ * bytes of UTF-8, measured as the stores measure offsets (`readSessionHeaderId`
+ * reads further, up to 1 MiB, so a longer header line is read there but gets
+ * no row). `undefined` while `head` holds no such whole line: it is cut
+ * short, or ends past that window. Else the row the file gets: the key of the
+ * id the line names ({@link sessionIdRowKey}), or no id when the line names
+ * none or one that gets no row. Redis's scripts read the bytes they hold by
+ * the same rule (`HEADER` in `redis-session-storage.ts`).
+ */
+export function storedSessionHeader(head: string): { id: string | undefined } | undefined {
+	// A character takes a byte at least, so the window's bytes lie within its first that many characters.
+	const window = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
+	const first = window.indexOf("\n");
+	if (first === -1) return undefined;
+	const start = parseTitleSlotLine(window.slice(0, first)) ? first + 1 : 0;
+	const end = start === 0 ? first : window.indexOf("\n", start);
+	if (end === -1) return undefined;
+	// A character takes at most 3 bytes (a surrogate pair 4 for its two), so a short head needs no count.
+	if (
+		3 * (end + 1) > SESSION_HEADER_PREFIX_BYTES &&
+		Buffer.byteLength(window.slice(0, end + 1)) > SESSION_HEADER_PREFIX_BYTES
+	) {
+		return undefined;
+	}
+	const id = sessionHeaderLineId(window.slice(start, end));
+	return { id: id === undefined ? undefined : sessionIdRowKey(id) };
+}
+
+/**
+ * The id a store's id table holds for a file whose bytes start with `head`
+ * ({@link storedSessionHeader}); `undefined` when the file gets no row.
  */
 export function storedSessionId(head: string): string | undefined {
-	const id = sessionHeaderIdInPrefix(
-		head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head,
-	);
-	if (!id || id.length > MAX_STORED_SESSION_ID_CHARS) return undefined;
-	return sessionIdKey(id);
+	return storedSessionHeader(head)?.id;
 }
 
 /** A canonical session id whose every digit is 0: the tail that completes a prefix for {@link isCanonicalSessionIdPrefix}. */

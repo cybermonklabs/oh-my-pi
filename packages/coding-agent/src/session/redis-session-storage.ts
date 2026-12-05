@@ -1,3 +1,4 @@
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
@@ -17,7 +18,7 @@ import {
 	SESSION_HEADER_PREFIX_BYTES,
 	SessionReadConflictError,
 	SessionWriteConflictError,
-	sessionIdKey,
+	sessionIdRowKey,
 	storedSessionId,
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
@@ -62,10 +63,17 @@ const DEFAULT_SCAN_COUNT = 500;
 const STAGING_PART_BYTES = 1024 * 1024;
 /** Most bytes one window of a chunked read (`readChunks`) fetches. */
 const READ_WINDOW_BYTES = 1024 * 1024;
+/**
+ * A command Redis refuses this user, as it reports it: `NOPERM` (Redis 7 and
+ * later, and a command outside a script), or, for a command inside a script
+ * on Redis 6, a message of its own inside the script's error.
+ */
+const REDIS_REFUSAL =
+	/\bNOPERM\b|The user executing the script can't (run this command|access at least one of the keys)/;
 
 // The id rows: the hash `<prefix>ids` maps each stored file whose header
-// names a session id to that id as `sessionIdKey` folds it (`storedSessionId`),
-// the set `<prefix>id:<id>` holds the paths of each id, and the sorted set
+// names a session id to that id (`storedSessionHeader`), the set
+// `<prefix>id:<id>` holds the paths of each id, and the sorted set
 // `<prefix>id:` holds every id that has a path, in lexical order, so an id
 // prefix is one `ZRANGEBYLEX`. The sorted set's key is also the prefix of each
 // id's set (an id is never empty), so a script passes it once. The scripts
@@ -75,15 +83,20 @@ const READ_WINDOW_BYTES = 1024 * 1024;
 // file written before them (FILL_IDS_SCRIPT).
 //
 // Redis keeps a failed script's earlier writes, so every script that writes a
-// file checks, before its first write, that it can run each write to its end:
-// it reads every key it writes, so one that holds another type fails that
-// read, and asks `redis.acl_check_cmd` (Redis 7 and later) whether this user
-// may run each write command on its keys (`may`, `may_hashes`), so a command
-// the user may not run fails the script there with NOPERM. Either way the
-// script changes nothing. `id_read` does both for the id keys `id_set` or
+// file orders its writes so that a failure at any of them leaves at most an
+// extra id row, which an id read passes over (it reads each file's header, and
+// ID_PATHS_SCRIPT leaves out a path whose key is gone), and never a stored file
+// without its row: `id_add` gives the path its new row before the file's
+// write, and `id_drop` takes its old row away after it. Each script also
+// checks, before its first write, that it can run each write to its end: it
+// reads every key it writes, so one that holds another type fails that read,
+// and, on Redis 7 and later, asks `redis.acl_check_cmd` whether this user may
+// run each write command on its keys (`may`, `may_hashes`), so a command the
+// user may not run fails the script there with NOPERM. Redis 6 has no such
+// call: there the write the user may not run fails the script, and the order
+// above holds. `id_read` does both checks for the id keys `id_add` and
 // `id_drop` may write for `path` (those that give it `id` only when `id` is
-// not ""), and returns the path's id, or false. `id_set` gives the path `id`,
-// or, for "", no id.
+// not ""), and returns the path's id, or false.
 const ID_ROWS = `local function may(command, ...)
 	if redis.acl_check_cmd and not redis.acl_check_cmd(command, ...) then
 		error({err = "NOPERM this user has no permissions to run the '" .. command .. "' command this script runs"})
@@ -112,39 +125,132 @@ local function id_read(ids, order, path, id)
 	end
 	return old
 end
-local function id_drop(ids, order, path, old)
-	if not old then
+local function id_add(ids, order, path, old, id)
+	if id == "" or old == id then
+		return
+	end
+	redis.call("SADD", order .. id, path)
+	redis.call("ZADD", order, 0, id)
+	redis.call("HSET", ids, path, id)
+end
+local function id_drop(ids, order, path, old, id)
+	if not old or old == id then
 		return
 	end
 	redis.call("SREM", order .. old, path)
 	if redis.call("SCARD", order .. old) == 0 then
 		redis.call("ZREM", order, old)
 	end
-	redis.call("HDEL", ids, path)
-end
-local function id_set(ids, order, path, old, id)
-	if old == id then
-		return
-	end
-	id_drop(ids, order, path, old)
-	if id ~= "" then
-		redis.call("HSET", ids, path, id)
-		redis.call("SADD", order .. id, path)
-		redis.call("ZADD", order, 0, id)
+	if id == "" then
+		redis.call("HDEL", ids, path)
 	end
 end`;
 
-// The session header a script reads, as `storedSessionId` and
-// `sessionHeaderComplete` read it: `header_line` gives the header line of
-// `head` (its first line, or its second past a title slot line, which
-// `title_slot` tells as `parseTitleSlotLine` does), or nil when `head` holds
-// no whole one; `header_id` gives the id that line names, folded as
-// `sessionIdKey` folds it (Redis's `string.lower` folds ASCII alone), or ""
-// for none, an empty one, or one longer than MAX_STORED_SESSION_ID_CHARS
-// UTF-16 units.
-const HEADER = `local function title_slot(line)
+// The session header a script reads, by the rule `storedSessionHeader`
+// gives: `header_line` gives the header line of `head` (its first line, or
+// its second past a title slot line, which `title_slot` tells as
+// `parseTitleSlotLine` does), or nil when `head` holds no whole one; its
+// caller passes at most the first SESSION_HEADER_PREFIX_BYTES bytes, the
+// window every store measures in bytes. `header_id` gives the id that line
+// names, folded as `sessionIdKey` folds it (Redis's `string.lower` folds ASCII
+// alone), or "" for none and for one that gets no row (`sessionIdRowKey`):
+// empty, longer than MAX_STORED_SESSION_ID_CHARS UTF-16 units, or holding a
+// U+0000 or a lone surrogate. `decode_line` decodes a line as `JSON.parse`
+// does, or gives nil where it would throw. `cjson` takes what `JSON.parse`
+// refuses (`NaN`, `Infinity`, hex numbers, `1.`, `01`, a raw control
+// character in a string), and refuses a lone surrogate escape, which
+// `JSON.parse` takes. Its `decode_invalid_numbers(false)` turns away only
+// some of those, and changes the setting of every script on the server for
+// as long as it runs, so the line is read first: a word outside a string must
+// be `true`, `false`, `null` or a JSON number (`json_word`), and a string
+// holds no byte below 0x20; each lone surrogate escape becomes a "\\u0000"
+// escape, so the title slot's text never keeps the header from its row, and
+// an id that held one holds a U+0000, which gets no row.
+const HEADER = `local function surrogate(line, at)
+	local escape = string.sub(line, at, at + 5)
+	if string.find(escape, "^\\\\u[dD][89abAB]%x%x$") then
+		return 1
+	elseif string.find(escape, "^\\\\u[dD][c-fC-F]%x%x$") then
+		return 2
+	end
+	return 0
+end
+local function json_word(word)
+	if word == "true" or word == "false" or word == "null" then
+		return true
+	end
+	local int = string.match(word, "^%-?%d+")
+	if not int or string.find(int, "^%-?0%d") then
+		return false
+	end
+	local rest = string.sub(word, #int + 1)
+	local frac = string.match(rest, "^%.%d+")
+	if frac then
+		rest = string.sub(rest, #frac + 1)
+	end
+	local exp = string.match(rest, "^[eE][%+%-]?%d+")
+	if exp then
+		rest = string.sub(rest, #exp + 1)
+	end
+	return rest == ""
+end
+local function decode_line(line)
+	local out = {}
+	local from = 1
+	local at = 1
+	local size = #line
+	while at <= size do
+		local byte = string.byte(line, at)
+		if byte == 34 then
+			at = at + 1
+			while true do
+				byte = string.byte(line, at)
+				if not byte or byte < 32 then
+					return nil
+				elseif byte == 34 then
+					break
+				elseif byte == 92 then
+					local kind = surrogate(line, at)
+					if kind == 1 and surrogate(line, at + 6) == 2 then
+						at = at + 12
+					elseif kind ~= 0 then
+						out[#out + 1] = string.sub(line, from, at - 1)
+						out[#out + 1] = "\\\\u0000"
+						at = at + 6
+						from = at
+					else
+						at = at + 2
+					end
+				else
+					at = at + 1
+				end
+			end
+			at = at + 1
+		else
+			local word = string.match(line, "^[%w%.%+%-]+", at)
+			if word then
+				if not json_word(word) then
+					return nil
+				end
+				at = at + #word
+			else
+				at = at + 1
+			end
+		end
+	end
+	if from > 1 then
+		out[#out + 1] = string.sub(line, from)
+		line = table.concat(out)
+	end
 	local ok, entry = pcall(cjson.decode, line)
-	return ok and type(entry) == "table" and entry.type == "title" and entry.v == 1
+	if ok then
+		return entry
+	end
+	return nil
+end
+local function title_slot(line)
+	local entry = decode_line(line)
+	return type(entry) == "table" and entry.type == "title" and entry.v == 1
 		and type(entry.title) == "string" and type(entry.updatedAt) == "string" and type(entry.pad) == "string"
 		and (entry.source == nil or entry.source == "auto" or entry.source == "user")
 end
@@ -164,8 +270,11 @@ local function header_line(head)
 	return string.sub(head, first + 1, second - 1)
 end
 local function header_id(line)
-	local ok, entry = pcall(cjson.decode, line)
-	if not ok or type(entry) ~= "table" or entry.type ~= "session" or type(entry.id) ~= "string" then
+	local entry = decode_line(line)
+	if type(entry) ~= "table" or entry.type ~= "session" or type(entry.id) ~= "string" then
+		return ""
+	end
+	if string.find(entry.id, "\\0", 1, true) then
 		return ""
 	end
 	local units = 0
@@ -195,7 +304,8 @@ end`;
 // content's header names ("" for none). A size other than the expected writes
 // nothing and returns {0, the size or -1}. Before the SET, its first write, the
 // script reads the hashes and checks its writes (see ID_ROWS), so one it could
-// not run fails it there, and it changes nothing.
+// not run fails it there, and it changes nothing; the new id row goes before
+// the SET and the old one after the metadata (see ID_ROWS).
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
 ${ID_ROWS}
 local expected = ARGV[6]
@@ -214,6 +324,7 @@ redis.call("HGET", KEYS[4], ARGV[2])
 may("SET", KEYS[1], "")
 may_hashes(ARGV[2], KEYS[2], KEYS[3], KEYS[4])
 local old = id_read(KEYS[5], KEYS[6], ARGV[2], ARGV[8])
+id_add(KEYS[5], KEYS[6], ARGV[2], old, ARGV[8])
 redis.call("SET", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 if ARGV[4] == "1" then
@@ -222,7 +333,7 @@ else
 	redis.call("HDEL", KEYS[3], ARGV[2])
 end
 redis.call("HSET", KEYS[4], ARGV[2], ARGV[7] .. " " .. ARGV[3])
-id_set(KEYS[5], KEYS[6], ARGV[2], old, ARGV[8])
+id_drop(KEYS[5], KEYS[6], ARGV[2], old, ARGV[8])
 return {1, string.len(ARGV[1])}`;
 
 // One part of a streamed full write: appended to the write's staging key,
@@ -241,9 +352,10 @@ return size`;
 // swapped; {0, actual} when the size check refuses, and {-1, staged} when the
 // staging key does not hold the body (it expired), both after deleting the
 // staging key, the only write before they return. After those checks, before
-// the SET or RENAME, its first write, the script reads the hashes and checks
-// its writes (see ID_ROWS), so one it could not run fails it there, and it
-// changes nothing (its caller then deletes the staging key).
+// the SET or RENAME, its first file write, the script reads the hashes and
+// checks its writes (see ID_ROWS), so one it could not run fails it there,
+// and it changes nothing (its caller then deletes the staging key); the new
+// id row goes before the SET or RENAME and the old one after the metadata.
 const WRITE_STAGED_SCRIPT = `-- OMP_WRITE_STAGED
 ${ID_ROWS}
 local expected = ARGV[5]
@@ -273,6 +385,7 @@ else
 end
 may_hashes(ARGV[1], KEYS[3], KEYS[4], KEYS[5])
 local old = id_read(KEYS[6], KEYS[7], ARGV[1], ARGV[8])
+id_add(KEYS[6], KEYS[7], ARGV[1], old, ARGV[8])
 if staged == 0 then
 	redis.call("SET", KEYS[2], "")
 else
@@ -286,7 +399,7 @@ else
 	redis.call("HDEL", KEYS[4], ARGV[1])
 end
 redis.call("HSET", KEYS[5], ARGV[1], ARGV[7] .. " " .. ARGV[2])
-id_set(KEYS[6], KEYS[7], ARGV[1], old, ARGV[8])
+id_drop(KEYS[6], KEYS[7], ARGV[1], old, ARGV[8])
 return {1, staged}`;
 
 // The token a session's generation holds: the one the generation hash holds,
@@ -321,7 +434,7 @@ end`;
 // header's end one each), so only bytes with fewer are parsed. Before the
 // first write the script reads every hash it writes and checks its writes
 // (see ID_ROWS), so one it could not run fails it there, and it changes
-// nothing.
+// nothing; the new id row goes before the APPEND and the old one after it.
 const APPEND_SCRIPT = `-- OMP_APPEND
 ${HELD_TOKEN}
 ${ID_ROWS}
@@ -348,6 +461,7 @@ may_hashes(ARGV[2], KEYS[2], KEYS[3], KEYS[4])
 local old = false
 if id then
 	old = id_read(KEYS[5], KEYS[6], ARGV[2], id)
+	id_add(KEYS[5], KEYS[6], ARGV[2], old, id)
 end
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	redis.call("HDEL", KEYS[4], ARGV[2])
@@ -356,7 +470,7 @@ local grown = redis.call("APPEND", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 redis.call("HSET", KEYS[3], ARGV[2], token .. " " .. ARGV[3])
 if id then
-	id_set(KEYS[5], KEYS[6], ARGV[2], old, id)
+	id_drop(KEYS[5], KEYS[6], ARGV[2], old, id)
 end
 return grown`;
 
@@ -611,9 +725,12 @@ return 1`;
 // destination leaves everything as it was (returns 0), and the destination's
 // new generation token. A destination title the source has none for is
 // deleted, and so is a destination's id row; the source's id row becomes the
-// destination's. Before the RENAME, its first write, the script reads the
-// hashes and checks its writes (see ID_ROWS), so one it could not run fails it
-// there, and a missing source fails the RENAME: either way it changes nothing.
+// destination's. Before the RENAME, its first file write, the script reads
+// the hashes and checks its writes (see ID_ROWS), so one it could not run
+// fails it there, and a missing source fails the RENAME: either way it
+// changes nothing. The destination's row of the source's id goes before the
+// RENAME; the source's row, and the destination's row of the file the move
+// replaces, after the metadata (see ID_ROWS).
 const MOVE_SCRIPT = `-- OMP_MOVE
 ${ID_ROWS}
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
@@ -628,11 +745,14 @@ local moved = ARGV[1] ~= ARGV[2]
 local moving = false
 local replaced = false
 if moved then
+	-- A missing source fails the RENAME, here before the id row writes, with the error the RENAME gives.
+	if redis.call("EXISTS", KEYS[1]) == 0 then
+		redis.call("RENAME", KEYS[1], KEYS[2])
+	end
 	moving = id_read(KEYS[6], KEYS[7], ARGV[1], "")
-	replaced = id_read(KEYS[6], KEYS[7], ARGV[2], "")
+	replaced = id_read(KEYS[6], KEYS[7], ARGV[2], moving or "")
 	if moving then
-		may("SADD", KEYS[7] .. moving, ARGV[2])
-		may("HSET", KEYS[6], ARGV[2], moving)
+		id_add(KEYS[6], KEYS[7], ARGV[2], replaced, moving)
 	end
 end
 redis.call("RENAME", KEYS[1], KEYS[2])
@@ -647,13 +767,11 @@ end
 redis.call("HDEL", KEYS[5], ARGV[1])
 redis.call("HSET", KEYS[5], ARGV[2], ARGV[5] .. " " .. ARGV[3])
 if moved then
-	id_drop(KEYS[6], KEYS[7], ARGV[2], replaced)
 	if moving then
 		redis.call("SREM", KEYS[7] .. moving, ARGV[1])
-		redis.call("SADD", KEYS[7] .. moving, ARGV[2])
 		redis.call("HDEL", KEYS[6], ARGV[1])
-		redis.call("HSET", KEYS[6], ARGV[2], moving)
 	end
+	id_drop(KEYS[6], KEYS[7], ARGV[2], replaced, moving or "")
 end
 return 1`;
 
@@ -666,9 +784,10 @@ return 1`;
 // ("" for none), ARGV[3..] explicit paths. It deletes every key it found or
 // was given before any metadata. Before its first DEL the script reads the
 // hashes and each path's id row and checks every write it will run (see
-// ID_ROWS), so one it could not run fails it there, and it changes nothing: no
-// key goes while its id row would stay. Files beside the store (the artifacts
-// directory on disk) are the caller's, removed after the script.
+// ID_ROWS), so one it could not run fails it there, and it changes nothing.
+// The id rows go last, after the keys and their metadata: no key stays while
+// its id row is gone. Files beside the store (the artifacts directory on
+// disk) are the caller's, removed after the script.
 const REMOVE_SCRIPT = `-- OMP_REMOVE
 ${ID_ROWS}
 local prefix = ARGV[1]
@@ -706,7 +825,7 @@ for i, path in ipairs(paths) do
 	redis.call("HDEL", KEYS[1], path)
 	redis.call("HDEL", KEYS[2], path)
 	redis.call("HDEL", KEYS[3], path)
-	id_drop(KEYS[4], KEYS[5], path, olds[i])
+	id_drop(KEYS[4], KEYS[5], path, olds[i], "")
 end
 return #paths`;
 
@@ -755,7 +874,7 @@ for i = 2, #ARGV do
 		local line = header_line(redis.call("GETRANGE", key, 0, ${SESSION_HEADER_PREFIX_BYTES - 1}))
 		local id = line and header_id(line) or ""
 		if id ~= "" then
-			id_set(KEYS[1], KEYS[2], path, id_read(KEYS[1], KEYS[2], path, id), id)
+			id_add(KEYS[1], KEYS[2], path, id_read(KEYS[1], KEYS[2], path, id), id)
 			filled = filled + 1
 		end
 	end
@@ -858,28 +977,36 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * once may both fill; a file's row is set in one script with the read of its
 	 * header, so neither undoes the other's, nor a write's. A file an older
 	 * build writes after the mark gets no row until a write of this build sets
-	 * its bytes from offset 0: a row is a hint.
+	 * its bytes from offset 0: a row is a hint. A store whose Redis user may
+	 * not write (one with `+@read` alone, say) skips the fill when Redis
+	 * refuses it a write (NOPERM) and opens as it would without id rows: a
+	 * store that may write fills them at its open.
 	 */
 	async init(): Promise<void> {
 		const mark = `${this.#prefix}ids-filled`;
 		if ((await this.#client.get(mark)) !== null) return;
 		const filePrefix = this.#fileKey("");
 		const pattern = keysStartingWith(filePrefix);
-		let cursor = "0";
-		do {
-			const [next, keys] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
-			cursor = next;
-			if (keys.length === 0) continue;
-			await this.#client.send("EVAL", [
-				FILL_IDS_SCRIPT,
-				"2",
-				this.#idsKey(),
-				this.#idOrderKey(),
-				filePrefix,
-				...keys.map(key => key.slice(filePrefix.length)),
-			]);
-		} while (cursor !== "0");
-		await this.#client.set(mark, "1");
+		try {
+			let cursor = "0";
+			do {
+				const [next, keys] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
+				cursor = next;
+				if (keys.length === 0) continue;
+				await this.#client.send("EVAL", [
+					FILL_IDS_SCRIPT,
+					"2",
+					this.#idsKey(),
+					this.#idOrderKey(),
+					filePrefix,
+					...keys.map(key => key.slice(filePrefix.length)),
+				]);
+			} while (cursor !== "0");
+			await this.#client.set(mark, "1");
+		} catch (err) {
+			if (!REDIS_REFUSAL.test(toError(err).message)) throw err;
+			logger.debug("RedisSessionStorage skips the id row fill: this user may not write", { prefix: this.#prefix });
+		}
 	}
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
@@ -1251,9 +1378,14 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		if (Number(moved) !== 1) throw eexist(dst);
 	}
 
-	/** The stored files whose id row names `id`, in lower case: the members of its set, with their sizes and mtimes. */
-	findPathsById(id: string): Promise<SessionStorageIndexEntry[]> {
-		return this.#idPaths(["id", sessionIdKey(id)]);
+	/**
+	 * The stored files whose id row names `id`, in lower case: the members of
+	 * its set, with their sizes and mtimes; none for an id no row holds
+	 * ({@link sessionIdRowKey}).
+	 */
+	async findPathsById(id: string): Promise<SessionStorageIndexEntry[]> {
+		const key = sessionIdRowKey(id);
+		return key === undefined ? [] : this.#idPaths(["id", key]);
 	}
 
 	/**

@@ -714,8 +714,9 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 		await db.open({ wrap: client => recording(client as unknown as SqlSessionStorageClient, again) });
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
-			// The session, parts, blob, reference, id and lease tables, and the reference, id and lease tables' indexes.
-			first: { locks: 1, creates: 9 },
+			// The session, parts, blob, reference, id and lease tables, the reference and lease tables' indexes, and
+			// the id table's two (on session_id, and on path COLLATE "C").
+			first: { locks: 1, creates: 10 },
 			again: { locks: 0, creates: 0 },
 		});
 	});
