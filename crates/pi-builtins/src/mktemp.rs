@@ -522,16 +522,17 @@ fn display_join(dir: &Path, name: &OsStr) -> PathBuf {
 	forward_slash_display(&joined).unwrap_or(joined)
 }
 
-/// The shell's temporary-directory variable, if any is set.
-fn tmpdir_var(host: &Host) -> Option<&str> {
-	TMPDIR_ENV_VARS.iter().find_map(|name| host.var(name))
+/// The shell's temporary-directory variable, if any is set, as its bytes:
+/// `TMPDIR=$'\xff'` names the directory whose name is that byte.
+fn tmpdir_var(host: &Host) -> Option<&OsStr> {
+	TMPDIR_ENV_VARS.iter().find_map(|name| host.var_os(name))
 }
 
 /// Reads the shell's temporary-directory variable, falling back to the platform
 /// default. An explicitly empty variable uses `/tmp`, matching GNU mktemp.
 fn get_tmpdir_env_or_default(host: &Host) -> PathBuf {
 	match tmpdir_var(host) {
-		Some("") => PathBuf::from(FALLBACK_TMPDIR),
+		Some(value) if value.is_empty() => PathBuf::from(FALLBACK_TMPDIR),
 		Some(value) => PathBuf::from(value),
 		None => env::temp_dir(),
 	}

@@ -21,7 +21,7 @@ use std::{
 use crate::openfile::OpenFile;
 use clap::{
 	Arg, ArgAction, ArgMatches, Command,
-	builder::{NonEmptyStringValueParser, PossibleValue, ValueParser},
+	builder::{PossibleValue, ValueParser},
 };
 use pi_vfs::{BlockingFs, DirEntry, FileId, FileType, Metadata, ReadDir};
 #[cfg(unix)]
@@ -54,6 +54,7 @@ use pi_vfs::{BlockingFs, FileType, Metadata};
 use rustc_hash::FxHashMap;
 
 use super::PathData;
+use crate::host::os_bytes_lossy;
 
 /// ANSI CSI (Control Sequence Introducer)
 const ANSI_CSI: &str = "\x1b[";
@@ -87,6 +88,8 @@ pub(crate) struct StyleManager<'a> {
 	/// `true` if the initial reset is applied
 	pub(crate) initial_reset_is_done: bool,
 	pub(crate) colors:                &'a LsColors,
+	/// `LS_COLORS`' suffix styles, matched by bytes ([`SuffixStyles`]).
+	suffixes:                         &'a SuffixStyles,
 	/// raw indicator codes as specified in LS_COLORS (if available)
 	indicator_codes:                  FxHashMap<Indicator, String>,
 	/// whether ln=target is active
@@ -94,12 +97,13 @@ pub(crate) struct StyleManager<'a> {
 }
 
 impl<'a> StyleManager<'a> {
-	pub(crate) fn new(colors: &'a LsColors, ls_colors: Option<&str>) -> Self {
+	pub(crate) fn new(colors: &'a LsColors, suffixes: &'a SuffixStyles, ls_colors: Option<&str>) -> Self {
 		let (indicator_codes, ln_color_from_target) = parse_indicator_codes(ls_colors);
 		Self {
 			initial_reset_is_done: false,
 			current_style: None,
 			colors,
+			suffixes,
 			indicator_codes,
 			ln_color_from_target,
 		}
@@ -293,6 +297,7 @@ impl<'a> StyleManager<'a> {
 	) -> OsString {
 		let style = style_for(
 			self.colors,
+			self.suffixes,
 			path.display_name(),
 			path.file_type().copied(),
 			|| path.metadata(),
@@ -319,6 +324,7 @@ impl<'a> StyleManager<'a> {
 			.map_or_else(|| path.as_os_str(), |component| component.as_os_str());
 		style_for(
 			self.colors,
+			self.suffixes,
 			file_name,
 			metadata.map(|md| md.file_type()),
 			|| metadata,
@@ -660,9 +666,11 @@ fn has_security_cap_acl(path: &PathData) -> bool {
 
 /// `LsColors::style_for` over provider metadata: lscolors only classifies
 /// `std::fs::Metadata`, which virtual files do not have. Mirrors its
-/// indicator selection, suffix lookup for regular files, and fallbacks.
+/// indicator selection, suffix lookup for regular files ([`SuffixStyles`]),
+/// and fallbacks.
 pub(crate) fn style_for<'c, 'm>(
 	colors: &'c LsColors,
+	suffixes: &'c SuffixStyles,
 	file_name: &OsStr,
 	file_type: Option<FileType>,
 	metadata: impl FnOnce() -> Option<&'m Metadata>,
@@ -684,11 +692,10 @@ pub(crate) fn style_for<'c, 'm>(
 		Some(file_type) => special_indicator(file_type),
 	};
 
-	if indicator == Indicator::RegularFile {
-		// Like lscolors, a regular file whose name is not UTF-8 gets no style.
-		if let Some(style) = colors.style_for_str(file_name.to_str()?) {
-			return Some(style);
-		}
+	if indicator == Indicator::RegularFile
+		&& let Some(style) = suffixes.style_for(colors, file_name)
+	{
+		return Some(style);
 	}
 	colors.style_for_indicator(indicator)
 }
@@ -796,11 +803,7 @@ pub(crate) enum LsColorsParseError {
 }
 
 /// Validates the shell's `LS_COLORS` value before color output is enabled.
-pub(crate) fn validate_ls_colors(ls_colors: &str) -> Result<(), LsColorsParseError> {
-	if ls_colors.is_empty() {
-		return Ok(());
-	}
-	let bytes = ls_colors.as_bytes();
+pub(crate) fn validate_ls_colors(bytes: &[u8]) -> Result<(), LsColorsParseError> {
 	let mut idx = 0;
 
 	while idx < bytes.len() {
@@ -1005,6 +1008,52 @@ fn canonicalize_indicator_value(value: &str) -> Cow<'_, str> {
 	}
 }
 
+/// The `*SUFFIX=STYLE` entries of `LS_COLORS`, each suffix by its bytes. GNU
+/// ls matches the bytes of a suffix against the bytes of a name: `*.tar`
+/// colours `x\377.tar`, `*.\377` colours `x.\377` and not `x.\357\277\275`,
+/// and `*.\357\277\275` the second and not the first (coreutils 9.7,
+/// measured). For a name that is UTF-8, where `LS_COLORS` is UTF-8 or unset,
+/// lscolors matches the name, as before.
+pub(crate) struct SuffixStyles {
+	/// Whether `LS_COLORS` is UTF-8 or unset.
+	text:     bool,
+	/// Each suffix and its style, in the order given; the last that matches
+	/// a name wins.
+	suffixes: Vec<(Vec<u8>, Style)>,
+}
+
+impl SuffixStyles {
+	/// The suffix styles of `ls_colors`, the bytes of `LS_COLORS`.
+	pub(crate) fn new(ls_colors: Option<&[u8]>) -> Self {
+		let mut suffixes = Vec::new();
+		for entry in ls_colors.unwrap_or_default().split(|&byte| byte == b':') {
+			let Some(equals) = entry.iter().position(|&byte| byte == b'=') else {
+				continue;
+			};
+			let (key, value) = (&entry[..equals], String::from_utf8_lossy(&entry[equals + 1..]));
+			if let Some(suffix) = key.strip_prefix(b"*")
+				&& !value.is_empty()
+				&& !value.chars().all(|c| c == '0')
+				&& let Some(style) = Style::from_ansi_sequence(&canonicalize_indicator_value(&value))
+			{
+				suffixes.push((suffix.to_vec(), style));
+			}
+		}
+		Self { text: ls_colors.is_none_or(|bytes| std::str::from_utf8(bytes).is_ok()), suffixes }
+	}
+
+	/// The style of the last suffix that matches `name`.
+	fn style_for<'c>(&'c self, colors: &'c LsColors, name: &OsStr) -> Option<&'c Style> {
+		if self.text
+			&& let Some(name) = name.to_str()
+		{
+			return colors.style_for_str(name);
+		}
+		let name = os_bytes_lossy(name);
+		self.suffixes.iter().rev().find_map(|(suffix, style)| name.ends_with(suffix).then_some(style))
+	}
+}
+
 fn indicator_value_is_disabled(indicator: Indicator, value: &str) -> bool {
 	if value.is_empty() {
 		!matches!(indicator, Indicator::OrphanedSymbolicLink | Indicator::MissingFile)
@@ -1017,14 +1066,16 @@ fn indicator_value_is_disabled(indicator: Indicator, value: &str) -> bool {
 mod tests {
 	use super::*;
 
-	fn style_manager(
-		colors: &LsColors,
+	fn style_manager<'a>(
+		colors: &'a LsColors,
+		suffixes: &'a SuffixStyles,
 		indicator_codes: FxHashMap<Indicator, String>,
-	) -> StyleManager<'_> {
+	) -> StyleManager<'a> {
 		StyleManager {
 			current_style: None,
 			initial_reset_is_done: false,
 			colors,
+			suffixes,
 			indicator_codes,
 			ln_color_from_target: false,
 		}
@@ -1033,14 +1084,16 @@ mod tests {
 	#[test]
 	fn has_indicator_style_ignores_fallback_styles() {
 		let colors = LsColors::from_string("ex=00:fi=32");
-		let manager = style_manager(&colors, FxHashMap::default());
+		let suffixes = SuffixStyles::new(None);
+		let manager = style_manager(&colors, &suffixes, FxHashMap::default());
 		assert!(!manager.has_indicator_style(Indicator::ExecutableFile));
 	}
 
 	#[test]
 	fn has_indicator_style_detects_explicit_styles() {
 		let colors = LsColors::from_string("ex=01;32");
-		let manager = style_manager(&colors, FxHashMap::default());
+		let suffixes = SuffixStyles::new(None);
+		let manager = style_manager(&colors, &suffixes, FxHashMap::default());
 		assert!(manager.has_indicator_style(Indicator::ExecutableFile));
 	}
 
@@ -1049,7 +1102,8 @@ mod tests {
 		let colors = LsColors::empty();
 		let mut indicator_codes = FxHashMap::default();
 		indicator_codes.insert(Indicator::Directory, "01;34".to_string());
-		let manager = style_manager(&colors, indicator_codes);
+		let suffixes = SuffixStyles::new(None);
+		let manager = style_manager(&colors, &suffixes, indicator_codes);
 		assert!(manager.has_indicator_style(Indicator::Directory));
 	}
 }
@@ -1081,11 +1135,11 @@ use uucore::{
 
 use super::{
 	Host, LsError, LsRuntime,
-	colors::{LsColorsParseError, validate_ls_colors},
+	colors::{LsColorsParseError, SuffixStyles, validate_ls_colors},
 	display::{Format, IndicatorStyle, LocaleQuoting, LongFormat},
 	options::QUOTING_STYLE,
 };
-use crate::time_zone::shell_time_zone;
+use crate::{host::os_bytes_lossy, time_zone::shell_time_zone};
 
 pub mod options {
 	pub mod format {
@@ -1215,7 +1269,8 @@ pub struct Config {
 	pub(crate) recursive: bool,
 	pub(crate) reverse: bool,
 	pub(crate) dereference: Dereference,
-	pub(crate) ignore_patterns: Vec<Pattern>,
+	/// `-B`, `--ignore` and `--hide`, matched against names by their bytes.
+	pub(crate) ignore_patterns: crate::host::BytePatterns<Pattern>,
 	pub(crate) size_format: SizeFormat,
 	pub(crate) directory: bool,
 	pub(crate) time: MetadataTimeField,
@@ -1223,6 +1278,8 @@ pub struct Config {
 	pub(crate) inode: bool,
 	pub(crate) color: Option<LsColors>,
 	pub(crate) ls_colors: Option<String>,
+	/// `LS_COLORS`' suffix styles by bytes, for a name that is not UTF-8.
+	pub(crate) suffix_styles: SuffixStyles,
 	pub(crate) long: LongFormat,
 	/// `-O`: the BSD file-flags column, right of the group.
 	pub(crate) file_flags: bool,
@@ -1238,6 +1295,9 @@ pub struct Config {
 	pub(crate) time_format_recent: String, // Time format for recent dates
 	pub(crate) time_format_older: Option<String>, /* Time format for older dates (optional, if not
 	                                        * present, time_format_recent is used) */
+	/// The block the two time formats are read with: their stand-ins are
+	/// written back as the bytes of the style.
+	pub(crate) time_stand_ins: crate::host::StandIns,
 	pub(crate) time_zone: TimeZone,
 	pub(crate) context: bool,
 	pub(crate) group_directories_first: bool,
@@ -1880,48 +1940,53 @@ impl Config {
 		let indicator_style = extract_indicator_style(options, stdout_is_terminal);
 		// Only parse the value to "--time-style" if it will become relevant.
 		let dired = options.get_flag(options::DIRED);
+		let time_stand_ins = crate::host::StandIns::avoiding(time_style_bytes(options, host).as_deref());
 		let (time_format_recent, time_format_older) = if format == Format::Long || dired {
-			parse_time_style(options, host)?
+			parse_time_style(options, host, time_stand_ins)?
 		} else {
 			Default::default()
 		};
 
-		let mut ignore_patterns: Vec<Pattern> = Vec::new();
+		let mut ignore_patterns = crate::host::BytePatterns::new(ignore_glob);
 
 		if options.get_flag(options::IGNORE_BACKUPS) {
-			ignore_patterns.push(Pattern::new("*~").unwrap());
-			ignore_patterns.push(Pattern::new(".*~").unwrap());
+			ignore_patterns.push(b"*~");
+			ignore_patterns.push(b".*~");
 		}
 
+		// Each glob and each name matched by their bytes; a glob that does not
+		// parse is reported and left out.
 		for pattern in options
-			.get_many::<String>(options::IGNORE)
+			.get_many::<OsString>(options::IGNORE)
 			.into_iter()
 			.flatten()
 		{
-			if let Ok(p) = parse_glob::from_str(pattern) {
-				ignore_patterns.push(p);
+			let bytes = crate::host::os_bytes_lossy(pattern);
+			if parse_glob::from_str(&ignore_patterns.stand_ins().text(&bytes)).is_ok() {
+				ignore_patterns.push(&bytes);
 			} else {
 				let _ = writeln!(
 					runtime.stderr.borrow_mut(),
 					"ls: warning: Invalid pattern for ignore: {}",
-					pattern.quote()
+					String::from_utf8_lossy(&bytes).quote()
 				);
 			}
 		}
 
 		if files == Files::Normal {
 			for pattern in options
-				.get_many::<String>(options::HIDE)
+				.get_many::<OsString>(options::HIDE)
 				.into_iter()
 				.flatten()
 			{
-				if let Ok(p) = parse_glob::from_str(pattern) {
-					ignore_patterns.push(p);
+				let bytes = crate::host::os_bytes_lossy(pattern);
+				if parse_glob::from_str(&ignore_patterns.stand_ins().text(&bytes)).is_ok() {
+					ignore_patterns.push(&bytes);
 				} else {
 					let _ = writeln!(
 						runtime.stderr.borrow_mut(),
 						"ls: warning: Invalid pattern for hide: {}",
-						pattern.quote()
+						String::from_utf8_lossy(&bytes).quote()
 					);
 				}
 			}
@@ -1998,8 +2063,9 @@ impl Config {
 			locale_quoting = None;
 		}
 
-		if needs_color && let Some(ls_colors) = host.var("LS_COLORS")
-			&& let Err(err) = validate_ls_colors(ls_colors)
+		let ls_colors = host.var_os("LS_COLORS").map(os_bytes_lossy);
+		if needs_color && let Some(bytes) = ls_colors.as_deref()
+			&& let Err(err) = validate_ls_colors(bytes)
 		{
 			if let LsColorsParseError::UnrecognizedPrefix(prefix) = &err {
 				let _ = writeln!(
@@ -2069,6 +2135,7 @@ impl Config {
 			time,
 			color,
 			ls_colors: host.var("LS_COLORS").map(str::to_owned),
+			suffix_styles: SuffixStyles::new(ls_colors.as_deref()),
 			#[cfg(unix)]
 			inode: options.get_flag(options::INODE),
 			long,
@@ -2082,6 +2149,7 @@ impl Config {
 			indicator_style,
 			time_format_recent,
 			time_format_older,
+			time_stand_ins,
 			time_zone: shell_time_zone(host),
 			context,
 			group_directories_first: options.get_flag(options::GROUP_DIRECTORIES_FIRST),
@@ -2094,9 +2162,25 @@ impl Config {
 	}
 }
 
+/// An `--ignore` or `--hide` glob, checked when it was given; `-B`'s parse too.
+fn ignore_glob(pattern: &str) -> Pattern {
+	parse_glob::from_str(pattern)
+		.unwrap_or_else(|_| Pattern::new(&Pattern::escape(pattern)).expect("escaped pattern is valid"))
+}
+
+/// The bytes of `--time-style`, else of `TIME_STYLE`.
+fn time_style_bytes<'a>(options: &'a clap::ArgMatches, host: &'a Host) -> Option<Cow<'a, [u8]>> {
+	options
+		.get_one::<OsString>(options::TIME_STYLE)
+		.map(OsString::as_os_str)
+		.or_else(|| host.var_os("TIME_STYLE"))
+		.map(crate::host::os_bytes_lossy)
+}
+
 fn parse_time_style(
 	options: &clap::ArgMatches,
 	host: &Host,
+	stand_ins: crate::host::StandIns,
 ) -> Result<(String, Option<String>), LsError> {
 	// TODO: Using correct locale string is not implemented.
 	const LOCALE_FORMAT: (&str, Option<&str>) = ("%b %e %H:%M", Some("%b %e  %Y"));
@@ -2107,10 +2191,10 @@ fn parse_time_style(
 		Ok((recent.to_string(), older.map(String::from)))
 	}
 
-	if let Some(field) = options
-		.get_one::<String>(options::TIME_STYLE)
-		.map(Cow::from)
-		.or_else(|| host.var("TIME_STYLE").map(Cow::from))
+	// The style's bytes: each that is not UTF-8 stands as a character of its own
+	// (`stand_ins`), which the listing writes back as that byte.
+	if let Some(field) =
+		time_style_bytes(options, host).map(|style| Cow::<str>::Owned(stand_ins.text(&style).into_owned()))
 	{
 		//If both FULL_TIME and TIME_STYLE are present
 		//The one added last is dominant
@@ -2140,7 +2224,7 @@ fn parse_time_style(
 				// ISO older format needs extra padding.
 				"iso" => Ok(("%m-%d %H:%M".to_string(), Some(format::ISO.to_string() + " "))),
 				"locale" => ok(LOCALE_FORMAT),
-				_ => match field.chars().next().unwrap() {
+				_ => match field.chars().next().unwrap_or_default() {
 					'+' => {
 						// recent/older formats are (optionally) separated by a newline
 						let mut it = field[1..].split('\n');
@@ -2842,15 +2926,10 @@ pub fn should_display(entry: &DirEntry, config: &Config) -> bool {
 	// https://github.com/rust-lang/glob/issues/78
 	// https://github.com/BurntSushi/ripgrep/issues/1250
 
-	let file_name = match file_name.to_str() {
-		Some(s) => Cow::Borrowed(s),
-		None => file_name.to_string_lossy(),
-	};
-
+	let bytes = crate::host::os_bytes_lossy(&file_name);
 	!config
 		.ignore_patterns
-		.iter()
-		.any(|p| p.matches_with(&file_name, options))
+		.with_name(&bytes, |patterns, name| patterns.iter().any(|p| p.matches_with(name, options)))
 }
 
 fn display_dir_entry_size(
@@ -3081,32 +3160,34 @@ fn display_grid<W: Write>(
 			writeln!(out)?;
 		}
 	} else {
-		let names: Vec<String> = {
-			let mut buf = Vec::new();
-			names
-				.map(|n| {
-					// In case some names are quoted, GNU adds a space before each
-					// entry that does not start with a quote to make it prettier
-					// on multiline.
-					//
-					// Example:
-					// ```
-					// $ ls
-					// 'a\nb'   bar
-					//  foo     baz
-					// ^       ^
-					// These spaces is added
-					// ```
-					// FIXME: the Grid crate only supports &str, so can't display raw bytes
-					buf.clear();
-					if quoted && !os_str_starts_with(&n, b"'") && !os_str_starts_with(&n, b"\"") {
-						buf.push(b' ');
-					}
-					buf.extend(n.as_encoded_bytes());
-					String::from_utf8_lossy(&buf).into_owned()
-				})
-				.collect()
-		};
+		let cells: Vec<Vec<u8>> = names
+			.map(|n| {
+				// In case some names are quoted, GNU adds a space before each
+				// entry that does not start with a quote to make it prettier
+				// on multiline.
+				//
+				// Example:
+				// ```
+				// $ ls
+				// 'a\nb'   bar
+				//  foo     baz
+				// ^       ^
+				// These spaces is added
+				// ```
+				let mut cell = Vec::with_capacity(n.len() + 1);
+				if quoted && !os_str_starts_with(&n, b"'") && !os_str_starts_with(&n, b"\"") {
+					cell.push(b' ');
+				}
+				cell.extend(n.as_encoded_bytes());
+				cell
+			})
+			.collect();
+		// The grid crate lays out text: each byte of a name that is not UTF-8
+		// stands in it as a private-use character the names hold none of, one
+		// column wide, and is written back as that byte, so each cell keeps the
+		// name's bytes (`ls -C` lists `x\377`, as GNU's does).
+		let stand_ins = crate::host::StandIns::avoiding(cells.iter().map(Vec::as_slice));
+		let names: Vec<String> = cells.iter().map(|cell| stand_ins.text(cell).into_owned()).collect();
 
 		// Since tab_size=0 means no \t, use Spaces separator for optimization.
 		let filling = match tab_size {
@@ -3115,7 +3196,7 @@ fn display_grid<W: Write>(
 		};
 
 		let grid = Grid::new(names, GridOptions { filling, direction, width: width as usize });
-		write!(out, "{grid}")?;
+		out.write_all(&stand_ins.restore(grid.to_string().as_bytes()))?;
 	}
 	Ok(())
 }
@@ -3231,6 +3312,14 @@ fn display_date(
 	};
 	let zoned = Zoned::new(timestamp, config.time_zone.clone());
 	let broken_down = BrokenDownTime::from(&zoned);
+	if config.time_stand_ins.held_by(fmt) {
+		let mut rendered = Vec::new();
+		broken_down
+			.format_with_config(&TimeFormatConfig::new().lenient(true), fmt, &mut StdIoWrite(&mut rendered))
+			.map_err(|err| std::io::Error::other(err.to_string()))?;
+		out.extend(config.time_stand_ins.restore(&rendered));
+		return Ok(());
+	}
 	let mut writer = StdIoWrite(out);
 	broken_down
 		.format_with_config(&TimeFormatConfig::new().lenient(true), fmt, &mut writer)
@@ -4493,6 +4582,7 @@ pub fn uu_app() -> Command {
 			Arg::new(options::HIDE)
 				.long(options::HIDE)
 				.action(ArgAction::Append)
+				.value_parser(clap::value_parser!(OsString))
 				.value_name("PATTERN")
 				.help("do not list implied entries matching shell PATTERN (overridden by -a or -A)"),
 		)
@@ -4501,6 +4591,7 @@ pub fn uu_app() -> Command {
 				.short('I')
 				.long(options::IGNORE)
 				.action(ArgAction::Append)
+				.value_parser(clap::value_parser!(OsString))
 				.value_name("PATTERN")
 				.help("do not list implied entries matching shell PATTERN"),
 		)
@@ -4879,7 +4970,7 @@ pub fn uu_app() -> Command {
 				.long(options::TIME_STYLE)
 				.help("time/date format with -l; see TIME_STYLE below")
 				.value_name("TIME_STYLE")
-				.value_parser(NonEmptyStringValueParser::new())
+				.value_parser(clap::value_parser!(OsString))
 				.overrides_with_all([options::TIME_STYLE]),
 		)
 		.arg(
@@ -5179,7 +5270,7 @@ pub fn list(locs: Vec<&Path>, config: &Config, out: StreamWriter) -> std::io::Re
 		style_manager: config
 			.color
 			.as_ref()
-			.map(|colors| StyleManager::new(colors, config.ls_colors.as_deref())),
+			.map(|colors| StyleManager::new(colors, &config.suffix_styles, config.ls_colors.as_deref())),
 		#[cfg(unix)]
 		uid_cache: FxHashMap::default(),
 		#[cfg(unix)]

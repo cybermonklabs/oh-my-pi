@@ -353,6 +353,53 @@ mod tests {
 		}
 	}
 
+	/// Failure mode: `find`, `xargs -a` and `truncate -r` read the name of
+	/// their file as its lossy copy, so they did not find the directory or
+	/// open the file that `mkdir` or `tee` had made for `$'\xff'`, where GNU's
+	/// do.
+	#[cfg(all(target_os = "linux", feature = "util.find", feature = "util.xargs", feature = "util.truncate"))]
+	#[tokio::test]
+	async fn find_xargs_and_truncate_name_their_files_by_their_bytes() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let dir = tempfile::tempdir().expect("temp dir");
+		std::fs::create_dir(dir.path().join(OsStr::from_bytes(b"e\xff"))).expect("make dir");
+		std::fs::write(dir.path().join(OsStr::from_bytes(b"t\xff")), "q\n").expect("write file");
+		let ran = run_bytes(&[b"find", b"e\xff", b"-type", b"d", b"-printf", b"d\\n"], dir.path()).await;
+		assert_eq!(ran, (0, "d\n".to_owned(), String::new()), "find");
+		let argv = [OsStr::new("xargs"), OsStr::new("-a"), OsStr::from_bytes(b"t\xff"), OsStr::new("echo")];
+		let (code, out, err) = crate::host::run_extra_bytes(&argv, b"", dir.path(), &[]).await;
+		assert_eq!((code, out.as_slice(), err.as_slice()), (0, &b"q\n"[..], &b""[..]), "xargs");
+		let ran = run_bytes(&[b"truncate", b"-r", b"t\xff", b"x"], dir.path()).await;
+		assert_eq!(ran, (0, String::new(), String::new()), "truncate");
+		assert_eq!(std::fs::metadata(dir.path().join("x")).expect("file x").len(), 2);
+	}
+
+	/// Failure mode: sed read its script as a lossy copy, so `w $'\xff'`
+	/// wrote the file named U+FFFD, not the one `cat $'\xff'` opens; GNU's
+	/// names the file by the byte. `s///w` and `r` take their file names the
+	/// same way, from the script operand or from `-e` (this sed has no `W` or
+	/// `R`).
+	#[cfg(all(target_os = "linux", feature = "util.sed"))]
+	#[tokio::test]
+	async fn sed_names_the_files_of_its_script_by_their_bytes() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		let dir = tempfile::tempdir().expect("temp dir");
+		let named = dir.path().join(OsStr::from_bytes(b"\xff"));
+		std::fs::write(dir.path().join("f"), "a\nb\n").expect("write input");
+		for (script, written) in [(&b"w \xff"[..], "a\nb\n"), (b"s/a/c/w \xff", "c\n")] {
+			let _ = std::fs::remove_file(&named);
+			let ran = run_bytes(&[b"sed", b"-n", script, b"f"], dir.path()).await;
+			assert_eq!(ran, (0, String::new(), String::new()), "{script:?}");
+			let file = std::fs::read_to_string(&named);
+			assert_eq!(file.expect("file \\377").as_str(), written, "{script:?}");
+		}
+		std::fs::write(&named, "x\n").expect("write file");
+		let ran = run_bytes(&[b"sed", b"-e", b"r \xff", b"f"], dir.path()).await;
+		assert_eq!(ran, (0, "a\nx\nb\nx\n".to_owned(), String::new()));
+	}
+
 	#[cfg(feature = "util.cat")]
 	#[tokio::test]
 	async fn cancelling_a_blocked_read_returns_130() {

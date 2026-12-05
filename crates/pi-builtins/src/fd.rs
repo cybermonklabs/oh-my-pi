@@ -21,7 +21,7 @@ use pi_walker::{
 use pi_vfs::Metadata;
 use regex::{Regex, RegexBuilder};
 
-use crate::host::{AsyncUtility, Host, forward_slash_display};
+use crate::host::{AsyncUtility, Host, forward_slash_display, os_bytes_lossy};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -568,6 +568,8 @@ struct SearchState {
 impl AsyncUtility for FdCli {
 	const NAME: &'static str = "fd";
 	const USAGE_ERROR: u8 = 2;
+	/// fd 10.2.0 refuses a pattern or option value that is not UTF-8.
+	const TEXT_TAKES_LOSSY_COPY: bool = false;
 
 	async fn run(mut self, host: &mut Host) -> i32 {
 		let quiet = self.quiet;
@@ -780,13 +782,11 @@ async fn visit_entry<W: Write + Send>(
 	if config.quiet {
 		return Ok(Action::Continue);
 	}
-	let display = display_path(config, path);
-	let text = if let Some(format) = config.format.as_deref() {
-		format_path(format, path, &display)
+	if let Some(format) = config.format.as_deref() {
+		out.write_all(format_path(format, path, &display_path(config, path)).as_bytes())?;
 	} else {
-		display
-	};
-	out.write_all(text.as_bytes())?;
+		out.write_all(&display_bytes(config, path))?;
+	}
 	out.write_all(if config.print0 { b"\0" } else { b"\n" })?;
 	Ok(Action::Continue)
 }
@@ -1282,19 +1282,32 @@ fn match_target(path: &Path, base_dir: &Path, full_path: bool) -> String {
 }
 
 fn display_path(config: &SearchConfig, path: &Path) -> String {
+	String::from_utf8_lossy(&display_bytes(config, path)).into_owned()
+}
+
+/// The path a match is printed as, with `/` separators, each replaced by
+/// `--path-separator`, as bytes: like fd, a name that is not UTF-8 prints as
+/// its bytes.
+fn display_bytes(config: &SearchConfig, path: &Path) -> Vec<u8> {
 	let path = if config.absolute_path || root_was_absolute(path, &config.absolute_roots) {
-		path.to_path_buf()
-	} else {
 		path
-			.strip_prefix(&config.base_dir)
-			.unwrap_or(path)
-			.to_path_buf()
+	} else {
+		path.strip_prefix(&config.base_dir).unwrap_or(path)
 	};
-	let mut text = normalize_display_path(&path);
-	if config.separator != "/" {
-		text = text.replace('/', &config.separator);
+	let shown = forward_slash_display(path);
+	let bytes = os_bytes_lossy(shown.as_deref().unwrap_or(path).as_os_str());
+	if config.separator == "/" {
+		return bytes.into_owned();
 	}
-	text
+	let mut out = Vec::with_capacity(bytes.len());
+	for &byte in bytes.iter() {
+		if byte == b'/' {
+			out.extend_from_slice(config.separator.as_bytes());
+		} else {
+			out.push(byte);
+		}
+	}
+	out
 }
 
 fn root_was_absolute(path: &Path, roots: &[PathBuf]) -> bool {

@@ -52,7 +52,7 @@
 //! refusal is the shell's diagnostic and status 126.
 
 use std::{
-	ffi::OsStr,
+	ffi::{OsStr, OsString},
 	future::Future,
 	io,
 	path::{Path, PathBuf},
@@ -180,7 +180,11 @@ impl Extra {
 			let too_long = call.too_long_to_caller.then(|| Arc::new(AtomicI32::new(0)));
 			invocation.too_long_to_caller.clone_from(&too_long);
 			let lookup = Lookup {
-				path:   invocation.env.get("PATH").cloned(),
+				path:   invocation
+					.env_bytes
+					.get("PATH")
+					.cloned()
+					.or_else(|| invocation.env.get("PATH").map(OsString::from)),
 				cwd:    invocation.cwd.clone(),
 				config: turn.config.clone(),
 			};
@@ -324,12 +328,13 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 				source.extend_from_slice(b"export ");
 				source.extend_from_slice(name.as_bytes());
 				source.push(b'=');
-				quote(&mut source, value.as_bytes());
+				quote(&mut source, &os_bytes(value));
 				source.extend_from_slice(b"; ");
 			},
 			EnvChange::Remove(name) => foreign_env.push((Some(BString::from(name.as_bytes())), None)),
-			EnvChange::Set(name, value) => foreign_env
-				.push((Some(BString::from(name.as_bytes())), Some(BString::from(value.as_bytes())))),
+			EnvChange::Set(name, value) => {
+				foreign_env.push((Some(BString::from(name.as_bytes())), Some(os_bytes(value))));
+			},
 		}
 	}
 	let mut args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
@@ -473,8 +478,8 @@ fn cancelled() -> io::Error {
 
 /// What a command name runs, as of the utility's start.
 pub(super) struct Lookup {
-	/// The utility's `PATH`.
-	path:   Option<String>,
+	/// The utility's `PATH`, as its bytes.
+	path:   Option<OsString>,
 	/// The utility's working directory.
 	cwd:    PathBuf,
 	config: ToolConfig,
@@ -488,7 +493,7 @@ impl Lookup {
 			path:   call
 				.env
 				.get(b"PATH")
-				.map(|path| path.to_str_lossy().into_owned()),
+				.map(|path| path.to_os_str_lossy().into_owned()),
 			cwd:    call.cwd.to_path_lossy().into_owned(),
 			config: config.clone(),
 		}
@@ -524,12 +529,12 @@ impl Lookup {
 			.fold(self.path.as_deref(), |path, change| match change {
 				EnvChange::Clear => None,
 				EnvChange::Remove(var) if var == "PATH" => None,
-				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_str()),
+				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_os_str()),
 				_ => path,
 			})
-			.unwrap_or(DEFAULT_PATH);
+			.unwrap_or_else(|| OsStr::new(DEFAULT_PATH));
 		let mut denied = false;
-		for dir in std::env::split_paths(OsStr::new(path)) {
+		for dir in std::env::split_paths(path) {
 			let candidate = cwd.join(dir).join(name);
 			match executable(&candidate) {
 				Some(true) => return Ok(candidate),
@@ -711,7 +716,7 @@ mod tests {
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 		}
 		let lookup = Lookup {
-			path:   Some(root.display().to_string()),
+			path:   Some(root.display().to_string().into()),
 			cwd:    root.to_path_buf(),
 			config: ToolConfig::default(),
 		};

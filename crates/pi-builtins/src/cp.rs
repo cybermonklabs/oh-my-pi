@@ -38,7 +38,7 @@ use uucore::{
 };
 
 use crate::{
-	file_backup::{backup_display, backup_path, determine_backup_mode, determine_backup_suffix},
+	file_backup::{backup_display, backup_path, determine_backup_mode, determine_backup_suffix, suffix_arg},
 	host::{Host, Utility, format_usage, matches_parser, strip_errno},
 	progress::stderr_draw_target,
 };
@@ -221,7 +221,7 @@ struct Options {
 	/// `-R`, `-r`, `--recursive`
 	recursive:              bool,
 	/// `-S`, `--suffix`
-	backup_suffix:          String,
+	backup_suffix:          OsString,
 	/// `-t`, `--target-directory`
 	target_dir:             Option<PathBuf>,
 	/// `--update[=UPDATE]`
@@ -551,7 +551,7 @@ fn uu_app() -> Command {
 		)
 		.arg(backup_control::arguments::backup())
 		.arg(backup_control::arguments::backup_no_args())
-		.arg(backup_control::arguments::suffix())
+		.arg(suffix_arg())
 		.arg(update_control::arguments::update())
 		.arg(update_control::arguments::update_no_args())
 		.arg(
@@ -1189,7 +1189,7 @@ impl MoveCopier {
 				reflink_mode: ReflinkMode::Auto,
 				attributes: Attributes::MOVE,
 				recursive: true,
-				backup_suffix: String::new(),
+				backup_suffix: OsString::new(),
 				target_dir: None,
 				update: UpdateMode::All,
 				debug: false,

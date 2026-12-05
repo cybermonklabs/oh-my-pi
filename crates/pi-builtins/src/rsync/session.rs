@@ -351,12 +351,13 @@ struct HostIo {
 	child: ChildEnv,
 	umask: u32,
 	tz: jiff::tz::TimeZone,
-	env: Arc<HashMap<String, String>>,
+	/// The shell's environment, each value by its bytes.
+	env: Arc<HashMap<String, OsString>>,
 	argv0: OsString,
 }
 
 impl HostIo {
-	fn new(host: &mut Host, env: Arc<HashMap<String, String>>, argv0: OsString) -> Self {
+	fn new(host: &mut Host, env: Arc<HashMap<String, OsString>>, argv0: OsString) -> Self {
 		let out: Box<dyn Write + Send> = Box::new(host.stdout_writer());
 		let err: Box<dyn Write + Send> = match &host.stderr {
 			StreamWriter::Shared(shared) => Box::new(StreamWriter::Shared(Arc::clone(shared))),
@@ -390,7 +391,13 @@ impl HostIo {
 		}
 	}
 
+	/// A value's text (its lossy copy).
 	fn getenv(&self, key: &str) -> Option<String> {
+		self.env.get(key).map(|value| value.to_string_lossy().into_owned())
+	}
+
+	/// A value's bytes, for a variable that names a file or holds patterns.
+	fn getenv_os(&self, key: &str) -> Option<OsString> {
 		self.env.get(key).cloned()
 	}
 
@@ -508,12 +515,12 @@ fn report(logger: &Logger, err: &RsyncError) {
 
 /// Entry point used by the Utility impl. `argv[0]` is the program name.
 pub(crate) fn run(host: &mut Host, argv: Vec<OsString>) -> i32 {
-	let env: Arc<HashMap<String, String>> =
-		Arc::new(host.env().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+	let env: Arc<HashMap<String, OsString>> =
+		Arc::new(host.env_os().map(|(k, v)| (k.to_owned(), v.to_os_string())).collect());
 	let argv0 = argv.first().cloned().unwrap_or_else(|| OsString::from("rsync"));
 	let io = HostIo::new(host, env, argv0);
 	let args = argv.get(1..).unwrap_or(&[]);
-	let getenv = |k: &str| io.getenv(k);
+	let getenv = |k: &str| io.getenv_os(k);
 	let server_like = args.iter().any(|a| a == "--server");
 	let code = match options::parse(args, &getenv) {
 		Ok(Parsed::Help) => {
@@ -931,8 +938,8 @@ fn filter_config(io: &HostIo, opts: &Options, am_sender: bool, am_server: bool, 
 		am_server,
 		local_server,
 		protocol: u32::try_from(opts.protocol_version).unwrap_or(0),
-		home: io.getenv("HOME").map(String::into_bytes),
-		cvsignore_env: io.getenv("CVSIGNORE").map(String::into_bytes),
+		home: io.getenv_os("HOME").map(|home| os_bytes_lossy(&home).into_owned()),
+		cvsignore_env: io.getenv_os("CVSIGNORE").map(|patterns| os_bytes_lossy(&patterns).into_owned()),
 		role,
 		logger: Some(logger.clone()),
 		read_file: Some(read_file),
@@ -1353,7 +1360,7 @@ fn client_start(
 					batch_writer = Some((data, script));
 				}
 				let (client, server) = transport::local_pair(Arc::clone(&kill));
-				let getenv = |k: &str| io.getenv(k);
+				let getenv = |k: &str| io.getenv_os(k);
 				let mut sopts = options::local_server_options(&opts, &getenv)?;
 				sopts.args = vec![OsString::from(".")];
 				sopts.args.push(ops.dest.clone().unwrap_or_else(|| OsString::from(".")));
@@ -1942,7 +1949,7 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 				return err.code;
 			}
 		};
-		let getenv = |k: &str| io.getenv(k);
+		let getenv = |k: &str| io.getenv_os(k);
 		match options::parse_secluded(opts, argv.get(1..).unwrap_or(&[]), &getenv) {
 			Ok(Parsed::Run(o)) => opts = *o,
 			Ok(_) => return 0,

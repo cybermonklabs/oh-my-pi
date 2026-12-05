@@ -22,7 +22,7 @@ use uucore::{
 };
 
 use crate::{
-	file_backup::{backup_display, backup_path},
+	file_backup::{backup_display, backup_path, determine_backup_suffix, suffix_arg},
 	host::{Host, Utility, format_usage, matches_parser, strip_errno},
 };
 
@@ -167,7 +167,7 @@ fn ln_main(matches: &ArgMatches, host: &mut Host) -> LnResult<()> {
 
 	let backup_mode = backup_control::determine_backup_mode(matches)
 		.map_err(|error| LnError::Message(error.to_string()))?;
-	let backup_suffix = backup_control::determine_backup_suffix(matches);
+	let backup_suffix = determine_backup_suffix(matches, host);
 
 	// When we have "-L" or "-L -P", false otherwise
 	let logical = matches.get_flag(options::LOGICAL);
@@ -175,7 +175,7 @@ fn ln_main(matches: &ArgMatches, host: &mut Host) -> LnResult<()> {
 	let settings = Settings {
 		overwrite: overwrite_mode,
 		backup: backup_mode,
-		suffix: OsString::from(backup_suffix),
+		suffix: backup_suffix,
 		symbolic,
 		logical,
 		relative: matches.get_flag(options::RELATIVE),
@@ -276,7 +276,7 @@ fn uu_app() -> Command {
 				.overrides_with(options::SYMBOLIC)
 				.action(ArgAction::SetTrue),
 		)
-		.arg(backup_control::arguments::suffix())
+		.arg(suffix_arg())
 		.arg(
 			Arg::new(options::TARGET_DIRECTORY)
 				.short('t')

@@ -610,14 +610,16 @@ pub mod matchers {
 
 		use std::{
 			error::Error,
-			ffi::OsString,
+			ffi::{OsStr, OsString},
 			io::{self, Write},
 			path::{Path, PathBuf},
 			sync::{Mutex, PoisonError},
 		};
 
 		use super::{Matcher, MatcherIO, WalkEntry};
-		use crate::host::{CommandStatus, Host, ShellCommand, command_line_too_long, line_bytes};
+		use crate::host::{
+			CommandStatus, Host, ShellCommand, command_line_too_long, line_bytes, os_bytes_lossy, os_string,
+		};
 
 		/// A start point's operand split as GNU find splits it for `-execdir`,
 		/// as written: the directory before its last name (`.` where there is
@@ -680,18 +682,19 @@ pub mod matchers {
 		/// Whether the command `name` that `-exec` ran succeeded. One that did
 		/// not run, or that a signal killed, is reported as GNU findutils
 		/// reports it, with the quotes of the locale find runs in (`'NAME'` in
-		/// the C locale): `find: ‘nosuch’: No such file or directory`, `find:
-		/// ‘./cmd’ terminated by signal 9`.
-		fn succeeded(host: &mut Host, name: &str, outcome: io::Result<CommandStatus>) -> bool {
+		/// the C locale), from the name's bytes: `find: ‘nosuch’: No such file
+		/// or directory`, `find: ‘./cmd’ terminated by signal 9`.
+		fn succeeded(host: &mut Host, name: &OsStr, outcome: io::Result<CommandStatus>) -> bool {
+			let utf8 = crate::locale::ctype_is_utf8_here(host) == Some(true);
 			match outcome {
 				Ok(CommandStatus::Signaled(signal)) => {
-					let name = crate::locale::gnu_quote(crate::locale::ctype_is_utf8_here(host) == Some(true), name);
+					let name = crate::locale::gnu_quote_bytes(utf8, &os_bytes_lossy(name));
 					let _ = writeln!(host.stderr, "find: {name} terminated by signal {signal}");
 					false
 				},
 				Ok(status) => status.success(),
 				Err(error) => {
-					let name = crate::locale::gnu_quote(crate::locale::ctype_is_utf8_here(host) == Some(true), name);
+					let name = crate::locale::gnu_quote_bytes(utf8, &os_bytes_lossy(name));
 					let _ = writeln!(host.stderr, "find: {name}: {}", crate::host::run_strerror(&error));
 					false
 				},
@@ -704,31 +707,40 @@ pub mod matchers {
 		}
 
 		pub struct SingleExecMatcher {
-			executable:         String,
+			executable:         OsString,
 			args:               Vec<Arg>,
 			exec_in_parent_dir: bool,
 		}
 
 		impl SingleExecMatcher {
+			/// `executable` and `args` are the words as given, so `-exec cat
+			/// $'\xff' ';'` reads the file whose name is that byte.
 			pub fn new(
-				executable: &str,
-				args: &[&str],
+				executable: &OsStr,
+				args: &[&OsStr],
 				exec_in_parent_dir: bool,
 			) -> Result<Self, Box<dyn Error>> {
 				let transformed_args = args
 					.iter()
 					.map(|&a| {
-						let parts = a.split("{}").collect::<Vec<_>>();
-						if parts.len() == 1 {
+						let bytes = os_bytes_lossy(a);
+						let mut parts = Vec::new();
+						let mut rest = &bytes[..];
+						while let Some(at) = memchr::memmem::find(rest, b"{}") {
+							parts.push(os_string(&rest[..at]));
+							rest = &rest[at + 2..];
+						}
+						if parts.is_empty() {
 							// No {} present
-							Arg::LiteralArg(OsString::from(a))
+							Arg::LiteralArg(a.to_os_string())
 						} else {
-							Arg::FileArg(parts.iter().map(OsString::from).collect())
+							parts.push(os_string(rest));
+							Arg::FileArg(parts)
 						}
 					})
 					.collect();
 
-				Ok(Self { executable: executable.to_string(), args: transformed_args, exec_in_parent_dir })
+				Ok(Self { executable: executable.to_os_string(), args: transformed_args, exec_in_parent_dir })
 			}
 		}
 
@@ -742,7 +754,7 @@ pub mod matchers {
 				};
 
 				let mut argv = Vec::with_capacity(self.args.len() + 1);
-				argv.push(OsString::from(&self.executable));
+				argv.push(self.executable.clone());
 				for arg in &self.args {
 					argv.push(match arg {
 						Arg::LiteralArg(a) => a.clone(),
@@ -777,7 +789,7 @@ pub mod matchers {
 		}
 
 		pub struct MultiExecMatcher {
-			executable:         String,
+			executable:         OsString,
 			args:               Vec<OsString>,
 			exec_in_parent_dir: bool,
 			/// Command to build while matching.
@@ -785,15 +797,17 @@ pub mod matchers {
 		}
 
 		impl MultiExecMatcher {
+			/// `executable` and `args` are the words as given, as for
+			/// [`SingleExecMatcher::new`].
 			pub fn new(
-				executable: &str,
-				args: &[&str],
+				executable: &OsStr,
+				args: &[&OsStr],
 				exec_in_parent_dir: bool,
 			) -> Result<Self, Box<dyn Error>> {
-				let transformed_args = args.iter().map(OsString::from).collect();
+				let transformed_args = args.iter().map(|&arg| arg.to_os_string()).collect();
 
 				Ok(Self {
-					executable: executable.to_string(),
+					executable: executable.to_os_string(),
 					args: transformed_args,
 					exec_in_parent_dir,
 					command: Mutex::new(None),
@@ -1243,6 +1257,15 @@ pub mod matchers {
 			a.iter().zip(b).all(|(x, y)| x == y)
 		}
 
+		/// The glob `bytes`, matched against names by their bytes.
+		pub fn byte_glob(bytes: &[u8], caseless: bool) -> crate::host::BytePatterns<Pattern> {
+			let compile: fn(&str) -> Pattern =
+				if caseless { |text| Pattern::new(text, true) } else { |text| Pattern::new(text, false) };
+			let mut glob = crate::host::BytePatterns::new(compile);
+			glob.push(bytes);
+			glob
+		}
+
 		impl Pattern {
 			/// Parse an fnmatch()-style glob.
 			pub fn new(pattern: &str, caseless: bool) -> Self {
@@ -1423,13 +1446,13 @@ pub mod matchers {
 		/// This matcher makes a comparison of the link target against a shell wildcard
 		/// pattern. See `glob::Pattern` for details on the exact syntax.
 		pub struct LinkNameMatcher {
-			pattern: Pattern,
+			pattern: crate::host::BytePatterns<Pattern>,
 		}
 
 		impl LinkNameMatcher {
-			pub fn new(pattern_string: &str, caseless: bool) -> Self {
-				let pattern = Pattern::new(pattern_string, caseless);
-				Self { pattern }
+			/// The glob `pattern`, matched against a link's target by their bytes.
+			pub fn new(pattern: &[u8], caseless: bool) -> Self {
+				Self { pattern: super::glob::byte_glob(pattern, caseless) }
 			}
 		}
 
@@ -1437,7 +1460,8 @@ pub mod matchers {
 		impl Matcher for LinkNameMatcher {
 			async fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
 				if let Some(target) = read_link_target(file_info, matcher_io).await {
-					self.pattern.matches(&target.to_string_lossy())
+					let target = crate::host::os_bytes_lossy(target.as_os_str());
+					self.pattern.with_name(&target, |patterns, target| patterns.iter().any(|pattern| pattern.matches(target)))
 				} else {
 					false
 				}
@@ -1980,6 +2004,33 @@ pub mod matchers {
 			output_file: Option<File>,
 		}
 
+		/// `name` as `-ls` writes it, as GNU find does: a printable ASCII
+		/// character as itself, a backslash and a double quote after a
+		/// backslash, a space as `\ `, a tab, newline, carriage return, form
+		/// feed and backspace by their letters, and every other byte, each
+		/// outside ASCII included, as a backslash and three octal digits.
+		fn ls_name(name: &[u8]) -> Vec<u8> {
+			let mut out = Vec::with_capacity(name.len());
+			for &byte in name {
+				let letter = match byte {
+					b' ' => Some(b' '),
+					b'\\' | b'"' => Some(byte),
+					b'\t' => Some(b't'),
+					b'\n' => Some(b'n'),
+					b'\r' => Some(b'r'),
+					0x0c => Some(b'f'),
+					0x08 => Some(b'b'),
+					_ => None,
+				};
+				match letter {
+					Some(letter) => out.extend([b'\\', letter]),
+					None if byte.is_ascii_graphic() => out.push(byte),
+					None => out.extend([b'\\', b'0' + (byte >> 6), b'0' + ((byte >> 3) & 7), b'0' + (byte & 7)]),
+				}
+			}
+			out
+		}
+
 		impl Ls {
 			pub fn new(output_file: Option<File>) -> Self {
 				Self { output_file }
@@ -2023,10 +2074,8 @@ pub mod matchers {
 						now_utc.format("%b %e %H:%M").to_string()
 					},
 				);
-				let path = file_info.display_path().to_string_lossy();
-
-				let line = format!(
-					" {:<4} {:>6} {:<10} {:>3} {:<8} {:<8} {:>8} {} {}\n",
+				let mut line = format!(
+					" {:<4} {:>6} {:<10} {:>3} {:<8} {:<8} {:>8} {} ",
 					known(metadata.ino()),
 					number_of_blocks,
 					permission_text(metadata),
@@ -2035,9 +2084,11 @@ pub mod matchers {
 					metadata.gid().map_or_else(|| "?".to_string(), group_name),
 					size,
 					last_modified,
-					path,
-				);
-				match write_output(matcher_io.deps, self.output_file.as_ref(), line.as_bytes(), false).await {
+				)
+				.into_bytes();
+				line.extend(ls_name(&crate::host::os_bytes_lossy(file_info.display_path().as_os_str())));
+				line.push(b'\n');
+				match write_output(matcher_io.deps, self.output_file.as_ref(), &line, false).await {
 					Ok(()) => {},
 					Err(e) => {
 						if print_error_message {
@@ -2078,13 +2129,13 @@ pub mod matchers {
 		/// This matcher makes a comparison of the name against a shell wildcard
 		/// pattern. See `glob::Pattern` for details on the exact syntax.
 		pub struct NameMatcher {
-			pattern: Pattern,
+			pattern: crate::host::BytePatterns<Pattern>,
 		}
 
 		impl NameMatcher {
-			pub fn new(pattern_string: &str, caseless: bool) -> Self {
-				let pattern = Pattern::new(pattern_string, caseless);
-				Self { pattern }
+			/// The glob `pattern`, matched against a name by their bytes.
+			pub fn new(pattern: &[u8], caseless: bool) -> Self {
+				Self { pattern: super::glob::byte_glob(pattern, caseless) }
 			}
 		}
 
@@ -2102,18 +2153,19 @@ pub mod matchers {
 		impl NameMatcher {
 			fn check(&self, file_info: &WalkEntry) -> bool {
 				let file_name = file_info.file_name();
-				let name =
-					file_name.to_str().map_or_else(|| file_name.to_string_lossy(), std::borrow::Cow::Borrowed);
+				// The name's bytes, matched as the glob's.
+				let bytes = crate::host::os_bytes_lossy(&file_name);
+				let matches = |name: &[u8]| self.pattern.with_name(name, |patterns, name| patterns.iter().any(|pattern| pattern.matches(name)));
 
 				#[cfg(unix)]
-				if name.len() > 1 && name.chars().all(|x| x == '/') {
-					self.pattern.matches("/")
+				if bytes.len() > 1 && bytes.iter().all(|&byte| byte == b'/') {
+					matches(b"/")
 				} else {
-					self.pattern.matches(&name)
+					matches(&bytes)
 				}
 
 				#[cfg(windows)]
-				self.pattern.matches(&name)
+				matches(&bytes)
 			}
 		}
 	}
@@ -2129,13 +2181,13 @@ pub mod matchers {
 		/// This matcher makes a comparison of the path against a shell wildcard
 		/// pattern. See `glob::Pattern` for details on the exact syntax.
 		pub struct PathMatcher {
-			pattern: Pattern,
+			pattern: crate::host::BytePatterns<Pattern>,
 		}
 
 		impl PathMatcher {
-			pub fn new(pattern_string: &str, caseless: bool) -> Self {
-				let pattern = Pattern::new(pattern_string, caseless);
-				Self { pattern }
+			/// The glob `pattern`, matched against a path by their bytes.
+			pub fn new(pattern: &[u8], caseless: bool) -> Self {
+				Self { pattern: super::glob::byte_glob(pattern, caseless) }
 			}
 		}
 
@@ -2152,8 +2204,8 @@ pub mod matchers {
 
 		impl PathMatcher {
 			fn check(&self, file_info: &WalkEntry) -> bool {
-				let path = file_info.display_path().to_string_lossy();
-				self.pattern.matches(&path)
+				let bytes = crate::host::os_bytes_lossy(file_info.display_path().as_os_str());
+				self.pattern.with_name(&bytes, |patterns, path| patterns.iter().any(|pattern| pattern.matches(path)))
 			}
 		}
 	}
@@ -2308,22 +2360,24 @@ pub mod matchers {
 		use pi_vfs::File;
 
 		use super::{Matcher, MatcherIO, WalkEntry, write_output};
+		use crate::host::os_bytes_lossy;
 
 		pub enum PrintDelimiter {
 			Newline,
 			Null,
 		}
 
-		impl std::fmt::Display for PrintDelimiter {
-			fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		impl PrintDelimiter {
+			fn byte(&self) -> u8 {
 				match self {
-					Self::Newline => writeln!(f),
-					Self::Null => write!(f, "\0"),
+					Self::Newline => b'\n',
+					Self::Null => b'\0',
 				}
 			}
 		}
 
-		/// This matcher just prints the name of the file to stdout.
+		/// This matcher prints the name of the file, its bytes as the walk found
+		/// them, to stdout.
 		pub struct Printer {
 			delimiter:   PrintDelimiter,
 			output_file: Option<File>,
@@ -2335,17 +2389,9 @@ pub mod matchers {
 			}
 
 			async fn print(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO<'_>) {
-				let path = file_info.display_path();
-				let text = match path.to_str() {
-					Some(path) => {
-						let mut text = String::with_capacity(path.len() + 1);
-						text.push_str(path);
-						let _ = std::fmt::Write::write_fmt(&mut text, format_args!("{}", self.delimiter));
-						text
-					},
-					None => format!("{}{}", path.display(), self.delimiter),
-				};
-				match write_output(matcher_io.deps, self.output_file.as_ref(), text.as_bytes(), false).await
+				let mut text = os_bytes_lossy(file_info.display_path().as_os_str()).into_owned();
+				text.push(self.delimiter.byte());
+				match write_output(matcher_io.deps, self.output_file.as_ref(), &text, false).await
 				{
 					Ok(()) => {},
 					Err(e) => {
@@ -2385,6 +2431,7 @@ pub mod matchers {
 		use std::{
 			borrow::Cow,
 			error::Error,
+			ffi::OsStr,
 			io::{self, Write},
 			path::Path,
 			time::SystemTime,
@@ -2394,6 +2441,7 @@ pub mod matchers {
 		use pi_vfs::{File, Metadata};
 
 		use super::{FileType, Matcher, MatcherIO, WalkEntry, WalkError, fs, write_output};
+		use crate::host::os_bytes_lossy;
 
 		/// A directive failure that can cross `.await` points.
 		type DynError = Box<dyn Error + Send + Sync>;
@@ -2749,11 +2797,28 @@ pub mod matchers {
 			}
 		}
 
+		/// `text` as the bytes a directive prints.
+		fn text<'a>(text: impl Into<Cow<'a, str>>) -> Cow<'a, [u8]> {
+			match text.into() {
+				Cow::Borrowed(text) => Cow::Borrowed(text.as_bytes()),
+				Cow::Owned(text) => Cow::Owned(text.into_bytes()),
+			}
+		}
+
+		/// The bytes of `name` as the walk found them: `%p` of the file `x\377`
+		/// prints that byte.
+		fn name<'a>(name: impl Into<Cow<'a, OsStr>>) -> Cow<'a, [u8]> {
+			match name.into() {
+				Cow::Borrowed(name) => os_bytes_lossy(name),
+				Cow::Owned(name) => Cow::Owned(os_bytes_lossy(&name).into_owned()),
+			}
+		}
+
 		async fn format_directive<'entry>(
 			file_info: &'entry WalkEntry,
 			directive: &FormatDirective,
 			fs_cache: &fs::Cache,
-		) -> Result<Cow<'entry, str>, DynError> {
+		) -> Result<Cow<'entry, [u8]>, DynError> {
 			if !matches!(
 				directive,
 				FormatDirective::Basename
@@ -2774,10 +2839,10 @@ pub mod matchers {
 			// practice, thus the set of rules is undoubtedly very different (if this is
 			// still done at all).
 
-			let res: Cow<'entry, str> = match directive {
-				FormatDirective::AccessTime(tf) => tf.apply(meta()?.accessed()?)?,
+			let res: Cow<'entry, [u8]> = match directive {
+				FormatDirective::AccessTime(tf) => text(tf.apply(meta()?.accessed()?)?),
 
-				FormatDirective::Basename => file_info.file_name().to_string_lossy().into_owned().into(),
+				FormatDirective::Basename => name(file_info.file_name()),
 
 				FormatDirective::Blocks { large_blocks } => {
 					let blocks = block_count(file_info, meta()?).await?;
@@ -2786,25 +2851,22 @@ pub mod matchers {
 					// but in reality it just returns the number of blocks, *regardless
 					// of their size on the filesystem*. That behavior is copied here,
 					// even though it's arguably not 100% correct.
-					if *large_blocks {
+					let blocks = if *large_blocks {
 						// Ceiling divide in half.
 						blocks.div_ceil(2)
 					} else {
 						blocks
-					}
-					.to_string()
-					.into()
+					};
+					text(blocks.to_string())
 				},
 
-				FormatDirective::ChangeTime(tf) => tf.apply(meta()?.changed()?)?,
+				FormatDirective::ChangeTime(tf) => text(tf.apply(meta()?.changed()?)?),
 
-				FormatDirective::Depth => file_info.depth().to_string().into(),
+				FormatDirective::Depth => text(file_info.depth().to_string()),
 
-				FormatDirective::Device => meta()?
-					.dev()
-					.ok_or_else(|| pi_vfs::unsupported("device id"))?
-					.to_string()
-					.into(),
+				FormatDirective::Device => {
+					text(meta()?.dev().ok_or_else(|| pi_vfs::unsupported("device id"))?.to_string())
+				},
 
 				// GNU find's behavior for this is a bit...odd:
 				// - Both the root directory and the paths immediately underneath return an empty string
@@ -2813,145 +2875,137 @@ pub mod matchers {
 				// - ".." returns "." (???)
 				// These are all (thankfully) documented on the find(1) man page.
 				FormatDirective::Dirname => match pi_vfs::parent_path(file_info.display_path()) {
-					None => "".into(),
-					Some(p) if p == "/" => "".into(),
-					Some(p) if p.is_empty() => ".".into(),
-					Some(parent) => parent.to_string_lossy(),
+					None => text(""),
+					Some(p) if p == "/" => text(""),
+					Some(p) if p.is_empty() => text("."),
+					Some(parent) => name(parent.as_os_str()),
 				},
 
 				FormatDirective::Filesystem => {
-					fs::file_system_type(file_info.fs(), file_info.path(), meta()?, fs_cache)
-						.await?
-						.into()
+					text(fs::file_system_type(file_info.fs(), file_info.path(), meta()?, fs_cache).await?)
 				},
 
 				FormatDirective::Group { as_name } => {
 					let gid = meta()?.gid().ok_or_else(|| pi_vfs::unsupported("group id"))?;
 					#[cfg(unix)]
 					if *as_name {
-						return Ok(uucore::entries::gid2grp(gid)
-							.unwrap_or_else(|_| gid.to_string())
-							.into());
+						return Ok(text(uucore::entries::gid2grp(gid).unwrap_or_else(|_| gid.to_string())));
 					}
 					#[cfg(not(unix))]
 					let _ = as_name;
-					gid.to_string().into()
+					text(gid.to_string())
 				},
 
-				FormatDirective::HardlinkCount => match meta()?.nlink() {
-					Some(nlink) => nlink,
-					None => {
-						file_info
-							.fs()
-							.link_count(file_info.path(), file_info.follow())
-							.await?
-					},
-				}
-				.to_string()
-				.into(),
+				FormatDirective::HardlinkCount => {
+					let count = match meta()?.nlink() {
+						Some(nlink) => nlink,
+						None => {
+							file_info
+								.fs()
+								.link_count(file_info.path(), file_info.follow())
+								.await?
+						},
+					};
+					text(count.to_string())
+				},
 
-				FormatDirective::Inode => match meta()?.ino() {
-					Some(ino) => ino,
-					None => {
-						file_info
-							.fs()
-							.file_id(file_info.path(), file_info.follow())
-							.await?
-							.ino()
-					},
-				}
-				.to_string()
-				.into(),
+				FormatDirective::Inode => {
+					let ino = match meta()?.ino() {
+						Some(ino) => ino,
+						None => {
+							file_info
+								.fs()
+								.file_id(file_info.path(), file_info.follow())
+								.await?
+								.ino()
+						},
+					};
+					text(ino.to_string())
+				},
 
-				FormatDirective::ModificationTime(tf) => tf.apply(meta()?.modified()?)?,
+				FormatDirective::ModificationTime(tf) => text(tf.apply(meta()?.modified()?)?),
 
-				FormatDirective::Path { strip_starting_point } => file_info
-					.display_path()
-					.strip_prefix(if *strip_starting_point {
-						get_starting_point(file_info)
-					} else {
-						Path::new("")
-					})
-					// safe to unwrap: the prefix is derived *from* the path to begin
-					// with, so it cannot be invalid.
-					.unwrap()
-					.to_string_lossy(),
+				FormatDirective::Path { strip_starting_point } => name(
+					file_info
+						.display_path()
+						.strip_prefix(if *strip_starting_point {
+							get_starting_point(file_info)
+						} else {
+							Path::new("")
+						})
+						// safe to unwrap: the prefix is derived *from* the path to begin
+						// with, so it cannot be invalid.
+						.unwrap()
+						.as_os_str(),
+				),
 
 				FormatDirective::Permissions(PermissionsFormat::Symbolic) => {
-					crate::fsmeta::display_permissions(meta()?, true).into()
+					text(crate::fsmeta::display_permissions(meta()?, true))
 				},
 				FormatDirective::Permissions(PermissionsFormat::Octal) => {
-					format!("{:>03o}", meta()?.mode() & 0o777).into()
+					text(format!("{:>03o}", meta()?.mode() & 0o777))
 				},
 
-				FormatDirective::Size => meta()?.len().to_string().into(),
+				FormatDirective::Size => text(meta()?.len().to_string()),
 
 				FormatDirective::Sparseness => {
 					let meta = meta()?;
 
 					if meta.len() > 0 {
-						format!(
+						text(format!(
 							"{:.1}",
 							// GNU find hardcodes a block size of 512 bytes, regardless
 							// of the true filesystem block size.
 							(block_count(file_info, meta).await? * STANDARD_BLOCK_SIZE) as f64
 								/ (meta.len() as f64)
-						)
-						.into()
+						))
 					} else {
-						"1.0".into()
+						text("1.0")
 					}
 				},
 
-				FormatDirective::StartingPoint => get_starting_point(file_info).to_string_lossy(),
+				FormatDirective::StartingPoint => name(get_starting_point(file_info).as_os_str()),
 
 				FormatDirective::SymlinkTarget => {
 					if file_info.path_is_symlink().await {
-						file_info
-							.fs()
-							.read_link(file_info.path())
-							.await?
-							.to_string_lossy()
-							.into_owned()
-							.into()
+						name(file_info.fs().read_link(file_info.path()).await?.into_os_string())
 					} else {
-						"".into()
+						text("")
 					}
 				},
 
-				FormatDirective::Type { follow_links } => if file_info.path_is_symlink().await {
-					if *follow_links {
-						match file_info
-							.fs()
-							.metadata(file_info.path())
-							.await
-							.map_err(WalkError::from)
-						{
-							Ok(meta) => format_non_link_file_type(meta.file_type().into()),
-							Err(e) if e.is_not_found() => 'N',
-							Err(e) if e.is_loop() => 'L',
-							Err(_) => '?',
+				FormatDirective::Type { follow_links } => {
+					let kind = if file_info.path_is_symlink().await {
+						if *follow_links {
+							match file_info
+								.fs()
+								.metadata(file_info.path())
+								.await
+								.map_err(WalkError::from)
+							{
+								Ok(meta) => format_non_link_file_type(meta.file_type().into()),
+								Err(e) if e.is_not_found() => 'N',
+								Err(e) if e.is_loop() => 'L',
+								Err(_) => '?',
+							}
+						} else {
+							'l'
 						}
 					} else {
-						'l'
-					}
-				} else {
-					format_non_link_file_type(file_info.file_type().await)
-				}
-				.to_string()
-				.into(),
+						format_non_link_file_type(file_info.file_type().await)
+					};
+					text(kind.to_string())
+				},
 
 				FormatDirective::User { as_name } => {
 					let uid = meta()?.uid().ok_or_else(|| pi_vfs::unsupported("user id"))?;
 					#[cfg(unix)]
 					if *as_name {
-						return Ok(uucore::entries::uid2usr(uid)
-							.unwrap_or_else(|_| uid.to_string())
-							.into());
+						return Ok(text(uucore::entries::uid2usr(uid).unwrap_or_else(|_| uid.to_string())));
 					}
 					#[cfg(not(unix))]
 					let _ = as_name;
-					uid.to_string().into()
+					text(uid.to_string())
 				},
 			};
 
@@ -2962,6 +3016,10 @@ pub mod matchers {
 		/// find's printf syntax.
 		pub struct Printf {
 			format:      FormatString,
+			/// When the format held bytes that are not UTF-8: the block whose
+			/// characters stand for them in its literals, each written as its
+			/// byte, as GNU's find writes it.
+			stand_ins:   Option<crate::host::StandIns>,
 			output_file: Option<File>,
 			fs_cache:    fs::Cache,
 		}
@@ -2981,8 +3039,15 @@ pub mod matchers {
 		}
 
 		impl Printf {
-			pub fn new(format: &str, output_file: Option<File>) -> Result<Self, Box<dyn Error>> {
-				Ok(Self { format: FormatString::parse(format)?, output_file, fs_cache: fs::Cache::default() })
+			pub fn new(format: &OsStr, output_file: Option<File>) -> Result<Self, Box<dyn Error>> {
+				let bytes = crate::host::os_bytes_lossy(format);
+				let stand_ins = crate::host::StandIns::avoiding([bytes.as_ref()]);
+				Ok(Self {
+					format: FormatString::parse(&stand_ins.text(&bytes))?,
+					stand_ins: std::str::from_utf8(&bytes).is_err().then_some(stand_ins),
+					output_file,
+					fs_cache: fs::Cache::default(),
+				})
 			}
 
 			/// Prints the format for `file_info`; a directive that cannot be
@@ -2998,7 +3063,17 @@ pub mod matchers {
 				let mut buffer: Vec<u8> = Vec::new();
 				for component in &self.format.components {
 					match component {
-						FormatComponent::Literal(literal) => buffer.extend_from_slice(literal.as_bytes()),
+						FormatComponent::Literal(literal) => match self.stand_ins {
+							Some(stand_ins) => {
+								for c in literal.chars() {
+									match stand_ins.byte(c) {
+										Some(byte) => buffer.push(byte),
+										None => buffer.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+									}
+								}
+							},
+							None => buffer.extend_from_slice(literal.as_bytes()),
+						},
 						FormatComponent::Flush => {
 							write_output(deps, file, &buffer, true).await?;
 							buffer.clear();
@@ -3006,15 +3081,18 @@ pub mod matchers {
 						FormatComponent::Directive { directive, width, justify } => {
 							match format_directive(file_info, directive, &self.fs_cache).await {
 								Ok(content) => {
-									let text = if let Some(width) = width {
-										match justify {
-											Justify::Left => format!("{content:<width$}"),
-											Justify::Right => format!("{content:>width$}"),
-										}
-									} else {
-										content.into_owned()
-									};
-									buffer.extend_from_slice(text.as_bytes());
+									// Pads by the characters of the lossy copy, each sequence that
+									// is not UTF-8 counting as one (GNU's find pads by bytes).
+									let fill = width.map_or(0, |width| {
+										width.saturating_sub(String::from_utf8_lossy(&content).chars().count())
+									});
+									if *justify == Justify::Right {
+										buffer.resize(buffer.len() + fill, b' ');
+									}
+									buffer.extend_from_slice(&content);
+									if *justify == Justify::Left {
+										buffer.resize(buffer.len() + fill, b' ');
+									}
 								},
 								Err(e) => {
 									write_output(deps, file, &buffer, false).await?;
@@ -3496,6 +3574,7 @@ pub mod matchers {
 
 		use std::{
 			error::Error,
+			ffi::OsStr,
 			io::Write,
 			time::{Duration, SystemTime, UNIX_EPOCH},
 		};
@@ -3532,7 +3611,7 @@ pub mod matchers {
 
 		impl NewerMatcher {
 			pub async fn new(
-				path_to_file: &str,
+				path_to_file: &OsStr,
 				follow: Follow,
 				host: &Host,
 			) -> Result<Self, Box<dyn Error>> {
@@ -3622,7 +3701,7 @@ pub mod matchers {
 			pub async fn new(
 				x_option: &str,
 				y_option: &str,
-				path_to_file: &str,
+				path_to_file: &OsStr,
 				host: &Host,
 			) -> Result<Self, Box<dyn Error>> {
 				let metadata = host.vfs().metadata(host.resolve(path_to_file)).await?;
@@ -4055,6 +4134,7 @@ pub mod matchers {
 
 	use std::{
 		error::Error,
+		ffi::OsStr,
 		io::{self, Write},
 		path::Path,
 		str::FromStr,
@@ -4099,7 +4179,7 @@ pub mod matchers {
 		user::{NoUserMatcher, UserMatcher},
 	};
 	use super::{Config, Dependencies};
-	use crate::host::Host;
+	use crate::host::{Host, os_string};
 
 	/// Symlink following mode.
 	#[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4368,13 +4448,15 @@ pub mod matchers {
 	}
 
 	/// Builds a single `AndMatcher` containing the Matcher objects corresponding
-	/// to the passed in predicate arguments.
+	/// to the passed in predicate arguments: `args` the text each is parsed from,
+	/// `words` the bytes given for each, which name files and commands.
 	pub async fn build_top_level_matcher(
 		args: &[&str],
+		words: &[&OsStr],
 		config: &mut Config,
 		host: &mut Host,
 	) -> Result<Box<dyn Matcher>, Box<dyn Error>> {
-		let top_level_matcher = build_matcher_tree(args, config, host).await?;
+		let top_level_matcher = build_matcher_tree(args, words, config, host).await?;
 
 		// if the matcher doesn't have any side-effects, then we default to printing
 		if !top_level_matcher.has_side_effects() {
@@ -4549,12 +4631,12 @@ pub mod matchers {
 	/// A handle clone is kept in `config` so the file is explicitly closed (and
 	/// write-back failures reported) once the whole search finishes.
 	async fn get_or_create_file(
-		path: &str,
+		path: &OsStr,
 		config: &mut Config,
 		host: &Host,
 	) -> Result<File, Box<dyn Error>> {
 		let file = host.vfs().create(host.resolve(path)).await?;
-		config.output_files.push((path.to_string(), file.try_clone()?));
+		config.output_files.push((path.to_string_lossy().into_owned(), file.try_clone()?));
 		Ok(file)
 	}
 
@@ -4574,6 +4656,7 @@ pub mod matchers {
 	/// overflow the stack. A tree deeper than [`MAX_DEPTH`] is refused.
 	async fn build_matcher_tree(
 		args: &[&str],
+		words: &[&OsStr],
 		config: &mut Config,
 		host: &mut Host,
 	) -> Result<Box<dyn Matcher>, Box<dyn Error>> {
@@ -4604,7 +4687,7 @@ pub mod matchers {
 						return Err(From::from(format!("missing argument to {}", args[i])));
 					}
 					i += 1;
-					Some(Printf::new(args[i], None)?.into_box())
+					Some(Printf::new(words[i], None)?.into_box())
 				},
 				"-fprint" => {
 					if i >= args.len() - 1 {
@@ -4612,7 +4695,7 @@ pub mod matchers {
 					}
 					i += 1;
 
-					let file = get_or_create_file(args[i], config, host).await?;
+					let file = get_or_create_file(words[i], config, host).await?;
 					Some(Printer::new(PrintDelimiter::Newline, Some(file)).into_box())
 				},
 				"-fprintf" => {
@@ -4624,9 +4707,9 @@ pub mod matchers {
 					// Args + 1: output file path
 					// Args + 2: format string
 					i += 1;
-					let file = get_or_create_file(args[i], config, host).await?;
+					let file = get_or_create_file(words[i], config, host).await?;
 					i += 1;
-					Some(Printf::new(args[i], Some(file))?.into_box())
+					Some(Printf::new(words[i], Some(file))?.into_box())
 				},
 				"-fprint0" => {
 					if i >= args.len() - 1 {
@@ -4634,7 +4717,7 @@ pub mod matchers {
 					}
 					i += 1;
 
-					let file = get_or_create_file(args[i], config, host).await?;
+					let file = get_or_create_file(words[i], config, host).await?;
 					Some(Printer::new(PrintDelimiter::Null, Some(file)).into_box())
 				},
 				"-ls" => Some(Ls::new(None).into_box()),
@@ -4644,7 +4727,7 @@ pub mod matchers {
 					}
 					i += 1;
 
-					let file = get_or_create_file(args[i], config, host).await?;
+					let file = get_or_create_file(words[i], config, host).await?;
 					Some(Ls::new(Some(file)).into_box())
 				},
 				"-true" => Some(TrueMatcher.into_box()),
@@ -4654,21 +4737,26 @@ pub mod matchers {
 						return Err(From::from(format!("missing argument to {}", args[i])));
 					}
 					i += 1;
-					Some(LinkNameMatcher::new(args[i], args[i - 1].starts_with("-i")).into_box())
+					// The glob's bytes, matched against the target's.
+					let glob = crate::host::os_bytes_lossy(words[i]);
+					Some(LinkNameMatcher::new(&glob, args[i - 1].starts_with("-i")).into_box())
 				},
 				"-name" | "-iname" => {
 					if i >= args.len() - 1 {
 						return Err(From::from(format!("missing argument to {}", args[i])));
 					}
 					i += 1;
-					Some(NameMatcher::new(args[i], args[i - 1].starts_with("-i")).into_box())
+					// As -lname's: `-name $'x\xff'` matches `x\377`, not `x\376`.
+					let glob = crate::host::os_bytes_lossy(words[i]);
+					Some(NameMatcher::new(&glob, args[i - 1].starts_with("-i")).into_box())
 				},
 				"-path" | "-ipath" | "-wholename" | "-iwholename" => {
 					if i >= args.len() - 1 {
 						return Err(From::from(format!("missing argument to {}", args[i])));
 					}
 					i += 1;
-					Some(PathMatcher::new(args[i], args[i - 1].starts_with("-i")).into_box())
+					let glob = crate::host::os_bytes_lossy(words[i]);
+					Some(PathMatcher::new(&glob, args[i - 1].starts_with("-i")).into_box())
 				},
 				"-readable" => Some(AccessMatcher::Readable.into_box()),
 				"-regextype" => {
@@ -4724,7 +4812,7 @@ pub mod matchers {
 						return Err(From::from(format!("missing argument to {}", args[i])));
 					}
 					i += 1;
-					Some(NewerMatcher::new(args[i], config.follow, host).await?.into_box())
+					Some(NewerMatcher::new(words[i], config.follow, host).await?.into_box())
 				},
 				"-mtime" | "-atime" | "-ctime" => {
 					if i >= args.len() - 1 {
@@ -4784,8 +4872,9 @@ pub mod matchers {
 						return Err(From::from(format!("missing argument to {}", args[i])));
 					}
 					let expression = args[i];
-					let executable = args[i + 1];
-					let exec_args = &args[i + 2..arg_index];
+					let executable = words[i + 1];
+					let exec_args = &words[i + 2..arg_index];
+					let braces = args[i + 2..arg_index].iter().filter(|x| matches!(**x, "{}")).count();
 					i = arg_index;
 					match args[arg_index] {
 						";" => Some(
@@ -4793,7 +4882,7 @@ pub mod matchers {
 								.into_box(),
 						),
 						"+" => {
-							if exec_args.iter().filter(|x| matches!(**x, "{}")).count() == 1 {
+							if braces == 1 {
 								Some(
 									MultiExecMatcher::new(
 										executable,
@@ -4842,10 +4931,9 @@ pub mod matchers {
 						return Err(From::from(format!("missing argument to {}", args[i])));
 					}
 					i += 1;
-					let path = args[i];
-					let matcher = SameFileMatcher::new(path, config.follow, host)
+					let matcher = SameFileMatcher::new(words[i], config.follow, host)
 						.await
-						.map_err(|e| format!("{path}: {e}"))?;
+						.map_err(|e| format!("{}: {e}", args[i]))?;
 					Some(matcher.into_box())
 				},
 				"-user" => {
@@ -5037,7 +5125,7 @@ pub mod matchers {
 					if i >= args.len() - 1 {
 						return Err(From::from(format!("missing argument to {}", args[i])));
 					}
-					let _ = config.files0_argument.insert(args[i + 1].to_string());
+					let _ = config.files0_argument.insert(words[i + 1].to_os_string());
 					i += 1;
 					Some(TrueMatcher.into_box())
 				},
@@ -5069,7 +5157,7 @@ pub mod matchers {
 								i += 1;
 								Some(NewerTimeMatcher::new(newer_time_type, comparable_time).into_box())
 							} else {
-								let file_path = args[i + 1];
+								let file_path = words[i + 1];
 								i += 1;
 								Some(
 									NewerOptionMatcher::new(&x_option, &y_option, file_path, host)
@@ -5116,6 +5204,7 @@ pub mod matchers {
 	// This allows users to take the entry point for find from stdin (eg. pipe) or
 	// from a text file. eg. dummy | find -files0-from -
 	// eg. find -files0-from rust.txt -name "cargo"
+	// Each starting point is named by its bytes.
 	async fn parse_files0_args(config: &mut Config, host: &mut Host) -> Result<(), Box<dyn Error>> {
 		let mode = config.files0_argument.as_ref().unwrap();
 		let mut buffer = Vec::new();
@@ -5128,7 +5217,7 @@ pub mod matchers {
 				.vfs()
 				.read(host.resolve(mode))
 				.await
-				.map_err(|e| format!("cannot open '{}' for reading: {}", mode, e))?;
+				.map_err(|e| format!("cannot open '{}' for reading: {}", mode.to_string_lossy(), e))?;
 		}
 
 		let mut buffer_split: Vec<&[u8]> = buffer.split(|&b| b == 0).collect();
@@ -5137,25 +5226,21 @@ pub mod matchers {
 			buffer_split.remove(buffer_split.len() - 1);
 		}
 
-		let mut string_segments: Vec<String> = buffer_split
-			.iter()
-			.filter_map(|s| std::str::from_utf8(s).ok())
-			.map(|s| s.to_string())
-			.collect();
 		// empty starting point checker
-		if string_segments.iter().any(|s| s.is_empty()) {
+		if buffer_split.iter().any(|s| s.is_empty()) {
 			let _ = writeln!(host.stderr, "find: invalid zero-length file name");
 			// remove the empty ones so as to avoid file not found error
-			string_segments.retain(|s| !s.is_empty());
+			buffer_split.retain(|s| !s.is_empty());
 		}
 
-		new_paths.extend(string_segments);
+		new_paths.extend(buffer_split.into_iter().map(os_string));
 		Ok(())
 	}
 }
 
 use std::{
 	error::Error,
+	ffi::{OsStr, OsString},
 	io::Write,
 	path::{Path, PathBuf},
 	sync::{Arc, Mutex, PoisonError},
@@ -5178,8 +5263,8 @@ pub struct Config {
 	today_start:       bool,
 	no_leaf_dirs:      bool,
 	follow:            Follow,
-	new_paths:         Option<Vec<String>>,
-	files0_argument:   Option<String>,
+	new_paths:         Option<Vec<OsString>>,
+	files0_argument:   Option<OsString>,
 	/// `-fprint`/`-fprintf`/`-fprint0`/`-fls` outputs, closed after the search.
 	output_files:      Vec<(String, pi_vfs::File)>,
 }
@@ -5244,13 +5329,15 @@ impl Dependencies for StandardDependencies {
 /// The result of parsing the command-line arguments into useful forms.
 struct ParsedInfo {
 	matcher: Box<dyn self::matchers::Matcher>,
-	paths:   Vec<String>,
+	paths:   Vec<OsString>,
 	config:  Config,
 }
 
 /// Function to generate a `ParsedInfo` from the strings supplied on the
-/// command-line.
-async fn parse_args(args: &[&str], host: &mut Host) -> Result<ParsedInfo, Box<dyn Error>> {
+/// command-line: `args` the text each is parsed from, `words` the bytes given
+/// for each, which name the starting points (`find $'\xff'` walks the
+/// directory named by that byte), files and commands.
+async fn parse_args(args: &[&str], words: &[&OsStr], host: &mut Host) -> Result<ParsedInfo, Box<dyn Error>> {
 	let mut paths = vec![];
 	let mut i = 0;
 	let mut config = Config::default();
@@ -5287,11 +5374,11 @@ async fn parse_args(args: &[&str], host: &mut Host) -> Result<ParsedInfo, Box<dy
 		&& args[i] != "!"
 		&& args[i] != "("
 	{
-		paths.push(args[i].to_string());
+		paths.push(words[i].to_os_string());
 		i += 1;
 	}
 	if i == paths_start {
-		paths.push(".".to_string());
+		paths.push(OsString::from("."));
 	}
 	let matcher = if extended_regex {
 		// BSD -E selects POSIX extended regular expressions; GNU spells that
@@ -5299,9 +5386,12 @@ async fn parse_args(args: &[&str], host: &mut Host) -> Result<ParsedInfo, Box<dy
 		let mut expression = Vec::with_capacity(args.len() - i + 2);
 		expression.extend(["-regextype", "posix-extended"]);
 		expression.extend_from_slice(&args[i..]);
-		matchers::build_top_level_matcher(&expression, &mut config, host).await?
+		let mut expression_words: Vec<&OsStr> = Vec::with_capacity(expression.len());
+		expression_words.extend([OsStr::new("-regextype"), OsStr::new("posix-extended")]);
+		expression_words.extend_from_slice(&words[i..]);
+		matchers::build_top_level_matcher(&expression, &expression_words, &mut config, host).await?
 	} else {
-		matchers::build_top_level_matcher(&args[i..], &mut config, host).await?
+		matchers::build_top_level_matcher(&args[i..], &words[i..], &mut config, host).await?
 	};
 	if let Some(new_paths) = &config.new_paths {
 		if paths.len() == 1 && paths[0] == "." {
@@ -5309,7 +5399,7 @@ async fn parse_args(args: &[&str], host: &mut Host) -> Result<ParsedInfo, Box<dy
 		} else {
 			return Err(From::from(format!(
 				"extra operand '{}'\nfile operands cannot be combined with -files0-from",
-				paths[0]
+				paths[0].to_string_lossy()
 			)));
 		}
 	}
@@ -5472,7 +5562,7 @@ async fn process_dir_walk_request(
 }
 
 async fn process_dir(
-	dir: &str,
+	dir: &OsStr,
 	config: &Config,
 	deps: &dyn Dependencies,
 	host: &mut Host,
@@ -5492,10 +5582,11 @@ async fn process_dir(
 
 async fn do_find(
 	args: &[&str],
+	words: &[&OsStr],
 	deps: &dyn Dependencies,
 	host: &mut Host,
 ) -> Result<i32, Box<dyn Error>> {
-	let ParsedInfo { matcher, paths, mut config } = parse_args(args, host).await?;
+	let ParsedInfo { matcher, paths, mut config } = parse_args(args, words, host).await?;
 	let mut ret = run_find(&*matcher, &paths, &config, deps, host).await;
 	// The matchers hold the other clones of each output file; release them so
 	// closing the kept clone closes the file and reports write-back errors.
@@ -5511,7 +5602,7 @@ async fn do_find(
 
 async fn run_find(
 	matcher: &dyn matchers::Matcher,
-	paths: &[String],
+	paths: &[impl AsRef<OsStr>],
 	config: &Config,
 	deps: &dyn Dependencies,
 	host: &mut Host,
@@ -5528,7 +5619,7 @@ async fn run_find(
 	let mut ret = 0;
 	let mut quit = false;
 	for path in paths {
-		let dir_ret = process_dir(path, config, deps, host, matcher, &mut quit).await;
+		let dir_ret = process_dir(path.as_ref(), config, deps, host, matcher, &mut quit).await;
 		if dir_ret != 0 {
 			ret = dir_ret;
 		}
@@ -5603,23 +5694,29 @@ fn print_version(host: &Host) {
 /// a valid GNU expression may use `-E` as an operand, so it must retain its
 /// existing meaning. The inserted setting starts the expression, before every
 /// `-regex`/`-iregex`, because matcher construction applies the current regex
-/// type as it encounters those predicates.
-async fn rewrite_bsd_invocation(args: &[&str], host: &mut Host) -> Option<Vec<String>> {
+/// type as it encounters those predicates. Each word keeps its bytes beside
+/// its text, as `args` and `words` pair them.
+async fn rewrite_bsd_invocation(
+	args: &[&str],
+	words: &[&OsStr],
+	host: &mut Host,
+) -> Option<(Vec<String>, Vec<OsString>)> {
 	if !args.contains(&"-E") {
 		return None;
 	}
-	let Err(error) = parse_args(args, host).await else {
+	let Err(error) = parse_args(args, words, host).await else {
 		return None;
 	};
 	if !error.to_string().contains("Unrecognized flag: '-E'") {
 		return None;
 	}
 
-	let mut rewritten: Vec<String> = args
+	let (mut rewritten, mut rewritten_words): (Vec<String>, Vec<OsString>) = args
 		.iter()
-		.filter(|arg| **arg != "-E")
-		.map(|arg| (*arg).to_string())
-		.collect();
+		.zip(words)
+		.filter(|(arg, _)| **arg != "-E")
+		.map(|(arg, word)| ((*arg).to_string(), word.to_os_string()))
+		.unzip();
 
 	let mut i = 0;
 	while i < rewritten.len() {
@@ -5640,7 +5737,8 @@ async fn rewrite_bsd_invocation(args: &[&str], host: &mut Host) -> Option<Vec<St
 		i += 1;
 	}
 	rewritten.splice(i..i, ["-regextype".to_string(), "posix-extended".to_string()]);
-	Some(rewritten)
+	rewritten_words.splice(i..i, [OsString::from("-regextype"), OsString::from("posix-extended")]);
+	Some((rewritten, rewritten_words))
 }
 
 /// Parsed `find` invocation.
@@ -5666,21 +5764,21 @@ impl AsyncUtility for Find {
 	const RUNS_COMMANDS: bool = true;
 
 	async fn run(self, host: &mut Host) -> i32 {
-		let owned: Vec<String> = self
-			.matches
-			.get_many::<std::ffi::OsString>("args")
-			.into_iter()
-			.flatten()
-			.map(|arg| arg.to_string_lossy().into_owned())
-			.collect();
-		let raw: Vec<&str> = owned.iter().map(String::as_str).collect();
-		let rewritten = rewrite_bsd_invocation(&raw, host).await;
-		let args: Vec<&str> = match &rewritten {
-			Some(args) => args.iter().map(String::as_str).collect(),
-			None => raw,
+		let given: Vec<&OsStr> =
+			self.matches.get_many::<OsString>("args").into_iter().flatten().map(OsString::as_os_str).collect();
+		// The expression is parsed from the text of each argument; the bytes
+		// given name the starting points, files and commands.
+		let owned: Vec<String> = given.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+		let text: Vec<&str> = owned.iter().map(String::as_str).collect();
+		let rewritten = rewrite_bsd_invocation(&text, &given, host).await;
+		let (args, words): (Vec<&str>, Vec<&OsStr>) = match &rewritten {
+			Some((args, words)) => {
+				(args.iter().map(String::as_str).collect(), words.iter().map(OsString::as_os_str).collect())
+			},
+			None => (text, given),
 		};
 		let deps = StandardDependencies::new(host);
-		let code = match do_find(&args, &deps, host).await {
+		let code = match do_find(&args, &words, &deps, host).await {
 			Ok(code) => code,
 			Err(error) => {
 				let _ = deps

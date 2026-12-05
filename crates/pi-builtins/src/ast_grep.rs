@@ -8,7 +8,7 @@ use std::{
 	ffi::OsString,
 	fmt::Write as _,
 	io::{self, Write},
-	path::Path,
+	path::{Path, PathBuf},
 };
 
 use clap::{ArgAction, Parser, ValueEnum};
@@ -81,9 +81,9 @@ pub(crate) struct AstGrep {
 	#[arg(short, long, value_parser = parse_lang)]
 	lang: Option<SupportLang>,
 
-	/// The paths to search.
+	/// The paths to search, as their bytes.
 	#[arg(default_value = ".")]
-	paths: Vec<String>,
+	paths: Vec<PathBuf>,
 
 	/// Follow symbolic links.
 	#[arg(long)]
@@ -671,8 +671,8 @@ struct FileOutput<'a> {
 }
 
 /// ast-grep's display spelling of a file found below operand `root`.
-fn display_path(root: &str, root_is_dir: bool, candidate: &Candidate) -> String {
-	let joined = if root_is_dir { Path::new(root).join(&candidate.display) } else { Path::new(root).to_path_buf() };
+fn display_path(root: &Path, root_is_dir: bool, candidate: &Candidate) -> String {
+	let joined = if root_is_dir { root.join(&candidate.display) } else { root.to_path_buf() };
 	let shown = joined.strip_prefix("./").unwrap_or(&joined);
 	shown.to_string_lossy().into_owned()
 }
@@ -777,7 +777,7 @@ impl AstGrep {
 				),
 				Err(SearchError::Stopped) => return Err(1),
 				Err(SearchError::Root { error, .. }) => {
-					let _ = writeln!(host.stderr, "ERROR: {operand}: {error}");
+					let _ = writeln!(host.stderr, "ERROR: {}: {error}", operand.display());
 				},
 				Err(error) => {
 					let _ = writeln!(host.stderr, "ERROR: {error}");

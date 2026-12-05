@@ -703,7 +703,7 @@ impl Options {
 ///
 /// Includes main()'s checks around option parsing: an empty argv and a run
 /// without operands are usage errors (help text on stderr, exit 1).
-pub(crate) fn parse(argv: &[std::ffi::OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, crate::rsync::exit::RsyncError> {
+pub(crate) fn parse(argv: &[std::ffi::OsString], env: &dyn Fn(&str) -> Option<OsString>) -> Result<Parsed, crate::rsync::exit::RsyncError> {
 	if argv.is_empty() {
 		return Err(usage_err(("main.c", 1898)));
 	}
@@ -728,7 +728,7 @@ fn process_am_root() -> i32 {
 
 /// Server side of `-s`: parses the secluded argv (without its "rsync" arg0) on top
 /// of the options from the remote command line ([`Options::secluded_pending`]).
-pub(crate) fn parse_secluded(opts: Options, argv: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<Parsed, RsyncError> {
+pub(crate) fn parse_secluded(opts: Options, argv: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) -> Result<Parsed, RsyncError> {
 	let mut opts = opts;
 	opts.protect_args = 2;
 	let mut p = Parser::new(opts, env, ("main.c", 1962));
@@ -739,7 +739,7 @@ pub(crate) fn parse_secluded(opts: Options, argv: &[OsString], env: &dyn Fn(&str
 /// The server half of a local transfer (upstream `local_child`): the client's
 /// options with the roles flipped, client-only state dropped, and `-M` options
 /// applied. `args` is left empty for the session to fill.
-pub(crate) fn local_server_options(client: &Options, env: &dyn Fn(&str) -> Option<String>) -> Result<Options, RsyncError> {
+pub(crate) fn local_server_options(client: &Options, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Options, RsyncError> {
 	let mut o = client.clone();
 	o.am_sender = false;
 	o.am_server = true;
@@ -889,7 +889,7 @@ impl From<RsyncError> for Stop {
 /// Parse state shared by the scanner and the option actions.
 struct Parser<'e> {
 	o: Options,
-	env: &'e dyn Fn(&str) -> Option<String>,
+	env: &'e dyn Fn(&str) -> Option<OsString>,
 	/// Exit site for option_error() failures.
 	site: (&'static str, u32),
 	version_cnt: u32,
@@ -898,12 +898,18 @@ struct Parser<'e> {
 }
 
 impl<'e> Parser<'e> {
-	fn new(o: Options, env: &'e dyn Fn(&str) -> Option<String>, site: (&'static str, u32)) -> Self {
+	fn new(o: Options, env: &'e dyn Fn(&str) -> Option<OsString>, site: (&'static str, u32)) -> Self {
 		Self { o, env, site, version_cnt: 0, daemon_opt: false, operands: Vec::new() }
 	}
 
+	/// A value's text (its lossy copy).
 	fn getenv(&self, name: &str) -> Option<String> {
-		(self.env)(name)
+		(self.env)(name).map(|value| value.to_string_lossy().into_owned())
+	}
+
+	/// A non-empty value's bytes, for a variable that names a file.
+	fn getenv_os_set(&self, name: &str) -> Option<OsString> {
+		(self.env)(name).filter(|value| !value.is_empty())
 	}
 
 	/// A non-empty environment value.
@@ -1545,8 +1551,8 @@ impl<'e> Parser<'e> {
 			self.o.keep_partial = false;
 		} else {
 			if self.o.keep_partial && self.o.partial_dir.is_none() && !self.o.am_server {
-				if let Some(dir) = self.getenv_set("RSYNC_PARTIAL_DIR") {
-					self.o.partial_dir = Some(dir.into());
+				if let Some(dir) = self.getenv_os_set("RSYNC_PARTIAL_DIR") {
+					self.o.partial_dir = Some(dir);
 				}
 			}
 			let o = &mut self.o;

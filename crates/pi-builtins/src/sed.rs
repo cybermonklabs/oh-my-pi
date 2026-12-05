@@ -47,7 +47,7 @@ pub struct ProcessingContext {
 	pub regex_extended:   bool,
 	pub follow_symlinks:  bool,
 	pub in_place:         bool,
-	pub in_place_suffix:  Option<String>,
+	pub in_place_suffix:  Option<std::ffi::OsString>,
 	pub length:           usize,
 	pub quiet:            bool,
 	pub posix:            bool,
@@ -127,7 +127,7 @@ impl ProcessingContext {
 #[derive(Clone, Debug)]
 /// Elements that shall be appended at the end of each command processing cycle
 pub enum AppendElement {
-	Text(Rc<str>), // The specified text string
+	Text(Rc<[u8]>), // The specified text, as bytes
 	Path(PathBuf), // The contents of the specified file path
 }
 
@@ -167,7 +167,7 @@ pub enum RangeState {
 /// A single part of an RE replacement
 pub enum ReplacementPart {
 	Literal(String),      // Normal text
-	Byte(u8),             // A byte a numeric escape names, from 0x80 up
+	Byte(u8),             // A byte a numeric escape names, from 0x80 up, or one of the script
 	WholeMatch,           // &
 	Group(u32),           // \1 to \9
 	Case(CaseConversion), // \U, \L, \E, \u, \l (GNU extension)
@@ -562,7 +562,7 @@ pub enum CommandData {
 	NamedWriter(Rc<RefCell<NamedWriter>>),      // File output for 'w'
 	Number(usize),                              // Number for 'l', 'q', 'Q' (GNU)
 	Substitution(Box<Substitution>),            // Substitute command 's'
-	Text(Rc<str>),                              // Text for 'a', 'c', 'i'
+	Text(Rc<[u8]>),                             // Text for 'a', 'c', 'i'
 	Transliteration(Box<Transliteration>),      // Transliteration command 'y'
 }
 
@@ -804,7 +804,7 @@ use std::{cell::RefCell, mem, path::PathBuf, rc::Rc};
 use crate::sed::error_handling::{SedError, SedResult};
 
 use crate::openfile::OpenFile;
-use crate::host::ShellPaths;
+use crate::host::{ShellPaths, os_string};
 use crate::sed::{
 	command::{
 		Address, CaseConversion, Command, CommandData, ProcessingContext, RegexMode,
@@ -1194,7 +1194,9 @@ fn compile_address_range(
 fn read_file_path(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> SedResult<PathBuf> {
 	line.advance(); // Skip the command/w character
 	line.eat_spaces(); // Skip any leading whitespace
-
+	// The name's bytes, as given: the file of `w $'\xff'` is the one
+	// `cat $'\xff'` reads, not one named U+FFFD.
+	let raw = lines.raw_rest(line).map(os_string);
 	let mut path = String::new();
 	while !line.eol() {
 		path.push(line.current());
@@ -1206,7 +1208,7 @@ fn read_file_path(lines: &ScriptLineProvider, line: &mut ScriptCharProvider) -> 
 	} else {
 		// resolve `r`/`w`/`s///w` file
 		// operands against the shell working directory.
-		Ok(PathBuf::from(path))
+		Ok(raw.map_or_else(|| PathBuf::from(path), PathBuf::from))
 	}
 }
 
@@ -1720,7 +1722,9 @@ pub fn compile_replacement(
 							} else {
 								// GNU drops the backslash of an unknown escape, which
 								// ends a piece of the replacement after its character.
-								// It copies an escaped non-ASCII character as it is.
+								// It copies an escaped non-ASCII character as it is, and
+								// an escaped byte of the script that is not UTF-8 as that
+								// byte.
 								let c = line.current();
 								if c.is_ascii() {
 									literal.push(c);
@@ -1729,7 +1733,10 @@ pub fn compile_replacement(
 									if !literal.is_empty() {
 										parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
 									}
-									parts.push(ReplacementPart::Unconverted(c));
+									match lines.raw_bytes_at(line) {
+										Some(bytes) => parts.extend(bytes.iter().copied().map(ReplacementPart::Byte)),
+										None => parts.push(ReplacementPart::Unconverted(c)),
+									}
 								}
 								line.advance();
 							}
@@ -1762,7 +1769,16 @@ pub fn compile_replacement(
 				},
 
 				c => {
-					literal.push(c);
+					// A byte of the script that is not UTF-8 is written as itself.
+					match lines.raw_bytes_at(line) {
+						Some(bytes) => {
+							if !literal.is_empty() {
+								parts.push(ReplacementPart::Literal(std::mem::take(&mut literal)));
+							}
+							parts.extend(bytes.iter().copied().map(ReplacementPart::Byte));
+						},
+						None => literal.push(c),
+					}
 					line.advance();
 				},
 			}
@@ -2241,8 +2257,15 @@ fn compile_text_command_gnu(
 		escaped_newline = line.eol();
 	}
 
-	// Gather replacement text.  Stop on a non-escaped newline.
-	let mut text = String::new();
+	// Gather replacement text.  Stop on a non-escaped newline. A byte of the
+	// script that is not UTF-8 is written as itself.
+	let mut text = Vec::new();
+	let push = |text: &mut Vec<u8>, lines: &ScriptLineProvider, line: &ScriptCharProvider| {
+		match lines.raw_bytes_at(line) {
+			Some(bytes) => text.extend_from_slice(bytes),
+			None => text.extend_from_slice(line.current().encode_utf8(&mut [0; 4]).as_bytes()),
+		}
+	};
 	'text_content: loop {
 		if escaped_newline {
 			match lines.next_line()? {
@@ -2258,7 +2281,7 @@ fn compile_text_command_gnu(
 
 		// Non-escaped newline
 		if line.eol() {
-			text.push('\n');
+			text.push(b'\n');
 			break 'text_content;
 		}
 
@@ -2267,19 +2290,19 @@ fn compile_text_command_gnu(
 
 			if line.eol() {
 				escaped_newline = true;
-				text.push('\n');
+				text.push(b'\n');
 				continue 'text_content;
 			}
 
 			if let Some(decoded) = parse_char_escape(line) {
-				text.push(decoded);
+				text.extend_from_slice(decoded.encode_utf8(&mut [0; 4]).as_bytes());
 			} else {
 				// Invalid escapes result in the escaped character.
-				text.push(line.current());
+				push(&mut text, lines, line);
 				line.advance();
 			}
 		} else {
-			text.push(line.current());
+			push(&mut text, lines, line);
 			line.advance();
 		}
 	}
@@ -2314,15 +2337,18 @@ fn compile_text_command_posix(
 		);
 	}
 
-	let mut text = String::new();
+	// Each line's bytes, where it is an expression's that is not UTF-8.
+	let mut text = Vec::new();
 	while let Some(line) = lines.next_line()? {
-		if line.ends_with('\\') {
+		let start = ScriptCharProvider::new(&line);
+		let bytes = lines.raw_rest(&start).unwrap_or(line.as_bytes());
+		if let Some(body) = bytes.strip_suffix(b"\\") {
 			// Line ends with \ to escape \n; remove the trailing \.
-			text.push_str(&line[..line.len() - 1]);
-			text.push('\n');
+			text.extend_from_slice(body);
+			text.push(b'\n');
 		} else {
-			text.push_str(&line);
-			text.push('\n');
+			text.extend_from_slice(bytes);
+			text.push(b'\n');
 			break;
 		}
 	}
@@ -2420,7 +2446,7 @@ mod tests {
 	fn make_line_provider(lines: &[&str]) -> ScriptLineProvider {
 		let input = lines
 			.iter()
-			.map(|s| ScriptValue::StringVal((*s).to_string()))
+			.map(|s| ScriptValue::StringVal((*s).into()))
 			.collect();
 		ScriptLineProvider::new(input)
 	}
@@ -3053,7 +3079,7 @@ mod tests {
 	// compile
 	#[test]
 	fn test_compile_single_command() {
-		let scripts = vec![ScriptValue::StringVal("1q".to_string())];
+		let scripts = vec![ScriptValue::StringVal("1q".into())];
 		let mut opts = ProcessingContext::default();
 
 		let result = compile(scripts, &mut opts).unwrap();
@@ -3073,7 +3099,7 @@ mod tests {
 
 	#[test]
 	fn test_compile_two_commands() {
-		let scripts = vec![ScriptValue::StringVal("l;q".to_string())];
+		let scripts = vec![ScriptValue::StringVal("l;q".into())];
 		let mut opts = ProcessingContext::default();
 
 		let result = compile(scripts, &mut opts).unwrap();
@@ -3178,8 +3204,8 @@ mod tests {
 	#[test]
 	fn test_compile_replacement_line_continuation() {
 		let script = vec![
-			ScriptValue::StringVal("/first line\\".to_string()),
-			ScriptValue::StringVal(" continued/".to_string()),
+			ScriptValue::StringVal("/first line\\".into()),
+			ScriptValue::StringVal(" continued/".into()),
 		];
 		let mut provider = ScriptLineProvider::new(script);
 		let first_line = provider.next_line().unwrap().unwrap();
@@ -3918,7 +3944,7 @@ mod tests {
 		compile_text_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		match &cmd.data {
 			CommandData::Text(text) => {
-				assert_eq!(text.to_string(), "line1\n");
+				assert_eq!(&**text, b"line1\n");
 			},
 			_ => panic!("Expected CommandData::Text"),
 		}
@@ -3934,7 +3960,7 @@ mod tests {
 		compile_text_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		match &cmd.data {
 			CommandData::Text(text) => {
-				assert_eq!(text.to_string(), "line1\n");
+				assert_eq!(&**text, b"line1\n");
 			},
 			_ => panic!("Expected CommandData::Text"),
 		}
@@ -3960,7 +3986,7 @@ mod tests {
 		compile_text_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		match &cmd.data {
 			CommandData::Text(text) => {
-				assert_eq!(text.to_string(), "there\n");
+				assert_eq!(&**text, b"there\n");
 			},
 			_ => panic!("Expected CommandData::Text"),
 		}
@@ -3976,7 +4002,7 @@ mod tests {
 		compile_text_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		match &cmd.data {
 			CommandData::Text(text) => {
-				assert_eq!(text.to_string(), "there\n");
+				assert_eq!(&**text, b"there\n");
 			},
 			_ => panic!("Expected CommandData::Text"),
 		}
@@ -4005,7 +4031,7 @@ mod tests {
 		compile_text_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		match &cmd.data {
 			CommandData::Text(text) => {
-				assert_eq!(text.to_string(), "");
+				assert_eq!(&**text, b"");
 			},
 			_ => panic!("Expected CommandData::Text"),
 		}
@@ -4021,7 +4047,7 @@ mod tests {
 		compile_text_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		match &cmd.data {
 			CommandData::Text(text) => {
-				assert_eq!(text.to_string(), "tom\n");
+				assert_eq!(&**text, b"tom\n");
 			},
 			_ => panic!("Expected CommandData::Text"),
 		}
@@ -4037,7 +4063,7 @@ mod tests {
 		compile_text_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		match &cmd.data {
 			CommandData::Text(text) => {
-				assert_eq!(text.to_string(), ">helll\x08o\nto\nall\x07\n");
+				assert_eq!(&**text, b">helll\x08o\nto\nall\x07\n");
 			},
 			_ => panic!("Expected CommandData::Text"),
 		}
@@ -4053,7 +4079,7 @@ mod tests {
 		compile_text_command(&mut lines, &mut chars, &mut cmd, &mut context).unwrap();
 		match &cmd.data {
 			CommandData::Text(text) => {
-				assert_eq!(text.to_string(), "line1\nline2\n");
+				assert_eq!(&**text, b"line1\nline2\n");
 			},
 			_ => panic!("Expected CommandData::Text"),
 		}
@@ -4699,7 +4725,12 @@ pub fn parse_regex(
 				let escaped_u = mark_escaped_u(&mut result, &escaped_u_at, &mut error_at);
 				return Ok(RegexSource { pattern: result, error, error_at, escaped_u, byte_markers });
 			},
-			c => result.push(c),
+			// A byte of the script that is not UTF-8 matches that byte, as a
+			// numeric escape's does.
+			c => match lines.raw_bytes_at(line) {
+				Some(bytes) => push_pattern_bytes(&mut result, bytes, &mut markers),
+				None => result.push(c),
+			},
 		}
 		line.advance();
 	}
@@ -4872,6 +4903,12 @@ pub fn parse_transliteration(
 				Some(message) => compilation_error(lines, line, message),
 				None => Ok(result),
 			};
+		}
+		// A byte of the script that is not UTF-8 is itself.
+		if let Some(bytes) = lines.raw_bytes_at(line) {
+			result.extend_from_slice(bytes);
+			line.advance();
+			continue;
 		}
 		line.advance();
 		if c != '\\' {
@@ -6593,16 +6630,30 @@ impl OutputBuffer {
 		self.write_chunk(&IOChunk::from_content(IOChunkContent::new_owned(s, has_newline)))
 	}
 
+	/// Schedule the text of `i` or `c`, its bytes as the script gives them:
+	/// a byte that is not UTF-8 is written as itself.
+	pub fn write_script_text(&mut self, text: &[u8]) -> io::Result<()> {
+		let (content, has_newline) = match text.strip_suffix(b"\n") {
+			Some(content) => (content, true),
+			None => (text, false),
+		};
+		let content = match String::from_utf8(content.to_vec()) {
+			Ok(text) => IOChunkContent::new_owned(text, has_newline),
+			Err(e) => IOChunkContent::Bytes { content: e.into_bytes(), has_newline },
+		};
+		self.write_chunk(&IOChunk::from_content(content))
+	}
+
 	/// Write `text`, the text of `a`, after the separator the output lacks:
 	/// its own newline ends it, also under -z, where a line ends with a NUL,
 	/// as GNU sed's does.
-	pub fn write_text(&mut self, text: &str) -> io::Result<()> {
+	pub fn write_text(&mut self, text: &[u8]) -> io::Result<()> {
 		if text.is_empty() {
 			return Ok(());
 		}
 		self.flush_pending_newline()?;
 		let separator = std::mem::replace(&mut self.separator, b'\n');
-		let written = self.write_str(text);
+		let written = self.write_script_text(text);
 		self.separator = separator;
 		written
 	}
@@ -8945,7 +8996,7 @@ pub struct InPlace {
 	/// The byte that ends a line written: NUL under -z, else the newline
 	separator:           u8,
 	pub in_place:        bool,
-	pub in_place_suffix: Option<String>,
+	pub in_place_suffix: Option<std::ffi::OsString>,
 	pub follow_symlinks: bool,
 	pub temp_file:       Option<TempFile>,
 	pub original_path:   Option<PathBuf>,
@@ -9176,7 +9227,7 @@ mod tests {
 
 		let mut ctx = minimal_context();
 		ctx.in_place = true;
-		ctx.in_place_suffix = Some(".bak".to_string());
+		ctx.in_place_suffix = Some(".bak".into());
 
 		let mut inplace = InPlace::new(ctx);
 		let buf = inplace.begin(file.path()).unwrap();
@@ -9949,7 +10000,7 @@ fn shell_command(cmd: &str, host: &Host) -> io::Result<ProcessCommand> {
 	c.arg("-c").arg(cmd);
 	// `output()` captures the child's stdio instead of inheriting the TUI's.
 	c.current_dir(host.native_cwd()?);
-	c.env_clear().envs(host.env());
+	c.env_clear().envs(host.env_os());
 	// On Linux `sh` gets the OOM adjustment of tool processes.
 	crate::host::tool_process(&mut c, None, crate::host::ToolEnv::Cleared);
 	Ok(c)
@@ -10353,7 +10404,7 @@ fn process_file(
 					if command.addr2.is_none() || command.non_select || selection == Selection::RangeEnd
 					{
 						let text = extract_variant!(command, Text);
-						output.write_str(text.as_ref())?;
+						output.write_script_text(text)?;
 					}
 					break;
 				},
@@ -10402,7 +10453,7 @@ fn process_file(
 				'i' => {
 					// Write text to standard output.
 					let text = extract_variant!(command, Text);
-					output.write_str(text.as_ref())?;
+					output.write_script_text(text)?;
 				},
 				'l' => {
 					let width = *extract_variant!(command, Number);
@@ -10902,7 +10953,8 @@ use crate::{
 #[derive(Debug, PartialEq)]
 /// The specification of a script: through a string or a file
 pub enum ScriptValue {
-	StringVal(String),
+	/// A script argument's bytes (`-e` or the first operand).
+	StringVal(Vec<u8>),
 	PathVal(PathBuf),
 }
 
@@ -10923,6 +10975,9 @@ pub struct ScriptLineProvider {
 	line_len:    usize,
 	/// Whether the current line ended with a newline.
 	line_terminated: bool,
+	/// The bytes of the current line, without its newline, where they are not
+	/// UTF-8: the line the compiler reads is their lossy copy.
+	raw_line:        Option<Vec<u8>>,
 }
 
 /// Encapsulation of the script line provider's state
@@ -10960,6 +11015,7 @@ impl ScriptLineProvider {
 			line_start: 0,
 			line_len: 0,
 			line_terminated: false,
+			raw_line: None,
 		}
 	}
 
@@ -10971,6 +11027,42 @@ impl ScriptLineProvider {
 	/// Returns whether the current line ended with a newline.
 	pub fn line_terminated(&self) -> bool {
 		self.line_terminated
+	}
+
+	/// The bytes that the U+FFFD at `line`'s position stands for, where the
+	/// line is an expression's that is not UTF-8 and holds bytes there that
+	/// are not UTF-8. `None` for any other character, a U+FFFD given as such
+	/// included.
+	pub fn raw_bytes_at(&self, line: &ScriptCharProvider) -> Option<&[u8]> {
+		if line.eol() || line.current() != char::REPLACEMENT_CHARACTER {
+			return None;
+		}
+		let chunk = self.raw_rest(line)?.utf8_chunks().next()?;
+		(chunk.valid().is_empty() && !chunk.invalid().is_empty()).then(|| chunk.invalid())
+	}
+
+	/// The bytes of the current line from `line`'s position on, where the line
+	/// is an expression's that is not UTF-8; `line` holds the lossy copy of
+	/// that line, in which U+FFFD stands for each invalid sequence. `None`
+	/// when the line is UTF-8.
+	pub fn raw_rest(&self, line: &ScriptCharProvider) -> Option<&[u8]> {
+		let raw = self.raw_line.as_deref()?;
+		let mut at = line.byte_pos();
+		let mut start = 0;
+		for chunk in raw.utf8_chunks() {
+			let valid = chunk.valid().len();
+			if at <= valid {
+				return Some(&raw[start + at..]);
+			}
+			if chunk.invalid().is_empty() {
+				return None;
+			}
+			// U+FFFD stands for the invalid sequence; a position is never
+			// inside its three bytes.
+			at = (at - valid).checked_sub(char::REPLACEMENT_CHARACTER.len_utf8())?;
+			start += valid + chunk.invalid().len();
+		}
+		(at == 0).then_some(&raw[start..])
 	}
 
 	/// Returns GNU's `char` count at `line`: the expression bytes read,
@@ -10997,20 +11089,33 @@ impl ScriptLineProvider {
 
 	/// Return the next script line to process across all scripts.
 	pub fn next_line(&mut self) -> SedResult<Option<String>> {
-		let mut line = String::new();
+		let mut raw = Vec::new();
 
 		loop {
 			let advance = match &mut self.state {
 				State::NotStarted => Some(0),
 				State::Active { index, reader, line_number, .. } => {
-					line.clear();
-					let bytes = reader.read_line(&mut line)?;
-					if bytes == 0 {
+					raw.clear();
+					if reader.read_until(b'\n', &mut raw)? == 0 {
 						Some(*index + 1) // finished reading this source
 					} else {
+						// An expression's line that is not UTF-8 is read as its lossy
+						// copy and keeps its bytes (`raw_rest`); a script file's line
+						// stays text, refused as `read_line` refuses it.
+						let (mut line, mut raw_line) = match String::from_utf8(std::mem::take(&mut raw)) {
+							Ok(line) => (line, None),
+							Err(err) if matches!(self.origin, ScriptOrigin::Expression(_)) => {
+								(String::from_utf8_lossy(err.as_bytes()).into_owned(), Some(err.into_bytes()))
+							},
+							Err(_) => {
+								let error =
+									std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8");
+								return Err(error.into());
+							},
+						};
 						*line_number += 1;
 						self.line_start += self.line_len;
-						self.line_len = bytes;
+						self.line_len = line.len();
 						if let ScriptOrigin::File(_, file_line) = &mut self.origin {
 							*file_line = *line_number;
 						}
@@ -11018,7 +11123,11 @@ impl ScriptLineProvider {
 						self.line_terminated = line.ends_with('\n');
 						if self.line_terminated {
 							line.pop();
+							if let Some(raw) = &mut raw_line {
+								raw.pop();
+							}
 						}
+						self.raw_line = raw_line;
 						return Ok(Some(line));
 					}
 				},
@@ -11126,8 +11235,8 @@ mod tests {
 	#[test]
 	fn test_string_source() {
 		let input = vec![
-			ScriptValue::StringVal("line one\nline two\n".to_string()),
-			ScriptValue::StringVal("line three".to_string()),
+			ScriptValue::StringVal("line one\nline two\n".into()),
+			ScriptValue::StringVal("line three".into()),
 		];
 		let mut provider = ScriptLineProvider::new(input);
 
@@ -11189,11 +11298,11 @@ mod tests {
 
 		let input = vec![
 			ScriptValue::PathVal(temp_file.path().to_path_buf()),
-			ScriptValue::StringVal("script line 1".to_string()),
+			ScriptValue::StringVal("script line 1".into()),
 			ScriptValue::PathVal(temp_file.path().to_path_buf()),
-			ScriptValue::StringVal(String::new()),
+			ScriptValue::StringVal(Vec::new()),
 			ScriptValue::PathVal(temp_file2.path().to_path_buf()),
-			ScriptValue::StringVal("other script line 1".to_string()),
+			ScriptValue::StringVal("other script line 1".into()),
 		];
 		let mut provider = ScriptLineProvider::new(input);
 
@@ -11215,8 +11324,8 @@ mod tests {
 	#[test]
 	fn test_getters() {
 		let input = vec![
-			ScriptValue::StringVal("l1\nl2\n".to_string()),
-			ScriptValue::StringVal("l3".to_string()),
+			ScriptValue::StringVal("l1\nl2\n".into()),
+			ScriptValue::StringVal("l3".into()),
 		];
 		let mut provider = ScriptLineProvider::new(input);
 
@@ -11251,7 +11360,7 @@ use std::{collections::HashMap, ffi::OsString, io::Write, path::PathBuf};
 
 use clap::{Arg, ArgMatches, Command, arg};
 
-use crate::host::{Host, ShellPaths, Utility, format_usage, matches_parser};
+use crate::host::{Host, ShellPaths, Utility, format_usage, matches_parser, os_bytes_lossy, os_string};
 use crate::sed::error_handling::{SedError, SedResult};
 
 use crate::sed::{
@@ -11300,12 +11409,14 @@ fn normalize_args(argv: Vec<OsString>) -> Vec<OsString> {
 				out.push(arg);
 				iter.next();
 				continue;
-			} else if let Some(s) = arg.to_str()
-				&& let Some(suffix) = s.strip_prefix("-i")
+			} else if let Some(suffix) = os_bytes_lossy(&arg).strip_prefix(b"-i")
 				&& !suffix.is_empty()
-				&& !suffix.starts_with('=')
+				&& !suffix.starts_with(b"=")
 			{
-				out.push(format!("-i={suffix}").into());
+				// The suffix's bytes: `-i$'\xff'` is `-i=$'\xff'`.
+				let mut word = b"-i=".to_vec();
+				word.extend_from_slice(suffix);
+				out.push(os_string(&word));
 				continue;
 			}
 		}
@@ -11341,7 +11452,10 @@ fn uu_app() -> Command {
 		.args_override_self(true)
 		.infer_long_args(true)
 		.args([
-			arg!([script] "Script to execute if not otherwise provided."),
+			// A script is taken as its bytes, for the names of its files
+			// (`w $'\xff'`); the compiler reads the rest of it from a lossy copy.
+			arg!([script] "Script to execute if not otherwise provided.")
+				.value_parser(clap::value_parser!(OsString)),
 			Arg::new("file")
 				.help("Input files")
 				.value_parser(clap::value_parser!(PathBuf))
@@ -11359,6 +11473,7 @@ fn uu_app() -> Command {
 				.help("Use extended regular expressions.")
 				.action(clap::ArgAction::SetTrue),
 			arg!(-e --expression <SCRIPT> "Add script to executed commands.")
+				.value_parser(clap::value_parser!(OsString))
 				.action(clap::ArgAction::Append),
 			// Access with .get_many::<PathBuf>("file")
 			Arg::new("script-file")
@@ -11371,7 +11486,8 @@ fn uu_app() -> Command {
 				.long("follow-symlinks")
 				.help("Follow symlinks when processing in place.")
 				.action(clap::ArgAction::SetTrue),
-			// Access with .get_one::<String>("in-place")
+			// Access with .get_one::<OsString>("in-place"): the suffix's bytes
+			// name the backup (`-i$'\xff'` backs `f` up as `f\377`).
 			Arg::new("in-place")
 				.short('i')
 				.long("in-place")
@@ -11381,7 +11497,8 @@ fn uu_app() -> Command {
 				// (`-i.bak`, `--in-place=.bak`); without this clap would eat
 				// the following script/file operand as the suffix.
 				.require_equals(true)
-				.default_missing_value(""),
+				.default_missing_value("")
+				.value_parser(clap::value_parser!(OsString)),
 			// Access with .get_one::<u32>("line-length")
 			arg!(-l --length <NUM> "Specify the 'l' command line-wrap length.")
 				.value_parser(clap::value_parser!(u32)),
@@ -11413,14 +11530,14 @@ fn get_scripts_files(matches: &ArgMatches) -> SedResult<(Vec<ScriptValue>, Vec<P
 		// Second and third POSIX usage cases; clap script arg is actually an input file
 		// sed [-En] -e script [-e script]... [-f script_file]... [file...]
 		// sed [-En] [-e script]... -f script_file [-f script_file]... [file...]
-		if let Some(val) = matches.get_one::<String>("script") {
-			files.push(PathBuf::from(val.to_owned()));
+		if let Some(val) = matches.get_one::<OsString>("script") {
+			files.push(PathBuf::from(val));
 		}
 	} else {
 		// First POSIX spec usage case; script is the first arg.
 		// sed [-En] script [file...]
-		if let Some(val) = matches.get_one::<String>("script") {
-			indexed_scripts.push((0, ScriptValue::StringVal(val.to_owned())));
+		if let Some(val) = matches.get_one::<OsString>("script") {
+			indexed_scripts.push((0, ScriptValue::StringVal(os_bytes_lossy(val).into_owned())));
 		} else {
 			return Err(SedError::new(1, "missing script"));
 		}
@@ -11428,8 +11545,8 @@ fn get_scripts_files(matches: &ArgMatches) -> SedResult<(Vec<ScriptValue>, Vec<P
 
 	// Capture -e occurrences (STRING)
 	if let Some(indices) = matches.indices_of("expression") {
-		for (idx, val) in indices.zip(matches.get_many::<String>("expression").unwrap_or_default()) {
-			indexed_scripts.push((idx, ScriptValue::StringVal(val.to_owned())));
+		for (idx, val) in indices.zip(matches.get_many::<OsString>("expression").unwrap_or_default()) {
+			indexed_scripts.push((idx, ScriptValue::StringVal(os_bytes_lossy(val).into_owned())));
 		}
 	}
 
@@ -11478,7 +11595,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: Option<bool>) -
 		follow_symlinks:  matches.get_flag("follow-symlinks"),
 		in_place:         matches.contains_id("in-place"),
 		in_place_suffix:  matches
-			.get_one::<String>("in-place")
+			.get_one::<OsString>("in-place")
 			.and_then(|s| if s.is_empty() { None } else { Some(s.clone()) }),
 		length:           matches.get_one::<u32>("length").map_or(70, |v| *v as usize),
 		quiet:            matches.get_flag("quiet"),
@@ -11572,7 +11689,7 @@ mod tests {
 		let matches = get_test_matches(&["1d", "file1.txt"]);
 		let (scripts, files) = get_scripts_files(&matches).expect("Should succeed");
 
-		assert_eq!(scripts, vec![ScriptValue::StringVal("1d".to_string())]);
+		assert_eq!(scripts, vec![ScriptValue::StringVal("1d".into())]);
 		assert_eq!(files, vec![PathBuf::from("file1.txt")]);
 	}
 
@@ -11581,7 +11698,7 @@ mod tests {
 		let matches = get_test_matches(&["-e", "s/foo/bar/", "file1.txt"]);
 		let (scripts, files) = get_scripts_files(&matches).expect("Should succeed");
 
-		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".to_string())]);
+		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".into())]);
 		assert_eq!(files, vec![PathBuf::from("file1.txt")]);
 	}
 
@@ -11599,7 +11716,7 @@ mod tests {
 		let matches = get_test_matches(&["-e", "s/foo/bar/", "file1.txt", "file2.txt"]);
 		let (scripts, files) = get_scripts_files(&matches).expect("Should succeed");
 
-		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".to_string())]);
+		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".into())]);
 		assert_eq!(files, vec![PathBuf::from("file1.txt"), PathBuf::from("file2.txt")]);
 	}
 
@@ -11608,7 +11725,7 @@ mod tests {
 		let matches = get_test_matches(&["s/foo/bar/", "file1.txt", "file2.txt"]);
 		let (scripts, files) = get_scripts_files(&matches).expect("Should succeed");
 
-		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".to_string())]);
+		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".into())]);
 		assert_eq!(files, vec![PathBuf::from("file1.txt"), PathBuf::from("file2.txt")]);
 	}
 
@@ -11670,7 +11787,7 @@ mod tests {
 		let matches = get_test_matches(&["-e", "s/foo/bar/"]);
 		let (scripts, files) = get_scripts_files(&matches).expect("Should succeed");
 
-		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".to_string())]);
+		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".into())]);
 		assert_eq!(files, vec![PathBuf::from("-")]); // Stdin should be used
 	}
 
@@ -11679,7 +11796,7 @@ mod tests {
 		let matches = get_test_matches(&["s/foo/bar/"]);
 		let (scripts, files) = get_scripts_files(&matches).expect("Should succeed");
 
-		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".to_string())]);
+		assert_eq!(scripts, vec![ScriptValue::StringVal("s/foo/bar/".into())]);
 		assert_eq!(files, vec![PathBuf::from("-")]); // Stdin should be used
 	}
 
@@ -11766,7 +11883,7 @@ mod tests {
 		let ctx = build_context(&matches, &ShellPaths::default(), Some(false));
 
 		assert!(ctx.in_place);
-		assert_eq!(ctx.in_place_suffix, Some(".bak".to_string()));
+		assert_eq!(ctx.in_place_suffix, Some(".bak".into()));
 	}
 
 	#[test]
@@ -11780,7 +11897,7 @@ mod tests {
 		assert!(ctx.in_place);
 		assert_eq!(ctx.in_place_suffix, None);
 		let (scripts, files) = get_scripts_files(&matches).expect("BSD invocation parses");
-		assert_eq!(scripts, vec![ScriptValue::StringVal("s/x/y/".to_string())]);
+		assert_eq!(scripts, vec![ScriptValue::StringVal("s/x/y/".into())]);
 		assert_eq!(files, vec![PathBuf::from("file.txt")]);
 	}
 

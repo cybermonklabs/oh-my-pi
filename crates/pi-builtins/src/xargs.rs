@@ -8,14 +8,14 @@ use std::{
 	ffi::{OsStr, OsString},
 	fmt::Display,
 	io::{self, Read, Write},
-	path::Path,
+	path::{Path, PathBuf},
 };
 
 use clap::{Arg, ArgAction, ArgMatches};
 
 use crate::host::{
 	CommandStatus, Host, RunningCommand, ShellCommand, Utility, command_line_too_long, line_bytes,
-	matches_parser, os_bytes_lossy,
+	matches_parser, os_bytes_lossy, os_string,
 };
 
 mod options {
@@ -37,7 +37,7 @@ mod options {
 }
 
 struct Options {
-	arg_file:                Option<String>,
+	arg_file:                Option<PathBuf>,
 	delimiter:               Option<u8>,
 	interactive:            bool,
 	exit_if_pass_char_limit: bool,
@@ -47,7 +47,8 @@ struct Options {
 	max_procs:               usize,
 	no_run_if_empty:         bool,
 	null:                    bool,
-	replace:                 Option<String>,
+	/// `-I`/`-i`'s replace string, as its bytes.
+	replace:                 Option<OsString>,
 	verbose:                 bool,
 }
 
@@ -443,17 +444,22 @@ impl Jobs {
 		if !self.interactive && !self.verbose {
 			return true;
 		}
-		let line = argv
-			.iter()
-			.map(|arg| arg.to_string_lossy())
-			.collect::<Vec<_>>()
-			.join(" ");
+		// The words' bytes, as they run.
+		let mut line = Vec::new();
+		for (at, arg) in argv.iter().enumerate() {
+			if at > 0 {
+				line.push(b' ');
+			}
+			line.extend_from_slice(&os_bytes_lossy(arg));
+		}
 		if !self.interactive {
 			// GNU-style `-t`: echo the command line about to run on stderr.
-			let _ = writeln!(host.stderr, "{line}");
+			line.push(b'\n');
+			let _ = host.stderr.write_all(&line);
 			return true;
 		}
-		let _ = write!(host.stderr, "{line} ?...");
+		line.extend_from_slice(b" ?...");
+		let _ = host.stderr.write_all(&line);
 		let _ = host.stderr.flush();
 		let mut response = Vec::new();
 		let mut byte = [0_u8; 1];
@@ -582,13 +588,13 @@ struct CommandBuilderOptions {
 	interactive: bool,
 	limiters:    LimiterCollection,
 	verbose:     bool,
-	replace:     Option<String>,
+	replace:     Option<OsString>,
 }
 impl CommandBuilderOptions {
 	fn new(
 		action: ExecAction,
 		mut limiters: LimiterCollection,
-		replace: Option<String>,
+		replace: Option<OsString>,
 	) -> Result<Self, ExhaustedCommandSpace> {
 		let initial_args = match &action {
 			ExecAction::Command(args) => args.iter().map(std::convert::AsRef::as_ref).collect(),
@@ -631,12 +637,11 @@ impl CommandBuilder<'_> {
 		let fixed = if let Some(replace_str) = &self.options.replace {
 			// Replace all occurrences in initial args with the extra arg,
 			// Thanks to `MaxArgsCommandSizeLimiter`, we only process a single extra arg
-			// here.
-			let replacement = self.extra_args[0].to_string_lossy();
-			argv.extend(initial_args.iter().map(|arg| {
-				let arg_str = arg.to_string_lossy();
-				OsString::from(arg_str.replace(replace_str, &replacement))
-			}));
+			// here. Both are bytes: `-I{} cat {}` opens the file the input names.
+			let replacement = os_bytes_lossy(&self.extra_args[0]);
+			argv.extend(
+				initial_args.iter().map(|arg| replace_bytes(arg, &os_bytes_lossy(replace_str), &replacement)),
+			);
 			// The whole line comes of one input argument: it is not split.
 			argv.len()
 		} else {
@@ -654,20 +659,37 @@ impl CommandBuilder<'_> {
 					// With `-I` the line is just `echo`; the input argument is printed.
 					let words =
 						if self.options.replace.is_some() { &self.extra_args[..] } else { &argv[1..] };
-					let _ = writeln!(
-						host.stdout,
-						"{}",
-						words
-							.iter()
-							.map(|arg| arg.to_string_lossy())
-							.collect::<Vec<_>>()
-							.join(" ")
-					);
+					// The words' bytes, as `echo` writes them.
+					let mut line = Vec::new();
+					for (at, arg) in words.iter().enumerate() {
+						if at > 0 {
+							line.push(b' ');
+						}
+						line.extend_from_slice(&os_bytes_lossy(arg));
+					}
+					line.push(b'\n');
+					let _ = host.stdout.write_all(&line);
 				}
 				Ok(())
 			},
 		}
 	}
+}
+
+/// `arg` with each occurrence of `from` replaced by `to`, as bytes.
+fn replace_bytes(arg: &OsStr, from: &[u8], to: &[u8]) -> OsString {
+	let arg = os_bytes_lossy(arg);
+	let mut out = Vec::with_capacity(arg.len());
+	let mut rest = &arg[..];
+	while !from.is_empty()
+		&& let Some(at) = memchr::memmem::find(rest, from)
+	{
+		out.extend_from_slice(&rest[..at]);
+		out.extend_from_slice(to);
+		rest = &rest[at + from.len()..];
+	}
+	out.extend_from_slice(rest);
+	os_string(&out)
 }
 
 enum InputSource {
@@ -774,7 +796,7 @@ impl ArgumentReader for WhitespaceDelimitedArgumentReader {
 		}
 
 		Ok(Some(Argument {
-			arg:  String::from_utf8_lossy_owned(result).into(),
+			arg:  os_string(&result),
 			kind: if terminated_by_newline {
 				ArgumentKind::HardTerminated
 			} else {
@@ -829,7 +851,7 @@ impl ArgumentReader for ByteDelimitedArgumentReader {
 				continue;
 			}
 			return Ok(Some(Argument {
-				arg:  String::from_utf8_lossy_owned(result).into(),
+				arg:  os_string(&result),
 				kind: ArgumentKind::HardTerminated,
 			}));
 		}
@@ -1002,7 +1024,7 @@ fn normalize_options<'a>(
 	host: &mut Host,
 	options: &'a Options,
 	matches: &'a ArgMatches,
-) -> (Option<usize>, Option<usize>, &'a Option<String>, Option<u8>) {
+) -> (Option<usize>, Option<usize>, &'a Option<OsString>, Option<u8>) {
 	let (max_args, max_lines, replace) =
 		match (options.max_args, options.max_lines, &options.replace) {
 			// These 3 options are mutually exclusive.
@@ -1079,7 +1101,8 @@ fn app() -> clap::Command {
 			Arg::new(options::ARG_FILE)
 				.short('a')
 				.long(options::ARG_FILE)
-				.help("Read arguments from the given file instead of stdin"),
+				.help("Read arguments from the given file instead of stdin")
+				.value_parser(clap::value_parser!(PathBuf)),
 		)
 		.arg(
 			Arg::new(options::DELIMITER)
@@ -1166,7 +1189,7 @@ fn app() -> clap::Command {
 				.short('i')
 				.num_args(0..=1)
 				.require_equals(true)
-				.value_parser(clap::value_parser!(String))
+				.value_parser(clap::value_parser!(OsString))
 				.value_name("R")
 				.help("If R is specified, the same as -I R; otherwise, the same as -I {}"),
 		)
@@ -1181,7 +1204,7 @@ fn app() -> clap::Command {
                     (mutually exclusive with -L and -n)",
 				)
 				.overrides_with(options::REPLACE)
-				.value_parser(clap::value_parser!(String)),
+				.value_parser(clap::value_parser!(OsString)),
 		)
 }
 
@@ -1189,8 +1212,8 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 
 	let options = Options {
 		arg_file:                matches
-			.get_one::<String>(options::ARG_FILE)
-			.map(std::borrow::ToOwned::to_owned),
+			.get_one::<PathBuf>(options::ARG_FILE)
+			.cloned(),
 		delimiter:               matches.get_one::<u8>(options::DELIMITER).copied(),
 		interactive:             matches.get_flag(options::INTERACTIVE),
 		exit_if_pass_char_limit: matches.get_flag(options::EXIT),
@@ -1209,8 +1232,8 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 			.find_map(|&option| {
 				matches.contains_id(option).then(|| {
 					matches
-						.get_one::<String>(option)
-						.map_or_else(|| "{}".to_string(), std::borrow::ToOwned::to_owned)
+						.get_one::<OsString>(option)
+						.map_or_else(|| OsString::from("{}"), std::borrow::ToOwned::to_owned)
 				})
 			}),
 		verbose:                 matches.get_flag(options::VERBOSE),
@@ -1252,12 +1275,12 @@ fn do_xargs(matches: &ArgMatches, host: &mut Host) -> Result<CommandResult, Xarg
 	let args: Box<dyn ArgumentReader> = match (&options.arg_file, delimiter) {
 		(Some(path), Some(delimiter)) => {
 			let file = host.fs().open(host.resolve(path))
-				.map_err(|e| format!("Failed to open {path}: {e}"))?;
+				.map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
 			Box::new(ByteDelimitedArgumentReader::new(file, delimiter))
 		},
 		(Some(path), None) => {
 			let file = host.fs().open(host.resolve(path))
-				.map_err(|e| format!("Failed to open {path}: {e}"))?;
+				.map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
 			Box::new(WhitespaceDelimitedArgumentReader::new(file))
 		},
 		(None, Some(delimiter)) => Box::new(ByteDelimitedArgumentReader::stdin(delimiter)),

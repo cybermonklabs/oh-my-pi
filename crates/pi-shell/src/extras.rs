@@ -207,6 +207,13 @@ pub(crate) fn invocation(
 		.iter()
 		.map(|(name, value)| (name.to_str_lossy().into_owned(), value.to_str_lossy().into_owned()))
 		.collect();
+	// The bytes of each value that is not UTF-8: `TMPDIR=$'\xff' mktemp`
+	// makes its file in the directory whose name is that byte.
+	invocation.env_bytes = env
+		.iter()
+		.filter(|(_, value)| value.to_str().is_err())
+		.map(|(name, value)| (name.to_str_lossy().into_owned(), value.to_os_str_lossy().into_owned()))
+		.collect();
 	let [stdin, stdout, stderr] = stdio;
 	invocation.stdio = [open_fd(stdin, false), open_fd(stdout, true), open_fd(stderr, true)];
 	// `2>&1` puts one fd object in both slots; the extra's duplicates of a

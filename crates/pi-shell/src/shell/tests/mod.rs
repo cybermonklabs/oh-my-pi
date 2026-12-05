@@ -12,6 +12,7 @@ use crate::proctree;
 
 mod builtins;
 mod env_cwd;
+mod name_bytes;
 #[cfg(unix)]
 mod output_drain;
 mod process_control;
