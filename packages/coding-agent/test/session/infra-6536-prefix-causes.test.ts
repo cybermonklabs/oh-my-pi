@@ -9221,6 +9221,59 @@ it.each([
 	60_000,
 );
 
+// A `/btw` side turn declares the run's tools only to keep the cached prefix: it runs no tool call its reply makes, so
+// it takes no tool call, as a main-loop turn that takes none does. It must send the run's tools and system prompt and,
+// while an attached tool is one the provider runs itself (Umans' `web_search`), the wire-level `tool_choice: none`, or
+// the provider may run its search for the side question.
+it("O13: a /btw side turn sends the run's tools and system prompt and takes no tool call while the provider runs an attached tool", async () => {
+	const requests = await withUmansWebSearchSession(
+		turn => answer(turn, { cacheWriteTokens: 100 }),
+		async session => {
+			await session.prompt("task");
+			await runBtwTurn(session, {
+				question: "Which build tool does this project use?",
+				conversationKey: "btw:provider-run-tool",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			});
+		},
+	);
+
+	expect(requests).toHaveLength(2);
+	const [prompted, side] = requests;
+	if (!prompted || !side) throw new Error("Expected the run's request and the side request");
+	// Precondition: the run's request sends no tool_choice.
+	expect(prompted.tool_choice).toBeUndefined();
+	expect({ tools: side.tools, system: side.system, tool_choice: side.tool_choice }).toEqual({
+		tools: prompted.tools,
+		system: prompted.system,
+		tool_choice: { type: "none" },
+	});
+}, 60_000);
+
+// With no attached tool the provider runs itself, the same `/btw` side turn sends no `tool_choice`: it continues the
+// run's request and keeps its tool choice and thinking settings, which Anthropic keys the cached messages on.
+it("O13: a /btw side turn with no tool the provider runs sends no tool_choice and continues the run's request", async () => {
+	const requests = await withForcedChoiceSession(
+		"claude-opus-5-5",
+		gatewayModelsYml(),
+		ThinkingLevel.High,
+		turn => answer(turn, { cacheWriteTokens: 100 }),
+		async session => {
+			await session.prompt("task");
+			await runBtwTurn(session, {
+				question: "Which build tool does this project use?",
+				conversationKey: "btw:no-provider-run-tool",
+				onTextDelta: () => {},
+				signal: new AbortController().signal,
+			});
+		},
+	);
+
+	expect(requests).toHaveLength(2);
+	expectEachContinuesWithSettings(requests);
+}, 60_000);
+
 /** `reply`, its stream held after its content block until `gate` settles: the block streamed, the reply not ended. */
 function heldAfterBlock(reply: Response, gate: () => Promise<void>): Response {
 	const body = reply.text();

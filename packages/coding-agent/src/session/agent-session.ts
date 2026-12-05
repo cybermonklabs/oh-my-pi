@@ -94,7 +94,7 @@ import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/provider
 import type { OpenAIResponsesPrefixStore } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 import { filterAppendOnlyMessages, isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { onProviderFallback } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
-import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { isAnthropicMessagesModel, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -17095,7 +17095,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model.provider,
 		);
 
-		if (args.tools === false) options.toolChoice = "none";
+		if (args.tools === false) {
+			options.toolChoice = "none";
+		} else if (isAnthropicMessagesModel(model)) {
+			// A side turn runs no tool call its reply makes, so on Anthropic Messages it goes out as a main-loop turn that
+			// takes no tool call does: `none` with `toolFreeTurn`. The adapter keeps the tools (for the cached prefix) and
+			// sends no `tool_choice`, as the main requests do, unless the request as sent declares a tool the provider runs
+			// itself, which only `tool_choice: none` keeps from running. Elsewhere `none` can take the tools off the
+			// request (Bedrock Converse with no tool history, GitLab Duo Workflow), so the side turn sends the main
+			// requests' default.
+			options.toolChoice = "none";
+			options.toolFreeTurn = true;
+		}
 
 		let providerReplyText = "";
 		let emittedReplyText = "";
