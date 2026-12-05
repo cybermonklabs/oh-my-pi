@@ -26,7 +26,6 @@ import {
 	cfgOmitThinking,
 	cfgThinkingProgressUpdates,
 	cfgProvidersAnthropicServerSideFallback,
-	cfgProvidersAnthropicServerSideFallbackModels,
 	cfgProvidersAnthropicCacheKeepalive,
 	cfgProvidersAnthropicSlowMode,
 	cfgProvidersCacheRetention,
