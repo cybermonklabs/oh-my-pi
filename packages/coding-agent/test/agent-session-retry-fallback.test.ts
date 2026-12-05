@@ -1904,9 +1904,17 @@ describe("AgentSession retry fallback", () => {
 		cfgRetryUsageReservePolicy.override(settings, "fail-closed");
 		expect(cfgRetryUsageReservePolicy.get(settings)).toBe("fail-closed");
 
-		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
+		// The run's route hook ends the run with the usage check's refusal, before it reads the usage again.
+		await session.prompt("Do not spend reserve");
+		await session.waitForIdle();
+		expect(session.lastRouteStop).toMatchObject({
+			code: "no_route",
+			retryable: false,
+			route: `${primaryModel.provider}/${primaryModel.id}`,
+		});
+		expect(session.lastRouteStop?.reason).toContain("reserve policy is fail-closed");
 		expect(confirmFallback).toHaveBeenCalledTimes(1);
-		// The run's route hook reads the usage once more before the pre-call checks.
+		// The first prompt's run's route hook reads the usage once more before the pre-call checks.
 		expect(usageHealth).toHaveBeenCalledTimes(4);
 	});
 	it("reselects a healthy same-provider account before considering a model fallback", async () => {
@@ -3514,7 +3522,14 @@ describe("AgentSession retry fallback", () => {
 			modelRegistry,
 		});
 
-		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
+		await session.prompt("Do not spend reserve");
+		await session.waitForIdle();
+		expect(session.lastRouteStop).toMatchObject({
+			code: "no_route",
+			retryable: false,
+			route: `${primaryModel.provider}/${primaryModel.id}`,
+		});
+		expect(session.lastRouteStop?.reason).toContain("reserve policy is fail-closed");
 	});
 
 	it("does not degrade Fireworks Fast or retry a chain after queued fail-closed preflight", async () => {
@@ -3861,7 +3876,12 @@ describe("AgentSession retry fallback", () => {
 		await healthStarted.promise;
 		await session.setModelTemporary(selectedModel, undefined, { ephemeral: true });
 		releaseHealth.resolve();
-		await expect(prompting).rejects.toThrow(`reserve reached for ${selectedModel.provider}/${selectedModel.id}`);
+		await prompting;
+		await session.waitForIdle();
+		expect(session.lastRouteStop?.code).toBe("no_route");
+		expect(session.lastRouteStop?.reason).toContain(
+			`reserve reached for ${selectedModel.provider}/${selectedModel.id}`,
+		);
 
 		expect(usageHealth).toHaveBeenCalledTimes(2);
 		expect(usageChecks).toEqual([primaryModel.id, selectedModel.id]);

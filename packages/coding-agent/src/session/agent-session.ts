@@ -1204,6 +1204,12 @@ type ScheduledAgentContinueOptions = {
 	onError?: (error: unknown) => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
+	/**
+	 * A resume's continuation: a refusal of the usage check before its run is that run's, whose route hook ends it
+	 * with the stop the resume reports ({@link AgentSession.resume}). Any other continuation the check refuses starts
+	 * no run, so no hidden prompt it carries is recorded.
+	 */
+	refusalEndsRun?: true;
 };
 
 type ScheduledAgentContinueRequest = {
@@ -1932,6 +1938,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#modeExitDrainSuppressionDepth = 0;
 	#usagePreflightReadyForNextModelCall = false;
 	#usagePreflightReadyModel: Model | undefined;
+	/**
+	 * The `no_route` stop with which the usage check before a run refused it (the `fail-closed` reserve policy): the
+	 * run starts, and its route hook ends it with this stop ({@link #chooseRoute}).
+	 */
+	#usageRefusal: AgentRouteStop | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
 	/**
@@ -5406,11 +5417,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * when the router passed it over for its key alone, else the first candidate it passed over so): its own key
 	 * resolution fails the request, and the retry rule decides. When there is none, every candidate is above the
 	 * effort cap or held back by the turn's own tests: the run ends with the stop `no_route` (not retryable, naming
-	 * the requested model) and sends nothing. A requested model written while the router answered (a person's
-	 * choice during a key read) is chosen for again before anything is installed, so no choice made for an earlier
-	 * requested model serves the run.
+	 * the requested model) and sends nothing. A run the usage check before it refused (the `fail-closed` reserve
+	 * policy, {@link #usageRefusal}) ends with that check's `no_route` stop the same way, before the router is asked.
+	 * A requested model written while the router answered (a person's choice during a key read) is chosen for again
+	 * before anything is installed, so no choice made for an earlier requested model serves the run.
 	 */
 	async #chooseRoute({ model: serving, signal }: AgentRouteRequest): Promise<AgentRouteChoice> {
+		const usageRefusal = this.#usageRefusal;
+		if (usageRefusal) {
+			this.#usageRefusal = undefined;
+			return this.#blockRun(usageRefusal);
+		}
 		for (;;) {
 			const requested = this.#requestedModel ?? serving;
 			const answer = await this.#router.choose({ ...this.#recovery.routeRequest(requested), signal });
@@ -5421,27 +5438,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return this.#routeChoice(answer.candidate, serving);
 				case "wait":
 					return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
-				case "blocked": {
-					const stop = this.#router.stopFor(answer.cooling);
-					this.emitNotice("error", stop.reason, "model-router");
-					return { blocked: stop };
-				}
+				case "blocked":
+					return this.#blockRun(this.#router.stopFor(answer.cooling));
 				case "none": {
 					const keyless = keylessServing(answer.keyless, [requested]);
 					if (keyless) return this.#routeChoice(keyless, serving);
 					const ceiling = this.#models.thinkingLevelCeiling;
-					const stop = noRouteStop(
-						requested,
-						`No model this turn can use may serve it: ${formatModelStringWithRouting(requested)} and the models of its chain are ${ceiling === undefined ? "" : `above the effort cap (${ceiling}) or `}passed over by the turn (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so the turn ends without a request.`,
+					return this.#blockRun(
+						noRouteStop(
+							requested,
+							`No model this turn can use may serve it: ${formatModelStringWithRouting(requested)} and the models of its chain are ${ceiling === undefined ? "" : `above the effort cap (${ceiling}) or `}passed over by the turn (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so the turn ends without a request.`,
+						),
 					);
-					this.emitNotice("error", stop.reason, "model-router");
-					return { blocked: stop };
 				}
 				case "aborted":
 					// The run ends at its first boundary, as every aborted run does.
 					return { model: serving };
 			}
 		}
+	}
+
+	/**
+	 * The route hook's answer that ends the run with `stop` before any request: the run records its input, its
+	 * `agent_end` carries the stop, and the `model-router` notice says why.
+	 */
+	#blockRun(stop: AgentRouteStop): AgentRouteChoice {
+		this.emitNotice("error", stop.reason, "model-router");
+		return { blocked: stop };
 	}
 
 	/**
@@ -7767,6 +7790,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const preflight = await this.#runQueuedUsageAwarePreflight(
 					signal,
 					hasQueuedInput ? hasContinueInput : undefined,
+					request.options.refusalEndsRun === true,
 				);
 				if (preflight === "no-queued-input") return { status: preflight };
 				if (!preflight) return { status: "skipped", reason: "session-unavailable" };
@@ -7944,6 +7968,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#activeAgentContinue = undefined;
 					}
 					this.#usagePreflightReadyForNextModelCall = false;
+					this.#usageRefusal = undefined;
 					this.#endInFlight(inFlightEpoch);
 					void this.#finishTurnObservation(observation, outcome?.status === "failed" ? outcome.error : undefined);
 				}
@@ -10027,6 +10052,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #runQueuedUsageAwarePreflight(
 		signal?: AbortSignal,
 		hasInput?: () => boolean,
+		refusalEndsRun = false,
 	): Promise<boolean | "no-queued-input"> {
 		const generation = this.#promptGeneration;
 		let queue: QueuedUsagePreflight | undefined;
@@ -10043,7 +10069,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		try {
 			if (hasInput?.() === false) return "no-queued-input";
-			const allowed = await this.#runUsageAwarePreflight(signal, queue?.signal);
+			const allowed = await this.#runUsageAwarePreflight(signal, queue?.signal, refusalEndsRun);
 			// An interrupted preflight is not a usage denial. Its queue is still
 			// owned by the next turn, so it must not block the post-abort drain.
 			if (signal?.aborted || this.#promptGeneration !== generation) return false;
@@ -10065,14 +10091,31 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #runUsageAwarePreflightForNextModelCall(signal?: AbortSignal): Promise<boolean> {
-		const allowed = await this.#runUsageAwarePreflight(signal);
+	/**
+	 * The usage check of a run that starts at once: a prompt's, a triggered message's, or an automatic prompt's
+	 * ({@link #runUsageAwarePreflight}).
+	 */
+	async #runUsageAwarePreflightForNextModelCall(refusalEndsRun: boolean): Promise<boolean> {
+		const allowed = await this.#runUsageAwarePreflight(undefined, undefined, refusalEndsRun);
 		this.#usagePreflightReadyForNextModelCall = allowed;
 		this.#usagePreflightReadyModel = allowed ? this.model : undefined;
 		return allowed;
 	}
 
-	async #runUsageAwarePreflight(signal?: AbortSignal, queueSignal?: AbortSignal): Promise<boolean> {
+	/**
+	 * The usage check before a model call. True when the call may go: its route is healthy, or the check cooled a spent
+	 * route so the next run's route hook serves the turn on its fallback. With `refusalEndsRun` (a caller's turn: a
+	 * prompt, a triggered message, a resume; a run starts after the check, before any model call), a refusal (the
+	 * `fail-closed` reserve policy's `no_route` stop) is that run's: it starts, and its route hook ends it with that
+	 * stop ({@link #usageRefusal}), so every caller of a refused turn reads the result of a run no route may serve.
+	 * Without it (a check inside a run, or before an automatic continuation, whose hidden prompt no run may record),
+	 * the refusal throws.
+	 */
+	async #runUsageAwarePreflight(
+		signal?: AbortSignal,
+		queueSignal?: AbortSignal,
+		refusalEndsRun = false,
+	): Promise<boolean> {
 		if (signal?.aborted) return false;
 		const generation = this.#promptGeneration;
 
@@ -10098,7 +10141,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} catch (error) {
 					if (preflightSignal.aborted || this.#promptGeneration !== generation) return false;
 					if (this.model !== model && !modelsAreEqual(this.model, model)) continue;
-					throw error;
+					if (!refusalEndsRun || !(error instanceof ModelCooldownError)) throw error;
+					this.#usageRefusal = error.stop;
+					return true;
 				}
 			}
 		} finally {
@@ -11919,9 +11964,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * @throws {AgentBusyError} when another turn claims the session between the interrupt and the continuation.
 	 * @throws {Error} when there is no conversation to resume.
-	 * @throws {ModelCooldownError} when every route the continuation may take is cooling past `retry.maxDelayMs`:
-	 *   its `stop` has the code `model_cooldown` (retryable), the route whose cooldown ends soonest and that
-	 *   deadline. The input stays in the session for the next turn.
+	 * @throws {ModelCooldownError} when the continuation's run ended before any request: every route it may take is
+	 *   cooling past `retry.maxDelayMs` (its `stop` has the code `model_cooldown`, retryable, the route whose
+	 *   cooldown ends soonest and that deadline), or no route may serve it (`no_route`, not retryable, naming the
+	 *   requested model; the `fail-closed` usage reserve policy's refusal among them). The input stays in the session
+	 *   for the next turn.
 	 */
 	async resume(options?: { origin?: InputOrigin }): Promise<void> {
 		if (!this.isStreaming) return this.#resumeIdle();
@@ -11975,7 +12022,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#noteUserTurn();
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
-			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt] });
+			this.#scheduleAgentContinue({ source: "manual-continue", turnRecords: [prompt], refusalEndsRun: true });
 			onScheduled?.();
 			await this.#waitForPostPromptRecovery();
 		}
@@ -12366,6 +12413,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dispatchResult = await this.#promptWithMessage(message, expandedText, {
 				...options,
 				followUpBatch: followUps,
+				refusalEndsRun: true,
 				images: normalizedImages,
 				prependMessages:
 					preludeMessages.length > 0 ||
@@ -12621,6 +12669,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const dispatchResult = await this.#promptWithMessage(preparedMessage, textContent, {
 			...options,
 			followUpBatch: followUps,
+			refusalEndsRun: true,
 			prependMessages:
 				keywordNotices.length > 0 || openingModelNotice || openingImageNotice
 					? [
@@ -13183,6 +13232,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
+			/** A caller's prompt: the usage check's refusal ends this prompt's run ({@link #runUsageAwarePreflight}). */
+			refusalEndsRun?: boolean;
 			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
@@ -13210,7 +13261,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const autoPrewalkTask = this.#isAutoPrewalkTask(message);
 			if (autoPrewalkTask) await this.#prewalk.beginAutoTask();
 			const autoPrewalk = autoPrewalkTask ? this.#prewalk.classifyAuto(expandedText, setupAbort.signal) : undefined;
-			if (!(await logger.time("prompt:usagePreflight", () => this.#runUsageAwarePreflightForNextModelCall()))) {
+			const refusalEndsRun = options?.refusalEndsRun === true;
+			if (
+				!(await logger.time("prompt:usagePreflight", () =>
+					this.#runUsageAwarePreflightForNextModelCall(refusalEndsRun),
+				))
+			) {
 				return false;
 			}
 			// A capped session hands the prompt back rather than start a run whose first request it refuses.
@@ -13469,6 +13525,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// setup step that failed) leaves no run for that preparation to govern. One committed since is a later run's.
 			if (unstartedRun !== undefined && this.#preparedRun === unstartedRun) this.#preparedRun = undefined;
 			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usageRefusal = undefined;
 			this.#promptSentWithheldChanges = false;
 			// Client ownership is released by #prompt's bracket, which settles
 			// after this frame returns; its wake re-checks parked steers
@@ -14565,9 +14622,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  whose preparation an abort cancels stays in the transcript without a turn, and one whose
 	 *  preparation a run outlasts goes to that run as an aside; with `callerKeepsMessage` the
 	 *  caller keeps it in both cases instead. The stop the dispatched turn ended with goes to
-	 *  `outcome.routeStop`, and so does the `no_route` stop of a fail-closed usage refusal before
-	 *  dispatch (no turn runs; the message stays in the session, kept by the caller with
-	 *  `callerKeepsMessage`). */
+	 *  `outcome.routeStop`: the `no_route` stop of a `fail-closed` usage refusal too, with which the turn's route hook
+	 *  ends its run (the message is recorded, as in any run its route hook ends). */
 	async #promptAgentInitiatedMessage(
 		message: CustomMessage,
 		outcome: PromptDispatchOutcome,
@@ -14592,8 +14648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#turnSetupAbortControllers.add(setupAbort);
 		let runStartedMeanwhile = false;
 		try {
-			// No route may take the turn now (the preflight refused, or its fail-closed policy refused with the stop
-			// `no_route`): the message stays in the session for the next turn, and a refusal still reaches the sender.
+			// The preflight failed, or an abort ended it: the message stays in the session for the next turn.
 			const keepWithoutTurn = async (): Promise<void> => {
 				if (!options?.callerKeepsMessage && !(await this.#sessionGenerationChanged(sessionGeneration))) {
 					this.#recordWithoutTurn([message]);
@@ -14601,16 +14656,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			let allowed: boolean;
 			try {
-				allowed = await this.#runUsageAwarePreflightForNextModelCall();
+				allowed = await this.#runUsageAwarePreflightForNextModelCall(true);
 			} catch (error) {
 				await keepWithoutTurn();
 				if (setupAbort.signal.aborted) throw error;
-				// A fail-closed usage policy refused every route: the sender reads its stop, as it reads the stop the
-				// run's route hook ends a run with (`sendCustomMessage` rejects with it).
-				if (error instanceof ModelCooldownError) {
-					outcome.routeStop = error.stop;
-					return false;
-				}
 				logger.warn("Usage preflight refused an agent-initiated turn", {
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -14662,6 +14711,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The per-turn before_agent_start override lives only for this turn; a run that started meanwhile owns it.
 			if (!runStartedMeanwhile) this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
+			this.#usageRefusal = undefined;
 			this.#recovery.setAcceptTerminalEmptyStop(false);
 			this.#endInFlight(inFlightEpoch);
 			custody.release();

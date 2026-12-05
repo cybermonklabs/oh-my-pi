@@ -3090,7 +3090,8 @@ export class TurnRecovery {
 		const reservePolicy = cfgRetryUsageReservePolicy.get(this.#host.settings);
 		if (reservePolicy === "fail-closed") {
 			// No route may take the turn: the policy spends no reserve or depleted usage, and selects no fallback for it.
-			// The turn ends with the stop the run's route hook gives when no route may serve (`no_route`).
+			// Before a run, the session hands this `no_route` stop to the run, whose route hook ends it with the stop;
+			// inside a run, the refused call ends the run.
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
 			throw new ModelCooldownError(
 				noRouteStop(
