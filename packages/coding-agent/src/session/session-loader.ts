@@ -225,6 +225,11 @@ export function parseSessionContent(content: string): SessionLoadResult {
 const SESSION_HEADER_READ_LIMIT = 1024 * 1024;
 /** First read; holds the title slot and any real header, so the full limit is read only for outliers. */
 const SESSION_HEADER_FIRST_READ = 16 * 1024;
+/**
+ * The prefix {@link probeSessionFile} reads of a streamed transcript for its header: the 256-byte title slot and
+ * an ordinary header fit, where a first page of the storage's chunks is a megabyte or more.
+ */
+const SESSION_HEADER_PROBE_BYTES = 4096;
 
 /** {@link sessionHeaderIdFromPrefix} result when the window ends inside the first record. */
 const HEADER_INCOMPLETE = Symbol("header-incomplete");
@@ -267,11 +272,32 @@ export async function readSessionHeaderId(
  * `final` is false (more of the file can be read).
  */
 function sessionHeaderIdFromPrefix(prefix: Uint8Array, final: boolean): string | undefined | typeof HEADER_INCOMPLETE {
+	const first = firstRecordFromPrefix(prefix, final);
+	if (first === HEADER_INCOMPLETE) return first;
+	return isValidSessionHeader(first.entry) ? first.entry.id : undefined;
+}
+
+/**
+ * The first record of a file's leading bytes and the title slot before it,
+ * if the first line is one. Parses only that record, which may span lines (a
+ * pretty-printed header); `entry` is undefined when the first record is no
+ * JSON object. {@link HEADER_INCOMPLETE} when that record runs past `prefix`
+ * and `final` is false (more of the file can be read).
+ */
+function firstRecordFromPrefix(
+	prefix: Uint8Array,
+	final: boolean,
+): { entry: FileEntry | undefined; slot: SessionTitleUpdate | undefined } | typeof HEADER_INCOMPLETE {
 	let records = prefix;
+	let slot: SessionTitleUpdate | undefined;
 	const newline = prefix.indexOf(0x0a);
 	if (newline !== -1) {
 		const firstLine = new TextDecoder().decode(prefix.subarray(0, newline)).trim();
-		if (firstLine && parseTitleSlotLine(firstLine)) records = prefix.subarray(newline + 1);
+		const slotEntry = firstLine ? parseTitleSlotLine(firstLine) : undefined;
+		if (slotEntry) {
+			slot = titleUpdateFromSlot(slotEntry);
+			records = prefix.subarray(newline + 1);
+		}
 	}
 	// Like the full parser, skip blank lines (and other JSON whitespace) before the first record.
 	let start = 0;
@@ -281,14 +307,13 @@ function sessionHeaderIdFromPrefix(prefix: Uint8Array, final: boolean): string |
 		start++;
 	}
 	records = records.subarray(start);
-	if (records.length === 0) return final ? undefined : HEADER_INCOMPLETE;
+	if (records.length === 0) return final ? { entry: undefined, slot } : HEADER_INCOMPLETE;
 	// A header is an object; anything else is not a session file.
-	if (records[0] !== 0x7b) return undefined;
+	if (records[0] !== 0x7b) return { entry: undefined, slot };
 	const text = new TextDecoder().decode(records);
 	const end = jsonContainerEnd(text, 0);
-	if (end === -1) return final ? undefined : HEADER_INCOMPLETE;
-	const entry = tryParseJson<FileEntry>(text.slice(0, end)) ?? undefined;
-	return isValidSessionHeader(entry) ? entry.id : undefined;
+	if (end === -1) return final ? { entry: undefined, slot } : HEADER_INCOMPLETE;
+	return { entry: tryParseJson<FileEntry>(text.slice(0, end)) ?? undefined, slot };
 }
 
 /**
@@ -911,9 +936,12 @@ export async function visitSessionFile(
 /**
  * The header of the session at `filePath`, read the cheapest way: a
  * transcript {@link visitSessionFile} would read whole is loaded and returned
- * too, so a caller need not read it twice; a streamed one yields its header
- * alone, read again from its start when a full rewrite or delete raced it
- * (`SessionReadConflictError`). Missing files follow {@link loadSessionFile}.
+ * too, so a caller need not read it twice; of a streamed one only its first
+ * {@link SESSION_HEADER_PROBE_BYTES} are read, which hold the title slot and
+ * any ordinary header. A header that is not whole and valid in them is
+ * streamed instead, read again from its start when a full rewrite or delete
+ * raced it (`SessionReadConflictError`). Missing files follow
+ * {@link loadSessionFile}.
  */
 export async function probeSessionFile(
 	filePath: string,
@@ -931,6 +959,19 @@ export async function probeSessionFile(
 		const first = loaded.entries[0];
 		return { header: isValidSessionHeader(first) ? first : undefined, loaded };
 	}
+	try {
+		const [prefix] = await storage.readTextSlices(filePath, SESSION_HEADER_PROBE_BYTES, 0);
+		// The transcript is 8 MiB or more, so the prefix is never the whole of it.
+		const first = firstRecordFromPrefix(new TextEncoder().encode(prefix), false);
+		if (first !== HEADER_INCOMPLETE && isValidSessionHeader(first.entry)) {
+			applyTitleSlot(first.entry, first.slot);
+			return { header: first.entry, loaded: undefined };
+		}
+	} catch (caught) {
+		await missingSessionVisit(caught, filePath, storage, options);
+		return { header: undefined, loaded: undefined };
+	}
+	// A header past the prefix, or a first record that is none: the stream skips malformed records as a load does.
 	// A full rewrite or delete can race the stream between its chunks.
 	return retryRacedRead(async () => {
 		const probe: { header?: SessionHeader } = {};

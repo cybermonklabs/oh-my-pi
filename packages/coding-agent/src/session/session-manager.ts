@@ -63,6 +63,7 @@ import {
 	wholeTargetsOf,
 } from "./cold-entries";
 import {
+	carryOf,
 	type ColdBoundary,
 	coldBoundary,
 	coldCutPathIndex,
@@ -112,6 +113,7 @@ import {
 	lastSelfSelectedLeafId,
 	type NewSessionOptions,
 	type ResetBoundaryEntry,
+	type ResumeRecord,
 	type ServiceTierChangeEntry,
 	sessionEntryLeafId,
 	type SessionEntry,
@@ -163,6 +165,15 @@ import {
 	visitSessionFile,
 } from "./session-loader";
 import { generateId, lacksEntryId, SessionEntryMigration, UnindexedCount } from "./session-migrations";
+import {
+	addEntryUsage,
+	buildResumeRecord,
+	emptyUsageStatistics,
+	entryUsage,
+	holdResumeRecord,
+	refreshedResumeRecord,
+	taskUsageFrom,
+} from "./resume-record";
 import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
@@ -576,37 +587,6 @@ function resolveBreadcrumbToInteractiveRoot(sessionFile: string, storage: Sessio
 	return current;
 }
 
-function emptyUsageStatistics(): UsageStatistics {
-	return {
-		input: 0,
-		output: 0,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 0,
-		orchestrationInput: 0,
-		orchestrationOutput: 0,
-		orchestrationCacheRead: 0,
-		premiumRequests: 0,
-		cost: 0,
-		subagentCost: 0,
-	};
-}
-
-function taskUsageFrom(details: unknown): Usage | undefined {
-	if (details === null || typeof details !== "object") return undefined;
-	const maybeUsage = (details as Record<string, unknown>).usage;
-	return maybeUsage !== null && typeof maybeUsage === "object" ? (maybeUsage as Usage) : undefined;
-}
-
-function entryUsage(entry: SessionEntry): Usage | undefined {
-	if (entry.type === "model_usage") return entry.usage;
-	if (entry.type !== "message") return undefined;
-	const message = entry.message;
-	if (message.role === "assistant") return message.usage;
-	if (message.role === "toolResult" && message.toolName === "task") return taskUsageFrom(message.details);
-	return undefined;
-}
-
 /** Complete incomplete assistant usage in loaded history; returns how many messages were repaired. */
 function normalizeLoadedUsage(entries: SessionEntry[]): number {
 	let repaired = 0;
@@ -621,20 +601,6 @@ function normalizeLoadedUsage(entries: SessionEntry[]): number {
 /** Report the assistant messages a load completed the usage of. */
 function warnRepairedUsage(count: number): void {
 	if (count > 0) logger.warn("Loaded assistant messages with incomplete usage", { count });
-}
-
-function addUsage(target: UsageStatistics, usage: Usage | undefined): void {
-	if (!usage) return;
-	target.input += usage.input;
-	target.output += usage.output;
-	target.cacheRead += usage.cacheRead;
-	target.cacheWrite += usage.cacheWrite;
-	target.totalTokens += usage.totalTokens;
-	target.orchestrationInput += usage.orchestration?.input ?? 0;
-	target.orchestrationOutput += usage.orchestration?.output ?? 0;
-	target.orchestrationCacheRead += usage.orchestration?.cacheRead ?? 0;
-	target.premiumRequests += usage.premiumRequests ?? 0;
-	target.cost += usage.cost.total;
 }
 
 /**
@@ -855,13 +821,7 @@ export class SessionEntryIndex {
 			else this.#labels.delete(entry.targetId);
 		}
 
-		const usage = entryUsage(entry);
-		addUsage(this.#usage, usage);
-		// Completed `task` results carry the child's spend; tracked apart so the
-		// status line can split the session's own cost from its subagents'.
-		if (usage && entry.type === "message" && entry.message.role === "toolResult") {
-			this.#usage.subagentCost += usage.cost.total;
-		}
+		addEntryUsage(this.#usage, entry);
 	}
 
 	has(id: string): boolean {
@@ -3525,12 +3485,23 @@ export class SessionManager {
 	 * that form, so the store gets the same bytes whether the entry is cold or
 	 * whole ({@link maskSessionEntry}). An `entry_patch` record stays one line,
 	 * each of its patches masked by the rules of the entry this manager holds
-	 * under its id ({@link maskEntryPatchRecord}).
+	 * under its id ({@link maskEntryPatchRecord}). Without its patches (a full
+	 * rewrite, which writes each patch into its target's line), a compaction's
+	 * resume record copies again each entry this manager holds, as that entry's
+	 * line now holds it ({@link refreshedResumeRecord}).
 	 */
 	#lineFor(entry: FileEntry, mask = this.storeMask(), withoutPatches = false): string {
 		const record = coldEntryForPersistence(entry);
 		const read = record ?? entry;
-		const source = withoutPatches ? withoutEntryPatches(read) : read;
+		let source = withoutPatches ? withoutEntryPatches(read) : read;
+		if (withoutPatches && source.type === "compaction" && source.resume) {
+			const resume = refreshedResumeRecord(
+				source.resume,
+				id => this.#index.get(id),
+				target => JSON.parse(this.#lineFor(target, mask)) as SessionEntry,
+			);
+			source = { ...source, resume };
+		}
 		const form = record === undefined ? "live" : "record";
 		const masked = isEntryPatchRecord(source)
 			? maskEntryPatchRecord(source, this.#index, mask, form)
@@ -5342,6 +5313,9 @@ export class SessionManager {
 					repairedUsage++;
 				}
 				if (fork?.resetInheritedCost) SessionManager.#resetInheritedUsageCost(entry);
+				// A resume record holds the source's spend and copies of its entries as the source holds them, which
+				// these forks change: the copy goes without it, and a resume of it reads its entries in whole.
+				if ((fork?.resetInheritedCost || fork?.seance) && entry.type === "compaction") delete entry.resume;
 				if (fork?.seance && entry.type === "session_init") entry = SessionManager.#neutralizedSessionInit(entry);
 				// The source's list candidates belong to its requested model, not to the consult, whose own model list
 				// alone gives it candidates: an inert copy keeps the tree position, and no restore reads it.
@@ -7655,6 +7629,10 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/**
+	 * Append a compaction as a child of the current leaf, then advance the leaf. The entry carries
+	 * its resume record, built before any reader sees the entry ({@link #resumeRecordFor}).
+	 */
 	appendCompaction<T = unknown>(
 		summary: string,
 		shortSummary: string | undefined,
@@ -7683,8 +7661,46 @@ export class SessionManager {
 			fromExtension: options.fromExtension,
 			preserveData: options.preserveData,
 		};
+		const resume = this.#resumeRecordFor(entry);
+		if (resume) holdResumeRecord(entry, resume);
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	/**
+	 * The resume record of `compaction`, about to be appended at the leaf ({@link buildResumeRecord}), for the session
+	 * the header names: each entry it copies as this manager writes the entry's line, with its patches. Undefined
+	 * where this manager no longer holds its entries, where the record passes its size cap, and where an entry's line
+	 * cannot be written (a blob store that refuses an image): the compaction is then written without a record, with a
+	 * warning naming that entry, and a resume reads the whole session.
+	 */
+	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
+		if (this.#released || this.#entriesReleased) return undefined;
+		let uncopied: { entryId: string; kind: string; error: string } | undefined;
+		try {
+			return buildResumeRecord({
+				sessionId: this.#header.id,
+				entries: this.#entries,
+				path: this.#index.branchView(),
+				compaction,
+				copy: entry => {
+					try {
+						return JSON.parse(this.#lineFor(entry)) as SessionEntry;
+					} catch (error) {
+						uncopied = { entryId: entry.id, kind: carryOf(entry).kind, error: String(error) };
+						throw error;
+					}
+				},
+				held: id => this.#index.get(id),
+			});
+		} catch (error) {
+			if (!uncopied) throw error;
+			logger.warn(
+				`Compaction written without its resume record: entry ${uncopied.entryId} (${uncopied.kind}) before its cut could not be copied`,
+				uncopied,
+			);
+			return undefined;
+		}
 	}
 
 	/**
@@ -8265,13 +8281,16 @@ export class SessionManager {
 				continue;
 			}
 			const reparented = parentId !== entry.parentId;
-			if (!reparented && entry.activeLeafId === undefined) {
+			// A compaction's resume record covers every branch of the source, which the copy leaves: it goes without it.
+			const dropsRecord = entry.type === "compaction" && Object.hasOwn(entry, "resume");
+			if (!reparented && entry.activeLeafId === undefined && !dropsRecord) {
 				entriesToKeep.push(entry);
 				continue;
 			}
-			const overrides: { parentId?: string | null; activeLeafId?: undefined } = {};
+			const overrides: { parentId?: string | null; activeLeafId?: undefined; resume?: undefined } = {};
 			if (reparented) overrides.parentId = parentId;
 			if (entry.activeLeafId !== undefined) overrides.activeLeafId = undefined;
+			if (dropsRecord) overrides.resume = undefined;
 			// A cold entry is copied as a new cold entry over the same record; a whole one as a shallow copy.
 			entriesToKeep.push(isColdEntry(entry) ? copyColdEntry(entry, overrides) : { ...entry, ...overrides });
 		}

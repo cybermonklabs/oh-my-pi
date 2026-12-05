@@ -193,6 +193,112 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	 * compaction divider.
 	 */
 	warning?: string;
+	/**
+	 * What the entries before this compaction's cut give a resume, written with the entry
+	 * (`resume-record.ts`). Absent on entries older builds wrote, and where the record would
+	 * pass its size cap.
+	 */
+	resume?: ResumeRecord;
+}
+
+/** Format version of the {@link ResumeRecord} this build writes; a reader takes a record of its own version only. */
+export const RESUME_RECORD_VERSION = 1;
+
+/**
+ * The state a resume derives from the entries before a compaction's cut (the first entry its
+ * context keeps), so that a resume can read the session header and the entries from the cut on
+ * alone. Its scope is every entry before the cut in file order, on every branch. "The path" is the
+ * branch the compaction was appended to, from the root to the compaction. It holds no byte offset.
+ */
+export interface ResumeRecord {
+	/** {@link RESUME_RECORD_VERSION} of the build that wrote it. */
+	version: number;
+	/** The id of the session it was written for, as the header names it: a reader refuses another session's. */
+	sessionId: string;
+	/** Digest of the carry rules extensions declared when it was built; a reader takes a record built under its own. */
+	rules: string;
+	/**
+	 * What the memory backend's reads of older messages needed, by the settings the record was built under: a
+	 * reader under other settings takes no record. `resume-record.ts` keeps the messages they read.
+	 */
+	memory: ResumeMemoryReads;
+	/** Entries in the scope. */
+	entryCount: number;
+	/** `message` entries in the scope on the path. */
+	pathMessageCount: number;
+	/**
+	 * The newest time (Unix ms of its `timestamp`) of a `message` or `custom_message` in the scope on the path, as a
+	 * running maximum: where an extension's fold of a later record starts its `pathTime`. Absent before any.
+	 */
+	pathTime?: number;
+	/** `compaction` entries in the scope, which the transcript's "compacted N times" line counts. */
+	compactionCount: number;
+	/** Usage and cost of the entries in the scope, summed as `SessionManager.getUsageStatistics` sums them. */
+	usage: UsageStatistics;
+	/**
+	 * By provider, the last use of the newest credential pin on the path in the scope, as
+	 * `SessionManager.getCredentialPins` gives it: the pin's time, or a later assistant reply's.
+	 */
+	pinLastUsedAt: Record<string, number>;
+	/**
+	 * The id of every entry in the scope, as a set a new entry id is checked against. Absent where it would take the
+	 * record past its size cap: the older entries are then loaded before an id is minted.
+	 */
+	ids?: ResumeIdSet;
+	/**
+	 * The entries of the scope the carry rules keep (`carryOf` in cold-entry-policy.ts) and the readers that derive
+	 * state from several entries need (`resume-record.ts`), in file order.
+	 */
+	carried: ResumeCarriedEntry[];
+}
+
+/** An entry a {@link ResumeRecord} carries. */
+export interface ResumeCarriedEntry {
+	/**
+	 * The entry as its session line holds it, with the patches applied to it before the compaction; for a `derived`
+	 * copy, what an extension's rule made of it.
+	 */
+	entry: SessionEntry;
+	/** Whether the entry lies on the path. */
+	onPath: boolean;
+	/** For an entry on the path: the `message` entries on the path up to and including it. */
+	pathMessages?: number;
+	/**
+	 * The copy an extension's rule projected or folded (`CarryRuleSpec.project`, `fold`): it is no session line, and
+	 * a later record or a rewrite keeps it as it is.
+	 */
+	derived?: true;
+}
+
+/**
+ * What the memory backend's reads of messages before the cut need, by the settings a record is built under: the
+ * recall query's user turns and characters (`composeRecallQuery`, `truncateRecallQuery`), and whether Hindsight's
+ * last-turn retain reads past its position, with how many user turns it sends again before it.
+ */
+export interface ResumeMemoryReads {
+	recallTurns: number;
+	recallChars: number;
+	retain: boolean;
+	retainOverlapTurns: number;
+}
+
+/**
+ * A scalable Bloom filter of entry ids: a list of filters, the first for 1024 ids and each later one for twice as
+ * many as the one before, each `bitsPerId` bits per id it can hold. An id it holds always reads as held; another
+ * reads as held in a full filter at about 0.8%, so a new id that reads as held is minted again. An id sets
+ * `hashes` bit positions in each filter it is added to (`resume-record.ts` gives the hash).
+ */
+export interface ResumeIdSet {
+	hashes: number;
+	bitsPerId: number;
+	filters: ResumeIdFilter[];
+}
+
+/** One filter of a {@link ResumeIdSet}: the ids it can hold, the ids added to it, and its bits in base64. */
+export interface ResumeIdFilter {
+	capacity: number;
+	count: number;
+	bits: string;
 }
 
 export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {

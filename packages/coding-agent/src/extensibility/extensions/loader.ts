@@ -28,6 +28,13 @@ import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
+import {
+	type CarryRule,
+	type CarryRuleOptions,
+	type CarryRuleSpec,
+	noteSessionReadingTool,
+	registerCarryRule as registerEntryCarryRule,
+} from "../../session/cold-entry-policy";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
@@ -286,6 +293,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 			sourceInfo: extensionToolSourceInfo(tool, this.extension.resolvedPath),
 		};
 		this.extension.tools.set(tool.name, registered);
+		// A tool whose `onSession` reads the session gets its results carried wherever they lie, unless it declares
+		// a rule for them (`registerCarryRule`).
+		if (tool.onSession) noteSessionReadingTool(tool.name);
 		for (const listener of this.extension.toolRegistrationListeners ?? []) listener(tool.name);
 	}
 
@@ -425,6 +435,10 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 
 	appendEntry(customType: string, data?: unknown): void {
 		this.runtime.appendEntry(customType, data);
+	}
+
+	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void {
+		registerEntryCarryRule(name, rule, options);
 	}
 
 	agentsList() {

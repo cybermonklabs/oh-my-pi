@@ -99,6 +99,7 @@ import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { NativeToolView } from "@oh-my-pi/pi-tui/tools/renderer";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../../session/agent-session-types";
+import type { CarryRule, CarryRuleOptions, CarryRuleSpec } from "../../session/cold-entry-policy";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
@@ -2316,6 +2317,22 @@ export interface ExtensionAPI {
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
+
+	/**
+	 * Declare what a compaction's resume record carries of the entries named `name`: the `custom` entries and
+	 * `custom_message`s of that `customType`, a type this extension writes (`appendEntry`, `sendMessage`), and the
+	 * results of this extension's tool of that name. A resume that reads only the entries from the newest
+	 * compaction on then gets what this extension's readers need of the older ones. `rule` is `"newest-on-path"`
+	 * (the newest on the branch the compaction is on), `"newest"` (on any branch), `"all-on-path"`, `"all"` or
+	 * `"none"`, with `options` (`key`: a `data`/`details` field a newest rule keeps one entry for each value of;
+	 * `maxAgeMs` from the entry's `timestamp` and `untilField`, a field holding Unix ms, end an entry's carrying), or
+	 * a {@link CarryRuleSpec}: `accepts` (the entries its readers take), `key` (a field, or a function giving one key
+	 * or several), `limit`, `project` (the fields its readers read) and `fold` (derived state folded from the entries
+	 * of a key). A type with no rule is carried wherever it lies, as are the results of a tool with an `onSession`
+	 * handler. Applies to every session of the process; a later declaration for the name replaces an earlier one.
+	 * Throws for any other rule or option, and for a type omp itself writes.
+	 */
+	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void;
 
 	/** Execute a shell command. */
 	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;

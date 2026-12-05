@@ -310,6 +310,75 @@ OpenAI/Anthropic replay state or a snapcompact archive; it is not just extension
 state. `providerReplayThroughEntryId` marks the last entry represented by native
 replacement history so later entries still replay normally.
 
+`resume` is the compaction's resume record, written with the entry by `SessionManager.appendCompaction` (`session/resume-record.ts`). It holds what the entries before the compaction's cut (the first entry its context keeps, `compactionKeptStart`) give a resume, so that a resume can read the header and the entries from the cut on alone. Its scope is every entry before the cut in file order, on every branch; "the path" below is the branch the compaction was appended to. It holds no byte offset. Where a reader at open derives its answer from a sum over the entries, the record holds that answer; where a reader reads entries, the record copies the entries it reads, chosen as that reader chooses them.
+
+```json
+{
+	"version": 1,
+	"sessionId": "01a24434-f0ed-789e-86b7-316dd666e25d",
+	"rules": "3f2a91c0d4e5b6a7",
+	"memory": { "recallTurns": 3, "recallChars": 4000, "retain": true, "retainOverlapTurns": 2 },
+	"entryCount": 412,
+	"pathMessageCount": 230,
+	"pathTime": 1771237380000,
+	"compactionCount": 2,
+	"usage": {
+		"input": 0,
+		"output": 0,
+		"cacheRead": 0,
+		"cacheWrite": 0,
+		"totalTokens": 0,
+		"orchestrationInput": 0,
+		"orchestrationOutput": 0,
+		"orchestrationCacheRead": 0,
+		"premiumRequests": 0,
+		"cost": 0,
+		"subagentCost": 0
+	},
+	"pinLastUsedAt": { "anthropic": 1771237380000 },
+	"ids": { "hashes": 7, "bitsPerId": 10, "filters": [{ "capacity": 1024, "count": 411, "bits": "AAQg..." }] },
+	"carried": [
+		{ "entry": { "type": "model_change", "id": "a1b2c3d4", "...": "..." }, "onPath": true, "pathMessages": 3 }
+	]
+}
+```
+
+- `sessionId`: the id of the session the record was written for, from the header. A reader refuses a record that names another session: a fork or branch copy an older build made holds its source's records. `rules`: a digest of the carry rules extensions declared when it was built (each function by its source text, and the tools whose results are carried for their `onSession`); a reader refuses a record built under other rules.
+- `memory`: what the memory backend's reads of older messages need, by the settings the record was built under (`resumeMemoryReads`): the recall query's user turns and characters (Mnemopi's, or Hindsight's from two turns on), whether Hindsight's retain reads past its position, and its overlap turns. With memory off it holds zeros; with settings nobody loaded, what either backend reads by default. A reader under other settings refuses the record.
+- `entryCount`: the entries in the scope. `pathMessageCount`: its `message` entries on the path. `pathTime`: the newest `timestamp` of a `message` or `custom_message` in the scope on the path, as a running maximum (an extension's fold of a later record starts its `pathTime` there). `compactionCount`: the `compaction` entries in the scope, which the transcript's "compacted N times" line adds to those from the cut on.
+- `usage`: the scope's usage and cost, summed as `getUsageStatistics()` sums them; a copy's usage is not counted again.
+- `pinLastUsedAt`: for each provider's newest `credential_pin` on the path, its last use as `getCredentialPins()` gives it.
+- `ids`: the id of every entry in the scope, as a scalable Bloom filter a new entry id is checked against: filters of 1024, 2048, 4096, … ids, `bitsPerId` bits per id each, the bits in base64. An id sets `hashes` bits in the filter it is added to, at `(h1 + j * h2) mod m` for `j` from 0 to `hashes - 1`, where `m` is the filter's bit count and `h1` and `h2` are the 32-bit MurmurHash3 of the id's UTF-8 bytes with seeds 0 and 1; bit `b` is bit `b & 7` (lowest first) of byte `b >> 3`. Every id in the scope reads as held; another id reads as held at about 0.8% per full filter (4% for 50,000 ids, which take about 105 KiB). A new record adds the ids between the previous cut and its own to the previous record's filters, without the older ids. Where the id set takes the record past its cap (about 140,000 entries), the record is written without `ids`, with a warning naming the id set; a resume then loads the older entries before it mints an id, and a record built on one without `ids` has none either.
+- `carried`: copies of the entries the record keeps, in file order, each as its line holds it with the patches made before the compaction (a copy of an older compaction holds no record of its own); `onPath` says whether it lies on the path, `pathMessages` counts the path's `message` entries up to and including it, and `derived: true` marks a copy an extension's rule projected or folded, which a later record and a rewrite keep as it is.
+
+A reader refuses a record whose counts are not whole numbers of zero or more, whose id set is empty for a scope that holds entries, whose filters do not hold the bits their capacities give or do not count every entry, or that was built under other rules or memory reads. When a store mask is on, each copy is masked as the entry it copies is (KR15 in `session/session-entry-mask.ts`). A live session holds the copies of a record it wrote compressed (`holdResumeRecord`): a read of `resume.carried` parses them, so the bodies they hold are no strings of the running process. A full rewrite, which writes each patch into its target's line, copies each entry the session holds into the record again (`refreshedResumeRecord`). A collab host sends its guests compactions without their records.
+
+The carry rules sit beside the cold-kind table (`carryOf` in `session/cold-entry-policy.ts`):
+
+| Rule                  | Entries                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| newest on the path    | `model_change` (per role), `thinking_level_change`, `service_tier_change`, `reset_boundary`, `title_change`, `credential_pin` (per provider), `mode_change` (the newest, and the newest that enters plan mode or names an approved plan), the to-do snapshot (a `todo` result or `user_todo_edit`), the `session_exit` `readSessionExit` reads, `goal-completed`, the checkpoint state (a successful `checkpoint` result or a `rewind-report`), `model-candidates`, the `system-prompt` `storedPromptOfEntry` reads (per digest), `tool-definitions-digest`, the valid `memory_recall` of each scope and of each text, and, on a path with no explicit default `model_change`, the newest assistant reply |
+| newest on any branch  | `session_init`, `provider-fallbacks`, and the `session-transfer` marker `sessionTransferDetails` reads                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| every one on the path | `ttsr_injection`, `model_mention`, `experimental_context_notes`, `date-cwd-reminder`, and each `memory-recall-changes` report with no valid recall of its scope or `/clear` after it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| every one             | `model-cooldown` still running at the compaction; `system-prompt-hold`, `system-prompt-hold-end` and `system-prompt-held-settings` after the second prompt transition below; every `custom` entry and `custom_message` of a type no rule names; and the results of a tool whose `onSession` reads the session and that declares no rule                                                                                                                                                                                                                                                                                                                                                                   |
+| none                  | `label`, `branch_summary`, `entry_patch`, `tool_result_prune`, `tool_execution_start`, `plan-reference-prompt`; `model_usage`, `compaction`, Hindsight's records and other messages but where a selection below keeps them                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+
+A newest rule takes the newest entry its readers take; where that entry is no longer in force at the compaction (an extension's expiry), nothing of its key is carried, so an entry a newer one ended stays ended. Where a reader derives its answer from several entries, the record keeps every entry it reads (`selectCarried` in `session/resume-record.ts`):
+
+- the entries the compaction's context reads by position before its cut: the request an `experimental-context-rollover` compaction takes from before its kept entries; the replay-through entry of a compaction that keeps no entry, which a context build finds its kept start by; and the side calls (`model_usage`) a context's usage window counts before its first kept entry, with the entry that bounds the window (`forEachActiveModelUsage`);
+- the model changes a fallback restore walks back from the newest on the path: the newest, the run of live fallbacks (`role: "fallback"` to a fallback model) right before it, and the change before that run, each with the thinking level change before it;
+- of the valid `todo_hud_state` choices, the newest for the to-do snapshot the record carries (`getTodoHudVisibility` takes no choice for another snapshot);
+- of the `system-prompt-digest` records, the newest of each of the two newest digests: the second bounds the hold records `SessionTools` reads;
+- since `/clear`, the newest recall of each scope that a message follows (`findPersistedRecall`, `findConversationRecall`), and the newest hidden `memory-recall` message of each scope, with the recall record it repeats, which names its scope;
+- the conversation's newest entries: on the path the newest message (`conversationTail`, read by the interrupted-turn recovery and `hasRestorableTurn`) and the newest assistant reply; anywhere the newest assistant reply (`#recordSessionExit`) and the newest user or assistant message (`hasConversationalHistory`); the newest conversation entry on the path and anywhere (`getConversationTip`); the newest `mode_change` anywhere (`shouldEnterPlanModeOnStartup`); the newest eval activity on the path (`historyHasEval`);
+- since `/clear` on the path, what the prompt cache observation reads: the newest reply that read or wrote the cache, the digests recorded before it, the newest reply up to it that named the cache's lifetime, and the newest warm refresh after it;
+- for each Hindsight scope, the newest marker whose entry is held (of the copies and the entries from the cut to the compaction) and that entry; with retain, every message after it and the overlap's user turns before it, with the markers among them; after a start marker, every message; the newest pending record with no marker after it, the newest pending record, and the entries each names;
+- the messages of every branch the memory backend's recall query reads (`extractMessages`), back from the newest, for its user turns and as far as its character budget reaches.
+
+Each selection keeps, of the entries before a previous record's cut, only entries that record keeps, so a record built on the previous one is the record built from every entry. The window of a Hindsight retain that has no marker yet, and a forced retain (`/memory enqueue`), read past the record: the reader loads the older entries first.
+
+An extension declares the rule of its own types and of its tools' results with `pi.registerCarryRule` ([extensions](./extensions.md#session-and-state-patterns)): a validity filter, a computed key, a limit, a projection of the fields its readers read, or derived state it folds from a key's entries. A new compaction's record is the rules and selections applied to the copies of the newest record on the path of the same session, built under the same rules and memory reads, whose cut lies no later in the file, plus the entries between that cut and the new one (an entry the compaction names by position that lies before that cut and that record lacks is taken from the session), so the record of a session compacted many times stays bounded; without such a record they run over every entry before the cut. A record whose JSON text passes 256 KiB (262,144 bytes) even without its id set is left out, with a warning that names the kinds that overflowed; so is one with an entry whose line cannot be written (a blob store that refuses its image), with a warning that names that entry and its kind. A fork that resets inherited cost, a seance fork and `createBranchedSession` copy compactions without their records. Builds that predate the field keep it unchanged when they load and rewrite the session.
+
 ### `branch_summary`
 
 ```json
@@ -666,6 +735,7 @@ Applied when header `version < 3`:
 
 - Missing file (`ENOENT`) -> returns `[]`, unless `throwIfMissing: true` requests an error.
 - Transcripts of at least 8 MiB stream through the JSONL loader from any storage with `readChunks` (file storage, and indexed storage whose backend reads in chunks, such as SQL and Redis); smaller ones, and storages without it (an SDK backend without `readChunks`), use a full text read.
+- Before opening a transcript of at least 8 MiB, `SessionManager.open` reads its header from the first 4 KiB alone (`readTextSlices(path, 4096, 0)`), not from a first page of chunks; a header that is not whole and valid in them is read by the stream, as above. A smaller transcript is read whole once, and its header taken from that read.
 - A streamed read that a full rewrite or delete cuts short (`SessionReadConflictError`, or `ENOENT` after bytes were read) starts again from the beginning, up to three times, and never returns the part read before. A path that the next read finds gone is a missing file, as above. The conflict is thrown after the last retry.
 - Malformed records are skipped and counted by the lenient JSONL parser.
 - The optional fixed-width title slot is removed and folded into the header.

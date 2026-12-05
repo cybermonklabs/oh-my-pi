@@ -927,7 +927,7 @@ function isListedSkills(value: unknown): value is StoredSystemPrompt["skills"] {
  * {@link StoredSystemPrompt.settingsRead} or {@link StoredSystemPrompt.operatorFrameDigest} is missing or malformed is
  * read without it.
  */
-function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefined {
+export function storedPromptOfEntry(entry: SessionEntry): StoredSystemPrompt | undefined {
 	if (entry.type !== "custom" || entry.customType !== SYSTEM_PROMPT_CUSTOM_TYPE || !isRecord(entry.data)) {
 		return undefined;
 	}

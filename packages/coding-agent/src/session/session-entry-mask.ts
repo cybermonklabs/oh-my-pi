@@ -45,6 +45,8 @@
  *   reference there where the live entry holds the data a load resolved, so the store gets the
  *   same bytes cold or whole. A snapcompact frame's `data`, which a load leaves as a reference, any
  *   other blob reference in free content, and image data that is no blob reference, are masked.
+ * - KR15: a compaction's resume record: its session id, its rules digest and its id set's bits, and each copy it
+ *   holds by the rules of the entry it copies, so a copy and its entry are stored alike.
  */
 import { isBoxedPrimitive } from "node:util/types";
 import {
@@ -127,7 +129,11 @@ type PositionName =
 	| "snapcompactView"
 	| "btwRecord"
 	| "btwTurn"
-	| "btwImage";
+	| "btwImage"
+	| "resumeRecord"
+	| "resumeCarried"
+	| "resumeIds"
+	| "resumeIdFilter";
 
 /**
  * What the masker keeps in a plain object at one position, each field by the shape it declares.
@@ -182,10 +188,10 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 				model_change: { strings: ["model", "role"] },
 				/** KR3: a tier per provider family; a scalar `serviceTier` is masked. */
 				service_tier_change: { objects: { serviceTier: "serviceTier" } },
-				/** KR3. `summary`, `shortSummary`, `warning` and `details` are masked. */
+				/** KR3. `summary`, `shortSummary`, `warning` and `details` are masked; KR15: its resume record. */
 				compaction: {
 					strings: ["firstKeptEntryId", "method", "providerReplayThroughEntryId"],
-					objects: { preserveData: "preserveData" },
+					objects: { preserveData: "preserveData", resume: "resumeRecord" },
 				},
 				/** KR3. `summary` and `details` are masked. */
 				branch_summary: { strings: ["fromId"] },
@@ -245,6 +251,18 @@ const POSITIONS: Readonly<Record<PositionName, Position>> = {
 	serviceTier: { strings: ["openai", "anthropic", "google"] },
 	/** KR3: `session_init.retryFallback`. */
 	retryFallback: { strings: ["primary"], stringArrays: ["chain"] },
+	/** KR15: `compaction.resume`. Its copies are masked as the entries they copy are; `pinLastUsedAt` holds numbers. */
+	resumeRecord: {
+		strings: ["sessionId", "rules"],
+		objects: { ids: "resumeIds" },
+		elements: { carried: "resumeCarried" },
+	},
+	/** KR15: a resume record's copy of an entry. */
+	resumeCarried: { objects: { entry: "entry" } },
+	/** KR15: a resume record's id set. */
+	resumeIds: { elements: { filters: "resumeIdFilter" } },
+	/** KR15: a filter of a resume record's id set, whose bits a mask must not change. */
+	resumeIdFilter: { strings: ["bits"] },
 	/** KR8, KR9: the slots of `compaction.preserveData` that replay provider state; any other slot is masked. */
 	preserveData: {
 		objects: {

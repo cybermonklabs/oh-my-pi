@@ -140,7 +140,8 @@ import {
 } from "./session/session-manager";
 import { defaultSessionStorage, type SessionClaimHolder, setDefaultSessionStorage } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
-import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
+import { forkIfMovedAway } from "./session/session-transfer";
+import { lastSessionTransfer } from "./session/session-transfer-marker";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
 import { shouldShowStartupSplash } from "./startup-splash";
 import {

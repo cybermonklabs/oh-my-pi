@@ -157,7 +157,8 @@ function isServerToolResult(block: AssistantMessage["content"][number]): boolean
 	return block.type === "anthropicServerTool" && block.block.type !== "server_tool_use";
 }
 
-function isUsageWindowBoundary(entry: SessionEntry): boolean {
+/** Whether `entry` bounds the model calls a context's usage window counts before its first kept entry. */
+export function isUsageWindowBoundary(entry: SessionEntry): boolean {
 	return (
 		entry.type === "message" ||
 		entry.type === "custom_message" ||

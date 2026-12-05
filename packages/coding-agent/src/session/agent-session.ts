@@ -165,7 +165,7 @@ import { releaseCompletionHandles } from "../eval/completion-bridge";
 import { releaseJudgmentBatches } from "../eval/judgment-batch-bridge";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PythonResult } from "../eval/py/executor";
-import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalStateContext } from "../eval/state";
+import { EVAL_STATE_CONTEXT_TYPE, formatEvalStateContext, isEvalActivity, isEvalStateContext } from "../eval/state";
 import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
@@ -1182,6 +1182,20 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	scan.scanned = branch.length;
 }
 
+/** What a fresh scan of `branch` observes of the prompt cache ({@link scanBranchPromptCache}), as an open reads it. */
+export function observePromptCache(branch: readonly SessionEntry[]): BranchPromptCacheObservation | undefined {
+	const scan: BranchPromptCacheScan = {
+		branch,
+		scanned: 0,
+		digest: undefined,
+		toolsDigest: undefined,
+		observation: undefined,
+		reported: undefined,
+	};
+	scanBranchPromptCache(scan);
+	return scan.observation;
+}
+
 type QueuedUsagePreflight = {
 	signal: AbortSignal;
 	detach: () => void;
@@ -1442,16 +1456,6 @@ function ephemeralMaxTokensRejection(model: Model): string | undefined {
 	// policy says the output limit will be omitted or overwritten.
 	if (!supportsOutputTokenLimit(model)) return "does not support maxTokens for ephemeral turns";
 	return undefined;
-}
-
-/** True for transcript messages that create, use, or report on eval runtime state. */
-function isEvalActivity(message: AgentMessage): boolean {
-	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval")) {
-		return true;
-	}
-	return (
-		message.role === "assistant" && message.content.some(block => block.type === "toolCall" && block.name === "eval")
-	);
 }
 
 /**
@@ -7315,7 +7319,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (skipPostTurnMaintenance || handoffSpeculation?.timestamp === msg.timestamp) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 			}
-			if (runContinueSource && !this.#abortInProgress && !this.#isDisposed && eventPromptGeneration === this.#promptGeneration) {
+			if (
+				runContinueSource &&
+				!this.#abortInProgress &&
+				!this.#isDisposed &&
+				eventPromptGeneration === this.#promptGeneration
+			) {
 				maintenanceRoute("continue-in-new-run", { source: runContinueSource });
 				this.#scheduleAgentContinue({ source: runContinueSource, generation: eventPromptGeneration });
 				await settleContinuing({ willContinue: true });
@@ -11115,7 +11124,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.model): Promise<Message[]> {
 		const readable = model ? await this.#maintenance.messagesForModel(messages, model) : messages;
-		return filterAppendOnlyMessages(await this.#providerBoundary.convertMessagesToLlm(readable, signal, model), model);
+		return filterAppendOnlyMessages(
+			await this.#providerBoundary.convertMessagesToLlm(readable, signal, model),
+			model,
+		);
 	}
 
 	/**
@@ -12900,13 +12912,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					.trackModelSwitch(async () => {
 						const editMode = this.#tools.resolveActiveEditMode();
 						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
-						const { revision: restoredRevision, route: restoredRoute } = this.#selectModelWithProviderSessionReset(
-							previousModel,
-							() => {
+						const { revision: restoredRevision, route: restoredRoute } =
+							this.#selectModelWithProviderSessionReset(previousModel, () => {
 								// Restore effort before synchronous model_changed subscribers see the model.
 								this.#models.restoreThinkingSnapshot(level, auto, resolved);
-							},
-						);
+							});
 						const stillRestoring = () =>
 							this.#modelSelectionRevision === restoredRevision &&
 							this.#sessionGeneration === generation &&
@@ -17940,7 +17950,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#refitModelMetadata(model: Model): Model {
 		const found = this.#modelRegistry.find(model.provider, model.id);
-		const source = found && formatModelStringWithRouting(found) === formatModelStringWithRouting(model) ? found : model;
+		const source =
+			found && formatModelStringWithRouting(found) === formatModelStringWithRouting(model) ? found : model;
 		return this.#modelRegistry.fitContextWindow(source, this.settings);
 	}
 
@@ -18033,11 +18044,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A model that cannot replay the latest provider-native compaction reads
 		// the history behind it instead (see `BuildSessionContextOptions.model`):
 		// rebuild the context whenever the two models stand on different boundaries.
-		if (
-			isCurrent?.() !== false &&
-			isChanging &&
-			this.#providerBoundary.readsOtherCompaction(currentModel, model)
-		) {
+		if (isCurrent?.() !== false && isChanging && this.#providerBoundary.readsOtherCompaction(currentModel, model)) {
 			this.agent.replaceMessages(this.buildDisplaySessionContext(model).messages);
 		}
 
@@ -21307,7 +21314,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		const current = this.model;
-		if (!boundAtStartup || !current || formatModelStringWithRouting(current) !== formatModelStringWithRouting(boundAtStartup)) {
+		if (
+			!boundAtStartup ||
+			!current ||
+			formatModelStringWithRouting(current) !== formatModelStringWithRouting(boundAtStartup)
+		) {
 			return;
 		}
 		const refreshed = this.#refitModelMetadata(current);

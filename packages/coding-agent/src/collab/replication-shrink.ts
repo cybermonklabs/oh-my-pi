@@ -345,6 +345,16 @@ function omittedDetail(type: string, bytes: number | null): string {
 }
 
 /**
+ * `entry` without a compaction's resume record: its copies hold entries the host sends guests none of (extension
+ * state, the system prompt of `session_init`), and a guest resumes nothing from the host's record.
+ */
+function withoutResumeRecord(entry: ReplicatedEntry): ReplicatedEntry {
+	if (entry.type !== "compaction" || !("resume" in entry)) return entry;
+	const { resume: _resume, ...rest } = entry;
+	return rest as ReplicatedEntry;
+}
+
+/**
  * Bound one replicated session entry under
  * {@link MAX_REPLICATED_PAYLOAD_BYTES}, returning it with its JSON so callers
  * can embed it in a frame without serializing the entry a second time.
@@ -371,7 +381,7 @@ function omittedDetail(type: string, bytes: number | null): string {
  * would strand the guest without a `final` chunk.
  */
 export function serializeReplicatedEntry(entry: ReplicatedEntry): SerializedReplication<ReplicatedEntry> {
-	const shrunk = shrinkPayloadShape(entry);
+	const shrunk = shrinkPayloadShape(withoutResumeRecord(entry));
 	if (shrunk.json !== null) return { value: shrunk.value, json: shrunk.json };
 	const detail = omittedDetail(entry.type, replicationByteLength(entry));
 	const placeholder: ReplicatedEntry = {

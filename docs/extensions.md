@@ -120,7 +120,7 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `exec`
+- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `registerCarryRule`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools`
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -406,13 +406,13 @@ Handlers and tool `execute` receive `ctx` with:
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, `suppressContinuation`, and `origin`. Pass `origin: "outside"` only when the compaction relays a person's request. An extension's own compaction leaves it unset
 - `isIdle()`, `hasPendingMessages()`, `abort()`
 - `withdrawQueued(tags, options?)` (optional): synchronously removes matching tagged input and its hidden companions from queues. It returns `{ withdrawn, taken }`. Each removed input includes its tag, queue, state, message, and companions (`admitting` entries have no message).
-  - `taken` lists matching tags held by a run but not withdrawn. To also withdraw eligible input that a run took from a queue, pass `{ forInterrupt: true }` and call `ctx.abort()` in the same synchronous turn.
-  - Live steering is `dequeued` if withdrawn before the socket sends it. Once sent, its tag is in `taken` with either option, even before the provider acknowledges it. An abort handles it as usual.
-  - An input that starts its own run, such as a prompt to an idle session or an opening aside wake, is never withdrawn. Its tag is in `taken` with either option until the run begins emitting the input's message events or ends. An abort stops that run as usual.
-  - Withdrawal does not delete transcript entries or record the withdrawn input. It may append model and effort entries to restore the requested model of an auto-prewalk switch that a dequeued input caused; the serving route follows it between runs, as for any selection. That rollback restores the model's inherited prompt-cache key unless a later selection took ownership.
-  - Withdrawal prevents further preparation requests for the withdrawn input. It does not undo a request or local command that already started, or authorize model agents. No input, withdrawn or not, ends a model-call hold or a route's cooldown. Prompt text that enters a queue after an input hook or a local command can also be withdrawn.
-  - If a tagged skill starts reading its file while idle, it can be withdrawn during the read when another run is active or preparing. A pending local command or a canceled setup does not count as a run.
-  - Withdrawal leaves no new attachment file under `local://`. A file another input already published stays. If a prepared attachment cannot be published, the host prepares the request again without its description and link before it records the input. The input remains withdrawable and its surviving files stay private during that preparation. The transcript also omits the failed attachment.
+   - `taken` lists matching tags held by a run but not withdrawn. To also withdraw eligible input that a run took from a queue, pass `{ forInterrupt: true }` and call `ctx.abort()` in the same synchronous turn.
+   - Live steering is `dequeued` if withdrawn before the socket sends it. Once sent, its tag is in `taken` with either option, even before the provider acknowledges it. An abort handles it as usual.
+   - An input that starts its own run, such as a prompt to an idle session or an opening aside wake, is never withdrawn. Its tag is in `taken` with either option until the run begins emitting the input's message events or ends. An abort stops that run as usual.
+   - Withdrawal does not delete transcript entries or record the withdrawn input. It may append model and effort entries to restore the requested model of an auto-prewalk switch that a dequeued input caused; the serving route follows it between runs, as for any selection. That rollback restores the model's inherited prompt-cache key unless a later selection took ownership.
+   - Withdrawal prevents further preparation requests for the withdrawn input. It does not undo a request or local command that already started, or authorize model agents. No input, withdrawn or not, ends a model-call hold or a route's cooldown. Prompt text that enters a queue after an input hook or a local command can also be withdrawn.
+   - If a tagged skill starts reading its file while idle, it can be withdrawn during the read when another run is active or preparing. A pending local command or a canceled setup does not count as a run.
+   - Withdrawal leaves no new attachment file under `local://`. A file another input already published stays. If a prepared attachment cannot be published, the host prepares the request again without its description and link before it records the input. The input remains withdrawable and its surviving files stay private during that preparation. The transcript also omits the failed attachment.
 - `shutdown()`
 - `resolvePlanReview(reviewId, choice, input?)`: answer the open interactive plan review; returns `false` when the review or choice is unavailable, `refine` requires non-empty `input.feedback`, and on approvals (`execute`, `compact`, `keep`) `input.role` may name a tier from the event's `tiers` to pick the execution model (an unknown role, or a `role` on any other choice, returns `false`). Pass `input.origin: "outside"` only when the answer relays a person's pick. An extension's own answer leaves it unset
 - `getPendingPlanReview()`: the open interactive plan review still awaiting an answer, in the `plan_review_requested` shape, or `undefined`; use it to answer a review that opened before the extension loaded or reconnected
@@ -529,7 +529,8 @@ const current = ctx.models.current();
 const contrasting = ctx.models.list().find(m => current && ctx.models.family(m) !== ctx.models.family(current));
 
 // A reply the extension's own filter rejected: cool that model for ten minutes; the next run serves elsewhere.
-if (current) ctx.models.recordFailure(current, { reason: "reply rejected by the content filter", untilMs: Date.now() + 600_000 });
+if (current)
+	ctx.models.recordFailure(current, { reason: "reply rejected by the content filter", untilMs: Date.now() + 600_000 });
 ```
 
 ## 3) Command context (`ExtensionCommandContext`)
@@ -632,7 +633,7 @@ prompt-template expansion, and queue insertion:
 | --------------------------------------------------------------------------- | --------------- |
 | Main-session Enter or Ctrl+Enter                                            | `"interactive"` |
 | `prompt`, `steer`, `follow_up`, or `abort_and_prompt` in RPC or RPC UI mode | `"rpc"`         |
-| An extension's `pi.sendUserInput(text)`, in any mode | `"extension"` |
+| An extension's `pi.sendUserInput(text)`, in any mode                        | `"extension"`   |
 
 Handlers run in extension/registration order. Returned `text` and `images`
 replacements feed subsequent handlers; omitted fields preserve the current value,
@@ -731,8 +732,8 @@ A turn that a `session_start` or `resources_discover` handler starts with `sendM
 Returned `skillPaths` join skill discovery as an explicitly configured source, scanned the same way as `skills.customDirectories`: `ignoredSkills`/`includeSkills` are honored, entries are deduplicated by real path, and a name collision with a `skills.customDirectories` entry loses to the user's custom directory (extension-contributed directories are the lower-priority configured source).
 
 ```ts
-pi.on("resources_discover", (event) => {
-  return { skillPaths: [path.join(myExtensionDir, "skills")] };
+pi.on("resources_discover", event => {
+	return { skillPaths: [path.join(myExtensionDir, "skills")] };
 });
 ```
 
@@ -1298,6 +1299,69 @@ pi.on("session_start", async (_event, ctx) => {
 });
 ```
 
+Each compaction entry carries a resume record ([`compaction`](./session.md#compaction)): copies of the older entries a resume needs, so a resume can later read only the entries from the newest compaction on. Declare what it copies of your entries with `pi.registerCarryRule(name, rule, options?)` at load, one rule per name: `name` is a `customType` you write (`appendEntry`, `sendMessage`) or the name of one of your tools, whose results it then covers:
+
+| Rule               | What the record copies of the entries before the compaction's cut |
+| ------------------ | ----------------------------------------------------------------- |
+| `"newest-on-path"` | the newest one on the branch the compaction is on                 |
+| `"newest"`         | the newest one on any branch                                      |
+| `"all-on-path"`    | every one on the branch the compaction is on                      |
+| `"all"`            | every one, on any branch                                          |
+| `"none"`           | none                                                              |
+
+The reconstruction above reads only the newest state entry on the branch, so it needs `"newest-on-path"`:
+
+```ts
+pi.registerCarryRule("com.example.my-extension.state", "newest-on-path");
+```
+
+A newest rule keeps one entry for each value of the `data` (or `details`) field `options.key` names, such as one record per peer. Of each key the newest entry counts; where it is out of force at the compaction, nothing of its key is copied: `options.maxAgeMs` after its `timestamp`, or at the Unix ms its `data` field `options.untilField` holds, whichever comes first, such as a ledger of the last 72 hours:
+
+```ts
+pi.registerCarryRule("com.example.my-extension.peer-cursor", "newest", { key: "peer" });
+pi.registerCarryRule("com.example.my-extension.delivered", "all", { maxAgeMs: 72 * 60 * 60 * 1000 });
+```
+
+Where your readers take only some entries, read entries by a key that spans fields, read a few fields of large entries, or derive state from many entries, pass a `CarryRuleSpec` instead of a rule name:
+
+| Field                        | What it does                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rule`                       | one of the rules above                                                                                                                                                                                                                                                                                                                                                     |
+| `accepts(entry, context)`    | the entries your readers take; one they pass over (malformed, another session's) is neither copied nor hides an older one                                                                                                                                                                                                                                                  |
+| `key`                        | a field name, or `(entry, context) => string \| string[]`: a newest rule keeps one entry per value, and an entry with several keys while it is the newest of any                                                                                                                                                                                                           |
+| `untilField`, `maxAgeMs`     | as above                                                                                                                                                                                                                                                                                                                                                                   |
+| `limit`                      | at most this many entries of the name, the newest                                                                                                                                                                                                                                                                                                                          |
+| `project(entry)`             | the copy holds what it returns (the entry's `type`, `id`, `parentId`, `timestamp` and `customType` stay); a later record projects its copy again, so it must return its own output unchanged                                                                                                                                                                               |
+| `fold(kept, entry, context)` | for a newest rule, the record keeps, for each key, the fold of the key's entries in file order (`kept` is the previous result, undefined at first): derived state your readers read in place of those entries, framed as the newest entry; a later record folds newer entries onto it, so `fold` must take its own output as `kept`, and an undefined result keeps nothing |
+
+`context` holds the record's `sessionId`, the compaction's time `now`, whether the entry lies on the branch the compaction is on (`onPath`), and for such an entry `pathTime`, the newest time of a message or custom message on that branch up to it. For example, records of the current session keyed on two fields, and a ledger folded into one entry:
+
+```ts
+pi.registerCarryRule("com.example.my-extension.receipt", {
+	rule: "newest",
+	accepts: (entry, context) =>
+		entry.type === "custom" && (entry.data as { session?: string }).session === context.sessionId,
+	key: entry => {
+		const data = (entry as { data: { message: string; attempt: number } }).data;
+		return `${data.message}#${data.attempt}`;
+	},
+	maxAgeMs: 72 * 60 * 60 * 1000,
+});
+pi.registerCarryRule("com.example.my-extension.delivered", {
+	rule: "newest",
+	fold: (kept, entry, context) => {
+		const ledger = { ...((kept as { data?: { ledger?: Record<string, number> } })?.data?.ledger ?? {}) };
+		const data = (entry as { data: { event: string; at: number } }).data;
+		ledger[data.event] ??= data.at;
+		for (const [event, at] of Object.entries(ledger))
+			if (at <= context.now - 72 * 60 * 60 * 1000) delete ledger[event];
+		return { ...entry, data: { ledger } } as typeof entry;
+	},
+});
+```
+
+A `custom` entry or `custom_message` of a type with no rule is copied wherever it lies, which a type written on every turn soon makes larger than the record's 256 KiB cap, and so are the results of a tool with an `onSession` handler that declares no rule; a record over the cap is left out, and a resume then reads the whole session. The rule applies in every session of the process; a later call for the name replaces an earlier one, and the next compaction then builds its record from every older entry (the record holds a digest of every rule, each function's source text included). The call throws for any other rule or option and for a type omp itself writes.
+
 ### Session-entry roles (`message.role` is camelCase)
 
 When you iterate `ctx.sessionManager.getBranch()`, each persisted entry has a `type`
@@ -1528,11 +1592,12 @@ pi.registerTranscriptPresenter(block => {
 Chooses how each block of the main session's transcript is drawn, in the plain terminal and in Tern's native view. It is display only: the session, `/export` and the model context are unchanged. It works in interactive mode with the setting on; elsewhere the presenter is registered but never asked.
 
 - **Blocks.** A presenter receives a read-only `TranscriptBlock`. Later versions add block types: return `undefined` for a `type` you do not know.
-  - `{ type: "toolCall", id, toolName, args, result?, isError, isPartial }` for a model tool call, `id` its `toolCallId`; the reads of a grouped read card are asked one by one.
-  - `{ type: "message", id, message }` for a session message drawn as its own block: `custom` messages with `customType` `advisor`, `skill-prompt`, `lsp-late-diagnostic`, `async-result` (background job completions) and `launch-completion` (supervised process exits), and user `!`/`$` runs (`bashExecution`, `pythonExecution`). `id` is `String(message.timestamp)`, the same live and after a resume; messages recorded in the same millisecond share it, as they share `rerenderMessage`'s timestamp. A `!`/`$` run still going has a provisional message and id; it is asked again with the recorded message once the session records the run.
-  - `{ type: "event", id, event }` for a TTSR rule hit (`ttsr_triggered`) or an incomplete-todo reminder (`todo_reminder`), shaped like the extension event of the same type. These exist only in the session that raised them; `id` is unique within the process.
+   - `{ type: "toolCall", id, toolName, args, result?, isError, isPartial }` for a model tool call, `id` its `toolCallId`; the reads of a grouped read card are asked one by one.
+   - `{ type: "message", id, message }` for a session message drawn as its own block: `custom` messages with `customType` `advisor`, `skill-prompt`, `lsp-late-diagnostic`, `async-result` (background job completions) and `launch-completion` (supervised process exits), and user `!`/`$` runs (`bashExecution`, `pythonExecution`). `id` is `String(message.timestamp)`, the same live and after a resume; messages recorded in the same millisecond share it, as they share `rerenderMessage`'s timestamp. A `!`/`$` run still going has a provisional message and id; it is asked again with the recorded message once the session records the run.
+   - `{ type: "event", id, event }` for a TTSR rule hit (`ttsr_triggered`) or an incomplete-todo reminder (`todo_reminder`), shaped like the extension event of the same type. These exist only in the session that raised them; `id` is unique within the process.
 
-  `args`, `result`, `message` and `event` are not copies: they are the live objects omp draws the block from, often the session's own message data, so never mutate them.
+   `args`, `result`, `message` and `event` are not copies: they are the live objects omp draws the block from, often the session's own message data, so never mutate them.
+
 - **Answers.** `undefined` defers to the next presenter. `"full"` is omp's own drawing. `"hidden"` draws nothing, as `display.hideToolActivity` does. `"compact"` is one row of omp's own summary. `{ compact: { label, rows } }` replaces that row's text with `label` and adds one row per entry of `rows` below it; both take `TspText` (a string or theme-token spans). Presenters answer synchronously and run while the transcript draws, so keep them cheap: any other value (a misspelt mode, the Promise of an `async` presenter) draws the block in full and is reported like a throw.
 - **Precedence.** Presenters are asked in extension load order and the first answer that is not `undefined` wins. A suspended extension's presenter is skipped. A presenter that throws answers `"full"` for that block: the block is drawn in full and later presenters are not asked for it. Its first failure (a throw or an unknown answer) is reported once through the extension error channel (event `transcript_presenter`). A block the user expanded, with `Ctrl+O` or its own toggle in Tern, is always drawn in full, and `display.hideToolActivity` still hides tool activity.
 - **Tern.** A compact tool call keeps its `tool` node as one inline, collapsed row; with `rows`, its body is one text node of those rows, all shown. Other blocks become an inline row with their full drawing folded below it. The row's toggle opens the full block.
