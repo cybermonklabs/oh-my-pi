@@ -180,7 +180,10 @@ pub(crate) enum BreError {
 	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
 	UnmatchedCloseGroup,
 	/// A `(` in an ERE that no `)` closes, such as `(a`.
-	#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed refuses it"))]
+	#[cfg_attr(
+		not(any(feature = "util.grep", feature = "util.sed")),
+		allow(dead_code, reason = "only grep and sed refuse it")
+	)]
 	UnmatchedOpenGroup,
 }
 
@@ -1629,7 +1632,9 @@ enum Operand {
 /// - An operator with nothing to repeat is skipped (`*x` is `x`), and a `)`
 ///   right after one is text, so `(*)` holds an unclosed group.
 /// - After an anchor an operator repeats it, as GNU grep reads `a$*` and
-///   `^{2}` when it decides which lines match.
+///   `^{2}` when it decides which lines match; a `)` right after `*`, `+` or
+///   `?` there is text too, so `(^*)` and `(a\>+)` hold an unclosed group.
+/// - A group left open is refused ("Unmatched ( or \(").
 /// - A back-reference to a group not closed before it in its own alternative
 ///   is refused ([`ClosedGroups`]): `(a)|(b)\1` and `(a\1)`.
 /// - After an atom a `{` that glibc refuses as an interval is refused
@@ -1674,9 +1679,9 @@ pub(crate) fn ere_to_rust(
 	let mut chars = pattern.chars().peekable();
 	let mut operand = Operand::None;
 	// Whether the last token was an operator skipped for having nothing to
-	// repeat.
+	// repeat, or one that repeats an anchor: a `)` right after either is text.
 	let mut skipped = false;
-	// Which groups a back-reference may name here.
+	// Which groups are open, and which a back-reference may name here.
 	let mut closed = ClosedGroups::new();
 	while let Some(c) = chars.next() {
 		let after_skip = std::mem::replace(&mut skipped, false);
@@ -1824,11 +1829,10 @@ pub(crate) fn ere_to_rust(
 				}
 			},
 			'*' | '+' | '?' => {
-				if operand == Operand::None {
-					skipped = true;
-				} else {
+				if operand != Operand::None {
 					result.push(c);
 				}
+				skipped = operand != Operand::Atom;
 			},
 			'(' => {
 				result.push(c);
@@ -1858,6 +1862,9 @@ pub(crate) fn ere_to_rust(
 				operand = Operand::Atom;
 			},
 		}
+	}
+	if !closed.open.is_empty() {
+		return Err(BreError::UnmatchedOpenGroup);
 	}
 
 	Ok(if result == pattern {
@@ -2203,10 +2210,6 @@ mod tests {
 			("*x", "x"),
 			("+", ""),
 			("a|+b", "a|b"),
-			// A `)` right after a skipped operator is text, so the group
-			// stays open and the engine refuses it, as GNU does.
-			("(+)", r"(\)"),
-			("(|+)", r"(|\)"),
 			// After an anchor the operator repeats the anchor, as GNU grep
 			// reads it.
 			("^+", "^+"),
@@ -2218,6 +2221,12 @@ mod tests {
 		] {
 			let result = ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped);
 			assert_eq!(result.as_deref(), Ok(translated), "{pattern}");
+		}
+		// A `)` right after a skipped operator is text, so the group stays open,
+		// which is refused with GNU grep 3.11's message, as GNU refuses it.
+		for pattern in ["(+)", "(|+)"] {
+			let result = ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped);
+			assert_eq!(result, Err(BreError::UnmatchedOpenGroup), "{pattern}");
 		}
 		assert_eq!(
 			ere_to_rust("^{32768}", EscapeInterval::Repeated, OpenBracket::Escaped),

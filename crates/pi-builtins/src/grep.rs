@@ -8907,5 +8907,63 @@ mod tests {
 			}
 		}
 	}
+
+	/// In an ERE a `)` right after `*`, `+` or `?` that follows an anchor
+	/// (`^`, `$` or a word assertion) is text, as GNU grep 3.11 reads it, as
+	/// it is after an operator with nothing to repeat: `(^*)` holds a group
+	/// left open, refused, exit 2, with GNU's message. An operator after an
+	/// anchor still repeats it where something else follows. Failure mode:
+	/// the `)` closed the group, so `grep -E -c '(^*)'` counted every line,
+	/// exit 0, where the release before refused the pattern, exit 2. Each
+	/// expectation is GNU grep 3.11's (where GNU warns of an operator at the
+	/// start of an expression, its exit status and stdout).
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_close_after_an_operator_on_an_anchor_is_text_in_an_ere() {
+		let lines = b"a\nab\n*\n+\n?\n()\nx\n";
+		let refused = (2, &b""[..], "grep: Unmatched ( or \\(\n");
+		let patterns: [&[u8]; 15] = [
+			b"(^*)",
+			b"(^+)",
+			b"(^?)",
+			b"($*)",
+			b"(a$*)",
+			b"x(^*)",
+			b"(a|^*)",
+			b"(^*)*",
+			b"((^*))",
+			b"(^**)",
+			b"(^*)a",
+			br"(\<*)",
+			br"(\b+)",
+			br"(a\>*)",
+			b"(*)",
+		];
+		let rows = std::iter::once(("C", &b"(^*)"[..])).chain(patterns.map(|pattern| ("C.UTF-8", pattern)));
+		for (locale, pattern) in rows {
+			let (code, out, err) = run_bytes(&[b"-E", b"-c", b"--", pattern], lines, locale).await;
+			assert_eq!(
+				(code, out.as_slice(), err.as_str()),
+				refused,
+				"LC_ALL={locale} grep -E -c {}",
+				pattern.escape_ascii()
+			);
+		}
+		for (pattern, out) in [
+			(&b"(^*a)"[..], &b"2\n"[..]),
+			(b"(^*x)", b"1\n"),
+			(b"(^*|a)", b"7\n"),
+			(b"^*", b"7\n"),
+			(b"a|^*", b"7\n"),
+			(b"^*)", b"1\n"),
+			(b"(^{2})", b"7\n"),
+			(b"(^*{1})", b"7\n"),
+			(b"(^)*", b"7\n"),
+			(b"(^a*)", b"7\n"),
+		] {
+			let (code, printed, err) = run_bytes(&[b"-E", b"-c", b"--", pattern], lines, "C.UTF-8").await;
+			assert_eq!((code, printed.as_slice()), (0, out), "grep -E -c {}: {err}", pattern.escape_ascii());
+		}
+	}
 }
 
