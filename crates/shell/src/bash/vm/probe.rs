@@ -230,10 +230,15 @@ pub fn perform(
 						&vp.cwd,
 						k.engine.config().platform,
 						&extensions,
+						false,
 					),
 					idx:           0,
 					checking_exec: false,
 					nonexec:       None,
+					denied:        false,
+					execvp:        false,
+					last_error:    None,
+					exec_failed:   false,
 				});
 			}
 			match path_search(&mut tcx, cx, sc, false) {
@@ -252,7 +257,7 @@ pub fn perform(
 						.map_or(0, |s| s.idx);
 					ProbeResult::Path(shown_candidate(path, name, idx))
 				},
-				Search::NotFound => ProbeResult::Path(None),
+				Search::NotFound { .. } | Search::Refused(_) => ProbeResult::Path(None),
 				Search::Pending(key) => return Err(key),
 			}
 		},
@@ -735,14 +740,20 @@ pub const fn path_separator(platform: Platform) -> u8 {
 }
 
 /// `dir/name` for every `$PATH` entry; on Windows each is followed by the
-/// `extensions` (`PATHEXT`) spellings unless `name` already ends in one.
+/// `extensions` (`PATHEXT`) spellings unless `name` already ends in one. For
+/// an `execvp` search (`execvp`), an entry `execvp` passes over unsearched
+/// ([`crate::sys::execvp_skips`]) gives none.
 pub fn candidates(
 	path: &[u8],
 	name: &[u8],
 	cwd: &[u8],
 	platform: Platform,
 	extensions: &[String],
+	execvp: bool,
 ) -> Vec<BString> {
+	if name.is_empty() {
+		return Vec::new();
+	}
 	let has_extension = extensions.iter().any(|ext| {
 		name.len() >= ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
 	});
@@ -750,6 +761,9 @@ pub fn candidates(
 	let windows = platform == Platform::Windows;
 	let mut out = Vec::new();
 	for dir in path.split(|&c| c == path_separator(platform)) {
+		if execvp && crate::sys::execvp_skips(dir) {
+			continue;
+		}
 		let mut base = if dir.is_empty() {
 			BString::from(cwd)
 		} else {
@@ -848,7 +862,12 @@ pub const fn is_windows_absolute(name: &[u8]) -> bool {
 
 pub enum Search {
 	Found(BString),
-	NotFound,
+	NotFound {
+		denied: bool,
+	},
+	/// An `execvp` search ([`PathSearch::execvp`]) ended at a candidate whose
+	/// search failed with this error: what `execvp` reports (126).
+	Refused(i32),
 	Pending(WaitKey),
 }
 
@@ -864,7 +883,7 @@ pub fn path_search(
 ) -> Search {
 	// The search, beside `sc.live` (its fs operation).
 	let Some(search) = sc.io.as_mut().and_then(|io| io.search.as_mut()) else {
-		return Search::NotFound;
+		return Search::NotFound { denied: false };
 	};
 	loop {
 		let Some(path) = search.cands.get(search.idx) else {
@@ -872,7 +891,7 @@ pub fn path_search(
 				search.idx = i;
 				return Search::Found(search.cands[i].clone());
 			}
-			return Search::NotFound;
+			return Search::NotFound { denied: search.denied };
 		};
 		if search.checking_exec {
 			let res = match &mut sc.live {
@@ -923,10 +942,34 @@ pub fn path_search(
 				},
 				Poll::Ready(r) => {
 					sc.live = Live::None;
-					if r.is_ok_and(|st| st.kind == StatKind::File) {
-						search.checking_exec = true;
-					} else {
-						search.idx += 1;
+					match r {
+						Ok(st) if st.kind == StatKind::File => {
+							search.checking_exec = true;
+						},
+						Ok(_) => {
+							search.denied = true;
+							search.idx += 1;
+						},
+						Err(err) => {
+							// An `execvp` search ends at an error it does not pass
+							// over ([`crate::sys::execvp_fatal`]): `EPERM` too,
+							// which Rust names `PermissionDenied` with `EACCES`.
+							if search.execvp
+								&& let Some(errno) = crate::sys::execvp_fatal(&err)
+							{
+								return Search::Refused(errno);
+							} else if err.kind() == std::io::ErrorKind::PermissionDenied {
+								search.denied = true;
+							} else if search.execvp {
+								// `execvp` ends with the last candidate's error when
+								// none was `EACCES`.
+								search.last_error = err
+									.raw_os_error()
+									.and_then(std::num::NonZeroI32::new)
+									.or(search.last_error);
+							}
+							search.idx += 1;
+						},
 					}
 				},
 			}
@@ -940,7 +983,7 @@ mod tests {
 
 	#[test]
 	fn path_candidates_resolve_empty_and_relative_entries_against_cwd() {
-		let c = candidates(b"/bin::rel", b"ls", b"/home/u", Platform::Linux, &[]);
+		let c = candidates(b"/bin::rel", b"ls", b"/home/u", Platform::Linux, &[], false);
 		assert_eq!(c, vec![
 			BString::from("/bin/ls"),
 			BString::from("/home/u/ls"),
@@ -952,7 +995,7 @@ mod tests {
 	fn windows_path_search_tries_the_bare_name_then_pathext_spellings() {
 		let exts = [".exe".to_owned(), ".cmd".to_owned()];
 		let win = |path: &[u8], name: &[u8]| -> Vec<String> {
-			candidates(path, name, br"C:\project", Platform::Windows, &exts)
+			candidates(path, name, br"C:\project", Platform::Windows, &exts, false)
 				.into_iter()
 				.map(|p| String::from_utf8_lossy(&p).into_owned())
 				.collect()
