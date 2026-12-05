@@ -2888,7 +2888,6 @@ export class TurnRecovery {
 				// failed assistant is excluded only when retry removes it; preserved
 				// unexecuted-tool turns remain part of the request (issue #8065).
 				if (!this.#host.contextFitsModel(candidate, excludedMessage)) {
-					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 					continue;
 				}
 				// A session restricted to an OAuth account pool throws for a provider
