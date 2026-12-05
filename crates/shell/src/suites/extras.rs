@@ -753,3 +753,22 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
 }
+
+/// Probe for the reviewer, not for upstream: what each wrapper does with a
+/// pi command that defers to `PATH` when `PATH` has no program of its name.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_deferred_command_path_lacks() {
+	let dir = tempfile::tempdir().unwrap();
+	let empty = dir.path().display().to_string();
+	for command in [
+		"ps -eo pid,args --forest",
+		"timeout 5 ps -eo pid,args --forest",
+		"nohup ps -eo pid,args --forest",
+		"env ps -eo pid,args --forest",
+	] {
+		let mut s = session_in(dir.path(), &[("LC_ALL", "C"), ("PATH", &empty)]);
+		let ran = run(&mut s, command).await;
+		eprintln!("PROBE {command:?} -> {:?}", (ran.status, ran.stdout, ran.stderr));
+	}
+}
