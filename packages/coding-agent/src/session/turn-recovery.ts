@@ -792,6 +792,14 @@ export class TurnRecovery {
 	 * with how the previous one was routed.
 	 */
 	#fallbackRoutedFor: string | undefined;
+	/**
+	 * The fallback the run in flight serves on, kept when the requested model changes during that run
+	 * ({@link onRequestedModelChanged}): the run keeps the route its hook chose, so each turn it serves is that
+	 * fallback's (its attribution, and the one `retry_fallback_succeeded` of `routed`), while the session's routing
+	 * state already follows the new requested model. The next run's route ({@link onRouteInstalled},
+	 * {@link onRouteKept}) and a change between runs end it. Anchored like {@link #lastServed}.
+	 */
+	#runFallback: { routed: { role: string; served: boolean }; sessionId: string } | undefined;
 	/** Memoized bootstrap answer, for the window before anything has served. */
 	#bootstrapCache:
 		| { model: Model; level: ThinkingLevel | undefined; routed: boolean; value: ServingModel }
@@ -873,18 +881,19 @@ export class TurnRecovery {
 		// Polled per streaming event and per render, so the pre-first-turn window
 		// must not format a selector on every call.
 		const level = this.#servingThinkingLevel();
+		const routed = this.#fallbackRouted || this.#runFallback?.sessionId === this.#host.sessionManager.getSessionId();
 		const cached = this.#bootstrapCache;
-		if (cached && cached.model === model && cached.level === level && cached.routed === this.#fallbackRouted) {
+		if (cached && cached.model === model && cached.level === level && cached.routed === routed) {
 			return cached.value;
 		}
 		const value: ServingModel = {
 			selector: formatRetryFallbackSelector(model, level),
 			modelIdentity: formatModelStringWithRouting(model),
 			thinkingLevel: level,
-			isFallback: this.#fallbackRouted,
+			isFallback: routed,
 			contextWindow: model.contextWindow,
 		};
-		this.#bootstrapCache = { model, level, routed: this.#fallbackRouted, value };
+		this.#bootstrapCache = { model, level, routed, value };
 		return value;
 	}
 
@@ -908,6 +917,9 @@ export class TurnRecovery {
 		}
 		if (this.#fallbackRoutedFor === previousSessionId) {
 			this.#fallbackRoutedFor = sessionId;
+		}
+		if (this.#runFallback?.sessionId === previousSessionId) {
+			this.#runFallback = { ...this.#runFallback, sessionId };
 		}
 		// A cloned transcript names what its source named, so a pending move and the named model carry over.
 		if (this.#servingChange?.sessionId === previousSessionId) {
@@ -967,6 +979,9 @@ export class TurnRecovery {
 		// one-shot bound on an unchanged-request loop is unaffected.
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
 		const model = this.#host.model();
+		const sessionId = this.#host.sessionManager.getSessionId();
+		// A run that kept its fallback past a change of the requested model served this turn on that fallback.
+		const runFallback = this.#runFallback?.sessionId === sessionId ? this.#runFallback.routed : undefined;
 		if (model) {
 			const level = this.#servingThinkingLevel();
 			this.#lastServed = {
@@ -974,10 +989,10 @@ export class TurnRecovery {
 					selector: formatRetryFallbackSelector(model, level),
 					modelIdentity: formatModelStringWithRouting(model),
 					thinkingLevel: level,
-					isFallback: this.#fallbackRouted,
+					isFallback: this.#fallbackRouted || runFallback !== undefined,
 					contextWindow: model.contextWindow,
 				},
-				sessionId: this.#host.sessionManager.getSessionId(),
+				sessionId,
 			};
 		}
 		if (model) await this.#announceServingChange(this.#lastServed!.attribution);
@@ -985,14 +1000,15 @@ export class TurnRecovery {
 		// before a request without ever incrementing `#retryAttempt`, and it still
 		// owns every turn it serves. Gating this on the saga left such a fallback
 		// permanently unproven, hiding it from observers for the whole session.
-		if (this.#routedFallback && !this.#routedFallback.served && model) {
-			this.#routedFallback.served = true;
+		const routedFallback = runFallback ?? this.#routedFallback;
+		if (routedFallback && !routedFallback.served && model) {
+			routedFallback.served = true;
 			await this.#host.emitSessionEvent({
 				type: "retry_fallback_succeeded",
 				model:
 					this.#lastServed?.attribution.selector ??
 					formatRetryFallbackSelector(model, this.#servingThinkingLevel()),
-				role: this.#routedFallback.role,
+				role: routedFallback.role,
 			});
 		}
 		if (this.#retryAttempt === 0) {
@@ -2852,6 +2868,7 @@ export class TurnRecovery {
 		passedOver?: string,
 	): Promise<void> {
 		this.#usageLimitFailedCredentialIds.clear();
+		this.#runFallback = undefined;
 		try {
 			await this.#announceRouteInstalled(from, to, requested, passedOver);
 		} finally {
@@ -2900,6 +2917,7 @@ export class TurnRecovery {
 	 * any fallback.
 	 */
 	async onRouteKept(route: Model, requested: Model | undefined, passedOver?: string): Promise<void> {
+		this.#runFallback = undefined;
 		if (requested && formatModelStringWithRouting(route) !== formatModelStringWithRouting(requested)) {
 			if (!this.#fallbackRouted) await this.#announceRouteInstalled(requested, route, requested, passedOver);
 			return;
@@ -2910,9 +2928,16 @@ export class TurnRecovery {
 
 	/**
 	 * The requested model changed (a person's, an extension's or prewalk's choice): the session no longer
-	 * serves on a fallback of the model before, and a move no turn was served on owes no notice.
+	 * serves on a fallback of the model before, and a move no turn was served on owes no notice. A run in flight
+	 * (`runInFlight`) keeps the route its hook chose: the fallback it serves on stays its own ({@link #runFallback}),
+	 * so the turns it still serves are that fallback's, until the next run's route.
 	 */
-	onRequestedModelChanged(): void {
+	onRequestedModelChanged(runInFlight: boolean): void {
+		if (!runInFlight) {
+			this.#runFallback = undefined;
+		} else if (this.#fallbackRouted && this.#routedFallback) {
+			this.#runFallback = { routed: this.#routedFallback, sessionId: this.#host.sessionManager.getSessionId() };
+		}
 		this.#fallbackRoutedFor = undefined;
 		this.#routedFallback = undefined;
 		this.#servingChange = undefined;

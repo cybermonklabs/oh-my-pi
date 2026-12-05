@@ -6,17 +6,35 @@
  * answers). Each row drives an AgentSession or a task subagent (`runSubprocess`, as the task tool starts one) and
  * asserts which route received which request and what the session or the task's caller reports.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { CyberPolicyClosure } from "@oh-my-pi/pi-coding-agent/session/cyber-policy-closure";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import {
 	lastAssistant,
 	OK,
 	OPUS_ROUTE,
+	OVERLOADED,
 	type RouteRequest,
+	type RowSessionOptions,
 	requestText,
 	routeOf,
 	routesOf,
@@ -38,6 +56,8 @@ const rows = useRouteRows({
         contextPromotionTarget: ${OPUS_ROUTE}
 `,
 });
+
+const SOL_TO_OPUS = { [SOL_ROUTE]: [OPUS_ROUTE] };
 
 /** A tool named `name` that answers `text`. */
 function tool(name: string, text: string): AgentTool {
@@ -154,4 +174,190 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice
 			overWindow,
 		}).toEqual({ firstRequest: [SONNET_ROUTE], answeredAfterTheToolTurn: true, overWindow: [] });
 	});
+
+	describe("round 7, finding 14 (bind the fallback receipt to the run that produced the answer)", () => {
+		it("a model a person selects while fallback Opus answers for overloaded Sol leaves that answer attributed to Opus as a fallback, and Opus's success is announced", async () => {
+			let selected = false;
+			const answer = (async (model: Model) => {
+				if (routeOf(model) === SOL_ROUTE) return OVERLOADED;
+				if (routeOf(model) === OPUS_ROUTE && !selected) {
+					// The person's choice (RPC `set_model`) lands while Opus's answer is in flight.
+					selected = true;
+					await withTimeout(live.setModel(rows.model("openai", "gpt-4o-mini")), 5_000, "The selection hung");
+				}
+				return OK;
+			}) as RowSessionOptions["answer"];
+			const session = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer });
+			const live: AgentSession = session.live;
+			const succeeded: string[] = [];
+			live.subscribe(event => {
+				if (event.type === "retry_fallback_succeeded") succeeded.push(event.model);
+			});
+
+			await turn(live, "Sol is overloaded: Opus answers");
+
+			const reply = lastAssistant(live);
+			const serving = live.servingModel;
+			expect({
+				answeredBy: reply && `${reply.provider}/${reply.model}`,
+				selectedWhileItAnswered: selected,
+				receipt: { model: serving?.modelIdentity, isFallback: serving?.isFallback },
+				succeeded: succeeded.filter(model => model.startsWith(OPUS_ROUTE)).length,
+			}).toEqual({
+				answeredBy: OPUS_ROUTE,
+				selectedWhileItAnswered: true,
+				receipt: { model: OPUS_ROUTE, isFallback: true },
+				succeeded: 1,
+			});
+		});
+
+		it("a task whose model A is overloaded is answered by its fallback B; a model C selected for the task while B answers leaves the task's receipt and published progress naming B as a fallback", async () => {
+			const run = await runFallbackTask();
+
+			expect({
+				exitCode: run.exitCode,
+				answeredBy: run.requests.at(-1),
+				selected: run.selected,
+				receipt: run.receipt,
+				published: run.published,
+			}).toEqual({
+				exitCode: 0,
+				answeredBy: "route-b",
+				selected: true,
+				receipt: { model: "mock/route-b", isFallback: true },
+				published: { model: "mock/route-b", isFallback: true },
+			});
+		}, 30_000);
+	});
 });
+
+/** A task subagent's run: what it sent, whether C was selected while B answered, and its receipt. */
+interface FallbackTaskRun {
+	exitCode: number;
+	error: string | undefined;
+	/** The mock model ids that received a request, in order. */
+	requests: string[];
+	selected: boolean;
+	/** The model the task's result names as the one that served it, and whether it reports it as a fallback. */
+	receipt: { model: string | undefined; isFallback: boolean | undefined };
+	/** The last progress update the task published (`onProgress`). */
+	published: { model: string | undefined; isFallback: boolean | undefined };
+}
+
+/**
+ * Runs a task subagent on `mock/route-a`, whose retry fallback chain is `mock/route-b` (`runSubprocess`, as the
+ * task tool starts one; the setup of `runTaskSubagent` in the row helper). Route A answers every request with a
+ * 503; B answers, and `mock/route-c` is selected for the task's session (as a person's choice through the session
+ * publisher, `setModelTemporary`) while B's first request is in flight.
+ */
+async function runFallbackTask(): Promise<FallbackTaskRun> {
+	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+	const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
+	const setEnv = (key: string, value: string | undefined): void => {
+		if (value === undefined) {
+			delete process.env[key];
+			delete Bun.env[key];
+		} else {
+			process.env[key] = value;
+			Bun.env[key] = value;
+		}
+	};
+	const root = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-model-route-rows-round7-task-"));
+	const home = path.join(root, "home");
+	const cwd = path.join(home, "work");
+	await fsp.mkdir(cwd, { recursive: true });
+	setEnv("HOME", home);
+	vi.spyOn(os, "homedir").mockReturnValue(home);
+	setAgentDir(path.join(home, ".omp", "agent"));
+	AgentRegistry.resetGlobalForTests();
+	AgentLifecycleManager.resetGlobalForTests();
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("mock", "mock-test-key");
+	const modelRegistry = new ModelRegistry(authStorage);
+	const requests: string[] = [];
+	let selected = false;
+	let published: { model: string | undefined; isFallback: boolean | undefined } = {
+		model: undefined,
+		isFallback: undefined,
+	};
+	const ids = ["route-a", "route-b", "route-c"];
+	const mocks = ids.map(id =>
+		createMockModel({
+			id,
+			handler: async (): Promise<MockResponse> => {
+				requests.push(id);
+				if (id === "route-a") return OVERLOADED;
+				if (id === "route-b" && !selected) {
+					const child = AgentRegistry.global()
+						.list()
+						.find(ref => ref.id !== MAIN_AGENT_ID && ref.session)?.session;
+					const chosen = mocks.find(mock => mock.id === "route-c");
+					if (child instanceof AgentSession && chosen) {
+						selected = true;
+						await withTimeout(child.setModelTemporary(chosen), 5_000, "The selection hung");
+					}
+				}
+				return { content: [`done by ${id}`] };
+			},
+		}),
+	);
+	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...mocks, ...catalogAvailable(kind)]);
+	const catalogFind = modelRegistry.find.bind(modelRegistry);
+	vi.spyOn(modelRegistry, "find").mockImplementation(
+		(provider, id) => (provider === "mock" && mocks.find(mock => mock.id === id)) || catalogFind(provider, id),
+	);
+	const sessionFile = path.join(root, "child.jsonl");
+	try {
+		const result = await runSubprocess({
+			cwd,
+			agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+			task: "Review the change and report.",
+			index: 0,
+			id: "Reviewer",
+			modelOverride: "mock/route-a",
+			parentAgentId: MAIN_AGENT_ID,
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({
+				"task.agentIdleTtlMs": 0,
+				"async.enabled": false,
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 1,
+				"retry.maxRetries": 2,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { "mock/route-a": ["mock/route-b"] },
+				"todo.enabled": false,
+				"todo.reminders": false,
+				"advisor.enabled": false,
+			}),
+			cyberPolicyClosure: new CyberPolicyClosure(),
+			sessionFile,
+			structured: false,
+			enableLsp: false,
+			enableMCP: false,
+			enableIrc: false,
+			onProgress: progress => {
+				published = { model: progress.resolvedModel, isFallback: progress.resolvedModelIsFallback };
+			},
+		});
+		return {
+			exitCode: result.exitCode,
+			error: result.error,
+			requests,
+			selected,
+			receipt: { model: result.resolvedModel, isFallback: result.resolvedModelIsFallback },
+			published,
+		};
+	} finally {
+		await AgentLifecycleManager.global().dispose();
+		AgentLifecycleManager.resetGlobalForTests();
+		AgentRegistry.resetGlobalForTests();
+		for (const key of envKeys) setEnv(key, savedEnv[key]);
+		__resetDirsFromEnvForTests();
+		AgentStorage.close();
+		closeModelCache();
+		authStorage.close();
+		if (fs.existsSync(root)) await removeWithRetries(root);
+	}
+}

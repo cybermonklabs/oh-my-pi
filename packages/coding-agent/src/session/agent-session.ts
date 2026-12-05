@@ -5586,8 +5586,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previous = this.#requestedModel;
 		const revision = ++this.#modelSelectionRevision;
 		this.#requestedModel = model;
-		// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here.
-		this.#recovery.onRequestedModelChanged();
+		// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here. A run in
+		// flight keeps its route, and the turns it serves on a fallback stay that fallback's.
+		this.#recovery.onRequestedModelChanged(this.agent.state.isStreaming);
 		onModelSelected?.();
 		const served = this.#serveRequestedRoute(() => revision === this.#modelSelectionRevision);
 		if (
