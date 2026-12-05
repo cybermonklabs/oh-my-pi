@@ -897,6 +897,27 @@ async fn timeout_and_nohup_treat_deferred_builtins_as_programs() {
 	);
 }
 
+/// A configured pi command whose arguments defer to `PATH` (such as
+/// `ps -eo pid,args --forest`) runs after all under `env` where `PATH` has
+/// no program of its name, as the shell runs it: `ps` itself then reports
+/// the option it does not implement.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_runs_a_deferred_builtin_that_path_lacks() {
+	let dir = tempfile::tempdir().unwrap();
+	let empty = dir.path().display().to_string();
+	let mut s = session_in(dir.path(), &[("LC_ALL", "C"), ("PATH", &empty)]);
+	let shell = run(&mut s, "ps -eo pid,args --forest").await;
+	let env = run(&mut s, "env ps -eo pid,args --forest").await;
+	assert_eq!(
+		(env.status, env.stdout.as_str(), env.stderr.as_str()),
+		(shell.status, shell.stdout.as_str(), shell.stderr.as_str()),
+		"env ps beside ps"
+	);
+	assert_eq!(shell.status, 1, "{:?}", shell.stderr);
+	assert!(shell.stderr.contains("unrecognized option '--forest'"), "{:?}", shell.stderr);
+}
+
 /// A bare self-shell (`sh`, `bash`, `zsh`) under `nohup` (or inside an
 /// already-detached lineage) resolves to `PATH` when runnable, so `nohup`
 /// classifies it as a program: `set -x` does not trace the hidden shell
