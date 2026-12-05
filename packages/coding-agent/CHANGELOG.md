@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Hindsight `last-turn` auto-retain keeps its position in the session file, so a resumed, cleared, switched or forked session no longer sends again the turns an earlier retain sent (apart from `retainOverlapTurns`), a process stopped during a retain sends that window again instead of losing it, and a window the bank refuses with 400, 413 or 422 is passed over and not sent again ([#21721](https://github.com/can1357/oh-my-pi/pull/21721) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.3] - 2026-12-04
 
 ### Added
