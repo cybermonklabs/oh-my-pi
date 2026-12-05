@@ -443,9 +443,10 @@ async fn env_passes_over_a_path_entry_of_path_max_bytes_or_more() {
 
 /// Creates a real directory under `root` whose full pathname is longer than
 /// `PATH_MAX` bytes, stepping down with `mkdirat`/`openat` so the test
-/// process's own working directory never moves.
+/// process's own working directory never moves; returns its path and an open
+/// descriptor of it.
 #[cfg(target_os = "linux")]
-fn overlong_dir(root: &Path) -> std::path::PathBuf {
+fn overlong_dir(root: &Path) -> (std::path::PathBuf, std::os::fd::OwnedFd) {
 	use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
 	let mut dir: OwnedFd = std::fs::File::open(root).unwrap().into();
@@ -469,7 +470,7 @@ fn overlong_dir(root: &Path) -> std::path::PathBuf {
 		dir = unsafe { OwnedFd::from_raw_fd(next) };
 		full.push(&seg);
 	}
-	full
+	(full, dir)
 }
 
 /// Under an absolute `cwd` longer than `PATH_MAX` bytes, a relative `PATH`
@@ -484,7 +485,7 @@ fn overlong_dir(root: &Path) -> std::path::PathBuf {
 async fn env_and_xargs_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
 	let dir = tempfile::tempdir().unwrap();
 	let root = std::fs::canonicalize(dir.path()).unwrap();
-	let deep = overlong_dir(&root);
+	let (deep, _) = overlong_dir(&root);
 	let long_name = "n".repeat(300);
 	let long_dir = "a".repeat(300);
 	let cases = [
@@ -524,6 +525,47 @@ async fn env_and_xargs_pass_over_a_relative_path_entry_under_an_overlong_cwd() {
 		let ran = run(&mut s, &command).await;
 		outcomes.push((command.clone(), ran.status, ran.stdout, ran.stderr));
 		expected.push((command, status, stdout.to_owned(), stderr));
+	}
+	assert_eq!(outcomes, expected, "cwd len {}", deep.as_os_str().as_encoded_bytes().len());
+}
+
+/// Under an absolute `cwd` longer than `PATH_MAX` bytes, a script on an
+/// absolute `PATH` entry whose `#!` interpreter is relative is not refused for
+/// the `ENAMETOOLONG` that only the joined `cwd` gives: the kernel resolves the
+/// interpreter from the working directory, so the script is left to the run,
+/// as on `main`, and `env` and `xargs` run the shell's own `sh`, whether the
+/// interpreter is there (the kernel runs it) or not (`ENOENT`, where the
+/// shell's own `sh` stands in).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_and_xargs_run_a_script_with_a_relative_interpreter_under_an_overlong_cwd() {
+	use std::os::{fd::AsRawFd as _, unix::fs::PermissionsExt as _};
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	std::fs::create_dir(root.join("a")).unwrap();
+	std::fs::write(root.join("a/sh"), "#!interp\n").unwrap();
+	std::fs::set_permissions(root.join("a/sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let (deep, deep_fd) = overlong_dir(&root);
+	let r = root.display();
+	let commands = [format!("PATH={r}/a env sh -c :"), format!("PATH={r}/a xargs sh -c :")];
+	let mut s = session_in(&deep, &[("LC_ALL", "C")]);
+	let mut outcomes = Vec::new();
+	let mut expected = Vec::new();
+	for interp in ["missing", "present"] {
+		if interp == "present" {
+			// SAFETY: `deep_fd` is an open directory fd and both strings are
+			// NUL-terminated.
+			let rc = unsafe {
+				libc::symlinkat(c"/bin/sh".as_ptr(), deep_fd.as_raw_fd(), c"interp".as_ptr())
+			};
+			assert_eq!(rc, 0, "symlinkat failed: {}", io::Error::last_os_error());
+		}
+		for command in &commands {
+			let ran = run(&mut s, command).await;
+			outcomes.push((interp, command.clone(), ran.status, ran.stdout, ran.stderr));
+			expected.push((interp, command.clone(), 0, String::new(), String::new()));
+		}
 	}
 	assert_eq!(outcomes, expected, "cwd len {}", deep.as_os_str().as_encoded_bytes().len());
 }
