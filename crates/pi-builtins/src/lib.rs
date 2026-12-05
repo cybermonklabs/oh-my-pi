@@ -30,6 +30,7 @@ mod stdio;
 	feature = "util.env",
 	feature = "util.fold",
 	feature = "util.grep",
+	feature = "util.nl",
 	feature = "util.sed",
 	feature = "util.sort",
 	feature = "util.uniq"

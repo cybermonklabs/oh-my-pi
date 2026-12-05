@@ -764,7 +764,9 @@ fn normalize_context_args(argv: Vec<OsString>) -> Vec<OsString> {
 /// when any fell back. `unicode` is as for [`for_locale`], and each stand-in
 /// of `stand_ins` in a fallback is read as its byte, as in the patterns. A
 /// pattern the engine refuses only as bigger than its size limit falls back
-/// too where `too_big` is [`TooBig::Literal`].
+/// too where `too_big` is [`TooBig::Literal`]. Where a pattern does not parse
+/// alone ([`unparsed_alone`]), the patterns are not built joined: each is
+/// built on its own, as where their joined build fails.
 fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	builder: &RegexMatcherBuilder,
 	patterns: &[P],
@@ -776,10 +778,13 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	debug_assert_eq!(patterns.len(), fallbacks.len());
 	let refused =
 		|error: &grep_regex::Error| too_big == TooBig::Refused && exceeds_size_limit(error);
-	let error = match builder.build_many(patterns) {
-		Ok(matcher) => return Ok((matcher, None)),
-		Err(error) if refused(&error) => return Err(error.to_string()),
-		Err(error) => error,
+	let error = match unparsed_alone(patterns) {
+		Some(error) => error,
+		None => match builder.build_many(patterns) {
+			Ok(matcher) => return Ok((matcher, None)),
+			Err(error) if refused(&error) => return Err(error.to_string()),
+			Err(error) => error.to_string(),
+		},
 	};
 	let sanitized: Vec<String> = patterns
 		.iter()
@@ -796,10 +801,14 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 			}
 		})
 		.collect::<Result<_, _>>()?;
+	// The rebuild joins the patterns too.
+	if unparsed_alone(&sanitized).is_some() {
+		return Err(error);
+	}
 	builder
 		.build_many(&sanitized)
 		.map(|matcher| (matcher, Some(sanitized)))
-		.map_err(|_| error.to_string())
+		.map_err(|_| error)
 }
 
 /// What [`build_default_matcher`] makes of a pattern the engine refuses as
@@ -816,6 +825,36 @@ enum TooBig {
 /// `grep-regex` reports in a line of its own, never with a pattern's text.
 fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
 	error.to_string().starts_with("compiled regex exceeds size limit")
+}
+
+/// The error of the first of `patterns` that does not parse alone, where
+/// there are two or more. `grep-regex` wraps each pattern as `(?:` and `)`,
+/// joins them with `|` and parses the joined text once, so a pattern that
+/// leaves a bracket expression or a group open, or escapes its wrapper's `)`
+/// with a trailing `\`, can be closed by a later one, and the search then
+/// matches text that neither pattern matches alone. Each pattern is the final
+/// text the engine is given, parsed in the same wrapping and with
+/// `grep-regex`'s parser settings (nest limit 250, no octal, whitespace not
+/// ignored): a pattern whose comment would run past the wrapper's `)`, as
+/// `(?x)a#` does, fails here as it fails in the joined text. One pattern needs
+/// no check, as the joined text is its own. A parse that succeeds is no build
+/// that succeeds: the caller still builds. Each pattern gets a parser of its
+/// own, as `regex-syntax`'s parser parses one pattern (it asserts that it
+/// starts at offset 0).
+fn unparsed_alone<P: AsRef<str>>(patterns: &[P]) -> Option<String> {
+	if patterns.len() < 2 {
+		return None;
+	}
+	let mut builder = ast::parse::ParserBuilder::new();
+	builder.nest_limit(250).octal(false).ignore_whitespace(false);
+	let mut wrapped = String::new();
+	patterns.iter().find_map(|pattern| {
+		wrapped.clear();
+		wrapped.push_str("(?:");
+		wrapped.push_str(pattern.as_ref());
+		wrapped.push(')');
+		builder.build().parse(&wrapped).err().map(|error| error.to_string())
+	})
 }
 
 /// The most memory, in bytes, that each automaton the engine compiles from
@@ -843,11 +882,11 @@ fn utf8_alpha_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
 
 /// Whether a translated pattern holds a `\1`-`\9` back-reference that
 /// [`Backrefs`] runs. A translation writes each `\` of a bracket expression
-/// as `\\` unless [`bre::ere_to_rust`] copies every bracket expression of an
-/// ERE that keeps a retained `[` as written; either way a bracket expression
-/// whose end the `regex` crate reads otherwise ([`bracket_end`]) holds none,
-/// so the pattern is read as before: a BRE as its own text, and an ERE
-/// refused.
+/// as `\\` unless [`bre::ere_to_rust`] copies an ERE's bracket expressions as
+/// written, where a `[` byte may not be a whole character
+/// ([`bre::OpenBracket::Kept`]); either way a bracket expression whose end the
+/// `regex` crate reads otherwise ([`bracket_end`]) holds none, so the pattern
+/// is read as before: a BRE as its own text, and an ERE refused.
 fn has_backreference(pattern: &str) -> bool {
 	let bytes = pattern.as_bytes();
 	let (mut at, mut found) = (0, false);
@@ -875,9 +914,9 @@ fn has_backreference(pattern: &str) -> bool {
 /// `None` where the `regex` crate reads its end otherwise: it holds another
 /// `[`, which the translation copies and the `regex` crate opens as a nested
 /// set: a collating symbol or an equivalence class (`[[.a.]]`, `[[=a=]]`), or a
-/// `[` right after a byte outside ASCII, for which the translation keeps every
-/// bare `[` of the pattern as it is; elsewhere it writes any other `[` in it
-/// as `\[`. Where no `]` closes it, the `[` is read alone.
+/// bare `[`, which the translation keeps where a `[` byte may not be a whole
+/// character ([`bre::OpenBracket::Kept`]) and elsewhere writes as `\[`. Where
+/// no `]` closes it, the `[` is read alone.
 fn bracket_end(pattern: &[u8], open: usize) -> Option<usize> {
 	let mut at = open + 1;
 	if pattern.get(at) == Some(&b'^') {
@@ -1440,12 +1479,11 @@ fn perl_bytes(pattern: &[u8]) -> String {
 /// is also a `\` in a Perl pattern's bracket expression where the locale has
 /// letters, which the engine is given as written and reads as an escape, as
 /// it reads one outside: `[\W]` as `\W`. An ERE's bracket is written with its
-/// `\` as a member ([`bre::ere_to_rust`]), as GNU grep reads it, unless the
-/// ERE keeps a retained `[`: then every bracket expression of it is kept as
-/// written for the engine to refuse. In a
-/// BRE or an ERE where the locale has letters it is also `\b`, `\B`, `\<` or
-/// `\>` in a pattern that holds a byte outside ASCII: the engine's word edges
-/// are ASCII's, where GNU grep takes the locale's letters for word characters,
+/// `\` as a member ([`bre::ere_to_rust`]), as GNU grep reads it, where each
+/// byte is a character ([`bre::OpenBracket::Escaped`]). In a BRE or an ERE
+/// where the locale has letters it is also `\b`, `\B`, `\<` or `\>` in a
+/// pattern that holds a byte outside ASCII: the engine's word edges are
+/// ASCII's, where GNU grep takes the locale's letters for word characters,
 /// so in de_DE.ISO-8859-1 GNU grep's `\xe9\B` matches no `\xe9`, and the byte
 /// reading's does.
 fn reads_a_class_by_the_locale(
@@ -2937,7 +2975,11 @@ fn build_matcher(
 	// a multibyte locale that is not (GB18030, EUC-JP) a byte is not always a
 	// character, and where libc cannot be asked it is not known to be one; in
 	// each the line is read as text, as before.
-	let single_byte = crate::locale::single_byte_locale(host).filter(|single_byte| {
+	let byte_locale = crate::locale::single_byte_locale(host);
+	// Whether each byte is a character, as the locale says before any pattern
+	// is read: it decides how a bracket expression's bare `[` is written.
+	let bytes_are_characters = byte_locale.is_some();
+	let single_byte = byte_locale.filter(|single_byte| {
 		let ascii_case = match single_byte {
 			crate::locale::SingleByte::Words { ascii_case, .. } => Some(&**ascii_case),
 			crate::locale::SingleByte::Ascii => None,
@@ -3109,6 +3151,16 @@ fn build_matcher(
 			},
 			reading => reading,
 		};
+	// Whether each `[` byte of a pattern is a whole character, from the
+	// locale's answers before any pattern is read
+	// ([`crate::locale::open_bracket_is_a_character`]): there a bare `[` of a
+	// bracket expression is a member, as POSIX reads it, and elsewhere every
+	// bracket expression is written as before ([`bre::OpenBracket`]).
+	let open_bracket = bre::OpenBracket::new(crate::locale::open_bracket_is_a_character(
+		host,
+		bytes_are_characters,
+		utf8_here,
+	));
 	if mode == MatchMode::Default {
 		// BRE is a distinct dialect, not ERE with different escaping: `\+` is
 		// the operator and a bare `+` is a literal. Translating through the
@@ -3127,6 +3179,7 @@ fn build_matcher(
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 					escape_interval,
+					open_bracket,
 				)
 				.map(|ere| read_in_locale(ere.into(), utf8, unicode, ignore_case).into_owned())
 			})
@@ -3197,7 +3250,8 @@ fn build_matcher(
 		.iter()
 		.map(|pattern| {
 			bre::check_brackets(pattern, ignore_case, !unicode)?;
-			bre::ere_to_rust(pattern, escape_interval).map(|ere| read_in_locale(ere, utf8, unicode, ignore_case))
+			bre::ere_to_rust(pattern, escape_interval, open_bracket)
+				.map(|ere| read_in_locale(ere, utf8, unicode, ignore_case))
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
@@ -3228,6 +3282,11 @@ fn build_matcher(
 				.iter()
 				.map(|ere| read_back(stand_ins.as_ref(), letters_in_locale((&**ere).into(), glibc, ignore_case)))
 				.collect();
+			// A pattern that does not parse alone fails this reading as a
+			// build that fails does ([`unparsed_alone`]).
+			if unparsed_alone(&with_letters).is_some() {
+				break;
+			}
 			match bounded.build_many(&with_letters) {
 				Ok(matcher) => {
 					return rust_matcher(Some(matcher), &with_letters, backrefs, cli, fold, unicode, prints_matches, None, utf8);
@@ -3240,7 +3299,12 @@ fn build_matcher(
 	}
 	let patterns: Vec<std::borrow::Cow<'_, str>> =
 		patterns.into_iter().map(|ere| read_back(stand_ins.as_ref(), ere)).collect();
-
+	// A pattern that does not parse alone fails the search with its own error
+	// ([`unparsed_alone`]), so that no later pattern closes what it leaves
+	// open.
+	if let Some(error) = unparsed_alone(&patterns) {
+		return Err(error);
+	}
 	builder
 		.build_many(&patterns)
 		.map_err(|error| error.to_string())
@@ -6876,104 +6940,348 @@ mod tests {
 		assert!(wrong.is_empty(), "{} of {} runs:\n{}", wrong.len(), 2 * rows.len() + c_only.len(), wrong.join("\n"));
 	}
 
-	/// A pattern that retains a bare `[` right after a byte outside ASCII in
-	/// one of its bracket expressions has every bracket expression written as
-	/// before, with no `[` escaped: as typed in an ERE, and with each `\`
-	/// doubled in a BRE. The engine then refuses the ERE (exit 2), and the BRE
-	/// is searched as its own text (exit 1, no match), as before, instead of
-	/// closing a wrong nested class with exit 0: where that bracket expression
-	/// holds a `\` (`[é[\]]`) or another `[` (`[é[[a]]`, `[é[[]]`), or another
-	/// bracket expression of the pattern holds a `[` (`[é[\t][b[]]`). Where no
-	/// `[` is retained, a `[` after an ASCII byte is still escaped as `\[`, so
-	/// `[a[\]]`, `[x[[a]]` and `[x[\t][b[]]` keep GNU grep 3.11's answers in
-	/// an ERE and in a BRE. Failure mode: escaping the other `[` or doubling
-	/// `\` while leaving the retained `[` bare turned `[é[[a]]` into
-	/// `[é[\[a]]` and `[é[\t][b[]]` into `[é[\t][b\[]]` in an ERE (and
-	/// `[é[\\t][b\[]]` in a BRE), each of which counted `1` on `é` with exit 0
-	/// where GNU grep counts 0.
+	/// A bracket expression's bare `[` is a member where each `[` byte of the
+	/// pattern is a whole character, as in C.UTF-8: there `[é[[a]]` is the list
+	/// of `é`, `[` and `a` and then a `]`, and `[é[\]]` the list of `é`, `[` and
+	/// `\` and then a `]`, in an ERE and in a BRE, as GNU grep 3.11 reads them;
+	/// so is a `[` after an ASCII byte (`[x[[a]]`). In Shift JIS, where the
+	/// second byte of a character can be `[`, every bracket expression is
+	/// written as before, and the engine refuses the ERE `[\x81\x5b[a]]` (exit
+	/// 2), as before. Failure mode: a `[` right after a byte outside ASCII was
+	/// kept bare in every locale, so in C.UTF-8 the engine refused these EREs
+	/// (exit 2) and searched these BREs as their own text, where GNU grep
+	/// counts `1` on `é]`. Each expectation is a measured answer, its row id
+	/// beside it: GNU grep's in C.UTF-8, and in Shift JIS the refusal, as
+	/// before, where GNU grep counts `0`.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
-	async fn a_retained_open_bracket_leaves_every_open_bracket_of_its_pattern_bare() {
-		let refused: &[(&str, &[u8], &[u8])] = &[
-			("C.UTF-8", "[é[\\]]".as_bytes(), "é\n".as_bytes()),
-			("C.UTF-8", "[é[\\]]".as_bytes(), "é]\n".as_bytes()),
-			("C.UTF-8", "[^é[\\]]".as_bytes(), b"x\n"),
-			("C.UTF-8", "[é[\\]x]".as_bytes(), "é\n".as_bytes()),
-			("ja_JP.SJIS", b"[\x81\x5b\\]]", b"\\\n"),
-			("C.UTF-8", "[é[[a]]".as_bytes(), "é\n".as_bytes()),
-			("C.UTF-8", "[é[[a]]".as_bytes(), "é]\n".as_bytes()),
-			("C.UTF-8", "[é[\\t][b[]]".as_bytes(), "é\n".as_bytes()),
-			("C.UTF-8", "[é[\\t][b[]]".as_bytes(), "é]\n".as_bytes()),
-			("C.UTF-8", "[é[[]]".as_bytes(), "é\n".as_bytes()),
-			("ja_JP.SJIS", b"[\x81\x5b[a]]", b"\x81\x5bb]\n"),
+	async fn a_bare_open_bracket_is_a_member_where_each_open_bracket_byte_is_a_character() {
+		let rows: &[(&[u8], &[u8], &[u8], (i32, &[u8]))] = &[
+			(b"-cE", "[é[\\]]".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rb:reviewer:C.UTF-8:[é[\]]:ERE:-c:é
+			(b"-cE", "[é[\\]]".as_bytes(), "é]\n".as_bytes(), (0, b"1\n")), // rb:reviewer:C.UTF-8:[é[\]]:ERE:-c:é]
+			(b"-cE", "[^é[\\]]".as_bytes(), b"x\n", (1, b"0\n")), // rb:shape:C.UTF-8:[^é[\]]:ERE:-c:x
+			(b"-cE", "[é[\\]x]".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rb:shape:C.UTF-8:[é[\]x]:ERE:-c:é
+			(b"-cE", "[é[[a]]".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rx:reviewer:C.UTF-8:[é[[a]]:ERE:-c:é
+			(b"-cE", "[é[[a]]".as_bytes(), "é]\n".as_bytes(), (0, b"1\n")), // rx:reviewer:C.UTF-8:[é[[a]]:ERE:-c:é]
+			(b"-cE", "[é[\\t][b[]]".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rx:reviewer:C.UTF-8:[é[\t][b[]]:ERE:-c:é
+			(b"-cE", "[é[\\t][b[]]".as_bytes(), "é]\n".as_bytes(), (1, b"0\n")), // rx:reviewer:C.UTF-8:[é[\t][b[]]:ERE:-c:é]
+			(b"-cE", "[é[\\t][b[]]".as_bytes(), "éb]\n".as_bytes(), (0, b"1\n")), // rx:reviewer:C.UTF-8:[é[\t][b[]]:ERE:-c:éb]
+			(b"-cE", "[é[[]]".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rx:shape:C.UTF-8:[é[[]]:ERE:-c:é
+			(b"-cE", "[é[[]]".as_bytes(), "é]\n".as_bytes(), (0, b"1\n")), // rx:shape:C.UTF-8:[é[[]]:ERE:-c:é]
+			(b"-c", "[é[[a]]".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rx:bre:C.UTF-8:[é[[a]]:BRE:-c:é
+			(b"-c", "[é[[a]]".as_bytes(), "é]\n".as_bytes(), (0, b"1\n")), // rx:bre:C.UTF-8:[é[[a]]:BRE:-c:é]
+			(b"-c", "[é[[a]]".as_bytes(), "éb]\n".as_bytes(), (1, b"0\n")), // rx:bre:C.UTF-8:[é[[a]]:BRE:-c:éb]
+			(b"-c", "[é[\\t][b[]]".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rx:bre:C.UTF-8:[é[\t][b[]]:BRE:-c:é
+			(b"-c", "[é[\\t][b[]]".as_bytes(), "é]\n".as_bytes(), (1, b"0\n")), // rx:bre:C.UTF-8:[é[\t][b[]]:BRE:-c:é]
+			(b"-c", "[é[\\t][b[]]".as_bytes(), b"[]\n", (1, b"0\n")), // rx:bre:C.UTF-8:[é[\t][b[]]:BRE:-c:[]
+			(b"-c", "[é[\\t][b[]]".as_bytes(), "éb]\n".as_bytes(), (0, b"1\n")), // rx:bre:C.UTF-8:[é[\t][b[]]:BRE:-c:éb]
+			(b"-c", "[é[\\]]".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rb:reviewer:C.UTF-8:[é[\]]:BRE:-c:é
+			// A `[` after an ASCII byte, as before.
+			(b"-cE", br"[a[\]]", b"a]\n", (0, b"1\n")), // rxsed:grepctl:C.UTF-8:[a[\]]:grep -cE:a]
+			(b"-cE", br"[a[\]]", b"a\n", (1, b"0\n")), // rxsed:grepctl:C.UTF-8:[a[\]]:grep -cE:a
+			(b"-cE", b"[x[[a]]", b"a]\n", (0, b"1\n")), // rx:control:C.UTF-8:[x[[a]]:ERE:-c:a]
+			(b"-cE", b"[x[[a]]", b"x\n", (1, b"0\n")), // rx:control:C.UTF-8:[x[[a]]:ERE:-c:x
+			(b"-cE", br"[x[\t][b[]]", b"\\[]\n", (0, b"1\n")), // rx:control:C.UTF-8:[x[\t][b[]]:ERE:-c:\[]
+			(b"-cE", br"[x[\t][b[]]", b"x\n", (1, b"0\n")), // rx:control:C.UTF-8:[x[\t][b[]]:ERE:-c:x
+			(b"-c", br"[a[\]]", b"a]\n", (0, b"1\n")), // rxsed:grepctl:C.UTF-8:[a[\]]:grep -c:a]
+			(b"-c", br"[a[\]]", b"a\n", (1, b"0\n")), // rxsed:grepctl:C.UTF-8:[a[\]]:grep -c:a
+			(b"-c", b"[x[[a]]", b"a]\n", (0, b"1\n")), // rxsed:grepctl:C.UTF-8:[x[[a]]:grep -c:a]
+			(b"-c", b"[x[[a]]", b"x\n", (1, b"0\n")), // rxsed:grepctl:C.UTF-8:[x[[a]]:grep -c:x
+			(b"-c", br"[x[\t][b[]]", b"\\[]\n", (0, b"1\n")), // rxsed:grepctl:C.UTF-8:[x[\t][b[]]:grep -c:\[]
+			(b"-c", br"[x[\t][b[]]", b"x\n", (1, b"0\n")), // rxsed:grepctl:C.UTF-8:[x[\t][b[]]:grep -c:x
+			// A back-reference to such a group, as GNU grep reads it.
+			(b"-cE", "([é[\\]])\\1".as_bytes(), "é\n".as_bytes(), (1, b"0\n")), // rzgrep:backref:C.UTF-8:([é[\]])\1:-e-cE:é
+			(b"-cE", "([é[\\]])\\1".as_bytes(), "é]é]\n".as_bytes(), (0, b"1\n")), // rzgrep:backref:C.UTF-8:([é[\]])\1:-e-cE:é]é]
+			(b"-c", "\\([é[\\]]\\)\\1".as_bytes(), "é]é]\n".as_bytes(), (0, b"1\n")), // rzgrep:backref:C.UTF-8:\([é[\]]\)\1:-e-c:é]é]
 		];
-		for &(locale, pattern, line) in refused {
-			let (code, out, err) = run_bytes(&[b"-cE", pattern], line, locale).await;
+		for &(flag, pattern, line, expected) in rows {
+			let (code, out, err) = run_bytes(&[flag, pattern], line, "C.UTF-8").await;
+			assert_eq!(
+				(code, out.as_slice(), err.as_str()),
+				(expected.0, expected.1, ""),
+				"LC_ALL=C.UTF-8 grep {} '{}' on {}",
+				flag.escape_ascii(),
+				pattern.escape_ascii(),
+				line.escape_ascii()
+			);
+		}
+
+		// In Shift JIS the ERE is refused, as before.
+		let refused: &[(&[u8], &[u8])] = &[
+			(b"[\x81\x5b\\]]", b"\\\n"), // rb:mb:ja_JP.SJIS:[\x81\x5b\]]:ERE:-c:\
+			(b"[\x81\x5b[a]]", b"\x81\x5bb]\n"), // rx:mb:ja_JP.SJIS:[\x81\x5b[a]]:ERE:-c:Cb]
+		];
+		for &(pattern, line) in refused {
+			let (code, out, err) = run_bytes(&[b"-cE", pattern], line, "ja_JP.SJIS").await;
 			assert_eq!(
 				(code, out.as_slice()),
 				(2, &b""[..]),
-				"LC_ALL={locale} grep -cE '{}' on {}: err={err:?}",
+				"LC_ALL=ja_JP.SJIS grep -cE '{}' on {}: err={err:?}",
 				pattern.escape_ascii(),
 				line.escape_ascii()
 			);
 			assert!(
 				err.contains("unclosed character class"),
-				"LC_ALL={locale} grep -cE '{}': expected unclosed character class, got {err:?}",
+				"LC_ALL=ja_JP.SJIS grep -cE '{}': expected unclosed character class, got {err:?}",
 				pattern.escape_ascii()
 			);
 		}
+	}
 
-		// Back-reference guard: refused, exit 2, never searched as exit 0.
-		let (code, out, err) =
-			run_bytes(&[b"-cE", "([é[\\]])\\1".as_bytes()], "é\n".as_bytes(), "C.UTF-8").await;
-		assert_eq!((code, out.as_slice()), (2, &b""[..]), "backref guard: err={err:?}");
-		assert!(!err.is_empty(), "backref guard: expected diagnostic on stderr");
-
-		// A BRE: searched as its own text, so no line matches, as GNU grep
-		// counts these lines.
-		let unmatched: &[(&str, &str)] = &[
-			("[é[[a]]", "é\n"),
-			("[é[[a]]", "éb]\n"),
-			("[é[\\t][b[]]", "é\n"),
-			("[é[\\t][b[]]", "é]\n"),
-			("[é[\\t][b[]]", "[]\n"),
+	/// With two or more patterns each is parsed alone, as the final text the
+	/// engine is given and in the wrapping `grep-regex` gives it, before they
+	/// are joined, so that no pattern closes what another leaves open: a
+	/// pattern that does not parse alone fails an ERE search (exit 2), and in a
+	/// BRE takes its literal fallback while the others keep their reading.
+	/// Each expectation is a measured answer, its row id beside it: GNU grep
+	/// 3.11's in C.UTF-8, under `-i`, `-w`, `-x`, beside a letter class, a
+	/// trailing `\`, an open group and an empty line of a pattern file; in
+	/// Shift JIS the refusal of the ERE `[\x81\x5b[a]]` beside `[x[[a]]`, which
+	/// the release this line starts from gives too, and beside `x]]`, where it
+	/// and GNU grep count the line `x]]`: there the refusal is the price of the
+	/// check, as no pattern of the pair may close another's bracket. Failure
+	/// mode: the joined text was parsed once, so `-E -e '[é[[a]]' -e '[x[[a]]'`
+	/// read one bracket expression across both patterns and counted `1` on `é`,
+	/// and `-E -e '(a' -e 'b)'` read one group across both and counted `1` on
+	/// `a`, where GNU grep counts `0` and refuses.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn each_pattern_is_parsed_alone_before_the_patterns_are_joined() {
+		let e = "[é[[a]]".as_bytes();
+		let eb = "[é[\\]]".as_bytes();
+		let x = b"[x[[a]]".as_slice();
+		let rows: &[(&[&[u8]], &[u8], (i32, &[u8]))] = &[
+			(&[b"-cE", b"-e", e, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[é[[a]]+[x[[a]]:-e-cE:é
+			(&[b"-cE", b"-e", e, b"-e", x], b"|\n", (1, b"0\n")), // rxe:pair:C.UTF-8:[é[[a]]+[x[[a]]:-e-cE:|
+			(&[b"-c", b"-e", e, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[é[[a]]+[x[[a]]:-e-c:é
+			(&[b"-c", b"-e", e, b"-e", x], b"|\n", (1, b"0\n")), // rxe:pair:C.UTF-8:[é[[a]]+[x[[a]]:-e-c:|
+			(&[b"-cE", b"-e", x, b"-e", e], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[x[[a]]+[é[[a]]:-e-cE:é
+			(&[b"-cE", b"-e", x, b"-e", e], b"|\n", (1, b"0\n")), // rxe:pair:C.UTF-8:[x[[a]]+[é[[a]]:-e-cE:|
+			(&[b"-c", b"-e", x, b"-e", e], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[x[[a]]+[é[[a]]:-e-c:é
+			(&[b"-c", b"-e", x, b"-e", e], b"|\n", (1, b"0\n")), // rxe:pair:C.UTF-8:[x[[a]]+[é[[a]]:-e-c:|
+			(&[b"-cE", b"-e", eb, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[é[\]]+[x[[a]]:-e-cE:é
+			(&[b"-cE", b"-e", eb, b"-e", x], "é]\n".as_bytes(), (0, b"1\n")), // rxe:pair:C.UTF-8:[é[\]]+[x[[a]]:-e-cE:é]
+			(&[b"-cE", b"-e", eb, b"-e", x], b"|\n", (1, b"0\n")), // rxe:pair:C.UTF-8:[é[\]]+[x[[a]]:-e-cE:|
+			(&[b"-c", b"-e", eb, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[é[\]]+[x[[a]]:-e-c:é
+			(&[b"-c", b"-e", eb, b"-e", x], b"x]]\n", (0, b"1\n")), // rxe:pair:C.UTF-8:[é[\]]+[x[[a]]:-e-c:x]]
+			(&[b"-cE", b"-e", x, b"-e", eb], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[x[[a]]+[é[\]]:-e-cE:é
+			(&[b"-cE", b"-e", x, b"-e", eb], b"x]]\n", (0, b"1\n")), // rxe:pair:C.UTF-8:[x[[a]]+[é[\]]:-e-cE:x]]
+			(&[b"-c", b"-e", x, b"-e", eb], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[x[[a]]+[é[\]]:-e-c:é
+			(&[b"-c", b"-e", x, b"-e", eb], b"|\n", (1, b"0\n")), // rxe:pair:C.UTF-8:[x[[a]]+[é[\]]:-e-c:|
+			(&[b"-cE", b"-e", e, b"-e", b"x]]"], "é\n".as_bytes(), (1, b"0\n")), // rxe:pair:C.UTF-8:[é[[a]]+x]]:-e-cE:é
+			(&[b"-cE", b"-e", e, b"-e", b"x]]"], "é]\n".as_bytes(), (0, b"1\n")), // rxe:pair:C.UTF-8:[é[[a]]+x]]:-e-cE:é]
+			(&[b"-c", b"-e", e, b"-e", b"x]]"], b"x]]\n", (0, b"1\n")), // rxe:pair:C.UTF-8:[é[[a]]+x]]:-e-c:x]]
+			(&[b"-cE", b"-e", b"x]]", b"-e", e], "é]\n".as_bytes(), (0, b"1\n")), // rxe:pair:C.UTF-8:x]]+[é[[a]]:-e-cE:é]
+			(&[b"-cE", b"-e", b"x]]", b"-e", e], b"|\n", (1, b"0\n")), // rxe:pair:C.UTF-8:x]]+[é[[a]]:-e-cE:|
+			(&[b"-c", b"-e", b"x]]", b"-e", e], "é]\n".as_bytes(), (0, b"1\n")), // rxe:pair:C.UTF-8:x]]+[é[[a]]:-e-c:é]
+			// `-i`, `-w` and `-x`.
+			(&[b"-ciE", b"-e", e, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-ciE:é
+			(&[b"-ciE", b"-e", e, b"-e", x], b"A]\n", (0, b"1\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-ciE:A]
+			(&[b"-ci", b"-e", e, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-ci:é
+			(&[b"-ci", b"-e", e, b"-e", x], b"A]\n", (0, b"1\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-ci:A]
+			(&[b"-cwE", b"-e", e, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-cwE:é
+			(&[b"-cwE", b"-e", e, b"-e", x], b"a]\n", (0, b"1\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-cwE:a]
+			(&[b"-cw", b"-e", e, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-cw:é
+			(&[b"-cw", b"-e", e, b"-e", x], b"a]\n", (0, b"1\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-cw:a]
+			(&[b"-cxE", b"-e", e, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-cxE:é
+			(&[b"-cxE", b"-e", e, b"-e", x], b"a]\n", (0, b"1\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-cxE:a]
+			(&[b"-cx", b"-e", e, b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-cx:é
+			(&[b"-cx", b"-e", e, b"-e", x], b"a]\n", (0, b"1\n")), // rzgrep:opt:C.UTF-8:[é[[a]]+[x[[a]]:-e-cx:a]
+			(&[b"-ciE", b"-e", x, b"-e", e], "é]\n".as_bytes(), (0, b"1\n")), // rzgrep:opt:C.UTF-8:[x[[a]]+[é[[a]]:-e-ciE:é]
+			(&[b"-cwE", b"-e", x, b"-e", e], "é]\n".as_bytes(), (0, b"1\n")), // rzgrep:opt:C.UTF-8:[x[[a]]+[é[[a]]:-e-cwE:é]
+			(&[b"-cxE", b"-e", x, b"-e", e], "é]\n".as_bytes(), (0, b"1\n")), // rzgrep:opt:C.UTF-8:[x[[a]]+[é[[a]]:-e-cxE:é]
+			(&[b"-cx", b"-e", x, b"-e", e], "é]\n".as_bytes(), (0, b"1\n")), // rzgrep:opt:C.UTF-8:[x[[a]]+[é[[a]]:-e-cx:é]
+			// Beside a letter class, which a UTF-8 locale writes as glibc's.
+			(&[b"-cE", b"-e", b"[[:alpha:]]x", b"-e", e], "é\n".as_bytes(), (1, b"0\n")), // rzgrep:letters:C.UTF-8:[[:alpha:]]x+[é[[a]]:-e-cE:é
+			(&[b"-cE", b"-e", b"[[:alpha:]]x", b"-e", e], "é]\n".as_bytes(), (0, b"1\n")), // rzgrep:letters:C.UTF-8:[[:alpha:]]x+[é[[a]]:-e-cE:é]
+			(&[b"-cE", b"-e", b"[[:alpha:]]x", b"-e", e], "Éx\n".as_bytes(), (0, b"1\n")), // rzgrep:letters:C.UTF-8:[[:alpha:]]x+[é[[a]]:-e-cE:Éx
+			(&[b"-c", b"-e", e, b"-e", b"[[:alpha:]]x"], "é]\n".as_bytes(), (0, b"1\n")), // rzgrep:letters:C.UTF-8:[é[[a]]+[[:alpha:]]x:-e-c:é]
+			(&[b"-c", b"-e", e, b"-e", b"[[:alpha:]]x"], b"ax\n", (0, b"1\n")), // rzgrep:letters:C.UTF-8:[é[[a]]+[[:alpha:]]x:-e-c:ax
+			(&[b"-cE", b"-e", b"[[:alpha:]]x", b"-e", br"a\"], b"ax\n", (2, b"")), // rzgrep:letters:C.UTF-8:[[:alpha:]]x+a\:-e-cE:ax
+			(&[b"-cE", b"-e", br"a\", b"-e", b"[[:alpha:]]x"], b"ax\n", (2, b"")), // rzgrep:letters:C.UTF-8:a\+[[:alpha:]]x:-e-cE:ax
+			// A trailing `\` and an open group.
+			(&[b"-cE", b"-e", br"a\", b"-e", b"b"], b"b\n", (2, b"")), // rzgrep:trail:C.UTF-8:a\+b:-e-cE:b
+			(&[b"-c", b"-e", b"b", b"-e", br"a\"], b"a\\\n", (0, b"1\n")), // rzgrep:trail:C.UTF-8:b+a\:-e-c:a\
+			(&[b"-c", b"-e", b"b", b"-e", br"a\"], b"b\n", (0, b"1\n")), // rzgrep:trail:C.UTF-8:b+a\:-e-c:b
+			(&[b"-c", b"-e", b"b", b"-e", br"a\"], b"a\n", (1, b"0\n")), // rzgrep:trail:C.UTF-8:b+a\:-e-c:a
+			(&[b"-cE", b"-e", b"(a", b"-e", b"b)"], b"a\n", (2, b"")), // rzgrep:group:C.UTF-8:(a+b):-e-cE:a
+			(&[b"-cE", b"-e", b"(a", b"-e", b"b)"], b"ab\n", (2, b"")), // rzgrep:group:C.UTF-8:(a+b):-e-cE:ab
+			(&[b"-E", b"-e", b"(a", b"-e", b"b)"], b"a\n", (2, b"")), // rzgrep:group:C.UTF-8:(a+b):-e-E:a
+			(&[b"-cE", b"-e", b"b)", b"-e", b"(a"], b"a\n", (2, b"")), // rzgrep:group:C.UTF-8:b)+(a:-e-cE:a
+			// Three patterns, each of which parses alone, each parsed in turn.
+			(&[b"-c", b"-e", b"a", b"-e", b"b", b"-e", b"c"], b"c\n", (0, b"1\n")), // rzgrep:three:C.UTF-8:a+b+c:-e-c:c
+			(&[b"-c", b"-e", b"a", b"-e", b"b", b"-e", b"c"], b"d\n", (1, b"0\n")), // rzgrep:three:C.UTF-8:a+b+c:-e-c:d
+			(&[b"-cE", b"-e", b"a", b"-e", b"b", b"-e", b"c"], b"b\n", (0, b"1\n")), // rzgrep:three:C.UTF-8:a+b+c:-e-cE:b
+			(&[b"-cE", b"-e", e, b"-e", b"x]]", b"-e", x], "é]\n".as_bytes(), (0, b"1\n")), // rzgrep:three:C.UTF-8:[é[[a]]+x]]+[x[[a]]:-e-cE:é]
+			(&[b"-cE", b"-e", e, b"-e", b"x]]", b"-e", x], "é\n".as_bytes(), (1, b"0\n")), // rzgrep:three:C.UTF-8:[é[[a]]+x]]+[x[[a]]:-e-cE:é
+			(&[b"-c", b"-e", e, b"-e", b"x]]", b"-e", x], b"a]\n", (0, b"1\n")), // rzgrep:three:C.UTF-8:[é[[a]]+x]]+[x[[a]]:-e-c:a]
+			(&[b"-c", b"-e", e, b"-e", b"x]]", b"-e", x], b"|\n", (1, b"0\n")), // rzgrep:three:C.UTF-8:[é[[a]]+x]]+[x[[a]]:-e-c:|
 		];
-		for &(pattern, line) in unmatched {
-			let (code, out, err) =
-				run_bytes(&[b"-c", pattern.as_bytes()], line.as_bytes(), "C.UTF-8").await;
-			assert_eq!(
-				(code, out.as_slice(), err.as_str()),
-				(1, &b"0\n"[..], ""),
-				"LC_ALL=C.UTF-8 grep -c '{pattern}' on {line:?}"
-			);
-		}
-
-		// Controls: where no `[` is retained, a `[` after an ASCII byte is
-		// escaped as `\[`, keeping GNU's answers in an ERE and in a BRE.
-		let controls: &[(&[u8], &[u8], &[u8], (i32, &[u8]))] = &[
-			(b"-cE", br"[a[\]]", b"a]\n", (0, b"1\n")),
-			(b"-cE", br"[a[\]]", b"a\n", (1, b"0\n")),
-			(b"-cE", b"[x[[a]]", b"a]\n", (0, b"1\n")),
-			(b"-cE", b"[x[[a]]", b"x\n", (1, b"0\n")),
-			(b"-cE", br"[x[\t][b[]]", b"\\[]\n", (0, b"1\n")),
-			(b"-cE", br"[x[\t][b[]]", b"x\n", (1, b"0\n")),
-			(b"-c", br"[a[\]]", b"a]\n", (0, b"1\n")),
-			(b"-c", br"[a[\]]", b"a\n", (1, b"0\n")),
-			(b"-c", b"[x[[a]]", b"a]\n", (0, b"1\n")),
-			(b"-c", b"[x[[a]]", b"x\n", (1, b"0\n")),
-			(b"-c", br"[x[\t][b[]]", b"\\[]\n", (0, b"1\n")),
-			(b"-c", br"[x[\t][b[]]", b"x\n", (1, b"0\n")),
-		];
-		for &(flag, pattern, line, expected) in controls {
-			let (code, out, err) = run_bytes(&[flag, pattern], line, "C.UTF-8").await;
+		for &(args, line, expected) in rows {
+			let (code, out, err) = run_bytes(args, line, "C.UTF-8").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
 			assert_eq!(
 				(code, out.as_slice()),
 				expected,
-				"control grep {} '{}' on {}: err={err:?}",
-				flag.escape_ascii(),
-				pattern.escape_ascii(),
+				"LC_ALL=C.UTF-8 grep {shown:?} on {}: {err}",
 				line.escape_ascii()
 			);
+			assert_eq!(code == 2, !err.is_empty(), "grep {shown:?}: {err:?}");
+		}
+
+		// A pattern file with an empty line: the empty pattern matches every
+		// line, as GNU grep reads it.
+		for (pats, flag, line) in [
+			("[é[[a]]\n\n", "-c", "é\n"),  // rzgrep:empty:C.UTF-8:[é[[a]]+<empty>:-f-c:é
+			("[é[[a]]\n\n", "-cE", "x\n"), // rzgrep:empty:C.UTF-8:[é[[a]]+<empty>:-f-cE:x
+			("\n[x[[a]]\n", "-c", "x\n"),  // rzgrep:empty:C.UTF-8:<empty>+[x[[a]]:-f-c:x
+			("\n[x[[a]]\n", "-cE", "é\n"), // rzgrep:empty:C.UTF-8:<empty>+[x[[a]]:-f-cE:é
+		] {
+			let dir = tempfile::tempdir().expect("temp dir");
+			let file = dir.path().join("pats");
+			std::fs::write(&file, pats).expect("pattern file");
+			let args = [flag.as_bytes(), b"-f", file.as_os_str().as_encoded_bytes()];
+			let (code, out, err) = run_bytes(&args, line.as_bytes(), "C.UTF-8").await;
+			assert_eq!((code, out.as_slice()), (0, &b"1\n"[..]), "grep {flag} -f {pats:?} on {line:?}: {err}");
+		}
+		// The same pair in a pattern file.
+		for (pats, flag) in [
+			("[é[[a]]\n[x[[a]]\n", "-c"),  // rxe:pair:C.UTF-8:[é[[a]]+[x[[a]]:-f-c:é
+			("[é[[a]]\n[x[[a]]\n", "-cE"), // rxe:pair:C.UTF-8:[é[[a]]+[x[[a]]:-f-cE:é
+		] {
+			let dir = tempfile::tempdir().expect("temp dir");
+			let file = dir.path().join("pats");
+			std::fs::write(&file, pats).expect("pattern file");
+			let args = [flag.as_bytes(), b"-f", file.as_os_str().as_encoded_bytes()];
+			let (code, out, err) = run_bytes(&args, "é\n".as_bytes(), "C.UTF-8").await;
+			assert_eq!((code, out.as_slice()), (1, &b"0\n"[..]), "grep {flag} -f {pats:?} on é: {err}");
+		}
+
+		// In Shift JIS, where `[\x81\x5b[a]]` does not parse alone, the ERE is
+		// refused and the BRE reads that pattern as its own text.
+		let c = b"[\x81\x5b[a]]".as_slice();
+		let sjis: &[(&[&[u8]], &[u8], (i32, &[u8]))] = &[
+			(&[b"-cE", b"-e", c, b"-e", x], b"\x81\x5bb]\n", (2, b"")), // rxe:pairmb:ja_JP.SJIS:[C[a]]+[x[[a]]:-e-cE:Cb] (as before; GNU counts 0)
+			(&[b"-c", b"-e", c, b"-e", x], b"\x81\x5bb]\n", (1, b"0\n")), // rxe:pairmb:ja_JP.SJIS:[C[a]]+[x[[a]]:-e-c:Cb]
+			(&[b"-cE", b"-e", c, b"-e", b"x]]"], b"x]]\n", (2, b"")), // rxe:pairmb:ja_JP.SJIS:[C[a]]+x]]:-e-cE:x]] (GNU counts 1)
+			(&[b"-cE", b"-e", c, b"-e", b"x]]"], b"\x81\x5bb]\n", (2, b"")), // rxe:pairmb:ja_JP.SJIS:[C[a]]+x]]:-e-cE:Cb] (GNU counts 0)
+			(&[b"-c", b"-e", c, b"-e", b"x]]"], b"x]]\n", (0, b"1\n")), // rxe:pairmb:ja_JP.SJIS:[C[a]]+x]]:-e-c:x]]
+		];
+		for &(args, line, expected) in sjis {
+			let (code, out, err) = run_bytes(args, line, "ja_JP.SJIS").await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!(
+				(code, out.as_slice()),
+				expected,
+				"LC_ALL=ja_JP.SJIS grep {shown:?} on {}: {err}",
+				line.escape_ascii()
+			);
+			assert_eq!(code == 2, !err.is_empty(), "grep {shown:?}: {err:?}");
+		}
+	}
+
+	/// Where the shell exports `LC_ALL=C.UTF-8` and this process's own locale
+	/// differs (it never sets one, so its `LC_CTYPE` is C), a bare `[` of a
+	/// bracket expression is a member, as GNU grep 3.11 reads it in C.UTF-8:
+	/// `[é[[a]]` counts `1` on `é]` and `0` on `é`. The shell's locale lookup
+	/// environment is this process's own (`LOCPATH`, `PATH_LOCALE`,
+	/// `LOCALE_ARCHIVE` and `GCONV_PATH` are copied), so libc answers for the
+	/// shell's locale here. Failure mode: the `[` after `é` was kept bare, so
+	/// the ERE was refused (exit 2) and the BRE searched as its own text.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_shell_c_utf8_locale_escapes_a_bare_open_bracket_whatever_the_process_locale() {
+		// SAFETY: a null locale asks for the current name and changes nothing;
+		// the name lives until the next `setlocale`, and nothing here calls one.
+		let own =
+			unsafe { std::ffi::CStr::from_ptr(libc::setlocale(libc::LC_CTYPE, std::ptr::null())) };
+		assert_ne!(own.to_bytes(), &b"C.UTF-8"[..], "this process's own LC_CTYPE is the shell's");
+		let rows: [(&[u8], &[u8], (i32, &[u8])); 4] = [
+			(b"-cE", "é]\n".as_bytes(), (0, b"1\n")), // rxe:single:C.UTF-8:[é[[a]]:-e-cE:é]
+			(b"-cE", "é\n".as_bytes(), (1, b"0\n")), // rxe:single:C.UTF-8:[é[[a]]:-e-cE:é
+			(b"-c", "é]\n".as_bytes(), (0, b"1\n")), // rxe:single:C.UTF-8:[é[[a]]:-e-c:é]
+			(b"-c", "é\n".as_bytes(), (1, b"0\n")), // rxe:single:C.UTF-8:[é[[a]]:-e-c:é
+		];
+		for (flag, line, expected) in rows {
+			let (code, out, err) = run_bytes(&[flag, "[é[[a]]".as_bytes()], line, "C.UTF-8").await;
+			assert_eq!(
+				(code, out.as_slice(), err.as_str()),
+				(expected.0, expected.1, ""),
+				"LC_ALL=C.UTF-8 grep {} '[é[[a]]' on {}",
+				flag.escape_ascii(),
+				line.escape_ascii()
+			);
+		}
+	}
+
+	/// Where the shell's locale lookup environment differs from this
+	/// process's, libc cannot answer for the shell's locale here
+	/// (`ctype_is_utf8_here` gives `None`), and a name with a UTF-8 codeset
+	/// reads a bare `[` of a bracket expression as a member, as GNU grep 3.11
+	/// reads it in C.UTF-8. The test makes the shell's `LOCPATH` differ on
+	/// purpose: it is this process's own with a `/` appended (the same
+	/// directory, another value), or `/` where this process has none; the other
+	/// lookup variables are copied. Failure mode: the `[` after `é` was kept
+	/// bare, so the ERE was refused (exit 2) and the BRE searched as its own
+	/// text.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_utf8_locale_name_reads_a_bare_open_bracket_as_a_member_where_libc_cannot_be_asked() {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let locpath = match std::env::var("LOCPATH") {
+			Ok(dir) if !dir.is_empty() => format!("{dir}/"),
+			_ => "/".to_owned(),
+		};
+		let mut owned = vec![("LC_ALL", "C.UTF-8".to_owned()), ("LOCPATH", locpath)];
+		for var in ["PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+			if let Ok(value) = std::env::var(var) {
+				owned.push((var, value));
+			}
+		}
+		let (mut host, _capture) = Host::for_test("grep", "", "/");
+		for (var, value) in &owned {
+			host.set_test_var(var, value);
+		}
+		assert_eq!(crate::locale::ctype_is_utf8_here(&host), None, "libc answers for the shell here");
+		let vars: Vec<(&str, &str)> = owned.iter().map(|(var, value)| (*var, value.as_str())).collect();
+		let rows: [(&[u8], &[u8], (i32, &[u8])); 4] = [
+			(b"-cE", "é]\n".as_bytes(), (0, b"1\n")), // rxe:single:C.UTF-8:[é[[a]]:-e-cE:é]
+			(b"-cE", "é\n".as_bytes(), (1, b"0\n")), // rxe:single:C.UTF-8:[é[[a]]:-e-cE:é
+			(b"-c", "é]\n".as_bytes(), (0, b"1\n")), // rxe:single:C.UTF-8:[é[[a]]:-e-c:é]
+			(b"-c", "é\n".as_bytes(), (1, b"0\n")), // rxe:single:C.UTF-8:[é[[a]]:-e-c:é
+		];
+		for (flag, line, expected) in rows {
+			let argv = [OsStr::new("grep"), OsStr::from_bytes(flag), OsStr::new("[é[[a]]")];
+			let (code, out, err) = crate::host::run_extra_bytes(&argv, line, Path::new("/"), &vars).await;
+			assert_eq!(
+				(code, out.as_slice(), err.as_slice()),
+				(expected.0, expected.1, &b""[..]),
+				"LC_ALL=C.UTF-8 LOCPATH={} grep {} '[é[[a]]' on {}",
+				owned[1].1,
+				flag.escape_ascii(),
+				line.escape_ascii()
+			);
+		}
+	}
+
+	/// A locale name's codeset is the field after a `.` that comes before any
+	/// `@`: a modifier is no codeset. So a name such as `ja_JP@utf8`, whose
+	/// data can have any codeset, is not taken for UTF-8 where libc cannot be
+	/// asked about it. Failure mode: the field after the first `.` or `@` was
+	/// read, so `ja_JP@utf8` and `x@UTF-8` were UTF-8.
+	#[test]
+	fn a_locale_codeset_is_the_field_before_any_modifier() {
+		for (name, utf8) in [
+			("C.UTF-8", true),
+			("en_US.utf8", true),
+			("x.UTF-8@mod", true),
+			("ja_JP@utf8", false),
+			("x@UTF-8", false),
+			("ja_JP", false),
+			("C", false),
+		] {
+			assert_eq!(crate::locale::codeset_is_utf8(name), utf8, "{name}");
 		}
 	}
 
