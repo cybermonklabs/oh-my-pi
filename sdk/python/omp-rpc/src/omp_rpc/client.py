@@ -960,9 +960,7 @@ class RpcClient(WireClient):
         )
 
     def send_ui_data(
-        self,
-        request_id: str,
-        data: Mapping[str, str | bool | int | float | Sequence[str]],
+        self, request_id: str, data: Mapping[str, str | int | float | Sequence[str]]
     ) -> None:
         """Answer a `form` request with the submitted values by control `name`.
 
@@ -972,11 +970,15 @@ class RpcClient(WireClient):
         """
         wire_data: JsonObject = {}
         for name, value in data.items():
+            if isinstance(value, bool):
+                raise TypeError(
+                    f"form field {name!r} must be a string, a number or a list of strings, not a bool"
+                )
             if isinstance(value, float) and not math.isfinite(value):
                 raise ValueError(
                     f"form field {name!r} must be a finite number, not {value!r}"
                 )
-            if isinstance(value, (str, bool, int, float)):
+            if isinstance(value, (str, int, float)):
                 wire_data[name] = value
                 continue
             if not isinstance(value, Sequence):
