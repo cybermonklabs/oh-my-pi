@@ -1116,6 +1116,9 @@ describe("an extension's before_agent_start system prompt at every kind of run s
       - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
 `,
 		);
+		// Only the first prompt carries FIRST_TASK, so the next run's request holds it only with the task's history.
+		const FIRST_TASK = "task: summarise the open review threads";
+		const NEXT_TASK = "next task on the healthy requested model";
 		let sonnetInReserve = false;
 		const healthChecks: string[] = [];
 		let refused: string | undefined;
@@ -1137,7 +1140,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			dir,
 			undefined,
 			async (session, _nextRequest, requests) => {
-				await session.prompt("task");
+				await session.prompt(FIRST_TASK);
 				// A switch in this wake requests the next run's model (7aa98165/ff99dfd9). Step 4 must refuse
 				// this run's now-reserved Sonnet route, not send the request to the newly requested Opus.
 				expect(await session.retry()).toBe(true);
@@ -1147,7 +1150,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				servingAfterWake = session.model?.id;
 				expect(requests).toHaveLength(1);
 				expect(session.systemPrompt).toContain(GUIDE);
-				await session.prompt("next task on the healthy requested model");
+				await session.prompt(NEXT_TASK);
 			},
 			{
 				provider: "anthropic",
@@ -1188,7 +1191,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const retried = requests[1];
 		expect(retried?.model).toBe("claude-opus-5-5");
 		expect(copiesIn(retried?.system, GUIDE)).toBe(1);
-		expect(JSON.stringify(retried?.messages)).toContain("task");
+		expect(textOf(retried?.messages.at(-1))).toContain(NEXT_TASK);
+		expect(textOf(retried?.messages.slice(0, -1))).toContain(FIRST_TASK);
 		expect(refused).toContain("reserve policy is fail-closed");
 		expect(servingAfterWake).toBe("claude-sonnet-4-6");
 		expect(requestedAfterWake).toBe("claude-opus-5-5");
@@ -2910,6 +2914,187 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(requests).toHaveLength(2);
 		expect(finalError).toBeUndefined();
 		expect(routeStop).toMatchObject({ code: "no_route", route: "anthropic/claude-opus-5-5", retryable: false });
+	}, 60_000);
+
+	/**
+	 * Usage health for a row whose next run is an IRC wake, which runs no usage check before its route choice: every
+	 * model is healthy until `state.armed`; then the first check (that run's route choice) finds it healthy and every
+	 * later one (its step 4) in reserve.
+	 */
+	function healthReserveAfterNextRouteChoice(authStorage: AuthStorage, state: { armed: boolean }): void {
+		let checksSinceArmed = 0;
+		vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+			const inReserve = state.armed && ++checksSinceArmed > 1;
+			const report: ModelUsageHealth = {
+				state: inReserve ? "reserve" : "healthy",
+				accounts: [
+					{
+						credentialId: 1,
+						credentialType: "api_key",
+						selected: true,
+						state: inReserve ? "reserve" : "healthy",
+						remainingFraction: inReserve ? 0.05 : 0.8,
+					},
+				],
+			};
+			return report;
+		});
+	}
+
+	it("O1: step 4 of the next IRC-wake run does not reuse a ready flag left by a batch withdrawn inside an IRC-wake run", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-withdrawn-batch-next-wake-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const health = { armed: false };
+		let withdrew = false;
+		let sessionRef: AgentSession | undefined;
+		let queuedDuringWake = false;
+		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async (session, nextRequest) => {
+				sessionRef = session;
+				session.setThinkingLevel(ThinkingLevel.High);
+				session.subscribe(event => {
+					if (!withdrew && event.type === "thinking_level_changed" && event.thinkingLevel !== ThinkingLevel.High) {
+						withdrew = true;
+						session.agent.clearFollowUpQueue();
+					}
+				});
+				const woken = nextRequest();
+				await session.deliverIrcMessage({
+					id: "irc-withdrawn-batch",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+				await woken;
+				await session.waitForIdle();
+				// The withdrawn batch's check found the model healthy. The next wake's route choice finds it healthy
+				// too, and its step 4 must check it afresh, find it in reserve and refuse, not reuse that batch's check.
+				health.armed = true;
+				await session.deliverIrcMessage({
+					id: "irc-after-withdrawn-batch",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping again",
+					ts: Date.now(),
+				});
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
+			},
+			{
+				reply: turn => {
+					if (!queuedDuringWake && sessionRef) {
+						queuedDuringWake = true;
+						sessionRef.agent.followUp({
+							role: "user",
+							content: [{ type: "text", text: "chillax withdrawn during the wake" }],
+							timestamp: Date.now(),
+						});
+					}
+					return answer(turn, { cacheWriteTokens: 100 });
+				},
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => healthReserveAfterNextRouteChoice(authStorage, health),
+			},
+		);
+
+		expect(withdrew).toBe(true);
+		expect(requests).toHaveLength(1);
+		expect(routeStop).toBeUndefined();
+		expect(finalError).toContain("reserve policy is fail-closed");
+	}, 60_000);
+
+	it("O1: step 4 of the next IRC-wake run does not reuse a ready flag from a steer cleared while the dequeue hooks awaited, in a stream-guard run", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-stream-guard-next-wake-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		await Bun.write(dir.join("sample.txt"), "alpha\n");
+		const health = { armed: false };
+		let sessionRef: AgentSession | undefined;
+		let queuedSteer = false;
+		let steerCleared = false;
+		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				sessionRef = session;
+				// Runs after the session's usage hook, so the steer is cleared once that hook's check found the model
+				// healthy for it and before the dequeue: the dequeue takes no batch. (A steer cleared during the check
+				// itself ends the check with no answer, so it leaves no flag.)
+				session.agent.addBeforeQueuedMessageDequeueHook(() => {
+					if (session.agent.peekSteeringQueue().length === 0) return;
+					session.agent.clearSteeringQueue();
+					steerCleared = true;
+				});
+				session.yieldQueue.register<string>("delivery", {
+					build: ([text]) => ({
+						role: "custom",
+						customType: "delivery",
+						content: text ?? "",
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					}),
+				});
+				session.yieldQueue.enqueue("delivery", "Fix sample.txt");
+				await session.waitForIdle();
+				// The recovery run's dequeue check found the model healthy for the cleared steer. The next wake's route
+				// choice finds it healthy too, and its step 4 must check it afresh, find it in reserve and refuse.
+				health.armed = true;
+				await session.deliverIrcMessage({
+					id: "irc-after-cleared-steer",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
+			},
+			{
+				reply: turn => {
+					if (turn === 2 && !queuedSteer && sessionRef) {
+						queuedSteer = true;
+						sessionRef.agent.steer({
+							role: "user",
+							content: [{ type: "text", text: "a steer that is cleared before its dequeue" }],
+							timestamp: Date.now(),
+						});
+					}
+					return turn === 1 ? openFailingEditResponse(turn) : answer(turn, { cacheWriteTokens: 100 });
+				},
+				toolNames: ["read", "edit"],
+				settings: {
+					"edit.mode": "patch",
+					"edit.streamingAbort": true,
+					"todo.enabled": false,
+					"advisor.enabled": false,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => healthReserveAfterNextRouteChoice(authStorage, health),
+			},
+		);
+
+		expect(queuedSteer).toBe(true);
+		expect(steerCleared).toBe(true);
+		expect(requests).toHaveLength(2);
+		expect(routeStop).toBeUndefined();
+		expect(finalError).toContain("reserve policy is fail-closed");
 	}, 60_000);
 
 	it("O1: a withdrawal at commit brings back the retry-fallback state a handler cleared without changing the model", async () => {

@@ -635,8 +635,9 @@ describe("RPC session settlement over RpcClient", () => {
 		}
 	}, 30_000);
 
-	// The fixture's before_agent_start handler could switch the model, so a drain's first usage check only holds
-	// (dec-efe29193, A): step 4 of the admission point checks the route after the batch's preparation, and refuses.
+	// The fixture's before_agent_start handler could switch the model, so a drain's first usage check only holds: its
+	// answer neither refuses the run nor marks the route checked. Step 4 of the admission point checks the route afresh
+	// after the batch's preparation, and refuses.
 	test("waitForSettled resolves after step 4 refuses a dequeued drain", async () => {
 		await client.start();
 		const followUp = "refuse-step4: refuse me at the model call";
