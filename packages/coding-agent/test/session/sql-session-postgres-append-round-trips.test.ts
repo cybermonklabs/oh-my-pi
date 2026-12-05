@@ -1,0 +1,816 @@
+/**
+ * An append on PostgreSQL takes three round trips on a warm pooled
+ * connection, from the store's call to its return, whatever the size of its
+ * batch: the opening, the read-only read and the lease fence in one simple
+ * query that carries the store's own identifiers and no content; one
+ * statement whose values are all bound (the size check, the row's growth,
+ * the parts, the id row of bytes that land at offset 0 or complete the
+ * header line, the references); `COMMIT`. Its error cases give the errors
+ * they gave in more round trips, and write nothing.
+ *
+ * Counted through a counting proxy in this process
+ * (`../helpers/postgres-counting-proxy.ts`): one round trip is one
+ * ReadyForQuery, and "warm" means after a statement's first use on its
+ * connection, where the client prepares it in a round trip of its own. The
+ * store's pool holds one connection, so every append meets the statements an
+ * earlier one prepared. Runs when `OMP_TEST_SQL_POSTGRES_URL` names a
+ * throwaway PostgreSQL database by host and port.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import {
+	SessionLeaseLostError,
+	type SessionStorageWriter,
+	SessionWriteConflictError,
+	storedSessionId,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { getAgentDir, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { type CountingProxy, type StatementRecord, startCountingProxy } from "../helpers/postgres-counting-proxy";
+import { type LeaseDb, openLeaseDb, rejection, STILL, transcript } from "./sql-session-lease-fixture";
+
+const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
+const ID = "01a1f600-0000-7000-8000-000000000001";
+const TIMEOUT = 60_000;
+/** A title slot, appended alone before the header in the id row cases. */
+const SLOT = serializeTitleSlot({ title: "Slot", source: "user", updatedAt: "2026-12-05T00:00:03.000Z" });
+
+/** Text an append must store exactly: quotes, a backslash, dollar signs and dollar-quote tags, multibyte characters. */
+const AWKWARD = `it's "quoted" \\ back\\slash $1 $$ $omp$ $omp$x$omp$ $tag$' é € 😀 中文 ‮`;
+
+/** Appended line `n`: a custom entry whose text carries {@link AWKWARD} and the line's own marker. */
+function line(n: number): string {
+	return `${JSON.stringify({ type: "custom", customType: "append-round-trips", id: `l${n}`, data: { text: `marker-${n} ${AWKWARD}` } })}\n`;
+}
+
+/** What one measured call sent through the proxy. */
+interface Measured {
+	roundTrips: number;
+	/** Parse messages: each one a statement prepared on its connection. */
+	parses: number;
+	newConnections: number;
+	statements: StatementRecord[];
+}
+
+/** A store on its own one-connection pool through a counting proxy, holding the claim of {@link ID}'s session. */
+interface Rig extends AsyncDisposable {
+	readonly db: LeaseDb;
+	readonly proxy: CountingProxy;
+	readonly storage: SqlSessionStorage;
+	readonly file: string;
+	/** `url` through the proxy. */
+	readonly proxied: string;
+	/** The proxy's counts of `run`, from its call to its return. */
+	measure(run: () => Promise<unknown>): Promise<Measured>;
+}
+
+/** `connection`: start parameters of the store's connections (a superuser may set `max_stack_depth` there). */
+async function openRig(
+	url: string,
+	options: { claims?: boolean; connection?: Record<string, string> } = {},
+): Promise<Rig> {
+	const db = await openLeaseDb("postgres", url);
+	const target = new URL(url);
+	const proxy = await startCountingProxy({ upstreamHost: target.hostname, upstreamPort: Number(target.port || 5432) });
+	const proxiedUrl = new URL(url);
+	proxiedUrl.hostname = proxy.host;
+	proxiedUrl.port = String(proxy.port);
+	const client = new SQL(proxiedUrl.href, { max: 1, idleTimeout: 0, connection: options.connection });
+	const claims = options.claims ?? true;
+	const storage = await SqlSessionStorage.create({
+		client,
+		table: db.table,
+		leaseTable: db.leaseTable,
+		claims,
+		lease: STILL,
+	});
+	const file = path.join(db.dir.path(), "sessions", "-append-", `2026-12-05T00-00-00-000Z_${ID}.jsonl`);
+	const release = claims ? await storage.acquireSessionClaim?.(ID, file) : undefined;
+	if (claims && !release) throw new Error("the store did not claim the session");
+	return {
+		db,
+		proxy,
+		storage,
+		file,
+		proxied: proxiedUrl.href,
+		async measure(run) {
+			proxy.reset();
+			await run();
+			const counts = proxy.counts();
+			return {
+				roundTrips: counts.total.readyForQuery,
+				parses: counts.total.clientMessages.P ?? 0,
+				newConnections: counts.total.newConnections,
+				statements: counts.connections.flatMap(connection => connection.statements),
+			};
+		},
+		async [Symbol.asyncDispose]() {
+			try {
+				release?.();
+				await storage.drain().catch(() => undefined);
+				await client.end();
+				await proxy.close();
+			} finally {
+				await db[Symbol.asyncDispose]();
+			}
+		},
+	};
+}
+
+/** `file`'s header, written whole, and a writer on it, warmed by one append so its statements are prepared. */
+async function warmWriter(rig: Rig): Promise<{ writer: SessionStorageWriter; stored: string }> {
+	const header = transcript(ID, "append round trips");
+	await rig.storage.writeText(rig.file, header);
+	const writer = rig.storage.openWriter(rig.file);
+	await writer.append(line(0));
+	return { writer, stored: header + line(0) };
+}
+
+/** Append `lines` as the writer sends a path's lines queued in one tick: one batch of appends, or one append for one. */
+async function queueTogether(writer: SessionStorageWriter, lines: readonly string[]): Promise<void> {
+	if (!writer.appendSync) throw new Error("the SQL store's writer appends synchronously");
+	for (const text of lines) writer.appendSync(text);
+	await writer.flush();
+}
+
+/**
+ * The shape of one warm append: three round trips on the pool's connection, nothing prepared, no new connection;
+ * the first a simple query of the opening, the read-only read and, for a claim, the fence with only the session id
+ * and a holder token written in, and no content; the second one statement with every value bound; then `COMMIT`.
+ */
+function expectThreeRoundTrips(measured: Measured, table: string, claimed: boolean): void {
+	const [first, second, third, ...more] = measured.statements;
+	expect({
+		roundTrips: measured.roundTrips,
+		parses: measured.parses,
+		newConnections: measured.newConnections,
+		statements: [first?.sql.slice(0, 6), second?.sql.slice(0, 14), third?.sql, more.length],
+	}).toEqual({
+		roundTrips: 3,
+		parses: 0,
+		newConnections: 0,
+		statements: ["BEGIN ", "WITH size AS M", "COMMIT", 0],
+	});
+	const opening = first?.sql ?? "";
+	expect(first?.params).toEqual([]);
+	expect(opening).not.toContain("marker-");
+	expect(opening).not.toContain("append-round-trips");
+	// The check of the read-only default, which raises before the fence runs on a default the store honours.
+	expect(opening).toContain(
+		"; DO $omp$BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only' ",
+	);
+	if (claimed) {
+		expect(opening).toMatch(
+			new RegExp(
+				`; SET LOCAL lock_timeout = 2000; SELECT holder FROM "public"\\.${table}_leases WHERE session_id = '${ID}' ` +
+					`AND holder = '[0-9a-f]{32}' FOR SHARE; SET LOCAL lock_timeout TO DEFAULT$`,
+			),
+		);
+	} else expect(opening).not.toContain("lock_timeout = 2000");
+	expect(second?.params.length).toBeGreaterThan(0);
+	expect(second?.params.some(value => value?.includes("marker-"))).toBe(true);
+}
+
+/** A measured call's round trips, prepares and statements, each by its first word. */
+interface Shape {
+	roundTrips: number;
+	parses: number;
+	statements: string[];
+}
+
+function shapeOf(measured: Measured): Shape {
+	return {
+		roundTrips: measured.roundTrips,
+		parses: measured.parses,
+		statements: measured.statements.map(record => record.sql.split(" ")[0] ?? ""),
+	};
+}
+
+/** The session ids the id table holds for `file`. */
+async function idRowsOf(rig: Rig, file: string): Promise<unknown[]> {
+	return (await rig.db.sql(`SELECT session_id FROM ${rig.db.table}_ids WHERE path = @1`, [file])).map(
+		row => row.session_id,
+	);
+}
+
+describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three round trips", () => {
+	const url = URL_ENV ?? "";
+	const originalAgentDir = getAgentDir();
+	let agentDir: TempDir | undefined;
+	beforeEach(() => {
+		agentDir = TempDir.createSync("@omp-sql-append-rt-");
+		setAgentDir(agentDir.path());
+	});
+	afterEach(() => {
+		setAgentDir(originalAgentDir);
+		agentDir?.removeSync();
+	});
+
+	it(
+		"takes 3 round trips for an append and a batch of appends of 1, 5 and 50 lines, and stores their bytes exactly",
+		async () => {
+			// If this regresses, every transcript line on PostgreSQL costs more round trips than three (eight at the
+			// base), or its content travels in a simple query's text instead of a bound value.
+			await using rig = await openRig(url);
+			const warm = await warmWriter(rig);
+			const writer = warm.writer;
+			let stored = warm.stored;
+			let n = 1;
+			const next = (count: number): string[] => Array.from({ length: count }, () => line(n++));
+			const counts: Record<string, number> = {};
+			for (const count of [1, 5, 50]) {
+				const text = next(count).join("");
+				const measured = await rig.measure(() => writer.append(text));
+				expectThreeRoundTrips(measured, rig.db.table, true);
+				counts[`append of ${count}`] = measured.roundTrips;
+				stored += text;
+			}
+			for (const count of [5, 50]) {
+				const lines = next(count);
+				const measured = await rig.measure(() => queueTogether(writer, lines));
+				expectThreeRoundTrips(measured, rig.db.table, true);
+				// One part holds every line of a batch this short (the proxy keeps a value's first 512 characters).
+				const contents = measured.statements[1]?.params.filter(value => value?.includes("marker-")) ?? [];
+				expect(contents).toHaveLength(1);
+				expect(contents[0]?.startsWith(`${lines[0]}${lines[1]}`)).toBe(true);
+				counts[`appendBatch of ${count}`] = measured.roundTrips;
+				stored += lines.join("");
+			}
+			expect(counts).toEqual({
+				"append of 1": 3,
+				"append of 5": 3,
+				"append of 50": 3,
+				"appendBatch of 5": 3,
+				"appendBatch of 50": 3,
+			});
+			await writer.close();
+			expect((await rig.db.row(rig.file))?.content).toBe(stored);
+			expect(await rig.storage.readText(rig.file)).toBe(stored);
+			const reader = await rig.db.open({ claims: false });
+			expect(await reader.readText(rig.file)).toBe(stored);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"takes 3 round trips for an append of a store that claims no sessions, with no fence",
+		async () => {
+			await using rig = await openRig(url, { claims: false });
+			const { writer, stored } = await warmWriter(rig);
+			const measured = await rig.measure(() => writer.append(line(1)));
+			expectThreeRoundTrips(measured, rig.db.table, false);
+			await writer.close();
+			expect((await rig.db.row(rig.file))?.content).toBe(stored + line(1));
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"sets the id row of a first append at offset 0 in the same statement",
+		async () => {
+			await using rig = await openRig(url);
+			const writer = rig.storage.openWriter(rig.file);
+			const header = transcript(ID, "first append");
+			await writer.append(header);
+			await writer.close();
+			const ids = await rig.db.sql(`SELECT path, session_id FROM ${rig.db.table}_ids WHERE path = @1`, [rig.file]);
+			expect(ids).toEqual([{ path: rig.file, session_id: ID }]);
+			expect((await rig.db.row(rig.file))?.content).toBe(header);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"sets the id row of appends that complete the header line after a title slot, in 3 round trips each",
+		async () => {
+			// If this regresses, an append that completes the header line past offset 0 (the header after a title slot
+			// appended alone, a header line cut across appends, a batch of its pieces) costs PostgreSQL a statement
+			// more, or leaves the file without its id row.
+			await using rig = await openRig(url);
+			const writer = rig.storage.openWriter(rig.file);
+			// At offset 0, with no header line yet: no row. It also prepares the statement the appends below use.
+			await writer.append(SLOT);
+			const header = transcript(ID.toUpperCase(), "cut header");
+			// Three pieces of the header line: its end is in the third.
+			expect(header.indexOf("\n")).toBeGreaterThan(45);
+			const shapes: Array<{ ids: unknown[]; shape: Shape }> = [];
+			for (const piece of [header.slice(0, 20), header.slice(20, 45), header.slice(45), transcript(ID, "later")]) {
+				const measured = await rig.measure(() => writer.append(piece));
+				shapes.push({ ids: await idRowsOf(rig, rig.file), shape: shapeOf(measured) });
+			}
+			const threeRoundTrips = { roundTrips: 3, parses: 0, statements: ["BEGIN", "WITH", "COMMIT"] };
+			// The piece that holds the header line's end names the row, its ASCII letters in lower case; a later
+			// header changes nothing.
+			expect(shapes).toEqual([
+				{ ids: [], shape: threeRoundTrips },
+				{ ids: [], shape: threeRoundTrips },
+				{ ids: [ID], shape: threeRoundTrips },
+				{ ids: [ID], shape: threeRoundTrips },
+			]);
+			await writer.close();
+			// The header's pieces queued together after the slot: one batch, from byte 256, in its one statement.
+			const batched = path.join(path.dirname(rig.file), `2026-12-05T00-00-01-000Z_${ID}.jsonl`);
+			const unclaimed = await rig.db.open({ claims: false });
+			const batchWriter = unclaimed.openWriter(batched);
+			await batchWriter.append(SLOT);
+			const second = transcript(ID, "batched header");
+			await queueTogether(batchWriter, [second.slice(0, 30), second.slice(30)]);
+			await batchWriter.close();
+			expect(await idRowsOf(rig, batched)).toEqual([ID]);
+			expect((await rig.db.row(batched))?.content).toBe(SLOT + second);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"keeps a leading U+FEFF: a header line completed after one gets the row storedSessionHeader gives, none",
+		async () => {
+			// If this regresses, the append statement reads the bytes before it without the byte order mark the file
+			// starts with, which JSON.parse refuses, and gives the file an id row no other write would.
+			await using rig = await openRig(url, { claims: false });
+			const header = transcript(ID, "after a byte order mark");
+			const withMark = `\ufeff${header}`;
+			expect({ marked: storedSessionId(withMark), plain: storedSessionId(header) }).toEqual({
+				marked: undefined,
+				plain: ID,
+			});
+			const plain = path.join(path.dirname(rig.file), `2026-12-05T00-00-02-000Z_${ID}.jsonl`);
+			const shapes: Shape[] = [];
+			for (const [file, body] of [
+				[rig.file, withMark],
+				[plain, header],
+			] as const) {
+				const writer = rig.storage.openWriter(file);
+				// Part of the header line, then the rest: the second append completes it, past offset 0.
+				await writer.append(body.slice(0, 30));
+				shapes.push(shapeOf(await rig.measure(() => writer.append(body.slice(30)))));
+				await writer.close();
+				expect((await rig.db.row(file))?.content).toBe(body);
+			}
+			const threeRoundTrips = { roundTrips: 3, parses: 0, statements: ["BEGIN", "WITH", "COMMIT"] };
+			expect(shapes).toEqual([threeRoundTrips, threeRoundTrips]);
+			expect({ marked: await idRowsOf(rig, rig.file), plain: await idRowsOf(rig, plain) }).toEqual({
+				marked: [],
+				plain: [ID],
+			});
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"reads the bytes before an append as the session row it locked holds them, when a full write raced it",
+		async () => {
+			// If this regresses, an append that waited for the session row while another store's full write left
+			// the title slot alone counts the newlines of the bytes its statement's snapshot holds, from before that
+			// write, and the header it completes gets no id row.
+			await using rig = await openRig(url, { claims: false });
+			const other = await rig.db.open({ claims: false });
+			const writer = rig.storage.openWriter(rig.file);
+			// A file of two newlines and more, at offset 0: it prepares the statement the append below uses.
+			const otherId = "01a1f600-0000-7000-8000-0000000000ff";
+			await writer.append(SLOT + transcript(otherId, "replaced"));
+			expect(await idRowsOf(rig, rig.file)).toEqual([otherId]);
+			// Another transaction holds the session row, so the full write, then the append, wait for it.
+			const locker = new SQL(url, { max: 1 });
+			const locked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const holding = locker.begin(async transaction => {
+				await transaction.unsafe(`SELECT byte_len FROM ${rig.db.table} WHERE path = $1 FOR UPDATE`, [rig.file]);
+				locked.resolve();
+				await release.promise;
+			});
+			await locked.promise;
+			const lockWaiters = async (count: number): Promise<void> => {
+				const deadline = performance.now() + 10_000;
+				for (;;) {
+					const [row] = await rig.db.sql(
+						"SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() " +
+							"AND wait_event_type = 'Lock'",
+					);
+					if (Number(row?.n) >= count) return;
+					if (performance.now() > deadline) throw new Error(`${count} lock waiters never came`);
+					// The server's lock queue gives the test no event to await, so it is read again.
+					await Bun.sleep(20);
+				}
+			};
+			try {
+				const rewrite = other.writeText(rig.file, SLOT);
+				await lockWaiters(1);
+				const header = transcript(ID, "after the rewrite");
+				const measured = rig.measure(() => writer.append(header));
+				await lockWaiters(2);
+				release.resolve();
+				await holding;
+				await rewrite;
+				// The append's statement found its snapshot older than the row it locked: the store read the bytes
+				// before the append again, after it, in statements of its own, and the header it completed after
+				// the slot named the row.
+				const shape = shapeOf(await measured);
+				await writer.close();
+				expect({
+					ids: await idRowsOf(rig, rig.file),
+					content: (await rig.db.row(rig.file))?.content,
+					first: shape.statements.slice(0, 2),
+					last: shape.statements.at(-1),
+					rolledBack: shape.statements.includes("ROLLBACK"),
+					readAgain: shape.statements.length > 3,
+				}).toEqual({
+					ids: [ID],
+					content: SLOT + header,
+					first: ["BEGIN", "WITH"],
+					last: "COMMIT",
+					rolledBack: false,
+					readAgain: true,
+				});
+			} finally {
+				release.resolve();
+				await holding.catch(() => undefined);
+				await locker.end();
+			}
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"gives a header completed past offset 0 the row a full write of its bytes gives, leaving to the store what PostgreSQL cannot read",
+		async () => {
+			// If this regresses, an append that completes a header PostgreSQL reads otherwise than JSON.parse (JSON
+			// that jsonb refuses, a nesting past what the statement parses) gives the file another row than a full
+			// write of the same bytes, or none, or fails on the server's stack.
+			const probe = new SQL(url, { max: 1 });
+			const [role] = (await probe.unsafe(
+				"SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user",
+			)) as Array<{
+				rolsuper: boolean;
+			}>;
+			await probe.end();
+			// A superuser runs the store's connections at the smallest max_stack_depth, so no read here may need more.
+			const connection = role?.rolsuper ? { max_stack_depth: "100kB" } : undefined;
+			await using rig = await openRig(url, { claims: false, connection });
+			if (connection) {
+				const check = new SQL(url, { max: 1, connection });
+				expect((await check.unsafe("SHOW max_stack_depth")) as unknown[]).toEqual([{ max_stack_depth: "100kB" }]);
+				await check.end();
+			}
+			const turnLine = `${JSON.stringify({ type: "message", id: "m1", parentId: null, message: { role: "user", content: "t" } })}\n`;
+			const header = (id: string, extra = ""): string =>
+				`{"type":"session","version":3,"id":"${id}","timestamp":"2026-11-17T00:00:00.000Z","cwd":"/project"${extra}}\n`;
+			const nested = (levels: number): string => `,"deep":${"[".repeat(levels - 1)}${"]".repeat(levels - 1)}`;
+			const cases: Array<{ name: string; body: string; statement: "decides" | "leaves it to the store" }> = [
+				{ name: "an id holding U+FFFF", body: header(`${ID}\uffff`), statement: "decides" },
+				{
+					name: "1e1000000 in another field",
+					body: header(ID, ',"n":1e1000000'),
+					statement: "leaves it to the store",
+				},
+				{
+					name: "an escaped U+0000 in another field",
+					body: header(ID, ',"note":"a\\u0000b"'),
+					statement: "leaves it to the store",
+				},
+				{ name: "nested 64 levels, the statement's cap", body: header(ID, nested(64)), statement: "decides" },
+				{ name: "nested 65 levels", body: header(ID, nested(65)), statement: "leaves it to the store" },
+				{ name: "nested 1,000 levels", body: header(ID, nested(1000)), statement: "leaves it to the store" },
+				{ name: "nested 1,001 levels", body: header(ID, nested(1001)), statement: "decides" },
+			];
+			const dir = path.dirname(rig.file);
+			const results: unknown[] = [];
+			for (const [index, { name, body: line }] of cases.entries()) {
+				const body = line + turnLine;
+				const full = path.join(dir, `full-${index}.jsonl`);
+				const appended = path.join(dir, `appended-${index}.jsonl`);
+				await rig.storage.writeText(full, body);
+				const writer = rig.storage.openWriter(appended);
+				// Part of the header line at offset 0, then the rest, which completes it past offset 0.
+				await writer.append(body.slice(0, 30));
+				const shape = shapeOf(await rig.measure(() => writer.append(body.slice(30))));
+				await writer.close();
+				const decided = shape.statements.length === 3 && shape.statements.at(-1) === "COMMIT";
+				results.push({
+					name,
+					rule: storedSessionId(body) ?? null,
+					full: await idRowsOf(rig, full),
+					appended: await idRowsOf(rig, appended),
+					stored: (await rig.db.row(appended))?.content === body,
+					statement: decided ? "decides" : "leaves it to the store",
+					roundTrips: shape.roundTrips,
+				});
+				expect({ name, first: shape.statements.slice(0, 2), last: shape.statements.at(-1) }).toEqual({
+					name,
+					first: ["BEGIN", "WITH"],
+					last: "COMMIT",
+				});
+			}
+			console.log("UNDECIDED_CASES", JSON.stringify(results));
+			const row = (id: string | null) => (id === null ? [] : [id]);
+			expect(results).toEqual(
+				cases.map(({ name, body, statement }) => {
+					const rule = storedSessionId(body + turnLine) ?? null;
+					return {
+						name,
+						rule,
+						full: row(rule),
+						appended: row(rule),
+						stored: true,
+						statement,
+						roundTrips: statement === "decides" ? 3 : expect.any(Number),
+					};
+				}),
+			);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"completes a header while another transaction holds the session row FOR KEY SHARE, and gives it its row",
+		async () => {
+			// If this regresses, an append whose session row's xmax is a MultiXact (another transaction's key-share
+			// lock beside the append's update) trusts or drops the count of the bytes before it, and the header it
+			// completes gets no row, or a wrong one.
+			await using rig = await openRig(url, { claims: false });
+			const writer = rig.storage.openWriter(rig.file);
+			await writer.append(SLOT);
+			const locker = new SQL(url, { max: 1 });
+			const locked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const holding = locker.begin(async transaction => {
+				await transaction.unsafe(`SELECT path FROM ${rig.db.table} WHERE path = $1 FOR KEY SHARE`, [rig.file]);
+				locked.resolve();
+				await release.promise;
+			});
+			try {
+				await locked.promise;
+				const header = transcript(ID, "beside a key share");
+				// A key-share lock does not block the append's update of byte_len and mtime_ms.
+				const shape = shapeOf(await rig.measure(() => writer.append(header)));
+				release.resolve();
+				await holding;
+				await writer.close();
+				console.log("MULTIXACT_APPEND", JSON.stringify(shape));
+				expect({
+					ids: await idRowsOf(rig, rig.file),
+					rule: storedSessionId(SLOT + header),
+					content: (await rig.db.row(rig.file))?.content,
+					first: shape.statements.slice(0, 2),
+					last: shape.statements.at(-1),
+				}).toEqual({ ids: [ID], rule: ID, content: SLOT + header, first: ["BEGIN", "WITH"], last: "COMMIT" });
+			} finally {
+				release.resolve();
+				await holding.catch(() => undefined);
+				await locker.end();
+			}
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"refuses an append once another holder took the lease, with SessionLeaseLostError, writing nothing",
+		async () => {
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			await rig.db.sql(`UPDATE ${rig.db.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`, [ID]);
+			const error = await rejection(writer.append(line(1)));
+			expect(error).toBeInstanceOf(SessionLeaseLostError);
+			expect(error).toMatchObject({ path: rig.file, sessionId: ID });
+			expect(rig.storage.sessionClaimLost?.(ID)).toBe(true);
+			await writer.close().catch(() => undefined);
+			expect((await rig.db.row(rig.file))?.content).toBe(stored);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"refuses an append onto a size another writer changed, with SessionWriteConflictError, writing nothing",
+		async () => {
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			// Another writer that claims nothing appends behind this store's back.
+			const foreign = line(99);
+			const before = Buffer.byteLength(stored);
+			await rig.db.sql(`INSERT INTO ${rig.db.table}_parts (path, start_offset, content) VALUES (@1, @2, @3)`, [
+				rig.file,
+				before,
+				foreign,
+			]);
+			await rig.db.sql(`UPDATE ${rig.db.table} SET byte_len = byte_len + @1 WHERE path = @2`, [
+				Buffer.byteLength(foreign),
+				rig.file,
+			]);
+			const error = await rejection(writer.append(line(1)));
+			expect(error).toBeInstanceOf(SessionWriteConflictError);
+			expect(error).toMatchObject({
+				path: rig.file,
+				expectedSize: before,
+				actualSize: before + Buffer.byteLength(foreign),
+			});
+			await writer.close().catch(() => undefined);
+			expect((await rig.db.row(rig.file))?.content).toBe(stored + foreign);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"refuses an append where the session keeps a read-only default, naming the setting, writing nothing",
+		async () => {
+			await using rig = await openRig(url, { claims: false });
+			const { writer, stored } = await warmWriter(rig);
+			await writer.close();
+			const readOnly = new SQL(rig.proxied, {
+				max: 1,
+				idleTimeout: 0,
+				connection: { default_transaction_read_only: "on" },
+			});
+			try {
+				const refusing = await SqlSessionStorage.create({
+					client: readOnly,
+					table: rig.db.table,
+					createTable: false,
+				});
+				const readOnlyWriter = refusing.openWriter(rig.file);
+				const error = await rejection(readOnlyWriter.append(line(1)));
+				expect(String(error)).toContain("default_transaction_read_only");
+				await readOnlyWriter.close().catch(() => undefined);
+				expect((await rig.db.row(rig.file))?.content).toBe(stored);
+			} finally {
+				await readOnly.end();
+			}
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"refuses an append where the session keeps a read-only default before its fence waits for a lock",
+		async () => {
+			// If this regresses, the fence runs first and a lock it waits for past 2 s refuses the append as a lost
+			// lease, where the read-only default refuses it at once.
+			// The rig's store holds the session's claim, so the lease table is there, and another store's fence of
+			// the session is the fence of a session it holds no claim on.
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			await writer.close();
+			// Another client holds the session's advisory lock, which a fence of a session no claim covers waits for.
+			const locker = new SQL(url, { max: 1 });
+			const leaseKey = `"public".${rig.db.leaseTable}:`;
+			await locker.unsafe(
+				"SELECT pg_catalog.pg_advisory_lock(7302512, pg_catalog.hashtext(pg_catalog.textcat($1::text, $2::text)))",
+				[leaseKey, ID],
+			);
+			const readOnly = new SQL(rig.proxied, {
+				max: 1,
+				idleTimeout: 0,
+				connection: { default_transaction_read_only: "on" },
+			});
+			try {
+				const refusing = await SqlSessionStorage.create({
+					client: readOnly,
+					table: rig.db.table,
+					leaseTable: rig.db.leaseTable,
+					claims: true,
+					createTable: false,
+					lease: STILL,
+				});
+				const readOnlyWriter = refusing.openWriter(rig.file);
+				const started = performance.now();
+				const error = await rejection(readOnlyWriter.append(line(1)));
+				const waitedMs = performance.now() - started;
+				expect({ error: String(error), beforeTheFenceBound: waitedMs < 1500 }).toEqual({
+					error: expect.stringContaining("default_transaction_read_only"),
+					beforeTheFenceBound: true,
+				});
+				await readOnlyWriter.close().catch(() => undefined);
+				expect((await rig.db.row(rig.file))?.content).toBe(stored);
+			} finally {
+				await readOnly.end();
+				await locker.end();
+			}
+		},
+		TIMEOUT,
+	);
+
+	/**
+	 * A line whose text PostgreSQL refuses: its text type holds no NUL, so the server refuses the bound value (22021).
+	 * Written out, since `JSON.stringify` escapes a NUL.
+	 */
+	const refused = '{"type":"custom","customType":"nul","data":"a\u0000b"}\n';
+
+	it(
+		"fails an append whose statement the server refuses with that error, writing nothing",
+		async () => {
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			expect(await rejection(writer.append(refused))).toMatchObject({ errno: "22021" });
+			await writer.close().catch(() => undefined);
+			expect((await rig.db.row(rig.file))?.content).toBe(stored);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"runs the lines of a batch whose statement the server refuses one append each, as before",
+		async () => {
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			// The batch rolls back whole; the line before the refused one then lands alone, the refused one fails, and
+			// the one after it is not sent.
+			const nul = '"customType":"nul"';
+			const measured = await rig.measure(async () => {
+				expect(await rejection(queueTogether(writer, [line(1), refused, line(2)]))).toMatchObject({
+					errno: "22021",
+				});
+			});
+			const carried = (record: StatementRecord): string[] =>
+				["marker-1", nul, "marker-2"].filter(mark => record.params.some(value => value?.includes(mark)));
+			expect(
+				measured.statements
+					.filter(record => record.sql.startsWith("WITH size AS"))
+					.map(record => ({ failed: record.error !== undefined, carried: carried(record) })),
+			).toEqual([
+				{ failed: true, carried: ["marker-1", nul, "marker-2"] },
+				{ failed: false, carried: ["marker-1"] },
+				{ failed: true, carried: [nul] },
+			]);
+			await writer.close().catch(() => undefined);
+			expect((await rig.db.row(rig.file))?.content).toBe(stored + line(1));
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"lands a blob a delete took after it landed again, and appends the line naming it",
+		async () => {
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			const image = Buffer.from("the bytes of an image a delete takes while a line names it");
+			const hash = new Bun.SHA256().update(image).digest("hex");
+			// This machine's blob store holds it, so the store can land it again.
+			await Bun.write(path.join(getBlobsDir(), hash), image);
+			rig.storage.blobTier.store(hash, image, "image/png");
+			await rig.storage.drain();
+			// Another session's delete takes the row once it landed.
+			await rig.db.sql(`DELETE FROM ${rig.db.table}_blobs WHERE sha256 = @1`, [hash]);
+			const naming = `${JSON.stringify({ type: "custom", customType: "image", data: `blob:sha256:${hash}` })}\n`;
+			await writer.append(naming);
+			await writer.close();
+			expect((await rig.db.row(rig.file))?.content).toBe(stored + naming);
+			expect(await rig.db.sql(`SELECT sha256 FROM ${rig.db.table}_blobs WHERE sha256 = @1`, [hash])).toEqual([
+				{ sha256: hash },
+			]);
+			expect(await rig.db.sql(`SELECT path FROM ${rig.db.table}_refs WHERE sha256 = @1`, [hash])).toEqual([
+				{ path: rig.file },
+			]);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"waits for the session row another transaction holds for 5 s, then appends",
+		async () => {
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			const locker = new SQL(url, { max: 1 });
+			const locked = Promise.withResolvers<void>();
+			const holding = locker.begin(async transaction => {
+				await transaction.unsafe(`SELECT byte_len FROM ${rig.db.table} WHERE path = $1 FOR UPDATE`, [rig.file]);
+				locked.resolve();
+				// A real wait: the lock is the server's.
+				await Bun.sleep(5000);
+			});
+			await locked.promise;
+			const started = performance.now();
+			await writer.append(line(1));
+			const waitedMs = performance.now() - started;
+			await holding;
+			await locker.end();
+			await writer.close();
+			expect({ waitedAtLeast: waitedMs >= 4500 }).toEqual({ waitedAtLeast: true });
+			expect((await rig.db.row(rig.file))?.content).toBe(stored + line(1));
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"refuses an append whose lease row another transaction holds past 2 s, with SessionLeaseLostError, writing nothing",
+		async () => {
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			const unlock = await rig.db.lockLeaseRow(ID);
+			const started = performance.now();
+			let error: unknown;
+			try {
+				error = await rejection(writer.append(line(1)));
+			} finally {
+				await unlock();
+			}
+			const waitedMs = performance.now() - started;
+			expect(error).toBeInstanceOf(SessionLeaseLostError);
+			expect(error).toMatchObject({ path: rig.file, sessionId: ID });
+			expect({ withinTheFenceBound: waitedMs >= 1900 && waitedMs < 4500 }).toEqual({ withinTheFenceBound: true });
+			expect(rig.storage.sessionClaimLost?.(ID)).toBe(true);
+			await writer.close().catch(() => undefined);
+			expect((await rig.db.row(rig.file))?.content).toBe(stored);
+		},
+		TIMEOUT,
+	);
+});

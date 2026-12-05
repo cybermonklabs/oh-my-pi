@@ -104,6 +104,20 @@ const NONE: ReadonlySet<string> = new Set();
 const READ_OPENING = pgOpening("read", NONE);
 /** The openings the store may begin a transaction with; each locks `search_path` to `pg_catalog, pg_temp`. */
 const OPENINGS: readonly string[] = [pgOpening("write", NONE), READ_OPENING];
+/**
+ * An append's check of the read-only default, after its opening: it fails with the store's own SQLSTATE, OMPRO, on
+ * a read-only default the session keeps, before the append's fence runs.
+ */
+const READ_ONLY_CHECK =
+	"DO $omp$BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only' " +
+	"AND setting = 'on' AND reset_val = 'on') THEN RAISE EXCEPTION USING ERRCODE = 'OMPRO';END IF;END$omp$";
+/** How an append's first round trip begins: the write opening, then the read-only check, in one simple query. */
+const APPEND_BEGUN = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
+
+/** Whether `sql` is an append's first round trip: {@link APPEND_BEGUN}, and for a claim the fence after it. */
+function opensAppend(sql: string): boolean {
+	return sql === APPEND_BEGUN || sql.startsWith(`${APPEND_BEGUN}; `);
+}
 
 /** The table a relation argument names, from its qualified spelling `"public".<name>`. */
 function tableOf(values: unknown[] | undefined): string {
@@ -186,11 +200,21 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.startsWith("SELECT 0 AS kind, 0 AS start_offset, byte_len")) {
 			return [{ kind: 0, start_offset: 0, byte_len: 0, bytes: new Uint8Array(), ...untitled }];
 		}
+		// An append: values path, the expected size (null for no check), mtime, then the bytes' length. The row grows
+		// from the size the check expected, or else from the size the table holds.
+		if (sql.startsWith("WITH size AS MATERIALIZED ")) {
+			const expected = values?.[1] ?? null;
+			const from = expected ?? server.sizes?.[String(values?.[0])] ?? 0;
+			return [{ size: expected, byte_len: Number(from) + Number(values?.[3]), locked: null }];
+		}
 		return [];
 	};
 	const handle = (transaction: number | null): SqlSessionStorageTransaction => ({
 		async unsafe(sql, values): Promise<SqlSessionStorageResult> {
 			sent.push({ sql, values, transaction });
+			// A simple query of several statements (an opening, an append's first round trip) answers one result each.
+			if (values === undefined && sql.includes("; "))
+				return sql.split("; ").map(statement => answer(statement, values));
 			return answer(sql, values);
 		},
 	});
@@ -231,7 +255,7 @@ function unlockedStatements(sent: readonly Sent[]): string[] {
 		byTransaction.set(statement.transaction, statements);
 	}
 	for (const statements of byTransaction.values()) {
-		const opened = statements.findIndex(statement => OPENINGS.includes(statement.sql));
+		const opened = statements.findIndex(statement => OPENINGS.includes(statement.sql) || opensAppend(statement.sql));
 		for (const [index, statement] of statements.entries()) {
 			if (opened < 0 || index < opened) problems.push(`before the opening: ${statement.sql}`);
 		}
@@ -318,16 +342,30 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT byte_len FROM/,
 			/ON CONFLICT \(path\) DO NOTHING RETURNING path$/,
 			/^WITH gone AS \(DELETE FROM/,
+			/^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.\S+ WHERE path = \$1 /,
 		];
 		expect(kinds.filter(kind => !sent.some(statement => kind.test(statement.sql))).map(String)).toEqual([]);
 		expect(unlockedStatements(sent)).toEqual([]);
-		// The holder token is always a bound parameter: every comparison with it names a placeholder.
+		// The holder token is a bound parameter: every comparison with it names a placeholder, but in an append's
+		// first round trip, a simple query that binds no value, where it comes after the opening as a literal of its
+		// own form, 32 lower-case hex digits.
+		const holderLiteral = /\bholder\s*(?:=|<>)\s*'/;
 		expect(
 			sent
-				.filter(statement => /\bholder\s*(?:=|<>)\s*(?![\s$]|excluded\.holder\b)/.test(statement.sql))
+				.filter(statement => /\bholder\s*(?:=|<>)\s*(?![\s$']|excluded\.holder\b)/.test(statement.sql))
+				.map(s => s.sql),
+		).toEqual([]);
+		expect(
+			sent
+				.filter(statement => holderLiteral.test(statement.sql))
+				.filter(
+					statement =>
+						!opensAppend(statement.sql) || /\bholder\s*(?:=|<>)\s*'(?![0-9a-f]{32}')/.test(statement.sql),
+				)
 				.map(s => s.sql),
 		).toEqual([]);
 		expect(sent.some(statement => statement.sql.includes(" AND holder = $"))).toBe(true);
+		expect(sent.some(statement => opensAppend(statement.sql) && holderLiteral.test(statement.sql))).toBe(true);
 	});
 
 	it("sends each data read in a read transaction of its own: the read opening, the read, then COMMIT", async () => {
@@ -593,14 +631,22 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
  * `openings` began: on a connection before its first opening, or after the
  * `COMMIT` or `ROLLBACK` that ended one and before the next; and an opening
  * sent inside a transaction. Each opening locks `search_path` to
- * `pg_catalog, pg_temp`. Tracked per connection, in the order sent.
+ * `pg_catalog, pg_temp`; an append's first round trip begins with one, then
+ * the read-only read, in the same simple query. Tracked per connection, in
+ * the order sent.
  */
 function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): string[] {
 	const problems: string[] = [];
 	const open = new Map<number, boolean>();
+	const begins = (text: string): boolean =>
+		openings.has(text) ||
+		[...openings].some(opening => {
+			const begun = `${opening}; ${READ_ONLY_CHECK}`;
+			return text === begun || text.startsWith(`${begun}; `);
+		});
 	for (const { connection, protocol, sql } of record.statements) {
 		const text = sql.trim();
-		if (openings.has(text)) {
+		if (begins(text)) {
 			if (open.get(connection)) problems.push(`connection ${connection} (${protocol}), an opening in a transaction`);
 			open.set(connection, true);
 		} else if (!open.get(connection)) {

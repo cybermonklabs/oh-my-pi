@@ -53,8 +53,11 @@ const IMAGE_HASH = sha256(IMAGE_BYTES);
 const BLOB_REF = /blob:sha256:([0-9a-f]{64})/g;
 /** A blob row's insert (not start-up's privilege probe, `INSERT … SELECT … WHERE 1 = 0`), whatever the dialect quotes its table name with. */
 const BLOB_INSERT = /^INSERT INTO \S*_blobs \([^)]*\) VALUES/;
-/** A reference row's insert, whatever the dialect quotes its table name with. */
-const REF_INSERT = /^INSERT INTO \S*_refs\b/;
+/**
+ * A statement that inserts reference rows, whatever the dialect quotes its table name with: a reference insert, or
+ * PostgreSQL's append statement, which inserts an append's references with its parts.
+ */
+const REF_INSERT = /(?:^|\breferenced AS \()INSERT INTO \S*_refs\b/;
 /** The drop of one session path's reference rows (not a sweep's, nor the drop of those under a directory). */
 const REF_DELETE = /^DELETE FROM \S*_refs WHERE path = /;
 /** A write's shared lock on the blob rows it names, before it touches the reference table. */
@@ -924,10 +927,9 @@ describe("session blobs in the SQL session storage", () => {
 				// Queued in one tick: they join the path's batch before its append operation starts.
 				for (const line of lines) appendSync(line);
 				await writer.close();
-				// One batch stored every line: one part insert of a batch's, and no single line's append (PostgreSQL's
-				// inside its `WITH`).
-				expect(queries.filter(query => /^INSERT INTO \S*_parts \([^)]*\) VALUES/.test(query))).toHaveLength(1);
-				expect(queries.filter(query => /INSERT INTO \S*_parts \([^)]*\) SELECT/.test(query))).toEqual([]);
+				// One batch stored every line: one statement inserted parts (PostgreSQL's append statement inserts them
+				// inside its `WITH`), where an append a line would have inserted one part each.
+				expect(queries.filter(query => /\bINSERT INTO \S*_parts \(/.test(query))).toHaveLength(1);
 				expect((await db.row(batched))?.content).toBe(lines.join(""));
 
 				await storage.unlink(source);
@@ -1223,17 +1225,21 @@ describe("session blobs in the SQL session storage", () => {
 							gate?.open();
 						}
 						await Promise.all([flushing, removing]);
+						// On PostgreSQL the append statement locks the blob's row and inserts the reference together: a
+						// write paused before it holds no blob row, so the remover takes the blob, and the write lands it
+						// again (a new row) and runs its statement once more.
+						const landsAgain = adapter === "postgres" && when === "before";
 						expect({
 							first,
 							blobs: await blobHashes(db),
-							created: await blobCreatedMs(db),
+							landedAgain: (await blobCreatedMs(db)) !== created,
 							referenceInserts: queries.filter(query => REF_INSERT.test(query)).length,
 							removerReferenceDeletes: removerQueries.filter(query => REF_DELETE.test(query)).length,
 						}).toEqual({
-							first: "waiting for the write",
+							first: landsAgain ? "removed" : "waiting for the write",
 							blobs: [IMAGE_HASH],
-							created,
-							referenceInserts: 1,
+							landedAgain: landsAgain,
+							referenceInserts: landsAgain ? 2 : 1,
 							removerReferenceDeletes: 1,
 						});
 						expect((await db.row(manager.getSessionFile() ?? ""))?.content ?? "").toContain(IMAGE_HASH);

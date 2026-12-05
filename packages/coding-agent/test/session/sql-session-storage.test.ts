@@ -921,6 +921,12 @@ const READ_OPENING = pgOpening("read", NONE);
 const WRITE_OPENING = [pgOpening("write", NONE), READ_ONLY_READ];
 /** What every PostgreSQL start-up transaction sends before its work. */
 const START_UP_OPENING = [...WRITE_OPENING, expect.stringMatching(/^SELECT pg_advisory_xact_lock\(\d+\)$/)];
+/** An append's check of the read-only default, which fails with the store's own SQLSTATE, OMPRO, on one it honours. */
+const READ_ONLY_CHECK =
+	"DO $omp$BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only' " +
+	"AND setting = 'on' AND reset_val = 'on') THEN RAISE EXCEPTION USING ERRCODE = 'OMPRO';END IF;END$omp$";
+/** An append's first round trip on a store that claims nothing: its opening and its read-only check, in one query. */
+const APPEND_OPENING = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
 
 function capturingClient(
 	adapter: "postgres" | "mysql",
@@ -934,6 +940,17 @@ function capturingClient(
 	const handle = (transaction: number | null): SqlSessionStorageTransaction => ({
 		async unsafe(sql, values) {
 			queries.push({ sql, values, transaction });
+			// An append's first round trip: a simple query of several statements answers one result each.
+			if (values === undefined && sql.startsWith(APPEND_OPENING)) {
+				if (server.setting === "on" && server.resetVal === "on") {
+					throw Object.assign(new Error("the read-only default"), { name: "PostgresError", errno: "OMPRO" });
+				}
+				return sql.split("; ").map(() => []);
+			}
+			// The append statement: values path, the expected size (null), mtime and the bytes' length first.
+			if (sql.startsWith("WITH size AS MATERIALIZED ")) {
+				return [{ size: null, byte_len: Number(values?.[3]), locked: null }];
+			}
 			if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
 				return [{ setting: server.setting, reset_val: server.resetVal }];
 			}
@@ -1029,18 +1046,18 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		const writer = storage.openWriter("/s/p.jsonl");
 		await writer.append("chunk\n");
 		await writer.close();
-		// The append runs in one transaction: the write opening, then one
-		// statement that grows the row and inserts the part, binding only the
-		// appended line and never concatenating onto stored content.
+		// The append runs in one transaction: its opening and read-only check in one simple query, then one
+		// statement that grows the row and inserts the part, binding only the appended line (its one slot) and never
+		// concatenating onto stored content.
 		const appended = queries.slice(appendStart);
 		expect(inOneTransaction(appended)).toEqual([
-			...WRITE_OPENING,
+			APPEND_OPENING,
 			expect.stringContaining('INSERT INTO "public".omp_session_files_parts'),
 			"COMMIT",
 		]);
-		const append = appended[WRITE_OPENING.length];
+		const append = appended[1];
 		expect(append?.sql).not.toContain("||");
-		expect(append?.values).toEqual(["/s/p.jsonl", expect.any(Number), 6, "chunk\n"]);
+		expect(append?.values).toEqual(["/s/p.jsonl", null, expect.any(Number), 6, 0, "chunk\n", []]);
 
 		// A title update is one statement, alone in a transaction behind the write opening.
 		await storage.writeText("/s/titled.jsonl", "titled\n");
@@ -1082,7 +1099,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		const writer = storage.openWriter("/s/refused-append.jsonl");
 		await expect(writer.append("chunk\n")).rejects.toThrow("default_transaction_read_only");
 		await expect(writer.close()).rejects.toThrow("default_transaction_read_only");
-		expect(inOneTransaction(queries.slice(appendStart))).toEqual([...WRITE_OPENING, "ROLLBACK"]);
+		expect(inOneTransaction(queries.slice(appendStart))).toEqual([APPEND_OPENING, "ROLLBACK"]);
 	});
 
 	// Neither answer is a read-only default the session keeps, so the store
@@ -1125,7 +1142,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			await writer.append("chunk\n");
 			await writer.close();
 			expect(inOneTransaction(queries.slice(appendStart))).toEqual([
-				...WRITE_OPENING,
+				APPEND_OPENING,
 				expect.stringContaining('INSERT INTO "public".omp_session_files_parts'),
 				"COMMIT",
 			]);
