@@ -844,6 +844,53 @@ async fn timeout_and_nohup_report_the_error_that_ends_the_path_search() {
 	}
 }
 
+/// `timeout`, `nohup` and `env` pass over a `PATH` entry of `PATH_MAX` bytes
+/// or more, as glibc's and musl's `execvp` skip it, and run the program a
+/// later entry holds (`foo`); so does `env` for a builtin of the shell that
+/// stands in for one (`echo`). Where `/usr/bin/NAME` is GNU's, it runs each
+/// case too.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_nohup_and_env_pass_over_a_path_entry_of_path_max_bytes_or_more() {
+	use std::os::unix::{fs::PermissionsExt as _, process::CommandExt as _};
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	std::fs::create_dir(p.join("b")).unwrap();
+	std::fs::write(p.join("b/foo"), "#!/bin/sh\necho ok\n").unwrap();
+	std::fs::set_permissions(p.join("b/foo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let path = format!("{}:{}:/bin", "x".repeat(5000), p.join("b").display());
+	let cases = ["timeout 5 foo", "nohup foo", "env foo", "env echo ok"];
+	let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", &path)]);
+	let mut outcomes = Vec::new();
+	for command in cases {
+		let ran = run(&mut s, command).await;
+		outcomes.push((command, ran.status, ran.stdout, ran.stderr));
+	}
+	let expected = cases.map(|command| (command, 0, "ok\n".to_owned(), String::new()));
+	assert_eq!(outcomes, expected, "PATH=<5000 bytes>:{}/b:/bin", p.display());
+	for command in cases {
+		let words: Vec<&str> = command.split(' ').collect();
+		let gnu_path = format!("/usr/bin/{}", words[0]);
+		if !is_gnu_coreutils(&gnu_path) {
+			continue;
+		}
+		let gnu = std::process::Command::new(&gnu_path)
+			.arg0(words[0])
+			.args(&words[1..])
+			.current_dir(p)
+			.env("LC_ALL", "C")
+			.env("PATH", &path)
+			.stdin(std::process::Stdio::null())
+			.output()
+			.unwrap();
+		let (gnu_out, gnu_err) =
+			(String::from_utf8_lossy(&gnu.stdout), String::from_utf8_lossy(&gnu.stderr));
+		let gnu = (gnu.status.code().unwrap(), &*gnu_out, &*gnu_err);
+		assert_eq!(gnu, (0, "ok\n", ""), "{command}: {gnu_path} itself");
+	}
+}
+
 /// A configured pi command whose arguments defer to `PATH` (such as
 /// `ps -eo pid,args --forest`) is treated as a program under `timeout`,
 /// `nohup` and `env`: `set -x` does not trace it a second time, and a
