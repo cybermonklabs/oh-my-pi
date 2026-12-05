@@ -1,0 +1,75 @@
+(fail) (a) a person's answer that appears after turn 1 is in turn 2, word for word
+(fail) (b) an answer that appears after a manual compaction is in the next turn
+(fail) (c) a subagent started after the answer carries it in its first request, read under its parent's id
+(fail) (d) an answer, a reply to its comment, a comment on its document and a message to it are each in the list word for word
+(fail) (e) twelve items past 8,000 characters: the newest prefix and the left-out line with its count
+(fail) (f) an answers route that never answers holds no request for a second: turn 1, turn 2 after a good read, and a subagent's first request
+(fail) (g) a Dispatch with no answers route: no line on the request, and no answers request on the next turn
+(fail) (h) a change in the list leaves the cached prefix byte for byte, and the list carries no cache anchor
+(fail) (i) a /btw side turn keeps its prompt last, carries no list and starts no read; the turns around it carry the list
+(fail) (j) the handoff prompt stays last and carries no list; the turn after the handoff carries it
+(fail) (k) a remote compaction's request ends at its cut with no list, and the turn after it carries the list
+(fail) (l) two copies and an empty list: one answers request, and the request waits on that read alone
+(fail) (m) a remote compaction cut right after a delivered message ends at it with no list, and keeps no message past it
+(fail) (n) a remote compaction that keeps no tail carries no list, and the turn after it carries the list
+(fail) (o) a list with nothing new stays where it first went: later requests end with their own message and cache through it
+(fail) (p) after a compaction, a new answer, an edit and two retractions each go after the last message, and every request begins with the one before it
+(fail) (q) after a compaction, a 503, a recovery to an empty window and a list: the failure line once, nothing for the recovery, the list after the last message
+(fail) (r) a list placed, then a restart: the resumed process's first request carries it at its old place with its bytes
+(fail) (s) an Envoy card keeps its delivered line after a resume, also when the resumed process writes it again before its first request
+(fail) a BTW runs no command
+(fail) a Send of `! printf hi` keeps the space after the mark in the reply and in the frame
+(fail) a Send of `!!printf hi` runs `!printf hi` and answers with that shell's failure
+(fail) a Send of `!exit 3` names the status in the frame and in the reply
+(fail) a Send of `!printf hi` is run by the session, and all three answers carry it
+(fail) a Send of `!pwd -P` answers the session's directory, though its HOME holds a profile
+(fail) a Send of `!pwd` answers the session's own directory
+(fail) a Send of `!sleep 600` is stopped at the limit and says when
+(fail) a Send of `!true` is answered, saying there was no output
+(fail) a Send of `printf hi` with no mark runs no command and reaches the model as a prompt
+(fail) a Send of a command printing a NUL is answered with the NUL dropped
+(fail) a Send of a command reading the host's own variables answers with them set
+(fail) a Send reading `GIT_DIR` and a launch `.env` value answers with neither set
+(fail) a Send whose command prints 20000 characters is cut at 8000 in the frame and the model's copy
+(fail) a `!sleep` holds none of the session's other Dispatch messages
+(fail) a broadcast runs no command
+(fail) a card that arrives while the session starts holds no RPC input
+(fail) a card that lands during a run's automatic compaction, in a session interrupted earlier, gets a turn
+(fail) a card that reaches an idle session starts a turn, and its hand-over state reaches the file
+(fail) a compaction publishes a frame of its own, with no further message
+(fail) a counter file the worker cannot read ends no process: the ladder stops at its last step and tells its owner instead
+(fail) a dispatch ask in a session with Dispatch on is reviewed once by the session's model, and one advisor-gate entry is recorded
+(fail) a late BTW is written as an inert card, and its hand-over state reaches the file
+(fail) a merger writes, reads and edits a file; jj undo --help runs
+(fail) a message after the interval publishes its frame at once, before its turn settles, the next the session numbers after that message's
+(fail) a person's Send sent after five cards reaches the model at the next step, ahead of all five
+(fail) a replay after the turn carries the context frame in its tail, beside the settings and the commands
+(fail) a reviewer writes, reads and edits a file; jj undo --help runs
+(fail) a root architect runs jj log, reads /proc/self/cgroup, and writes, reads and edits a file; jj undo --help runs
+(fail) a second `!` sent while one runs is answered naming the command still running
+(fail) a session with Dispatch carries the dispatch-first skill once in every turn, after a compaction too
+(fail) a session without Dispatch configured carries no dispatch-first skill
+(fail) a switch to a model with no context window publishes the clearing frame, and the replay keeps no reading
+(fail) a turn publishes its frame as it starts, its figures go out once an interval at most, each held no longer than the interval it was read in, and the figure after the reply follows it
+(fail) a write a js eval cell makes, whose review gives no verdict, tells the next model request it went out unreviewed
+(fail) a write a py eval cell makes, whose review gives no verdict, tells the next model request it went out unreviewed
+(fail) after omp moves off the session and back onto it, the replay holds each turn once, the newest last
+(fail) after omp restarts on the session it resumes, the live view's replay holds the turns it held before
+(fail) an Aside of `!printf hi` behaves as the Send does
+(fail) an RPC abort during a held model request keeps the three queued cards, folded with no turn
+(fail) an RPC abort during a held tool call keeps the three queued cards, folded with no turn
+(fail) an RPC abort_and_restore_queue during a held model request keeps the three queued cards, folded with no turn
+(fail) an RPC abort_and_restore_queue during a held tool call keeps the three queued cards, folded with no turn
+(fail) an interrupt while a prompt is set up keeps a card sent then folded, with no turn
+(fail) cards that reach an idle session together are all read by the second step, each once, in order
+(fail) envoy OMP extension > AskGate > a record that cannot be written after a switch reaches the user as a notice
+(fail) envoy OMP extension > a broker that answers no trade: the session's notice names the trade, and no pass is abandoned
+(fail) envoy OMP extension > a first trade that answers 503 and then grants: the start presents its token in its first pass
+(fail) the brief a role message brings is in the live view's replay, saying who sent it, before the reply it started
+(fail) the real CLI posts a gated write with no marker, with its warning, when the session chose no mode
+(fail) the real CLI refuses a gated write from a JS eval cell's Bun.spawnSync, which carries no marker, once the session chose block
+(fail) the real CLI refuses a gated write from a Python eval cell's subprocess.run, which carries no marker, once the session chose block
+(fail) the real CLI refuses a gated write from python3 -c under bash, which carries no marker, once the session chose block
+(fail) the real CLI: a literal dispatch ask is reviewed, carries its marker and posts once
+(fail) the real CLI: a markdown upload by --path is reviewed, carries its marker and posts its bytes once
+(fail) with askgate.enabled false no record is written, and python3 -c under bash posts once

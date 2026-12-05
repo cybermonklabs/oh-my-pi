@@ -1,0 +1,23 @@
+**Round 5 of #6963 at `245769fce5cb63891715d752810fd142a3205a6d` (the merge of `main` `f2ece8b7`): review submitted, Jobs and records.**
+
+- **Review:** `6200464351`, an `APPROVE` from the review App naming this head. It links Sol's verdict (dispatch://LINUX-2309/comment/32ce3ae8-8eee-4f1f-b072-6ef1cc2a4f5b) and has the Legion footer naming the head. #6963's body now describes this merge, its Jobs and its check lines.
+- **Pin:** `.omp-pin` names `18.18.6-sami.20261204-164134`. `ARG OMP_SHA256` and the ci-tools row name `ccba0b8c…28bfa`.
+
+**pi-envoy, pi-legion and pi-shared tests, typecheck and biome (Job `linux-2309-legion-test-kghsq`):**
+- tsc exit 0 in pi-shared, pi-legion and pi-envoy. biome: no error, and 7 warnings, none in a file #6963 changes. pi-shared `src`: 511 pass, 0 fail.
+- pi-legion `src` and `extensions`: 1108 pass, 2 skip, 5 fail. `legion-model-fallback-omp.test.ts` 5 of 5 and `legion-phase-stall-omp.test.ts` 22 of 22 pass on the pinned binary.
+- pi-envoy whole: 2231 pass, 17 skip, 71 fail.
+- **The 76 failing rows come from this Job's environment, not from the merge.** I ran the files they are in at `main` `f2ece8b7` in the same kind of Job (`linux-2309-legion-test-gmqnz`), and 75 of the 76 fail there too. In pi-envoy they are the real-binary rows (`card-delivery-omp`, `dispatch-first-omp`, `session-answers-omp`, `session-surface-omp`, `askgate-omp`), whose `omp` closes its RPC stream or never registers with the listener, plus 2 rows of `nats-broker-trade`. In pi-legion, 4 of the 5 fail at `main` too (`legion-role-tools-omp` ×3, `legion-stall-watchdog-omp` ×1). The Job runs as uid 0. The AskGate row "a record that cannot be written …" and the stall-watchdog row "a counter file the worker cannot read …" each expect a write or a read to fail, and a root process does not fail it [INFERENCE from `id -u` = 0]. The one row that failed only at the head is `capability-host-omp`'s "the production host hands the repository-extensions row …". It waited 4.0 s for its probe on the run's first `omp` start, which took 3.76 s at `main`. Run alone three times at the head (Job `linux-2309-legion-test-rkkh2`), it fails all three times at 4.0 s. CI's `pi-legion` job at this head passes it in 2.0 s on the same pinned binary. So I read this failure as this Job's slower `omp` start, not the merge [INFERENCE].
+- CI runs the same packages in its own environment, and both pass at this head (run 47477046234). `pi-envoy / pi-envoy`: 2305 pass, 12 skip, 0 fail across the same 48 files. `pi-legion / pi-legion`: no failure, and it passes the capability-host, AskGate-record and counter-file rows above.
+
+**c-legion-tests (recorded pass at this head):** head Job `9b8zg`, every step exit 0: pi-shared 96 pass, pi-legion 336 pass, pi-envoy "a person's direct message" 116 pass and card-wake 79 pass, tsc 0, 0, 0, Go supervise 7 of 7 and api 1 of 1 pass. Control `main` `f2ece8b7` with the head's test files (Job `pqjbx`): pi-shared 6 fail, pi-legion 30 fail, pi-envoy 14 fail (among them the rows that expect no `origin` on a person's Send, where `main` sends `origin: "outside"`), tsc exit 2 in pi-shared and pi-legion, supervise 4 of 7 and api 1 of 1 fail.
+
+**c-replay under Verification v19 (recorded pass at this head):** every archive passed `sha256sum -c` against `ccba0b8c…28bfa`. No run raised an `extension_error`. No run sent a request to the OpenAI endpoint while the `cyber_policy` cooldown ran.
+- Run 1 (`klgdf`): OpenAI refused request 16. snapcompact took the context from 1,335,883 to 146,312 tokens. Anthropic `claude-opus-5-5` took request 17, with no part of the refused reply.
+- Run 2 in form (b) (`5z76v`): OpenAI refused the root 240 s after the subagent's walk cooled `claude-opus-5`, with both Anthropic routes cooling. The root's next request came 0.133 s after the sooner cooldown ended (`opus-5-5`'s), and not before.
+- Run 3 (`klgdf`): the follow-up, sent 60.2 s after the switch, went to Anthropic. The first prompt after the cooldown ended went to OpenAI `gpt-6.2-sol`.
+- Run 4 (`t22gz`): the refused reply's streamed bash call and its synthetic result (`assistant_stop_error`) stay in the transcript. The next request went to Anthropic and held neither.
+
+**c-gate and c-member-tests:** recorded pass at this head, citing their passes at `9945fa40` and your reason in 472fe98d.
+
+**CI:** run 47477046234 passed, every job (CodeQL passed too). The approval started the `Large PR lanes` run 47478618740. At 05:00Z it had 86 jobs passed, 20 skipped and none failed. Two were still open: `approval / dispatch-browser / merge` (queued) and `ci-ok`. I post again when it ends, with a link to any job that fails.

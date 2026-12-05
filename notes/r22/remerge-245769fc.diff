@@ -1,0 +1,122 @@
+commit 245769fce5cb63891715d752810fd142a3205a6d
+Merge: 9945fa4053 f2ece8b702
+Author: legion-reviewer[bot] <343353696+legion-reviewer[bot]@users.noreply.github.com>
+Date:   Sat Dec 5 04:07:39 2026 +0000
+
+    Merge main (f2ece8b7) into linux-2309/fallback
+    
+    Round 5 of #6963: GitHub's merge queue removed it with merge_conflict at 03:57:52Z. Resolved as
+    LINUX-2309's architect set (dispatch://LINUX-2309/comment/472fe98d-53a6-4dad-a29d-0dfe0bf94673):
+    
+    - packages/pi-envoy/extensions/envoy.ts, the copy of a shell command report: main's try/catch and
+      its messageId, with this branch's `void` before pi.sendMessage.
+    - packages/pi-envoy/extensions/envoy.ts, runTypedInput: main's `send` wrapper, without its
+      `origin: "outside"`; this branch's comment says why (a person's Send ends no cooldown,
+      dispatch://LINUX-2296/comment/7ff463a6-225f-4e14-9e4b-3f213e7eff98).
+    - packages/pi-envoy/extensions/envoy.test.ts: main's structure with this branch's expectation
+      (`{ options: { tag: DIRECT_MESSAGE_ID }, text: DIRECT_MESSAGE_BODY }`), and main's new row
+      "sends a shell Send as ordinary text on a host without sendUserInput" expects the options the
+      merged code sends (`{}` for a steer, no origin).
+    
+    Dispatch: LINUX-2309
+    Omp-Session: 01a232a0-caf6-7599-a073-90136d0e04f2
+    Legion-Role: architect
+
+diff --git a/packages/pi-envoy/extensions/envoy.test.ts b/packages/pi-envoy/extensions/envoy.test.ts
+remerge CONFLICT (content): Merge conflict in packages/pi-envoy/extensions/envoy.test.ts
+index cb4539ed0d..5aa4b8559f 100644
+--- a/packages/pi-envoy/extensions/envoy.test.ts
++++ b/packages/pi-envoy/extensions/envoy.test.ts
+@@ -18440,20 +18440,10 @@ console.log(JSON.stringify(args));
+         natsState.controls.get("notifications.agent.ses_delivery")?.push(frame);
+         await until("the person's line to reach the host", () => inputs.length === 1);
+ 
+-<<<<<<< 9945fa4053 (fix(pi-legion,pi-shared): send the phase reminder on Oh My Pi without awaiting its turn)
+-          expect(accepts.map((accept) => accept.body)).toEqual([{ actor }]);
+-          expect(inputs).toEqual([
+-            { options: { tag: DIRECT_MESSAGE_ID }, text: DIRECT_MESSAGE_BODY },
+-          ]);
+-        } finally {
+-          stopSink();
+-        }
+-=======
+         expect(accepts.map((accept) => accept.body)).toEqual([{ actor }]);
+         expect(inputs).toEqual([
+-          { options: { tag: DIRECT_MESSAGE_ID, origin: "outside" }, text: DIRECT_MESSAGE_BODY },
++          { options: { tag: DIRECT_MESSAGE_ID }, text: DIRECT_MESSAGE_BODY },
+         ]);
+->>>>>>> f2ece8b702 (feat(dispatch): block schema 14 reads a check's ci_repo, and a check CI proves that names one stands at that repository's pull requests alone (INFRA-7154) (#6679))
+       });
+ 
+       // The same window on the three deliveries that are never a person's own turn: an issue
+@@ -18954,7 +18944,8 @@ console.log(JSON.stringify(args));
+ 
+         expect(accepts).toHaveLength(1);
+         expect(inputs).toEqual([]);
+-        expect(fixture.userMessages).toEqual([{ content: body, options: { origin: "outside" } }]);
++        // A steer with no `origin`, as `runTypedInput` sends it: the person's turn ends no cooldown.
++        expect(fixture.userMessages).toEqual([{ content: body, options: {} }]);
+         expect(
+           fixture.entries.filter(({ customType }) => customType === COMMAND_RECEIPT_ENTRY)
+         ).toEqual([]);
+diff --git a/packages/pi-envoy/extensions/envoy.ts b/packages/pi-envoy/extensions/envoy.ts
+remerge CONFLICT (content): Merge conflict in packages/pi-envoy/extensions/envoy.ts
+index 67179be86a..16c2f1afdf 100644
+--- a/packages/pi-envoy/extensions/envoy.ts
++++ b/packages/pi-envoy/extensions/envoy.ts
+@@ -2158,17 +2158,8 @@ export default async function envoyExtension(hostApi: PiApi): Promise<void> {
+         // holds the report above, keyed on that message, so the stream leaves the copy out
+         // (`DispatchMessageCardDetails`).
+         if (handed) {
+-<<<<<<< 9945fa4053 (fix(pi-legion,pi-shared): send the phase reminder on Oh My Pi without awaiting its turn)
+-          void pi.sendMessage(
+-            {
+-              content: shellCommandMessage(report),
+-              customType: "envoy-message",
+-              details: {
+-                ...LOCAL_ENVOY_NOTICE,
+-                ...({ dispatchMessageId: turn.messageId } satisfies DispatchMessageCardDetails),
+-=======
+           try {
+-            pi.sendMessage(
++            void pi.sendMessage(
+               {
+                 content: shellCommandMessage(report),
+                 customType: "envoy-message",
+@@ -2177,7 +2168,6 @@ export default async function envoyExtension(hostApi: PiApi): Promise<void> {
+                   ...({ dispatchMessageId: messageId } satisfies DispatchMessageCardDetails),
+                 },
+                 display: true,
+->>>>>>> f2ece8b702 (feat(dispatch): block schema 14 reads a check's ci_repo, and a check CI proves that names one stands at that repository's pull requests alone (INFRA-7154) (#6679))
+               },
+               { deliverAs: "nextTurn", triggerTurn: false }
+             );
+@@ -2240,25 +2230,12 @@ export default async function envoyExtension(hostApi: PiApi): Promise<void> {
+       sendUserInput(turn.body, {
+         ...(turn.mode === "aside" && { deliverAs: "aside" as const }),
+         tag: turn.messageId,
+-        // The person's own turn, from outside the session: like a line typed at the terminal,
+-        // it ends a cyber-policy hold the session is under (`PiApi.sendUserInput`'s `origin`).
+-        origin: "outside",
++        // No `origin`: the person's own turn ends no cooldown of the session's. A fallback's
++        // cooldown, the host's cyber-policy hold among them, ends by its time alone
++        // (dispatch://LINUX-2296/comment/7ff463a6-225f-4e14-9e4b-3f213e7eff98).
+       });
+     void underWay(replySessionID, () =>
+-<<<<<<< 9945fa4053 (fix(pi-legion,pi-shared): send the phase reminder on Oh My Pi without awaiting its turn)
+-      Promise.resolve()
+-        .then(() =>
+-          sendUserInput(turn.body, {
+-            ...(turn.mode === "aside" && { deliverAs: "aside" as const }),
+-            tag: turn.messageId,
+-            // No `origin`: the person's own turn ends no cooldown of the session's. A fallback's
+-            // cooldown, the host's cyber-policy hold among them, ends by its time alone
+-            // (dispatch://LINUX-2296/comment/7ff463a6-225f-4e14-9e4b-3f213e7eff98).
+-          })
+-        )
+-=======
+       send()
+->>>>>>> f2ece8b702 (feat(dispatch): block schema 14 reads a check's ci_repo, and a check CI proves that names one stands at that repository's pull requests alone (INFRA-7154) (#6679))
+         .then(
+           (result) => {
+             const submitted = result.handled === "prompt" || result.handled === "skill";
