@@ -29,6 +29,8 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { RpcBtwController } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-btw";
+import type { RpcBtwHistoryRecord } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -36,6 +38,7 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { BtwHistoryRecord } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -4957,6 +4960,216 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(q3Notices[0]).toContain("Build with ninja.");
 		expect(q3Notices[1]).toContain("Build with bazel.");
 		expect(textOf(q3.messages.at(-1))).toContain("Third question?");
+	}, 60_000);
+
+	/**
+	 * Asks `question` (a follow-up in topic `topicId` when given) through the RPC `/btw` writer, which opens the topic's
+	 * history from disk, and returns the topic's record once the answer is saved.
+	 */
+	async function askSaved(session: AgentSession, question: string, topicId?: string): Promise<RpcBtwHistoryRecord> {
+		const answered = Promise.withResolvers<RpcBtwHistoryRecord>();
+		const btw = new RpcBtwController(session, frame => {
+			if (frame.type === "btw_record" && (frame.record.followUps?.at(-1) ?? frame.record).status !== "running") {
+				answered.resolve(frame.record);
+			}
+		});
+		await btw.ask(question, topicId);
+		const record = await answered.promise;
+		await btw.close();
+		return record;
+	}
+
+	/** Prompts, edits `agentsMd` to ninja and rebuilds the base, then asks a `/btw` question through the RPC writer. */
+	async function noticedTopic(session: AgentSession, agentsMd: string): Promise<RpcBtwHistoryRecord> {
+		await session.prompt("task");
+		await Bun.write(agentsMd, "Build with ninja.\n");
+		await session.refreshSkills();
+		const record = await askSaved(session, "First question?");
+		expect(record.status).toBe("complete");
+		return record;
+	}
+
+	const btwProcess = {
+		contextFilesFromDisk: true,
+		replaceExtensions: true,
+		settings: { "compaction.keepRecentTokens": 1 },
+	} satisfies ProcessOptions;
+
+	// A `/btw` topic's first question after a context-file edit carries the file's notice before the question. Its
+	// follow-up replays the question and its answer after that notice, so it reads the question's cached prefix. After a
+	// restart (the session file and its `/btw` history reopened), the follow-up must send the bytes the same follow-up
+	// sends live: the notice before the first question, not after the replayed answer.
+	it("O2: a /btw follow-up after a restart sends the notice where the topic's first question sent it, as the live follow-up does", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-btw-notices-restart-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const agentsMd = dir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		let topic: RpcBtwHistoryRecord | undefined;
+		const live = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				topic = await noticedTopic(session, agentsMd);
+				// The same follow-up asked live, in this process, and not saved: the bytes the reopened session must send.
+				const followUp = beginBtwTurn("Second question?", session.sessionManager.getLeafId(), topic);
+				await runBtwTurn(session, {
+					question: "Second question?",
+					history: followUp.history,
+					conversationKey: followUp.conversationKey,
+					topicId: topic.id,
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+			},
+			btwProcess,
+		);
+		if (!topic) throw new Error("Expected the topic");
+		const topicId = topic.id;
+		const reopened = await runProcess(
+			dir,
+			live.sessionFile,
+			async session => {
+				const record = await askSaved(session, "Second question?", topicId);
+				expect(record.followUps?.map(turn => turn.status)).toEqual(["complete"]);
+			},
+			btwProcess,
+		);
+
+		expect(live.requests).toHaveLength(3);
+		expect(reopened.requests).toHaveLength(1);
+		const [prompted, q1, liveQ2] = live.requests;
+		const [reopenedQ2] = reopened.requests;
+		if (!prompted || !q1 || !liveQ2 || !reopenedQ2) throw new Error("Expected every request");
+		// Precondition: the first question tells the edit, and the live follow-up continues it.
+		expectContinues(prompted, q1);
+		expect(instructionSectionNotices(q1)).toHaveLength(1);
+		expect(instructionSectionNotices(q1)[0]).toContain("Build with ninja.");
+		expectContinues(q1, liveQ2);
+		// The reopened follow-up sends the live follow-up's bytes, its own question last.
+		expectContinues(liveQ2, reopenedQ2);
+		expect(reopenedQ2.messages).toHaveLength(liveQ2.messages.length);
+		expect(textOf(reopenedQ2.messages.at(-1))).toContain("Second question?");
+	}, 60_000);
+
+	// A failed follow-up moves the topic to a new provider lineage (its conversation key). The notices the topic's
+	// earlier questions sent belong to the topic, not to the lineage: the next follow-up must still send the first
+	// question's notice before it, so it continues the bytes the failed follow-up sent.
+	it("O2: a /btw follow-up after a failed follow-up sends the notice where the topic's first question sent it", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-btw-notices-failed-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const agentsMd = dir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		const conversationKeys: string[] = [];
+		const outcomes: string[] = [];
+		const ask = async (session: AgentSession, question: string, previous?: BtwHistoryRecord) => {
+			const turn = beginBtwTurn(question, session.sessionManager.getLeafId(), previous);
+			conversationKeys.push(turn.conversationKey);
+			try {
+				const result = await runBtwTurn(session, {
+					question,
+					history: turn.history,
+					conversationKey: turn.conversationKey,
+					topicId: turn.record.id,
+					onTextDelta: () => {},
+					signal: new AbortController().signal,
+				});
+				outcomes.push("complete");
+				return patchLatestBtwTurn(turn.record, { answer: result.replyText, status: "complete" });
+			} catch (error) {
+				outcomes.push("error");
+				return patchLatestBtwTurn(turn.record, { status: "error", error: String(error) });
+			}
+		};
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				await Bun.write(agentsMd, "Build with ninja.\n");
+				await session.refreshSkills();
+				const first = await ask(session, "First question?");
+				const failed = await ask(session, "Second question?", first);
+				await ask(session, "Third question?", failed);
+			},
+			{
+				...btwProcess,
+				reply: turn =>
+					turn === 3
+						? new Response(
+								JSON.stringify({
+									type: "error",
+									error: { type: "invalid_request_error", message: "this follow-up fails" },
+								}),
+								{ status: 400, headers: { "content-type": "application/json" } },
+							)
+						: answer(turn, { cacheWriteTokens: 100 }),
+			},
+		);
+
+		expect(outcomes).toEqual(["complete", "error", "complete"]);
+		expect(requests).toHaveLength(4);
+		const [prompted, q1, failedQ2, q3] = requests;
+		if (!prompted || !q1 || !failedQ2 || !q3) throw new Error("Expected every request");
+		// Precondition: the failed follow-up moved the topic to a new conversation key.
+		expect(conversationKeys[2]).not.toBe(conversationKeys[0]);
+		expectContinues(prompted, q1);
+		expect(instructionSectionNotices(q1)).toHaveLength(1);
+		expectContinues(q1, failedQ2);
+		// The follow-up after the failure sends the failed follow-up's bytes, then its own question, and no new notice.
+		expectContinues(failedQ2, q3);
+		expect(q3.messages).toHaveLength(failedQ2.messages.length + 1);
+		expect(instructionSectionNotices(q3)).toHaveLength(1);
+		expect(textOf(q3.messages.at(-1))).toContain("Third question?");
+	}, 60_000);
+
+	// A topic saved before its notices were saved beside it has none to replay: its follow-up after a restart replays
+	// the question and its answer, then tells the edit after them, as a reopened follow-up did before.
+	it("O2 (guard): a /btw follow-up after a restart on a topic with no saved notices tells the edit after the replayed turn", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-btw-notices-none-saved-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const agentsMd = dir.join("AGENTS.md");
+		await Bun.write(agentsMd, "Build with make.\n");
+		let topic: RpcBtwHistoryRecord | undefined;
+		const live = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				topic = await noticedTopic(session, agentsMd);
+				// The topic as a build that kept no notices file left it.
+				const artifactsDir = session.sessionManager.getArtifactsDir();
+				if (!artifactsDir) throw new Error("Expected the session's artifacts directory");
+				await fsPromises.rm(path.join(artifactsDir, "btw-history", `entry-${topic.id}.notices`), { force: true });
+			},
+			btwProcess,
+		);
+		if (!topic) throw new Error("Expected the topic");
+		const topicId = topic.id;
+		const reopened = await runProcess(
+			dir,
+			live.sessionFile,
+			async session => {
+				await askSaved(session, "Second question?", topicId);
+			},
+			btwProcess,
+		);
+
+		const [, q1] = live.requests;
+		const [q2] = reopened.requests;
+		if (!q1 || !q2) throw new Error("Expected both /btw requests");
+		const noticeIndex = q1.messages.findIndex(message => textOf(message).includes(INSTRUCTION_SECTION_NOTICE));
+		expect(noticeIndex).toBe(q1.messages.length - 2);
+		// The follow-up sends the first question's request without its notice, the answer, the notice, then its question.
+		expect(withoutCacheControl({ tools: q2.tools, system: q2.system })).toBe(
+			withoutCacheControl({ tools: q1.tools, system: q1.system }),
+		);
+		const q1WithoutNotice = q1.messages.filter((_, index) => index !== noticeIndex);
+		expect(withoutCacheControl(q2.messages.slice(0, q1WithoutNotice.length))).toBe(
+			withoutCacheControl(q1WithoutNotice),
+		);
+		expect(q2.messages).toHaveLength(q1WithoutNotice.length + 3);
+		expect(q2.messages[q1WithoutNotice.length]?.role).toBe("assistant");
+		expect(textOf(q2.messages[q1WithoutNotice.length + 1])).toBe(textOf(q1.messages[noticeIndex]));
+		expect(textOf(q2.messages.at(-1))).toContain("Second question?");
 	}, 60_000);
 
 	// A handoff writes its document from the same snapshot and system prompt, so it must tell the file's new text too,

@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { BtwHistoryPanel } from "@oh-my-pi/pi-tui/overlays/btw-history-panel";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type { SideConversationNotices } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { BtwPanelComponent } from "@oh-my-pi/pi-tui/overlays/btw-panel";
@@ -51,6 +52,8 @@ function createAssistantMessage(text: string): AssistantMessage {
 interface RunEphemeralTurnArgs {
 	promptText: string;
 	promptImages?: ImageContent[];
+	topicId?: string;
+	notices?: SideConversationNotices;
 	onTextDelta?: (delta: string) => void;
 	signal?: AbortSignal;
 }
@@ -58,6 +61,7 @@ interface RunEphemeralTurnArgs {
 interface RunEphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	notices?: SideConversationNotices;
 }
 
 function makeFakeSession(
@@ -866,6 +870,66 @@ describe("BtwController", () => {
 			expect(Bun.stripANSI(panel.render(120).join("\n"))).toContain("Copied");
 			await restored.dispose();
 		} finally {
+			await controller.dispose();
+			await manager.flush();
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("saves the notices a turn sent beside its topic and hands them to the topic's next turn after a restart", async () => {
+		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-btw-notices-controller-"));
+		const manager = SessionManager.create(directory, directory);
+		const sent: SideConversationNotices = {
+			promptDigest: "prompt-digest",
+			baseLength: 1,
+			baseEntryId: "main-entry",
+			notices: [
+				{
+					turn: 0,
+					message: {
+						role: "custom",
+						customType: "instruction-section-notice",
+						content: "<system-notice>Build with ninja.</system-notice>",
+						display: false,
+						timestamp: 3,
+					},
+				},
+			],
+		};
+		const calls: RunEphemeralTurnArgs[] = [];
+		const ctx = makeCtx(
+			makeFakeSession(async args => {
+				calls.push(args);
+				return { replyText: "Side answer", assistantMessage: createAssistantMessage("Side answer"), notices: sent };
+			}),
+		);
+		ctx.sessionManager = manager;
+		const controller = new BtwController(ctx);
+		const restored = new BtwController(ctx);
+		try {
+			manager.appendMessage({ role: "user", content: "Main task", timestamp: Date.now() });
+			await manager.ensureOnDisk();
+			await controller.start("Side question");
+			await drainBtwRequest();
+			await controller.flush();
+			const artifacts = manager.getArtifactsDir()!;
+			const [topic] = (await BtwHistoryStore.open(artifacts)).getRecords();
+			if (!topic) throw new Error("Expected the saved topic");
+			expect(topic.status).toBe("complete");
+			const noticesPath = path.join(artifacts, "btw-history", `entry-${topic.id}.notices`);
+			expect(await Bun.file(noticesPath).json()).toEqual(sent);
+			await controller.dispose();
+
+			// A new controller reads the topic from disk, as after a restart, and hands its next turn the saved notices.
+			expect(await restored.startFollowUp(topic.id, "Follow-up question")).toBe(true);
+			await drainBtwRequest();
+			await restored.flush();
+			expect(calls.map(call => [call.topicId, call.notices])).toEqual([
+				[topic.id, undefined],
+				[topic.id, sent],
+			]);
+		} finally {
+			await restored.dispose();
 			await controller.dispose();
 			await manager.flush();
 			await fs.rm(directory, { recursive: true, force: true });

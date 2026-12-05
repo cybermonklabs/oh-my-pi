@@ -56,6 +56,7 @@ import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-to
 import type { CostGateApi } from "./cost-gate";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
+import type { CustomMessage } from "./messages";
 
 /** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
@@ -825,6 +826,18 @@ export interface EphemeralTurnOptions {
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */
 	conversationKey?: string;
+	/**
+	 * The keyed conversation's topic (a `/btw` record id), which outlives the rotations of `conversationKey`: the
+	 * instruction-section notices its turns sent are kept by topic, so a follow-up after a failed or cancelled turn
+	 * places them as the turns before it did. Defaults to `conversationKey`.
+	 */
+	topicId?: string;
+	/**
+	 * The notices the topic's earlier turns sent ({@link EphemeralTurnResult.notices}), as saved with the topic. Read
+	 * when this session keeps none for the topic (a reopened session): each is replayed before its turn while the main
+	 * conversation's base is the one they were computed against.
+	 */
+	notices?: SideConversationNotices;
 	/** Omit tool definitions and request no tool calls. Rejects before inference on transports with mandatory native tools (Cursor). Tool calls are never executed, even when this option is omitted. */
 	tools?: false;
 	/** Optional positive safe-integer output-token cap. Transports that omit or overwrite caller output limits reject this option before inference. On budget-thinking models a cap disables optional thinking (models that require it reject the cap). */
@@ -851,4 +864,44 @@ export interface EphemeralTurnOptions {
 export interface EphemeralTurnResult {
 	replyText: string;
 	assistantMessage: AssistantMessage;
+	/**
+	 * For a keyed conversation (`conversationKey`): the notices the topic's turns sent up to this one, this turn's
+	 * included, against the base this request read. Save them with the topic and pass them back as
+	 * {@link EphemeralTurnOptions.notices}, so a follow-up in a later process sends the same bytes.
+	 */
+	notices?: SideConversationNotices;
+}
+
+/**
+ * The instruction-section notices a keyed side conversation (a `/btw` topic) sent, each with the side turn it came
+ * before, and the main conversation they were computed against. A follow-up on the same base replays each notice right
+ * before its turn, so it sends the bytes the earlier requests sent and reads their cached prefix; on another base they
+ * are dropped, and what is due is told after the replayed turns.
+ *
+ * A `/btw` topic keeps this as JSON in `entry-<id>.notices`, beside its record `entry-<id>.json`, in the session's
+ * `btw-history/` directory (`BtwHistoryStore`), so a reopened session places them too. The record's own format does
+ * not change: a build that predates the file reads every record and ignores the file.
+ */
+export interface SideConversationNotices {
+	/** Digest of the base system prompt the notices were computed against (`currentPromptDigest`). */
+	promptDigest: string;
+	/** How many messages of the main conversation the side requests carried before their own. */
+	baseLength: number;
+	/**
+	 * The id of the main conversation's newest conversation entry then, on its branch (`null` when it had none): what a
+	 * reopened session compares in place of the live last message. Entries that hold no message (the exit marker a
+	 * closing process appends) do not move it. Absent when the base ended with a reply still streaming, which no entry
+	 * holds: no later request can tell it reads the same base.
+	 */
+	baseEntryId?: string | null;
+	/** Each notice as it went out, in the order sent. */
+	notices: SideConversationNotice[];
+}
+
+/** One instruction-section notice a side conversation sent. */
+export interface SideConversationNotice {
+	/** The side turn it came right before: 0 for the topic's first question, n for its n-th follow-up. */
+	turn: number;
+	/** The notice as sent: its full text (`content`) and the section it tells (`details`). */
+	message: CustomMessage;
 }

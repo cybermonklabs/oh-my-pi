@@ -358,6 +358,7 @@ import type {
 	SessionHandoffOptions,
 	SessionOAuthAccountList,
 	SessionStats,
+	SideConversationNotices,
 	SteerOptions,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
@@ -575,6 +576,7 @@ import {
 	SessionExclusiveStopError,
 	type SessionManager,
 } from "./session-manager";
+import { movesConversation } from "./session-listing";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
@@ -1983,17 +1985,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	/**
 	 * Instruction-section notices sent on earlier questions of a keyed side conversation (such as a `/btw` topic),
-	 * keyed by the topic's `sideSessionId`. Follow-ups replay each earlier turn's notices in their original position
-	 * and append new notices at the current question's boundary instead of rewriting the prefix before earlier turns.
+	 * keyed by the session and the topic ({@link EphemeralTurnOptions.topicId}), not by the provider lineage, which a
+	 * failed or cancelled turn rotates. Follow-ups replay each earlier turn's notices in their original position and
+	 * append new notices at the current question's boundary instead of rewriting the prefix before earlier turns. The
+	 * base's last message object is this process's check that the base is the one they were computed against.
 	 */
 	#sideConversationNotices = new Map<
 		string,
-		{
-			promptDigest: string;
-			baseLength: number;
-			baseLastMessage: AgentMessage | undefined;
-			byTurn: Map<number, CustomMessage[]>;
-		}
+		{ notices: SideConversationNotices; baseLastMessage: AgentMessage | undefined }
 	>();
 	/** The session's record of the fallbacks {@link #providerSessionState} keeps. */
 	readonly #providerFallbacks: ProviderFallbackRecord;
@@ -17016,13 +17015,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sideSessionId = args.conversationKey
 			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
+		// A keyed conversation's notices are kept by its topic: the lineage key rotates after a failed or cancelled turn.
+		const noticesKey = args.conversationKey
+			? `${cacheSessionId}:side:${args.topicId === undefined ? `conversation:${args.conversationKey}` : `topic:${args.topicId}`}`
+			: undefined;
 		const snapshot = this.#buildEphemeralSnapshot(
 			args.promptText,
 			history,
 			promptImages,
 			imageDescriptionNotice,
-			args.conversationKey,
-			args.conversationKey ? sideSessionId : undefined,
+			noticesKey,
+			args.notices,
 		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal);
 		assertEphemeralTurnReady();
@@ -17179,30 +17182,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!assistantMessage) {
 			throw new Error("Ephemeral turn ended without a final message");
 		}
-		if (args.conversationKey) {
-			const existing = this.#sideConversationNotices.get(sideSessionId);
-			const matchesBase =
-				existing !== undefined &&
-				existing.promptDigest === snapshot.promptDigest &&
-				existing.baseLength === snapshot.baseLength &&
-				existing.baseLastMessage === snapshot.baseLastMessage;
-			if (snapshot.newNotices.length > 0) {
-				const byTurn = matchesBase ? existing.byTurn : new Map<number, CustomMessage[]>();
-				byTurn.set(snapshot.turnIndex, structuredCloneDeep(snapshot.newNotices));
-				this.#sideConversationNotices.delete(sideSessionId);
-				this.#sideConversationNotices.set(sideSessionId, {
-					promptDigest: snapshot.promptDigest,
-					baseLength: snapshot.baseLength,
+		if (noticesKey && snapshot.notices) {
+			// Re-inserted on each answer, so the cap evicts the topic answered longest ago.
+			this.#sideConversationNotices.delete(noticesKey);
+			if (snapshot.notices.notices.length > 0) {
+				this.#sideConversationNotices.set(noticesKey, {
+					notices: snapshot.notices,
 					baseLastMessage: snapshot.baseLastMessage,
-					byTurn,
 				});
 				while (this.#sideConversationNotices.size > 64) {
 					const oldest = this.#sideConversationNotices.keys().next().value;
 					if (oldest === undefined) break;
 					this.#sideConversationNotices.delete(oldest);
 				}
-			} else if (existing && !matchesBase) {
-				this.#sideConversationNotices.delete(sideSessionId);
 			}
 		}
 		const replyText = this.#deobfuscateFromProvider(providerReplyText);
@@ -17217,6 +17209,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			replyText:
 				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
 			assistantMessage: sanitizedMessage,
+			...(snapshot.notices ? { notices: snapshot.notices } : {}),
 		};
 	}
 
@@ -17238,25 +17231,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Build a message snapshot for an ephemeral side-channel turn. Includes the
 	 * in-flight streaming assistant reply, detached side history, and the current
-	 * prompt after the no-tools reminder. A keyed conversation can cache its
-	 * replayable side history up to the first regenerated vision description.
+	 * prompt after the no-tools reminder. A keyed conversation (`noticesKey`, its
+	 * topic) can cache its replayable side history up to the first regenerated
+	 * vision description; the notices its earlier turns sent are replayed before
+	 * those turns, from this session's map or, where it keeps none for the topic,
+	 * from `savedNotices`, and the returned `notices` add this turn's new ones.
 	 */
 	#buildEphemeralSnapshot(
 		promptText: string,
 		history?: readonly AgentMessage[],
 		images?: ImageContent[],
 		imageDescriptionNotice?: CustomMessage,
-		conversationKey?: string,
-		sideSessionId?: string,
+		noticesKey?: string,
+		savedNotices?: SideConversationNotices,
 	): {
 		messages: AgentMessage[];
-		newNotices: CustomMessage[];
-		turnIndex: number;
-		promptDigest: string;
-		baseLength: number;
+		/** For a keyed conversation, the notices its turns sent, this one's included. */
+		notices: SideConversationNotices | undefined;
 		baseLastMessage: AgentMessage | undefined;
 	} {
+		const keyed = noticesKey !== undefined;
 		const messages = [...this.messages];
+		let streamingBase = false;
 		const streaming = this.agent.state.streamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
 			const preservedBlocks: AssistantMessage["content"] = [];
@@ -17285,18 +17281,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					messages.push(normalized);
 				}
+				streamingBase = true;
 			}
 		}
 		const baseLength = messages.length;
 		const baseLastMessage = messages.at(-1);
+		// A reopened session tells the base by its newest conversation entry (entries that hold no message, such as the
+		// exit marker a closing process appends, do not move it); a reply still streaming is no entry yet.
+		const baseEntryId =
+			keyed && !streamingBase
+				? (this.sessionManager.getBranchView().findLast(movesConversation)?.id ?? null)
+				: undefined;
 		const promptDigest = this.#tools.currentPromptDigest();
-		const stored = sideSessionId ? this.#sideConversationNotices.get(sideSessionId) : undefined;
+		// This session's own notices of the topic are checked against the live last message, saved ones (a reopened
+		// session's) against that entry.
+		const live = keyed ? this.#sideConversationNotices.get(noticesKey) : undefined;
+		const candidate = live ? live.notices : keyed ? savedNotices : undefined;
 		const priorNotices =
-			stored &&
-			stored.promptDigest === promptDigest &&
-			stored.baseLength === baseLength &&
-			stored.baseLastMessage === baseLastMessage
-				? stored.byTurn
+			candidate &&
+			candidate.promptDigest === promptDigest &&
+			candidate.baseLength === baseLength &&
+			(live
+				? live.baseLastMessage === baseLastMessage
+				: baseEntryId !== undefined && candidate.baseEntryId === baseEntryId)
+				? candidate
 				: undefined;
 		const reminder: AgentMessage = {
 			role: "developer",
@@ -17320,19 +17328,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.role === "user" ||
 					(message.role === "custom" && message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE);
 				if (startsTurn && pendingTurnNotice) {
-					const saved = priorNotices?.get(turnIndex);
-					if (saved?.length) {
-						for (const notice of structuredCloneDeep(saved)) {
-							if (!conversationKey || volatileSuffix) markPerCallContextMessage(notice);
-							messages.push(notice);
-						}
+					for (const saved of priorNotices?.notices ?? []) {
+						if (saved.turn !== turnIndex) continue;
+						const notice = structuredCloneDeep(saved.message);
+						if (!keyed || volatileSuffix) markPerCallContextMessage(notice);
+						messages.push(notice);
 					}
 					pendingTurnNotice = false;
 				}
 				if (message.role === "custom" && message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE) {
 					volatileSuffix = true;
 				}
-				if (!conversationKey || volatileSuffix) markPerCallContextMessage(message);
+				if (!keyed || volatileSuffix) markPerCallContextMessage(message);
 				messages.push(message);
 				if (message.role === "user") {
 					turnIndex++;
@@ -17342,7 +17349,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const newNotices = this.#tools.missingInstructionSectionNotices(messages);
 		for (const notice of newNotices) {
-			if (!conversationKey || volatileSuffix) markPerCallContextMessage(notice);
+			if (!keyed || volatileSuffix) markPerCallContextMessage(notice);
 			messages.push(notice);
 		}
 		if (imageDescriptionNotice) {
@@ -17356,9 +17363,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
-		if (!conversationKey || volatileSuffix) markPerCallContextMessage(sidePrompt);
+		if (!keyed || volatileSuffix) markPerCallContextMessage(sidePrompt);
 		messages.push(sidePrompt);
-		return { messages, newNotices, turnIndex, promptDigest, baseLength, baseLastMessage };
+		const notices: SideConversationNotices | undefined = keyed
+			? {
+					promptDigest,
+					baseLength,
+					...(baseEntryId === undefined ? {} : { baseEntryId }),
+					notices:
+						newNotices.length === 0
+							? (priorNotices?.notices ?? [])
+							: [
+									...(priorNotices?.notices.filter(notice => notice.turn !== turnIndex) ?? []),
+									...structuredCloneDeep(newNotices).map(message => ({ turn: turnIndex, message })),
+								],
+				}
+			: undefined;
+		return { messages, notices, baseLastMessage };
 	}
 
 	/**
