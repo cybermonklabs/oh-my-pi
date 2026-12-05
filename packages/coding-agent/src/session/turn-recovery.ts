@@ -31,7 +31,7 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { productIdentityKeys } from "@oh-my-pi/pi-catalog/identity";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import { isRecord, isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { isApiKeyCommandFailureMessage } from "../config/api-key-resolver";
 import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
@@ -382,6 +382,17 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	return start;
 }
 
+/**
+ * The failed turn at the end of the stored display transcript `transcript`, unless an automatic retry replaced it
+ * (`retryRecovery`); undefined when the transcript ends in no failed or aborted turn.
+ */
+function retryableTranscriptTurn(transcript: readonly AgentMessage[]): AssistantMessage | undefined {
+	const turnEnd = retryableAssistantTurnEnd(transcript);
+	if (turnEnd === undefined) return undefined;
+	const turn = transcript[turnEnd - 1] as AssistantMessage;
+	return turn.retryRecovery ? undefined : turn;
+}
+
 /** The busy failure of a prompt that waited at least 30 s for another run to release the agent. */
 export class PromptIdleWaitTimeoutError extends Error {
 	constructor() {
@@ -390,17 +401,36 @@ export class PromptIdleWaitTimeoutError extends Error {
 	}
 }
 
+/** What {@link TurnRecovery.retry} does ({@link retryDecision}). */
+interface RetryDecision {
+	/**
+	 * The failed turn's end in the active context; undefined when `retry()` keeps it (before its continue reminder)
+	 * or the active context does not hold it (it is carried, or only stored).
+	 */
+	turnEnd: number | undefined;
+	/**
+	 * The first failed result `retry()` strips to run the batch again ({@link toolReplayStart}); undefined when it
+	 * asks the model again instead.
+	 */
+	replayStart: number | undefined;
+	/** The failed turn `retry()` replaces, when the active context holds or carries it. */
+	selected?: AssistantMessage;
+	/** The failed turn `retry()` replaces, when only the stored transcript holds it. */
+	stored?: AssistantMessage;
+}
+
 /**
  * What {@link TurnRecovery.retry} does on `messages` (the active context): undefined when it finds no failed
- * or aborted turn to retry, neither at the end of `messages` nor in its carried left-out turns (a restored
+ * or aborted turn to retry, neither at the end of `messages`, nor in its carried left-out turns (a restored
  * session carries un-retried failed assistant turns on their preceding messages via `kLeftOutTurns`, with
- * `retry-replaced-turn` entries and `retryRecovery` already applied). Otherwise `turnEnd` is that turn's end
- * in `messages` (undefined when carried), and `replayStart` is the first failed result `retry()` strips to run
- * the batch again ({@link toolReplayStart}), or undefined when it asks the model again instead.
+ * `retry-replaced-turn` entries and `retryRecovery` already applied), nor in `storedTurn`: the failed turn at the
+ * end of the stored transcript, read only when the live context already dropped it (a payload-413 dead end, an
+ * automatic retry whose wait was cancelled) and no assistant turn ends `messages`.
  */
 function retryDecision(
 	messages: readonly AgentMessage[],
-): { turnEnd: number | undefined; replayStart: number | undefined; selected?: AssistantMessage } | undefined {
+	storedTurn: () => AssistantMessage | undefined,
+): RetryDecision | undefined {
 	// A live context that ends on a continue reminder (its continuation was cancelled or failed locally) still holds
 	// the kept turn before it: the retry continues from both, as it did when the reminder was a developer message,
 	// instead of dropping the turn the reminder asks to pick up from.
@@ -414,7 +444,16 @@ function retryDecision(
 	}
 	const expanded = expandCarriedTurnsForResume(messages);
 	const expandedTurnEnd = expanded ? retryableAssistantTurnEnd(expanded) : undefined;
-	if (expandedTurnEnd === undefined) return undefined;
+	if (expandedTurnEnd === undefined) {
+		// The live context already dropped the failed turn: the stored transcript decides, without the turns a
+		// Retry or an automatic retry already replaced.
+		if (messages[conversationEnd(messages) - 1]?.role === "assistant") return undefined;
+		const stored = storedTurn();
+		if (!stored) return undefined;
+		// A stored turn with tool calls is asked again; an intact failed batch before it is run again.
+		const asksAgain = stored.content.some(block => block.type === "toolCall");
+		return { turnEnd: undefined, replayStart: asksAgain ? undefined : toolReplayStart(messages), stored };
+	}
 	// The failed turns a rebuild carried count as part of the conversation here too: a tool replay is only
 	// right when the intact failed batch is the tail of that order, as it is for a live Retry.
 	const expandedReplayStart = toolReplayStart(expanded!);
@@ -430,14 +469,15 @@ function retryDecision(
 /**
  * The reply whose batch {@link TurnRecovery.retry} runs again from `messages` (the active context),
  * or undefined when it runs none (it asks the model again, or finds nothing to retry): the anchor of
- * `retry()`'s own decision ({@link retryDecision}). `omp --restore` reads a batch's first run only when
+ * `retry()`'s own decision ({@link retryDecision}), with the failed turn at the end of `transcript` (the
+ * stored display transcript) as the stored turn. `omp --restore` reads a batch's first run only when
  * this names the batch's reply on the context restore builds (`task/restore.ts`, `restoreRunsBatchAgain`).
  */
 export function toolReplayAnchor(
 	messages: readonly AgentMessage[],
-	_transcript?: () => readonly AgentMessage[],
+	transcript: () => readonly AgentMessage[],
 ): AssistantMessage | undefined {
-	const start = retryDecision(messages)?.replayStart;
+	const start = retryDecision(messages, () => retryableTranscriptTurn(transcript()))?.replayStart;
 	const anchor = start === undefined ? undefined : messages[start - 1];
 	return anchor?.role === "assistant" ? anchor : undefined;
 }
@@ -4940,8 +4980,11 @@ export class TurnRecovery {
 		// A restored session carries un-retried failed assistant turns (and paired synthetic tool results) on their
 		// preceding messages via `kLeftOutTurns` (with `retry-replaced-turn` entries and `retryRecovery` already applied).
 		// Read the same expanded conversation order as `prepareResume` so Retry never re-selects an already-replaced
-		// reply or writes a duplicate marker. `toolReplayAnchor` (what `omp --restore` predicts) takes the same decision.
-		const decision = retryDecision(messages);
+		// reply or writes a duplicate marker. When the live context already dropped the failed turn (a payload-413 dead
+		// end, an automatic retry whose wait was cancelled), the stored transcript decides, without the turns a Retry
+		// or an automatic retry already replaced. `toolReplayAnchor` (what `omp --restore` predicts) takes the same
+		// decision.
+		const decision = retryDecision(messages, () => this.#retryableStoredAssistantTurn());
 		if (decision === undefined) return false;
 		if (decision.replayStart !== undefined) {
 			// The intact failed batch is the tail (in a restored session too, whose boundary is already gone from
@@ -4962,6 +5005,9 @@ export class TurnRecovery {
 			await this.#recordRetryReplacedTurn(decision.selected);
 			const stripped = this.#removeSelectedLeftOutTurn(messages, decision.selected);
 			if (stripped) this.#host.agent.replaceMessages(stripped);
+		} else if (decision.stored) {
+			// The live context holds nothing of the stored turn: only the mark goes.
+			await this.#recordRetryReplacedTurn(decision.stored);
 		}
 		// Reset retry budget for a fresh attempt
 		this.#retryAttempt = 0;
@@ -5064,6 +5110,31 @@ export class TurnRecovery {
 		if (entry) {
 			this.#host.sessionManager.appendCustomEntry(RETRY_REPLACED_TURN_ENTRY_TYPE, { entryId: entry.id });
 		}
+	}
+
+	/** Whether `branch` marks the entry `entryId` replaced. */
+	#hasRetryReplacedEntry(branch: readonly SessionEntry[], entryId: string): boolean {
+		return branch.some(
+			candidate =>
+				candidate.type === "custom" &&
+				candidate.customType === RETRY_REPLACED_TURN_ENTRY_TYPE &&
+				isRecord(candidate.data) &&
+				candidate.data.entryId === entryId,
+		);
+	}
+
+	/**
+	 * The newest stored failed assistant turn at the tail of the persisted display transcript that no Retry or
+	 * automatic retry has replaced yet. Only the transcript's end decides, so no entry before the newest compaction is
+	 * read.
+	 */
+	#retryableStoredAssistantTurn(): AssistantMessage | undefined {
+		const selected = retryableTranscriptTurn(this.#host.sessionManager.buildTranscriptSinceCompaction());
+		if (!selected) return undefined;
+		const branch = this.#host.sessionManager.getBranchView();
+		const entry = this.#assistantBranchEntry(branch, selected);
+		if (!entry || this.#hasRetryReplacedEntry(branch, entry.id)) return undefined;
+		return selected;
 	}
 
 	/**

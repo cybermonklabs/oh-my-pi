@@ -8159,6 +8159,98 @@ it("N8: drops the interrupted turn on reopen after a discard-mode rule interrupt
 	);
 }, 60_000);
 
+/** An empty 429 with no wait hint, so an automatic retry waits its whole backoff before it asks again. */
+function emptyRateLimitWithoutWaitHint(): Response {
+	return Response.json(
+		{ type: "error", error: { type: "rate_limit_error", message: "Rate limited before sending output" } },
+		{ status: 429, headers: { "x-should-retry": "false" } },
+	);
+}
+
+/** An HTTP 413 no compaction can answer. */
+function payloadTooLarge(): Response {
+	return Response.json(
+		{ type: "error", error: { type: "request_too_large", message: "Request exceeds the maximum size" } },
+		{ status: 413, headers: { "x-should-retry": "false" } },
+	);
+}
+
+/**
+ * Runs a high-effort turn followed by a low-effort turn whose failure drops it from live context (either an empty 429
+ * whose retry wait is cancelled or an HTTP 413 dead end), then runs manual Retry (live or after a reopen) at high
+ * effort and returns the retried request.
+ */
+async function retryAfterDroppedTurn(
+	kind: "cancelled-429" | "http-413",
+	reopenBeforeRetry: boolean,
+): Promise<{ request: MessagesRequest; normalized: unknown }> {
+	let captured: MessagesRequest | undefined;
+	let cwd = "";
+	const runRetry = async (session: AgentSession, requests: MessagesRequest[]) => {
+		session.setThinkingLevel(ThinkingLevel.High);
+		const retried = await session.retry();
+		await session.waitForIdle();
+		expect(retried).toBe(true);
+		expect(requests).toHaveLength(3);
+		captured = requests[2];
+	};
+	const settings =
+		kind === "cancelled-429" ? { "retry.enabled": true, "retry.maxRetries": 2, "retry.baseDelayMs": 5_000 } : {};
+	const failure = kind === "cancelled-429" ? emptyRateLimitWithoutWaitHint : payloadTooLarge;
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, ...settings },
+		"Probe result.",
+		turn => (turn === 2 ? failure() : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			cwd = session.sessionManager.getCwd();
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Answer at high effort");
+			session.setThinkingLevel(ThinkingLevel.Low);
+			const unsubscribe = session.subscribe(event => {
+				// The user cancels the retry while it waits. `auto_retry_start` comes just before the wait starts, in the
+				// same task: a zero-delay timer runs once the wait is armed, with no real delay.
+				if (kind === "cancelled-429" && event.type === "auto_retry_start") {
+					setTimeout(() => session.abortRetry(), 0);
+				}
+			});
+			await session.prompt("Prompt that fails at low effort");
+			unsubscribe();
+			expect(requests).toHaveLength(2);
+			if (!reopenBeforeRetry) await runRetry(session, requests);
+		},
+		reopenBeforeRetry ? { resume: runRetry } : undefined,
+	);
+	if (!captured) throw new Error("Expected the manual Retry request");
+	return {
+		request: captured,
+		normalized: JSON.parse(withoutCacheControl({ ...captured, metadata: undefined }).replaceAll(cwd, "<cwd>")),
+	};
+}
+
+// Manual Retry after a live-dropped failed turn (an empty 429 whose retry wait was cancelled, or an HTTP 413 dead end)
+// must still select and retry the stored failed turn, both live and after a reopen, sending the same request.
+it.each([
+	["an empty 429 whose retry wait was cancelled", "live", "cancelled-429", false],
+	["an empty 429 whose retry wait was cancelled", "after reopen", "cancelled-429", true],
+	["an HTTP 413 dead end", "live", "http-413", false],
+	["an HTTP 413 dead end", "after reopen", "http-413", true],
+] as const)(
+	"N8: manual Retry after %s sends one new request (%s)",
+	async (_label, _when, kind, reopenBeforeRetry) => {
+		const target = await retryAfterDroppedTurn(kind, reopenBeforeRetry);
+		expect(target.request.messages.map(message => message.role)).toEqual(["user", "assistant", "user"]);
+		expect(textOf(target.request.messages[0])).toContain("Answer at high effort");
+		expect(textOf(target.request.messages[1])).toContain("seen 1");
+		expect(textOf(target.request.messages[2])).toContain("Prompt that fails at low effort");
+		expect(JSON.stringify(target.request.messages)).not.toContain('"effort":"low"');
+		if (reopenBeforeRetry) {
+			const live = await retryAfterDroppedTurn(kind, false);
+			expect(target.normalized).toEqual(live.normalized);
+		}
+	},
+	60_000,
+);
+
 // T28 (guard): a failed turn at the open tail goes through a native compaction, a handoff and /btw the way it does
 // live. A side request converts the history the session holds, so a reopened session sends the same messages.
 it.each(["native compaction", "handoff", "/btw"] as const)(
