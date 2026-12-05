@@ -721,6 +721,7 @@ mod proc_snapshot {
 		/// `ESRCH` once it has been reaped.
 		#[test]
 		fn pidfd_send_signal_result_reports_esrch_after_reap() {
+			let _no_pidfd_here = sys::fail_pidfd_opens(libc::ENOSYS);
 			let mut child = Command::new("sleep").arg("30").spawn().expect("spawn sleep");
 			let Some(sys::Pidfd::Open(pidfd)) = sys::open_pidfd(child.id() as i32) else {
 				let _ = child.kill();

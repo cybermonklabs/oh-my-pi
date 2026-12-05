@@ -466,6 +466,7 @@ mod platform {
 		/// which a test cannot force; the walk sees the two alike.
 		#[test]
 		fn a_parent_gone_after_the_listing_gives_no_children() {
+			let _no_pidfd_here = crate::sys::proc::fail_pidfd_opens(libc::ENOSYS);
 			// 0 keeps `pidfd_open` working: the walk is the same with a pidfd.
 			for errno in [libc::ENOSYS, libc::EPERM, 0] {
 				let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
@@ -513,6 +514,7 @@ mod platform {
 		/// children, before the members are pinned.
 		#[tokio::test]
 		async fn terminate_tree_kills_group_members_if_the_root_exits_during_the_capture() {
+			let _no_pidfd_here = crate::sys::proc::fail_pidfd_opens(libc::ENOSYS);
 			use std::{
 				os::unix::process::CommandExt as _,
 				time::{Duration, Instant},
@@ -593,6 +595,7 @@ mod platform {
 		/// after `getpgid` stands in for pid reuse, which a test cannot force.
 		#[test]
 		fn group_id_is_none_when_the_process_is_reaped_after_getpgid() {
+			let _no_pidfd_here = crate::sys::proc::fail_pidfd_opens(libc::ENOSYS);
 			// 0 keeps `pidfd_open` working: `getpgid` takes a numeric pid too.
 			for errno in [libc::ENOSYS, 0] {
 				let _no_pidfd = crate::sys::proc::fail_pidfd_opens(errno);
@@ -627,6 +630,7 @@ mod platform {
 		/// cannot force.
 		#[test]
 		fn parent_pid_is_none_when_the_process_is_reaped_after_the_read() {
+			let _no_pidfd_here = crate::sys::proc::fail_pidfd_opens(libc::ENOSYS);
 			let me = i32::try_from(std::process::id()).unwrap();
 			// 0 keeps `pidfd_open` working: the read takes a numeric pid too.
 			for errno in [libc::ENOSYS, 0] {
@@ -666,6 +670,7 @@ mod platform {
 		/// and `ESRCH` as gone.
 		#[test]
 		fn pidfd_probe_eperm_still_holds_identity_and_group() {
+			let _no_pidfd_here = crate::sys::proc::fail_pidfd_opens(libc::ENOSYS);
 			let mut child = Command::new("sleep")
 				.arg("30")
 				.spawn()
@@ -2176,6 +2181,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn the_hard_wave_signals_the_group_only_while_a_pinned_process_is_in_it() {
+		let _no_pidfd_here = crate::sys::proc::fail_pidfd_opens(libc::ENOSYS);
 		use std::{
 			io::{BufRead as _, BufReader},
 			os::unix::process::CommandExt as _,
@@ -2268,6 +2274,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn the_hard_wave_kills_a_group_newcomer_while_an_unreaped_root_holds_the_group() {
+		let _no_pidfd_here = crate::sys::proc::fail_pidfd_opens(libc::ENOSYS);
 		use std::{
 			io::{BufRead as _, BufReader},
 			os::unix::process::CommandExt as _,
@@ -2357,6 +2364,7 @@ mod tests {
 	#[cfg(target_os = "linux")]
 	#[tokio::test]
 	async fn terminate_tree_kills_reparented_group_members() {
+		let _no_pidfd_here = crate::sys::proc::fail_pidfd_opens(libc::ENOSYS);
 		use std::{
 			io::{BufRead as _, BufReader},
 			os::unix::process::CommandExt as _,

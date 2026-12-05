@@ -131,14 +131,18 @@ thread_local! {
 /// no pidfd.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fail_pidfd_opens(errno: i32) -> impl Drop {
-	struct Restore;
+	struct Restore(i32);
 	impl Drop for Restore {
 		fn drop(&mut self) {
-			PIDFD_OPEN_ERRNO.set(0);
+			PIDFD_OPEN_ERRNO.set(self.0);
 		}
 	}
-	PIDFD_OPEN_ERRNO.set(errno);
-	Restore
+	let held = PIDFD_OPEN_ERRNO.get();
+	// Throwaway: a held errno stands for a system with no pidfd; a row's 0 cannot undo it.
+	if errno != 0 || held == 0 {
+		PIDFD_OPEN_ERRNO.set(errno);
+	}
+	Restore(held)
 }
 
 /// The errno [`fail_pidfd_opens`] makes this thread's `pidfd_open` calls
