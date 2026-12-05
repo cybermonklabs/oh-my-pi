@@ -6,6 +6,7 @@
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed resuming by a full session id (`--resume <id>`, `/resume <id>`, or `--session-id` naming a saved session) reading every session in the directories searched; the launch directory, then every project directory, is now searched first in the files named for the id and then in files whose names hold no id
 
 ## [19.4.4] - 2026-12-04
 
