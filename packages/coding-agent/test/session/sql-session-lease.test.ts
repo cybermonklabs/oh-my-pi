@@ -1533,16 +1533,20 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 	const columns = ["path", "content", "mtime_ms", "title", "title_source", "title_updated_at", "byte_len"].map(
 		column_name => ({ column_name }),
 	);
+	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
-		if (sql.includes(" AS column_name FROM ")) return columns;
+		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
 		// Every table is there, so PostgreSQL's start-up makes none.
 		if (sql.startsWith("SELECT pg_catalog.to_regclass("))
-			return [{ session: true, parts: true, lease: true, blobs: true, refs: true }];
+			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true }];
 		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
-		// MySQL: the blob and reference tables' keys, as docs/session.md gives them.
+		// MySQL: the blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
 		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-			return String(values?.[0]).endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
+			const table = String(values?.[0]);
+			if (table.endsWith("_ids")) return [{ name: "path" }];
+			return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
 		}
+		if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
 		// The lease table's holder index exists, under the name the store gives it.
 		if (sql.startsWith("SELECT i.indexrelid::text AS oid FROM pg_catalog.pg_index i")) return [{ oid: "1" }];
 		if (sql.startsWith("SELECT c.oid::text AS oid, c.relkind::text AS kind")) {
@@ -1596,8 +1600,12 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT pg_catalog\.to_jsonb\(c\)::pg_catalog\.text AS collation, pg_catalog\.to_jsonb\(d\)::pg_catalog\.text AS database FROM pg_catalog\.pg_attribute a JOIN pg_catalog\.pg_collation c ON c\.oid = a\.attcollation JOIN pg_catalog\.pg_database d ON d\.datname = pg_catalog\.current_database\(\) WHERE a\.attrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND a\.attname = 'path' AND NOT a\.attisdropped$/,
 	/^SELECT a\.attname::text AS name FROM pg_catalog\.pg_index i /,
 	/^SELECT pg_catalog\.has_table_privilege\(/,
+	// PostgreSQL: what this login may make of the id table, read before it would make any.
+	/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /,
 	// MySQL: the blob and reference tables' keys, and statements that change no row and need one privilege each.
 	/^SELECT COLUMN_NAME AS name FROM information_schema\.KEY_COLUMN_USAGE /,
+	// MySQL: the id table's indexes led by session_id.
+	/^SELECT INDEX_NAME AS name FROM information_schema\.STATISTICS /,
 	/^INSERT INTO \S+ \([a-z0-9_, ]+\) SELECT [a-z0-9_, ]+ FROM \S+ WHERE 1 = 0$/,
 	/^DELETE FROM \S+ WHERE 1 = 0$/,
 	/^UPDATE \S+ SET (path = path|sha256 = sha256) WHERE 1 = 0$/,
@@ -1617,9 +1625,10 @@ describe("SqlSessionStorage start-up on tables another login made", () => {
 			expect(
 				sent.filter(sql => !NON_OWNER_OPENINGS.has(sql) && !NON_OWNER_STARTUP.some(allowed => allowed.test(sql))),
 			).toEqual([]);
-			// PostgreSQL looks first and makes nothing that is there; MySQL runs its five no-op creates, as before.
+			// PostgreSQL looks first and makes nothing that is there; MySQL runs its no-op creates: the five tables, as
+			// before, and the id table.
 			expect(sent.filter(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS "))).toHaveLength(
-				adapter === "postgres" ? 0 : 5,
+				adapter === "postgres" ? 0 : 6,
 			);
 		});
 	}

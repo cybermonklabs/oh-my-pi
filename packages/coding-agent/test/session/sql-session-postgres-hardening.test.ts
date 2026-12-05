@@ -44,6 +44,7 @@ const PARTS_TABLE = "omp_session_files_parts";
 const LEASE_TABLE = "omp_session_leases";
 const BLOBS_TABLE = "omp_session_files_blobs";
 const REFS_TABLE = "omp_session_files_refs";
+const IDS_TABLE = "omp_session_files_ids";
 
 /** The columns of the store's tables and their declared types. */
 const DECLARED: Record<string, Record<string, string>> = {
@@ -471,7 +472,7 @@ async function noCreateLogin(without: readonly string[] = []): Promise<NoCreateL
 	try {
 		await (await SqlSessionStorage.create({ client: owner, claims: true })).drain();
 		for (const table of without) await owner.unsafe(`DROP TABLE ${table}`);
-		const kept = [SESSION_TABLE, PARTS_TABLE, BLOBS_TABLE, REFS_TABLE, LEASE_TABLE].filter(
+		const kept = [SESSION_TABLE, PARTS_TABLE, BLOBS_TABLE, REFS_TABLE, IDS_TABLE, LEASE_TABLE].filter(
 			table => !without.includes(table),
 		);
 		for (const statement of [
@@ -713,8 +714,8 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 		await db.open({ wrap: client => recording(client as unknown as SqlSessionStorageClient, again) });
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
-			// The session, parts, blob, reference and lease tables, and the reference and lease tables' indexes.
-			first: { locks: 1, creates: 7 },
+			// The session, parts, blob, reference, id and lease tables, and the reference, id and lease tables' indexes.
+			first: { locks: 1, creates: 9 },
 			again: { locks: 0, creates: 0 },
 		});
 	});
@@ -1012,7 +1013,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 				for (const statement of createLogin(storeRole)) await db.sql(statement);
 				await db.sql(`GRANT USAGE, CREATE ON SCHEMA public TO ${storeRole}`);
 				await db.sql(
-					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.leaseTable} TO ${storeRole}`,
+					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${db.table}_parts, ${db.table}_blobs, ${db.table}_refs, ${db.table}_ids, ${db.leaseTable} TO ${storeRole}`,
 				);
 				const client = new SQL(urlAs(db, storeRole));
 				let outcome: string;

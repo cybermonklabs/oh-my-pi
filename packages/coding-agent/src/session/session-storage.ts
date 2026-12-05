@@ -19,6 +19,8 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
+import type { SessionStorageIndexEntry } from "./indexed-session-storage";
+import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
 	overlayTitleSlotContent,
 	parseTitleSlotFromContent,
@@ -527,6 +529,28 @@ export interface SessionStorage {
 	 * key-indexed store never puts them on the local filesystem.
 	 */
 	listAllSync?(): string[];
+	/**
+	 * The stored files whose session header names `id`, compared in lower case,
+	 * each with its size and time, as the store's id table holds them: SQL and
+	 * Redis storage keep one row per stored file whose header names an id,
+	 * written by every write that sets the file's bytes from offset 0 and moved
+	 * and deleted with the file ({@link storedSessionId}). A row is a hint: one
+	 * an older build left can name a file that holds another session now, so a
+	 * caller reads each file's header before it counts. The rows are the
+	 * backend's: a write this storage queued and that has not landed is not
+	 * among them. `undefined` when the storage keeps no id table: a SQL store
+	 * that found none and may not make one, and file and memory storage, which
+	 * omit the method.
+	 */
+	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * {@link findPathsById} for the files whose header id starts with `prefix`,
+	 * read by a range of the id table's `session_id` index. That range holds
+	 * only for lower-case canonical ids, so `prefix` must be a lower-case prefix
+	 * of one ({@link isCanonicalSessionIdPrefix}); any other key answers
+	 * `undefined`, as a storage without the table does.
+	 */
+	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
 
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
@@ -1020,6 +1044,87 @@ export function sessionHeaderIdInPrefix(prefix: string): string | undefined {
 		}
 	} catch {}
 	return undefined;
+}
+
+/**
+ * Most characters an id row holds: MySQL's `session_id` column is
+ * `VARCHAR(255)`. A header that names a longer id gets no row in any store,
+ * so the id table never fails a write.
+ */
+export const MAX_STORED_SESSION_ID_CHARS = 255;
+
+/**
+ * Whether the first {@link SESSION_HEADER_PREFIX_BYTES} characters of
+ * `head` hold the whole session header line, past a title slot: the line
+ * {@link sessionHeaderIdInPrefix} reads, ended by its newline, whatever it
+ * names. A write that leaves a file's head without it leaves the file with no
+ * id row; the append that completes it gives the file its row.
+ */
+export function sessionHeaderComplete(head: string): boolean {
+	let prefix = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
+	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
+	return prefix.includes("\n");
+}
+
+/**
+ * `id` as an id table holds it and an id read looks it up: its ASCII letters
+ * in lower case, every other character as it is, so Redis's scripts, whose
+ * `string.lower` folds ASCII alone, fold an id as SQL storage does.
+ */
+export function sessionIdKey(id: string): string {
+	return id.replace(/[A-Z]+/g, letters => letters.toLowerCase());
+}
+
+/**
+ * The id a store's id table (SQL storage's `<table>_ids`, Redis storage's
+ * `<prefix>ids`) holds for a file whose bytes start with `head`: the id its
+ * session header names ({@link sessionHeaderIdInPrefix}, which steps over a
+ * title slot), as {@link sessionIdKey} folds it. `undefined` when the header
+ * names none, an empty one, or one longer than
+ * {@link MAX_STORED_SESSION_ID_CHARS}: such a file has no row. Reads at most
+ * the first {@link SESSION_HEADER_PREFIX_BYTES} characters of `head`, as the
+ * readers of a session's header do: a longer header line gives no row.
+ */
+export function storedSessionId(head: string): string | undefined {
+	const id = sessionHeaderIdInPrefix(
+		head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head,
+	);
+	if (!id || id.length > MAX_STORED_SESSION_ID_CHARS) return undefined;
+	return sessionIdKey(id);
+}
+
+/** A canonical session id whose every digit is 0: the tail that completes a prefix for {@link isCanonicalSessionIdPrefix}. */
+const CANONICAL_ID_TEMPLATE = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * Whether `prefix` is a prefix, of one character or more, of a canonical
+ * session id ({@link CANONICAL_SESSION_ID_RE}): lower-case hex digits, with a
+ * hyphen where a canonical id has one and nowhere else.
+ */
+export function isCanonicalSessionIdPrefix(prefix: string): boolean {
+	return (
+		prefix.length > 0 &&
+		prefix.length <= CANONICAL_ID_TEMPLATE.length &&
+		CANONICAL_SESSION_ID_RE.test(prefix + CANONICAL_ID_TEMPLATE.slice(prefix.length))
+	);
+}
+
+/**
+ * The upper bound, not included, of a key range that holds every id starting
+ * with `prefix`, a {@link isCanonicalSessionIdPrefix}: `prefix` without its
+ * trailing `f`s and hyphens, its last hex digit raised by one (`9` to `a`).
+ * The bound is lower-case hex with hyphens only where a canonical id has them,
+ * so code-point order and a locale such as `en_US.UTF-8`, which ignores a
+ * hyphen at its first level, order canonical ids against it alike.
+ * `undefined` when `prefix` holds only `f`s and hyphens: its range has no
+ * upper bound.
+ */
+export function canonicalSessionIdPrefixEnd(prefix: string): string | undefined {
+	let end = prefix.length;
+	while (end > 0 && (prefix[end - 1] === "f" || prefix[end - 1] === "-")) end--;
+	if (end === 0) return undefined;
+	const last = prefix.charCodeAt(end - 1);
+	return prefix.slice(0, end - 1) + (last === 0x39 ? "a" : String.fromCharCode(last + 1));
 }
 
 /**

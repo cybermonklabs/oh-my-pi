@@ -191,6 +191,18 @@ export interface SessionStorageBackend {
 	 * makes it reject with `EEXIST` naming `dst` and change neither path.
 	 */
 	move(src: string, dst: string, mtimeMs: number, noReplace?: boolean): Promise<void>;
+	/**
+	 * The stored files whose id row names `id` (in lower case), each with its
+	 * size and time: see {@link SessionStorage.findPathsById}. `undefined` when
+	 * the backend keeps no id table. Optional: a backend without it keeps none.
+	 */
+	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
+	 * The stored files whose id row's id starts with `prefix`: see
+	 * {@link SessionStorage.findPathsByIdPrefix}, whose rule for `prefix` the
+	 * backend applies. Optional, as {@link findPathsById} is.
+	 */
+	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
 }
 
 /**
@@ -815,6 +827,18 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	listAllSync(): string[] {
 		return [...this.#index.keys()];
+	}
+
+	/** {@link SessionStorage.findPathsById}, as the backend's id table answers it. */
+	async findPathsById(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return this.#backend.findPathsById?.(id);
+	}
+
+	/** {@link SessionStorage.findPathsByIdPrefix}, as the backend's id table answers it. */
+	async findPathsByIdPrefix(prefix: string): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return this.#backend.findPathsByIdPrefix?.(prefix);
 	}
 
 	exists(path: string): Promise<boolean> {

@@ -937,12 +937,17 @@ function capturingClient(
 			if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
 				return [{ setting: server.setting, reset_val: server.resetVal }];
 			}
-			// MySQL's start-up checks the blob and reference tables' keys: as docs/session.md gives them.
+			// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
+			// as docs/session.md gives them.
 			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-				return String(values?.[0]).endsWith("_refs")
-					? [{ name: "path" }, { name: "sha256" }]
-					: [{ name: "sha256" }];
+				const table = String(values?.[0]);
+				if (table.endsWith("_ids")) return [{ name: "path" }];
+				return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
 			}
+			if (sql.includes("information_schema.columns") && String(values?.[0]).endsWith("_ids")) {
+				return [{ column_name: "path" }, { column_name: "session_id" }];
+			}
+			if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
 			// A PostgreSQL title update answers the row it updated: the path it was bound.
 			if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
 				return [{ path: values?.at(-1) }];
