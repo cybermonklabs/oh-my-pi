@@ -5618,7 +5618,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const prewalkBarred = perCallModelGrants !== undefined || namedModelsOnly;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !prewalkBarred && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
