@@ -4,8 +4,9 @@
  * - target with a missing or malformed header;
  * - refused switch to another project's session (both without `onCwdChange` and when `onCwdChange` returns `false`);
  * - target whose saved model cannot be restored.
- * A switch that commits to another session still releases the outgoing session's lease, and so does a dispose while a
- * switch waits, whether that switch then rolls back or commits a reload of the same session.
+ * A switch that commits to another session still releases the outgoing session's lease, also when a switch nested in
+ * it committed first. A dispose while a switch waits releases the lease too, whether that switch then rolls back or
+ * commits a reload of the same session, and so does the rollback of a draft lease the switch took after the dispose.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fsp from "node:fs/promises";
@@ -16,7 +17,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { findActiveSessionDraft, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_STORAGE_MODULE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
@@ -389,6 +390,78 @@ describe("switchSession failure keeps the current session's lease", () => {
 			ownedAfterDispose: false,
 			ownedAfterCommit: false,
 			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("releases the previous session's lease when a switch nested in the committing switch commits first", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-nested-");
+		temps.push(temp);
+		const cwd = temp.path();
+		const sessionDir = path.join(cwd, "sessions");
+		const first = await storeTargetSession(cwd, sessionDir);
+		const second = await storeTargetSession(cwd, sessionDir);
+		const session = await createOwnedSession(cwd, sessionDir);
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// The session-switch reconciler runs inside the switch, before it commits; on its first call it starts and
+		// awaits a second switch, which runs nested in the first.
+		let nested: Promise<boolean> | undefined;
+		session.setSessionSwitchReconciler(async () => {
+			if (nested) return;
+			nested = session.switchSession(second.file);
+			await nested;
+		});
+		const switched = await session.switchSession(first.file);
+
+		expect({
+			switched,
+			nestedSwitched: await nested,
+			ownedBefore,
+			previousOwnedAfter: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			switched: true,
+			nestedSwitched: true,
+			ownedBefore: true,
+			previousOwnedAfter: false,
+			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("releases the draft lease a switch to an empty session file takes after the session was disposed", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-dispose-draft-");
+		temps.push(temp);
+		const cwd = temp.path();
+		const sessionDir = path.join(cwd, "sessions");
+		const session = await createOwnedSession(cwd, sessionDir);
+		const currentId = session.sessionId;
+		const managerCwd = session.sessionManager.getCwd();
+		const emptyFile = path.join(sessionDir, "empty-target.jsonl");
+		await Bun.write(emptyFile, "");
+
+		// Held in the before-switch reconciler (interactive mode sets one), which the switch awaits before it detaches
+		// the lease and opens the target. The dispose closes the manager there. The switch then opens the empty file,
+		// whose new session takes a draft lease on the closed manager, and rolls back once loading the closed
+		// session's secrets throws.
+		const gate = gatedHook<void>();
+		session.setSessionBeforeSwitchReconciler(gate.hook);
+		const switching = session.switchSession(emptyFile);
+		await gate.reached;
+		await session.dispose();
+		sessions.pop();
+		gate.answer();
+		const outcome = await switching.then(String, error => (error instanceof Error ? error.message : String(error)));
+
+		expect({
+			outcome,
+			ownedAfter: isSessionLeaseHeld(currentId),
+			activeDraft: findActiveSessionDraft(draftCwd => path.resolve(draftCwd) === managerCwd) ?? null,
+		}).toEqual({
+			outcome: "This session is closed",
+			ownedAfter: false,
+			activeDraft: null,
 		});
 	});
 });
