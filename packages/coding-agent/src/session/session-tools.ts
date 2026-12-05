@@ -4799,19 +4799,22 @@ export class SessionTools {
 
 	/**
 	 * What `systemPrompt`, a request's, tells the model of: the roster and `xd://` devices the base prompt lists
-	 * ({@link #basePromptListing}). A turn override that still contains the restored base lists what that base
-	 * listed. A replacement override otherwise stands in for the session's startup prompt ({@link #startupListing}),
-	 * and each change since reaches the model as a notice (issue #7139).
+	 * ({@link #basePromptListing}). A turn override that still contains the base its hook was given lists what that
+	 * base lists where the base keeps other bytes than this process's live tools would render: the restored transcript
+	 * prompt it keeps, the bytes a release kept, or a bound prompt that holds a tool change out
+	 * ({@link #promptRosterHeld}), such as the `write` plan-yolo turns on, which the startup listing may already name.
+	 * A replacement override otherwise stands in for the session's startup prompt ({@link #startupListing}), and each
+	 * change since reaches the model as a notice (issue #7139).
 	 */
 	#promptListing(systemPrompt: readonly string[]): PromptListing {
 		const override = this.#lastTurnSystemPromptOverride;
 		const base = this.#baseSystemPrompt;
 		if (systemPrompt !== base && systemPrompt === override?.prompt) {
-			const containsRestoredBase =
-				(this.#keptRestoredPrompt() !== undefined || this.#keepsReleasedBuild()) &&
+			const containsKeptBase =
+				(this.#promptRosterHeld || this.#keptRestoredPrompt() !== undefined || this.#keepsReleasedBuild()) &&
 				sameItems(override.base, base) &&
 				blockRunIndex(systemPrompt, base) >= 0;
-			if (!containsRestoredBase) return this.#startupListing;
+			if (!containsKeptBase) return this.#startupListing;
 		}
 		return this.#basePromptListing;
 	}
