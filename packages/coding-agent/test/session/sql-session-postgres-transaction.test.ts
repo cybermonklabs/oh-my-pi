@@ -36,7 +36,7 @@ import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/sessi
 import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionLeaseLostError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	SqlSessionStorage,
@@ -90,6 +90,13 @@ const REFS = '"public".omp_session_files_refs';
 const LEASES = '"public".omp_session_leases';
 
 const READ_ONLY_SETTINGS = "SELECT setting, reset_val FROM pg_settings WHERE name = 'default_transaction_read_only'";
+/**
+ * An append's read-only check, in its first round trip before its fence: it fails with the store's own SQLSTATE,
+ * OMPRO, on a read-only default the session keeps.
+ */
+const READ_ONLY_CHECK =
+	"DO $omp$BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only' " +
+	"AND setting = 'on' AND reset_val = 'on') THEN RAISE EXCEPTION USING ERRCODE = 'OMPRO';END IF;END$omp$";
 const READ_ONLY_REFUSAL = "keeps a read-only default";
 const START_UP_LOCK = "SELECT pg_advisory_xact_lock(8029197265931694963)";
 const CONNECTION_CLOSED = "ERR_POSTGRES_CONNECTION_CLOSED";
@@ -113,7 +120,8 @@ const INDEX_LOAD = /^SELECT path, mtime_ms, byte_len FROM "public"\.omp_session_
 /** A whole read: the session row's content, with its title columns, then its parts. */
 const FULL_READ = /^SELECT 0 AS kind, 0 AS start_offset, content\b/;
 const SLICES = /^SELECT 0 AS kind, 0 AS start_offset, CASE /;
-const APPEND = /^WITH s AS \(INSERT INTO "public"\.omp_session_files /;
+/** An append or a batch of appends: one statement, every value bound (its size check, row, parts and references). */
+const APPEND = /^WITH size AS MATERIALIZED \(SELECT byte_len FROM "public"\.omp_session_files /;
 const UPSERT = /^INSERT INTO "public"\.omp_session_files \(path, content, .* ON CONFLICT \(path\) DO UPDATE SET /;
 const LOCK_SIZE = /^SELECT byte_len FROM "public"\.omp_session_files WHERE path = \$1 FOR UPDATE$/;
 const DELETE_PARTS = /^DELETE FROM "public"\.omp_session_files_parts WHERE path = \$1$/;
@@ -127,6 +135,9 @@ const CLAIM = /^INSERT INTO "public"\.omp_session_leases .* RETURNING holder$/;
 const FENCE_BOUND = "SET LOCAL lock_timeout = 2000";
 const FENCE_RESET = "SET LOCAL lock_timeout TO DEFAULT";
 const HELD = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/;
+/** An append's fence, in its first round trip, with the session id and the holder token written in as literals. */
+const HELD_LITERAL =
+	/^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = '[0-9a-f-]{36}' AND holder = '[0-9a-f]{32}' FOR SHARE$/;
 const FENCE_LOCK = /^SELECT pg_catalog\.pg_advisory_xact_lock_shared\(\d+, /;
 const FOREIGN = /^SELECT holder FROM "public"\.omp_session_leases WHERE session_id = \$1 AND holder <> \$2 /;
 const RELEASE_BOUND = "SET LOCAL statement_timeout = 2000";
@@ -134,9 +145,6 @@ const RELEASE = /^DELETE FROM "public"\.omp_session_leases WHERE session_id = \$
 /** The heartbeat's own bounds, after the opening and the read-only check, in one message. */
 const HEARTBEAT_BOUNDS = "SET LOCAL lock_timeout = 500; SET LOCAL idle_in_transaction_session_timeout = 500";
 const HEARTBEAT = /^UPDATE "public"\.omp_session_leases SET heartbeat_at = .* RETURNING session_id$/;
-/** An append batch's row: grown in a CTE, then its size and the newlines before the batch (the id row rule's). */
-const GROW_ROW =
-	/^WITH g AS \(INSERT INTO "public"\.omp_session_files \(path, content, mtime_ms, byte_len\) VALUES .* RETURNING byte_len\) SELECT g\.byte_len AS byte_len, /;
 const INSERT_PART = /^INSERT INTO "public"\.omp_session_files_parts \(path, start_offset, content\) VALUES /;
 const DELETE_STAGING = /^DELETE FROM "public"\.omp_session_files_parts WHERE path >= \$1 AND path < \$2 AND /;
 const STAGED_BYTES =
@@ -333,6 +341,11 @@ function answer(
 		);
 	}
 	if (sql === READ_ONLY_SETTINGS) return reply([{ ...server.readOnly }]);
+	if (sql === READ_ONLY_CHECK) {
+		if (server.readOnly.setting === "on" && server.readOnly.reset_val === "on")
+			throw serverError("OMPRO", connection);
+		return reply([]);
+	}
 	if (LOOK.test(sql)) {
 		const there = server.tables;
 		return reply([
@@ -437,12 +450,6 @@ function answer(
 		const size = server.sessions.get(first);
 		return reply(size === undefined ? [] : [{ byte_len: size }]);
 	}
-	if (GROW_ROW.test(sql)) {
-		// An append batch's row: values path, mtime, the lines' byte length.
-		const size = (server.sessions.get(first) ?? 0) + Number(bound[2]);
-		server.sessions.set(first, size);
-		return reply([{ byte_len: size }]);
-	}
 	if (CHUNKS_START.test(sql)) {
 		// A chunked read's first query: the session's bytes are one part at offset 0, none in the row.
 		if (session === undefined) return reply([]);
@@ -488,10 +495,29 @@ function answer(
 		server.sessions.set(first, Number(bound[5]));
 		return reply(onlyIfMissing ? [{ path: first }] : []);
 	}
-	if (sql.startsWith(`WITH s AS (INSERT INTO ${SESSIONS} `)) {
-		// An append: values path, mtime, the line's byte length, the line.
-		server.sessions.set(first, (server.sessions.get(first) ?? 0) + Number(bound[2]));
-		return reply([]);
+	if (APPEND.test(sql)) {
+		// An append or a batch: values path, the expected size (null for no check), mtime, the bytes' length, each
+		// part's offset and text, the id row's session id when the statement sets it, and last the hashes the bytes name.
+		const size = server.sessions.get(first);
+		const expected = bound[1] === null ? undefined : Number(bound[1]);
+		if (expected !== undefined && (size ?? 0) !== expected) {
+			return reply([{ size: size ?? null, byte_len: null, locked: null }]);
+		}
+		const grown = (size ?? 0) + Number(bound[3]);
+		server.sessions.set(first, grown);
+		const named = bound.at(-1);
+		const locked = (Array.isArray(named) ? named.map(String) : []).filter(hash => server.blobs.has(hash));
+		for (const sha256 of locked) {
+			if (!server.refs.some(ref => ref.path === first && ref.sha256 === sha256))
+				server.refs.push({ path: first, sha256 });
+		}
+		return reply([
+			{
+				size: expected === undefined ? null : (size ?? null),
+				byte_len: grown,
+				locked: locked.length > 0 ? locked : null,
+			},
+		]);
 	}
 	if (sql.startsWith(`DELETE FROM ${SESSIONS} WHERE path = `)) {
 		server.sessions.delete(first);
@@ -518,8 +544,10 @@ function answer(
 		return reply([{ holder: String(bound[1]) }]);
 	}
 	if (sql.startsWith(`SELECT holder FROM ${LEASES} `)) {
-		if (sql.endsWith(" FOR SHARE")) return reply(server.claimed.has(first) ? [{ holder: String(bound[1]) }] : []);
-		return reply(server.foreign.has(first) ? [{ holder: "another holder" }] : []);
+		// An append's fence comes in its first round trip, a simple query, its session id and holder as literals.
+		const [sid, holder] = values === undefined ? [...sql.matchAll(/'([^']*)'/g)].map(match => match[1]) : bound;
+		if (sql.endsWith(" FOR SHARE")) return reply(server.claimed.has(String(sid)) ? [{ holder: String(holder) }] : []);
+		return reply(server.foreign.has(String(sid)) ? [{ holder: "another holder" }] : []);
 	}
 	if (sql.startsWith("SELECT host, pid, CASE ")) {
 		return reply(server.foreign.has(first) ? [{ host: "elsewhere", pid: 1, stale: 0 }] : []);
@@ -1377,6 +1405,76 @@ describe("the lease", () => {
 		release?.();
 	});
 
+	it("an append sends the opening, the read-only read and its fence (its session id and holder token written in) as one simple query, then one statement with every value bound, then COMMIT", async () => {
+		const { fake, storage } = await openOnFake({}, { claims: true });
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		const from = fake.connections.length;
+		const writer = storage.openWriter(FILE);
+		await writer.append("line\n");
+		await writer.close();
+		const [append, ...more] = fake.connections.slice(from);
+		expect(more).toEqual([]);
+		const [first, ...rest] = sqls(append);
+		const begun = `${WRITE_OPENING}; ${READ_ONLY_CHECK}; ${FENCE_BOUND}; `;
+		expect(first?.startsWith(begun)).toBe(true);
+		expect(first?.slice(begun.length).split("; ")).toEqual([expect.stringMatching(HELD_LITERAL), FENCE_RESET]);
+		expect(first).toContain(`session_id = '${ID}'`);
+		expect(rest).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
+		expect(append?.messages[0]?.values).toBeUndefined();
+		expect(append?.messages[1]?.values).toContain("line\n");
+		expect(ends(append)).toEqual({ releases: 1, closes: 0 });
+		release?.();
+	});
+
+	it("an append whose first round trip answers a lock wait's error (55P03) refuses as its fence would, with SessionLeaseLostError: ROLLBACK, release(), no warning, the claim lost; any other error there is the opening's, repairless", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage } = await openOnFake({}, { claims: true });
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		// Another SQLSTATE answers the opening: the connection is closed, and the append runs again on a new one.
+		fake.script({ opening: { sqlstate: "42704" } });
+		const from = fake.connections.length;
+		const writer = storage.openWriter(FILE);
+		await writer.append("first\n");
+		const [repairless, again, ...more] = fake.connections.slice(from);
+		expect(more).toEqual([]);
+		expect({ sent: sqls(repairless).length, ...ends(repairless) }).toEqual({ sent: 1, releases: 0, closes: 1 });
+		expect(sqls(again).slice(1)).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
+		expect(repairs()).toEqual([expect.objectContaining({ operation: "append", sqlstate: "42704", attempt: 1 })]);
+		// The fence waited for another transaction's lock past its bound.
+		fake.script({ opening: { sqlstate: "55P03" } });
+		const fenced = fake.connections.length;
+		const error = await rejection(writer.append("second\n"));
+		expect(error).toBeInstanceOf(SessionLeaseLostError);
+		expect(error).toMatchObject({ path: FILE, sessionId: ID });
+		const [refused, ...after] = fake.connections.slice(fenced);
+		expect(after).toEqual([]);
+		expect(sqls(refused).slice(1)).toEqual(["ROLLBACK"]);
+		expect(ends(refused)).toEqual({ releases: 1, closes: 0 });
+		expect(repairs()).toHaveLength(1);
+		expect(storage.sessionClaimLost?.(ID)).toBe(true);
+		expect(fake.server.sessions.get(FILE)).toBe(Buffer.byteLength("first\n"));
+		await writer.close().catch(() => undefined);
+		release?.();
+	});
+
+	it("an append where the session keeps a read-only default refuses with the read-only error, before its fence runs, though the fence would refuse too", async () => {
+		const { fake, storage, from } = await openOnFake({}, { claims: true });
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		const claimed = fake.connections.length;
+		fake.server.readOnly = { setting: "on", reset_val: "on" };
+		// Another holder took the lease: the fence would refuse the append, and mark the claim lost.
+		fake.server.claimed.clear();
+		const writer = storage.openWriter(FILE);
+		await expect(writer.append("line\n")).rejects.toThrow(READ_ONLY_REFUSAL);
+		const [refused] = fake.connections.slice(Math.max(from, claimed));
+		expect(sqls(refused).slice(1)).toEqual(["ROLLBACK"]);
+		expect(ends(refused)).toEqual({ releases: 1, closes: 0 });
+		expect(storage.sessionClaimLost?.(ID)).toBe(false);
+		await writer.close().catch(() => undefined);
+		fake.server.readOnly = { setting: "off", reset_val: "off" };
+		release?.();
+	});
+
 	it("a header read that fails with a server error rejects the claim with that error, and no claim statement is sent", async () => {
 		const { fake, storage } = await openOnFake({ refuse: [{ match: SLICES, sqlstate: "57014" }] }, { claims: true });
 		const release = storage.claimSession?.(ID, FILE);
@@ -1443,7 +1541,8 @@ describe("a read-only default the session keeps", () => {
 		await expect(writer.close()).rejects.toThrow(READ_ONLY_REFUSAL);
 		const [refused, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
-		expect(sqls(refused)).toEqual([WRITE_OPENING, READ_ONLY_SETTINGS, "ROLLBACK"]);
+		// An append checks the setting in its first round trip, one simple query with its opening, before any fence.
+		expect(sqls(refused)).toEqual([`${WRITE_OPENING}; ${READ_ONLY_CHECK}`, "ROLLBACK"]);
 		expect(ends(refused)).toEqual({ releases: 1, closes: 0 });
 	});
 });
@@ -1592,11 +1691,13 @@ const OPERATIONS = {
 			release?.();
 			await storage.drain();
 		},
+		// The size check, the row's growth, the part and the references are one statement; the fence goes in the
+		// first round trip.
 		sites: [
 			[APPEND, "write"],
-			[LOCK_SIZE, "write"],
-			[LOCK_BLOBS_SHARED, "write"],
-			[INSERT_REF, "write"],
+			[new RegExp(`^${FENCE_BOUND}$`), "write"],
+			[HELD_LITERAL, "write"],
+			[new RegExp(`^${FENCE_RESET}$`), "write"],
 		],
 	},
 	appendBatch: {
@@ -1613,11 +1714,10 @@ const OPERATIONS = {
 			expect(fake.server.sessions.get(FILE)).toBe(Buffer.byteLength(`${HEADER}${IMAGE_LINE}`));
 		},
 		sites: [
-			[LOCK_SIZE, "write"],
-			[GROW_ROW, "write"],
-			[INSERT_PART, "write"],
-			[LOCK_BLOBS_SHARED, "write"],
-			[INSERT_REF, "write"],
+			[APPEND, "write"],
+			[new RegExp(`^${FENCE_BOUND}$`), "write"],
+			[HELD_LITERAL, "write"],
+			[new RegExp(`^${FENCE_RESET}$`), "write"],
 		],
 	},
 	readChunks: {
@@ -1888,6 +1988,15 @@ const OPERATIONS = {
 	},
 } satisfies Record<Operation, Driver>;
 
+/**
+ * Whether `sql` is an append's first round trip (see `#appendTransaction`): one simple query of the write opening,
+ * the read-only read and, for a claim, the fence.
+ */
+function opensAppend(sql: string, present: ReadonlySet<string>): boolean {
+	const begun = `${pgOpening("write", present)}; ${READ_ONLY_CHECK}`;
+	return sql === begun || sql.startsWith(`${begun}; `);
+}
+
 /** Each way a reserved connection of `fake` departs from the runner's shape. */
 function transactionProblems(fake: FakePostgres): string[] {
 	const present = new Set(fake.server.parameters);
@@ -1896,8 +2005,11 @@ function transactionProblems(fake: FakePostgres): string[] {
 	for (const connection of fake.connections) {
 		const [first, second] = connection.messages;
 		const last = connection.messages.at(-1);
-		const allowed = second !== undefined && PROBE.test(second.sql) ? [PROBE_OPENING] : openings;
-		if (!first || !allowed.includes(first.sql) || first.values !== undefined) {
+		const probe = second !== undefined && PROBE.test(second.sql);
+		const opened = probe
+			? first?.sql === PROBE_OPENING
+			: first !== undefined && (openings.includes(first.sql) || opensAppend(first.sql, present));
+		if (!first || !opened || first.values !== undefined) {
 			problems.push(`connection ${connection.number} opened with ${first?.sql}`);
 		}
 		if (!last || !(last.sql === "COMMIT" || last.sql === "ROLLBACK")) {
@@ -1912,17 +2024,21 @@ function transactionProblems(fake: FakePostgres): string[] {
 	return problems;
 }
 
-/** The sites no connection of `fake` opened in the site's mode carried. */
+/**
+ * The sites no connection of `fake` opened in the site's mode carried. A site of an append's first round trip is
+ * one statement of that simple query.
+ */
 function missingSites(fake: FakePostgres, sites: Driver["sites"]): string[] {
 	const present = new Set(fake.server.parameters);
+	const carried = (connection: Connection, mode: "read" | "write"): string[] => {
+		const [first, ...rest] = connection.messages;
+		if (first?.sql === pgOpening(mode, present)) return connection.messages.map(message => message.sql);
+		if (mode !== "write" || !first || !opensAppend(first.sql, present)) return [];
+		return [...first.sql.split("; "), ...rest.map(message => message.sql)];
+	};
 	return sites
 		.filter(
-			([sql, mode]) =>
-				!fake.connections.some(
-					connection =>
-						connection.messages[0]?.sql === pgOpening(mode, present) &&
-						connection.messages.some(message => sql.test(message.sql)),
-				),
+			([sql, mode]) => !fake.connections.some(connection => carried(connection, mode).some(text => sql.test(text))),
 		)
 		.map(([sql, mode]) => `${mode} ${sql}`);
 }
