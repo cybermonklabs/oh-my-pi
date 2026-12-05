@@ -2018,9 +2018,57 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
 }
 
 /**
+ * The session a full session id names, found without reading a file named for another id: first in
+ * `localSessionDir`, then, with `searchGlobal`, in every project directory. In each, the files named
+ * `<time>_<id>.jsonl` for the id (compared without case) are read, then the files whose names hold no generated id
+ * (`current.jsonl`, a file resumed by its path), and the first session whose header carries the id is taken.
+ * `undefined` for any other key, when no file read holds that session, and when a file read in a directory matches
+ * the key as the full scan matches it (by its name, or by a longer id): the scans then decide as before.
+ */
+async function findSessionByFileName(
+	sessionArg: string,
+	localSessionDir: string,
+	storage: SessionStorage,
+	searchGlobal: boolean,
+): Promise<ResolvedSessionMatch | undefined> {
+	const id = sessionArg.toLowerCase();
+	if (!SESSION_ID_RE.test(id)) return undefined;
+	const scopes: ResolvedSessionMatch["scope"][] = searchGlobal ? ["local", "global"] : ["local"];
+	for (const scope of scopes) {
+		// Each directory's files are listed as the full scan lists them, and the id is matched here: key-indexed
+		// storages match only `*`, `*.ext` and exact names, and a glob compares case. A directory that cannot be
+		// listed is left to the full scan, which reports no match for it.
+		const files =
+			scope === "local"
+				? await listSessionDirFiles(localSessionDir, storage).catch(() => [])
+				: await scanBucketFiles(getSessionsDir(), "*.jsonl")
+						.then(dedupeRealPaths)
+						.catch(() => []);
+		const named: string[] = [];
+		const unnamed: string[] = [];
+		for (const file of files) {
+			const parsed = parseSessionFileName(file);
+			if (!parsed) unnamed.push(file);
+			else if (parsed.id.toLowerCase() === id) named.push(file);
+		}
+		const read: SessionInfo[] = [];
+		for (const candidates of [named, unnamed]) {
+			const sessions = await collectSessionsFromFiles(candidates, storage, true);
+			const session = sessions.find(candidate => candidate.id.toLowerCase() === id);
+			if (session) return { session, scope };
+			read.push(...sessions);
+		}
+		if (read.some(session => sessionMatchesResumeArg(session, sessionArg))) return undefined;
+	}
+	return undefined;
+}
+
+/**
  * The session a resume key (an id, id prefix, or file name prefix) names: first in `sessionDir` (else `cwd`'s
  * default session directory), then, without `sessionDir` or with `allowGlobalFallback`, in every project directory.
- * An explicit key also opens {@link isForeignSession}s, which the listings hide.
+ * A full session id is looked up first in the files named for it and the files whose names hold no id
+ * ({@link findSessionByFileName}); the directories' sessions are read only when none of those holds it. An explicit
+ * key also opens {@link isForeignSession}s, which the listings hide.
  */
 export async function resolveResumableSession(
 	sessionArg: string,
@@ -2032,13 +2080,17 @@ export async function resolveResumableSession(
 	const storage = isSessionStorage(storageOrOptions) ? storageOrOptions : new FileSessionStorage();
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
+	const searchGlobal = !sessionDir || resolvedOptions.allowGlobalFallback === true;
+	const named = await findSessionByFileName(sessionArg, localSessionDir, storage, searchGlobal);
+	if (named) return named;
+
 	const localSessions = await scanSessionDir(localSessionDir, storage, true);
 	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
 	}
 
-	if (sessionDir && resolvedOptions.allowGlobalFallback !== true) {
+	if (!searchGlobal) {
 		return undefined;
 	}
 
