@@ -10907,12 +10907,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.speculationState;
 	}
 	/** Strip image content from the current branch and persist the rewrite. */
-	dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+		// The rewrite writes every entry: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#maintenance.dropImages();
 	}
 
 	/** Reduce stored context with the selected shake strategy. */
-	shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
+	async shake(mode: ShakeMode, opts: { config?: ShakeConfig; signal?: AbortSignal } = {}): Promise<ShakeResult> {
+		// A shake rewrites stored entries: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#inLogContext(() => this.#maintenance.shake(mode, opts));
 	}
 
@@ -17161,6 +17165,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// A fork copies every entry, and its entry can be older than the newest compaction's cut: those are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		this.#assertVibeSessionTransitionAllowed("fork the session");
 		const requireIdleFor = entryId !== undefined || options?.requireIdle ? "fork the session" : undefined;
 		if (entryId !== undefined) {
@@ -19063,6 +19069,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}),
 				},
 			});
+			// The readers below read the whole session: a target read from its newest compaction on reads the entries
+			// before the cut first, until those readers can take what they need from the compaction's resume record.
+			await this.sessionManager.loadHistory();
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -19522,6 +19531,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.branch(entryId));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// The entry can be older than the newest compaction's cut: those entries are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const selectedEntry = this.sessionManager.getEntry(entryId);
 
 		if (selectedEntry?.type !== "message" || selectedEntry.message.role !== "user") {
@@ -19563,6 +19574,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		leafId: string | null,
 		options?: { copyArtifacts?: boolean; requireIdleFor?: string },
 	): Promise<boolean> {
+		// The new session copies the path from its root: the entries before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const previousSessionFile = this.sessionFile;
 		const previousSessionId = this.sessionManager.getSessionId();
 		const requireIdleFor = options?.requireIdleFor;
@@ -19701,6 +19714,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// The branch copies the path from its root: the entries before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const previousSessionFile = this.sessionFile;
 		if (!this.sessionManager.getSessionFile()) {
 			throw new Error("Cannot branch /btw: session is not persisted");
@@ -19890,6 +19905,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.navigateTree(targetId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		// The target and the branch it starts can be older than the newest compaction's cut: those entries are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		await this.#bash.flushPending();
 		const oldLeafId = this.sessionManager.getLeafId();
 
@@ -20964,6 +20981,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @param useUserThemes Bundle the dark and light TUI themes selected in settings
 	 */
 	async exportToHtml(outputPath?: string, useUserThemes = false): Promise<string> {
+		// The export shows every entry: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		// Lazy import: the export module embeds the HTML template and pre-built
 		// tool renderers as text; only `/export` should pay that load.
 		const { exportSessionToHtml } = await import("../export/html");
@@ -21088,6 +21107,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async dumpSessionArchiveToTmpDir(): Promise<SessionDumpArchive | undefined> {
 		const messages = this.messages;
 		if (messages.length === 0) return undefined;
+		// The archive holds every entry: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const entries: Array<readonly [string, string]> = [["session.md", `${this.formatSessionAsText()}\n`]];
 		try {
 			entries.push(["llm-request.json", await this.#formatLlmRequestJson(messages)]);
@@ -21143,6 +21164,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async dumpAnonymizedArchiveToTmpDir(): Promise<SessionDumpArchive | undefined> {
 		if (this.messages.length === 0) return undefined;
+		// The archive holds every entry: those before the newest compaction's cut are read first.
+		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		const result = await anonymizeSessionTranscripts({
 			header: this.sessionManager.getHeader(),
 			entries: this.sessionManager.getEntries(),

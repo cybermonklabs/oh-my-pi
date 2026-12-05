@@ -2495,6 +2495,12 @@ export class SessionMaintenance {
 		this.cancelSpeculation();
 		const model = this.#model;
 		if (!model) throw new Error("No model selected for handoff");
+		// The handoff reads the whole branch: a session read from its newest compaction on reads the entries before
+		// the cut first, or the read meets its fence.
+		if (!this.#host.sessionManager.isHistoryLoaded()) {
+			await this.#host.sessionManager.loadHistory();
+			if (this.isCompacting) throw new Error("Compaction already in progress");
+		}
 		const entries = this.#host.sessionManager.getBranch();
 		const messageCount = entries.filter(e => e.type === "message").length;
 		if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");

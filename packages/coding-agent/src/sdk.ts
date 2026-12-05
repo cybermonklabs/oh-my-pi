@@ -2300,6 +2300,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Bind before the first write below: every write masks by this session's settings, with the
 	// secrets.yml of the agent dir the provider obfuscator reads.
 	sessionManager.setStoreMasking({ enabled: () => cfgSecretsMaskSessionStore.get(settings), agentDir });
+	// The readers below read the whole session: a session read from its newest compaction on reads the entries before
+	// the cut first, until those readers can take what they need from the compaction's resume record. Each of them
+	// meets the session's fence (SessionHistoryNotLoadedError) otherwise.
+	await sessionManager.loadHistory();
 	const configuredDirs = options.additionalDirectories
 		? options.additionalDirectories
 		: cfgWorkspaceAdditionalDirectories.get(settings);

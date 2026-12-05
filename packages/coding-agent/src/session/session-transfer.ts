@@ -832,6 +832,8 @@ export async function markSessionMoved(sessionFile: string, label: string): Prom
  * return `manager` itself.
  */
 export async function forkIfMovedAway(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
+	// The marker may lie before the newest compaction's cut of a session read from it on: those entries are read first.
+	await manager.loadHistory();
 	const marker = lastSessionTransfer(manager.getEntries());
 	if (marker?.kind !== "departed") return manager;
 	const source = manager.getSessionFile();

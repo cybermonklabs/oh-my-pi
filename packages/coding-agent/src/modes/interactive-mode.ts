@@ -156,7 +156,7 @@ import {
 	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
 } from "../session/agent-session";
 import type { InputOrigin } from "../session/agent-session-types";
-import type { AgentViewSession } from "../session/agent-session-handle";
+import type { AgentViewSession, AgentViewSessionManager } from "../session/agent-session-handle";
 import type { CompactMode } from "../session/compact-modes";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
@@ -5026,6 +5026,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(options: { reuseSettledComponents?: boolean } = {}): void {
+		// The rebuild reads the session's branch: of a session read from its newest compaction on, it runs once the
+		// entries before the cut are read, or it meets the session's fence.
+		const manager = this.viewSession.sessionManager;
+		if (manager.isHistoryLoaded?.() === false) {
+			this.#afterSessionHistory(manager, () => this.rebuildChatFromMessages(options));
+			return;
+		}
 		this.#extensionLinkRebuildPending = false;
 		// A transcript setting may draw links it did not before.
 		this.#linkBrowserMiss = undefined;
@@ -9767,15 +9774,37 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showUserMessageSelector(startAt?: string): void {
-		this.#selectorController.showUserMessageSelector(startAt);
+		this.#afterSessionHistory(this.sessionManager, () => this.#selectorController.showUserMessageSelector(startAt));
 	}
 
 	showCopySelector(): void {
-		this.#selectorController.showCopySelector();
+		this.#afterSessionHistory(this.sessionManager, () => this.#selectorController.showCopySelector());
 	}
 
 	showTreeSelector(): void {
-		this.#selectorController.showTreeSelector();
+		this.#afterSessionHistory(this.sessionManager, () => this.#selectorController.showTreeSelector());
+	}
+
+	/**
+	 * Run `then` once `manager`'s session holds the entries before its newest compaction's cut, for a view that
+	 * lists them (the tree, rewind and copy selectors, the full inline history): at once when it holds them, after
+	 * `loadHistory` when a resume read it from that compaction on.
+	 */
+	#afterSessionHistory(
+		manager: Pick<AgentViewSessionManager, "isHistoryLoaded" | "loadHistory">,
+		then: () => void,
+	): void {
+		if (!manager.loadHistory || manager.isHistoryLoaded?.() !== false) {
+			then();
+			return;
+		}
+		manager
+			.loadHistory()
+			.then(then, (error: unknown) =>
+				this.showError(
+					`Failed to read the session's older entries: ${error instanceof Error ? error.message : String(error)}`,
+				),
+			);
 	}
 
 	showThinkingSelector(): void {

@@ -1591,6 +1591,8 @@ export async function createSessionManager(
  */
 async function forkIfMovedAwayUnlessExclusive(manager: SessionManager, sessionDir?: string): Promise<SessionManager> {
 	if (!isSessionExclusive()) return forkIfMovedAway(manager, sessionDir);
+	// The marker may lie before the newest compaction's cut of a session read from it on: those entries are read first.
+	await manager.loadHistory();
 	const marker = lastSessionTransfer(manager.getEntries());
 	if (marker?.kind !== "departed") return manager;
 	logger.warn("Session holds a departed entry; OMP_SESSION_EXCLUSIVE=1 opens it anyway", {

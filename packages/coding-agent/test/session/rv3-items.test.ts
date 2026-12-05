@@ -563,7 +563,7 @@ describe("items 12, 13: totals and extension rules", () => {
 });
 
 describe("item 15: a full rewrite", () => {
-	it("refreshes the record's copy of a user message the recall query reads, patched after the compaction", async () => {
+	it("reads the redacted user message in full without using the stale record", async () => {
 		using dir = TempDir.createSync("@omp-rv3-rewrite-");
 		const storage = new FileSessionStorage();
 		const s = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
@@ -577,10 +577,13 @@ describe("item 15: a full rewrite", () => {
 		const file = s.getSessionFile()!;
 		await s.close();
 		const text = await Bun.file(file).text();
+		const fullLoads = SessionManager.transcriptLoads.full;
 		const reopened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
-		const v = view(reopened, c);
-		expect(recallQuery(v.all)).toContain("a redacted question");
-		expect(recallQuery(v.resumed)).toBe(recallQuery(v.all));
+		// Spec version 7: a patch before the cut invalidates its record, so the next open reads in full.
+		expect(readResumeRecord(reopened.getEntry(c) as CompactionEntry, reopened.getSessionId())).toBeUndefined();
+		expect(SessionManager.transcriptLoads.full).toBe(fullLoads + 1);
+		expect(reopened.isHistoryLoaded()).toBe(true);
+		expect(recallQuery(reopened.getEntries())).toContain("a redacted question");
 		expect(text).not.toContain("a secret question");
 		await reopened.close();
 	});

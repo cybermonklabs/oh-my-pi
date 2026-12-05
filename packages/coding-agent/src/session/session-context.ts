@@ -32,6 +32,7 @@ import {
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
 	type ModeChangeEntry,
+	type PathFence,
 	resolveSessionLeafId,
 	type SessionEntry,
 	type SessionMessageEntry,
@@ -222,6 +223,11 @@ export interface BuildSessionContextOptions {
 	 * transcripts.
 	 */
 	model?: Model;
+	/**
+	 * The fence the path walk meets at entries the caller did not read: a `SessionManager` that read its session from
+	 * a compaction's cut on passes one that throws there ({@link PathFence}).
+	 */
+	fence?: PathFence;
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -369,7 +375,7 @@ export function buildSessionContext(
 		};
 	}
 
-	const path = branchPath(leaf, byId);
+	const path = branchPath(leaf, byId, options?.fence);
 
 	// Extract settings and find compaction
 	let thinkingLevel: string | undefined = "off";

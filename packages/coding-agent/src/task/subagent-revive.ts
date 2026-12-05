@@ -283,6 +283,9 @@ export async function reopenParkedSubagent(
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
+	// The revive's check and the agent built on it read the whole session: those entries before a newest
+	// compaction's cut are read too.
+	await reopened.loadHistory();
 	if (!hasConversationalHistory(reopened.getEntries())) {
 		await reopened.close();
 		throw new Error(

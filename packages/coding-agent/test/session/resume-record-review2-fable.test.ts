@@ -443,7 +443,7 @@ describe("resume record, second review: replication", () => {
 });
 
 describe("resume record, second review: a full rewrite after the compaction", () => {
-	it("leaves the record's copy of a patched entry as the session holds the entry", async () => {
+	it("reads the patched entry in full without using the stale record", async () => {
 		using dir = TempDir.createSync("@omp-resume-record-review2-");
 		const storage = new FileSessionStorage();
 		const s = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
@@ -458,14 +458,17 @@ describe("resume record, second review: a full rewrite after the compaction", ()
 		await s.flush();
 		const file = s.getSessionFile()!;
 		await s.close();
+		const fullLoads = SessionManager.transcriptLoads.full;
 		const reopened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
-		const v = view(reopened, c);
+		// Spec version 7: a patch before the cut invalidates its record, so the next open reads in full.
+		expect(readResumeRecord(reopened.getEntry(c) as CompactionEntry, reopened.getSessionId())).toBeUndefined();
+		expect(SessionManager.transcriptLoads.full).toBe(fullLoads + 1);
+		expect(reopened.isHistoryLoaded()).toBe(true);
 		const content = (entries: readonly SessionEntry[]) => {
 			const entry = entries.find(candidate => candidate.id === note);
 			return entry?.type === "custom_message" ? entry.content : undefined;
 		};
-		expect(content(v.all)).toBe("patched");
-		expect(content(v.resumed)).toBe(content(v.all));
+		expect(content(reopened.getEntries())).toBe("patched");
 		await reopened.close();
 	});
 });

@@ -584,17 +584,34 @@ export function resolveSessionLeafId(entries: readonly SessionEntry[]): string |
 }
 
 /**
- * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
- * parent cycles; the walk stops at the first repeat, so it is bounded.
+ * The fence a path walk over a session read from a compaction's cut on meets (`SessionManager` after a resume that
+ * read only the entries from the newest compaction's first kept entry on): a walk that reaches an entry whose parent
+ * the session holds no entry for has reached the entries before the cut, and `crossed` throws rather than let the walk
+ * end there with a shorter path.
  */
-export function branchPath(leaf: SessionEntry, byId: ReadonlyMap<string, SessionEntry>): SessionEntry[] {
+export interface PathFence {
+	readonly crossed: (entry: SessionEntry) => never;
+}
+
+/**
+ * Entries from the root to `leaf`, following `parentId`. Corrupt or pre-fix files can contain
+ * parent cycles; the walk stops at the first repeat, so it is bounded. With `fence`, a walk that
+ * reaches an entry whose parent `byId` lacks throws through the fence ({@link PathFence}).
+ */
+export function branchPath(
+	leaf: SessionEntry,
+	byId: ReadonlyMap<string, SessionEntry>,
+	fence?: PathFence,
+): SessionEntry[] {
 	const path: SessionEntry[] = [];
 	const seen = new Set<string>();
 	let current: SessionEntry | undefined = leaf;
 	while (current && !seen.has(current.id)) {
 		seen.add(current.id);
 		path.push(current);
-		current = current.parentId ? byId.get(current.parentId) : undefined;
+		const parent: SessionEntry | undefined = current.parentId ? byId.get(current.parentId) : undefined;
+		if (fence && current.parentId && !parent) fence.crossed(current);
+		current = parent;
 	}
 	return path.reverse();
 }
