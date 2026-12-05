@@ -1658,3 +1658,36 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
 }
+
+/// Probe for the reviewer, not for upstream: what an overlong `PATH` entry
+/// gives `timeout`, `nohup` and `env` here.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn probe_overlong_path_entry() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let p = dir.path();
+	std::fs::create_dir(p.join("b")).unwrap();
+	std::fs::write(p.join("b/foo"), "#!/bin/sh\necho ok\n").unwrap();
+	std::fs::set_permissions(p.join("b/foo"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let long = "x".repeat(5000);
+	let bin = format!("{long}:/bin");
+	let b = format!("{long}:{}:/bin", p.join("b").display());
+	let cases = [
+		(bin.as_str(), "timeout 5 echo ok"),
+		(bin.as_str(), "nohup echo ok"),
+		(bin.as_str(), "env echo ok"),
+		(b.as_str(), "timeout 5 foo"),
+		(b.as_str(), "nohup foo"),
+		(b.as_str(), "env foo"),
+	];
+	let mut outcomes = Vec::new();
+	for (path, command) in cases {
+		let mut s = session_in(p, &[("LC_ALL", "C"), ("PATH", path)]);
+		let ran = run(&mut s, command).await;
+		outcomes.push((command, ran.status, ran.stdout, ran.stderr));
+	}
+	let expected = cases.map(|(_, command)| (command, 0, "ok\n".to_owned(), String::new()));
+	assert_eq!(outcomes, expected);
+}
