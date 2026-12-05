@@ -2372,6 +2372,13 @@ impl Invocation {
 		}
 	}
 
+	/// An invocation of `argv` as [`Invocation::new`] makes one, from the
+	/// arguments as the shell has them.
+	#[must_use]
+	pub fn with_os_args(argv: Vec<OsString>, cwd: PathBuf, fs: omp_vfs::Fs) -> Self {
+		Self::new(argv.into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect(), cwd, fs)
+	}
+
 	/// Opens the descriptors as shareable [`OpenFile`]s; `default_name` stands
 	/// in for an empty [`Invocation::name`].
 	pub(crate) fn open(self, default_name: &str) -> Opened {
@@ -3538,10 +3545,10 @@ mod testing {
 		(code, String::from_utf8_lossy_owned(stdout), String::from_utf8_lossy_owned(stderr))
 	}
 
-	/// [`run_extra`] with raw byte streams: `stdin` in, stdout and stderr out
-	/// unconverted.
+	/// [`run_extra`] with raw bytes: each argument as the shell holds it,
+	/// `stdin` in, stdout and stderr out unconverted.
 	pub(crate) async fn run_extra_bytes(
-		argv: &[&str],
+		argv: &[impl AsRef<std::ffi::OsStr>],
 		stdin: &[u8],
 		cwd: &std::path::Path,
 		env: &[(&str, &str)],
@@ -3552,7 +3559,7 @@ mod testing {
 	/// [`run_extra_bytes`] that `cancel` cancels, as the shell cancels a
 	/// command it kills.
 	pub(crate) async fn run_extra_cancellable(
-		argv: &[&str],
+		argv: &[impl AsRef<std::ffi::OsStr>],
 		stdin: &[u8],
 		cwd: &std::path::Path,
 		env: &[(&str, &str)],
@@ -3573,8 +3580,8 @@ mod testing {
 			output.try_clone().expect("stdout"),
 			error.try_clone().expect("stderr"),
 		);
-		let mut invocation = crate::extras::Invocation::new(
-			argv.iter().map(ToString::to_string).collect(),
+		let mut invocation = crate::extras::Invocation::with_os_args(
+			argv.iter().map(|arg| arg.as_ref().to_os_string()).collect(),
 			cwd.to_path_buf(),
 			omp_vfs::Fs::native(),
 		);

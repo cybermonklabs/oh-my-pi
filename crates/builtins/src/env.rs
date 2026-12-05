@@ -1614,6 +1614,92 @@ mod tests {
 		}
 	}
 
+	/// Failure mode: `env` named a command it could not run in quotes of its
+	/// own (`'a’b'`) and from a lossy copy of the name (`'�'` for the byte
+	/// `\xff`). GNU's `env` quotes the name's bytes, `‘…’` in a UTF-8 locale
+	/// and `'…'` in C: a backslash and the closing quote take a backslash, a
+	/// control with a C letter escape takes it, and every byte the locale
+	/// cannot print as part of a character takes a three-digit octal escape.
+	/// `xargs` wrote U+FFFD for that byte, where GNU's writes the name as given.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_name_that_cannot_run_is_quoted_as_gnu_quotes_it() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		use crate::host::run_extra_bytes;
+
+		let cases: [(&str, &[u8], &str); 26] = [
+			("C.UTF-8", b"\xff", "‘\\377’"),
+			("C", b"\xff", "'\\377'"),
+			("C.UTF-8", "x\u{2028}y".as_bytes(), "‘x\\342\\200\\250y’"),
+			("C.UTF-8", "a’b".as_bytes(), "‘a\\’b’"),
+			("C.UTF-8", b"a\\b", "‘a\\\\b’"),
+			("C", b"a\\b", "'a\\\\b'"),
+			("C.UTF-8", b"a'b\"c", "‘a'b\"c’"),
+			("C", b"a'b", "'a\\'b'"),
+			("C.UTF-8", "‘a’".as_bytes(), "‘‘a\\’’"),
+			("C", "a’b".as_bytes(), "'a\\342\\200\\231b'"),
+			("C.UTF-8", b"a\x07\x08b", "‘a\\a\\bb’"),
+			("C.UTF-8", b"a\tb\nc", "‘a\\tb\\nc’"),
+			("C", b"\x0b\x0c\r", "'\\v\\f\\r'"),
+			("C.UTF-8", b"\x01\x1b\x7f", "‘\\001\\033\\177’"),
+			("C.UTF-8", b"\xff1", "‘\\3771’"),
+			("C.UTF-8", b"\xe2\x80x", "‘\\342\\200x’"),
+			("C.UTF-8", b"\xc0\x80\xed\xa0\x80", "‘\\300\\200\\355\\240\\200’"),
+			("C.UTF-8", b"\xf4\x90\x80\x80", "‘\\364\\220\\200\\200’"),
+			("C.UTF-8", "\u{85}\u{2029}".as_bytes(), "‘\\302\\205\\342\\200\\251’"),
+			("C.UTF-8", "é日本".as_bytes(), "‘é日本’"),
+			("C", "é".as_bytes(), "'\\303\\251'"),
+			("C.UTF-8", "\u{378}\u{ffff}".as_bytes(), "‘\\315\\270\\357\\277\\277’"),
+			("C.UTF-8", "\u{a0}\u{200b}\u{e000}\u{301}".as_bytes(), "‘\u{a0}\u{200b}\u{e000}\u{301}’"),
+			("C.UTF-8", "\u{897}\u{88f}".as_bytes(), "‘\u{897}\\340\\242\\217’"),
+			("C.UTF-8", b"", "‘’"),
+			("C", b"", "''"),
+		];
+		for (locale, name, quoted) in cases {
+			let argv = [OsStr::new("env"), OsStr::from_bytes(name)];
+			let vars = [("LC_ALL", locale)];
+			let (code, _, err) = run_extra_bytes(&argv, b"", &std::env::temp_dir(), &vars).await;
+			let err = String::from_utf8_lossy(&err);
+			let hint = if name.iter().any(|byte| super::C_ISSPACE_CHARS.contains(byte)) {
+				"env: use -[v]S to pass options in shebang lines\n"
+			} else {
+				""
+			};
+			let want = format!("env: {quoted}: No such file or directory\n{hint}");
+			assert_eq!((code, err.as_ref()), (127, want.as_str()), "{locale} {name:?}");
+		}
+		#[cfg(feature = "util.xargs")]
+		{
+			let argv = [OsStr::new("xargs"), OsStr::from_bytes(b"n\xff")];
+			let (code, _, err) = run_extra_bytes(&argv, b"a\n", &std::env::temp_dir(), &[]).await;
+			let want = b"xargs: n\xff: No such file or directory\n";
+			assert_eq!((code, err.as_slice()), (127, &want[..]), "xargs");
+		}
+	}
+
+	/// Failure mode: with the names' bytes kept, `A\xff=1` and `A\u{FFFD}=2`
+	/// were two entries whose lossy copies collided, and the first was set,
+	/// so `printenv A\u{FFFD}` printed 1; GNU's `env` gives it 2.
+	#[cfg(all(unix, feature = "util.printenv"))]
+	#[tokio::test]
+	async fn names_alike_in_their_lossy_copies_keep_the_later_value() {
+		use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+		use crate::host::run_extra_bytes;
+
+		let argv: [&OsStr; 6] = [
+			OsStr::new("env"),
+			OsStr::new("-i"),
+			OsStr::from_bytes(b"A\xff=1"),
+			OsStr::new("A\u{fffd}=2"),
+			OsStr::new("printenv"),
+			OsStr::new("A\u{fffd}"),
+		];
+		let (code, out, err) = run_extra_bytes(&argv, b"", &std::env::temp_dir(), &[]).await;
+		assert_eq!((code, out.as_slice(), err.as_slice()), (0, &b"2\n"[..], &b""[..]));
+	}
+
 	#[tokio::test]
 	async fn command_status_and_stdin_pass_through() {
 		#[cfg(unix)]
