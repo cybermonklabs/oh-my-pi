@@ -84,7 +84,7 @@ Argument handling:
 | Flag                                    | Description                                                                                                                                                                                                                                                                                                   |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--continue`, `-c`                      | Continue the previous session.                                                                                                                                                                                                                                                                                |
-| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given. A session whose ID is exactly the value wins over one whose ID or file name only starts with it.                                                                                                                            |
+| `--resume [id]`, `-r`, `--session [id]` | Resume a session by ID prefix or path, or open the picker when no value is given. A session whose ID is exactly the value wins over one whose ID or file name only starts with it. A whole session ID opens only a session whose header holds that ID (see below).                                            |
 | `--restore [id]`                        | Resume a session as `--resume` does, then go on with what its last process left unfinished when it crashed or was killed: the interrupted turn and the subagents it was running. Interactive only; takes no prompt. See [session operations](./session-operations-export-share-fork-resume.md#cli---restore). |
 | `--resume-in-cwd` | With a named `--resume` or `--restore`, use the launch directory for project settings, context, and tools. Keep the selected session at its existing storage path. Restored subagents that used the same project follow the launch directory. Subagents with a different working directory keep it. |
 | `--fork <session>`                      | Fork a saved session (by ID prefix or path) into a new session. See [session operations](./session-operations-export-share-fork-resume.md).                                                                                                                                                                   |
@@ -99,6 +99,18 @@ persistence and cannot use `--no-session`. `--from-claude` and `--from-codex`
 are mutually exclusive and cannot be combined with `--continue`, `--resume`,
 or `--fork`. `--session-id` selects its session itself, so it cannot be combined
 with any of these, nor with `--no-session` or `--mode acp`.
+
+A whole session ID (`8-4-4-4-12` hex digits) given to `--resume` or
+`--session-id` opens only a session whose header holds that ID. The lookup
+reads, in the launch directory's session directory first and then (without
+`--session-dir`) in each project directory under the sessions root, the file
+named `<time>_<id>.jsonl` for the ID and then the files whose names hold no ID
+(`current.jsonl`); it never reads a file named for another ID. A file named for
+the ID that holds no session or another session never matches: when no other
+file holds the ID, `--resume <id>` fails with `Session "<id>" not found.`, and
+`--session-id <id>` opens the copy that continues the session the file was named
+for, when one exists. On file storage, without `--session-dir`, sessions moved out
+by `omp gc --archive` follow the same rule. See [session operations](./session-operations-export-share-fork-resume.md#--resume-value).
 
 #### Model selection
 

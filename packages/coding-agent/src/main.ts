@@ -120,8 +120,10 @@ import {
 	persistForeignSession,
 } from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
+import { WHOLE_SESSION_ID_RE } from "./session/session-id-format";
 import {
 	findSessionContinuation,
+	findUnlistedSessionContinuation,
 	type PickerListing,
 	readSessionInfo,
 	type ResumeTarget,
@@ -1340,6 +1342,11 @@ function sessionOpenElsewhereError(sessionId: string): SessionResolutionError {
  * the session: this process would then write its turns to a new sibling session under another
  * id (or, under `OMP_SESSION_EXCLUSIVE=1`, stop at its first write), and the id the launcher
  * recorded would no longer name the conversation.
+ *
+ * The id is found by the file name that records it, so no other session is read. The first lookup
+ * reads the store's index as the store loaded it when it opened. The check made once the id is
+ * claimed refreshes the index once, so it finds a session another launch stored in between, and
+ * the session it finds is the one resumed.
  */
 async function openOrCreateSessionById(
 	sessionId: string,
@@ -1349,23 +1356,32 @@ async function openOrCreateSessionById(
 	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
 ): Promise<SessionManager | undefined> {
 	// The session `--resume <id>` opens for a whole id: exactly that session, in the same scopes and
-	// storage, with no continuation followed; else a file named for the id that no longer reads as a
-	// session, through the copy that continues it.
-	const findHolder = async (): Promise<ResumeTarget | undefined> =>
-		(await resolveResumableSession(sessionId, cwd, sessionDir, defaultSessionStorage(), { exactId: true })) ??
-		(await resolveResumeTarget(sessionId, cwd, sessionDir, { exactId: true }));
-	let target = await findHolder();
+	// storage, with no continuation followed; else a file named for the id that no longer holds it,
+	// through the copy that continues it. `refresh` refreshes the store's index first; the
+	// continuation step reads the index as the lookup left it.
+	const findHolder = async (refresh: boolean): Promise<ResumeTarget | undefined> => {
+		const match = await resolveResumableSession(sessionId, cwd, sessionDir, defaultSessionStorage(), {
+			exactId: true,
+			refresh,
+		});
+		if (match) return match;
+		const continuation = await findUnlistedSessionContinuation(sessionId, cwd, sessionDir, {
+			exactId: true,
+			refresh: false,
+		});
+		return continuation ? { session: continuation.session, continuation } : undefined;
+	};
+	let target = await findHolder(false);
 	if (!target) {
-		const creation = await SessionManager.createWithSessionId(
-			cwd,
-			sessionDir,
-			sessionId,
-			async () => (await findHolder()) !== undefined,
-		);
+		let held: ResumeTarget | undefined;
+		const creation = await SessionManager.createWithSessionId(cwd, sessionDir, sessionId, async () => {
+			held = await findHolder(true);
+			return held !== undefined;
+		});
 		if (creation.status === "created") return creation.manager;
 		if (creation.status === "owned-elsewhere") throw sessionOpenElsewhereError(sessionId);
-		// Another launch stored the session between the lookup and the claim: resume it.
-		target = await findHolder();
+		// Another launch stored the session between the lookup and the claim: resume what the check found.
+		target = held;
 		if (!target) {
 			throw new SessionResolutionError(`Session "${sessionId}" not found.`, SESSION_NOT_FOUND_HINT);
 		}
@@ -1451,7 +1467,9 @@ export async function createSessionManager(
 				throw err;
 			}
 		}
-		const match = await resolveResumableSession(forkSource, cwd, parsed.sessionDir);
+		// A whole id is looked up in the index the store loaded when it opened; any other key lists the
+		// sessions, which refreshes it.
+		const match = await resolveResumableSession(forkSource, cwd, parsed.sessionDir, { refresh: false });
 		if (!match) {
 			throw new SessionResolutionError(`Session "${forkSource}" not found.`, SESSION_NOT_FOUND_HINT);
 		}
@@ -1503,10 +1521,13 @@ export async function createSessionManager(
 			}
 			return await claimOpenedSession(await forkIfMovedAwayUnlessExclusive(manager, parsed.sessionDir));
 		}
+		// As for `--fork`, a whole id is looked up in the index the store loaded when it opened.
 		const target =
-			followContinuation && !EXACT_SESSION_ID.test(sessionArg)
+			followContinuation && !WHOLE_SESSION_ID_RE.test(sessionArg)
 				? await resolveResumeTarget(sessionArg, cwd, parsed.sessionDir)
-				: await resolveResumableSession(sessionArg, cwd, parsed.sessionDir, defaultSessionStorage());
+				: await resolveResumableSession(sessionArg, cwd, parsed.sessionDir, defaultSessionStorage(), {
+						refresh: false,
+					});
 		if (!target) {
 			throw new SessionResolutionError(`Session "${sessionArg}" not found.`, SESSION_NOT_FOUND_HINT);
 		}
@@ -1560,9 +1581,6 @@ export async function createSessionManager(
 	// Default case (new session) returns undefined, SDK will create one
 	return undefined;
 }
-
-/** A whole session id, as `--resume` takes one: it opens exactly that session. */
-const EXACT_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * {@link forkIfMovedAway}, except under `OMP_SESSION_EXCLUSIVE=1`: a
