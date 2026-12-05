@@ -94,7 +94,14 @@ impl Utility for Nl {
 	const NAME: &'static str = "nl";
 
 	fn run(self, host: &mut Host) -> i32 {
-		let settings = match Settings::from_matches(&self.matches) {
+		// A `pBRE` style's bracket expressions write a bare `[` as a member
+		// where the shell's `LC_CTYPE` is UTF-8 and this process can tell
+		// ([`crate::locale::ctype_is_utf8_here`]), and as before elsewhere: nl
+		// reads a pattern and a line as UTF-8 characters, which is GNU nl's
+		// reading only in a UTF-8 locale.
+		let open_bracket =
+			bre::OpenBracket::new(crate::locale::ctype_is_utf8_here(host) == Some(true));
+		let settings = match Settings::from_matches(&self.matches, open_bracket) {
 			Ok(settings) => settings,
 			Err(message) => {
 				host.error(message, 1);
@@ -203,12 +210,13 @@ enum Style {
 
 impl Style {
 	/// Parses a STYLE. Like GNU, only the first character selects it, so
-	/// `-b all` is `-b a`.
+	/// `-b all` is `-b a`. A `pBRE` style's bracket expressions write a bare
+	/// `[` as `open_bracket` says.
 	///
 	/// # Errors
 	/// [`Invalid::Usage`] for an unknown style; [`Invalid::Fatal`] for a BRE
 	/// that does not compile.
-	fn parse(spec: &str, section: &str) -> Result<Self, Invalid> {
+	fn parse(spec: &str, section: &str, open_bracket: bre::OpenBracket) -> Result<Self, Invalid> {
 		match spec.as_bytes().first() {
 			Some(b'a') => Ok(Self::All),
 			Some(b't') => Ok(Self::NonEmpty),
@@ -220,6 +228,7 @@ impl Style {
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 					bre::EscapeInterval::Text,
+					open_bracket,
 				)
 				.map_err(|error| Invalid::Fatal(error.message().to_owned()))?;
 				Regex::new(&ere)
@@ -439,12 +448,13 @@ struct Settings {
 impl Settings {
 	/// Applies the options in command-line order, as GNU's `getopt` loop does:
 	/// an invalid STYLE or FORMAT is reported and parsing continues to the
-	/// `--help` hint, while a malformed NUMBER or BRE ends it at once.
+	/// `--help` hint, while a malformed NUMBER or BRE ends it at once. A `pBRE`
+	/// style's bracket expressions write a bare `[` as `open_bracket` says.
 	///
 	/// # Errors
 	/// Every diagnostic gathered, newline-separated, each after the first
 	/// carrying its own `nl: ` prefix (the first gets [`Host::error`]'s).
-	fn from_matches(matches: &ArgMatches) -> Result<Self, String> {
+	fn from_matches(matches: &ArgMatches, open_bracket: bre::OpenBracket) -> Result<Self, String> {
 		let mut settings = Self {
 			header:     Style::None,
 			body:       Style::NonEmpty,
@@ -466,7 +476,7 @@ impl Settings {
 
 		let mut diagnostics = Vec::new();
 		for (_, id) in given {
-			match settings.apply(matches, id) {
+			match settings.apply(matches, id, open_bracket) {
 				Ok(()) => {},
 				Err(Invalid::Usage(message)) => diagnostics.push(message),
 				Err(Invalid::Fatal(message)) => {
@@ -482,8 +492,14 @@ impl Settings {
 		}
 	}
 
-	/// Applies the valued option `id`.
-	fn apply(&mut self, matches: &ArgMatches, id: &str) -> Result<(), Invalid> {
+	/// Applies the valued option `id`, a `pBRE` style's bracket expressions
+	/// writing a bare `[` as `open_bracket` says.
+	fn apply(
+		&mut self,
+		matches: &ArgMatches,
+		id: &str,
+		open_bracket: bre::OpenBracket,
+	) -> Result<(), Invalid> {
 		let text = || {
 			matches
 				.get_one::<String>(id)
@@ -502,9 +518,9 @@ impl Settings {
 			})
 		};
 		match id {
-			options::HEADER_NUMBERING => self.header = Style::parse(text(), "header")?,
-			options::BODY_NUMBERING => self.body = Style::parse(text(), "body")?,
-			options::FOOTER_NUMBERING => self.footer = Style::parse(text(), "footer")?,
+			options::HEADER_NUMBERING => self.header = Style::parse(text(), "header", open_bracket)?,
+			options::BODY_NUMBERING => self.body = Style::parse(text(), "body", open_bracket)?,
+			options::FOOTER_NUMBERING => self.footer = Style::parse(text(), "footer", open_bracket)?,
 			options::STARTING_LINE_NUMBER => {
 				self.start = parse_number(text(), "invalid starting line number", Bounds::ANY)?;
 			},
@@ -837,5 +853,64 @@ mod tests {
 			nl(&["-l", "99999999999999999999", "-w", " +2"], "a\n"),
 			(0, " 1\ta\n".to_owned(), String::new())
 		);
+	}
+
+	/// Runs `nl -b style` on `stdin` with the shell's `LC_ALL` set to
+	/// `locale` and this process's locale lookup environment, returning its
+	/// status and the bytes of its stdout and stderr.
+	async fn nl_style_in(style: &str, stdin: &[u8], locale: &str) -> (i32, Vec<u8>, Vec<u8>) {
+		crate::host::run_extra_bytes(&["nl", "-b", style], stdin, Path::new("/"), &[("LC_ALL", locale)])
+			.await
+	}
+
+	/// Where the shell's `LC_CTYPE` is UTF-8, a bare `[` of a `pBRE` style's
+	/// bracket expression is a member, as GNU nl reads it in C.UTF-8:
+	/// `p[é[[a]]` is the list of `é`, `[` and `a` and then a `]`, so it numbers
+	/// `é]`, `a]`, `[]` and the line `\x81[]`, and not `é` or `x]]`. Each
+	/// expectation is GNU nl's measured answer, its row id beside it. Failure
+	/// mode: the `[` right after `é` was kept bare, so nl refused the style
+	/// (exit 1, an invalid character class).
+	#[tokio::test]
+	async fn a_bare_open_bracket_of_a_regex_style_is_a_member_in_a_utf8_locale() {
+		let rows: [(&[u8], &[u8]); 6] = [
+			("é]\nzz\n".as_bytes(), "     1\té]\n       zz\n".as_bytes()), // rzhb:match:C.UTF-8:-:nl:[é[[a]]:é]
+			(b"a]\nzz\n", b"     1\ta]\n       zz\n"), // rzhb:match:C.UTF-8:-:nl:[é[[a]]:a]
+			(b"[]\nzz\n", b"     1\t[]\n       zz\n"), // rzhb:match:C.UTF-8:-:nl:[é[[a]]:[]
+			(b"\x81[]\nzz\n", b"     1\t\x81[]\n       zz\n"), // rzhb:match:C.UTF-8:-:nl:[é[[a]]:C]
+			("é\nzz\n".as_bytes(), "       é\n       zz\n".as_bytes()), // rzhb:match:C.UTF-8:-:nl:[é[[a]]:é
+			(b"x]]\nzz\n", b"       x]]\n       zz\n"), // rzhb:match:C.UTF-8:-:nl:[é[[a]]:x]]
+		];
+		for (stdin, expected) in rows {
+			let (code, out, err) = nl_style_in("p[é[[a]]", stdin, "C.UTF-8").await;
+			assert_eq!(
+				(code, out.as_slice(), err.as_slice()),
+				(0, expected, &b""[..]),
+				"LC_ALL=C.UTF-8 nl -b 'p[é[[a]]' on {}",
+				stdin.escape_ascii()
+			);
+		}
+	}
+
+	/// Where the shell's `LC_CTYPE` is not UTF-8 (C here), every bracket
+	/// expression of a `pBRE` style is written as it was before a bare `[` was
+	/// escaped: its `\` doubled and its bare `[` kept. On these lines that
+	/// reading gives GNU nl's measured answer in C, its row id beside it:
+	/// `p[a[\]]` numbers `a]`, and neither `x]]` nor `[`.
+	#[tokio::test]
+	async fn a_regex_style_writes_its_brackets_as_before_outside_a_utf8_locale() {
+		let rows: [(&[u8], &[u8]); 3] = [
+			(b"a]\nzz\n", b"     1\ta]\n       zz\n"), // rzsb:nl:C:u8:nl:-b:p[a[\]]:a]
+			(b"x]]\nzz\n", b"       x]]\n       zz\n"), // rzsb:nl:C:u8:nl:-b:p[a[\]]:x]]
+			(b"[\nzz\n", b"       [\n       zz\n"), // rzsb:nl:C:u8:nl:-b:p[a[\]]:[
+		];
+		for (stdin, expected) in rows {
+			let (code, out, err) = nl_style_in(r"p[a[\]]", stdin, "C").await;
+			assert_eq!(
+				(code, out.as_slice(), err.as_slice()),
+				(0, expected, &b""[..]),
+				"LC_ALL=C nl -b 'p[a[\\]]' on {}",
+				stdin.escape_ascii()
+			);
+		}
 	}
 }

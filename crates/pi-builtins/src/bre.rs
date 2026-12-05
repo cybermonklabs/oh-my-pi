@@ -114,6 +114,31 @@ pub(crate) enum EscapeInterval {
 	},
 }
 
+/// How a bare `[` of a bracket expression, one that opens no `[:`, `[.` or
+/// `[=`, is written for the engine, which reads a bare `[` as the start of a
+/// nested set. grep takes the writing from
+/// `crate::locale::open_bracket_is_a_character`; sed and nl, which read a
+/// pattern and a line as UTF-8 characters, take [`OpenBracket::Escaped`] only
+/// where the shell's `LC_CTYPE` is UTF-8 and this process can tell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum OpenBracket {
+	/// As a member, `\[`, as POSIX reads it: where each `[` byte of a pattern
+	/// is a whole character of the reading the tool gives it.
+	Escaped,
+	/// Kept bare, with every bracket expression written as it was before a
+	/// bare `[` was escaped: where a `[` byte can be the second byte of a
+	/// character (Shift JIS, BIG5, GB18030), or where nothing says it cannot.
+	#[default]
+	Kept,
+}
+
+impl OpenBracket {
+	/// [`OpenBracket::Escaped`] where `escaped`, else [`OpenBracket::Kept`].
+	pub(crate) fn new(escaped: bool) -> Self {
+		if escaped { Self::Escaped } else { Self::Kept }
+	}
+}
+
 /// A pattern the BRE dialect cannot express.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BreError {
@@ -293,41 +318,25 @@ fn fetch_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (Count, 
 /// An interval after an atom goes to the engine as written, which reads its
 /// counts or refuses them.
 ///
-/// A bracket expression is written so the engine reads it as POSIX does
-/// ([`take_bracket_expression`], [`BracketMode::Normalize`]). When a bracket
-/// expression of the BRE keeps a `[` right after a byte outside ASCII, every
-/// bracket expression of the BRE is written with its bare `[` kept instead
-/// ([`BracketMode::KeepOpen`]), so the engine reads it as before: a `\[`
-/// written for another `[` of that bracket expression, or in another one,
-/// could close the nested class that `[` opens in the engine, which would then
-/// report a match GNU grep and GNU sed do not.
+/// A bracket expression is written as `open_bracket` says
+/// ([`take_bracket_expression`]): where each `[` byte is a whole character
+/// ([`OpenBracket::Escaped`]) so the engine reads it as POSIX does, with its
+/// `\`, a leading `]` and a bare `[` as members ([`BracketMode::Normalize`]);
+/// elsewhere ([`OpenBracket::Kept`]) with its `\` doubled and a leading `]`
+/// escaped, and every bare `[` kept ([`BracketMode::KeepOpen`]), as it was
+/// written before a bare `[` was escaped.
 pub(crate) fn bre_to_ere(
 	pattern: &str,
 	backrefs: Backrefs,
 	lone_brace: LoneBrace,
 	haystack: Haystack,
 	escape_interval: EscapeInterval,
+	open_bracket: OpenBracket,
 ) -> Result<String, BreError> {
-	let (result, retained_open) =
-		translate_bre(pattern, backrefs, lone_brace, haystack, escape_interval, BracketMode::Normalize)?;
-	if !retained_open {
-		return Ok(result);
-	}
-	translate_bre(pattern, backrefs, lone_brace, haystack, escape_interval, BracketMode::KeepOpen)
-		.map(|(result, _)| result)
-}
-
-/// [`bre_to_ere`]'s translation, with each bracket expression written as
-/// `brackets` says, and whether one written as [`BracketMode::Normalize`]
-/// kept a `[` right after a byte outside ASCII.
-fn translate_bre(
-	pattern: &str,
-	backrefs: Backrefs,
-	lone_brace: LoneBrace,
-	haystack: Haystack,
-	escape_interval: EscapeInterval,
-	brackets: BracketMode,
-) -> Result<(String, bool), BreError> {
+	let brackets = match open_bracket {
+		OpenBracket::Escaped => BracketMode::Normalize,
+		OpenBracket::Kept => BracketMode::KeepOpen,
+	};
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
 
@@ -364,8 +373,6 @@ fn translate_bre(
 	// For the pattern and each open group: the groups closed before it, and
 	// those its finished alternatives closed.
 	let mut alternatives = vec![(0u16, 0u16)];
-	// Whether a bracket expression kept a `[` right after a byte outside ASCII.
-	let mut retained_open = false;
 	while let Some(c) = chars.next() {
 		let in_run = std::mem::replace(&mut after_anchor, starts_anchor(c, &chars));
 		if !in_run {
@@ -611,7 +618,6 @@ fn translate_bre(
 					// `]` is refused, as GNU refuses it, rather than passed
 					// through for `grep` to search as the text typed.
 					let bracket = take_bracket_expression(&mut chars, brackets)?;
-					retained_open |= bracket.retained_open;
 					result.push('[');
 					result.push_str(&bracket.body);
 					has_atom = true;
@@ -673,7 +679,7 @@ fn translate_bre(
 		}
 	}
 
-	Ok((result, retained_open))
+	Ok(result)
 }
 
 /// Whether a `\}` follows, which closes the interval a `\{` opens.
@@ -931,30 +937,26 @@ struct Bracket {
 	/// Whether it holds a range, such as `a-z`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep reads it"))]
 	range:                    bool,
-	/// Whether [`BracketMode::Normalize`] kept a bare `[` right after a byte
-	/// outside ASCII: then [`bre_to_ere`] and [`ere_to_rust`] write every
-	/// bracket expression of the pattern as before instead.
-	retained_open:            bool,
 }
 
 /// How [`take_bracket_expression`] writes a bracket expression's body.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BracketMode {
 	/// As written: for a caller that only reads it, such as
-	/// [`check_brackets`], and for every bracket expression of an ERE that
-	/// holds a retained `[` ([`ere_to_rust`]).
+	/// [`check_brackets`], and for every bracket expression of an ERE where a
+	/// `[` byte may not be a whole character ([`OpenBracket::Kept`],
+	/// [`ere_to_rust`]).
 	#[cfg_attr(
 		not(any(feature = "util.grep", feature = "util.sed")),
 		allow(dead_code, reason = "only grep and sed read a bracket expression as written")
 	)]
 	Verbatim,
 	/// With each `\` doubled and a leading `]` escaped, and every bare `[`
-	/// kept as it is: for every bracket expression of a BRE that holds a
-	/// retained `[` ([`bre_to_ere`]).
+	/// kept as it is: for every bracket expression of a BRE where a `[` byte
+	/// may not be a whole character ([`OpenBracket::Kept`], [`bre_to_ere`]).
 	KeepOpen,
-	/// As [`BracketMode::KeepOpen`], with each bare `[` escaped as `\[` but
-	/// one right after a byte outside ASCII, which is kept as it is and noted
-	/// in [`Bracket::retained_open`].
+	/// As [`BracketMode::KeepOpen`], with each bare `[` escaped as `\[`: where
+	/// each `[` byte is a whole character ([`OpenBracket::Escaped`]).
 	Normalize,
 }
 
@@ -969,12 +971,11 @@ enum BracketMode {
 /// it the way POSIX does: `\` has no special meaning inside a bracket
 /// expression, so it is doubled to stay a literal, a leading `]` is escaped
 /// rather than closing the expression, and a `[` that opens no `[:`, `[.` or
-/// `[=` is escaped rather than opening a nested set, but one right after a
-/// byte outside ASCII, which is kept as it is. Measured, `grep -c '[\(]'`
-/// selects lines holding a backslash OR a parenthesis, and `grep -c '[]x]'`
-/// selects lines holding a bracket or an `x`. [`BracketMode::KeepOpen`]
-/// rewrites the `\` and the leading `]` alone, and [`BracketMode::Verbatim`]
-/// copies the body as written.
+/// `[=` is escaped rather than opening a nested set. Measured,
+/// `grep -c '[\(]'` selects lines holding a backslash OR a parenthesis, and
+/// `grep -c '[]x]'` selects lines holding a bracket or an `x`.
+/// [`BracketMode::KeepOpen`] rewrites the `\` and the leading `]` alone, and
+/// [`BracketMode::Verbatim`] copies the body as written.
 fn take_bracket_expression(
 	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
 	mode: BracketMode,
@@ -999,15 +1000,11 @@ fn take_bracket_expression(
 	let (mut colon_last, mut other, mut structured) = (false, false, false);
 	let (mut folds_backwards, mut folds_backwards_in_ascii, mut backwards, mut range) =
 		(false, false, false, false);
-	let mut retained_open = false;
 	// The character the last member stands for, where it may start a range,
 	// and the start of a range whose `-` has been read.
 	let mut endpoint = leading_close.then_some(']');
 	let mut range_start = None;
-	// Whether the character read last is outside ASCII.
-	let mut after_non_ascii = false;
 	while let Some(c) = probe.next() {
-		let follows_non_ascii = std::mem::replace(&mut after_non_ascii, !c.is_ascii());
 		// The character this member stands for, where it may end a range.
 		let member = match c {
 			']' => {
@@ -1021,7 +1018,6 @@ fn take_bracket_expression(
 					folds_backwards_in_ascii,
 					backwards,
 					range,
-					retained_open,
 				});
 			},
 			'-' if range_start.is_none()
@@ -1070,17 +1066,12 @@ fn take_bracket_expression(
 				}
 			},
 			// Any other `[` is a member, escaped under `Normalize`, as the engine
-			// reads a bare one as the start of a nested set. One right after a
-			// byte outside ASCII is kept as it is, in every locale: in SJIS, BIG5
-			// and GB18030 that `[` can be the second byte of a character, and
-			// this writer reads bytes, not the locale's characters.
+			// reads a bare one as the start of a nested set. The other modes keep
+			// it as it is: in SJIS, BIG5 and GB18030 that `[` can be the second
+			// byte of a character, and this writer reads bytes, not the locale's
+			// characters.
 			'[' => {
-				if mode == BracketMode::Normalize && !follows_non_ascii {
-					body.push_str(r"\[");
-				} else {
-					retained_open |= mode == BracketMode::Normalize;
-					body.push('[');
-				}
+				body.push_str(if mode == BracketMode::Normalize { r"\[" } else { "[" });
 				Some(c)
 			},
 			_ => {
@@ -1621,47 +1612,28 @@ enum Operand {
 ///   [`EscapeInterval::BackReference`]). No operator after what matches
 ///   nothing makes it match the empty string.
 ///
-/// A bracket expression is written so the engine reads it as POSIX does: a
-/// `\` in it is a member, and so is a `]` first in it
-/// ([`take_bracket_expression`], [`BracketMode::Normalize`]). When a bracket
-/// expression of the ERE keeps a `[` right after a byte outside ASCII, every
-/// bracket expression of the ERE is copied as written instead
-/// ([`BracketMode::Verbatim`]), so the engine refuses it as before: a `\[`
-/// written for another `[` of that bracket expression, or in another one,
-/// could close the nested class that `[` opens in the engine, which would then
-/// report a match GNU grep does not.
+/// A bracket expression is written as `open_bracket` says
+/// ([`take_bracket_expression`]): where each `[` byte is a whole character
+/// ([`OpenBracket::Escaped`]) so the engine reads it as POSIX does, with its
+/// `\`, a leading `]` and a bare `[` as members ([`BracketMode::Normalize`]);
+/// elsewhere ([`OpenBracket::Kept`]) as written ([`BracketMode::Verbatim`]),
+/// as it was written before a bare `[` was escaped.
 #[cfg(feature = "util.grep")]
 pub(crate) fn ere_to_rust(
 	pattern: &str,
 	escape_interval: EscapeInterval,
+	open_bracket: OpenBracket,
 ) -> Result<std::borrow::Cow<'_, str>, BreError> {
-	let (mut result, retained_open) = translate_ere(pattern, escape_interval, BracketMode::Normalize)?;
-	if retained_open {
-		result = translate_ere(pattern, escape_interval, BracketMode::Verbatim)?.0;
-	}
-	Ok(if result == pattern {
-		std::borrow::Cow::Borrowed(pattern)
-	} else {
-		std::borrow::Cow::Owned(result)
-	})
-}
-
-/// [`ere_to_rust`]'s translation, with each bracket expression written as
-/// `brackets` says, and whether one written as [`BracketMode::Normalize`]
-/// kept a `[` right after a byte outside ASCII.
-#[cfg(feature = "util.grep")]
-fn translate_ere(
-	pattern: &str,
-	escape_interval: EscapeInterval,
-	brackets: BracketMode,
-) -> Result<(String, bool), BreError> {
+	let brackets = match open_bracket {
+		OpenBracket::Escaped => BracketMode::Normalize,
+		OpenBracket::Kept => BracketMode::Verbatim,
+	};
 	let mut result = String::with_capacity(pattern.len());
 	let mut chars = pattern.chars().peekable();
 	let mut operand = Operand::None;
 	// Whether the last token was an operator skipped for having nothing to
 	// repeat.
 	let mut skipped = false;
-	let mut retained_open = false;
 	while let Some(c) = chars.next() {
 		let after_skip = std::mem::replace(&mut skipped, false);
 		match c {
@@ -1761,7 +1733,6 @@ fn translate_ere(
 			},
 			'[' => {
 				let bracket = take_bracket_expression(&mut chars, brackets)?;
-				retained_open |= bracket.retained_open;
 				result.push('[');
 				result.push_str(&bracket.body);
 				operand = Operand::Atom;
@@ -1836,7 +1807,11 @@ fn translate_ere(
 		}
 	}
 
-	Ok((result, retained_open))
+	Ok(if result == pattern {
+		std::borrow::Cow::Borrowed(pattern)
+	} else {
+		std::borrow::Cow::Owned(result)
+	})
 }
 
 /// Whether an escaped digit comes before the `}` of the ERE interval after
@@ -1942,15 +1917,24 @@ mod tests {
 	use super::*;
 
 	/// The BRE as GNU sed reads it, where a `\{` with nothing to repeat is an
-	/// error.
+	/// error, in a locale where each `[` byte is a whole character.
 	fn ere(pattern: &str) -> String {
-		bre_to_ere(pattern, Backrefs::Supported, LoneBrace::Invalid, Haystack::Text, EscapeInterval::Text)
-			.expect("translatable")
+		ere_result(pattern).expect("translatable")
 	}
 
 	fn ere_err(pattern: &str) -> Option<BreError> {
-		bre_to_ere(pattern, Backrefs::Supported, LoneBrace::Invalid, Haystack::Text, EscapeInterval::Text)
-			.err()
+		ere_result(pattern).err()
+	}
+
+	fn ere_result(pattern: &str) -> Result<String, BreError> {
+		bre_to_ere(
+			pattern,
+			Backrefs::Supported,
+			LoneBrace::Invalid,
+			Haystack::Text,
+			EscapeInterval::Text,
+			OpenBracket::Escaped,
+		)
 	}
 
 	// Relocated from `sed`, which owned this translation before `grep` shared it.
@@ -2029,7 +2013,8 @@ mod tests {
 				Backrefs::Unsupported,
 				LoneBrace::Invalid,
 				Haystack::Lines,
-				EscapeInterval::Text
+				EscapeInterval::Text,
+				OpenBracket::Escaped
 			)
 			.expect("translatable"),
 			r"(a)\1"
@@ -2076,7 +2061,14 @@ mod tests {
 		assert_eq!(ere_err(r"a\{2\}"), None);
 		// GNU grep and nl read the same brace as text.
 		let literal = |pattern| {
-			bre_to_ere(pattern, Backrefs::Supported, LoneBrace::Literal, Haystack::Lines, EscapeInterval::Text)
+			bre_to_ere(
+				pattern,
+				Backrefs::Supported,
+				LoneBrace::Literal,
+				Haystack::Lines,
+				EscapeInterval::Text,
+				OpenBracket::Escaped,
+			)
 		};
 		assert_eq!(literal(r"^\{1,4\}"), Ok(r"^\{1,4\}".to_owned()));
 	}
@@ -2150,9 +2142,13 @@ mod tests {
 			("{3,}", "3,}"),
 			("(|{6})", "(|6})"),
 		] {
-			assert_eq!(ere_to_rust(pattern, EscapeInterval::Repeated).as_deref(), Ok(translated), "{pattern}");
+			let result = ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped);
+			assert_eq!(result.as_deref(), Ok(translated), "{pattern}");
 		}
-		assert_eq!(ere_to_rust("^{32768}", EscapeInterval::Repeated), Err(BreError::TooBig));
+		assert_eq!(
+			ere_to_rust("^{32768}", EscapeInterval::Repeated, OpenBracket::Escaped),
+			Err(BreError::TooBig)
+		);
 	}
 
 	#[cfg(feature = "util.grep")]
@@ -2184,7 +2180,10 @@ mod tests {
 			"^{}",
 			"{1a}",
 		] {
-			assert!(ere_to_rust(pattern, EscapeInterval::Repeated).is_ok(), "should accept {pattern}");
+			assert!(
+				ere_to_rust(pattern, EscapeInterval::Repeated, OpenBracket::Escaped).is_ok(),
+				"should accept {pattern}"
+			);
 		}
 	}
 

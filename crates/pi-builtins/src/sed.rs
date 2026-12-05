@@ -77,6 +77,12 @@ pub struct ProcessingContext {
 	/// `Substitution::addr_utf8`): asking can start the system's `locale`
 	/// utility, which no other `sed` run needs.
 	pub utf8_ctype:       Option<bool>,
+	/// How a BRE's bracket expressions write a bare `[`: as a member where the
+	/// shell's `LC_CTYPE` is UTF-8 and this process can tell
+	/// ([`crate::locale::ctype_is_utf8_here`]), and as before elsewhere. sed
+	/// reads a pattern and a line as UTF-8 characters, which is GNU sed's
+	/// reading only in a UTF-8 locale; elsewhere GNU sed reads bytes.
+	pub open_bracket:     crate::bre::OpenBracket,
 
 	// Other context
 	/// Currently processed input file name (not script) in quoted form
@@ -1383,6 +1389,7 @@ fn translate_regex(
 		crate::bre::LoneBrace::Invalid,
 		crate::bre::Haystack::Text,
 		crate::bre::EscapeInterval::Text,
+		context.open_bracket,
 	)
 	.map(Some)
 }
@@ -1458,7 +1465,8 @@ fn compile_addr_regex(
 	{
 		return Ok(None);
 	}
-	let translated = translate_bre(lines, line, pattern, crate::bre::Haystack::Lines)?;
+	let translated =
+		translate_bre(lines, line, pattern, crate::bre::Haystack::Lines, context.open_bracket)?;
 	build_regex(&translated, icase, true, context.utf8, false, escaped_u, byte_markers)
 		.map(Some)
 		.or_else(|msg| compilation_error(lines, line, msg))
@@ -1478,12 +1486,13 @@ fn utf8_reads_as_s(pattern: &str) -> bool {
 }
 
 /// The BRE `pattern` in the engine's syntax, its `` \` `` and `\'` written
-/// for `haystack`.
+/// for `haystack` and its bracket expressions as `open_bracket` says.
 fn translate_bre(
 	lines: &ScriptLineProvider,
 	line: &ScriptCharProvider,
 	pattern: &str,
 	haystack: crate::bre::Haystack,
+	open_bracket: crate::bre::OpenBracket,
 ) -> SedResult<String> {
 	crate::bre::bre_to_ere(
 		pattern,
@@ -1491,6 +1500,7 @@ fn translate_bre(
 		crate::bre::LoneBrace::Invalid,
 		haystack,
 		crate::bre::EscapeInterval::Text,
+		open_bracket,
 	)
 	.map_err(|e| {
 		compilation_error::<Regex>(lines, line, format!("invalid regex '{pattern}': {}", e.message()))
@@ -4347,7 +4357,10 @@ fn place_byte_markers(pattern: &mut String, markers: &[usize]) -> Option<u32> {
 /// sequences when a delimiter appears within a character class.
 /// While at it, handle escaped characters for the sake of consistency.
 /// An ERE (`regex_mode`) goes to the engine as it is, a BRE through
-/// [`crate::bre::bre_to_ere`].
+/// [`crate::bre::bre_to_ere`]. A `[` that opens no `[:`, `[.` or `[=` is a
+/// member, and the character after it is read as any other member is, as GNU
+/// sed reads it: in `[x[\t]` the `\t` is a TAB, and in `[x[]` the `]` closes
+/// the bracket expression.
 fn parse_character_class(
 	lines: &ScriptLineProvider,
 	line: &mut ScriptCharProvider,
@@ -4428,10 +4441,9 @@ fn parse_character_class(
 
 				continue;
 			}
-			// Not a POSIX construct — treat as literal
+			// Not a POSIX construct: the `[` alone is a member, and the next
+			// character is read as any other.
 			result.push('[');
-			result.push(marker);
-			line.advance();
 			continue;
 		}
 
@@ -11424,6 +11436,7 @@ fn build_context(matches: &ArgMatches, paths: &ShellPaths, utf8: Option<bool>) -
 		y_utf8:           utf8 != Some(false),
 		y_reverse:        utf8 == Some(true),
 		utf8_ctype:       None,
+		open_bracket:     crate::bre::OpenBracket::new(utf8 == Some(true)),
 
 		// Other context
 		input_name:           "<stdin>".to_string(),
@@ -12766,18 +12779,17 @@ mod tests {
 		assert_eq!((status, shown(&out)), (0, shown(expected)), "{}", capture.err());
 	}
 
-	/// A BRE that retains a bare `[` right after a byte outside ASCII in one of
-	/// its bracket expressions has every bracket expression written with its
-	/// bare `[` kept, as before, so sed refuses it (exit 1, "unclosed character
-	/// class") instead of closing a wrong nested class: `[é[[a]]` and
-	/// `[é[\t][b[]]`, as a substitution's regex and as an address. Where no
-	/// `[` is retained, a `[` after an ASCII byte is still escaped as `\[`, so
-	/// `[x[[a]]`, `[x[\t][b[]]` and `[a[\]]` keep GNU sed 4.9's answers.
-	/// Failure mode: escaping the other `[` while leaving the retained `[`
-	/// bare turned `[é[[a]]` into `[é[\[a]]`, so `s/[é[[a]]/X/` rewrote `é` to
-	/// `X` and `é]` to `X]`, where GNU sed leaves `é` and rewrites `é]` to `X`.
+	/// A BRE's bracket expressions read a bare `[` as a member where each `[`
+	/// byte is a whole character, as in C.UTF-8: `[é[[a]]` is the list of
+	/// `é`, `[` and `a` and then a `]`, and `[é[\t][b[]]` two lists and a `]`,
+	/// as a substitution's regex and as an address, as GNU sed 4.9 reads them;
+	/// so is a `[` after an ASCII byte (`[x[[a]]`, `[a[\]]`). Failure mode: a
+	/// `[` right after a byte outside ASCII was kept bare in every locale, so
+	/// sed refused these scripts ("unclosed character class", exit 1) where GNU
+	/// sed rewrites `é]` to `X`. Each expectation is GNU sed's measured answer,
+	/// its row id beside it, with nothing on stderr.
 	#[test]
-	fn a_retained_open_bracket_leaves_every_open_bracket_of_its_bre_bare() {
+	fn a_bare_open_bracket_in_a_bre_is_a_member_where_each_open_bracket_byte_is_a_character() {
 		let run = |args: &[&str], stdin: &str| {
 			let (mut host, capture) = Host::for_test("sed", stdin, "/");
 			host.set_test_var("LC_ALL", "C.UTF-8");
@@ -12789,46 +12801,131 @@ mod tests {
 			let status = Sed { matches: test_matches(args) }.run(&mut host);
 			(status, capture.out(), capture.err())
 		};
-		let refused: [(&[&str], &str); 6] = [
-			(&["s/[é[[a]]/X/"], "é\n"),
-			(&["s/[é[[a]]/X/"], "é]\n"),
-			(&[r"s/[é[\t][b[]]/X/"], "é\n"),
-			(&[r"s/[é[\t][b[]]/X/"], "é]\n"),
-			(&[r"s/[é[\t][b[]]/X/"], "[]\n"),
-			(&["-n", "/[é[[a]]/p"], "é\n"),
+		let rows: [(&[&str], &str, &str); 22] = [
+			(&["s/[é[[a]]/X/"], "é\n", "é\n"), // rxsed:sed:C.UTF-8:[é[[a]]:sed s:é
+			(&["s/[é[[a]]/X/"], "é]\n", "X\n"), // rxsed:sed:C.UTF-8:[é[[a]]:sed s:é]
+			(&["s/[é[[a]]/X/"], "éb]\n", "éb]\n"), // rxsed:sed:C.UTF-8:[é[[a]]:sed s:éb]
+			(&[r"s/[é[\t][b[]]/X/"], "é\n", "é\n"), // rxsed:sed:C.UTF-8:[é[\t][b[]]:sed s:é
+			(&[r"s/[é[\t][b[]]/X/"], "é]\n", "é]\n"), // rxsed:sed:C.UTF-8:[é[\t][b[]]:sed s:é]
+			(&[r"s/[é[\t][b[]]/X/"], "[]\n", "[]\n"), // rxsed:sed:C.UTF-8:[é[\t][b[]]:sed s:[]
+			(&[r"s/[é[\t][b[]]/X/"], "éb]\n", "X\n"), // rxsed:sed:C.UTF-8:[é[\t][b[]]:sed s:éb]
+			(&["s/[é[[]]/X/"], "é]\n", "X\n"), // rxsed:sed:C.UTF-8:[é[[]]:sed s:é]
+			(&["-n", "/[é[[a]]/p"], "é\n", ""), // rxsed:sedaddr:C.UTF-8:[é[[a]]:sed -n p:é
+			(&["-n", "/[é[[a]]/p"], "é]\n", "é]\n"), // rxsed:sedaddr:C.UTF-8:[é[[a]]:sed -n p:é]
+			// A `[` after an ASCII byte, as before.
+			(&["s/[x[[a]]/X/"], "a]\n", "X\n"), // rxsed:sed:C.UTF-8:[x[[a]]:sed s:a]
+			(&["s/[x[[a]]/X/"], "é\n", "é\n"), // rxsed:sed:C.UTF-8:[x[[a]]:sed s:é
+			(&[r"s/[x[\t][b[]]/X/"], "[]\n", "[]\n"), // rxsed:sed:C.UTF-8:[x[\t][b[]]:sed s:[]
+			(&[r"s/[x[\t][b[]]/X/"], "x\n", "x\n"), // rxsed:sed:C.UTF-8:[x[\t][b[]]:sed s:x
+			(&[r"s/[a[\]]/X/"], "a]\n", "X\n"), // rxsed:sed:C.UTF-8:[a[\]]:sed s:a]
+			(&[r"s/[a[\]]/X/"], "a\n", "a\n"), // rxsed:sed:C.UTF-8:[a[\]]:sed s:a
+			(&[r"s/[a[\]]/X/"], "\\[]\n", "\\X\n"), // rxsed:sed:C.UTF-8:[a[\]]:sed s:\[]
+			(&["-n", "/[x[[a]]/p"], "a]\n", "a]\n"), // rxsed:sedaddr:C.UTF-8:[x[[a]]:sed -n p:a]
+			(&["-n", "/[x[[a]]/p"], "é\n", ""), // rxsed:sedaddr:C.UTF-8:[x[[a]]:sed -n p:é
+			(&["-n", "/[x[[a]]/p"], "[]\n", "[]\n"), // rxsed:sedaddr:C.UTF-8:[x[[a]]:sed -n p:[]
+			(&["s/[é[[]]/X/"], "é\n", "é\n"), // rxsed:sed:C.UTF-8:[é[[]]:sed s:é
+			(&["s/[é[[]]/X/"], "[]\n", "X\n"), // rxsed:sed:C.UTF-8:[é[[]]:sed s:[]
 		];
-		for (args, stdin) in refused {
-			let (status, out, err) = run(args, stdin);
-			assert_eq!(
-				(status, out.as_str()),
-				(1, ""),
-				"LC_ALL=C.UTF-8 sed {args:?} on {stdin:?}: {err:?}"
-			);
-			assert!(
-				err.contains("unclosed character class"),
-				"LC_ALL=C.UTF-8 sed {args:?}: expected unclosed character class, got {err:?}"
-			);
-		}
-		// GNU sed 4.9's status and stdout, with nothing on stderr.
-		let controls: [(&[&str], &str, &str); 10] = [
-			(&["s/[x[[a]]/X/"], "a]\n", "X\n"),
-			(&["s/[x[[a]]/X/"], "é\n", "é\n"),
-			(&[r"s/[x[\t][b[]]/X/"], "[]\n", "[]\n"),
-			(&[r"s/[x[\t][b[]]/X/"], "x\n", "x\n"),
-			(&[r"s/[a[\]]/X/"], "a]\n", "X\n"),
-			(&[r"s/[a[\]]/X/"], "a\n", "a\n"),
-			(&[r"s/[a[\]]/X/"], "\\[]\n", "\\X\n"),
-			(&["-n", "/[x[[a]]/p"], "a]\n", "a]\n"),
-			(&["-n", "/[x[[a]]/p"], "é\n", ""),
-			(&["-n", "/[x[[a]]/p"], "[]\n", "[]\n"),
-		];
-		for (args, stdin, expected) in controls {
+		for (args, stdin, expected) in rows {
 			let (status, out, err) = run(args, stdin);
 			assert_eq!(
 				(status, out.as_str(), err.as_str()),
 				(0, expected, ""),
 				"LC_ALL=C.UTF-8 sed {args:?} on {stdin:?}"
 			);
+		}
+	}
+
+	/// In a bracket expression the character after a `[` that opens no `[:`,
+	/// `[.` or `[=` is read as any other member, as GNU sed 4.9 reads it: in
+	/// `[x[\t]` the `\t` is a TAB, and in `[x[]` the `]` closes the bracket
+	/// expression; `[:`, `[.` and `[=` keep their own reading. This holds as a
+	/// substitution's regex and as an address, and in a pattern space `N`
+	/// builds, under `M`, for a negated bracket expression. Failure mode: that
+	/// character was copied as typed, so `[x[\t]` held a backslash and a `t`
+	/// and no TAB, and in `[x[]`, `[[]`, `[a[]`, `[^[]` and `[][]` the `]` did
+	/// not close the bracket expression, which sed then refused. Each
+	/// expectation is GNU sed's measured answer in C.UTF-8, its row id beside
+	/// it.
+	#[test]
+	fn the_character_after_a_bare_open_bracket_is_read_as_any_member() {
+		let run = |args: &[&str], stdin: &str| {
+			let (mut host, capture) = Host::for_test("sed", stdin, "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			for var in ["LOCPATH", "PATH_LOCALE", "LOCALE_ARCHIVE", "GCONV_PATH"] {
+				if let Ok(value) = std::env::var(var) {
+					host.set_test_var(var, &value);
+				}
+			}
+			let status = Sed { matches: test_matches(args) }.run(&mut host);
+			(status, capture.out(), capture.err())
+		};
+		let rows: [(&[&str], &str, &str); 46] = [
+			(&[r"s/[x[\t]/X/"], "\t\n", "X\n"), // rzsed:shape:s:[x[\t]:TAB
+			(&[r"s/[x[\t]/X/"], "\\\n", "\\\n"), // rzsed:shape:s:[x[\t]:\
+			(&[r"s/[x[\t]/X/"], "t\n", "t\n"), // rzsed:shape:s:[x[\t]:t
+			(&[r"s/[x[\t][b[]]/X/"], "\\[]\n", "\\[]\n"), // rzsed:shape:s:[x[\t][b[]]:\[]
+			(&[r"s/[x[\t][b[]]/X/"], "\t[]\n", "X\n"), // rzsed:shape:s:[x[\t][b[]]:TAB[]
+			(&[r"s/[x[\t][b[]]/X/"], "t[]\n", "t[]\n"), // rzsed:shape:s:[x[\t][b[]]:t[]
+			(&["s/[x[]/X/"], "[\n", "X\n"), // rzsed:shape:s:[x[]:[
+			(&["s/[[]/X/"], "[\n", "X\n"), // rzsed:shape:s:[[]:[
+			(&[r"s/[x[\x41]/X/"], "A\n", "X\n"), // rzsed:shape:s:[x[\x41]:A
+			(&[r"s/[x[\x41]/X/"], "\\\n", "\\\n"), // rzsed:shape:s:[x[\x41]:\
+			(&["s/[a[]/X/"], "a]\n", "X]\n"), // rzsed:shape:s:[a[]:a]
+			(&["s/[^[]/X/"], "[]\n", "[X\n"), // rzsed:shape:s:[^[]:[]
+			(&["s/[[]]/X/"], "[]\n", "X\n"), // rzsed:shape:s:[[]]:[]
+			(&["s/[][]/X/"], "x]\n", "xX\n"), // rzsed:shape:s:[][]:x]
+			(&["s/[x[:alpha:]]/X/"], "a\n", "X\n"), // rzsed:shape:s:[x[:alpha:]]:a
+			(&["s/[x[:alpha:]]/X/"], ":\n", ":\n"), // rzsed:shape:s:[x[:alpha:]]::
+			(&[r"s/[x[\n]/X/"], "n\n", "n\n"), // rzsed:shape:s:[x[\n]:n
+			(&[r"s/[x[\n]/X/"], "\\\n", "\\\n"), // rzsed:shape:s:[x[\n]:\
+			(&[r"s/[x[\]]/X/"], "x]\n", "X\n"), // rzsed:shape:s:[x[\]]:x]
+			(&[r"s/[x[\]]/X/"], "]\n", "]\n"), // rzsed:shape:s:[x[\]]:]
+			(&["-n", r"/[x[\t]/p"], "\t\n", "\t\n"), // rzsed:shape:addr:[x[\t]:TAB
+			(&["-n", r"/[x[\t]/p"], "t\n", ""), // rzsed:shape:addr:[x[\t]:t
+			(&["-n", r"/[x[\t][b[]]/p"], "\t[]\n", "\t[]\n"), // rzsed:shape:addr:[x[\t][b[]]:TAB[]
+			(&["-n", r"/[x[\t][b[]]/p"], "\\[]\n", ""), // rzsed:shape:addr:[x[\t][b[]]:\[]
+			(&["-n", "/[x[]/p"], "[\n", "[\n"), // rzsed:shape:addr:[x[]:[
+			(&["-n", "/[[]/p"], "[\n", "[\n"), // rzsed:shape:addr:[[]:[
+			(&["-n", r"/[x[\x41]/p"], "A\n", "A\n"), // rzsed:shape:addr:[x[\x41]:A
+			(&["-n", r"/[x[\x41]/p"], "\\\n", ""), // rzsed:shape:addr:[x[\x41]:\
+			(&["-n", "/[a[]/p"], "a\n", "a\n"), // rzsed:shape:addr:[a[]:a
+			(&["-n", "/[^[]/p"], "[\n", ""), // rzsed:shape:addr:[^[]:[
+			(&["-n", "/[^[]/p"], "x\n", "x\n"), // rzsed:shape:addr:[^[]:x
+			(&["-n", "/[[]]/p"], "[]\n", "[]\n"), // rzsed:shape:addr:[[]]:[]
+			(&["-n", "/[[]]/p"], "[\n", ""), // rzsed:shape:addr:[[]]:[
+			(&["-n", "/[][]/p"], "]\n", "]\n"), // rzsed:shape:addr:[][]:]
+			(&["-n", "/[x[:alpha:]]/p"], "a\n", "a\n"), // rzsed:shape:addr:[x[:alpha:]]:a
+			(&["-n", r"/[x[\n]/p"], "n\n", ""), // rzsed:shape:addr:[x[\n]:n
+			(&["-n", r"/[x[\n]/p"], "x\n", "x\n"), // rzsed:shape:addr:[x[\n]:x
+			(&["-n", r"/[x[\]]/p"], "x]\n", "x]\n"), // rzsed:shape:addr:[x[\]]:x]
+			(&["-n", r"/[x[\]]/p"], "x\n", ""), // rzsed:shape:addr:[x[\]]:x
+			(&["N;s/[^[]$/X/Mg"], "a\nb\n", "X\nX\n"), // rzsed:nm:s:N;s/[^[]$/X/Mg:a|b
+			(&["N;s/[^[]$/X/Mg"], "x\n[\n", "X\n[\n"), // rzsed:nm:s:N;s/[^[]$/X/Mg:x|[
+			(&[r"N;s/^[^x[\t]/X/Mg"], "\t\nt\n", "\t\nX\n"), // rzsed:nm:s:N;s/^[^x[\t]/X/Mg:TAB|t
+			(&["N;s/[^x[]/X/Mg"], "[\na\n", "[\nX\n"), // rzsed:nm:s:N;s/[^x[]/X/Mg:[|a
+			(&["N;s/[^x[]/X/Mg"], "a\nb\n", "X\nX\n"), // rzsed:nm:s:N;s/[^x[]/X/Mg:a|b
+			(&[r"N;s/[^x[\n]/X/Mg"], "x\n[\n", "x\n[\n"), // rzsed:nm:s:N;s/[^x[\n]/X/Mg:x|[
+			(&[r"s/[x[\t]/X/"], "\\[]\n", "\\X]\n"), // rzsed:shape:s:[x[\t]:\[]
+		];
+		for (args, stdin, expected) in rows {
+			let (status, out, err) = run(args, stdin);
+			assert_eq!(
+				(status, out.as_str(), err.as_str()),
+				(0, expected, ""),
+				"LC_ALL=C.UTF-8 sed {args:?} on {stdin:?}"
+			);
+		}
+		// `[:` and `[.` with no terminator are refused, as GNU sed refuses them.
+		for args in [
+			&["s/[x[:]/X/"][..], // rzsed:shape:s:[x[:]:x
+			&["s/[x[./X/"],      // rzsed:shape:s:[x[.:x
+			&["-n", "/[x[:]/p"], // rzsed:shape:addr:[x[:]:x
+			&["-n", "/[x[./p"],  // rzsed:shape:addr:[x[.:x
+		] {
+			let (status, out, err) = run(args, "x\n");
+			assert_eq!((status, out.as_str()), (1, ""), "LC_ALL=C.UTF-8 sed {args:?}: {err:?}");
+			assert!(!err.is_empty(), "LC_ALL=C.UTF-8 sed {args:?}: no diagnostic");
 		}
 	}
 

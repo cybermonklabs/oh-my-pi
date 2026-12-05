@@ -38,11 +38,41 @@ pub(crate) fn shell_locale<'h>(host: &'h Host, category: &str) -> Option<&'h str
 }
 
 /// Whether a `language_TERRITORY[.codeset][@modifier]` name has a UTF-8
-/// codeset (`C.UTF-8` included).
+/// codeset (`C.UTF-8` and `en_US.utf8` included): the field after a `.` that
+/// comes before any `@`. A modifier is no codeset, so `ja_JP@utf8` and
+/// `x@UTF-8` have none, and `x.UTF-8@mod` has a UTF-8 one.
 pub(crate) fn codeset_is_utf8(name: &str) -> bool {
-	name.split(['.', '@']).nth(1).is_some_and(|codeset| {
+	let name = name.split_once('@').map_or(name, |(name, _)| name);
+	name.split_once('.').is_some_and(|(_, codeset)| {
 		codeset.eq_ignore_ascii_case("utf-8") || codeset.eq_ignore_ascii_case("utf8")
 	})
+}
+
+/// Whether each `[` byte of a pattern is a whole character in the shell's
+/// `LC_CTYPE`, which decides how grep writes a bracket expression's bare `[`
+/// (`crate::bre::OpenBracket`): grep reads a pattern byte by byte where each
+/// byte is a character. `single_byte` is whether [`single_byte_locale`] gives
+/// an answer, and `utf8_here` is [`ctype_is_utf8_here`]'s, both as the locale
+/// gives them, before any pattern is read.
+///
+/// True in a UTF-8 locale, where no second byte of a character is `[`, and
+/// where each byte is a character: no locale named, C, POSIX, or a byte locale
+/// libc loads here. Where this process cannot ask libc (`utf8_here` is
+/// `None`), true also where the name has a UTF-8 codeset
+/// ([`codeset_is_utf8`]): a UTF-8 name libc cannot load leaves a utility in
+/// the C locale, where each byte is a character too. False everywhere else:
+/// a multibyte locale that is not UTF-8 (Shift JIS, BIG5, GB18030, where the
+/// second byte of a character can be `[`), a name with no codeset, and a name
+/// whose codeset is not UTF-8. It starts no process: it reads the shell's
+/// `LC_CTYPE` name ([`shell_locale`]) and the two answers it is given.
+pub(crate) fn open_bracket_is_a_character(
+	host: &Host,
+	single_byte: bool,
+	utf8_here: Option<bool>,
+) -> bool {
+	utf8_here == Some(true)
+		|| single_byte
+		|| (utf8_here.is_none() && shell_locale(host, "LC_CTYPE").is_some_and(codeset_is_utf8))
 }
 
 /// The categories a locale environment names, with the mask `newlocale`

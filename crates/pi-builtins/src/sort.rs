@@ -7239,6 +7239,21 @@ mod tests {
 		}
 	}
 
+	// Failure mode: a locale name's codeset was read after its first `.` or
+	// `@`, so `LC_COLLATE=ja_JP@utf8`, whose `@utf8` is a modifier and no
+	// codeset, was read as UTF-8 and selected the UTF-8 collator, where the
+	// name names no codeset and sorts by bytes. `xx.UTF-8@mod` has a UTF-8
+	// codeset before its modifier (in `x.UTF-8@mod` the language `x` does not
+	// parse, which reads the name as the C locale). The names alone are read:
+	// no locale needs to be installed.
+	#[test]
+	fn the_collation_locale_reads_a_codeset_only_before_a_modifier() {
+		for (name, locale, utf8) in [("ja_JP@utf8", "ja-JP", false), ("xx.UTF-8@mod", "xx", true)] {
+			let parsed = crate::locale::parse_locale_name(name).map(|(read, is_utf8)| (read.to_string(), is_utf8));
+			assert_eq!(parsed, Some((locale.to_owned(), utf8)), "{name}");
+		}
+	}
+
 	// Failure mode: shifted collation at tertiary strength treated distinct
 	// punctuation-bearing paths as equal, so `sort -u` discarded records.
 	#[test]
