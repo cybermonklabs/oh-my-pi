@@ -2424,6 +2424,105 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(finalThinkingLevel).toBe(ThinkingLevel.High);
 	}, 60_000);
 
+	/** The error `#prepareAgentStart` throws once no attempt's override was prepared from the current base prompt. */
+	const POLICY_CHANGED =
+		"System prompt changed repeatedly during before_agent_start; original input was not delivered.";
+
+	it("O1: a prompt whose handler switches the model on every preparation attempt is refused after the last attempt and handed back", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-policy-changed-prompt-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		const prompt = "a prompt whose preparation switches the model";
+		let attempts = 0;
+		// Between runs a model switch serves the new model at once and rebuilds the base prompt (its Model line), so
+		// the base each attempt's override was prepared from is never current when the attempt ends.
+		const switchModelEveryAttempt: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt === prompt) {
+					attempts++;
+					const target = ctx.model?.id === "claude-sonnet-5-5" ? "claude-opus-5-5" : "claude-sonnet-5-5";
+					const model = ctx.modelRegistry.find("anthropic", target);
+					if (!model) throw new Error(`Expected ${target}`);
+					await pi.setModel(model);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		const dropped: string[] = [];
+		let failure: unknown;
+		let transcript = "";
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				session.setPromptDropped(handed => dropped.push(handed.text));
+				failure = await session.prompt(prompt).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				transcript = textOf(session.messages);
+			},
+			{
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				extensions: [switchModelEveryAttempt],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(attempts).toBe(3);
+		expect(failure).toMatchObject({ name: "AgentStartPolicyChangedError", message: POLICY_CHANGED });
+		expect(dropped).toEqual([prompt]);
+		expect(requests).toHaveLength(1);
+		expect(transcript).not.toContain(prompt);
+	}, 60_000);
+
+	it("O1: a retry's wake whose handler changes the active tools on every preparation attempt ends with the policy error and sends no request", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-policy-changed-wake-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		let attempts = 0;
+		// Inside the run a model switch only requests the next run's model, but a change of the active tools still
+		// rebuilds the base prompt, so the base each wake attempt's override was prepared from is never current.
+		const changeToolsEveryWake: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async event => {
+				if (event.reason === "wake") {
+					attempts++;
+					await pi.setActiveTools(attempts % 2 === 1 ? ["read"] : ["read", "edit"]);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let retried: boolean | undefined;
+		let finalError: string | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				retried = await session.retry();
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+			},
+			{
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				extensions: [changeToolsEveryWake],
+				replaceExtensions: true,
+				bindExtensions: true,
+				toolNames: ["read", "edit"],
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(retried).toBe(true);
+		expect(attempts).toBe(3);
+		expect(requests).toHaveLength(1);
+		expect(finalError).toBe(POLICY_CHANGED);
+	}, 60_000);
+
 	it("O1: a queued batch whose preparation throws rolls back its model switch and thinking level", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-throw-rollback-");
 		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
