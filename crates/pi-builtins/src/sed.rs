@@ -7667,6 +7667,7 @@ use regex_automata::{
 	},
 	util::{captures::Captures as LongestCaptures, syntax},
 };
+use regex_syntax::ast::{self, Ast};
 use crate::sed::error_handling::{SedError, SedResult};
 
 use crate::sed::fast_io::IOChunk;
@@ -8184,6 +8185,54 @@ fn compile_nested<T: Send>(pattern: &str, compile: impl FnOnce() -> T + Send) ->
 	})
 }
 
+/// `pattern`, in the `regex` crate's syntax, with each group after the ninth
+/// that captures written as one that does not (`(?:`). A script names groups
+/// 1 to 9 alone (`\1` to `\9`), and the engine keeps room for each group of a
+/// pattern in each state of a search: with groups nested 3,000 deep a search
+/// took some 560 MiB more at its peak, where GNU sed 4.9 takes 22 MiB in all.
+/// A pattern the parser refuses is left as it is, for the engine to refuse.
+fn capture_nine_groups(pattern: &str) -> std::borrow::Cow<'_, str> {
+	/// The `(` of each group after the ninth that captures, in order.
+	struct Late(Vec<usize>);
+	impl ast::Visitor for Late {
+		type Err = std::convert::Infallible;
+		type Output = Vec<usize>;
+
+		fn finish(self) -> Result<Vec<usize>, Self::Err> {
+			Ok(self.0)
+		}
+
+		fn visit_pre(&mut self, ast: &Ast) -> Result<(), Self::Err> {
+			if let Ast::Group(group) = ast
+				&& matches!(group.kind, ast::GroupKind::CaptureIndex(index) if index > 9)
+			{
+				self.0.push(group.span.start.offset);
+			}
+			Ok(())
+		}
+	}
+	// Fewer than ten `(` open fewer than ten groups.
+	if pattern.matches('(').nth(9).is_none() {
+		return std::borrow::Cow::Borrowed(pattern);
+	}
+	let Ok(tree) = ast::parse::ParserBuilder::new().nest_limit(NEST_LIMIT).build().parse(pattern) else {
+		return std::borrow::Cow::Borrowed(pattern);
+	};
+	let Ok(opens) = ast::visit(&tree, Late(Vec::new()));
+	if opens.is_empty() {
+		return std::borrow::Cow::Borrowed(pattern);
+	}
+	let mut written = String::with_capacity(pattern.len() + 2 * opens.len());
+	let mut copied = 0;
+	for open in opens {
+		written.push_str(&pattern[copied..=open]);
+		written.push_str("?:");
+		copied = open + 1;
+	}
+	written.push_str(&pattern[copied..]);
+	std::borrow::Cow::Owned(written)
+}
+
 impl Regex {
 	/// [`Regex::with_step`] with the step `pattern` itself takes: the tests
 	/// build their regexes so.
@@ -8204,7 +8253,9 @@ impl Regex {
 		if NEEDS_FANCY_RE.is_match(pattern) {
 			Ok(Self::Fancy(FancyRegex::new(&ensure_dotall(pattern))?))
 		} else if byte_markers.is_some() || NEEDS_RE.is_match(pattern) {
-			let spelled = spell_bytes(&ensure_dotall(pattern), byte_markers).into_owned();
+			let dotall = ensure_dotall(pattern);
+			let spelled = spell_bytes(&dotall, byte_markers);
+			let spelled = capture_nine_groups(&spelled).into_owned();
 			let (regex, longest) = compile_nested(&spelled, || {
 				let regex = ByteRegexBuilder::new(&spelled).nest_limit(NEST_LIMIT).build();
 				(regex, Longest::new(&spelled))
@@ -13335,6 +13386,44 @@ mod tests {
 		let err = capture.err();
 		assert_eq!((code, capture.out().as_str()), (1, ""), "{err}");
 		assert!(err.starts_with("sed: "), "{err}");
+	}
+
+	/// Groups nested 3,000 deep, in a pattern with no back-reference, are
+	/// matched within little memory, as GNU sed 4.9 matches them (in 22 MiB):
+	/// in an `s` command, in an ERE and in a BRE, where the replacement names
+	/// group 1 or 9, and in an address and the `s//` that reuses it. A script
+	/// names groups 1 to 9 alone, so the engine keeps room for no other.
+	/// Failure mode: it kept room for each of the 3,000 groups in each state
+	/// of a search, which took some 560 MiB more at its peak, near the 700 MiB
+	/// a process of the measures may take. The bound here is 128 MiB. Each
+	/// output is GNU sed 4.9's.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn groups_nested_three_thousand_deep_are_matched_within_little_memory() {
+		let ere = format!("{}a{}", "(".repeat(3_000), ")".repeat(3_000));
+		let bre = format!("{}a{}", r"\(".repeat(3_000), r"\)".repeat(3_000));
+		let peak_kib = || {
+			// SAFETY: rusage is an integer record that may be zero-initialized.
+			let mut usage = unsafe { std::mem::zeroed::<libc::rusage>() };
+			// SAFETY: usage is a valid writable rusage record.
+			assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) }, 0);
+			usage.ru_maxrss
+		};
+		let start = peak_kib();
+		for (args, out) in [
+			(vec!["-E".to_owned(), format!("s/{ere}/X/")], "X\nb\nXb\nxyz\n"),
+			(vec![format!("s/{bre}/X/")], "X\nb\nXb\nxyz\n"),
+			(vec!["-E".to_owned(), format!(r"s/{ere}/[\1]/")], "[a]\nb\n[a]b\nxyz\n"),
+			(vec![format!(r"s/{bre}/<\9>/")], "<a>\nb\n<a>b\nxyz\n"),
+			(vec!["-E".to_owned(), "-n".to_owned(), format!("/{ere}/p")], "a\nab\n"),
+			(vec!["-E".to_owned(), "-n".to_owned(), format!("/{ere}/{{s//X/p}}")], "X\nXb\n"),
+		] {
+			let args: Vec<&str> = args.iter().map(String::as_str).collect();
+			let (code, capture) = crate::host::run_util::<Sed>(&args, "a\nb\nab\nxyz\n", "/");
+			assert_eq!((code, capture.out().as_str()), (0, out), "{}", capture.err());
+		}
+		let grew = peak_kib() - start;
+		assert!(grew < 128 << 10, "the searches took {grew} KiB more at their peak");
 	}
 
 	/// GNU sed 4.9's answers. In a regex and a bracket expression `\u` and
