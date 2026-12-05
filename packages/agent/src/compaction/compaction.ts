@@ -1197,7 +1197,9 @@ export interface HandoffFromContextOptions {
  * cache-preserving context construction in the host (which owns the transform
  * pipeline) while this function centralizes the handoff request contract:
  * cache-first tool choice, one retry for auto-only `tool_choice` providers, one
- * retry with tool use off for a reply that stopped to call a tool, oneshot
+ * retry with `tool_choice: none` for a reply that stopped to call a tool (only
+ * on an Anthropic Messages model, and not after the auto-only retry; if that
+ * retry gets the auto-only 400, the earlier reply's text is kept), oneshot
  * telemetry, text-only extraction (which drops the reply's tool calls), and
  * provider-error mapping.
  */
@@ -1223,7 +1225,10 @@ export async function generateHandoffFromContext(
 		completeImpl: options.completeImpl,
 		retry: {},
 	});
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
+	// An endpoint that accepts only `auto` refuses `none` with a 400: ask again with `auto` and take that reply's
+	// text, dropping any tool call it makes, since a further `none` request would be refused the same way.
+	const refusedNone = response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response);
+	if (refusedNone) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
@@ -1231,17 +1236,25 @@ export async function generateHandoffFromContext(
 			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
 		);
 	}
-	// A reply that stopped to call a tool holds no finished document: ask once more with a hard `tool_choice: none`
-	// and the tools as they were. `none` forbids every call; taking the tools off instead would change the cached
-	// prefix from its first block, and a request whose history holds tool calls and results but declares no tools can
-	// be refused. That request writes the conversation to the cache again, but the handoff is not lost.
-	if (response.stopReason === "toolUse" && toolFreeTurn) {
-		response = await instrumentedCompleteSimple(
+	// On an Anthropic Messages model (`toolFreeTurn`), when no auto-only retry ran: a reply that stopped to call a tool
+	// holds no finished document, so ask once more with a hard `tool_choice: none` and the tools as they were. `none`
+	// forbids every call; taking the tools off instead would change the cached prefix from its first block, and a
+	// request whose history holds tool calls and results but declares no tools can be refused. That request writes the
+	// conversation to the cache again, but the handoff is not lost: if an endpoint that accepts only `auto` refuses
+	// this `none` with the same 400, keep the earlier reply's text. That endpoint accepted the earlier request, so it
+	// went out with no `tool_choice` (`auto`).
+	if (response.stopReason === "toolUse" && toolFreeTurn && !refusedNone) {
+		const toolCallReply = response;
+		const retryResponse = await instrumentedCompleteSimple(
 			model,
 			context,
 			{ ...requestOptions, toolFreeTurn: false },
 			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
 		);
+		response =
+			retryResponse.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(retryResponse)
+				? toolCallReply
+				: retryResponse;
 	}
 
 	if (response.stopReason === "error") {

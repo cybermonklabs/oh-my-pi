@@ -72,6 +72,54 @@ function getOpenAIModel(): Model {
 	return model;
 }
 
+/** A `/v1/messages` request body, as far as these tests read it. */
+interface WireRequest {
+	tools?: { name: string }[];
+	tool_choice?: unknown;
+}
+
+/** A streamed Anthropic reply of `blocks`, in order. */
+function sseBlocksReply(
+	blocks: { block: Record<string, unknown>; deltas: unknown[] }[],
+	stopReason = "end_turn",
+): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: "msg_1",
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0 },
+			},
+		},
+		...blocks.flatMap(({ block, deltas }, index) => [
+			{ type: "content_block_start", index, content_block: block },
+			...deltas.map(delta => ({ type: "content_block_delta", index, delta })),
+			{ type: "content_block_stop", index },
+		]),
+		{ type: "message_delta", delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: 3 } },
+		{ type: "message_stop" },
+	];
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/** A fetch for the real adapter that records each request and answers it with `reply` of its 1-based number and body. */
+function recordingFetch(reply: (turn: number, body: WireRequest) => Response) {
+	const requests: Request[] = [];
+	const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+		const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+		requests.push(request);
+		return reply(requests.length, (await request.clone().json()) as WireRequest);
+	};
+	return { requests, fetch };
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
 });
@@ -548,6 +596,91 @@ describe("handoff helpers", () => {
 			toolChoice: { type: "none" },
 		});
 		expect(document).toBe("## Goal\nGo on without tools");
+	});
+
+	test("generateHandoffFromContext keeps the auto reply's text on Anthropic after an auto-only tool_choice rejection", async () => {
+		// The Umans gateway runs its own `web_search`, so the handoff keeps `none`, which this endpoint refuses. The
+		// `auto` retry's text is the document even when that reply also calls a tool: a further `none` request would be
+		// refused the same way.
+		const umans = { ...getTestModel(), provider: "umans", baseUrl: "https://api.code.umans.ai" };
+		const { requests, fetch } = recordingFetch(turn =>
+			turn === 2
+				? sseBlocksReply(
+						[
+							{ block: { type: "text", text: "" }, deltas: [{ type: "text_delta", text: "## Goal\nGo on" }] },
+							{
+								block: { type: "tool_use", id: "toolu_1", name: "handoff_probe", input: {} },
+								deltas: [{ type: "input_json_delta", partial_json: "{}" }],
+							},
+						],
+						"tool_use",
+					)
+				: Response.json(
+						{
+							type: "error",
+							error: {
+								type: "invalid_request_error",
+								message: "Only a tool_choice of 'auto' is supported for this model",
+							},
+						},
+						{ status: 400 },
+					),
+		);
+		const context = {
+			systemPrompt: ["Live system prompt"],
+			tools: [createHandoffTool(), { ...createHandoffTool(), name: "web_search" }],
+			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
+		};
+
+		const document = await generateHandoffFromContext(context, umans, {
+			streamOptions: { apiKey: "test", fetch, headers: { "X-Umans-Websearch-Provider": "native" } },
+		});
+
+		const bodies = (await Promise.all(requests.map(request => request.json()))) as WireRequest[];
+		expect(bodies.map(body => body.tool_choice)).toEqual([{ type: "none" }, { type: "auto" }]);
+		expect(document).toBe("## Goal\nGo on");
+	});
+
+	test("generateHandoffFromContext keeps the first reply's text on Anthropic when the none retry gets an auto-only tool_choice rejection", async () => {
+		// With only the client's `handoff_probe`, the first request goes out with no `tool_choice` (which Anthropic
+		// reads as `auto`). If that reply stops for a tool call and the endpoint refuses the `none` retry with the
+		// auto-only 400, the handoff returns the first reply's text instead of throwing.
+		const { requests, fetch } = recordingFetch((_turn, body) =>
+			(body.tool_choice as { type?: string } | undefined)?.type === "none"
+				? Response.json(
+						{
+							type: "error",
+							error: {
+								type: "invalid_request_error",
+								message: "Only a tool_choice of 'auto' is supported for this model",
+							},
+						},
+						{ status: 400 },
+					)
+				: sseBlocksReply(
+						[
+							{ block: { type: "text", text: "" }, deltas: [{ type: "text_delta", text: "## Goal\nGo on" }] },
+							{
+								block: { type: "tool_use", id: "toolu_1", name: "handoff_probe", input: {} },
+								deltas: [{ type: "input_json_delta", partial_json: "{}" }],
+							},
+						],
+						"tool_use",
+					),
+		);
+		const context = {
+			systemPrompt: ["Live system prompt"],
+			tools: [createHandoffTool()],
+			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
+		};
+
+		const document = await generateHandoffFromContext(context, getTestModel(), {
+			streamOptions: { apiKey: "test", fetch },
+		});
+
+		expect(document).toBe("## Goal\nGo on");
+		const bodies = (await Promise.all(requests.map(request => request.json()))) as WireRequest[];
+		expect(bodies.map(body => body.tool_choice)).toEqual([undefined, { type: "none" }]);
 	});
 
 	test("generateHandoffFromContext surfaces unrelated provider 400 without retrying", async () => {
