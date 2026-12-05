@@ -1848,6 +1848,50 @@ fn resolve(
 	})
 }
 
+/// Whether `argv` resolves to an external program (a `PATH` search or path)
+/// rather than a shell function, builtin, or in-process host command that
+/// does not defer to `PATH` ([`Host::defers_to_path`]). With `detached` (or
+/// an already-detached caller lineage), [`Resolved::SelfShell`] resolves to
+/// `PATH` too, matching `lookup`.
+pub(super) fn runs_as_program(
+	k: &mut Kernel,
+	cx: &mut Cx<'_>,
+	vp: &Vproc,
+	argv: &[BString],
+	detached: bool,
+) -> Result<bool, StoreError> {
+	let Some(name) = argv.first() else {
+		return Ok(false);
+	};
+	let mode = exec::mode_of(vp);
+	let zsh = vp.mode.dialect() == crate::bash::ids::Dialect::Zsh;
+	let has_slash = names_path(k, name);
+	let posix =
+		state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Posix).unwrap_or(false);
+	let rctx = ResolveCtx { has_slash, via: Via::Plain };
+	let resolved = resolve(k, cx, vp, name, mode, rctx)?;
+	if !has_slash && posix && matches!(resolved, Resolved::Intrinsic(id) if is_special(id)) {
+		return Ok(false);
+	}
+	if (!has_slash || !posix) && (has_slash || !cx.host.preempts_functions(BStr::new(name))) {
+		let found = matches!(
+			state::record(cx.store, vp, Key::Func(BStr::new(name)))?,
+			Some(Record::Func { .. })
+		);
+		if found && (!zsh || !zsh_disabled(cx.store, vp, name)) {
+			return Ok(false);
+		}
+	}
+	Ok(match resolved {
+		Resolved::NotFound | Resolved::External(_) => true,
+		Resolved::SelfShell if detached || vp.lineage.detached => true,
+		Resolved::Tool(_) | Resolved::Native(_) | Resolved::SelfShell => {
+			cx.host.defers_to_path(BStr::new(name), argv)
+		},
+		Resolved::Intrinsic(_) | Resolved::Device(_) => false,
+	})
+}
+
 /// Resolve the command name: `command`/`builtin` prefixes, functions,
 /// the host's table, then a PATH search through the pollable `Fs`.
 fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool) -> Option<Flow> {
@@ -2033,8 +2077,13 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		// the name it was given, it clears the run's mark here, so the name
 		// that `command`, `builtin` or `exec` looks up next keeps bash's rule,
 		// as the name after a zsh precommand modifier does
-		// ([`zsh_precommands`]).
-		if !(via == Via::Plain && target.is_path_search()) && default_path_lookup(vp) {
+		// ([`zsh_precommands`]). A run that `exec`s its program
+		// ([`super::Script::refusal_to_host`]) keeps the mark for that
+		// `exec`'s lookup, which is the program's.
+		if !(via == Via::Plain && target.is_path_search())
+			&& default_path_lookup(vp)
+			&& !vp.runs.front().is_some_and(|run| run.refusal_to_host)
+		{
 			default_path_used(vp);
 		}
 		let s = st(vp);
@@ -2050,12 +2099,14 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		k.clock_stale();
 		// bash's `search_for_command`: a `PATH` in the command's temporary
 		// environment bypasses the hash table (lookup and insertion); on
-		// Windows `PATHEXT` changes the same answer.
+		// Windows `PATHEXT` changes the same answer. An `execvp` search
+		// bypasses it too: the program a wrapper stands for searches `PATH`.
 		let windows = k.engine.config().platform == crate::bash::ids::Platform::Windows;
 		let temp_path = st(vp)
 			.assigns
 			.iter()
 			.any(|(n, _)| n.as_slice() == b"PATH" || (windows && n.as_slice() == b"PATHEXT"));
+		let execvp = refusal_to_host(vp);
 		// The wrapper's own program, the lookup of its `"$@"`, with `PATH`
 		// absent from the program's environment
 		// ([`super::Script::default_path`]): `execvp`'s default search path,
@@ -2072,8 +2123,11 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		let name = sc.exec.as_ref().map_or_default(|e| e.argv[0].clone());
 		let direct = !windows && default_path_lookup(vp);
 		let execvp_default = direct && !name.contains(&b'/');
+		// Either is an `execvp` search: one rule for the hash table and the
+		// candidates.
+		let execvp_search = execvp || execvp_default;
 		if sc.io.as_ref().is_none_or(|io| io.search.is_none()) {
-			let hashed = if preferred || std_path || temp_path || execvp_default {
+			let hashed = if preferred || std_path || temp_path || execvp_search {
 				None
 			} else {
 				match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
@@ -2126,9 +2180,18 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 						&vp.cwd,
 						k.engine.config().platform,
 						&extensions,
+						execvp_search,
 					));
-					sc.io().search =
-						Some(PathSearch { cands, idx: 0, checking_exec: false, nonexec: None });
+					sc.io().search = Some(PathSearch {
+						cands,
+						idx: 0,
+						checking_exec: false,
+						nonexec: None,
+						denied: false,
+						execvp,
+						last_error: None,
+						exec_failed: false,
+					});
 				},
 			}
 		}
@@ -2148,13 +2211,19 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		let flow = match found {
 			None => None,
 			Some(Search::Found(path)) => {
-				sc.io().search = None;
+				// An `execvp` search stays for the spawn, which resumes it past a
+				// candidate whose `execve` fails with an error `execvp` passes
+				// over ([`spawned_external`]).
+				let io = sc.io();
+				if io.search.as_ref().is_some_and(|search| !search.execvp) {
+					io.search = None;
+				}
 				// bash hashes every command it finds in PATH (not with a
-				// temporary PATH, nor in `execvp`'s default).
+				// temporary PATH, nor for an `execvp` search).
 				// zsh `pathdirs` names (with a slash) are not hashed.
 				if !preferred
 					&& !temp_path
-					&& !execvp_default
+					&& !execvp_search
 					&& (vp.mode.dialect() != crate::bash::ids::Dialect::Zsh || !name.contains(&b'/'))
 					&& state::option(&mut k.root, cx.store, vp, crate::bash::store::OptId::Hashall)
 						.unwrap_or(true)
@@ -2171,23 +2240,42 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
 				None
 			},
-			Some(Search::NotFound) => {
-				sc.io().search = None;
+			Some(Search::NotFound { denied }) => {
+				let (last_error, exec_failed) = sc
+					.io()
+					.search
+					.take()
+					.map_or((None, false), |search| (search.last_error, search.exec_failed));
 				// The host's stand-in for a missing tool, unless a not-found
 				// hook handles it; `exec` keeps its not-found handling (a
 				// process image cannot be a native).
 				let exec = sc.exec.as_mut().expect("exec");
 				let rctx = ResolveCtx { has_slash: false, via: Via::Plain };
+				// What `execvp` would fail with ([`crate::sys::execvp_end`]); it
+				// is missing as for a name no `PATH` entry has (`ENOENT`), not
+				// at a candidate it found but could not use.
+				let end = crate::sys::execvp_end(denied, last_error.map(std::num::NonZeroI32::get));
+				let missing = end.kind() == std::io::ErrorKind::NotFound;
+				// A program a wrapper hands its command to (`timeout`, `nohup`:
+				// an `exec` whose refusal goes to the host) that `PATH` lacks
+				// (`ENOENT`), not one it found but could not use: as for a
+				// plain command, what the host has for it may run instead.
+				let wrapper_lacks = missing
+					&& !exec_failed
+					&& matches!(exec.control, Some(Transfer::Exec))
+					&& vp.runs.front().is_some_and(|run| run.refusal_to_host);
 				let target = if let Some(original) = fallback {
 					original
-				} else if exec.exec_as.is_none() && cx.host.defers_to_path(BStr::new(&name), &exec.argv)
+				} else if (exec.exec_as.is_none() || wrapper_lacks)
+					&& cx.host.defers_to_path(BStr::new(&name), &exec.argv)
 				{
 					// A deferred command whose shadowed program `PATH` lacks:
-					// the host's own command after all.
+					// the host's own command after all, also for a wrapper, as
+					// `env` runs it.
 					cx.host
 						.resolve(BStr::new(&name), exec::mode_of(vp), rctx)
 						.into()
-				} else if exec.exec_as.is_none()
+				} else if (exec.exec_as.is_none() || wrapper_lacks)
 					&& vp.lineage.detached
 					&& cx.host.resolve(BStr::new(&name), exec::mode_of(vp), rctx) == Resolved::SelfShell
 				{
@@ -2199,9 +2287,33 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				{
 					Target::Native(native)
 				} else {
+					// The error `execvp` returns: its number, with `EACCES` for
+					// the denied end, which carries none; `ENOENT` is the
+					// refusal's default.
+					#[cfg(unix)]
+					if let Some(errno) = end.raw_os_error().or_else(|| {
+						(end.kind() == std::io::ErrorKind::PermissionDenied).then_some(libc::EACCES)
+					}) && matches!(exec.control, Some(Transfer::Exec))
+						&& let Some(run) = vp.runs.front().filter(|run| run.refusal_to_host)
+					{
+						k.exec_refusals.insert(run.id, errno);
+					}
 					Target::NotFound
 				};
 				exec.target = Some(target);
+				None
+			},
+			Some(Search::Refused(errno)) => {
+				sc.io().search = None;
+				// `execvp`'s search ended at an entry it does not pass over
+				// (`ELOOP`, `ENAMETOOLONG`): the host reports that error (126).
+				#[cfg(unix)]
+				if let Some(run) = vp.runs.front() {
+					k.exec_refusals.insert(run.id, errno);
+				}
+				#[cfg(not(unix))]
+				let _ = errno;
+				sc.exec.as_mut().expect("exec").target = Some(Target::NotFound);
 				None
 			},
 			Some(Search::Pending(key)) => Some(Flow::Block(key)),
@@ -2350,6 +2462,30 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			run_builtin(k, vp, cx, line, IntrinsicId::Fg)
 		},
 		Target::NotFound | Target::Search if st(vp).exec_as.is_some() => {
+			// A host that reports what it cannot run (`timeout`, `nohup`,
+			// `env`) hears of it as `execvp` fails: with the error that ended
+			// the PATH search (`ELOOP`, `ENAMETOOLONG`: 126), else `EACCES`
+			// (126) when it met a candidate it could not execute (a
+			// directory, an unsearchable entry), else the last candidate's
+			// error (`ENOTDIR` for a `PATH` entry that is a file: 126;
+			// `ENOENT` for a missing file or `#!` interpreter: 127), with no
+			// diagnostic and without probing `cwd/name`.
+			#[cfg(unix)]
+			if refusal_to_host(vp) {
+				let errno = vp
+					.runs
+					.front()
+					.and_then(|run| k.exec_refusals.get(&run.id).copied())
+					.unwrap_or(libc::ENOENT);
+				if let Some(run) = vp.runs.front() {
+					k.exec_refusals.entry(run.id).or_insert(errno);
+				}
+				let s = st(vp);
+				s.status = if errno == libc::ENOENT { 127 } else { 126 };
+				s.stage = Stage::Output;
+				exec_failed(k, cx, vp);
+				return None;
+			}
 			// bash's `exec`: a name not found that is a directory "cannot
 			// execute" (126).
 			let name = argv0(vp);
@@ -2673,6 +2809,33 @@ fn spawned_external(
 	how: Spawned<'_>,
 ) -> Option<Flow> {
 	let Spawned { path, interp, child_redirs, argv } = how;
+	// The `execvp` search that found `path` ([`lookup`]), unless the spawn is
+	// tried again after the redirections.
+	let search = if child_redirs && spawned.is_err() {
+		None
+	} else {
+		scratch(vp).io.as_mut().and_then(|io| io.search.take())
+	};
+	if let (Err(err), Some(mut search)) = (&spawned, search)
+		&& refusal_to_host(vp)
+		&& !is_enoexec(err, k.engine.config().platform)
+		&& let Some(errno) = err.raw_os_error()
+		&& crate::sys::execvp_fatal(err).is_none()
+	{
+		// `execvp` goes on to the next `PATH` entry after an `execve` error it
+		// passes over (`ENOENT` for a missing `#!` interpreter, `EACCES`): so
+		// does the search, and its end reports what `execvp` would.
+		search.idx += 1;
+		search.checking_exec = false;
+		search.denied |= err.kind() == std::io::ErrorKind::PermissionDenied;
+		search.last_error = std::num::NonZeroI32::new(errno);
+		search.exec_failed = true;
+		scratch(vp).io().search = Some(search);
+		let s = st(vp);
+		s.target = Some(Target::Search);
+		s.stage = Stage::Lookup;
+		return None;
+	}
 	// A refused spawn (retried as a script, or reported) never makes the
 	// job a program: its `$!` readers need not wait for the rest.
 	if spawned.is_err() && !k.bangs.is_empty() {
@@ -2705,6 +2868,26 @@ fn spawned_external(
 			s.waiting = Some(Awaited::Ext { pid });
 			s.stage = Stage::Await;
 			k.emit_op(cx, vp, op.node, EventData::Spawn { pid, argv });
+		},
+		Err(err)
+			if refusal_to_host(vp)
+				&& err.raw_os_error().is_some()
+				&& !is_enoexec(&err, k.engine.config().platform) =>
+		{
+			// The host reports it in its own words (`timeout: failed to run
+			// command …`): no diagnostic, and the `exec` fails as a refused one
+			// does, with `execvp`'s status.
+			if let (Some(errno), Some(run)) = (err.raw_os_error(), vp.runs.front()) {
+				k.exec_refusals.insert(run.id, errno);
+			}
+			let s = st(vp);
+			s.status = if err.kind() == std::io::ErrorKind::NotFound {
+				127
+			} else {
+				126
+			};
+			s.stage = Stage::Output;
+			exec_failed(k, cx, vp);
 		},
 		Err(err)
 			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
@@ -2762,6 +2945,16 @@ fn spawned_external(
 		},
 	}
 	None
+}
+
+/// Whether the host hears of the failure of the `exec` running in `vp`
+/// instead of the user: it replaces a run submitted with
+/// [`Script::refusal_to_host`](crate::bash::Script::refusal_to_host). On Unix
+/// only, where the error is an `errno` the host reports as `execvp`'s.
+fn refusal_to_host(vp: &mut Vproc) -> bool {
+	cfg!(unix)
+		&& matches!(st(vp).control, Some(Transfer::Exec))
+		&& vp.runs.front().is_some_and(|run| run.refusal_to_host)
 }
 
 /// The failure of a prefix assignment to `UID`, `EUID`, `GID` or `EGID`
