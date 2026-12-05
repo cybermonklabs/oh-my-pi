@@ -2072,7 +2072,6 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		// mark for that `exec`'s lookup, which is the program's.
 		if !(via == Via::Plain && target.is_path_search())
 			&& default_path_lookup(vp)
-			&& !vp.runs.front().is_some_and(|run| run.refusal_to_host)
 		{
 			default_path_used(vp);
 		}
