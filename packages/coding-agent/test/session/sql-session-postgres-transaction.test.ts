@@ -151,6 +151,7 @@ const UNTITLED = { title: null, title_source: null, title_updated_at: null };
 /** The statements that make the store's tables, exactly as buildQueries gives them. */
 const SCHEMA = [
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms BIGINT NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT, byte_len BIGINT)',
+	'CREATE INDEX IF NOT EXISTS omp_session_files_cpath ON "public".omp_session_files (path COLLATE "C")',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_parts (path TEXT NOT NULL, start_offset BIGINT NOT NULL, content TEXT NOT NULL, PRIMARY KEY (path, start_offset))',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_blobs (sha256 TEXT PRIMARY KEY, content BYTEA NOT NULL, byte_len BIGINT NOT NULL, mime_type TEXT, created_ms BIGINT NOT NULL)',
 	'CREATE TABLE IF NOT EXISTS "public".omp_session_files_refs (path TEXT NOT NULL, sha256 TEXT NOT NULL, PRIMARY KEY (path, sha256))',
@@ -401,6 +402,17 @@ function answer(
 
 	if (INDEX_LOAD.test(sql)) {
 		return reply([...server.sessions].map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size })));
+	}
+	// A scoped load: the rows of the paths it names, or of the paths under the directory it names (its value that
+	// ends with the separator).
+	if (sql.startsWith(`SELECT path, mtime_ms, byte_len FROM ${SESSIONS} WHERE `)) {
+		const dir = strings.find(value => value.endsWith("/"));
+		const named = sql.includes(" WHERE path IN (");
+		return reply(
+			[...server.sessions]
+				.filter(([path]) => (named ? strings.includes(path) : dir !== undefined && path.startsWith(dir)))
+				.map(([path, size]) => ({ path, mtime_ms: 1, byte_len: size })),
+		);
 	}
 	if (FULL_READ.test(sql)) {
 		return reply(session === undefined ? [] : [{ kind: 0, start_offset: 0, content: "", ...UNTITLED }]);
@@ -793,6 +805,9 @@ async function openStore(
 	options: Partial<SqlSessionStorageOptions> = {},
 ): Promise<SqlSessionStorage> {
 	const storage = await SqlSessionStorage.create({ ...options, client: fake.client });
+	// A store loads no row when it opens; the cases drive paths the index load gives, as a store that loaded every
+	// row when it opened did.
+	await storage.refresh();
 	opened.push(storage);
 	return storage;
 }
@@ -1484,7 +1499,17 @@ describe("the client", () => {
 	});
 });
 
-type Operation = keyof SessionStorageBackend | keyof SessionBlobTier | "claim" | "acquire" | "heartbeat" | "release";
+/**
+ * Each backend operation, and the claim's; `scopeReads` is a property of the backend, and `claimsPath` reads only
+ * the store's own claims in memory, so neither is an operation.
+ */
+type Operation =
+	| Exclude<keyof SessionStorageBackend, "scopeReads" | "claimsPath">
+	| keyof SessionBlobTier
+	| "claim"
+	| "acquire"
+	| "heartbeat"
+	| "release";
 
 /** How the inventory drives the store to one operation's send sites. */
 interface Driver {

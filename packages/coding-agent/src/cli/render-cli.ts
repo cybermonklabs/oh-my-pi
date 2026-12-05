@@ -147,6 +147,7 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 
 	const storage = defaultSessionStorage();
 	const sourcePath = await resolveSessionFileArg(args.session, cwd);
+	await storage.load?.({ paths: [sourcePath] });
 	const sourceSize = storage.statSync(sourcePath).size;
 
 	// Copy before opening: SessionManager.open takes the single-writer lock and

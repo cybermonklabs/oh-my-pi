@@ -1120,6 +1120,9 @@ for (const way of ["fill", "append"] as const) {
 					await RedisSessionStorage.create({ client: admin, prefix, scanCount: 200 });
 				} else {
 					const s = await RedisSessionStorage.create({ client: admin, prefix });
+					// Changed: a store loads no path when it opens, and openWriter is synchronous, so load the
+					// directory the writers open their paths in first.
+					await s.load({ dirs: [DIR] });
 					for (const [index, body] of bodies.entries()) {
 						// Cut before the header line's newline, so the second append completes it (the script's own reading).
 						const firstNl = body.indexOf("\n");

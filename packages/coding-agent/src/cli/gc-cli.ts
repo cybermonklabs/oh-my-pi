@@ -984,8 +984,11 @@ async function runBlobGc(
 		// filesystem, so the census above proves nothing about a session stored
 		// there: read every path the store holds — subagents at any depth, custom
 		// `--session` paths, and rows whose path also names a stale local copy —
-		// so a reference in any of them keeps its blob.
+		// so a reference in any of them keeps its blob. The whole refresh comes
+		// first: such a store loads only the paths a process asks for, and a
+		// census of those alone would judge unused every blob the others name.
 		if (!(storage instanceof FileSessionStorage)) {
+			await storage.refresh?.();
 			const stored = storage.listAllSync?.();
 			if (stored === undefined) {
 				throw new Error(

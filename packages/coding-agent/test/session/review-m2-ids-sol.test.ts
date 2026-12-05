@@ -38,9 +38,15 @@ async function open(name: string, url: string) {
 	const client = new RedisClient(url);
 	const prefix = `review-sol:${crypto.randomUUID()}:`;
 	const storage = await RedisSessionStorage.create({ client, prefix });
+	// Stores open without loading paths; these cases open writers on P synchronously.
+	await storage.refresh({ paths: [P] });
 	return {
 		storage,
-		another: () => RedisSessionStorage.create({ client, prefix }),
+		another: async () => {
+			const other = await RedisSessionStorage.create({ client, prefix });
+			await other.refresh({ paths: [P] });
+			return other;
+		},
 		rows: async () => Object.entries(await client.hgetall(`${prefix}ids`)).sort(),
 		async [Symbol.asyncDispose]() {
 			await storage.drain().catch(() => {});
@@ -135,6 +141,8 @@ describe("redis script failures", () => {
 			const client = new RedisClient(process.env.OMP_TEST_REDIS_URL!);
 			const prefix = `review-sol:${crypto.randomUUID()}:`;
 			const storage = await RedisSessionStorage.create({ client, prefix });
+			// Load the writer's path before deliberately breaking the metadata key.
+			await storage.refresh({ paths: [P] });
 			try {
 				await client.set(prefix + "meta", "wrong type");
 				const writer = storage.openWriter(P);

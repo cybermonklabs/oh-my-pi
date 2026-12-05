@@ -74,16 +74,30 @@ afterEach(() => {
 	tempDir = undefined;
 });
 
-/** A store of `kind` that keeps an id table, a store to open beside it on the same tables or keys, and their disposal. */
-async function openStore(
-	store: (typeof STORES)[number],
-): Promise<{ storage: SessionStorage; another(): Promise<SessionStorage>; dispose(): Promise<void> }> {
+/**
+ * A store of `kind` that keeps an id table, a store to open beside it on the same tables or keys, a way to set a stored
+ * file's mtime directly, and their disposal.
+ *
+ * Changed: `setMtime`. On the merged code a write first reads its own path by its key (R2's load
+ * path), and that read raises the store's next mtime above the stored one, so a store that read a row at mtime m
+ * writes above m. The two rewrite cases set the rewritten row's mtime back to the first write's by a direct command
+ * on the fixture, so the rewrite still lands with the same size and mtime; every assertion is as the test was written.
+ */
+async function openStore(store: (typeof STORES)[number]): Promise<{
+	storage: SessionStorage;
+	another(): Promise<SessionStorage>;
+	setMtime(file: string, mtimeMs: number): Promise<void>;
+	dispose(): Promise<void>;
+}> {
 	if (store.kind === "redis") {
 		const client = new RedisClient(store.url ?? "");
 		const prefix = `omp-test:id-by-table:${crypto.randomUUID()}:`;
 		return {
 			storage: await RedisSessionStorage.create({ client, prefix }),
 			another: () => RedisSessionStorage.create({ client, prefix }),
+			async setMtime(file, mtimeMs) {
+				await client.send("HSET", [`${prefix}meta`, file, String(mtimeMs)]);
+			},
 			async dispose() {
 				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
 				if (keys.length > 0) await client.send("DEL", keys);
@@ -98,6 +112,9 @@ async function openStore(
 	return {
 		storage: await db.open({ claims: false }),
 		another: () => db.open({ claims: false }),
+		async setMtime(file, mtimeMs) {
+			await db.sql(`UPDATE ${db.table} SET mtime_ms = @1 WHERE path = @2`, [mtimeMs, file]);
+		},
 		async dispose() {
 			await db[Symbol.asyncDispose]();
 		},
@@ -145,7 +162,7 @@ describe("a lookup after another store rewrote a file with the same size and mti
 			`opens the session the file holds now, by its whole id and by an id prefix, on ${store.name}`,
 			async () => {
 				if (!tempDir) throw new Error("no temporary directory");
-				const { storage: byId, another, dispose } = await openStore(store);
+				const { storage: byId, another, setMtime, dispose } = await openStore(store);
 				const realNow = Date.now;
 				try {
 					// Each kind of lookup reads through a store of its own, whose listing cache only that kind
@@ -178,6 +195,7 @@ describe("a lookup after another store rewrote a file with the same size and mti
 					expect(await lookup(byPrefix, X.slice(0, 8))).toBe(`current.jsonl ${X}`);
 					const before = byId.statSync(file);
 					await writeAt(rewriter, Y);
+					await setMtime(file, time);
 					await byId.refresh?.();
 					const after = byId.statSync(file);
 					// The case holds only while a stat cannot tell the two bodies apart.
@@ -213,7 +231,7 @@ describe("a continuation search after another store rewrote a later file with th
 			`follows the continuation the stored bytes record, on ${store.name}`,
 			async () => {
 				if (!tempDir) throw new Error("no temporary directory");
-				const { storage: reader, another, dispose } = await openStore(store);
+				const { storage: reader, another, setMtime, dispose } = await openStore(store);
 				const realNow = Date.now;
 				try {
 					// Each write of a later file comes from a store of its own, opened before any write: a store
@@ -295,6 +313,7 @@ describe("a continuation search after another store rewrote a later file with th
 						const before = await followed();
 						const first = await stat();
 						await writeLater(to);
+						await setMtime(later, at);
 						// The case holds only while a stat cannot tell the two bodies apart.
 						expect(await stat()).toEqual(first);
 						results.push({ name, before, after: await followed() });
