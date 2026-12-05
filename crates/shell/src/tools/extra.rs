@@ -571,14 +571,13 @@ struct Lookup {
 }
 
 impl Lookup {
-	/// How `command` runs; when nothing has its name, the last `PATH`
-	/// candidate's error, as `execvp` ends with it (`NotFound` for a missing
-	/// file, `ENOTDIR` for an entry that is a file); `PermissionDenied` when
-	/// only files that cannot be executed have it; and the error that ends
-	/// `execvp`'s search ([`crate::sys::execvp_fatal`], such as `ELOOP`) where
-	/// the search meets one first. A `PATH` entry `execvp` passes over
-	/// unsearched ([`crate::sys::execvp_skips`]) has no candidate. A name with
-	/// a slash is not searched: its own error is the answer, as `execve`'s.
+	/// How `command` runs; when nothing has its name, the error `execvp` ends
+	/// with: the last `PATH` candidate's error (`NotFound` for a missing file,
+	/// `ENOTDIR` for an entry that is a file), or `PermissionDenied` when a
+	/// candidate was a file that cannot be executed. A candidate whose error
+	/// `execvp` does not pass over (`EPERM`, `ELOOP`, `ENAMETOOLONG`) ends the
+	/// search at once. A name with a slash is not searched: its own error is
+	/// the answer, as `execve`'s.
 	fn program(&self, command: &ShellCommand) -> io::Result<Program> {
 		if command.source().is_some() {
 			return Ok(Program::Line);
@@ -594,7 +593,7 @@ impl Lookup {
 		}
 		let cwd = command.dir().unwrap_or(&self.cwd);
 		if has_separator(name) {
-			return match executable(cwd.join(name), cwd, false) {
+			return match executable(cwd.join(name), cwd) {
 				Some(Candidate::Runs(file)) => Ok(Program::Path(file)),
 				Some(Candidate::Denied) => Err(io::ErrorKind::PermissionDenied.into()),
 				Some(Candidate::Refused(errno) | Candidate::Missing(errno)) => {
@@ -630,37 +629,26 @@ impl Lookup {
 			.unwrap_or(DEFAULT_PATH);
 		if builtin == Some(Builtin::Shell) {
 			// A builtin of the shell stands in for a program of its name, and
-			// runs unless `execvp` refuses the name on `PATH`: where it holds
-			// only files that cannot be executed under the name (`.` is a
-			// directory in each entry), or its search ends at an error.
-			return match path_refusal(path, cwd, name) {
-				Some(error) => Err(error),
-				None => Ok(Program::Builtin),
-			};
-		}
-		let mut denied = false;
-		// The last candidate's error, unless it was a missing file.
-		let mut last = None;
-		for dir in std::env::split_paths(OsStr::new(path)) {
-			if crate::sys::execvp_skips(dir.as_os_str().as_encoded_bytes()) {
-				continue;
+			// runs unless `execvp` refuses the name on `PATH` (Unix only):
+			// where it holds only files that cannot be executed under the name
+			// (`.` is a directory in each entry), or its search ends at an
+			// error other than `ENOENT`. A search that ends with `ENOENT` finds
+			// no program to stand in for, and the builtin runs.
+			if cfg!(unix)
+				&& let Err(error) = search(path, cwd, name)
+				&& error.kind() != io::ErrorKind::NotFound
+			{
+				return Err(error);
 			}
-			match executable(cwd.join(dir).join(name), cwd, true) {
-				Some(Candidate::Runs(file)) => return Ok(Program::Path(file)),
-				Some(Candidate::Denied) => denied = true,
-				Some(Candidate::Refused(errno)) => return Err(io::Error::from_raw_os_error(errno)),
-				Some(Candidate::Missing(errno)) => last = Some(errno),
-				None => last = None,
-			}
-		}
-		let end = crate::sys::execvp_end(denied, last);
-		// A deferred tool or extra whose program `PATH` lacks (`ENOENT`) runs
-		// after all, as ordinary dispatch falls back to it; where `PATH` holds
-		// one that cannot run, its error stays the answer.
-		if deferred && end.kind() == io::ErrorKind::NotFound {
 			return Ok(Program::Builtin);
 		}
-		Err(end)
+		match search(path, cwd, name) {
+			// A deferred tool or extra whose program `PATH` lacks (`ENOENT`)
+			// runs after all, as ordinary dispatch falls back to it; where
+			// `PATH` holds one that cannot run, its error stays the answer.
+			Err(error) if deferred && error.kind() == io::ErrorKind::NotFound => Ok(Program::Builtin),
+			found => found.map(Program::Path),
+		}
 	}
 
 	/// What runs `name` in-process: an engine intrinsic or a shell the engine
@@ -693,7 +681,7 @@ impl Lookup {
 enum Builtin {
 	/// A builtin of the shell or a shell the engine runs itself. It stands in
 	/// for the program of its name that `execvp` finds, so `PATH` can refuse
-	/// it ([`path_refusal`]).
+	/// it ([`search`]).
 	Shell,
 	/// A tool or an extra. No program has its name, and it runs in-process by
 	/// design, so `PATH` never refuses it; an option it does not implement
@@ -719,7 +707,7 @@ enum Candidate {
 	#[cfg_attr(not(unix), expect(dead_code, reason = "only Unix has execute bits"))]
 	Denied,
 	/// A path `execve` refuses with this error, which ends `execvp`'s search
-	/// (Unix only, [`crate::sys::execvp_fatal`]).
+	/// (Unix only; `EPERM`, `ELOOP`, `ENAMETOOLONG`).
 	#[cfg_attr(not(unix), expect(dead_code, reason = "only Unix searches as `execvp`"))]
 	Refused(i32),
 	/// A `PATH` candidate `execvp` passes over with this error, other than a
@@ -732,37 +720,14 @@ enum Candidate {
 /// What `path` names as a command, as `execve` would take it: `None` for
 /// nothing; [`Candidate::Denied`] for a directory, a file without an execute
 /// bit, or a path through a directory the user cannot search (`EACCES`);
-/// [`Candidate::Refused`] where `stat` fails with another error that is
-/// final. For a `PATH` candidate (`searched`), only an error `execvp` does
-/// not pass over is (`ELOOP`, `ENAMETOOLONG`), and one it passes over but a
-/// missing file is [`Candidate::Missing`]; for a name with a slash, which
-/// `execvp` hands to `execve` once, every error but `ENOENT` is final. Only
-/// on Linux is a script also refused for its `#!` interpreter
-/// ([`interpreted`]); elsewhere the run reports it.
+/// [`Candidate::Refused`] or [`Candidate::Missing`] where `stat` fails with
+/// another error ([`failed`]). Only on Linux is a script also refused for
+/// its `#!` interpreter ([`interpreted`]); elsewhere the run reports it.
 #[cfg(unix)]
-fn executable(path: PathBuf, cwd: &std::path::Path, searched: bool) -> Option<Candidate> {
+fn executable(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 	let meta = match std::fs::metadata(&path) {
 		Ok(meta) => meta,
-		// A path through a directory the user cannot search: `execve` fails
-		// with `EACCES`.
-		Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-			return Some(Candidate::Denied);
-		},
-		Err(error) if searched => {
-			return match crate::sys::execvp_fatal(&error) {
-				Some(errno) => Some(Candidate::Refused(errno)),
-				None => error
-					.raw_os_error()
-					.filter(|&errno| errno != libc::ENOENT)
-					.map(Candidate::Missing),
-			};
-		},
-		Err(error) => {
-			return error
-				.raw_os_error()
-				.filter(|&errno| errno != libc::ENOENT)
-				.map(Candidate::Refused);
-		},
+		Err(error) => return failed(&error),
 	};
 	if !runs(&meta) {
 		return Some(Candidate::Denied);
@@ -781,49 +746,67 @@ fn runs(meta: &std::fs::Metadata) -> bool {
 	meta.is_file() && meta.permissions().mode() & 0o111 != 0
 }
 
-/// What `execvp` refuses `name` with on `PATH` entries `path`, where no entry
-/// has it as an executable file before its search ends: the error that ends
-/// the search ([`crate::sys::execvp_fatal`], such as `ELOOP`), else
-/// `EACCES` where an entry has it only as a file that cannot be executed (a
-/// directory, a file without an execute bit, or a path through an entry the
-/// user cannot search). `None` where an entry has an executable file first,
-/// or none has the name, and on systems without execute bits. An entry
-/// `execvp` passes over unsearched ([`crate::sys::execvp_skips`]) counts for
-/// nothing.
+/// What a failed `stat` of a candidate, or of its `#!` interpreter, makes of
+/// the candidate, as `execve` fails with the same error and `execvp` takes
+/// it: `None` for `ENOENT`; [`Candidate::Denied`] for `EACCES`, a path
+/// through a directory the user cannot search; [`Candidate::Refused`] for an
+/// error that ends the search ([`crate::sys::execvp_fatal`], such as
+/// `EPERM` or `ELOOP`); [`Candidate::Missing`] for the others it passes over
+/// (`ENOTDIR`, `ESTALE`, `ENODEV`, `ETIMEDOUT`).
 #[cfg(unix)]
-fn path_refusal(path: &str, cwd: &std::path::Path, name: &OsStr) -> Option<io::Error> {
+fn failed(error: &io::Error) -> Option<Candidate> {
+	if error.raw_os_error() == Some(libc::EACCES) {
+		return Some(Candidate::Denied);
+	}
+	match crate::sys::execvp_fatal(error) {
+		Some(errno) => Some(Candidate::Refused(errno)),
+		None => error
+			.raw_os_error()
+			.filter(|&errno| errno != libc::ENOENT)
+			.map(Candidate::Missing),
+	}
+}
+
+/// Where `execvp` finds `name` on `PATH` entries `path`: the first entry's
+/// executable file, unless an error that ends the search comes first
+/// ([`crate::sys::execvp_fatal`], such as `EPERM` or `ELOOP`). Where none
+/// runs, the error the search ends with ([`crate::sys::execvp_end`]):
+/// `EACCES` where an entry has the name only as a file that cannot be
+/// executed (a directory, a file without an execute bit, or a path through
+/// an entry the user cannot search), else the last entry's error where the
+/// search passed over it (`ENOTDIR`: an entry that is a file), else
+/// `ENOENT`. On Linux, a script's `#!` interpreter counts too, through
+/// [`executable`]. An entry of `PATH_MAX` bytes or more is passed over and
+/// leaves the search as it was ([`crate::sys::execvp_skips`]).
+fn search(path: &str, cwd: &std::path::Path, name: &OsStr) -> io::Result<PathBuf> {
 	let mut denied = false;
+	// The last candidate's error, unless it was a missing file.
+	let mut last = None;
 	for dir in std::env::split_paths(OsStr::new(path)) {
 		if crate::sys::execvp_skips(dir.as_os_str().as_encoded_bytes()) {
 			continue;
 		}
-		match std::fs::metadata(cwd.join(dir).join(name)) {
-			Ok(meta) if runs(&meta) => return None,
-			Ok(_) => denied = true,
-			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => denied = true,
-			Err(error) => {
-				if let Some(errno) = crate::sys::execvp_fatal(&error) {
-					return Some(io::Error::from_raw_os_error(errno));
-				}
-			},
+		match executable(cwd.join(dir).join(name), cwd) {
+			Some(Candidate::Runs(file)) => return Ok(file),
+			Some(Candidate::Denied) => denied = true,
+			Some(Candidate::Refused(errno)) => return Err(io::Error::from_raw_os_error(errno)),
+			Some(Candidate::Missing(errno)) => last = Some(errno),
+			None => last = None,
 		}
 	}
-	denied.then(|| io::ErrorKind::PermissionDenied.into())
-}
-
-#[cfg(not(unix))]
-const fn path_refusal(_path: &str, _cwd: &std::path::Path, _name: &OsStr) -> Option<io::Error> {
-	None
+	Err(crate::sys::execvp_end(denied, last))
 }
 
 /// The executable file `path` as Linux's `execve` takes its `#!`
 /// interpreter: `None` where the interpreter is missing (`ENOENT`),
-/// [`Candidate::Denied`] where it cannot be executed or is empty (`EACCES`).
-/// The interpreter is read as the kernel reads it
+/// [`Candidate::Denied`] where it cannot be executed or is empty (`EACCES`),
+/// and what its `stat` error makes of the file otherwise, as `execve` fails
+/// with it ([`failed`]: [`Candidate::Missing`] for `ENOTDIR`, an interpreter
+/// under a file). The interpreter is read as the kernel reads it
 /// ([`crate::sys::shebang::exec_interpreter`]), and a relative one is looked
 /// up from `cwd`, the directory the command runs in, as the kernel looks it
 /// up. A file the kernel refuses with `ENOEXEC` (`execvp` runs it with
-/// `/bin/sh`), and any other failure, are left to the run.
+/// `/bin/sh`), and one whose head cannot be read, are left to the run.
 #[cfg(unix)]
 fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 	use std::os::unix::ffi::OsStrExt as _;
@@ -844,8 +827,7 @@ fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 	match std::fs::metadata(interpreter) {
 		Ok(meta) if runs(&meta) => Some(Candidate::Runs(path)),
 		Ok(_) => Some(Candidate::Denied),
-		Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-		Err(_) => Some(Candidate::Runs(path)),
+		Err(error) => failed(&error),
 	}
 }
 
@@ -853,7 +835,7 @@ fn interpreted(path: PathBuf, cwd: &std::path::Path) -> Option<Candidate> {
 /// appended (as a shell's `PATHEXT` search does, so `python3.11` finds
 /// `python3.11.exe`, not `python3.exe`); `None` for nothing (or a directory).
 #[cfg(not(unix))]
-fn executable(path: PathBuf, _cwd: &std::path::Path, _searched: bool) -> Option<Candidate> {
+fn executable(path: PathBuf, _cwd: &std::path::Path) -> Option<Candidate> {
 	if path.is_file() {
 		return Some(Candidate::Runs(path));
 	}
@@ -1119,17 +1101,74 @@ mod tests {
 		}
 	}
 
+	/// `Lookup::program` cases that no `env` suite test reaches: `ENOENT`
+	/// followed by a file entry (`missing:plain`), a name with a slash (not
+	/// searched), a script with no `#!` (`ENOEXEC`, which `execvp` runs with
+	/// `/bin/sh`), and, on Linux, a `#!` interpreter under a file with no
+	/// fallback entry, named with a slash, or for `sh` (a name the shell runs
+	/// itself, searched by the same [`search`]).
+	#[cfg(unix)]
+	#[test]
+	fn a_path_search_ends_with_the_error_execvp_ends_with() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let errno = |errno: i32| io::Error::from_raw_os_error(errno).kind();
+		let dir = tempfile::tempdir().unwrap();
+		let root = dir.path();
+		for sub in ["a", "b"] {
+			std::fs::create_dir(root.join(sub)).unwrap();
+		}
+		std::fs::write(root.join("plain"), "data").unwrap();
+		let bad_interp = format!("#!{}/plain/x\n", root.display());
+		for (name, text) in [
+			// Interpreters under a file (`ENOTDIR`).
+			("a/hop", bad_interp.as_str()),
+			("a/sh", bad_interp.as_str()),
+			("b/bare", "echo bare\n"),
+		] {
+			let path = root.join(name);
+			std::fs::write(&path, text).unwrap();
+			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+		}
+		let mut rows = vec![
+			// `ENOENT` followed by a file entry ends with `ENOTDIR`.
+			("missing:plain", "x", Err(errno(libc::ENOTDIR))),
+			// A name with a slash is not searched: its error is final.
+			("a", "./plain/x", Err(errno(libc::ENOTDIR))),
+			// No `#!` is `ENOEXEC`, which `execvp` runs with `/bin/sh`: it runs.
+			("a:b", "bare", Ok(())),
+		];
+		// Only on Linux does the lookup read a script's `#!` interpreter.
+		if cfg!(target_os = "linux") {
+			rows.extend([
+				("a", "hop", Err(errno(libc::ENOTDIR))),
+				// Likewise for the interpreter of a script named with a slash.
+				("a", "./a/hop", Err(errno(libc::ENOTDIR))),
+				// A name the shell runs itself counts it too, through `search`.
+				("a", "sh", Err(errno(libc::ENOTDIR))),
+			]);
+		}
+		for (path, name, expected) in rows {
+			let lookup = Lookup {
+				path:   Some(path.to_owned()),
+				cwd:    root.to_path_buf(),
+				config: ToolConfig::default(),
+			};
+			assert_eq!(lookup_outcome(&lookup, name), expected, "PATH={path} {name}");
+		}
+	}
+
 	#[cfg(not(unix))]
 	#[test]
 	fn a_dotted_name_runs_its_own_exe() {
 		let dir = tempfile::tempdir().unwrap();
 		std::fs::write(dir.path().join("python3.11.exe"), b"").unwrap();
 		std::fs::write(dir.path().join("python3.exe"), b"").unwrap();
-		let Some(Candidate::Runs(file)) = executable(dir.path().join("python3.11"), dir.path(), true)
+		let Some(Candidate::Runs(file)) = executable(dir.path().join("python3.11"), dir.path())
 		else {
 			panic!("python3.11 did not resolve");
 		};
 		assert_eq!(file, dir.path().join("python3.11.exe"));
-		assert!(executable(dir.path().join("missing"), dir.path(), true).is_none());
+		assert!(executable(dir.path().join("missing"), dir.path()).is_none());
 	}
 }
