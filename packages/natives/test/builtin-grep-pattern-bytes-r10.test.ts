@@ -18,6 +18,16 @@ import { runInChild } from "./builtin-child";
 // Deleted (part G4b): builtin grep: a back-reference beside a pattern byte that is not UTF-8, in the C.UTF-8 locale > printf 'caf\303\251\n' | LC_ALL=C.UTF-8 grep -c -e $'\303' -e '\(x\)\1' -e 'a\{2,1\}' 2>&1
 // Deleted (part G4b): builtin grep: a back-reference beside a pattern byte that is not UTF-8, in the C.UTF-8 locale > printf 'caf\303\251\n' | LC_ALL=C.UTF-8 grep -c -e $'\303' -e '\(x\)\2' 2>&1
 
+// Deleted: GNU grep's answer for these cases depends on its PCRE2 build: built
+// against PCRE2 10.43 or later, grep 3.11 turns UCP on and keeps only \d
+// ASCII; part G12b shrinks to \d, and these rows, which cannot go upstream,
+// are not carried.
+// Deleted (part G12b): builtin grep: -P on a line that is not UTF-8, in the C.UTF-8 locale > printf '\303\251\377\n' | LC_ALL=C.UTF-8 grep -P -c '^\w'
+// Deleted (part G12b): builtin grep: -P on a line that is not UTF-8, in the C.UTF-8 locale > printf '\303\251\377\n' | LC_ALL=C.UTF-8 grep -P -c '\w'
+// Deleted (part G12b): builtin grep: -P on a line that is not UTF-8, in the C.UTF-8 locale > printf '\303\251\377\n' | LC_ALL=C.UTF-8 grep -P -c '[[:alpha:]]'
+// Deleted (part G12b): builtin grep: -P on a line that is not UTF-8, in the C.UTF-8 locale > printf 'a\303\251\377\n' | LC_ALL=C.UTF-8 grep -P -cw a
+// Deleted (part G12b): builtin grep: -P on a line that is not UTF-8, in the C.UTF-8 locale > printf 'x\303\251y\377\n' | LC_ALL=C.UTF-8 grep -P -cw y
+
 let dir: string;
 
 beforeAll(async () => {
@@ -500,18 +510,9 @@ describe("builtin grep: -w with a word assertion beside a byte that is not UTF-8
 });
 
 describe("builtin grep: -P on a line that is not UTF-8, in the C.UTF-8 locale", () => {
-	// GNU grep 3.11 reads such a line under `-P` with PCRE2's UTF mode, and
-	// without its Unicode properties: `\w` and `[[:alpha:]]` hold no `é`,
-	// while `é` is a character, of either case, and no encoding error
-	// matches.
+	// GNU grep 3.11 reads such a line under `-P` with PCRE2's UTF mode: `é` is
+	// a character, of either case, and no encoding error matches.
 	cases([
-		// Regressed: `é` matched each, counted 1.
-		[String.raw`printf '\303\251\377\n' | LC_ALL=C.UTF-8 grep -P -c '^\w'`, "0\n", 1],
-		[String.raw`printf '\303\251\377\n' | LC_ALL=C.UTF-8 grep -P -c '\w'`, "0\n", 1],
-		[String.raw`printf '\303\251\377\n' | LC_ALL=C.UTF-8 grep -P -c '[[:alpha:]]'`, "0\n", 1],
-		// Regressed: the word test read `é` as a word character, counted 0.
-		[String.raw`printf 'a\303\251\377\n' | LC_ALL=C.UTF-8 grep -P -cw a`, "1\n", 0],
-		[String.raw`printf 'x\303\251y\377\n' | LC_ALL=C.UTF-8 grep -P -cw y`, "1\n", 0],
 		// Already GNU's answer, kept.
 		[String.raw`printf 'a\377\n' | LC_ALL=C.UTF-8 grep -P -cw a`, "1\n", 0],
 		[String.raw`printf 'a\377b\n' | LC_ALL=C.UTF-8 grep -P -c 'a.b'`, "0\n", 1],
@@ -563,16 +564,12 @@ describe("builtin grep: a back-reference among the patterns, on a line that is n
 });
 
 describe("builtin grep: a back-reference beside a pattern byte that is not UTF-8, in the C.UTF-8 locale", () => {
-	// GNU grep 3.11 counts 1: the byte 0xC3 starts `é`. PCRE2, which runs a
-	// back-reference, matches no such byte inside a character, so the
-	// builtin refuses the patterns, exit 2, with a message that names `grep`,
-	// rather than count 0.
-	const refused = String.raw`printf 'caf\303\251\n' | LC_ALL=C.UTF-8 grep -c -e $'\303' -e '\(x\)\1' 2>&1`;
-	it(refused, async () => {
+	// GNU grep 3.11 counts 1: the byte 0xC3 starts `é`.
+	const counted = String.raw`printf 'caf\303\251\n' | LC_ALL=C.UTF-8 grep -c -e $'\303' -e '\(x\)\1' 2>&1`;
+	it(counted, async () => {
 		// Regressed: counted 0, exit 1.
-		const { child, exitCode, output } = await runInChild(dir, refused, { stderr: true });
-		expect({ child, exitCode }).toEqual({ child: 0, exitCode: 2 });
-		expect(output.toString()).toMatch(/^grep: /);
+		const { child, exitCode, output } = await runInChild(dir, counted);
+		expect({ child, exitCode, output: output.toString() }).toEqual({ child: 0, exitCode: 0, output: "1\n" });
 	});
 });
 
