@@ -12,6 +12,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -44,7 +45,7 @@ import { textPredictKey } from "../../src/predict/protocol";
 import * as smolLmWeights from "../../src/predict/smollm-weights";
 import type { ToolSession } from "../../src/tools";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
-import { until } from "../fixtures/daemon-proc-harness";
+import { pidAlive, until } from "../fixtures/daemon-proc-harness";
 
 setDefaultTimeout(60_000);
 
@@ -567,20 +568,83 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 	it("has an older daemon wait what is left of the timeout from when the open is sent, after a reconnect that outlasts it", async () => {
 		const session = await serviceSession();
 		const client = await daemonClient();
+		const diagAt = { t0: performance.now() };
+		const diagState = globalThis as { __ompDiag?: (message: string) => void };
+		const watched = new Map<number, boolean>();
+		const watch = (pid: number | undefined): void => {
+			if (pid !== undefined && !watched.has(pid)) watched.set(pid, true);
+		};
+		const log = (message: string): void => {
+			process.stderr.write(`[diag +${Math.round(performance.now() - diagAt.t0)}ms] ${message}\n`);
+			const spawned = /^spawnDaemon pid (\d+)/.exec(message);
+			if (spawned) watch(Number(spawned[1]));
+		};
+		diagState.__ompDiag = log;
+		let socketExists: boolean | undefined;
+		let lastConnected: boolean | undefined;
+		let lastWelcome: number | undefined;
+		const poller = setInterval(() => {
+			for (const [pid, alive] of watched) {
+				const now = pidAlive(pid);
+				if (alive && !now) log(`pid ${pid} exited`);
+				watched.set(pid, now);
+			}
+			const exists = existsSync(daemonEndpoint());
+			if (exists !== socketExists) log(`socket ${daemonEndpoint()} exists ${exists}`);
+			socketExists = exists;
+			const connected = "connected" in client ? client.connected === true : undefined;
+			if (connected !== lastConnected) log(`client.connected ${connected}`);
+			lastConnected = connected;
+			try {
+				const pid = client.welcome.daemon.pid;
+				if (pid !== lastWelcome) log(`client.welcome daemon pid ${pid}`);
+				lastWelcome = pid;
+				watch(pid);
+			} catch {}
+		}, 25);
+		cleanups.push(async () => {
+			clearInterval(poller);
+			delete diagState.__ompDiag;
+			const roots = [
+				path.join(os.homedir(), ".omp"),
+				path.join(os.homedir(), ".local", "state", "omp"),
+				...(await fs.readdir(os.tmpdir()).catch(() => [] as string[]))
+					.filter(name => name.startsWith("omp-test-logs"))
+					.map(name => path.join(os.tmpdir(), name)),
+			];
+			log(`log roots ${roots.join(", ")}`);
+			for (const pid of watched.keys()) {
+				for (const root of roots) {
+					const files = await fs.readdir(root, { recursive: true }).catch(() => [] as string[]);
+					for (const file of files.filter(name => name.endsWith(`.${pid}.log`))) {
+						const text = await fs.readFile(path.join(root, file), "utf8").catch(() => "");
+						log(`log of pid ${pid} (${file}):\n${text.split("\n").slice(-40).join("\n")}`);
+					}
+				}
+			}
+		});
 		const lost = client.welcome.daemon.pid;
 		harness.track(lost);
+		watch(lost);
 		// The shared client loses its daemon, and starting the next one takes longer than the whole ready timeout. A real
 		// delay, as the client's start wait and the daemon it starts are real.
 		const claim = daemonLaunch.claimDaemonLaunch;
 		vi.spyOn(daemonLaunch, "claimDaemonLaunch").mockImplementation(async holdMs => {
+			const caller = (new Error().stack ?? "").split("\n").slice(2, 6).map(line => line.trim()).join(" <- ");
+			log(`claimDaemonLaunch called from ${caller}`);
 			await Bun.sleep(RECONNECT_MS);
-			return claim(holdMs);
+			const claimed = await claim(holdMs);
+			log(`claimDaemonLaunch returns ${claimed}`);
+			return claimed;
 		});
+		diagAt.t0 = performance.now();
+		log(`SIGKILL daemon pid ${lost}`);
 		process.kill(lost, "SIGKILL");
 		await until(
 			() => ("connected" in client && client.connected === false ? true : undefined),
 			"the client to see its daemon gone",
 		);
+		log("client sees its daemon gone");
 		const send = client.request.bind(client);
 		let wait: Extract<DaemonOp, { op: "wait" }> | undefined;
 		vi.spyOn(client, "request").mockImplementation(
@@ -589,11 +653,28 @@ describe.skipIf(process.platform === "win32")("a service's ready wait across clo
 				signal?: AbortSignal,
 				onSent?: () => void,
 			): Promise<DaemonResult<O["op"]>> => {
-				if (operation.op !== "wait") return send(operation, signal, onSent);
+				log(`request ${operation.op} (connected ${"connected" in client ? client.connected : "?"})`);
+				const sent = (): void => {
+					log(`request ${operation.op} sent`);
+					onSent?.();
+				};
+				const settle = <T>(promise: Promise<T>): Promise<T> =>
+					promise.then(
+						value => {
+							log(`request ${operation.op} answered`);
+							return value;
+						},
+						(error: unknown) => {
+							log(`request ${operation.op} failed: ${error instanceof Error ? error.message.slice(0, 120) : error}`);
+							throw error;
+						},
+					);
+				if (operation.op !== "wait") return settle(send(operation, signal, sent));
 				wait = operation as Extract<DaemonOp, { op: "wait" }>;
+				log(`wait timeoutMs ${wait.timeoutMs}`);
 				// The daemon stands in for an older one, which knows no launch timeout.
 				const older: O = { ...operation, launchTimeoutMs: undefined };
-				return send(older, signal, onSent);
+				return settle(send(older, signal, sent));
 			},
 		);
 		const abort = new AbortController();

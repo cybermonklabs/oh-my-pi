@@ -204,6 +204,11 @@ function spawnDaemon(): void {
 		detached: true,
 	});
 	child.unref();
+	diag(`spawnDaemon pid ${child.pid}`);
+}
+
+function diag(message: string): void {
+	(globalThis as { __ompDiag?: (message: string) => void }).__ompDiag?.(message);
 }
 
 function abortError(op: DaemonOp["op"]): Error {
@@ -682,6 +687,7 @@ class DaemonConnection implements DaemonClient {
 			token = existing;
 		}
 		let link = await this.#establish(token, this.#options.spawn ? "start" : "probe");
+		diag(`#connectOnce established; daemon build ${link.welcome.daemon.build}, older ${isOlderBuild(link.welcome.daemon.build)}`);
 		if (this.#options.upgrade && isOlderBuild(link.welcome.daemon.build)) {
 			link = await this.#upgrade(link, token);
 		}
@@ -702,6 +708,7 @@ class DaemonConnection implements DaemonClient {
 	async #establish(token: string, mode: DialMode): Promise<Link> {
 		// On the monotonic clock: a step of the wall clock neither holds this wait past START_TIMEOUT_MS nor ends it early.
 		const deadline = performance.now() + START_TIMEOUT_MS;
+		diag(`#establish begin mode ${mode}`);
 		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
@@ -710,6 +717,9 @@ class DaemonConnection implements DaemonClient {
 				conn = await dial();
 			} catch (error) {
 				lastError = toError(error);
+				if (launchCheckedAt === undefined || performance.now() - launchCheckedAt >= RESPAWN_MS) {
+					diag(`dial failed: ${lastError.message.slice(0, 80)}`);
+				}
 				// Starting a daemon cannot make a denied endpoint accessible.
 				if (mode === "probe" || isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
 				if (
@@ -719,26 +729,35 @@ class DaemonConnection implements DaemonClient {
 					// A recent failed start (ours or any other caller's) holds back the next one. Its record is
 					// on the wall clock, the one clock the processes share.
 					const failure = await readStartFailure();
+					diag(`readStartFailure ${failure ? JSON.stringify(failure) : "none"}`);
 					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
 					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
 					launchCheckedAt = performance.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
+					const handover = await liveHandover();
+					diag(`liveHandover ${handover ? JSON.stringify(handover) : "none"}`);
+					if (!handover && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
 				}
 			}
 			if (conn) {
 				try {
-					return await this.#bind(conn, token);
+					const bound = await this.#bind(conn, token);
+					diag(`#establish end: bound daemon pid ${bound.welcome.daemon.pid}`);
+					return bound;
 				} catch (error) {
+					diag(`#bind failed: ${toError(error).message.slice(0, 80)}`);
 					if (!(error instanceof DaemonTransientError) || mode === "probe") throw error;
 					// The answering daemon was exiting; the next one may need spawning.
 					lastError = error;
 					launchCheckedAt = undefined;
 				}
 			}
-			if (performance.now() >= deadline) throw unreachableError(lastError);
+			if (performance.now() >= deadline) {
+				diag(`#establish end: deadline, ${lastError?.message.slice(0, 80)}`);
+				throw unreachableError(lastError);
+			}
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}
