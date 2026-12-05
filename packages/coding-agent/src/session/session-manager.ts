@@ -5011,13 +5011,15 @@ export class SessionManager {
 		init: PersistedSessionInit | null;
 	} | null> {
 		let header: SessionHeader | undefined;
-		const initEntries: FileEntry[] = [];
+		let initEntry: FileEntry | undefined;
 		const visit = (entry: FileEntry): void => {
 			if (entry.type === "session") {
 				header ??= entry;
 				return;
 			}
-			if (entry.type === "session_init") initEntries.push(entry);
+			// A later session_init carries the same spawn spec plus the prompt
+			// state of a later model call; retain only that contract while peeking.
+			if (entry.type === "session_init") initEntry = entry;
 		};
 
 		try {
@@ -5029,7 +5031,7 @@ export class SessionManager {
 		if (!header) return null;
 		return {
 			cwd: header.cwd ?? getProjectDir(),
-			init: extractSessionInit(initEntries),
+			init: extractSessionInit(initEntry ? [initEntry] : []),
 		};
 	}
 	/**
@@ -5295,6 +5297,7 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.compactionThreshold !== undefined ? { compactionThreshold: entry.compactionThreshold } : undefined),
 			...(entry.workPoolYieldItems !== undefined ? { workPoolYieldItems: entry.workPoolYieldItems } : undefined),
 			...(entry.parentToolCallId !== undefined ? { parentToolCallId: entry.parentToolCallId } : undefined),
+			...(entry.spawnSpec !== undefined ? { spawnSpec: entry.spawnSpec } : undefined),
 		};
 	}
 	return init;

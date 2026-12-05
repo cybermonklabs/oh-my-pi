@@ -11,6 +11,9 @@
 
 - Fixed a background job or subagent's status chip appearing inside longer words in replies (a job named `run` chipped "running"), and inside code, paths and links
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a web slider finished by a press at the release has its value named in the drag's output ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- A subagent revived from its stored session after a restart now starts on the model, thinking level, settings, tools, prompt and wake limits of its spawn, as one revived in memory does ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+- A revived subagent whose stored model is gone or has no credential now resumes on the live parent's model with a warning that names the cause and both models; a per-call worker does too when its model cannot run under its effort ceiling (`task.maxEffort`, lowered per model by `task.maxEffortByModel`), when its grants and the parent's model's ceiling allow it ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+- An effort set on a live subagent with `agent://<id>/effort` now survives its revive ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
