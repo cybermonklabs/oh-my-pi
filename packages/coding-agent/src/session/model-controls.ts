@@ -376,6 +376,10 @@ export class ModelControls {
 		return roleThinkingLevelForModel(this.#host.settings, this.#host.modelRegistry.getAvailable(), model);
 	}
 
+	/**
+	 * `isCurrent`, when given, is asked right after the model's metadata loads: a `false` answer writes nothing and
+	 * returns `{ switched: false }`.
+	 */
 	async setModel(
 		model: Model,
 		role: string = "default",
@@ -383,6 +387,7 @@ export class ModelControls {
 			selector?: string;
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
+			isCurrent?: () => boolean;
 		},
 	): Promise<{ switched: boolean }> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
@@ -391,6 +396,7 @@ export class ModelControls {
 		}
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
+		if (options?.isCurrent?.() === false) return { switched: false };
 
 		this.#host.modelRegistry.clearSuppressedSelector(formatModelStringWithRouting(targetModel));
 		this.#host.clearActiveRetryFallback();
@@ -879,27 +885,44 @@ export class ModelControls {
 		};
 	}
 
-	/** Restores thinking state captured by {@link snapshotThinkingState}. */
+	/**
+	 * Restores thinking state captured by {@link snapshotThinkingState}, fitted to the current model and the effort
+	 * ceiling as {@link setThinkingLevel} fits a level: a rollback that kept a model the user picked meanwhile lands
+	 * the snapshot on a model it was not taken on.
+	 */
 	restoreThinkingState(snapshot: ThinkingStateSnapshot): void {
+		const model = this.#model;
+		const ceiling = this.#thinkingLevelCeiling;
+		let thinkingLevel: ThinkingLevel | undefined;
+		if (snapshot.autoThinking && snapshot.autoResolvedLevel === undefined) {
+			// Auto that no classification resolved yet thinks at the model's provisional level.
+			thinkingLevel = clampThinkingLevelToCeiling(model, resolveProvisionalAutoLevel(model), ceiling);
+		} else {
+			const resolved = resolveThinkingLevelForModel(
+				model,
+				clampThinkingLevelToCeiling(model, snapshot.thinkingLevel, ceiling),
+			);
+			thinkingLevel =
+				resolved === ThinkingLevel.Off ? resolved : clampThinkingLevelToCeiling(model, resolved, ceiling);
+		}
+		const autoResolvedLevel = snapshot.autoResolvedLevel === undefined ? undefined : toReasoningEffort(thinkingLevel);
 		const changed =
-			this.#thinkingLevel !== snapshot.thinkingLevel ||
+			this.#thinkingLevel !== thinkingLevel ||
 			this.#autoThinking !== snapshot.autoThinking ||
-			this.#autoResolvedLevel !== snapshot.autoResolvedLevel;
-		this.#thinkingLevel = snapshot.thinkingLevel;
+			this.#autoResolvedLevel !== autoResolvedLevel;
+		this.#thinkingLevel = thinkingLevel;
 		this.#autoThinking = snapshot.autoThinking;
-		this.#autoResolvedLevel = snapshot.autoResolvedLevel;
+		this.#autoResolvedLevel = autoResolvedLevel;
 		this.#autoBaseLevel = snapshot.autoBaseLevel;
 		this.#autoBaseLevelReleased = snapshot.autoBaseLevelReleased;
-		this.#applyThinkingLevelToAgent(snapshot.thinkingLevel);
+		this.#applyThinkingLevelToAgent(thinkingLevel);
 		if (changed) {
-			const configured: ConfiguredThinkingLevel | undefined = snapshot.autoThinking
-				? AUTO_THINKING
-				: snapshot.thinkingLevel;
-			this.#host.sessionManager.appendThinkingLevelChange(snapshot.thinkingLevel, configured);
+			const configured: ConfiguredThinkingLevel | undefined = snapshot.autoThinking ? AUTO_THINKING : thinkingLevel;
+			this.#host.sessionManager.appendThinkingLevelChange(thinkingLevel, configured);
 			this.#host.emit({
 				type: "thinking_level_changed",
-				thinkingLevel: snapshot.thinkingLevel,
-				...(snapshot.autoThinking ? { configured: AUTO_THINKING, resolved: snapshot.autoResolvedLevel } : {}),
+				thinkingLevel,
+				...(snapshot.autoThinking ? { configured: AUTO_THINKING, resolved: autoResolvedLevel } : {}),
 			});
 		}
 	}

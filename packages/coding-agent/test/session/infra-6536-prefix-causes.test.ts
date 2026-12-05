@@ -10,7 +10,12 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
-import { type AgentToolCall, TERMINAL_TOOL_RESULT_ABORT_REASON, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import {
+	type AgentMessage,
+	type AgentToolCall,
+	TERMINAL_TOOL_RESULT_ABORT_REASON,
+	ThinkingLevel,
+} from "@oh-my-pi/pi-agent-core";
 import { USELESS_NOTICE } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { AssistantMessage, Message, Model, ModelUsageHealth, ToolCall } from "@oh-my-pi/pi-ai";
 import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
@@ -35,12 +40,13 @@ import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/conte
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readDiscardedLaunch, TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	answer,
@@ -103,6 +109,35 @@ function twoClaudeModelsYml(): string {
       - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
       - {id: claude-sonnet-5-5, name: Claude Sonnet 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
 `;
+}
+
+/** {@link twoClaudeModelsYml} with a third Claude model that thinks only at `low` and `medium`. */
+function threeClaudeModelsYml(): string {
+	return `${twoClaudeModelsYml()}      - {id: claude-haiku-5-5, name: Claude Haiku 5.5, reasoning: true, thinking: {mode: anthropic-adaptive, efforts: [low, medium]}, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 1, output: 5, cacheRead: 0.1, cacheWrite: 1.25}}
+`;
+}
+
+/** A streamed assistant turn with no text or tool blocks, which triggers an `empty-stop-retry` continuation. */
+function emptyAssistantStop(turn: number): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: `msg_${turn}`,
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude-opus-5-5",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100 },
+			},
+		},
+		{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 0 } },
+		{ type: "message_stop" },
+	];
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
 /** How a gateway process of the suite below runs; see its `runProcess`. */
@@ -415,6 +450,207 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expectContinues(requests[0], requests[1]);
 		expectContinues(requests[1], requests[2]);
 		expect(copiesIn(requests[2]?.system, GUIDE)).toBe(1);
+	}, 60_000);
+
+	/**
+	 * Runs a stream guard's direct recovery against a fail-closed reserve account with a user steer queued right as the
+	 * recovery note appends, in a session `createAgentSession` builds with its built-in handlers left intact.
+	 */
+	async function runRefusedStreamGuardRecovery(dir: TempDir, extensions: ExtensionFactory[]) {
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		await Bun.write(dir.join("sample.txt"), "alpha\n");
+		type Summary = [role: string, stopReason: string | null, errorMessage: string | null];
+		const summary = (message: AgentMessage): Summary => [
+			message.role,
+			"stopReason" in message ? (message.stopReason ?? null) : null,
+			"errorMessage" in message ? (message.errorMessage ?? null) : null,
+		];
+		let reserve = false;
+		const trace: string[] = [];
+		let state: Summary[] = [];
+		let entries: Summary[] = [];
+		let steering: AgentMessage[] = [];
+		let stateError: string | undefined;
+		let hadBeforeAgentStartHandler = false;
+		const warnings: string[] = [];
+		const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+			warnings.push(message);
+		});
+		cleanups.push(() => warn.mockRestore());
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				hadBeforeAgentStartHandler = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+				session.subscribe(event => {
+					if (event.type === "agent_start" || event.type === "agent_end") trace.push(event.type);
+				});
+				// The user steers as the guard appends its recovery note, so the recovery run's first steering poll finds
+				// the steer.
+				const append = session.agent.appendMessage.bind(session.agent);
+				session.agent.appendMessage = message => {
+					append(message);
+					if (message.role === "custom" && message.customType === "streaming-edit-recovery") {
+						session.agent.steer({
+							role: "user",
+							content: [{ type: "text", text: "a steer queued for the recovery" }],
+							timestamp: Date.now(),
+						});
+					}
+				};
+				session.yieldQueue.register<string>("delivery", {
+					build: ([text]) => ({
+						role: "custom",
+						customType: "delivery",
+						content: text ?? "",
+						display: false,
+						attribution: "agent",
+						timestamp: Date.now(),
+					}),
+				});
+				session.yieldQueue.enqueue("delivery", "Fix sample.txt");
+				await session.waitForIdle();
+				state = session.messages.map(summary);
+				entries = session.sessionManager
+					.getEntries()
+					.flatMap(entry => (entry.type === "message" ? [summary(entry.message)] : []));
+				steering = [...session.agent.peekSteeringQueue()];
+				stateError = session.agent.state.error;
+			},
+			{
+				reply: turn => {
+					reserve = true;
+					return turn === 1 ? openFailingEditResponse(turn) : answer(turn, { cacheWriteTokens: 100 });
+				},
+				toolNames: ["read", "edit"],
+				extensions,
+				replaceExtensions: true,
+				settings: {
+					"edit.mode": "patch",
+					"edit.streamingAbort": true,
+					"todo.enabled": false,
+					"advisor.enabled": false,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+						const report: ModelUsageHealth = {
+							state: reserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: reserve ? "reserve" : "healthy",
+									remainingFraction: reserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+		return { requests, trace, state, entries, steering, stateError, warnings, hadBeforeAgentStartHandler };
+	}
+
+	it("O1: a stream guard's direct recovery that the fail-closed check refuses leaves a queued user steer queued, as the base does, with only built-in handlers", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-stream-guard-refused-steer-");
+		const result = await runRefusedStreamGuardRecovery(dir, []);
+
+		// Built-in autoresearch is still registered in the session, and its keeps-model mark leaves the run on the
+		// base's no-switch path: the check refuses before the dequeue, so the recovery run's one error turn has no
+		// input, the steer stays queued, and the guard's own call ends without an error of its own.
+		const refused = expect.stringContaining("Usage preflight blocked: ");
+		expect(result.hadBeforeAgentStartHandler).toBe(true);
+		expect(result.requests).toHaveLength(1);
+		// Each run publishes its end once the in-flight bracket around both ends: the guard's run and the recovery run.
+		expect(result.trace).toEqual(["agent_start", "agent_start", "agent_end", "agent_end"]);
+		expect(result.state).toEqual([
+			["custom", null, null],
+			["assistant", "aborted", "Streaming edit preview failed"],
+			["toolResult", null, null],
+			["custom", null, null],
+			["assistant", "error", refused],
+		]);
+		expect(result.entries).toEqual([
+			["assistant", "aborted", "Streaming edit preview failed"],
+			["toolResult", null, null],
+			["assistant", "error", refused],
+		]);
+		expect(result.steering.map(message => (message.role === "user" ? message.content : undefined))).toEqual([
+			[{ type: "text", text: "a steer queued for the recovery" }],
+		]);
+		expect(result.stateError).toContain("Usage preflight blocked: ");
+		expect(result.warnings).not.toContain("streaming edit recovery continue failed");
+	}, 60_000);
+
+	it("O1: a stream guard's direct recovery with a user before_agent_start handler is refused at step 4 with the steer delivered", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-stream-guard-refused-steer-user-handler-");
+		const result = await runRefusedStreamGuardRecovery(dir, [appendsGuide]);
+
+		// A user extension's before_agent_start handler puts the run in the can-switch column: the dequeue hook skips
+		// its check, so the steer is prepared and delivered with the error turn, leaving the steering queue empty.
+		const refused = expect.stringContaining("Usage preflight blocked: ");
+		expect(result.requests).toHaveLength(1);
+		expect(result.trace).toEqual(["agent_start", "agent_start", "agent_end", "agent_end"]);
+		expect(result.state).toEqual([
+			["custom", null, null],
+			["assistant", "aborted", "Streaming edit preview failed"],
+			["toolResult", null, null],
+			["custom", null, null],
+			["user", null, null],
+			["assistant", "error", refused],
+		]);
+		expect(result.entries).toEqual([
+			["assistant", "aborted", "Streaming edit preview failed"],
+			["toolResult", null, null],
+			["user", null, null],
+			["assistant", "error", refused],
+		]);
+		expect(result.steering).toEqual([]);
+		expect(result.stateError).toContain("Usage preflight blocked: ");
+		expect(result.warnings).not.toContain("streaming edit recovery continue failed");
+	}, 60_000);
+
+	it("O1: the marked built-in autoresearch handler still runs and adds its system prompt on a continuation after a base rebuild", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-autoresearch-still-runs-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let hasAny = false;
+		let maySwitch = true;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				hasAny = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+				maySwitch = session.extensionRunner?.hasHandlersThatMaySwitchModel("before_agent_start") ?? true;
+				session.sessionManager.appendCustomEntry("autoresearch-control", {
+					mode: "on",
+					goal: "cut tail latency",
+				});
+				await session.extensionRunner?.emit({ type: "session_start" });
+				await session.prompt("task");
+				await session.refreshBaseSystemPrompt();
+				expect(await session.retry()).toBe(true);
+				await session.waitForIdle();
+			},
+			{
+				extensions: [],
+				replaceExtensions: true,
+				bindExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(hasAny).toBe(true);
+		expect(maySwitch).toBe(false);
+		expect(requests).toHaveLength(2);
+		expect(copiesIn(requests[0]?.system, "Autoresearch Mode")).toBeGreaterThanOrEqual(1);
+		expect(copiesIn(requests[1]?.system, "Autoresearch Mode")).toBeGreaterThanOrEqual(1);
 	}, 60_000);
 
 	it("O1: a run whose pending steer is taken back before delivery still keeps the extension's system prompt", async () => {
@@ -2282,16 +2518,18 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 
 	it("O1: a wake that throws in the admission point rolls back the model switch, thinking level and retry-fallback state its handler made", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-wake-throw-rollback-");
-		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		await Bun.write(dir.join("models.yml"), threeClaudeModelsYml());
 		let sessionRef: AgentSession | undefined;
 		let attempts = 0;
-		// Every attempt switches to the other model, so the base prompt the wake was prepared from is never current
-		// when the attempt ends and the preparation throws `AgentStartPolicyChangedError` after its last attempt.
+		// Every attempt switches to another model, so the base prompt the wake was prepared from is never current when
+		// the attempt ends and the preparation throws `AgentStartPolicyChangedError` after its last attempt. The first
+		// switch goes to haiku: the base prompt's Model line names opus, the primary the fallback serves sonnet for,
+		// so a switch to opus would leave the base as it was.
 		const switchModelEveryWake: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				if (event.reason === "wake" && sessionRef) {
 					attempts++;
-					const target = ctx.model?.id === "claude-sonnet-5-5" ? "claude-opus-5-5" : "claude-sonnet-5-5";
+					const target = ctx.model?.id === "claude-haiku-5-5" ? "claude-sonnet-5-5" : "claude-haiku-5-5";
 					const model = ctx.modelRegistry.find("anthropic", target);
 					if (!model) throw new Error(`Expected ${target}`);
 					await pi.setModel(model);
@@ -2302,18 +2540,23 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		};
 		let finalModelId: string | undefined;
 		let finalThinkingLevel: ThinkingLevel | undefined;
+		let fallbackBeforeRetry: boolean | undefined;
+		let fallbackAfterRetry: boolean | undefined;
 		const { requests } = await runProcess(
 			dir,
 			undefined,
 			async session => {
 				sessionRef = session;
 				session.setThinkingLevel(ThinkingLevel.High);
+				// Opus is in reserve: the usage fallback runs this turn on sonnet and arms the retry-fallback state.
 				await session.prompt("task");
+				fallbackBeforeRetry = session.servingModel?.isFallback;
 				await session.refreshBaseSystemPrompt();
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
 				finalModelId = session.model?.id;
 				finalThinkingLevel = session.thinkingLevel;
+				fallbackAfterRetry = session.servingModel?.isFallback;
 			},
 			{
 				model: "claude-opus-5-5",
@@ -2321,14 +2564,40 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				replaceExtensions: true,
 				bindExtensions: true,
 				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
-				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+				settings: {
+					"retry.enabled": false,
+					"retry.modelFallback": true,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+					"retry.fallbackChains": { "anthropic/claude-opus-5-5": ["anthropic/claude-sonnet-5-5"] },
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const inReserve = opts?.modelId === "claude-opus-5-5";
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
 			},
 		);
 
 		expect(attempts).toBe(3);
+		expect(fallbackBeforeRetry).toBe(true);
 		expect(requests).toHaveLength(1);
-		expect(finalModelId).toBe("claude-opus-5-5");
+		expect(finalModelId).toBe("claude-sonnet-5-5");
 		expect(finalThinkingLevel).toBe(ThinkingLevel.High);
+		expect(fallbackAfterRetry).toBe(true);
 	}, 60_000);
 
 	it("O1: step 4 does not reuse a ready flag from a steer cleared while the dequeue hook awaited, in an IRC-wake run", async () => {
@@ -2639,6 +2908,1544 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(healthChecks).not.toContain("claude-sonnet-5-5");
 		expect(healthChecks.length).toBeGreaterThanOrEqual(3);
 	}, 60_000);
+
+	it("O1: a user's model switch made while a withdrawn steer's handlers await stays, and the handler's own thinking change is undone", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-user-change-during-handlers-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		const handlerWaiting = Promise.withResolvers<void>();
+		const userDone = Promise.withResolvers<void>();
+		const lowerThinkingAndWait: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async event => {
+				if (event.reason === "prompt" && event.prompt.includes("steer withdrawn while its handlers await")) {
+					pi.setThinkingLevel(ThinkingLevel.Low);
+					handlerWaiting.resolve();
+					await userDone.promise;
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalModelId: string | undefined;
+		let finalThinkingLevel: ThinkingLevel | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("task");
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "steer withdrawn while its handlers await" }],
+					timestamp: Date.now(),
+				});
+				const followUp = session.followUp("plain follow-up behind the withdrawn steer");
+				await handlerWaiting.promise;
+				// While the steer's handler awaits, the user switches the model and then takes the steer back.
+				const sonnet = session.modelRegistry.find("anthropic", "claude-sonnet-5-5");
+				if (!sonnet) throw new Error("Expected claude-sonnet-5-5");
+				await session.setModel(sonnet);
+				session.agent.clearSteeringQueue();
+				userDone.resolve();
+				await followUp;
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalThinkingLevel = session.thinkingLevel;
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [lowerThinkingAndWait],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(requests).toHaveLength(2);
+		expect((requests[1] as MessagesRequest & { model?: string }).model).toBe("claude-sonnet-5-5");
+		expect(finalModelId).toBe("claude-sonnet-5-5");
+		expect(finalThinkingLevel).toBe(ThinkingLevel.High);
+	}, 60_000);
+
+	it("O1: a thinking level the user sets while a withdrawn steer's model undo awaits stays", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-user-thinking-during-undo-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		const handlerWaiting = Promise.withResolvers<void>();
+		const steerWithdrawn = Promise.withResolvers<void>();
+		const undoSwitched = Promise.withResolvers<void>();
+		const switchLowerAndWait: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("steer withdrawn while its handlers await")) {
+					const sonnet = ctx.modelRegistry.find("anthropic", "claude-sonnet-5-5");
+					if (!sonnet) throw new Error("Expected claude-sonnet-5-5");
+					await pi.setModel(sonnet);
+					pi.setThinkingLevel(ThinkingLevel.Low);
+					handlerWaiting.resolve();
+					await steerWithdrawn.promise;
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrawn = false;
+		let finalModelId: string | undefined;
+		let finalThinkingLevel: ThinkingLevel | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("task");
+				session.subscribe(event => {
+					// The rollback's undo switches back to opus; the rest of the undo still awaits after this event.
+					if (withdrawn && event.type === "model_changed" && session.model?.id === "claude-opus-5-5") {
+						undoSwitched.resolve();
+					}
+				});
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "steer withdrawn while its handlers await" }],
+					timestamp: Date.now(),
+				});
+				const followUp = session.followUp("plain follow-up behind the withdrawn steer");
+				await handlerWaiting.promise;
+				session.agent.clearSteeringQueue();
+				withdrawn = true;
+				steerWithdrawn.resolve();
+				await undoSwitched.promise;
+				// While the undo awaits, the user picks a thinking level.
+				session.setThinkingLevel(ThinkingLevel.Medium);
+				await followUp;
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalThinkingLevel = session.thinkingLevel;
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [switchLowerAndWait],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(finalModelId).toBe("claude-opus-5-5");
+		expect(finalThinkingLevel).toBe(ThinkingLevel.Medium);
+		expect(requests).toHaveLength(2);
+		expect((requests[1] as MessagesRequest & { model?: string }).model).toBe("claude-opus-5-5");
+	}, 60_000);
+
+	it("O1: a model the user picks while a withdrawn steer's model undo awaits gets no retry-fallback state", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-user-model-during-undo-");
+		await Bun.write(dir.join("models.yml"), threeClaudeModelsYml());
+		const handlerWaiting = Promise.withResolvers<void>();
+		const steerWithdrawn = Promise.withResolvers<void>();
+		const undoSwitched = Promise.withResolvers<void>();
+		const switchToPrimaryAndWait: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("steer withdrawn while its handlers await")) {
+					const opus = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
+					if (!opus) throw new Error("Expected claude-opus-5-5");
+					await pi.setModel(opus);
+					handlerWaiting.resolve();
+					await steerWithdrawn.promise;
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrawn = false;
+		let fallbackBeforeSteer: boolean | undefined;
+		let finalModelId: string | undefined;
+		let fallbackAfterSteer: boolean | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				// Opus is in reserve: the usage fallback runs this turn on sonnet and arms the retry-fallback state.
+				await session.prompt("task");
+				fallbackBeforeSteer = session.servingModel?.isFallback;
+				session.subscribe(event => {
+					// The rollback's undo switches back to sonnet; the rest of the undo still awaits after this event.
+					if (withdrawn && event.type === "model_changed" && session.model?.id === "claude-sonnet-5-5") {
+						undoSwitched.resolve();
+					}
+				});
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "steer withdrawn while its handlers await" }],
+					timestamp: Date.now(),
+				});
+				const followUp = session.followUp("plain follow-up behind the withdrawn steer");
+				await handlerWaiting.promise;
+				session.agent.clearSteeringQueue();
+				withdrawn = true;
+				steerWithdrawn.resolve();
+				await undoSwitched.promise;
+				// While the undo awaits, the user picks another model, as `/model` does.
+				const haiku = session.modelRegistry.find("anthropic", "claude-haiku-5-5");
+				if (!haiku) throw new Error("Expected claude-haiku-5-5");
+				await session.setModel(haiku);
+				await followUp;
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				fallbackAfterSteer = session.servingModel?.isFallback;
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [switchToPrimaryAndWait],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: {
+					"retry.enabled": false,
+					"retry.modelFallback": true,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+					"retry.fallbackChains": { "anthropic/claude-opus-5-5": ["anthropic/claude-sonnet-5-5"] },
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const inReserve = opts?.modelId === "claude-opus-5-5";
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(fallbackBeforeSteer).toBe(true);
+		expect(finalModelId).toBe("claude-haiku-5-5");
+		expect(fallbackAfterSteer).toBe(false);
+		expect(requests).toHaveLength(2);
+		expect((requests[1] as MessagesRequest & { model?: string }).model).toBe("claude-haiku-5-5");
+	}, 60_000);
+
+	it("O1: a thinking level a rollback brings back onto a model the user picked meanwhile is fitted to that model", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-restored-thinking-fitted-");
+		await Bun.write(dir.join("models.yml"), threeClaudeModelsYml());
+		const handlerWaiting = Promise.withResolvers<void>();
+		const userDone = Promise.withResolvers<void>();
+		const switchLowerAndWait: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("steer withdrawn while its handlers await")) {
+					const sonnet = ctx.modelRegistry.find("anthropic", "claude-sonnet-5-5");
+					if (!sonnet) throw new Error("Expected claude-sonnet-5-5");
+					await pi.setModel(sonnet);
+					pi.setThinkingLevel(ThinkingLevel.Low);
+					handlerWaiting.resolve();
+					await userDone.promise;
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalModelId: string | undefined;
+		let finalThinkingLevel: ThinkingLevel | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("task");
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "steer withdrawn while its handlers await" }],
+					timestamp: Date.now(),
+				});
+				const followUp = session.followUp("plain follow-up behind the withdrawn steer");
+				await handlerWaiting.promise;
+				// Haiku thinks at the handler's `low` but not at the `high` the rollback brings back: the user's switch
+				// leaves the handler's level in place, and the rollback keeps the user's model.
+				const haiku = session.modelRegistry.find("anthropic", "claude-haiku-5-5");
+				if (!haiku) throw new Error("Expected claude-haiku-5-5");
+				await session.setModel(haiku);
+				session.agent.clearSteeringQueue();
+				userDone.resolve();
+				await followUp;
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalThinkingLevel = session.thinkingLevel;
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [switchLowerAndWait],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(finalModelId).toBe("claude-haiku-5-5");
+		expect(finalThinkingLevel).toBe(ThinkingLevel.Medium);
+		expect(requests).toHaveLength(2);
+		expect((requests[1] as MessagesRequest & { model?: string }).model).toBe("claude-haiku-5-5");
+	}, 60_000);
+
+	it("O1: a thinking level the user sets while a withdrawn steer's model undo refreshes the model's metadata stays", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-user-thinking-during-undo-refresh-");
+		await Bun.write(dir.join("models.yml"), threeClaudeModelsYml());
+		const handlerWaiting = Promise.withResolvers<void>();
+		const steerWithdrawn = Promise.withResolvers<void>();
+		const undoRefreshing = Promise.withResolvers<void>();
+		const userWrote = Promise.withResolvers<void>();
+		const switchRaiseAndWait: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("steer withdrawn while its handlers await")) {
+					const sonnet = ctx.modelRegistry.find("anthropic", "claude-sonnet-5-5");
+					if (!sonnet) throw new Error("Expected claude-sonnet-5-5");
+					await pi.setModel(sonnet);
+					pi.setThinkingLevel(ThinkingLevel.Medium);
+					handlerWaiting.resolve();
+					await steerWithdrawn.promise;
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrawn = false;
+		let finalModelId: string | undefined;
+		let finalThinkingLevel: ThinkingLevel | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.Low);
+				await session.prompt("task");
+				// The undo's switch back to haiku first refreshes haiku's metadata: hold it until the user has written.
+				const registry = session.modelRegistry;
+				const refresh = registry.refreshSelectedModelMetadata.bind(registry);
+				vi.spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+					if (withdrawn && model.id === "claude-haiku-5-5") {
+						undoRefreshing.resolve();
+						await userWrote.promise;
+					}
+					return refresh(model);
+				});
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "steer withdrawn while its handlers await" }],
+					timestamp: Date.now(),
+				});
+				const followUp = session.followUp("plain follow-up behind the withdrawn steer");
+				await handlerWaiting.promise;
+				session.agent.clearSteeringQueue();
+				withdrawn = true;
+				steerWithdrawn.resolve();
+				await undoRefreshing.promise;
+				// The user picks `high` on sonnet; the undo then fits it to haiku, a write of the undo's own after the user's.
+				session.setThinkingLevel(ThinkingLevel.High);
+				userWrote.resolve();
+				await followUp;
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+				finalThinkingLevel = session.thinkingLevel;
+			},
+			{
+				model: "claude-haiku-5-5",
+				extensions: [switchRaiseAndWait],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(finalModelId).toBe("claude-haiku-5-5");
+		// The user's `high`, fitted to haiku, not the `low` from before the steer.
+		expect(finalThinkingLevel).toBe(ThinkingLevel.Medium);
+		expect(requests).toHaveLength(2);
+		expect((requests[1] as MessagesRequest & { model?: string }).model).toBe("claude-haiku-5-5");
+	}, 60_000);
+
+	it("O1: a model the user picks while a withdrawn steer's model undo refreshes the model's metadata stays", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-user-model-during-undo-refresh-");
+		await Bun.write(dir.join("models.yml"), threeClaudeModelsYml());
+		const handlerWaiting = Promise.withResolvers<void>();
+		const steerWithdrawn = Promise.withResolvers<void>();
+		const undoRefreshing = Promise.withResolvers<void>();
+		const userPicked = Promise.withResolvers<void>();
+		const switchAndWait: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("steer withdrawn while its handlers await")) {
+					const sonnet = ctx.modelRegistry.find("anthropic", "claude-sonnet-5-5");
+					if (!sonnet) throw new Error("Expected claude-sonnet-5-5");
+					await pi.setModel(sonnet);
+					handlerWaiting.resolve();
+					await steerWithdrawn.promise;
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrawn = false;
+		let finalModelId: string | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				await session.prompt("task");
+				// The undo's switch back to opus first refreshes opus's metadata: hold it until the user has picked.
+				const registry = session.modelRegistry;
+				const refresh = registry.refreshSelectedModelMetadata.bind(registry);
+				vi.spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+					if (withdrawn && model.id === "claude-opus-5-5") {
+						undoRefreshing.resolve();
+						await userPicked.promise;
+					}
+					return refresh(model);
+				});
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "steer withdrawn while its handlers await" }],
+					timestamp: Date.now(),
+				});
+				const followUp = session.followUp("plain follow-up behind the withdrawn steer");
+				await handlerWaiting.promise;
+				session.agent.clearSteeringQueue();
+				withdrawn = true;
+				steerWithdrawn.resolve();
+				await undoRefreshing.promise;
+				// While the undo waits for opus's metadata, the user picks haiku, as `/model` does.
+				const haiku = session.modelRegistry.find("anthropic", "claude-haiku-5-5");
+				if (!haiku) throw new Error("Expected claude-haiku-5-5");
+				await session.setModel(haiku);
+				userPicked.resolve();
+				await followUp;
+				await session.waitForIdle();
+				finalModelId = session.model?.id;
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [switchAndWait],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		expect(finalModelId).toBe("claude-haiku-5-5");
+		expect(requests).toHaveLength(2);
+		expect((requests[1] as MessagesRequest & { model?: string }).model).toBe("claude-haiku-5-5");
+	}, 60_000);
+
+	it("O1: a thinking level the user sets before a withdrawn steer's handler sets its own is not rolled back", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-user-thinking-before-handler-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		const handlerStarted = Promise.withResolvers<void>();
+		const userWrote = Promise.withResolvers<void>();
+		const handlerWrote = Promise.withResolvers<void>();
+		const steerWithdrawn = Promise.withResolvers<void>();
+		const lowerAfterUserAndWait: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async event => {
+				if (event.reason === "prompt" && event.prompt.includes("steer withdrawn while its handlers await")) {
+					handlerStarted.resolve();
+					await userWrote.promise;
+					pi.setThinkingLevel(ThinkingLevel.Low);
+					handlerWrote.resolve();
+					await steerWithdrawn.promise;
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let finalThinkingLevel: ThinkingLevel | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("task");
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "steer withdrawn while its handlers await" }],
+					timestamp: Date.now(),
+				});
+				const followUp = session.followUp("plain follow-up behind the withdrawn steer");
+				await handlerStarted.promise;
+				// The user writes the thinking level after the preparation began and before the handler's own write.
+				session.setThinkingLevel(ThinkingLevel.Medium);
+				userWrote.resolve();
+				await handlerWrote.promise;
+				session.agent.clearSteeringQueue();
+				steerWithdrawn.resolve();
+				await followUp;
+				await session.waitForIdle();
+				finalThinkingLevel = session.thinkingLevel;
+			},
+			{
+				model: "claude-opus-5-5",
+				extensions: [lowerAfterUserAndWait],
+				replaceExtensions: true,
+				bindExtensions: true,
+				settings: { "retry.enabled": false, "retry.usageAwareFallback": false },
+			},
+		);
+
+		// Not every write since the preparation began was its own: the rollback does not bring `high` back.
+		expect(finalThinkingLevel).toBe(ThinkingLevel.Low);
+		expect(requests).toHaveLength(2);
+	}, 60_000);
+
+	it("O1: step 4 does not reuse a ready flag from a steer the queue gate vetoed, in an IRC-wake run", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-gate-vetoed-steer-irc-wake-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let sessionRef: AgentSession | undefined;
+		let finalError: string | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				sessionRef = session;
+				const vetoedSteer = {
+					role: "user" as const,
+					content: [{ type: "text" as const, text: "a steer the queue gate vetoes" }],
+					timestamp: Date.now(),
+				};
+				session.agent.steer(vetoedSteer);
+				session.agent.queuedMessageGate = {
+					claim: (_queue, candidates) => candidates.filter(candidate => candidate === vetoedSteer),
+					release: () => {},
+				};
+				await session.deliverIrcMessage({
+					id: "irc-gate-vetoed-steer",
+					from: "Peer",
+					to: session.getAgentId() ?? MAIN_AGENT_ID,
+					body: "ping",
+					ts: Date.now(),
+				});
+				await session.waitForIdle();
+				finalError = session.agent.state.error;
+			},
+			{
+				settings: {
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "fail-closed",
+					"retry.modelFallback": false,
+				},
+				// Healthy while the steer is queued, as at the dequeue check before the gate vetoes it; in reserve after.
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+						const inReserve = (sessionRef?.agent.peekSteeringQueue().length ?? 0) === 0;
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(requests).toHaveLength(0);
+		expect(finalError).toContain("reserve policy is fail-closed");
+	}, 60_000);
+
+	describe("O1: a refused run whose preparation can switch the model leaves an error turn that reaches no later request", () => {
+		const REFUSAL_SETTINGS = {
+			"retry.enabled": false,
+			"retry.baseDelayMs": 1,
+			"retry.usageAwareFallback": true,
+			"retry.usageReservePolicy": "fail-closed",
+			"retry.modelFallback": false,
+		};
+		const FOLLOW_UP = "a follow-up queued while the account is in reserve";
+
+		/** Usage health that reads `state.reserve` at each check. */
+		function healthOf(state: { reserve: boolean }): (authStorage: AuthStorage) => void {
+			return authStorage => {
+				vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+					const level = state.reserve ? "reserve" : "healthy";
+					const report: ModelUsageHealth = {
+						state: level,
+						accounts: [
+							{
+								credentialId: 1,
+								credentialType: "api_key",
+								selected: true,
+								state: level,
+								remainingFraction: state.reserve ? 0.05 : 0.8,
+							},
+						],
+					};
+					return report;
+				});
+			};
+		}
+
+		/** What the provider reads of a request: all of it but its metadata and cache breakpoints. */
+		function sent(request: MessagesRequest | undefined): string {
+			if (!request) throw new Error("Expected the request");
+			return JSON.stringify(request, function (this: unknown, key, inner) {
+				return key === "cache_control" || (this === request && key === "metadata") ? undefined : inner;
+			});
+		}
+
+		/** The refusal error turns a session holds. */
+		function refusals(session: AgentSession): number {
+			return session.messages.filter(
+				message =>
+					message.role === "assistant" &&
+					message.stopReason === "error" &&
+					message.errorMessage?.startsWith("Usage preflight blocked") === true,
+			).length;
+		}
+
+		/**
+		 * A failed prompt, then a manual retry whose run fails again: with `refuse`, the usage check refuses the automatic
+		 * retry that failure schedules after its wake; without it, the retry's wait is cancelled, so no refused run is
+		 * left. Then the next prompt, live and after a reopen.
+		 */
+		async function automaticRetryAfterItsPreparationEnded(dir: TempDir, refuse: boolean) {
+			const health = { reserve: false };
+			let refused = 0;
+			let retryEnd: string | undefined;
+			const live = await runProcess(
+				dir,
+				undefined,
+				async session => {
+					await session.prompt("task");
+					cfgRetryEnabled.override(session.settings, true);
+					const ended = Promise.withResolvers<void>();
+					session.subscribe(event => {
+						// No event marks the start of the retry's wait, which begins once this event is out: the next
+						// macrotask cancels it, and the long wait below keeps it from ending first.
+						if (event.type === "auto_retry_start" && !refuse) setTimeout(() => session.abortRetry(), 0);
+						if (event.type === "auto_retry_end") {
+							retryEnd = event.finalError;
+							ended.resolve();
+						}
+					});
+					expect(await session.retry()).toBe(true);
+					await ended.promise;
+					await session.waitForIdle();
+					refused = refusals(session);
+					health.reserve = false;
+					await session.prompt("next");
+				},
+				{
+					reply: turn => {
+						if (turn === 2) health.reserve = refuse;
+						return turn === 1
+							? emptyRateLimit()
+							: turn === 2
+								? overloaded()
+								: answer(turn, { cacheWriteTokens: 100 });
+					},
+					settings: { ...REFUSAL_SETTINGS, "retry.baseDelayMs": refuse ? 1 : 30_000 },
+					setupAuth: healthOf(health),
+				},
+			);
+			const reopened = await runProcess(
+				dir,
+				live.sessionFile,
+				async session => {
+					await session.prompt("after reopen");
+				},
+				{
+					settings: REFUSAL_SETTINGS,
+					setupAuth: healthOf(health),
+				},
+			);
+			return { live: live.requests, reopened: reopened.requests, refused, retryEnd };
+		}
+
+		/**
+		 * A prompt, then a follow-up, the user's or the agent's own: with `refuse`, queued while the account is in
+		 * reserve, so the usage check refuses its run after its preparation (the user follow-up's own, or the agent-only
+		 * batch's wake); without it, the same message is added to the transcript with no run. Then the next prompt, live
+		 * and after a reopen.
+		 */
+		async function followUpDrain(dir: TempDir, refuse: boolean, agentOnly: boolean) {
+			const health = { reserve: false };
+			let refused = 0;
+			const live = await runProcess(
+				dir,
+				undefined,
+				async session => {
+					await session.prompt("task");
+					if (refuse) {
+						health.reserve = true;
+						await session.followUp(FOLLOW_UP, undefined, agentOnly ? { synthetic: true } : undefined);
+						await session.waitForIdle();
+						refused = refusals(session);
+						health.reserve = false;
+					} else {
+						const content = [{ type: "text" as const, text: FOLLOW_UP }];
+						const message: AgentMessage = agentOnly
+							? { role: "developer", content, attribution: "agent", timestamp: Date.now(), synthetic: true }
+							: { role: "user", content, timestamp: Date.now() };
+						session.agent.appendMessage(message);
+						session.sessionManager.appendMessage(message);
+					}
+					await session.prompt("next");
+				},
+				{ settings: REFUSAL_SETTINGS, setupAuth: healthOf(health) },
+			);
+			const reopened = await runProcess(
+				dir,
+				live.sessionFile,
+				async session => {
+					await session.prompt("after reopen");
+				},
+				{
+					settings: REFUSAL_SETTINGS,
+					setupAuth: healthOf(health),
+				},
+			);
+			return { live: live.requests, reopened: reopened.requests, refused };
+		}
+
+		it("an automatic retry after its turn's preparation ended, with a before_agent_start handler", async () => {
+			using dir = TempDir.createSync("@pi-prefix-causes-refused-retry-reaches-no-request-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			const withRefusal = await automaticRetryAfterItsPreparationEnded(dir, true);
+			const without = await automaticRetryAfterItsPreparationEnded(dir, false);
+
+			expect(withRefusal.refused).toBe(1);
+			expect(withRefusal.retryEnd).toStartWith("Retry continuation failed locally: Usage preflight blocked");
+			expect(without.refused).toBe(0);
+			expect(without.retryEnd).toBe("Retry cancelled");
+			expect(withRefusal.live).toHaveLength(3);
+			expect(without.live).toHaveLength(3);
+			expect(sent(withRefusal.live[2])).toBe(sent(without.live[2]));
+			expect(sent(withRefusal.reopened[0])).toBe(sent(without.reopened[0]));
+		}, 60_000);
+
+		it("a drain of a user follow-up, with a before_agent_start handler", async () => {
+			using dir = TempDir.createSync("@pi-prefix-causes-refused-follow-up-reaches-no-request-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			const withRefusal = await followUpDrain(dir, true, false);
+			const without = await followUpDrain(dir, false, false);
+
+			expect(withRefusal.refused).toBe(1);
+			expect(without.refused).toBe(0);
+			expect(withRefusal.live).toHaveLength(2);
+			expect(without.live).toHaveLength(2);
+			expect(sent(withRefusal.live[1])).toBe(sent(without.live[1]));
+			expect(sent(withRefusal.reopened[0])).toBe(sent(without.reopened[0]));
+		}, 60_000);
+
+		it("a drain of agent-only follow-ups outside a turn, with a before_agent_start handler", async () => {
+			using dir = TempDir.createSync("@pi-prefix-causes-refused-agent-note-reaches-no-request-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			const withRefusal = await followUpDrain(dir, true, true);
+			const without = await followUpDrain(dir, false, true);
+
+			expect(withRefusal.refused).toBe(1);
+			expect(without.refused).toBe(0);
+			expect(withRefusal.live).toHaveLength(2);
+			expect(without.live).toHaveLength(2);
+			expect(sent(withRefusal.live[1])).toBe(sent(without.live[1]));
+			expect(sent(withRefusal.reopened[0])).toBe(sent(without.reopened[0]));
+		}, 60_000);
+	});
+
+	describe("O1: a refused continuation whose only before_agent_start handler is the marked built-in matches the base's pre-dispatch refusal", () => {
+		const PRE_SETTINGS = {
+			"retry.enabled": false,
+			"retry.baseDelayMs": 1,
+			"retry.usageAwareFallback": true,
+			"retry.usageReservePolicy": "fail-closed",
+			"retry.modelFallback": false,
+		};
+
+		type QueueState = "empty" | "steer" | "followUp";
+
+		function userMessage(text: string): AgentMessage {
+			return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };
+		}
+
+		function queueForCell(session: AgentSession, queue: QueueState): void {
+			if (queue === "steer") session.agent.steer(userMessage("queued user steer"));
+			else if (queue === "followUp") session.agent.followUp(userMessage("queued user follow-up"));
+		}
+
+		function healthOf(state: { reserve: boolean }, onCheck?: () => void): (authStorage: AuthStorage) => void {
+			return authStorage => {
+				vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+					onCheck?.();
+					const level = state.reserve ? "reserve" : "healthy";
+					const report: ModelUsageHealth = {
+						state: level,
+						accounts: [
+							{
+								credentialId: 1,
+								credentialType: "api_key",
+								selected: true,
+								state: level,
+								remainingFraction: state.reserve ? 0.05 : 0.8,
+							},
+						],
+					};
+					return report;
+				});
+			};
+		}
+
+		function refusalTurnsIn(messages: readonly AgentMessage[]): number {
+			return messages.filter(
+				message =>
+					message.role === "assistant" &&
+					message.stopReason === "error" &&
+					message.errorMessage?.startsWith("Usage preflight blocked") === true,
+			).length;
+		}
+
+		function persistedRefusalTurns(session: AgentSession): number {
+			return refusalTurnsIn(
+				session.sessionManager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+			);
+		}
+
+		function assertQueuePreserved(session: AgentSession, queue: QueueState): void {
+			if (queue === "steer") {
+				expect(session.agent.peekSteeringQueue().some(m => m.role === "user")).toBe(true);
+			} else if (queue === "followUp") {
+				expect(session.agent.peekFollowUpQueue().some(m => m.role === "user")).toBe(true);
+			}
+		}
+
+		it("C1 2b: automatic retry inside an open prompt turn with a user steer queued refuses before dispatch", async () => {
+			using dir = TempDir.createSync("@pi-prefix-causes-pre-c1-2b-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			const health = { reserve: false };
+			let retryStarted = false;
+			let recording = false;
+			const eventsAfterRetryStart: string[] = [];
+			let retryEnd: string | undefined;
+			let stateRefusals = -1;
+			let entryRefusals = -1;
+			let steerKept = false;
+			let hadBuiltIn = false;
+
+			const { requests } = await runProcess(
+				dir,
+				undefined,
+				async session => {
+					hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+					session.subscribe(event => {
+						if (event.type === "auto_retry_start") {
+							health.reserve = true;
+							queueForCell(session, "steer");
+							retryStarted = true;
+							return;
+						}
+						if (event.type === "auto_retry_end") {
+							retryEnd = event.finalError;
+							return;
+						}
+						if (retryStarted && !recording && event.type === "agent_end") {
+							recording = true;
+							return;
+						}
+						if (
+							recording &&
+							(event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end")
+						) {
+							eventsAfterRetryStart.push(event.type);
+						}
+					});
+					await session.prompt("task");
+					await session.waitForIdle();
+					stateRefusals = refusalTurnsIn(session.messages);
+					entryRefusals = persistedRefusalTurns(session);
+					steerKept = session.agent.peekSteeringQueue().some(m => m.role === "user");
+				},
+				{
+					extensions: [],
+					replaceExtensions: true,
+					reply: turn => (turn === 1 ? overloaded() : answer(turn, { cacheWriteTokens: 100 })),
+					settings: { ...PRE_SETTINGS, "retry.enabled": true },
+					setupAuth: healthOf(health),
+				},
+			);
+
+			expect(hadBuiltIn).toBe(true);
+			expect(requests).toHaveLength(1);
+			expect(eventsAfterRetryStart).toEqual([]);
+			expect(retryEnd).toStartWith("Retry continuation failed locally: Usage preflight blocked");
+			expect(stateRefusals).toBe(0);
+			expect(entryRefusals).toBe(0);
+			expect(steerKept).toBe(true);
+		}, 60_000);
+
+		it.each(["empty", "steer", "followUp"] as const)(
+			"C2 2%s: automatic retry after its turn ended refuses before dispatch",
+			async queue => {
+				using dir = TempDir.createSync(`@pi-prefix-causes-pre-c2-${queue}-`);
+				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+				const health = { reserve: false };
+				let retryStarted = false;
+				let recording = false;
+				const eventsAfterRetryStart: string[] = [];
+				let retryEnd: string | undefined;
+				let stateRefusals = -1;
+				let entryRefusals = -1;
+				let hadBuiltIn = false;
+
+				const { requests } = await runProcess(
+					dir,
+					undefined,
+					async session => {
+						hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+						await session.prompt("task");
+						cfgRetryEnabled.override(session.settings, true);
+						const ended = Promise.withResolvers<void>();
+						session.subscribe(event => {
+							if (event.type === "auto_retry_start") {
+								health.reserve = true;
+								queueForCell(session, queue);
+								retryStarted = true;
+								return;
+							}
+							if (event.type === "auto_retry_end") {
+								retryEnd = event.finalError;
+								ended.resolve();
+								return;
+							}
+							if (retryStarted && !recording && event.type === "agent_end") {
+								recording = true;
+								return;
+							}
+							// A run starts with `agent_start`. The retried run's end, published non-terminal while the retry
+							// was due, is published again as terminal once the saga closes with no run: no event of a run.
+							if (recording && (event.type === "agent_start" || event.type === "turn_start")) {
+								eventsAfterRetryStart.push(event.type);
+							}
+						});
+						expect(await session.retry()).toBe(true);
+						await ended.promise;
+						await session.waitForIdle();
+						stateRefusals = refusalTurnsIn(session.messages);
+						entryRefusals = persistedRefusalTurns(session);
+						assertQueuePreserved(session, queue);
+					},
+					{
+						extensions: [],
+						replaceExtensions: true,
+						reply: turn =>
+							turn === 1
+								? emptyRateLimit()
+								: turn === 2
+									? overloaded()
+									: answer(turn, { cacheWriteTokens: 100 }),
+						settings: PRE_SETTINGS,
+						setupAuth: healthOf(health),
+					},
+				);
+
+				expect(hadBuiltIn).toBe(true);
+				expect(requests).toHaveLength(2);
+				expect(eventsAfterRetryStart).toEqual([]);
+				expect(retryEnd).toStartWith("Retry continuation failed locally: Usage preflight blocked");
+				expect(stateRefusals).toBe(0);
+				expect(entryRefusals).toBe(0);
+			},
+			60_000,
+		);
+
+		it.each(["empty", "steer", "followUp"] as const)(
+			"C3 2%s: manual retry while idle refuses before dispatch",
+			async queue => {
+				using dir = TempDir.createSync(`@pi-prefix-causes-pre-c3-${queue}-`);
+				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+				const health = { reserve: false };
+				const events: string[] = [];
+				const warnings: string[] = [];
+				const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+					warnings.push(message);
+				});
+				cleanups.push(() => warn.mockRestore());
+				let stateRefusals = -1;
+				let entryRefusals = -1;
+				let hadBuiltIn = false;
+
+				const { requests } = await runProcess(
+					dir,
+					undefined,
+					async session => {
+						hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+						await session.prompt("task");
+						health.reserve = true;
+						queueForCell(session, queue);
+						session.subscribe(event => {
+							if (event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") {
+								events.push(event.type);
+							}
+						});
+						expect(await session.retry()).toBe(true);
+						await session.waitForIdle();
+						stateRefusals = refusalTurnsIn(session.messages);
+						entryRefusals = persistedRefusalTurns(session);
+						assertQueuePreserved(session, queue);
+					},
+					{
+						extensions: [],
+						replaceExtensions: true,
+						reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+						settings: PRE_SETTINGS,
+						setupAuth: healthOf(health),
+					},
+				);
+
+				expect(hadBuiltIn).toBe(true);
+				expect(requests).toHaveLength(1);
+				expect(events).toEqual([]);
+				expect(warnings).toContain("agent.continue failed after scheduling");
+				expect(stateRefusals).toBe(0);
+				expect(entryRefusals).toBe(0);
+			},
+			60_000,
+		);
+
+		it.each(["empty", "steer", "followUp"] as const)(
+			"C4 2%s: bare resume while idle refuses before dispatch",
+			async queue => {
+				using dir = TempDir.createSync(`@pi-prefix-causes-pre-c4-${queue}-`);
+				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+				const health = { reserve: false };
+				const events: string[] = [];
+				const warnings: string[] = [];
+				const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+					warnings.push(message);
+				});
+				cleanups.push(() => warn.mockRestore());
+				let stateRefusals = -1;
+				let entryRefusals = -1;
+				let hadBuiltIn = false;
+
+				const { requests } = await runProcess(
+					dir,
+					undefined,
+					async session => {
+						hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+						await session.prompt("task");
+						health.reserve = true;
+						// Queue right when prepareResume() strips the cut-off assistant turn so resume() takes the bare
+						// manual-continue path (not interrupt-and-send) while the scheduled continue still sees the queue.
+						const replace = session.agent.replaceMessages.bind(session.agent);
+						session.agent.replaceMessages = messages => {
+							replace(messages);
+							queueForCell(session, queue);
+						};
+						session.subscribe(event => {
+							if (event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") {
+								events.push(event.type);
+							}
+						});
+						await session.resume();
+						await session.waitForIdle();
+						stateRefusals = refusalTurnsIn(session.messages);
+						entryRefusals = persistedRefusalTurns(session);
+						assertQueuePreserved(session, queue);
+					},
+					{
+						extensions: [],
+						replaceExtensions: true,
+						reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+						settings: PRE_SETTINGS,
+						setupAuth: healthOf(health),
+					},
+				);
+
+				expect(hadBuiltIn).toBe(true);
+				expect(requests).toHaveLength(1);
+				expect(events).toEqual([]);
+				expect(warnings).toContain("agent.continue failed after scheduling");
+				expect(stateRefusals).toBe(0);
+				expect(entryRefusals).toBe(0);
+			},
+			60_000,
+		);
+
+		it("C5 2b: empty-reply continuation inside an open prompt turn with a user steer queued refuses before dispatch", async () => {
+			using dir = TempDir.createSync("@pi-prefix-causes-pre-c5-2b-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			const health = { reserve: false };
+			let emptyStopScheduled = false;
+			let recording = false;
+			const eventsAfterEmptyStop: string[] = [];
+			const warnings: string[] = [];
+			const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+				warnings.push(message);
+			});
+			cleanups.push(() => warn.mockRestore());
+			let requestsAtEmptyStop = 0;
+			let stateRefusals = -1;
+			let entryRefusals = -1;
+			let hadBuiltIn = false;
+
+			const { requests } = await runProcess(
+				dir,
+				undefined,
+				async (session, _nextRequest, reqs) => {
+					hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+					// Arm reserve and queue the steer right when the empty-stop handling appends its developer
+					// reminder, immediately before it schedules empty-stop-retry.
+					const append = session.agent.appendMessage.bind(session.agent);
+					session.agent.appendMessage = message => {
+						append(message);
+						if (!emptyStopScheduled && message.role === "developer" && message.attribution === "agent") {
+							health.reserve = true;
+							queueForCell(session, "steer");
+							requestsAtEmptyStop = reqs.length;
+							emptyStopScheduled = true;
+						}
+					};
+					session.subscribe(event => {
+						if (emptyStopScheduled && !recording && event.type === "agent_end") {
+							recording = true;
+							return;
+						}
+						if (
+							recording &&
+							(event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end")
+						) {
+							eventsAfterEmptyStop.push(event.type);
+						}
+					});
+					await session.prompt("task");
+					await session.waitForIdle();
+					stateRefusals = refusalTurnsIn(session.messages);
+					entryRefusals = persistedRefusalTurns(session);
+					assertQueuePreserved(session, "steer");
+				},
+				{
+					extensions: [],
+					replaceExtensions: true,
+					// Returning empty on every provider attempt lets the transport's empty-completion retry exhaust and
+					// hand the empty assistant turn to the session's empty-stop handling.
+					reply: turn => emptyAssistantStop(turn),
+					settings: PRE_SETTINGS,
+					setupAuth: healthOf(health),
+				},
+			);
+
+			expect(hadBuiltIn).toBe(true);
+			expect(requestsAtEmptyStop).toBeGreaterThanOrEqual(1);
+			expect(requests).toHaveLength(requestsAtEmptyStop);
+			expect(eventsAfterEmptyStop).toEqual([]);
+			expect(warnings).toContain("agent.continue failed after scheduling");
+			expect(stateRefusals).toBe(0);
+			expect(entryRefusals).toBe(0);
+		}, 60_000);
+
+		it.each(["empty", "followUp"] as const)(
+			"C5 2%s: empty-reply continuation outside a prompt turn refuses before dispatch",
+			async queue => {
+				using dir = TempDir.createSync(`@pi-prefix-causes-pre-c5-out-${queue}-`);
+				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+				const health = { reserve: false };
+				let emptyStopScheduled = false;
+				let recording = false;
+				const eventsAfterEmptyStop: string[] = [];
+				const warnings: string[] = [];
+				const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+					warnings.push(message);
+				});
+				cleanups.push(() => warn.mockRestore());
+				let requestsAtEmptyStop = 0;
+				let stateRefusals = -1;
+				let entryRefusals = -1;
+				let hadBuiltIn = false;
+
+				const { requests } = await runProcess(
+					dir,
+					undefined,
+					async (session, _nextRequest, reqs) => {
+						hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+						await session.prompt("task");
+						const append = session.agent.appendMessage.bind(session.agent);
+						session.agent.appendMessage = message => {
+							append(message);
+							if (!emptyStopScheduled && message.role === "developer" && message.attribution === "agent") {
+								health.reserve = true;
+								queueForCell(session, queue);
+								requestsAtEmptyStop = reqs.length;
+								emptyStopScheduled = true;
+							}
+						};
+						session.subscribe(event => {
+							if (emptyStopScheduled && !recording && event.type === "agent_end") {
+								recording = true;
+								return;
+							}
+							// A run starts with `agent_start`. The retried run's end, published non-terminal while the
+							// continuation was due, is published again as terminal once it ends with no run: no event of a run.
+							if (recording && (event.type === "agent_start" || event.type === "turn_start")) {
+								eventsAfterEmptyStop.push(event.type);
+							}
+						});
+						expect(await session.retry()).toBe(true);
+						await session.waitForIdle();
+						stateRefusals = refusalTurnsIn(session.messages);
+						entryRefusals = persistedRefusalTurns(session);
+						assertQueuePreserved(session, queue);
+					},
+					{
+						extensions: [],
+						replaceExtensions: true,
+						reply: turn => (turn === 1 ? emptyRateLimit() : emptyAssistantStop(turn)),
+						settings: PRE_SETTINGS,
+						setupAuth: healthOf(health),
+					},
+				);
+
+				expect(hadBuiltIn).toBe(true);
+				expect(requestsAtEmptyStop).toBeGreaterThanOrEqual(2);
+				expect(requests).toHaveLength(requestsAtEmptyStop);
+				expect(eventsAfterEmptyStop).toEqual([]);
+				expect(warnings).toContain("agent.continue failed after scheduling");
+				expect(stateRefusals).toBe(0);
+				expect(entryRefusals).toBe(0);
+			},
+			60_000,
+		);
+
+		it.each(["empty", "steer", "followUp"] as const)(
+			"C6 2%s: ask re-answer continuation while idle refuses before dispatch",
+			async queue => {
+				using dir = TempDir.createSync(`@pi-prefix-causes-pre-c6-${queue}-`);
+				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+				const health = { reserve: false };
+				const events: string[] = [];
+				const warnings: string[] = [];
+				const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+					warnings.push(message);
+				});
+				cleanups.push(() => warn.mockRestore());
+				let stateRefusals = -1;
+				let entryRefusals = -1;
+				let hadBuiltIn = false;
+
+				const { requests } = await runProcess(
+					dir,
+					undefined,
+					async session => {
+						hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+						await session.prompt("task");
+						// Mirror a committed `/tree` ask re-answer leaf: a user/toolResult tail ready for continue().
+						session.agent.appendMessage({
+							role: "toolResult",
+							toolCallId: "ask_1",
+							toolName: "ask",
+							content: [{ type: "text", text: "re-answered" }],
+							isError: false,
+							timestamp: Date.now(),
+						});
+						health.reserve = true;
+						queueForCell(session, queue);
+						session.subscribe(event => {
+							if (event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") {
+								events.push(event.type);
+							}
+						});
+						session.resumeAfterAskReanswer();
+						await session.waitForIdle();
+						stateRefusals = refusalTurnsIn(session.messages);
+						entryRefusals = persistedRefusalTurns(session);
+						assertQueuePreserved(session, queue);
+					},
+					{
+						extensions: [],
+						replaceExtensions: true,
+						settings: PRE_SETTINGS,
+						setupAuth: healthOf(health),
+					},
+				);
+
+				expect(hadBuiltIn).toBe(true);
+				expect(requests).toHaveLength(1);
+				expect(events).toEqual([]);
+				expect(warnings).toContain("agent.continue failed after scheduling");
+				expect(stateRefusals).toBe(0);
+				expect(entryRefusals).toBe(0);
+			},
+			60_000,
+		);
+
+		it.each([
+			{ cell: "C7 2b", agentOnly: true, withSteer: true },
+			{ cell: "C7 2c", agentOnly: true, withSteer: false },
+			{ cell: "C8 2b", agentOnly: false, withSteer: true },
+			{ cell: "C8 2c", agentOnly: false, withSteer: false },
+		] as const)(
+			"$cell: queued-message drain refuses before dispatch and blocks further draining",
+			async ({ agentOnly, withSteer }) => {
+				using dir = TempDir.createSync(
+					`@pi-prefix-causes-pre-${agentOnly ? "c7" : "c8"}-${withSteer ? "b" : "c"}-`,
+				);
+				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+				const health = { reserve: false };
+				const events: string[] = [];
+				const warnings: string[] = [];
+				const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+					warnings.push(message);
+				});
+				cleanups.push(() => warn.mockRestore());
+				let stateRefusals = -1;
+				let entryRefusals = -1;
+				let steeringAfter = 0;
+				let followUpsAfter = 0;
+				let hadBuiltIn = false;
+
+				const { requests } = await runProcess(
+					dir,
+					undefined,
+					async session => {
+						hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+						await session.prompt("task");
+						health.reserve = true;
+						session.subscribe(event => {
+							if (event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") {
+								events.push(event.type);
+							}
+						});
+						if (withSteer) session.agent.steer(userMessage("queued user steer"));
+						await session.followUp(
+							agentOnly ? "queued agent follow-up" : "queued user follow-up",
+							undefined,
+							agentOnly ? { synthetic: true } : undefined,
+						);
+						await session.waitForIdle();
+						stateRefusals = refusalTurnsIn(session.messages);
+						entryRefusals = persistedRefusalTurns(session);
+						steeringAfter = session.agent.peekSteeringQueue().length;
+						followUpsAfter = session.agent.peekFollowUpQueue().length;
+						// The drain stays blocked after the refusal, even once the account is healthy again and an idle
+						// drain check runs without a new explicit message clearing the block.
+						health.reserve = false;
+						await session.runModeExitTeardown(async () => {});
+						await session.waitForIdle();
+					},
+					{
+						extensions: [],
+						replaceExtensions: true,
+						settings: PRE_SETTINGS,
+						setupAuth: healthOf(health),
+					},
+				);
+
+				expect(hadBuiltIn).toBe(true);
+				expect(requests).toHaveLength(1);
+				expect(events).toEqual([]);
+				expect(warnings).toContain("agent.continue failed after scheduling");
+				expect(stateRefusals).toBe(0);
+				expect(entryRefusals).toBe(0);
+				expect(steeringAfter).toBe(withSteer ? 1 : 0);
+				expect(followUpsAfter).toBe(1);
+			},
+			60_000,
+		);
+
+		it.each(["steer", "followUp"] as const)(
+			"C9 2%s: compaction-queued-message refuses before dispatch",
+			async queue => {
+				using dir = TempDir.createSync(`@pi-prefix-causes-pre-c9-${queue}-`);
+				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+				const health = { reserve: false };
+				let recording = false;
+				const eventsAfterCompaction: string[] = [];
+				const warnings: string[] = [];
+				const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+					warnings.push(message);
+				});
+				cleanups.push(() => warn.mockRestore());
+				let stateRefusals = -1;
+				let entryRefusals = -1;
+				let requestsBeforeCompactionEnd = 0;
+				let hadBuiltIn = false;
+
+				const { requests } = await runProcess(
+					dir,
+					undefined,
+					async (session, _nextRequest, reqs) => {
+						hadBuiltIn = session.extensionRunner?.hasHandlers("before_agent_start") ?? false;
+						await session.prompt(`first task ${"context ".repeat(600)}`);
+						await session.prompt("second task");
+						session.subscribe(event => {
+							if (event.type === "auto_compaction_start") {
+								queueForCell(session, queue);
+								return;
+							}
+							if (event.type === "auto_compaction_end") {
+								health.reserve = true;
+								requestsBeforeCompactionEnd = reqs.length;
+								recording = true;
+								return;
+							}
+							if (
+								recording &&
+								(event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end")
+							) {
+								eventsAfterCompaction.push(event.type);
+							}
+						});
+						await session.runIdleCompaction();
+						await session.waitForIdle();
+						stateRefusals = refusalTurnsIn(session.messages);
+						entryRefusals = persistedRefusalTurns(session);
+						assertQueuePreserved(session, queue);
+					},
+					{
+						extensions: [],
+						replaceExtensions: true,
+						settings: {
+							...PRE_SETTINGS,
+							"compaction.enabled": true,
+							"compaction.methodOrder": ["soft"],
+							"compaction.keepRecentTokens": 1,
+							"compaction.thresholdTokens": 1_000_000,
+						},
+						setupAuth: healthOf(health),
+					},
+				);
+
+				expect(hadBuiltIn).toBe(true);
+				expect(requestsBeforeCompactionEnd).toBeGreaterThanOrEqual(2);
+				expect(requests).toHaveLength(requestsBeforeCompactionEnd);
+				expect(eventsAfterCompaction).toEqual([]);
+				expect(warnings).toContain("agent.continue failed after scheduling");
+				expect(stateRefusals).toBe(0);
+				expect(entryRefusals).toBe(0);
+			},
+			60_000,
+		);
+
+		it("Q0 (C7 1a / C8 1a): a queued-message drain whose queue empties during its pre-dispatch awaits still refuses before dispatch, as the base does", async () => {
+			using dir = TempDir.createSync("@pi-prefix-causes-pre-q0-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			const health = { reserve: false };
+			let healthChecksWhileReserve = 0;
+			const events: string[] = [];
+			const warnings: string[] = [];
+			const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
+				warnings.push(message);
+			});
+			cleanups.push(() => warn.mockRestore());
+
+			const { requests } = await runProcess(
+				dir,
+				undefined,
+				async session => {
+					await session.prompt("task");
+					health.reserve = true;
+					session.subscribe(event => {
+						if (event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") {
+							events.push(event.type);
+						}
+					});
+					// The drain checks its queue once to schedule and once more as it starts (`shouldContinue`), right
+					// before `#runAgentContinue` awaits the retry-fallback primary restore. Clearing the queue on a
+					// microtask queued during that second check empties it before the run decides whether anything can
+					// switch its model.
+					let drainScheduled = false;
+					const debug = vi.spyOn(logger, "debug").mockImplementation((message: string, context?: unknown) => {
+						if (
+							message === "agent.continue scheduled" &&
+							typeof context === "object" &&
+							context !== null &&
+							"source" in context &&
+							context.source === "queued-message-drain"
+						) {
+							drainScheduled = true;
+						}
+					});
+					cleanups.push(() => debug.mockRestore());
+					const peekFollowUps = session.agent.peekFollowUpQueue.bind(session.agent);
+					let cleared = false;
+					session.agent.peekFollowUpQueue = () => {
+						if (drainScheduled && !cleared) {
+							cleared = true;
+							queueMicrotask(() => session.agent.clearAllQueues());
+						}
+						return peekFollowUps();
+					};
+					await session.followUp("ephemeral follow-up");
+					await session.waitForIdle();
+				},
+				{
+					extensions: [],
+					replaceExtensions: true,
+					settings: PRE_SETTINGS,
+					setupAuth: healthOf(health, () => {
+						if (health.reserve) healthChecksWhileReserve++;
+					}),
+				},
+			);
+
+			expect(requests).toHaveLength(1);
+			expect(events).toEqual([]);
+			expect(healthChecksWhileReserve).toBeGreaterThanOrEqual(1);
+			expect(warnings).toContain("agent.continue failed after scheduling");
+		}, 60_000);
+
+		it("calling beginDispose while the pre-dispatch usage check awaits skips the continuation, as the base does", async () => {
+			using dir = TempDir.createSync("@pi-prefix-causes-pre-begin-dispose-");
+			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+			let sessionRef: AgentSession | undefined;
+			let disposeOnNextCheck = false;
+			const events: string[] = [];
+
+			const { requests } = await runProcess(
+				dir,
+				undefined,
+				async session => {
+					sessionRef = session;
+					await session.prompt("task");
+					session.subscribe(event => {
+						if (event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") {
+							events.push(event.type);
+						}
+					});
+					disposeOnNextCheck = true;
+					expect(await session.retry()).toBe(true);
+					await session.waitForIdle();
+				},
+				{
+					extensions: [],
+					replaceExtensions: true,
+					reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+					settings: PRE_SETTINGS,
+					setupAuth: authStorage => {
+						vi.spyOn(authStorage.health, "model").mockImplementation(async () => {
+							if (disposeOnNextCheck) {
+								disposeOnNextCheck = false;
+								sessionRef?.beginDispose();
+							}
+							const report: ModelUsageHealth = {
+								state: "healthy",
+								accounts: [
+									{
+										credentialId: 1,
+										credentialType: "api_key",
+										selected: true,
+										state: "healthy",
+										remainingFraction: 0.8,
+									},
+								],
+							};
+							return report;
+						});
+					},
+				},
+			);
+
+			expect(requests).toHaveLength(1);
+			expect(events).toEqual([]);
+		}, 60_000);
+	});
 
 	// The agent edits a context file in the middle of a session, then a forced rebuild (here a skills refresh) reads it
 	// again: the next request must keep the system prompt the previous one sent, and tell the file's new text at its

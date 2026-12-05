@@ -177,6 +177,11 @@ const GENERIC_ABORT_MESSAGES: Record<string, true> = {
 	"The operation was aborted.": true,
 };
 
+/** How a retry saga ends when its retry failed before any request: `localError`, then the retried turn's own error. */
+function retryContinuationFailedLocally(localError: string, retriedTurn: AssistantMessage): string {
+	return `Retry continuation failed locally: ${localError}. Original error: ${retriedTurn.errorMessage ?? "Unknown error"}`;
+}
+
 function hasNonWhitespace(value: string): boolean {
 	return NON_WHITESPACE_RE.test(value);
 }
@@ -840,6 +845,11 @@ export class TurnRecovery {
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
 	/**
+	 * The failed turn whose automatic retry is scheduled or running, until the saga ends: a retry that the usage check
+	 * refuses ends on that turn's error as well as the check's.
+	 */
+	#retriedTurn: AssistantMessage | undefined;
+	/**
 	 * Failed turns kept in context to be continued from: by a retry
 	 * (`preserveFailedTurn`), or by a stream-stall or malformed-call
 	 * continuation outside any retry. The next successful settle marks
@@ -1108,15 +1118,26 @@ export class TurnRecovery {
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
 		const attempt = this.#retryAttempt;
+		const retriedTurn = this.#retriedTurn;
 		const saga = this.#takeRetrySaga();
 		try {
-			await this.#host.emitSessionEvent({
-				type: "auto_retry_end",
-				success: false,
-				attempt,
-				finalError: message.errorMessage,
-				kind: retryFailureKind(message.errorId),
-			});
+			// The usage check refused the retry before its request, as it does before dispatch: the retry failed locally.
+			await this.#host.emitSessionEvent(
+				retriedTurn && this.#isUsagePreflightBlocked(message)
+					? {
+							type: "auto_retry_end",
+							success: false,
+							attempt,
+							finalError: retryContinuationFailedLocally(message.errorMessage ?? "Unknown error", retriedTurn),
+						}
+					: {
+							type: "auto_retry_end",
+							success: false,
+							attempt,
+							finalError: message.errorMessage,
+							kind: retryFailureKind(message.errorId),
+						},
+			);
 		} finally {
 			saga.release();
 		}
@@ -1552,6 +1573,7 @@ export class TurnRecovery {
 	 */
 	#takeRetrySaga(): { pendingRetryErrors: PendingRetryError[]; release: () => void } {
 		this.#retryAttempt = 0;
+		this.#retriedTurn = undefined;
 		const pendingRetryErrors = this.#pendingRetryErrors;
 		this.#clearPendingRetryErrors();
 		const promise = this.#retryPromise;
@@ -4641,6 +4663,7 @@ export class TurnRecovery {
 		// continuation that still fails locally must close the retry saga —
 		// otherwise auto_retry_end never fires, retryPromise stays pending, and
 		// the in-flight prompt() (and the TUI retry indicator) hang forever.
+		this.#retriedTurn = message;
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
 			delayMs: 1,
@@ -4738,7 +4761,7 @@ export class TurnRecovery {
 			{
 				success: false,
 				attempt,
-				finalError: `Retry continuation failed locally: ${localError}. Original error: ${message.errorMessage ?? "Unknown error"}`,
+				finalError: retryContinuationFailedLocally(localError, message),
 			},
 			{ terminalTurn: message },
 		);

@@ -127,6 +127,7 @@ import {
 	discoverExtensionPaths,
 	EXTENSION_HANDLER_TIMEOUT_MS,
 	type ExtensionAgentIdentity,
+	type Extension,
 	type ExtensionContext,
 	type ExtensionFactory,
 	type ExtensionPathEntry,
@@ -1815,6 +1816,39 @@ function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyM
 	};
 }
 
+type ExtensionRunnerRestParams =
+	ConstructorParameters<typeof ExtensionRunner> extends [unknown, ...infer Rest] ? Rest : never;
+
+/**
+ * Internal runner built by {@link createAgentSession} that keeps built-in model-preserving extensions in a
+ * closure-private `WeakSet`: no public type carries the mark, and no user extension (whether passed in
+ * `options.extensions`, loaded from a path, or added later via deferred loading) can read or set it.
+ */
+class SessionExtensionRunner extends ExtensionRunner {
+	readonly #activeExtensions: readonly Extension[];
+	readonly #modelKeepingExtensions: WeakSet<Extension>;
+
+	constructor(
+		extensions: Extension[],
+		modelKeepingExtensions: WeakSet<Extension>,
+		...rest: ExtensionRunnerRestParams
+	) {
+		super(extensions, ...rest);
+		// The base class adds and suspends extensions in this same array, so the test below reads what it emits to.
+		this.#activeExtensions = extensions;
+		this.#modelKeepingExtensions = modelKeepingExtensions;
+	}
+
+	override hasHandlersThatMaySwitchModel(eventType: string): boolean {
+		for (const ext of this.#activeExtensions) {
+			if (this.#modelKeepingExtensions.has(ext)) continue;
+			const handlers = ext.handlers.get(eventType);
+			if (handlers && handlers.length > 0) return true;
+		}
+		return false;
+	}
+}
+
 // Factory
 
 /**
@@ -3163,6 +3197,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const builtInToolNames = [...toolRegistry.keys()];
 		let customToolPaths: ToolPathWithSource[] = [];
 		const inlineExtensions: ExtensionFactory[] = [];
+		let autoresearchInlineIndex = -1;
 		if (!restrictToolNames) {
 			// Discover custom tools from `.omp/tools/`, `.claude/tools/`, plugins, etc.
 			// Subagents reuse the parent's scan via `preloadedCustomToolPaths` to skip
@@ -3191,6 +3226,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 
 			inlineExtensions.push(...(options.extensions ?? []));
+			// Autoresearch is the only built-in extension that registers `before_agent_start`, and it is only pushed
+			// inside `if (!restrictToolNames)`: an ordinary subagent loads it, and a restricted session has no built-in
+			// handler, such as a plan-mode child, a seance child or a child of a restricted parent, or the commit,
+			// compression and security-review sessions. Its handler returns at once unless autoresearch mode is on, and
+			// its only session call is `api.setActiveTools`; nothing in `src/autoresearch/` switches the model or the
+			// thinking level.
+			autoresearchInlineIndex = inlineExtensions.length;
 			inlineExtensions.push(createAutoresearchExtension);
 			if (customTools.length > 0) {
 				inlineExtensions.push(createCustomToolsExtension(customTools, customToolSourcePaths));
@@ -3275,12 +3317,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Load inline extensions from factories. Caller-provided factories are safe
 		// to rebind, so preserve them with file-backed prepared extensions for
 		// `/tan` and other child sessions.
+		const modelKeepingExtensions = new WeakSet<Extension>();
 		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
 		if (inlineExtensions.length > 0) {
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
 				const sourceId = `<inline-${nextInlineExtensionIndex++}>`;
 				const loaded = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, sourceId);
+				if (i === autoresearchInlineIndex) modelKeepingExtensions.add(loaded);
 				extensionsResult.extensions.push(loaded);
 				if (i < rebindableInlineExtensionCount) {
 					extensionsResult.preparedExtensions ??= [];
@@ -4149,8 +4193,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// (The builtin autoresearch extension is unconditionally loaded above, so this scenario
 		// is unreachable; unconditional runner construction keeps that invariant explicit and
 		// prevents future optional extensions from silently re-opening the hole.)
-		const extensionRunner: ExtensionRunner = new ExtensionRunner(
+		const extensionRunner: ExtensionRunner = new SessionExtensionRunner(
 			extensionsResult.extensions,
+			modelKeepingExtensions,
 			extensionsResult.runtime,
 			cwd,
 			sessionManager,
