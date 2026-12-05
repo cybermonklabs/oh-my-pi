@@ -2303,11 +2303,7 @@ impl HostProcesses {
 			let Some(found) = lookup(parent) else {
 				break;
 			};
-			let later = match (found.fork, current.fork) {
-				(Some(parent_fork), Some(child_fork)) => parent_fork > child_fork,
-				_ => found.start > current.start,
-			};
-			if later {
+			if found.start > current.start {
 				break;
 			}
 			pids.push(parent);
