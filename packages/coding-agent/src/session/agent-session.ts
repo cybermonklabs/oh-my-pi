@@ -149,6 +149,7 @@ import {
 	disabledProviderIds,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	hasSameUpstreamRouting,
 	type ResolvedModelRoleValue,
 	resolveCliModel,
 	resolveSessionModelSelector,
@@ -17993,12 +17994,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Refits `model` to this session's window settings, adopting its refreshed catalog row when that row is the same
-	 * route (a catalog lookup by provider/id carries no `@upstream` pin, so a routed model keeps its own row refitted).
+	 * route with the same upstream routing (a catalog lookup by provider/id carries no caller's upstream restriction,
+	 * an `@upstream` pin or an `only` list of several upstreams, so a restricted model keeps its own row refitted).
 	 */
 	#refitModelMetadata(model: Model): Model {
 		const found = this.#modelRegistry.find(model.provider, model.id);
 		const source =
-			found && formatModelStringWithRouting(found) === formatModelStringWithRouting(model) ? found : model;
+			found &&
+			formatModelStringWithRouting(found) === formatModelStringWithRouting(model) &&
+			hasSameUpstreamRouting(found, model)
+				? found
+				: model;
 		return this.#modelRegistry.fitContextWindow(source, this.settings);
 	}
 

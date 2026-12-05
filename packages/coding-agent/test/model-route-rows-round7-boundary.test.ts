@@ -12,22 +12,29 @@ import { type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as imageVisionFallback from "@oh-my-pi/pi-coding-agent/utils/image-vision-fallback";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import {
+	clockAt,
 	OK,
+	OPUS_ROUTE,
+	OVERLOADED,
 	type RouteRequest,
 	type RowSessionOptions,
 	routeOf,
 	routesOf,
+	turn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
 
 const rows = useRouteRows({ name: "model-route-rows-round7-boundary" });
 
 const GPT4O_ROUTE = "openai/gpt-4o";
+/** The two upstreams an SDK caller allows for an OpenRouter model (`openRouterRouting.only`). */
+const UPSTREAMS = ["cerebras", "z-ai"];
 const PIXEL: ImageContent = {
 	type: "image",
 	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
@@ -39,11 +46,54 @@ function restrictedTo(model: Model, only: string[]): Model {
 	return { ...model, compat: { ...(model.compat ?? {}), openRouterRouting: { only } } } as Model;
 }
 
+/** The upstream allowlist an OpenRouter request of `model` carries (`openRouterRouting.only`), if any. */
+function allowlistOf(model: Model | undefined): readonly string[] | undefined {
+	const compat: unknown = model?.compat;
+	if (!compat || typeof compat !== "object" || !("openRouterRouting" in compat)) return undefined;
+	const routing: unknown = compat.openRouterRouting;
+	return routing && typeof routing === "object" && "only" in routing && Array.isArray(routing.only)
+		? routing.only
+		: undefined;
+}
+
+/** The models `live`'s agent handed to its stream, in order: each is what the provider request is built from. */
+function sentModels(live: AgentSession): Model[] {
+	const sent: Model[] = [];
+	const stream = live.agent.streamFn;
+	live.agent.streamFn = (...args) => {
+		sent.push(args[0]);
+		return stream(...args);
+	};
+	return sent;
+}
+
 /** Resolves after a macrotask turn: every microtask chain queued before it (a session's waiters) has run. */
 function drainMicrotasks(): Promise<void> {
 	const { promise, resolve } = Promise.withResolvers<void>();
 	setImmediate(resolve);
 	return promise;
+}
+
+/**
+ * Model discovery held until the returned function lands it: from then on the catalog's row of `refreshed`'s
+ * provider/id is `refreshed` (discovery's row, which carries no caller's upstream restriction), and the startup
+ * waiters (`awaitInitialBackgroundRefresh`) resume.
+ */
+function holdDiscovery(refreshed: Model): () => Promise<void> {
+	const settled = Promise.withResolvers<void>();
+	rows.onCleanup(() => settled.resolve());
+	let landed = false;
+	const find = rows.registry.find.bind(rows.registry);
+	vi.spyOn(rows.registry, "awaitInitialBackgroundRefresh").mockImplementation(() => settled.promise);
+	vi.spyOn(rows.registry, "find").mockImplementation((provider, id) =>
+		landed && provider === refreshed.provider && id === refreshed.id ? refreshed : find(provider, id),
+	);
+	return async () => {
+		landed = true;
+		settled.resolve();
+		// The session's discovery waiters resume on the resolution and run as microtasks.
+		await drainMicrotasks();
+	};
 }
 
 /**
@@ -107,6 +157,37 @@ function modelOption(options: unknown): unknown {
 }
 
 describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e), the run boundary", () => {
+	it("round 7, finding 3 (preserve upstream restrictions during metadata refresh): a session that requests GLM restricted to two upstreams while Opus serves for it keeps the restriction through discovery's window refresh, and its next request on GLM after the cooldown carries the allowlist", async () => {
+		const glm = rows.model("openrouter", "z-ai/glm-4.7");
+		const restricted = restrictedTo(glm, UPSTREAMS);
+		const glmRoute = routeOf(restricted);
+		// Discovery reports another context window for GLM's catalog row.
+		const land = holdDiscovery({ ...glm, contextWindow: Math.floor((glm.contextWindow ?? 200_000) / 2) });
+		const startedAt = Date.now();
+		const { live, requests } = rows.session({
+			model: restricted,
+			chains: { [glmRoute]: [OPUS_ROUTE] },
+			maxRetries: 0,
+			extra: { rebindModelAfterDiscovery: true },
+			answer: (model, attempt) => (routeOf(model) === glmRoute && attempt === 1 ? OVERLOADED : OK),
+		});
+		const sent = sentModels(live);
+
+		await turn(live, "GLM fails over: Opus serves");
+		const cooldownEnd = rows.coolingUntil(glmRoute) ?? startedAt + 5 * 60_000;
+		await land();
+		clockAt(cooldownEnd + 1_000);
+		await turn(live, "After GLM's cooldown");
+
+		expect({
+			routes: routesOf(requests),
+			sentToGlm: sent.filter(model => model.provider === "openrouter").map(allowlistOf),
+		}).toEqual({
+			routes: [glmRoute, OPUS_ROUTE, glmRoute],
+			sentToGlm: [UPSTREAMS, UPSTREAMS],
+		});
+	});
+
 	it("round 7, finding 9 (do not let a refit replace an admitted sdk route): an SDK host that changes its model resolver from upstream X to upstream Y between tool calls of a run admitted on X leaves that run's next request on X", async () => {
 		const gemini = rows.model("openrouter", "google/gemini-3.5-flash");
 		const pinTo =
