@@ -57,7 +57,6 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice
 	it("round 7, finding 7 (end the planner run when plan-yolo hands off): a plan Sol proposes and plan-yolo approves is implemented by the executor: every request that carries the implementation instructions goes to Opus", async () => {
 		// A line of the plan-yolo hand-off (`prompts/system/plan-yolo-handoff.md`): the implementation instructions.
 		const HANDOFF = "Implement plan now, exactly as written";
-		let live: AgentSession | undefined;
 		const read = tool("read", "nothing to read");
 		const writeParameters = type({ path: "string", content: "string" });
 		// The write tool's `xd://propose` hands the plan's title to the session's plan-proposal handler
@@ -68,7 +67,7 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice
 			description: "Writes a file, or a device under xd://",
 			parameters: writeParameters,
 			execute: async (_id, params) => {
-				const handler = params.path === "xd://propose" ? live?.peekPlanProposalHandler() : undefined;
+				const handler = params.path === "xd://propose" ? live.peekPlanProposalHandler() : undefined;
 				if (!handler) return { content: [{ type: "text", text: "wrote" }] };
 				return handler(params.content);
 			},
@@ -94,7 +93,7 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice
 						}
 					: OK,
 		});
-		live = session.live;
+		const live: AgentSession = session.live;
 		const notices: string[] = [];
 		live.subscribe(event => {
 			if (event.type === "notice" && event.source === "plan-yolo") notices.push(event.message);

@@ -18536,9 +18536,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!serving) {
 			throw new Error("No active model on session");
 		}
-		// The requested model the turn's route was chosen for: one requested after the choice supersedes the choice.
-		let requested: Model | undefined;
-		const assertEphemeralTurnReady = () => {
+		// What changed under the turn's holds counts; once its route is chosen, so does a requested model that
+		// supersedes the one the choice was made for (`requested`).
+		const assertEphemeralTurnReady = (requested?: Model) => {
 			args.signal?.throwIfAborted();
 			// A hold ends on disposal as well as on the caller's signal, and the
 			// session is gone by the time it does: nothing of this turn may run on.
@@ -18560,9 +18560,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The side turn starts from the requested model, as the next run does, and is built for the route chosen
 		// for it before anything is built. The choice can wait for a cooldown: what changed under that wait counts too.
 		const choice = await this.#chooseConversationSideRoute(holdSignal);
-		requested = choice.requested;
+		// The requested model the turn's route was chosen for: one requested after the choice supersedes the choice.
+		const requested = choice.requested;
 		const model = choice.route;
-		assertEphemeralTurnReady();
+		const assertChosenTurnReady = () => assertEphemeralTurnReady(requested);
+		assertChosenTurnReady();
 		// A caller that judged the serving route's prompt cache sends nothing to another route, which holds none of it.
 		const route = formatModelStringWithRouting(model);
 		if (args.servingRouteOnly && route !== formatModelStringWithRouting(serving)) {
@@ -18598,13 +18600,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// closed since the entry test; the description is itself a paid request.
 		if (promptImages?.length && agentPauseGate.paused) {
 			await agentPauseGate.waitUntilResumed(holdSignal);
-			assertEphemeralTurnReady();
+			assertChosenTurnReady();
 		}
 		const imageDescriptionNotice = promptImages?.length
 			? await this.#buildImageDescriptionNotice(promptImages, holdSignal, model)
 			: undefined;
 		const history = args.history && (await this.#prepareSideHistory(args.history, args.signal, model));
-		assertEphemeralTurnReady();
+		assertChosenTurnReady();
 		const cacheSessionId = this.sessionId;
 		const snapshot = this.#buildEphemeralSnapshot(
 			args.promptText,
@@ -18614,7 +18616,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			args.conversationKey,
 		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
-		assertEphemeralTurnReady();
+		assertChosenTurnReady();
 		const sideContext = await this.agent.buildSideRequestContext(llmMessages, { model });
 		const toolHistory = sideContext.messages.some(
 			message =>
@@ -18678,7 +18680,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// re-dispatches on its own after a rotation. The side stream
 				// parks each of those dispatches at the gate first, so what
 				// changed under the pause is checked here, after the wait.
-				beforeDispatch: assertEphemeralTurnReady,
+				beforeDispatch: assertChosenTurnReady,
 				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
 			},
 			model.provider,
@@ -18690,7 +18692,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let emittedReplyText = "";
 		let assistantMessage: AssistantMessage | undefined;
 		// The provider boundary: every await above could have spanned a `/pause`,
-		// and `assertEphemeralTurnReady` after the hold rejects a model or
+		// and `assertChosenTurnReady` after the hold rejects a model or
 		// session that changed while the gate held this turn.
 		if (agentPauseGate.paused) await agentPauseGate.waitUntilResumed(holdSignal);
 		// Reported where the provider settles the request, before any later step can throw it away.
@@ -18703,7 +18705,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		};
-		assertEphemeralTurnReady();
+		assertChosenTurnReady();
 		try {
 			const stream = await this.#sideStreamFn(model, context, options);
 			for await (const event of stream) {
