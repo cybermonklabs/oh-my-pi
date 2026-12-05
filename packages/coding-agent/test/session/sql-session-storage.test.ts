@@ -33,9 +33,16 @@ const SQLITE_SCHEMA = [
 	`CREATE INDEX omp_session_files_rhash ON omp_session_files_refs (sha256)`,
 ];
 
+/** A store with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
+async function createLoaded(options: Parameters<typeof SqlSessionStorage.create>[0]): Promise<SqlSessionStorage> {
+	const storage = await SqlSessionStorage.create(options);
+	await storage.refresh();
+	return storage;
+}
+
 async function createSqlite(): Promise<{ client: InstanceType<typeof SQL>; storage: SqlSessionStorage }> {
 	const client = new SQL("sqlite::memory:");
-	const storage = await SqlSessionStorage.create({ client });
+	const storage = await createLoaded({ client });
 	return { client, storage };
 }
 
@@ -103,7 +110,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		]);
 
 		const { client: wrapped, queries } = recordQueries(client);
-		const storage = await SqlSessionStorage.create({ client: wrapped, createTable: false });
+		const storage = await createLoaded({ client: wrapped, createTable: false });
 		expect(storage.statSync("/sessions/p/huge.jsonl").size).toBe(10);
 		expect(queries.filter(query => /\bcontent\b/i.test(query))).toEqual([]);
 		await client.end();
@@ -178,7 +185,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 
 	it("drain() surfaces writer errors so background failures are observable", async () => {
 		const client = new SQL("sqlite::memory:");
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const writer = storage.openWriter("/sessions/p/fail.jsonl");
 
 		// Force a SQL error: drop the table so the next append throws.
@@ -399,7 +406,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 	it("readChunks reads many small appended parts in a few queries, not one per few parts", async () => {
 		const raw = new SQL("sqlite::memory:");
 		const { client, queries } = recordQueries(raw);
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const path = "/sessions/p/appended.jsonl";
 		// About 4 MiB in 4,000 parts.
 		const lines = Array.from({ length: 4000 }, (_, n) => `${JSON.stringify({ n, pad: "x".repeat(1000) })}\n`);
@@ -449,7 +456,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			pages++;
 			for (const row of rows as Array<{ content: string }>) paged += Buffer.byteLength(row.content);
 		});
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const path = "/sessions/p/windowed.jsonl";
 		const part = 100 * 1024;
 		const writer = storage.openWriter(path);
@@ -477,7 +484,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const raw = new SQL("sqlite::memory:");
 		const path = "/sessions/p/legacy.jsonl";
 		const legacy = `${"€".repeat(50_000)}\n`;
-		await SqlSessionStorage.create({ client: raw });
+		await createLoaded({ client: raw });
 		await raw.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, ?, ?, ?)`, [
 			path,
 			legacy,
@@ -493,7 +500,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 				}
 			}
 		});
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const writer = storage.openWriter(path);
 		await writer.append("tail\n");
 		await writer.close();
@@ -522,8 +529,8 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		replacement: string,
 	): Promise<void> {
 		const client = new SQL("sqlite::memory:");
-		const reader = await SqlSessionStorage.create({ client });
-		const rewriter = await SqlSessionStorage.create({ client });
+		const reader = await createLoaded({ client });
+		const rewriter = await createLoaded({ client });
 		await seed(reader);
 
 		const chunks = reader.readChunks(path)[Symbol.asyncIterator]();
@@ -588,7 +595,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 
 	it("copies a transcript of many parts with an append per MiB, not one per part", async () => {
 		const client = new SQL("sqlite::memory:");
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const from = "/sessions/p/source/Child.jsonl";
 		const to = "/sessions/p/copy/Child.jsonl";
 		const lines = Array.from({ length: 3000 }, (_, n) => `${JSON.stringify({ n, pad: "x".repeat(1000) })}\n`);
@@ -608,7 +615,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 
 	it("persists title updates as indexed fields across storage reloads", async () => {
 		const client = new SQL("sqlite::memory:");
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		const sessionPath = "/sessions/p/titled.jsonl";
 		const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
 		await storage.writeText(
@@ -631,7 +638,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			updatedAt: "t2",
 		});
 
-		const reloaded = await SqlSessionStorage.create({ client });
+		const reloaded = await createLoaded({ client });
 		expect(JSON.parse((await reloaded.readText(sessionPath)).split("\n")[0])).toMatchObject({
 			type: "title",
 			title: "New",
@@ -650,7 +657,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 	it("readTextSlices uses bounded SQL byte substrings instead of a full content select", async () => {
 		const sqlite = new SQL("sqlite::memory:");
 		const { client, queries } = recordQueries(sqlite);
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		await storage.writeText("/sessions/p/big.jsonl", "abcdefghij");
 
 		queries.length = 0;
@@ -665,13 +672,13 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const counts: Array<{ warm: number; slice: number }> = [];
 		for (const partCount of [10, 10_000]) {
 			const sqlite = new SQL("sqlite::memory:");
-			const seeded = await SqlSessionStorage.create({ client: sqlite });
+			const seeded = await createLoaded({ client: sqlite });
 			const writer = seeded.openWriter("/sessions/p/long.jsonl");
 			for (let part = 0; part < partCount; part++) await writer.append(`{"n":${part},"s":"😀"}\n`);
 			await writer.close();
 
 			const { client, queries } = recordQueries(sqlite);
-			const storage = await SqlSessionStorage.create({ client });
+			const storage = await createLoaded({ client });
 			const warm = queries.length;
 			const [head, tail] = await storage.readTextSlices("/sessions/p/long.jsonl", 4096, 4096);
 			expect(head.startsWith('{"n":0,"s":"😀"}\n{"n":1,')).toBe(true);
@@ -684,7 +691,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 
 	it("custom table name is honored", async () => {
 		const client = new SQL("sqlite::memory:");
-		const storage = await SqlSessionStorage.create({ client, table: "agent_sessions" });
+		const storage = await createLoaded({ client, table: "agent_sessions" });
 		await storage.writeText("/sessions/p/x.jsonl", "hello\n");
 		expect(await readStoredSessions(client, "agent_sessions")).toEqual([
 			{ path: "/sessions/p/x.jsonl", content: "hello\n" },
@@ -705,7 +712,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		await expect(SqlSessionStorage.create({ client, table: "t".repeat(58) })).rejects.toThrow(
 			/table name must match/,
 		);
-		const storage = await SqlSessionStorage.create({ client, table: "t".repeat(57) });
+		const storage = await createLoaded({ client, table: "t".repeat(57) });
 		await storage.writeText("/s/x.jsonl", "ok\n");
 		expect(await readStoredSession(client, "t".repeat(57), "/s/x.jsonl")).toBe("ok\n");
 		await client.end();
@@ -738,7 +745,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const client = new SQL("sqlite::memory:");
 		// Pre-create the tables with the documented schema.
 		for (const ddl of SQLITE_SCHEMA) await client.unsafe(ddl);
-		const storage = await SqlSessionStorage.create({ client, createTable: false });
+		const storage = await createLoaded({ client, createTable: false });
 		await storage.writeText("/s/x.jsonl", "ok");
 		expect(await storage.readText("/s/x.jsonl")).toBe("ok");
 		await client.end();
@@ -766,8 +773,8 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 	it("keeps a title update that races a create-if-missing which conflicts and rolls back", async () => {
 		const client = new SQL("sqlite::memory:");
 		// `stale` loads before the sessions below exist, so each of its creates conflicts.
-		const stale = await SqlSessionStorage.create({ client });
-		const storage = await SqlSessionStorage.create({ client });
+		const stale = await createLoaded({ client });
+		const storage = await createLoaded({ client });
 		const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
 		const titled = `${serializeTitleSlot({ title: "Old", source: "auto", updatedAt: "t1" })}${header}`;
 		const sessions = Array.from({ length: 10 }, (_, n) => n);
@@ -792,7 +799,7 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		await Promise.all(titles);
 		for (const failure of await Promise.all(creates)) expect(failure).toBeInstanceOf(SessionWriteConflictError);
 
-		const reloaded = await SqlSessionStorage.create({ client });
+		const reloaded = await createLoaded({ client });
 		for (const n of sessions) {
 			const titleLine = (await reloaded.readText(`/sessions/p/titled-${n}.jsonl`)).split("\n")[0];
 			expect(JSON.parse(titleLine)).toMatchObject({ type: "title", title: `New ${n}`, source: "user" });
@@ -806,9 +813,9 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		const file = dir.join("sessions.sqlite");
 		const replacerClient = new SQL(`sqlite:${file}`);
 		const appenderClient = new SQL(`sqlite:${file}`);
-		const replacer = await SqlSessionStorage.create({ client: replacerClient });
+		const replacer = await createLoaded({ client: replacerClient });
 		// A wrapper around the second client still shares the file's turn.
-		const appender = await SqlSessionStorage.create({ client: recordQueries(appenderClient).client });
+		const appender = await createLoaded({ client: recordQueries(appenderClient).client });
 		// The store set its busy timeout, so a collision here would block the thread for 5 s.
 		const [busy] = (await replacerClient.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>;
 		expect(busy?.timeout).toBe(5000);
@@ -845,7 +852,7 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		using dir = TempDir.createSync("@omp-sql-session-sqlite-processes-");
 		const url = `sqlite:${dir.join("sessions.sqlite")}`;
 		const client = new SQL(url);
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		// A real delay: SQLite's busy timeout waits on the wall clock, and while
 		// it waits this process's only thread is blocked, so it cannot tell the
 		// lock holder when to let go.
@@ -983,7 +990,7 @@ function inOneTransaction(queries: CapturedQuery[]): string[] {
 describe("SqlSessionStorage (dialect-specific SQL)", () => {
 	it("PostgreSQL binds numbered placeholders and appends a part in one statement", async () => {
 		const { client, queries } = capturingClient("postgres");
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 
 		// The stub has no tables, so start-up makes all five, with the reference and lease tables' indexes, in one statement batch.
 		const [made, ...more] = queries.filter(q => q.sql.includes("CREATE TABLE"));
@@ -1071,7 +1078,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		]);
 
 		server.resetVal = "off";
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		server.resetVal = "on";
 
 		const writeStart = queries.length;
@@ -1095,7 +1102,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 	] satisfies FakeServer[]) {
 		it(`PostgreSQL writes when setting is ${server.setting} and reset_val is ${server.resetVal}`, async () => {
 			const { client, queries } = capturingClient("postgres", server);
-			const storage = await SqlSessionStorage.create({ client });
+			const storage = await createLoaded({ client });
 
 			const [made, ...more] = queries.filter(q => q.sql.includes("CREATE TABLE"));
 			expect(more).toHaveLength(0);
@@ -1134,7 +1141,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 
 	it("MySQL binds one value per `?` and no `VALUES(col)` in upserts", async () => {
 		const { client, queries } = capturingClient("mysql");
-		const storage = await SqlSessionStorage.create({ client });
+		const storage = await createLoaded({ client });
 		await storage.writeText("/s/replace.jsonl", "body\n");
 		const writer = storage.openWriter("/s/m.jsonl");
 		await writer.append("chunk\n");
@@ -1217,7 +1224,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 				return { unsafe: async () => [], release() {}, async close() {} };
 			},
 		};
-		const storage = await SqlSessionStorage.create({ client, adapter: "postgres" });
+		const storage = await createLoaded({ client, adapter: "postgres" });
 		expect(storage.adapter).toBe("postgres");
 	});
 });

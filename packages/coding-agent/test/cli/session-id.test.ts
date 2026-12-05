@@ -567,7 +567,7 @@ describe("omp --session-id", () => {
 			}
 		}
 
-		it("starts a new session under the id with one refresh of the index, in the check made once it holds the id", async () => {
+		it("starts a new session under the id loading its session directory before the lookup and once more in the check made once it holds the id", async () => {
 			using dir = TempDir.createSync("@omp-session-id-sql-new-");
 			await using store = await cliStore(dir);
 			const sessionDir = path.resolve("/sessions/session-id-sql-new");
@@ -577,11 +577,12 @@ describe("omp --session-id", () => {
 			expect(manager.getEntries()).toEqual([]);
 			// The session ran no turn, so the advisor restore lists its transcripts from the index as it stands.
 			await startAgent(manager, dir);
-			// The store loaded its index when it opened; the first lookup reads that index.
-			expect(store.refresh).toHaveBeenCalledTimes(1);
+			// The store loads no row when it opens: the launch loads its session directory before the first lookup, and the
+			// check made once it holds the id loads it again. The new session's advisor restore lists from that load.
+			expect(store.refresh.mock.calls).toEqual([[{ dirs: [sessionDir] }], [{ dirs: [sessionDir] }]]);
 		});
 
-		it("resumes a session another process stored after the store loaded its index, with one refresh", async () => {
+		it("resumes a session another process stored after the launch loaded its session directory, loading it once more", async () => {
 			using dir = TempDir.createSync("@omp-session-id-sql-between-");
 			await using store = await cliStore(dir);
 			const otherClient = new SQL(`sqlite://${dir.join("sessions.db")}`);
@@ -600,11 +601,13 @@ describe("omp --session-id", () => {
 				if (!stored) throw new Error("the launch found the id held before the other process stored it");
 				expect(manager.getSessionFile()).toBe(stored);
 				expect(manager.getEntries().map(entry => entry.id)).toEqual(["m1", "m2"]);
-				// The check found it in the index it refreshed, and the launch opened what the check found.
-				expect(store.refresh).toHaveBeenCalledTimes(1);
-				// The session has turns, whose process may have written advisor transcripts since the index loaded.
+				// The check found it in the directory it loaded again, and the launch opened what the check found.
+				expect(store.refresh.mock.calls).toEqual([[{ dirs: [sessionDir] }], [{ dirs: [sessionDir] }]]);
+				// The session has turns, whose process may have written advisor transcripts since the directory loaded:
+				// the restore refreshes the session's own subdirectory.
 				await startAgent(manager, dir);
-				expect(store.refresh).toHaveBeenCalledTimes(2);
+				expect(store.refresh).toHaveBeenCalledTimes(3);
+				expect(store.refresh.mock.calls[2]).toEqual([{ dirs: [stored.slice(0, -".jsonl".length)] }]);
 				await store.storage.refresh();
 				const named = store.storage
 					.listFilesSync(sessionDir, "*.jsonl")

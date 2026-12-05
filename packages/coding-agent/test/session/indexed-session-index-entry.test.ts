@@ -428,6 +428,8 @@ describe.skipIf(!REDIS_URL)("a Redis store reads a session's title with its byte
 				});
 				await remover.unlink(file);
 				const checker = await shared.open();
+				// A store loads no key when it opens: the checker reads the path by its key first.
+				await checker.refresh({ paths: [file] });
 				const outcome = checker.existsSync(file) ? pairOf(await checker.readText(file)) : "gone";
 				outcomes.push({ point: pointName(point), raced: gate.ran, outcome });
 			}

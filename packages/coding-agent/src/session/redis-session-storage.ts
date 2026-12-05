@@ -2,6 +2,7 @@ import { logger, toError } from "@oh-my-pi/pi-utils";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
+	type SessionStorageBackendScope,
 	type SessionStorageChunk,
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
@@ -921,6 +922,44 @@ for i = 2, #ARGV do
 end
 return filled`;
 
+// The size and mtime of each path of ARGV[2..] whose file key (ARGV[1], the file-key prefix, then the path)
+// exists, in one script, so they come from one read; KEYS[1] is the meta hash. Returns each such path, its size
+// and its mtime ("" for none) in turn, as ID_PATHS_SCRIPT does.
+const PATH_ROWS_SCRIPT = `-- OMP_PATH_ROWS
+local found = {}
+for i = 2, #ARGV do
+	local key = ARGV[1] .. ARGV[i]
+	if redis.call("EXISTS", key) == 1 then
+		found[#found + 1] = ARGV[i]
+		found[#found + 1] = redis.call("STRLEN", key)
+		found[#found + 1] = redis.call("HGET", KEYS[1], ARGV[i]) or ""
+	end
+end
+return found`;
+
+/** Paths one {@link PATH_ROWS_SCRIPT} call reads. */
+const PATH_ROWS_BATCH = 500;
+
+/**
+ * The index entries of a reply of {@link ID_PATHS_SCRIPT} or {@link PATH_ROWS_SCRIPT}: path, size and mtime in
+ * turn. A path without an mtime takes the time of this read, as a whole `loadIndex` gives it.
+ */
+function indexEntries(reply: unknown): SessionStorageIndexEntry[] {
+	const found = Array.isArray(reply) ? reply : [];
+	const fallbackMtimeMs = Date.now();
+	const entries: SessionStorageIndexEntry[] = [];
+	for (let i = 0; i + 2 < found.length; i += 3) {
+		const raw = String(found[i + 2]);
+		const mtimeMs = raw === "" ? Number.NaN : Number(raw);
+		entries.push({
+			path: String(found[i]),
+			size: Number(found[i + 1]),
+			mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs,
+		});
+	}
+	return entries;
+}
+
 /** A `SCAN MATCH` glob for the keys starting with `prefix`, its glob characters escaped. */
 function keysStartingWith(prefix: string): string {
 	return `${prefix.replace(/[*?[\]\\]/g, "\\$&")}*`;
@@ -973,7 +1012,8 @@ function writeReply(result: unknown): [status: number, size: number] {
  * the write generation a chunked read checks) tracked in sibling HASHes. This
  * process keeps only a metadata index (`size`, `mtimeMs`) in memory so
  * synchronous `existsSync` / `statSync` / `listFilesSync` calls remain
- * available without mirroring full content; every read takes the title
+ * available without mirroring full content, for the paths it loaded (a scoped
+ * `refresh` or `load`, or a `refresh()` of every key); every read takes the title
  * metadata in the script that reads the bytes. A full rewrite streams its body
  * in parts to a staging key of its own and swaps it in (see
  * `writeFullStream`), and a chunked read (`readChunks`), which the check
@@ -985,10 +1025,11 @@ export class RedisSessionStorage extends IndexedSessionStorage {
 	/** Always set: the Redis backend reads a session window by window. */
 	declare readonly readChunks: (path: string, fromByte?: number) => AsyncIterable<Uint8Array>;
 	/**
-	 * Warm the metadata index with every existing session key under the configured
-	 * prefix and return the ready-to-use storage. Must be awaited before passing
-	 * the storage into `SessionManager.create()` so synchronous lookups (session
-	 * resume, recent sessions, EPERM-backup recovery) see the existing keyspace.
+	 * Open the store and return the ready-to-use storage, with no key loaded:
+	 * refresh or load the directory a session manager writes in before passing
+	 * the storage into `SessionManager.create()`, so its synchronous lookups
+	 * (session resume, recent sessions, EPERM-backup recovery) and writes
+	 * answer for that directory.
 	 */
 	static async create(options: RedisSessionStorageOptions): Promise<RedisSessionStorage> {
 		const storage = new RedisSessionStorage(new RedisSessionStorageBackend(options));
@@ -1007,6 +1048,9 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		this.#prefix = options.prefix ?? DEFAULT_PREFIX;
 		this.#scanCount = options.scanCount ?? DEFAULT_SCAN_COUNT;
 	}
+
+	/** {@link SessionStorageBackend.scopeReads}: a directory by a `SCAN` of its file keys, a path by its key. */
+	readonly scopeReads = "range";
 
 	/**
 	 * Fill the id rows, once per key prefix, of the files written before this
@@ -1049,8 +1093,34 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
+	/**
+	 * Every file key's path, size and mtime; with `scope`, those of the file
+	 * keys under each directory prefix of `scope.dirs` (one `SCAN MATCH` each)
+	 * and of each path of `scope.paths` the store holds, read by
+	 * {@link PATH_ROWS_SCRIPT}.
+	 */
+	async loadIndex(scope?: SessionStorageBackendScope): Promise<SessionStorageIndexEntry[]> {
 		const filePrefix = this.#fileKey("");
+		if (scope) {
+			const paths = new Set(scope.paths);
+			for (const dir of scope.dirs) {
+				for (const key of await this.#scanFileKeys(this.#fileKey(dir))) paths.add(key.slice(filePrefix.length));
+			}
+			const found = [...paths];
+			const entries: SessionStorageIndexEntry[] = [];
+			for (let start = 0; start < found.length; start += PATH_ROWS_BATCH) {
+				const batch = found.slice(start, start + PATH_ROWS_BATCH);
+				const reply = await this.#client.send("EVAL", [
+					PATH_ROWS_SCRIPT,
+					"1",
+					this.#metaKey(),
+					filePrefix,
+					...batch,
+				]);
+				entries.push(...indexEntries(reply));
+			}
+			return entries;
+		}
 		const metaRaw = await this.#client.hgetall(this.#metaKey());
 		const meta: Record<string, string> = metaRaw ?? {};
 		const seen = await this.#scanFileKeys(filePrefix);
@@ -1450,20 +1520,7 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 			this.#fileKey(""),
 			...select,
 		]);
-		const found = Array.isArray(reply) ? reply : [];
-		// A path without an mtime takes the time of this read, as loadIndex gives it.
-		const fallbackMtimeMs = Date.now();
-		const entries: SessionStorageIndexEntry[] = [];
-		for (let i = 0; i + 2 < found.length; i += 3) {
-			const raw = String(found[i + 2]);
-			const mtimeMs = raw === "" ? Number.NaN : Number(raw);
-			entries.push({
-				path: String(found[i]),
-				size: Number(found[i + 1]),
-				mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs,
-			});
-		}
-		return entries;
+		return indexEntries(reply);
 	}
 
 	/** Every file key starting with `keyPrefix`. */

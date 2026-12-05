@@ -139,6 +139,8 @@ describe("omp render keeps the rendered session's history", () => {
 						const client = new SQL(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
+							// A store loads no row when it opens: every row, to see that only the session is left.
+							await storage.refresh();
 							expect(storage.listAllSync()).toEqual([sessionPath]);
 						} finally {
 							await client.end();

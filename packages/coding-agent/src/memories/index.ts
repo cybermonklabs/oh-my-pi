@@ -695,7 +695,7 @@ function markPhase2FailureWithFallback(
 export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
 	const storage = session.sessionManager.getStorage();
-	await storage.refresh?.();
+	await storage.refresh?.({ dirs: [sessionDir] });
 	const threads: MemoryThread[] = [];
 	for (const fullPath of storage.listFilesSync(sessionDir, "*.jsonl")) {
 		let stat: SessionStorageStat;
@@ -1027,6 +1027,7 @@ export async function buildStage1RolloutItems(
 ): Promise<string> {
 	// Opening throws for a missing rollout, matching the previous whole-file read failure.
 	if (!(storage instanceof FileSessionStorage)) {
+		await storage.load?.({ paths: [rolloutPath] });
 		storage.statSync(rolloutPath);
 		if (tokenLimit <= 0) return "";
 		return retryRacedRead(async () => {

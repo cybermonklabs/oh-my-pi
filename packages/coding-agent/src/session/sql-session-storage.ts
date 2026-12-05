@@ -9,6 +9,7 @@ import {
 	IndexedSessionStorage,
 	SessionAppendBatchRolledBackError,
 	type SessionStorageBackend,
+	type SessionStorageBackendScope,
 	type SessionStorageChunk,
 	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
@@ -242,6 +243,31 @@ interface DialectQueries {
 	columns: Statement;
 	/** Warm the synchronous index from session rows only: path, size and time, never content or title. */
 	loadIndex: string;
+	/**
+	 * {@link loadIndex} of the rows under the directory prefix `@dir` (a
+	 * directory and its separator, `@len` characters), in one read: on
+	 * PostgreSQL by a range of `path COLLATE "C"` from `@dir` up to `@dir_end`
+	 * (`@dir` with its separator raised by one, "/" to "0"), which an index on
+	 * `path COLLATE "C"` serves whatever the column's collation; on MySQL and
+	 * SQLite by the primary key's range from `@stem` (`@dir` without its
+	 * separator) up to `@dir_end`, as {@link deleteUnder} reads it. Each with
+	 * the prefix compared exactly too.
+	 */
+	loadUnder: Statement;
+	/**
+	 * PostgreSQL: {@link loadUnder} by the exact prefix test alone, for a
+	 * session table with no index on `path COLLATE "C"`: a scan of the table.
+	 * Elsewhere {@link loadUnder}.
+	 */
+	loadUnderScan: Statement;
+	/** {@link loadIndex} of `count` paths, bound as `@p0` to `@p<count - 1>`, by the primary key. */
+	loadPaths(count: number): Statement;
+	/**
+	 * PostgreSQL: the index `<table>_cpath` on `path COLLATE "C"`, which
+	 * {@link loadUnder} reads by; MySQL's and SQLite's `path` compares by code
+	 * point already, so its primary key serves the range.
+	 */
+	createPathIndex: string | undefined;
 	/**
 	 * One append: grow the session row's `byte_len` (taking its row lock), then
 	 * insert the line as a part at the old length, on SQLite with a rowid from
@@ -1589,6 +1615,23 @@ interface IdTableRightsRow {
 	indexed: boolean;
 }
 /**
+ * Whether the session table `@session` has an index whose first key is
+ * `path` in the `C` (or `POSIX`) collation, on no expression and with no
+ * predicate, valid and a B-tree, whatever its name: a directory load reads by
+ * its range (see `DialectQueries.loadUnder`). The store makes it as
+ * `<table>_cpath` with the session table; the database's owner may make it
+ * under another name.
+ */
+const PG_CPATH_INDEXES = statement(
+	"postgres",
+	"SELECT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a " +
+		"ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid " +
+		"JOIN pg_catalog.pg_am m ON m.oid = c.relam WHERE i.indrelid = pg_catalog.to_regclass(@session) " +
+		"AND i.indexprs IS NULL AND i.indpred IS NULL AND i.indisvalid AND a.attname = 'path' AND m.amname = 'btree' " +
+		`AND i.indcollation[0] IN ('pg_catalog."C"'::pg_catalog.regcollation, 'pg_catalog."POSIX"'::pg_catalog.regcollation)) ` +
+		"AS indexed",
+);
+/**
  * Whether each of the store's PostgreSQL tables exists, by name, as
  * `CREATE TABLE IF NOT EXISTS` finds it (any relation of that name counts;
  * the table check refuses one that is not an ordinary table),
@@ -2050,6 +2093,19 @@ function buildQueries(
 			}[adapter],
 		),
 		loadIndex: `SELECT path, mtime_ms, byte_len FROM ${table}`,
+		loadUnder: sql(
+			`SELECT path, mtime_ms, byte_len FROM ${table} WHERE ` +
+				(adapter === "postgres"
+					? `path COLLATE "C" >= @dir AND path COLLATE "C" < @dir_end AND ${startsWith("path", "@dir")}`
+					: underDirectory("path", true)),
+		),
+		loadUnderScan: sql(
+			`SELECT path, mtime_ms, byte_len FROM ${table} WHERE ` +
+				(adapter === "postgres" ? startsWith("path", "@dir") : underDirectory("path", true)),
+		),
+		loadPaths: count => sql(`SELECT path, mtime_ms, byte_len FROM ${table} WHERE path IN (${inList("p", count)})`),
+		createPathIndex:
+			adapter === "postgres" ? `CREATE INDEX IF NOT EXISTS ${name}_cpath ON ${table} (path COLLATE "C")` : undefined,
 		append:
 			adapter === "postgres"
 				? [
@@ -2765,7 +2821,16 @@ function* appendedParts(lines: readonly string[]): Generator<{ content: string; 
  * version wrote) followed by its parts in offset order, which reads stream in
  * pages of parts. This process keeps only a metadata index (`size`,
  * `mtimeMs`) in memory for synchronous `existsSync` / `statSync` /
- * `listFilesSync` calls.
+ * `listFilesSync` calls, of the paths it loaded: the directories and paths a
+ * scoped `refresh` or `load` names (a directory by one read of a key range),
+ * and every path after a `refresh()` with no scope. A synchronous call on a
+ * path it has not loaded throws `SessionIndexScopeError`. On PostgreSQL a
+ * directory loads by a range of `path COLLATE "C"`, which the session table's
+ * index on `path` in the `C` collation serves: the store makes it, as `<table>_cpath`,
+ * only with a new session table, and the database's owner makes it on a
+ * table that was there. A table without one falls back to `scopeReads`
+ * `"scan"`: the first directory load loads every row, and the store says so
+ * once at start-up.
  *
  * Works against PostgreSQL, MySQL/MariaDB, and SQLite by selecting the
  * dialect-correct DDL, upsert, row-lock, byte-length, and byte-slice syntax
@@ -2858,9 +2923,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 
 	/**
 	 * Apply the dialect-correct DDL and migration (unless `createTable: false`
-	 * is set, which instead verifies the schema is in place) and warm the
-	 * metadata index with every existing row. Must be awaited before passing
-	 * the storage into `SessionManager.create()`.
+	 * is set, which instead verifies the schema is in place). Loads no row:
+	 * refresh or load the directory a session manager writes in (its session
+	 * directory, with everything under it) before passing the storage into
+	 * `SessionManager.create()`, whose writes are synchronous.
 	 */
 	static async create(options: SqlSessionStorageOptions): Promise<SqlSessionStorage> {
 		const storage = new SqlSessionStorage(new SqlSessionStorageBackend(options));
@@ -2870,7 +2936,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 
 	/**
 	 * A store that opens on its first use rather than now: {@link create}'s
-	 * DDL, migration and index load run when something first reads, writes,
+	 * DDL and migration run when something first reads, writes, refreshes,
 	 * claims or stores a blob (see {@link IndexedSessionStorage.openOnFirstUse}).
 	 * For a process that may never use the store (`omp --no-session`); a failed
 	 * open is that use's error, as `describeFailure` words it.
@@ -3391,6 +3457,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * answer `undefined`; every other answer is as with the table.
 	 */
 	#ids = false;
+	/**
+	 * How a scoped `loadIndex` reads a directory ({@link scopeReads}): by a key
+	 * range, or, on PostgreSQL where the session table has no index on
+	 * `path COLLATE "C"` ({@link PG_CPATH_INDEXES}, read at start-up by
+	 * {@link #checkTables}), only by the prefix test, which scans the table.
+	 */
+	#scopeReads: "range" | "scan" = "range";
 	/** The largest blob the table takes on this server, once read (see {@link maxBlobBytes}). */
 	#maxBlobBytes: Promise<number> | undefined;
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
@@ -3463,6 +3536,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Whether this store claims sessions. */
 	get claims(): boolean {
 		return this.#gate !== undefined;
+	}
+
+	/** {@link SessionStorageBackend.scopeReads}: `"scan"` on PostgreSQL without an index on `path COLLATE "C"`. */
+	get scopeReads(): "range" | "scan" {
+		return this.#scopeReads;
 	}
 
 	init(): Promise<void> {
@@ -4293,7 +4371,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * those for want of a privilege leaves the store without the id table and
 	 * the other tables made. The index goes with the lease table only when
 	 * this transaction makes that table, so this login owns it; on a lease
-	 * table that was there, init looks for the index first. The look (init's,
+	 * table that was there, init looks for the index first. The session
+	 * table's index on `path COLLATE "C"`, `<table>_cpath`, goes with the
+	 * session table, as the reference table's index goes with it: on a session
+	 * table that was there, an index build would hold every writer of the
+	 * table for its length, so a store without one loads every row at a
+	 * directory load and says so at start-up (see {@link #checkTables}). The
+	 * look (init's,
 	 * `look`) also reads the connection's read-only default, and refuses to
 	 * start on one the session keeps, as a write would (see
 	 * {@link #postgres}), though it makes nothing. On MySQL and SQLite each
@@ -4342,7 +4426,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#postgres("open", "start-up", async transaction => {
 			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
 			const missing: string[] = [];
-			if (!now?.session) missing.push(this.#q.createTable);
+			// The path index goes with the table, so the login that makes the table owns both.
+			if (!now?.session) {
+				missing.push(this.#q.createTable);
+				if (this.#q.createPathIndex) missing.push(this.#q.createPathIndex);
+			}
 			if (!now?.parts) missing.push(this.#q.createPartsTable);
 			if (!now?.blobs) missing.push(this.#q.createBlobsTable);
 			// The index goes with the table, so the login that makes the table owns both.
@@ -4836,7 +4924,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * and the privileges the id row rule and the id reads use; whether it has
 	 * an index on `path COLLATE "C"` is read here too ({@link #idsPathIndexed}).
 	 * Runs whatever `createTable` is; a table that does not exist is
-	 * `#assertSchema`'s to report, or one this store never reads.
+	 * `#assertSchema`'s to report, or one this store never reads. It also reads
+	 * whether the session table has an index on `path COLLATE "C"`
+	 * ({@link PG_CPATH_INDEXES}), which sets {@link scopeReads}; without one the
+	 * store says so here, once.
 	 */
 	async #checkTables(): Promise<void> {
 		if (this.#adapter !== "postgres") {
@@ -4852,7 +4943,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
 		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
 		const problems: string[] = [];
+		let pathIndexed = true;
 		await this.#read("open", async executor => {
+			const [cpath] = (await run(executor, PG_CPATH_INDEXES, { session: this.#relation(this.#table) })) as Array<{
+				indexed: boolean;
+			}>;
+			pathIndexed = cpath?.indexed === true;
 			for (const [name, declared] of tables) {
 				const relation = this.#relation(name);
 				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
@@ -4940,6 +5036,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (found.length > 0) problems.push(`table ${relation} has ${found.join(", ")}`);
 			}
 		});
+		this.#scopeReads = pathIndexed ? "range" : "scan";
+		if (!pathIndexed) {
+			logger.warn(
+				'SqlSessionStorage: the session table has no index on path COLLATE "C", so a directory load reads every row',
+				{
+					table: this.#relation(this.#table),
+					index: `CREATE INDEX ${this.#table}_cpath ON ${this.#relation(this.#table)} (path COLLATE "C")`,
+				},
+			);
+		}
 		if (problems.length === 0) return;
 		throw new Error(
 			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on tables as ${SCHEMA_DOCS} gives them, ` +
@@ -5007,8 +5113,26 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
-	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		return this.#indexRows("loadIndex", this.#q.loadIndex);
+	/**
+	 * Every session row's path, size and time; with `scope`, those under each
+	 * directory prefix of `scope.dirs`, one read each ({@link DialectQueries.loadUnder},
+	 * or {@link DialectQueries.loadUnderScan} on PostgreSQL without an index on
+	 * `path COLLATE "C"`), and those of `scope.paths`, by key in batches.
+	 */
+	async loadIndex(scope?: SessionStorageBackendScope): Promise<SessionStorageIndexEntry[]> {
+		if (!scope) return this.#indexRows("loadIndex", this.#q.loadIndex);
+		const rows: SessionStorageIndexEntry[] = [];
+		const under = this.#scopeReads === "range" ? this.#q.loadUnder : this.#q.loadUnderScan;
+		for (const dir of scope.dirs) {
+			const stem = dir.slice(0, -1);
+			// The range ends where the separator is raised by one ("/" to "0"): every path under `dir` sorts below it.
+			const end = `${stem}${String.fromCharCode(dir.charCodeAt(dir.length - 1) + 1)}`;
+			rows.push(...(await this.#indexRows("loadIndex", under, { dir, len: [...dir].length, stem, dir_end: end })));
+		}
+		for (const batch of batches(scope.paths, BLOB_READ_BATCH)) {
+			rows.push(...(await this.#indexRows("loadIndex", this.#q.loadPaths(batch.length), listValues("p", batch))));
+		}
+		return rows;
 	}
 
 	/**

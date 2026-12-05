@@ -443,6 +443,16 @@ export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
 }
 
+/**
+ * What a scoped {@link SessionStorage.refresh} or {@link SessionStorage.load}
+ * reads: each directory of `dirs` with everything under it, at any depth,
+ * and each path of `paths`, whether or not the store holds it.
+ */
+export interface SessionStorageScope {
+	readonly dirs?: readonly string[];
+	readonly paths?: readonly string[];
+}
+
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
@@ -516,11 +526,30 @@ export interface SessionStorage {
 	/**
 	 * Bring the synchronous view ({@link existsSync}, {@link statSync}, the
 	 * listings) up to date with writes other processes made to a shared
-	 * backend since this storage loaded it. Listing and lookup entry points
-	 * call it before they read that view. File and memory backends read the
-	 * live state already and omit it.
+	 * backend since this storage loaded it. Without `scope` it reads every
+	 * path the store holds (the callers that need every session: the
+	 * all-projects picker, {@link listAllSync}'s callers, gc); with one, only
+	 * the paths `scope` names, which the view then holds as loaded. Listing and
+	 * lookup entry points call it before they read that view. File and memory
+	 * backends read the live state already and omit it.
 	 */
-	refresh?(): Promise<void>;
+	refresh?(scope?: SessionStorageScope): Promise<void>;
+	/**
+	 * {@link refresh} of only what `scope` names that the synchronous view has
+	 * not loaded yet: a caller that needs a path or directory loaded, and not
+	 * read again, before a synchronous call on it. File and memory backends
+	 * omit it.
+	 */
+	load?(scope: SessionStorageScope): Promise<void>;
+	/**
+	 * Whether the synchronous calls ({@link existsSync}, {@link statSync}, the
+	 * listings, the synchronous writes) answer for `path`: on a key-indexed
+	 * store, whether it loaded `path`, a directory above it, or every path. A
+	 * caller about to make such a call where it cannot wait (a synchronous
+	 * write) asks this first and {@link load}s what is missing before it calls.
+	 * File and memory backends omit it: they answer for every path.
+	 */
+	isLoaded?(path: string): boolean;
 	/**
 	 * Every path the store holds, at any depth and under any root (custom
 	 * `--session` paths included). Only key-indexed backends implement it:

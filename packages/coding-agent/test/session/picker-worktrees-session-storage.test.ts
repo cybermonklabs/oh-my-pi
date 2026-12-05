@@ -42,7 +42,10 @@ const backends: Array<[string, (clients: SQL[]) => Promise<SessionStorage>]> = [
 		async clients => {
 			const client = new SQL("sqlite::memory:");
 			clients.push(client);
-			return SqlSessionStorage.create({ client });
+			const storage = await SqlSessionStorage.create({ client });
+			// The store loads no row when it opens; the session manager below writes synchronously in its directory.
+			await storage.refresh();
+			return storage;
 		},
 	],
 ];

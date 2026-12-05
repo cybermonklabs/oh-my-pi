@@ -214,6 +214,8 @@ const RENAMED_TIME = "2026-11-02T00:00:00.000Z";
 async function withSqlStorage(run: (storage: SqlSessionStorage) => Promise<void>): Promise<void> {
 	const client = new SQL("sqlite::memory:");
 	const storage = await SqlSessionStorage.create({ client });
+	// The store loads no row when it opens: the cases below answer synchronously for their session directory.
+	await storage.refresh({ dirs: [SESSION_DIR] });
 	try {
 		await run(storage);
 	} finally {

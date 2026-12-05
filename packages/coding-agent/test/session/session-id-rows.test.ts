@@ -249,12 +249,17 @@ async function redisHarness(
 	const client = new RedisClient(url);
 	await seed?.(client, prefix);
 	const storage = await RedisSessionStorage.create({ client, prefix });
+	await storage.refresh();
 	const order = `${prefix}id:`;
 	return {
 		client,
 		prefix,
 		storage,
-		another: () => RedisSessionStorage.create({ client, prefix }),
+		another: async () => {
+			const other = await RedisSessionStorage.create({ client, prefix });
+			await other.refresh();
+			return other;
+		},
 		async rows() {
 			const rows = Object.entries(await client.hgetall(`${prefix}ids`))
 				.map(([path, id]): Row => [path, id])

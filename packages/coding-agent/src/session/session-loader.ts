@@ -772,6 +772,8 @@ export async function loadSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
+		// A key-indexed store answers the synchronous stat only for a path it loaded.
+		await storage.load?.({ paths: [filePath] });
 		const statSize = storage.statSync(filePath).size;
 		const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, statSize, options);
 		return { ...loaded, sourceSize };
@@ -854,6 +856,7 @@ export async function visitSessionFile(
 ): Promise<SessionFileVisit> {
 	let size: number;
 	try {
+		await storage.load?.({ paths: [filePath] });
 		size = storage.statSync(filePath).size;
 	} catch (caught) {
 		return missingSessionVisit(caught, filePath, storage, options);
@@ -921,6 +924,7 @@ export async function probeSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<{ header: SessionHeader | undefined; loaded: SessionLoadResult | undefined }> {
 	let streamed = false;
+	await storage.load?.({ paths: [filePath] });
 	try {
 		streamed = shouldStreamEntries(storage, filePath, storage.statSync(filePath).size);
 	} catch {

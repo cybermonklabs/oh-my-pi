@@ -736,11 +736,11 @@ function latchStillValid(registry: AgentRegistryApi, latch: PersistedRosterLatch
 	return true;
 }
 
-function resolveRootSessionFile(
+async function resolveRootSessionFile(
 	registry: AgentRegistryApi,
 	storage: SessionStorage,
 	hint?: string | null,
-): string | undefined {
+): Promise<string | undefined> {
 	const mainFile = registry.get(MAIN_AGENT_ID)?.sessionFile;
 	const candidate =
 		typeof hint === "string" && hint.endsWith(".jsonl")
@@ -752,10 +752,12 @@ function resolveRootSessionFile(
 	let current: string = path.resolve(candidate);
 	// The climb is unbounded: a subagent can nest arbitrarily deep (there is no
 	// fixed depth ceiling in this tree), and stopping early would make parked
-	// top-level siblings invisible to deep children.
+	// top-level siblings invisible to deep children. Asked asynchronously: a
+	// key-indexed store reads a path it has not loaded (the parent of a
+	// top-level session lies outside its directory) by its key.
 	for (;;) {
 		const parentFile: string = `${path.dirname(current)}.jsonl`;
-		if (parentFile === current || !storage.existsSync(parentFile)) return current;
+		if (parentFile === current || !(await storage.exists(parentFile))) return current;
 		current = parentFile;
 	}
 }
@@ -804,7 +806,7 @@ export async function ensurePersistedRoster(
 ): Promise<string | undefined> {
 	let root: string | undefined;
 	try {
-		root = resolveRootSessionFile(registry, storage, sessionFileHint);
+		root = await resolveRootSessionFile(registry, storage, sessionFileHint);
 	} catch (error) {
 		logger.warn("Persisted agent roster root resolution failed; using in-memory peers", {
 			error: rosterScanError(error),
@@ -1051,7 +1053,10 @@ async function registerPersistedSubagentsFromDir(
 	// sidecars. Name order makes the restored roster deterministic. A listing
 	// fault (EACCES, EMFILE, EIO) throws rather than listing as empty, so the
 	// roster latch drops and the next call retries instead of settling a
-	// roster that is missing transcripts.
+	// roster that is missing transcripts. A key-indexed store lists only a
+	// directory it loaded: one the launch's directory load did not cover (a
+	// session of another project's directory) is loaded here, once.
+	await storage.load?.({ dirs: [dir] });
 	const names = storage
 		.listFilesSync(dir, "*.jsonl")
 		.map(file => path.basename(file))

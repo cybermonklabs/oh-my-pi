@@ -108,6 +108,9 @@ export interface LeaseDb extends AsyncDisposable {
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
 	 * `leaseTable` names the fixture's lease table another way (its spelling).
+	 * A store loads no row when it opens; the store this gives has loaded
+	 * every row (`refresh()`), as the cases read and write paths
+	 * synchronously, unless `load` is false.
 	 */
 	open(
 		options?: Partial<
@@ -115,6 +118,7 @@ export interface LeaseDb extends AsyncDisposable {
 		> & {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
+			load?: boolean;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -162,7 +166,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		dir,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, ...storeOptions } = options;
+			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
 			const client = new SQL(storeDsn ?? dsn);
 			const storage = await SqlSessionStorage.create({
 				client: wrap ? wrap(client) : client,
@@ -172,6 +176,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 				...storeOptions,
 			});
 			stores.push({ storage, client });
+			if (load !== false) await storage.refresh();
 			return storage;
 		},
 		async row(file) {
