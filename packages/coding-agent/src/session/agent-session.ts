@@ -137,7 +137,7 @@ import { frameDataBytesBudget, readerIncludesThinking } from "@oh-my-pi/snapcomp
 import { sameItems } from "@oh-my-pi/pi-tui/native/memo";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-tui/overlays/usage-display";
-import { loadAdvisorTranscriptCosts } from "../advisor";
+import { type LoadAdvisorTranscriptCostsOptions, loadAdvisorTranscriptCosts } from "../advisor";
 import { type AsyncJob, AsyncJobManager, type AsyncJobManagerApi } from "../async";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
@@ -21422,9 +21422,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Begin backfilling advisor spend recorded before this resume, off the
 	 * critical path. A large transcript would otherwise block startup while
 	 * the file is streamed; the status-line total hydrates once the scan
-	 * settles.
+	 * settles. `refresh: false` lists the transcripts from the storage's index
+	 * as it stands (see {@link LoadAdvisorTranscriptCostsOptions.refresh}).
 	 */
-	beginInitialAdvisorCostRestore(): void {
+	beginInitialAdvisorCostRestore(options: Pick<LoadAdvisorTranscriptCostsOptions, "refresh"> = {}): void {
 		let stale = false;
 		const unregisterSessionChange = this.registerSessionChangeCallback(() => {
 			stale = true;
@@ -21436,6 +21437,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onSnapshot: snapshot.release,
 			shouldContinue: () => !stale && !this.isDisposed,
 			storage: this.sessionManager.getStorage(),
+			refresh: options.refresh,
 			providersBySlug,
 		})
 			.then(costs => {
