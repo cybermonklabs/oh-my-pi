@@ -2151,9 +2151,7 @@ export class SessionTools {
 		const restoredReply = this.#latestReply();
 		this.#restoredTranscript = restoredReply && { reply: restoredReply, promptDigest: this.recordedPromptDigest() };
 		this.#restoreTranscriptPrompt();
-		this.#promptModelKey = this.#currentPromptModelKey();
-		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-		this.#promptAppendOnly = isAppendOnlyModel(this.#host.model());
+		this.#recordPromptModel(this.#host.model());
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -2860,39 +2858,49 @@ export class SessionTools {
 		this.#installedVibeToolNames.clear();
 	}
 
-	#getEditModeSession() {
-		return {
-			settings: this.#host.settings,
-			getActiveModelString: () => {
-				const model = this.#host.model();
-				return model ? formatModelString(model) : undefined;
-			},
-		} as const;
-	}
-
 	/** Resolves the edit mode for the active model and settings; `"none"` when the edit tool is disabled. */
 	resolveActiveEditMode(): EditModeSetting {
-		return resolveEditMode(this.#getEditModeSession());
+		return this.#editModeFor(this.#host.model());
 	}
 
-	/** Whether the active model inlines tool descriptors into the prompt and prunes them from the provider schemas. */
-	#currentInlineDescriptors(): boolean | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
-		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), activeModel.id);
+	/** The edit mode `model` resolves to under the session's settings; `"none"` when the edit tool is disabled. */
+	#editModeFor(model: Model | undefined): EditModeSetting {
+		return resolveEditMode({
+			settings: this.#host.settings,
+			getActiveModelString: () => (model ? formatModelString(model) : undefined),
+		});
 	}
 
-	#currentPromptModelKey(): string | undefined {
-		const activeModel = this.#host.model();
-		if (!activeModel) return undefined;
+	/** Whether `model` inlines tool descriptors into the prompt and prunes them from the provider schemas. */
+	#inlineDescriptorsFor(model: Model | undefined): boolean | undefined {
+		if (!model) return undefined;
+		return shouldInlineToolDescriptors(cfgInlineToolDescriptors.get(this.#host.settings), model.id);
+	}
+
+	/** The key of what a render for `model` selects by model: its Model line or policy, and its edit mode. */
+	#promptModelKeyFor(model: Model | undefined): string | undefined {
+		if (!model) return undefined;
 		// Track what was rendered, not just the outgoing model's policy: an
 		// explicit selection can replace a provisional fallback of the same model.
 		const modelKey = cfgIncludeModelInPrompt.get(this.#host.settings)
-			? formatModelString(activeModel)
-			: `delegation-bias:${resolveDelegationBias(activeModel)}|inline-descriptors:${this.#currentInlineDescriptors()}`;
+			? formatModelString(model)
+			: `delegation-bias:${resolveDelegationBias(model)}|inline-descriptors:${this.#inlineDescriptorsFor(model)}`;
 		return this.#host.agent.state.tools.some(tool => tool.name === "edit")
-			? `${modelKey}|edit-mode:${this.resolveActiveEditMode()}`
+			? `${modelKey}|edit-mode:${this.#editModeFor(model)}`
 			: modelKey;
+	}
+
+	/**
+	 * Records, beside a committed base prompt, the model it was rendered for: its prompt key, inline-descriptor
+	 * decision and append-only layout. `model` is the model the committed render started on, not the one serving at
+	 * the commit: a render that read the model before a switch and commits after it is recorded for the model it
+	 * read, so the switch's {@link syncAfterModelChange} compares the new model with that one and rebuilds what
+	 * differs.
+	 */
+	#recordPromptModel(model: Model | undefined): void {
+		this.#promptModelKey = this.#promptModelKeyFor(model);
+		this.#promptInlineDescriptors = this.#inlineDescriptorsFor(model);
+		this.#promptAppendOnly = isAppendOnlyModel(model);
 	}
 
 	/**
@@ -2956,7 +2964,7 @@ export class SessionTools {
 			const currentEditMode = this.resolveActiveEditMode();
 			const currentModel = this.#host.model();
 			if (options?.retryFallback) {
-				const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
+				const inlineDescriptorsChanged = this.#inlineDescriptorsFor(currentModel) !== this.#promptInlineDescriptors;
 				const appendOnlyChanged = isAppendOnlyModel(currentModel) !== this.#promptAppendOnly;
 				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || appendOnlyChanged) {
 					await this.refreshBaseSystemPrompt(options.isCurrent, options);
@@ -2967,7 +2975,7 @@ export class SessionTools {
 			const requestsMoved = !modelsAreEqual(previousModel, currentModel);
 			if (requestsMoved) this.#keptModelLine = undefined;
 			// The system prompt selects model-specific policy even when it does not display the model id.
-			const modelChanged = requestsMoved && this.#currentPromptModelKey() !== this.#promptModelKey;
+			const modelChanged = requestsMoved && this.#promptModelKeyFor(currentModel) !== this.#promptModelKey;
 			if (editModeChanged || modelChanged) {
 				await this.refreshBaseSystemPrompt(options?.isCurrent);
 			}
@@ -3601,6 +3609,8 @@ export class SessionTools {
 		let rebuiltXdevCatalogNames: readonly string[] | undefined;
 		let rebuiltSettingsRead: ReadonlyMap<AnySetting, unknown> | undefined;
 		let candidateSurface: PromptSurface | undefined;
+		// The model the render started on, which the commit records the prompt as rendered for.
+		let renderedFor: Model | undefined;
 		try {
 			if (restrictDeviceOnlyWrite) this.#setDeviceOnlyWrite?.(true);
 			if (upgradeDeviceOnlyWrite) this.#setPendingFullWriteDescription?.(true);
@@ -3645,6 +3655,7 @@ export class SessionTools {
 					frozenSignature = triggerSignature;
 				} else if (forcePromptRefresh || triggerSignature !== this.#lastAppliedToolSignature) {
 					const signature = computeSignature(candidate);
+					renderedFor = this.#host.model();
 					const built = await untilAborted(
 						signal,
 						this.#renderBasePrompt(
@@ -3722,9 +3733,7 @@ export class SessionTools {
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#lastAppliedToolSignature = rebuiltSignature;
 				this.#recordBasePromptListing(validToolNames, rebuiltXdevCatalogNames);
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-				this.#promptAppendOnly = isAppendOnlyModel(this.#host.model());
+				this.#recordPromptModel(renderedFor);
 				// Publish the exact surface the prompt rendered with — never
 				// re-derive from live settings, which could diverge mid-flight.
 				this.#promptSurface = this.#committedSurface(candidateSurface ?? this.#promptSurface);
@@ -7276,13 +7285,17 @@ export class SessionTools {
 			? (this.#basePromptRoster ?? { toolNames: activeToolNames, tools: this.#toolRegistry, xdev: this.#xdev })
 			: this.#basePromptListed();
 		const candidate = this.#derivePromptSurface(listed.skills);
-		// Re-render if the serving route changed while the async build was in flight, so the committed prompt
-		// always matches the model key and layout stamped on commit.
-		let renderModelKey = this.#currentPromptModelKey();
+		// Re-render if the serving route changed while the async build was in flight. The commit records the model
+		// the committed render started on ({@link #recordPromptModel}): a switch after the last check, before the
+		// commit, leaves the record naming the model the prompt was rendered for, and the switch's sync rebuilds.
+		let renderModel = this.#host.model();
+		let renderModelKey = this.#promptModelKeyFor(renderModel);
 		let built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
 		for (let retries = 0; retries < 2; retries++) {
-			const liveModelKey = this.#currentPromptModelKey();
+			const liveModel = this.#host.model();
+			const liveModelKey = this.#promptModelKeyFor(liveModel);
 			if (liveModelKey === renderModelKey || this.#host.isDisposed() || isCurrent?.() === false) break;
+			renderModel = liveModel;
 			renderModelKey = liveModelKey;
 			built = await this.#renderBasePrompt(rebuildSystemPrompt, listed, candidate, held?.before);
 		}
@@ -7299,7 +7312,7 @@ export class SessionTools {
 						commit: () => !this.#host.isDisposed() && isCurrent?.() !== false,
 					};
 				}
-				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent);
+				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent);
 			}
 			if (
 				keepsToldSections &&
@@ -7308,7 +7321,7 @@ export class SessionTools {
 				!sameItems(built.systemPrompt, previousBaseSystemPrompt) &&
 				differsInSectionsAlone(previousBaseSystemPrompt, built.systemPrompt)
 			) {
-				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
+				return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent, built);
 			}
 		}
 		if (
@@ -7319,7 +7332,7 @@ export class SessionTools {
 			!sameItems(built.systemPrompt, previousBaseSystemPrompt) &&
 			differsInSectionsAlone(previousBaseSystemPrompt, built.systemPrompt)
 		) {
-			return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
+			return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent, built);
 		}
 		const promptTools = activeToolNames
 			.map(name => this.#toolRegistry.get(name))
@@ -7357,9 +7370,7 @@ export class SessionTools {
 				}
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-				this.#promptAppendOnly = isAppendOnlyModel(this.#host.model());
+				this.#recordPromptModel(renderModel);
 				this.#lastAppliedToolSignature = signature;
 				if (!held) this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames);
 				return true;
@@ -7386,21 +7397,23 @@ export class SessionTools {
 			...this.#derivePromptSurface(),
 			evalToolNames: this.#promptSurface.evalToolNames,
 		};
+		const renderModel = this.#host.model();
 		const built = await this.#renderBasePrompt(rebuildSystemPrompt, roster, candidate);
 		if (!sameItems(built.systemPrompt, previousBaseSystemPrompt)) return undefined;
-		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, isCurrent, built);
+		return this.#keptBasePreparation(previousBaseSystemPrompt, candidate, renderModel, isCurrent, built);
 	}
 
 	/**
 	 * A rebuild that keeps `base`, the base prompt it was prepared against: the commit publishes `candidate`, the
-	 * surface the tool definitions render from, and what a commit records beside it, and leaves the base's bytes. With
-	 * `render`, a render of this process's own build that leaves the base its bytes (it has them, or differs from the
-	 * base in told instruction sections alone), the commit records it as that build
-	 * ({@link #recordOwnBuild}).
+	 * surface the tool definitions render from, and what a commit records beside it, `renderModel` (the model the
+	 * render started on) included, and leaves the base's bytes. With `render`, a render of this process's own build
+	 * that leaves the base its bytes (it has them, or differs from the base in told instruction sections alone), the
+	 * commit records it as that build ({@link #recordOwnBuild}).
 	 */
 	#keptBasePreparation(
 		base: string[],
 		candidate: PromptSurface,
+		renderModel: Model | undefined,
 		isCurrent: (() => boolean) | undefined,
 		render?: { systemPrompt: string[]; settingsRead?: ReadonlyMap<AnySetting, unknown> },
 	): SystemPromptPreparation {
@@ -7414,9 +7427,7 @@ export class SessionTools {
 				this.#host.clearMemoryPromotionSnapshot();
 				this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
-				this.#promptModelKey = this.#currentPromptModelKey();
-				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
-				this.#promptAppendOnly = isAppendOnlyModel(this.#host.model());
+				this.#recordPromptModel(renderModel);
 				return true;
 			},
 		};

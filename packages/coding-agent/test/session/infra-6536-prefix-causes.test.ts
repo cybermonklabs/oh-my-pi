@@ -12,6 +12,7 @@ import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import {
 	type AgentMessage,
+	type AgentTool,
 	type AgentToolCall,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	ThinkingLevel,
@@ -75,7 +76,13 @@ import {
 	wireToolTokens,
 } from "../helpers/anthropic-gateway";
 import { asGlobalFetch } from "../helpers/fetch-mock";
-import { answer as completionsAnswer, type GatewayRequest } from "../helpers/openai-gateway";
+import {
+	answer as completionsAnswer,
+	appendOnlyGatewayModelsYml,
+	type GatewayRequest,
+	RESPONSES_GATEWAY_BASE_URL,
+	responsesTextAnswer,
+} from "../helpers/openai-gateway";
 
 /** The guidelines block the extension below appends. */
 const GUIDE = "Look a symbol up in the code graph before you read the files that may define it.";
@@ -6917,6 +6924,93 @@ it("O5: a rebuild still in flight when a retry-fallback hop switches the model k
 	} finally {
 		discovery.mockRestore();
 		restore();
+		authStorage.close();
+	}
+}, 60_000);
+
+it("O5: a prompt rendered for the primary and committed after a retry-fallback hop across the append-only layout is rebuilt for the fallback, not sent with the primary's Model line", async () => {
+	using dir = TempDir.createSync("@pi-prefix-causes-hop-");
+	await Bun.write(dir.join("models.yml"), appendOnlyGatewayModelsYml());
+	const requests: (GatewayRequest & { model?: string })[] = [];
+	const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (input, init) => {
+			const url = String(input);
+			if (url !== `${GATEWAY}/v1/messages` && url !== `${RESPONSES_GATEWAY_BASE_URL}/responses`) {
+				throw new Error(`Unexpected request to ${url}`);
+			}
+			requests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+			return requests.length === 1 ? overloaded() : responsesTextAnswer(requests.length, `seen ${requests.length}`);
+		}),
+	);
+	// A tool-set rebuild waits in its system-prompt file discovery, after its render read the primary's Model line,
+	// until the hop has switched the model: it commits that render after the switch, ahead of the hop's prompt sync.
+	const loadCapability = capabilities.loadCapability;
+	const waiting = Promise.withResolvers<void>();
+	const switched = Promise.withResolvers<void>();
+	let armed = false;
+	const discovery = vi.spyOn(capabilities, "loadCapability").mockImplementation(async (id, options) => {
+		if (id === "system-prompt" && armed) {
+			armed = false;
+			waiting.resolve();
+			await switched.promise;
+		}
+		return await loadCapability(id, options);
+	});
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const primary = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!primary) throw new Error("Expected the gateway's claude-opus-5-5");
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({
+				"providers.cacheRetention": "long",
+				"retry.baseDelayMs": 1,
+				"retry.usageAwareFallback": false,
+				"retry.fallbackChains": { "anthropic/claude-opus-5-5": ["openai/gpt-6.2-sol"] },
+			}),
+			model: primary,
+			toolNames: ["read", "bash"],
+			contextFiles: [],
+			skills: [],
+		});
+		try {
+			session.subscribe(event => {
+				if (event.type === "model_changed" && session.model?.id === "gpt-6.2-sol") switched.resolve();
+			});
+			const lookup: AgentTool = {
+				name: "lookup_record",
+				label: "Look up record",
+				description: "Find a record by its key.",
+				parameters: type({ key: "string" }),
+				execute: async () => ({ content: [{ type: "text", text: "lookup completed" }], details: undefined }),
+			};
+			armed = true;
+			const rebuild = session.refreshRpcHostTools([lookup]);
+			await waiting.promise;
+			// The primary is overloaded: the turn hops to the append-only fallback while the rebuild is in flight.
+			await session.prompt("task");
+			await rebuild;
+		} finally {
+			await session.dispose();
+		}
+
+		const [first, hopped] = requests;
+		expect([first?.model, hopped?.model]).toEqual(["claude-opus-5-5", "gpt-6.2-sol"]);
+		// The hop's request goes out in the append-only Responses layout, with no `instructions`: its leading developer
+		// items carry the system prompt, which names the model the request goes to.
+		expect(hopped?.instructions).toBeUndefined();
+		const developerText = textOf(hopped?.input?.filter(item => item.role === "developer").map(item => item.content));
+		expect([/- Model: (\S+)/.exec(textOf(first?.system))?.[1], /- Model: (\S+)/.exec(developerText)?.[1]]).toEqual([
+			"anthropic/claude-opus-5-5",
+			"openai/gpt-6.2-sol",
+		]);
+	} finally {
+		discovery.mockRestore();
+		fetchSpy.mockRestore();
 		authStorage.close();
 	}
 }, 60_000);
