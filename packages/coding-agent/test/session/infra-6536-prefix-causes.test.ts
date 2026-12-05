@@ -121,6 +121,8 @@ interface ProcessOptions {
 	replaceExtensions?: boolean;
 	setupAuth?: (authStorage: AuthStorage) => void;
 	bindExtensions?: boolean;
+	/** The gateway's model plan-yolo hands the approved plan to; plan-yolo is off unless given. */
+	planYoloTarget?: string;
 }
 
 describe("an extension's before_agent_start system prompt at every kind of run start", () => {
@@ -136,7 +138,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 	 * (claude-opus-5-5 unless given), with `compat` over its compat flags where given. The process is given its context
 	 * file's text, unless `contextFilesFromDisk` has it read its context files from disk (`AGENTS.md` in `dir`) at each
 	 * rebuild. It starts with no skills, or with `skills`, to which the skill directories its `extensions` return from
-	 * `resources_discover` add.
+	 * `resources_discover` add. With `planYoloTarget` it starts under plan-yolo, which hands the plan to that model.
 	 */
 	async function runProcess(
 		dir: TempDir,
@@ -166,6 +168,12 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			if (!isAnthropicMessagesModel(model)) throw new Error(`Expected the gateway's Anthropic ${modelId}`);
 			model.compat = { ...model.compat, ...options.compat };
 		}
+		let planYolo: CreateAgentSessionOptions["planYolo"];
+		if (options.planYoloTarget) {
+			const target = modelRegistry.find(providerId, options.planYoloTarget);
+			if (!target) throw new Error(`Expected the gateway's ${providerId}/${options.planYoloTarget}`);
+			planYolo = { target };
+		}
 		const sessionManager = sessionFile
 			? await SessionManager.open(sessionFile)
 			: SessionManager.create(dir.path(), dir.join("sessions"));
@@ -186,6 +194,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			extensions: options.replaceExtensions
 				? (options.extensions ?? [])
 				: [appendsGuide, ...(options.extensions ?? [])],
+			planYolo,
 		});
 		try {
 			if (options.bindExtensions) {
@@ -3739,6 +3748,114 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(notices).toHaveLength(1);
 		expect(notices[0]).toContain("Build with ninja.");
 	}, 60_000);
+
+	// Plan-yolo turns `write` on for its plan file when a prompt arms it. On a model that binds signed thinking to its
+	// prompt, with a reply in the transcript, the base prompt keeps the tools it listed and `write` goes out as a tool all
+	// the same, so a tool-roster notice after the transcript tells the model of it. The extension's system prompt carries
+	// that base and lists what the base lists: its request carries the same notice, and the tools and system prompt bytes
+	// of the request without the extension's prompt, with the extension's block after them.
+	it("a before_agent_start system prompt that carries a bound base keeps the tool-roster notice of the plan-yolo tools the base does not list", async () => {
+		const NOTICE = "Tool availability changed. Now available: write.";
+		/**
+		 * The one request of a prompt that arms plan-yolo on a resumed session whose transcript holds a reply, with
+		 * `write` registered and off. The session starts on `from` and, where that is another model, switches to Opus
+		 * 5.5 before the prompt. `handler` loads {@link appendsGuide}.
+		 */
+		async function planYoloRequest(from: string, handler: boolean) {
+			using dir = TempDir.createSync("@pi-prefix-causes-plan-yolo-roster-");
+			await Bun.write(
+				dir.join("models.yml"),
+				`providers:
+  anthropic:
+    baseUrl: ${GATEWAY}
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: gateway-test-key
+    models:
+      - {id: claude-opus-5-5, name: Claude Opus 5.5, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5}}
+      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`,
+			);
+			const seedManager = SessionManager.create(dir.path(), dir.join("sessions"));
+			seedManager.appendMessage({ role: "user", content: "Look around the repository.", timestamp: Date.now() });
+			seedManager.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: "The repository builds with make." }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-6",
+				usage: {
+					input: 1_000,
+					output: 20,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 1_020,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: Date.now(),
+			});
+			await seedManager.flush();
+			const seedFile = seedManager.getSessionFile();
+			if (!seedFile) throw new Error("Expected a persisted seed session");
+			let sessionId = "";
+			const { requests } = await runProcess(
+				dir,
+				seedFile,
+				async session => {
+					sessionId = session.sessionId;
+					await session.setActiveToolsByName(["read", "bash"]);
+					if (from !== "claude-opus-5-5") {
+						const opus = session.modelRegistry.find("anthropic", "claude-opus-5-5");
+						if (!opus) throw new Error("Expected claude-opus-5-5");
+						await session.setModel(opus);
+					}
+					await session.prompt("Plan the change first.");
+					await session.waitForIdle();
+				},
+				{
+					model: from,
+					toolNames: ["read", "bash", "write"],
+					planYoloTarget: "claude-sonnet-4-6",
+					settings: { "retry.enabled": false },
+					replaceExtensions: !handler,
+				},
+			);
+			expect(requests).toHaveLength(1);
+			const [sent] = requests;
+			const normalized = (value: unknown) =>
+				JSON.parse(withoutCacheControl(value).replaceAll(dir.path(), "<dir>").replaceAll(sessionId, "<session>"));
+			return {
+				model: sent?.model,
+				tools: normalized(sent?.tools) as { name: string }[],
+				system: normalized(sent?.system) as unknown[],
+				messages: normalized(sent?.messages) as unknown[],
+			};
+		}
+
+		for (const from of ["claude-opus-5-5", "claude-sonnet-4-6"]) {
+			const withHandler = await planYoloRequest(from, true);
+			const withoutHandler = await planYoloRequest(from, false);
+			const variant = `started on ${from}`;
+			expect(withHandler.model, variant).toBe("claude-opus-5-5");
+			expect(
+				withHandler.tools.map(tool => tool.name),
+				variant,
+			).toContain("write");
+			// The tools the system prompt lists under `# Tool Inventory`, one `- Label: \`name\`` line each.
+			const inventory = /^# Tool Inventory\n((?:- .*\n?)*)/m.exec(textOf(withHandler.system))?.[1] ?? "";
+			expect(
+				[...inventory.matchAll(/`([^`]+)`/g)].map(match => match[1]),
+				variant,
+			).toEqual(["read", "bash"]);
+			// After the transcript, among the prompt's messages: the cached prefix stays as it was.
+			expect(copiesIn(withHandler.messages.slice(0, 2), NOTICE), variant).toBe(0);
+			expect(copiesIn(withHandler.messages.slice(2), NOTICE), variant).toBe(1);
+			expect(withHandler.tools, variant).toEqual(withoutHandler.tools);
+			expect(withHandler.system, variant).toEqual([...withoutHandler.system, { type: "text", text: GUIDE }]);
+			expect(withHandler.messages, variant).toEqual(withoutHandler.messages);
+		}
+	}, 120_000);
 });
 
 /** Where Kimi Code takes each API format's requests. */
