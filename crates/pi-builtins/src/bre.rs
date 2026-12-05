@@ -154,7 +154,10 @@ pub(crate) enum BreError {
 	/// `[[.é.]]`: glibc's C and C.UTF-8 locales collate byte by byte.
 	InvalidCollation,
 	/// A class name without its outer brackets, such as `[:alpha:]`.
-	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
+	#[cfg_attr(
+		not(any(feature = "util.grep", feature = "util.sed")),
+		allow(dead_code, reason = "only grep and sed refuse it")
+	)]
 	MisspelledClass,
 	/// A range whose end sorts before its start, such as `[z-a]`, or `[Z-a]`
 	/// under `-i`.
@@ -954,8 +957,11 @@ struct Bracket {
 	body:                     String,
 	/// A list whose first and last members are `:`, with a member between
 	/// that is not and no class, collating element or range: `[:alpha:]`,
-	/// which GNU grep reads as a misspelled `[[:alpha:]]`.
-	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
+	/// which GNU grep and GNU sed read as a misspelled `[[:alpha:]]`.
+	#[cfg_attr(
+		not(any(feature = "util.grep", feature = "util.sed")),
+		allow(dead_code, reason = "only grep and sed refuse it")
+	)]
 	misspelled_class:         bool,
 	/// A range whose ends run backwards once upper-cased, as glibc compares
 	/// them under `-i`: `[Z-a]`, where `a` folds to `A`.
@@ -1913,6 +1919,28 @@ fn skip_ere_operators(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 /// bracket expression glibc refuses otherwise is left to the translation.
 #[cfg(feature = "util.sed")]
 pub(crate) fn check_ranges(pattern: &str) -> Result<(), BreError> {
+	if any_bracket(pattern, |bracket| bracket.backwards) {
+		return Err(BreError::InvalidRangeEnd);
+	}
+	Ok(())
+}
+
+/// Refuses a class name without its outer brackets in a bracket expression of
+/// `pattern`, a BRE or an ERE (`[:alpha:]`, `[^:alpha:]`, "character class
+/// syntax is [[:space:]], not [:space:]"), as GNU sed does once the pattern
+/// compiles.
+#[cfg(feature = "util.sed")]
+pub(crate) fn check_class_names(pattern: &str) -> Result<(), BreError> {
+	if any_bracket(pattern, |bracket| bracket.misspelled_class) {
+		return Err(BreError::MisspelledClass);
+	}
+	Ok(())
+}
+
+/// Whether `test` holds for a bracket expression of `pattern`, a BRE or an
+/// ERE; a bracket expression with no closing `]` is none.
+#[cfg(feature = "util.sed")]
+fn any_bracket(pattern: &str, test: impl Fn(&Bracket) -> bool) -> bool {
 	let mut chars = pattern.chars().peekable();
 	while let Some(c) = chars.next() {
 		match c {
@@ -1920,16 +1948,15 @@ pub(crate) fn check_ranges(pattern: &str) -> Result<(), BreError> {
 				chars.next();
 			},
 			'[' => {
-				if let Ok(bracket) = take_bracket_expression(&mut chars, BracketMode::Verbatim)
-					&& bracket.backwards
-				{
-					return Err(BreError::InvalidRangeEnd);
+				let bracket = take_bracket_expression(&mut chars, BracketMode::Verbatim);
+				if bracket.is_ok_and(|bracket| test(&bracket)) {
+					return true;
 				}
 			},
 			_ => {},
 		}
 	}
-	Ok(())
+	false
 }
 
 /// Refuses an ERE `pattern` whose groups do not pair, as GNU sed does: a `)`

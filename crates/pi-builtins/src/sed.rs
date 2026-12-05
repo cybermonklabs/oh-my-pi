@@ -1267,6 +1267,9 @@ fn compile_address(
 			let regex =
 				compile_regex(&re.pattern, context, icase, multiline, re.escaped_u, re.byte_markers)
 					.or_else(|msg| compilation_error_before(lines, line, msg))?;
+			// Once the pattern compiles, GNU sed refuses a class name without its
+			// outer brackets with exit 4, placed nowhere in the script.
+			crate::bre::check_class_names(&re.pattern).map_err(|e| SedError::new(4, e.message()))?;
 			Ok(Address::Re(regex.map(Rc::new)))
 		},
 		'$' => {
@@ -1825,6 +1828,9 @@ fn compile_subst_command(
 	)
 	.or_else(|msg| compilation_error(lines, line, msg))?
 	.map(Rc::new);
+	// Once the pattern compiles, GNU sed refuses a class name without its outer
+	// brackets with exit 4, placed nowhere in the script.
+	crate::bre::check_class_names(&parsed.pattern).map_err(|e| SedError::new(4, e.message()))?;
 	if subst.multiline
 		&& let Some(regex) = &subst.regex
 	{
@@ -13237,6 +13243,60 @@ mod tests {
 		host.set_test_var("LOCPATH", &format!("{ours}/."));
 		let status = Sed { matches: test_matches(&["y/aa/12/"]) }.run(&mut host);
 		assert_eq!((status, capture.stdout()), (0, b"2\n".to_vec()), "{}", capture.err());
+	}
+
+	/// A class name written without its outer brackets in a bracket
+	/// expression, `[:alpha:]` or `[^:alpha:]`, is refused once the pattern
+	/// compiles, as GNU sed 4.9 refuses it: exit 4, with its message placed
+	/// nowhere in the script, before any input is read, in an address or an
+	/// `s` command, in a BRE or an ERE, under `I` too, in C and in C.UTF-8. A
+	/// list that holds a class, a range or no member but `:`, or whose last
+	/// member is not `:`, names no class, and an error of the pattern's syntax
+	/// comes first. Failure mode: the brackets were read as the list of their
+	/// characters, so `s/[:alpha:]/X/` turned `a:` into `X:`, exit 0. Each
+	/// expectation is GNU sed 4.9's.
+	#[test]
+	fn a_class_name_without_its_outer_brackets_is_refused_with_exit_4() {
+		let message = "sed: character class syntax is [[:space:]], not [:space:]\n";
+		let refused: [(&[&str], &str); 12] = [
+			(&["s/[:alpha:]/X/"], "a:\n"),
+			(&["s/[:alpha:]/x/"], "x\n"),
+			(&[r"s/\([:alpha:]\)/x/"], "x\n"),
+			(&["s/[:alpha:]/x/"], ""),
+			(&["-n", "1p;2s/[:alpha:]/x/"], "a\nb\n"),
+			(&["-e", "p", "-e", "s/[:alpha:]/x/"], "x\n"),
+			(&["-n", "/[:alpha:]/p"], "x\n"),
+			(&["-E", "s/[:alpha:]/x/"], "x\n"),
+			(&["s/[:alpha:]/x/I"], "x\n"),
+			(&["s/[:a:]/y/"], "a:\n"),
+			(&["s/[^:alpha:]/y/"], "x\n"),
+			(&["s/x[:alpha:]/y/"], "xa\n"),
+		];
+		for locale in ["C", "C.UTF-8"] {
+			for (args, stdin) in refused {
+				let (mut host, capture) = Host::for_test("sed", stdin, std::path::Path::new("/"));
+				host.set_test_var("LC_ALL", locale);
+				let status = Sed { matches: test_matches(args) }.run(&mut host);
+				let ran = (status, capture.out(), capture.err());
+				assert_eq!(ran, (4, String::new(), message.to_owned()), "{locale} {args:?}");
+			}
+		}
+		for (args, stdin, out) in [
+			(&["s/[[:alpha:]]/y/"][..], "x\n", "y\n"),
+			(&["s/[:alpha]/y/"][..], "x\n", "x\n"),
+			(&["s/[::]/y/"][..], "x:\n", "xy\n"),
+			(&["s/[:]/y/"][..], "x:\n", "xy\n"),
+			(&["s/[:a-z:]/y/"][..], "x\n", "y\n"),
+			(&["s/[:[:alpha:]:]/y/"][..], "x\n", "y\n"),
+		] {
+			let (code, capture) = crate::host::run_util::<Sed>(args, stdin, "/");
+			assert_eq!((code, capture.out().as_str()), (0, out), "{args:?}: {}", capture.err());
+		}
+		let (code, capture) = crate::host::run_util::<Sed>(&["-E", "s/[:alpha:](/x/"], "x\n", "/");
+		assert_eq!(
+			(code, capture.out(), capture.err()),
+			(1, String::new(), "sed: -e expression #1, char 15: Unmatched ( or \\(\n".to_owned())
+		);
 	}
 
 	#[test]
