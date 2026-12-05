@@ -95,6 +95,7 @@ fn command() -> Command {
 		.arg(
 			Arg::new(ARG_FORMAT)
 				.value_name("FORMAT")
+				.value_parser(clap::value_parser!(std::ffi::OsString))
 				.help("strftime format string"),
 		)
 }
@@ -124,11 +125,14 @@ fn timestamp_lines(matches: &ArgMatches, host: &mut Host) -> io::Result<i32> {
 	} else {
 		DEFAULT_ELAPSED_FORMAT
 	};
+	// The format's bytes: each that is not UTF-8 stands as a character of its
+	// own and is written back as that byte, as moreutils' ts writes it.
+	let given = matches.get_one::<std::ffi::OsString>(ARG_FORMAT).map(|format| crate::host::os_bytes_lossy(format));
+	let stand_ins = crate::host::StandIns::avoiding(given.as_deref());
 	let format = expand_subseconds(
-		matches
-			.get_one::<String>(ARG_FORMAT)
-			.map_or(default_format, String::as_str),
+		&given.as_deref().map_or(std::borrow::Cow::Borrowed(default_format), |format| stand_ins.text(format)),
 	);
+	let stood_in = stand_ins.held_by(&format).then_some(stand_ins);
 	let tz = local_timezone(host.var("TZ"));
 
 	if host.is_cancelled() {
@@ -165,7 +169,10 @@ fn timestamp_lines(matches: &ArgMatches, host: &mut Host) -> io::Result<i32> {
 			Mode::Absolute => {
 				let zoned = Timestamp::now().to_zoned(tz.clone());
 				let stamp = strtime::format(&format, &zoned).map_err(io::Error::other)?;
-				out.write_all(stamp.as_bytes())?;
+				match stood_in {
+					Some(stand_ins) => out.write_all(&stand_ins.restore(stamp.as_bytes()))?,
+					None => out.write_all(stamp.as_bytes())?,
+				}
 				out.write_all(b" ")?;
 				out.write_all(content)?;
 			},
@@ -182,7 +189,10 @@ fn timestamp_lines(matches: &ArgMatches, host: &mut Host) -> io::Result<i32> {
 					now.duration_since(anchor).as_nanos().max(0)
 				};
 				let stamp = format_elapsed(nanos, &format).map_err(io::Error::other)?;
-				out.write_all(stamp.as_bytes())?;
+				match stood_in {
+					Some(stand_ins) => out.write_all(&stand_ins.restore(stamp.as_bytes()))?,
+					None => out.write_all(stamp.as_bytes())?,
+				}
 				out.write_all(b" ")?;
 				out.write_all(content)?;
 			},

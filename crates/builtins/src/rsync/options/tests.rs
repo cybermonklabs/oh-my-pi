@@ -11,13 +11,13 @@ fn argv(args: &[&str]) -> Vec<OsString> {
 	args.iter().map(OsString::from).collect()
 }
 
-fn no_env(_: &str) -> Option<String> {
+fn no_env(_: &str) -> Option<OsString> {
 	None
 }
 
 fn parse_env(args: &[&str], env: &[(&str, &str)]) -> Result<Parsed, RsyncError> {
 	let map: HashMap<String, String> = env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-	parse(&argv(args), &move |k: &str| map.get(k).cloned())
+	parse(&argv(args), &move |k: &str| map.get(k).map(OsString::from))
 }
 
 fn run(args: &[&str]) -> Options {

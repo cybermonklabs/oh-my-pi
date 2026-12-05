@@ -1,7 +1,7 @@
 //! What `fswatch` prints: each monitor's event flags as fswatch lists them,
 //! the path and event-type filters, and the record format.
 
-use std::{io::Write as _, time::SystemTime};
+use std::{fmt::Write as _, io::Write as _, time::SystemTime};
 
 use jiff::{
 	Timestamp,
@@ -228,12 +228,19 @@ impl PathFilters {
 	}
 }
 
-/// Compiles a filter expression: POSIX basic, or extended.
+/// Compiles a filter expression: POSIX basic, or extended. `text` holds each
+/// byte of the expression that is not UTF-8 as a character of `stand_ins`,
+/// which matches that byte, as fswatch's expression does.
 ///
 /// # Errors
 ///
 /// fswatch's report of an expression that does not compile.
-pub(super) fn compile(text: &str, extended: bool, case_sensitive: bool) -> Result<Regex, Exit> {
+pub(super) fn compile(
+	text: &str,
+	stand_ins: crate::host::StandIns,
+	extended: bool,
+	case_sensitive: bool,
+) -> Result<Regex, Exit> {
 	let translated;
 	let pattern = if extended {
 		Some(text)
@@ -241,6 +248,14 @@ pub(super) fn compile(text: &str, extended: bool, case_sensitive: bool) -> Resul
 		translated =
 			bre::bre_to_ere(text, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, bre::RangeCase::Exact, bre::Encoding::Utf8).ok();
 		translated.as_deref()
+	};
+	let with_bytes;
+	let pattern = match pattern {
+		Some(pattern) if stand_ins.held_by(pattern) => {
+			with_bytes = stand_ins_as_bytes(pattern, stand_ins);
+			Some(with_bytes.as_str())
+		},
+		pattern => pattern,
 	};
 	pattern
 		.and_then(|pattern| {
@@ -258,6 +273,107 @@ pub(super) fn compile(text: &str, extended: bool, case_sensitive: bool) -> Resul
 		})
 }
 
+/// `pattern`, in the regex crate's syntax, with each stand-in written as the
+/// byte it stands in for: `(?-u:\xHH)` outside a bracket expression (a
+/// backslash before it dropped), and in one that is not negated an
+/// alternative `(?-u:[…])` of those bytes beside the rest of the bracket. A
+/// negated bracket keeps its stand-ins, as the regex crate's negated class
+/// matches no byte that is not UTF-8 either way.
+fn stand_ins_as_bytes(pattern: &str, stand_ins: crate::host::StandIns) -> String {
+	let chars: Vec<char> = pattern.chars().collect();
+	let mut out = String::with_capacity(pattern.len() + 16);
+	let mut at = 0;
+	while at < chars.len() {
+		let c = chars[at];
+		if c == '[' {
+			let end = bracket_end(&chars, at);
+			bracket_with_bytes(&mut out, &chars[at..end], stand_ins);
+			at = end;
+			continue;
+		}
+		let (c, width) = if c == '\\' && at + 1 < chars.len() { (chars[at + 1], 2) } else { (c, 1) };
+		match stand_ins.byte(c) {
+			Some(byte) => {
+				let _ = write!(out, "(?-u:\\x{byte:02X})");
+			},
+			None => out.extend(&chars[at..at + width]),
+		}
+		at += width;
+	}
+	out
+}
+
+/// The index just past the bracket expression that opens at `start`, or the
+/// end of `chars` when it does not close.
+fn bracket_end(chars: &[char], start: usize) -> usize {
+	let mut at = start + 1;
+	if chars.get(at) == Some(&'^') {
+		at += 1;
+	}
+	// A `]` first in the brackets is one of their members.
+	if chars.get(at) == Some(&']') {
+		at += 1;
+	}
+	let mut depth = 1;
+	while at < chars.len() {
+		match chars[at] {
+			'\\' => at += 1,
+			'[' => depth += 1,
+			']' => {
+				depth -= 1;
+				if depth == 0 {
+					return at + 1;
+				}
+			},
+			_ => {},
+		}
+		at += 1;
+	}
+	chars.len()
+}
+
+/// Appends `bracket` (from its `[` to its `]`) to `out`, its stand-ins and
+/// ranges of two stand-ins matched as bytes (see [`stand_ins_as_bytes`]).
+fn bracket_with_bytes(out: &mut String, bracket: &[char], stand_ins: crate::host::StandIns) {
+	let closed = bracket.len() >= 2 && bracket.last() == Some(&']');
+	let negated = bracket.get(1) == Some(&'^');
+	let stood_in = |at: usize| bracket.get(at).and_then(|&c| stand_ins.byte(c));
+	if !closed || negated || !bracket.iter().any(|&c| stand_ins.byte(c).is_some()) {
+		out.extend(bracket);
+		return;
+	}
+	let mut rest = String::from("[");
+	let mut bytes = String::new();
+	let mut at = 1;
+	while at < bracket.len() - 1 {
+		let escaped = bracket[at] == '\\' && stood_in(at + 1).is_some();
+		let first = at + usize::from(escaped);
+		match stood_in(first) {
+			Some(low) => {
+				let _ = write!(bytes, "\\x{low:02X}");
+				at = first + 1;
+				if bracket.get(at) == Some(&'-')
+					&& let Some(high) = stood_in(at + 1)
+				{
+					let _ = write!(bytes, "-\\x{high:02X}");
+					at += 2;
+				}
+			},
+			None => {
+				let width = if bracket[at] == '\\' { 2 } else { 1 };
+				rest.extend(&bracket[at..(at + width).min(bracket.len() - 1)]);
+				at += width;
+			},
+		}
+	}
+	rest.push(']');
+	if rest == "[]" {
+		let _ = write!(out, "(?-u:[{bytes}])");
+	} else {
+		let _ = write!(out, "(?:{rest}|(?-u:[{bytes}]))");
+	}
+}
+
 /// One part of a record.
 enum Piece {
 	Text(Vec<u8>),
@@ -272,10 +388,10 @@ enum Piece {
 }
 
 /// The pieces of the valid record format `format`.
-fn pieces(format: &str) -> Vec<Piece> {
+fn pieces(format: &[u8]) -> Vec<Piece> {
 	let mut pieces = Vec::new();
 	let mut text = Vec::new();
-	let mut bytes = format.bytes();
+	let mut bytes = format.iter().copied();
 	while let Some(byte) = bytes.next() {
 		if byte != b'%' {
 			text.push(byte);
@@ -324,6 +440,8 @@ pub(super) struct Printer {
 	numeric:        bool,
 	terminator:     u8,
 	time_format:    String,
+	/// The block `time_format` is read with.
+	time_stand_ins: crate::host::StandIns,
 	zone:           TimeZone,
 	/// `--batch-marker`.
 	marker:         Option<Vec<u8>>,
@@ -346,13 +464,13 @@ impl Printer {
 		let format = match &options.format {
 			Some(format) => format.clone(),
 			None => {
-				let mut format = String::new();
+				let mut format = Vec::new();
 				if options.timestamp {
-					format.push_str("%t ");
+					format.extend_from_slice(b"%t ");
 				}
-				format.push_str("%p");
+				format.extend_from_slice(b"%p");
 				if options.event_flags {
-					format.push_str(" %f");
+					format.extend_from_slice(b" %f");
 				}
 				format
 			},
@@ -360,18 +478,19 @@ impl Printer {
 		let filters = filters
 			.iter()
 			.map(|filter| {
-				compile(&filter.text, filter.extended, filter.case_sensitive)
+				compile(&filter.text, filter.stand_ins, filter.extended, filter.case_sensitive)
 					.map(|regex| (regex, filter.include))
 			})
 			.collect::<Result<_, _>>()?;
 		Ok(Self {
 			pieces: pieces(&format),
-			flag_separator: options.flag_separator.clone().into_bytes(),
+			flag_separator: options.flag_separator.clone(),
 			numeric: options.numeric,
 			terminator: if options.print0 { 0 } else { b'\n' },
 			time_format: options.time_format.clone(),
+			time_stand_ins: options.time_stand_ins,
 			zone: if options.utc { TimeZone::UTC } else { zone },
-			marker: options.batch_marker.clone().map(String::into_bytes),
+			marker: options.batch_marker.clone(),
 			count_only: options.one_per_batch,
 			bubble: options.bubble,
 			allow_overflow: options.allow_overflow,
@@ -429,8 +548,8 @@ impl Printer {
 		pass.finish()
 	}
 
-	/// `time` as `%t` prints it.
-	fn stamp(&self, time: SystemTime) -> String {
+	/// `time` as `%t` prints it, with the bytes of the time format.
+	fn stamp(&self, time: SystemTime) -> Vec<u8> {
 		// fswatch stamps events with `time()`: whole seconds.
 		let seconds = match time.duration_since(SystemTime::UNIX_EPOCH) {
 			Ok(since) => i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
@@ -445,9 +564,16 @@ impl Printer {
 					.to_string_with_config(&config, &self.time_format)
 					.ok()
 			})
+			.map(|stamp| {
+				if self.time_stand_ins.held_by(&stamp) {
+					self.time_stand_ins.restore(stamp.as_bytes())
+				} else {
+					stamp.into_bytes()
+				}
+			})
 			// `strftime` into fswatch's 128-byte buffer.
 			.filter(|stamp| !stamp.is_empty() && stamp.len() < 128)
-			.unwrap_or_else(|| "<date format error>".to_owned())
+			.unwrap_or_else(|| b"<date format error>".to_vec())
 	}
 }
 
@@ -457,7 +583,7 @@ struct Pass<'p, 'b> {
 	out:     &'p mut Vec<u8>,
 	time:    SystemTime,
 	/// `time` formatted, once a record needs it.
-	stamp:   Option<String>,
+	stamp:   Option<Vec<u8>>,
 	/// Records that passed the filters.
 	shown:   usize,
 	/// `-b`: path, correlation id and flag bits of the events to merge.
@@ -501,7 +627,7 @@ impl<'p, 'b> Pass<'p, 'b> {
 				},
 				Piece::Time => {
 					let stamp = self.stamp.get_or_insert_with(|| printer.stamp(self.time));
-					self.out.extend_from_slice(stamp.as_bytes());
+					self.out.extend_from_slice(stamp);
 				},
 				Piece::Flags if printer.numeric => {
 					let mask: u32 = flags.iter().map(|&flag| u32::from(flag)).sum();

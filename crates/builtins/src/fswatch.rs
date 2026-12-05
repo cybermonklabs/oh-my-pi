@@ -81,6 +81,8 @@ fn filter_line(line: &str) -> Option<Result<FilterSpec, ()>> {
 	}
 	Some(Ok(FilterSpec {
 		text,
+		// The caller sets the block the line was read with.
+		stand_ins: crate::host::StandIns::avoiding([]),
 		include,
 		extended: rest[..modifiers].contains('e'),
 		case_sensitive: !rest[..modifiers].contains('i'),
@@ -94,6 +96,7 @@ fn command_filters(options: &Options) -> Vec<FilterSpec> {
 		.iter()
 		.map(|filter| FilterSpec {
 			text:           filter.text.clone(),
+			stand_ins:      filter.stand_ins,
 			include:        filter.include,
 			extended:       options.extended,
 			case_sensitive: !options.insensitive,
@@ -187,11 +190,14 @@ impl Fswatch {
 					format!("File not found: {}", file.to_string_lossy()),
 				));
 			};
-			for line in String::from_utf8_lossy(&content).lines() {
+			// Each byte that is not UTF-8 as its stand-in, as in `-e`.
+			let stand_ins = crate::host::StandIns::avoiding([content.as_slice()]);
+			for line in stand_ins.text(&content).lines() {
 				match filter_line(line) {
-					Some(Ok(filter)) => filters.push(filter),
+					Some(Ok(filter)) => filters.push(FilterSpec { stand_ins, ..filter }),
 					Some(Err(())) => {
-						let _ = writeln!(host.stderr, "Invalid filter: {line}");
+						let line = stand_ins.restore(line.as_bytes());
+						let _ = host.stderr.write_all(&[&b"Invalid filter: "[..], &line, b"\n"].concat());
 					},
 					None => {},
 				}
@@ -204,7 +210,7 @@ impl Fswatch {
 		let prune = options
 			.prune
 			.iter()
-			.map(|text| output::compile(text, options.extended, !options.insensitive))
+			.map(|(text, stand_ins)| output::compile(text, *stand_ins, options.extended, !options.insensitive))
 			.collect::<Result<Vec<_>, _>>()?;
 
 		let backend = options

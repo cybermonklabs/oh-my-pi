@@ -115,6 +115,8 @@ impl Utility for Sd {
 	const NAME: &'static str = "sd";
 	/// clap's usage-error status, which the standalone `sd` exits with.
 	const USAGE_ERROR: u8 = 2;
+	/// sd 1.0.0 refuses a pattern or replacement that is not UTF-8.
+	const TEXT_TAKES_LOSSY_COPY: bool = false;
 
 	fn run(self, host: &mut Host) -> i32 {
 		let replacer = match Replacer::new(&self) {

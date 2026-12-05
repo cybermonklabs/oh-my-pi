@@ -123,7 +123,7 @@ fn options_are_scanned_as_getopt_long_scans_them() {
 	assert!(options.timestamp && options.event_flags && options.print0);
 	assert!(options.idle_events && options.one_event && !options.one_per_batch);
 	assert_eq!(options.latency, 0.25);
-	assert_eq!(options.batch_marker.as_deref(), Some("NoOp"));
+	assert_eq!(options.batch_marker.as_deref(), Some(&b"NoOp"[..]));
 	let filters: Vec<_> =
 		options.filters.iter().map(|filter| (filter.text.as_str(), filter.include)).collect();
 	assert_eq!(filters, [("-swap$", false), ("\\.rs$", true)]);

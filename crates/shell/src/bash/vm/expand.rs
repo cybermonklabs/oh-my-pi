@@ -3259,30 +3259,34 @@ fn replace(
 	BString::from(out)
 }
 
+/// `s` with its characters' case changed. A byte that is not UTF-8 is a
+/// character of its own that no case changes: it stays as it is, as in bash.
 fn case_convert(s: &[u8], mode: CaseIr, all: bool, pat: Option<&Pattern>) -> BString {
-	let text = s.to_str_lossy();
-	let mut out = String::with_capacity(text.len());
-	for (i, c) in text.chars().enumerate() {
-		let mut tmp = [0; char::MAX_LEN_UTF8];
-		let hit =
-			(all || i == 0) && pat.is_none_or(|p| p.matches(c.encode_utf8(&mut tmp).as_bytes()));
-		if hit {
-			match mode {
-				CaseIr::Upper => out.extend(c.to_uppercase()),
-				CaseIr::Lower => out.extend(c.to_lowercase()),
-				CaseIr::Toggle => {
-					if c.is_uppercase() {
-						out.extend(c.to_lowercase());
-					} else {
-						out.extend(c.to_uppercase());
-					}
-				},
-			}
-		} else {
-			out.push(c);
+	fn put(bytes: &mut Vec<u8>, chars: impl Iterator<Item = char>) {
+		for c in chars {
+			bytes.extend_from_slice(c.encode_utf8(&mut [0; char::MAX_LEN_UTF8]).as_bytes());
 		}
 	}
-	BString::from(out)
+	let mut bytes = Vec::with_capacity(s.len());
+	let mut i = 0;
+	for chunk in s.utf8_chunks() {
+		for c in chunk.valid().chars() {
+			let mut tmp = [0; char::MAX_LEN_UTF8];
+			let hit =
+				(all || i == 0) && pat.is_none_or(|p| p.matches(c.encode_utf8(&mut tmp).as_bytes()));
+			i += 1;
+			match mode {
+				_ if !hit => put(&mut bytes, std::iter::once(c)),
+				CaseIr::Upper => put(&mut bytes, c.to_uppercase()),
+				CaseIr::Lower => put(&mut bytes, c.to_lowercase()),
+				CaseIr::Toggle if c.is_uppercase() => put(&mut bytes, c.to_lowercase()),
+				CaseIr::Toggle => put(&mut bytes, c.to_uppercase()),
+			}
+		}
+		bytes.extend_from_slice(chunk.invalid());
+		i += chunk.invalid().len();
+	}
+	BString::from(bytes)
 }
 
 impl Sink<'_> {

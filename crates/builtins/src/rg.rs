@@ -203,11 +203,11 @@ pub(crate) struct Rg {
 
 	/// Include or exclude paths with a gitignore-style glob.
 	#[arg(short = 'g', long = "glob", value_name = "GLOB")]
-	globs: Vec<String>,
+	globs: Vec<OsString>,
 
 	/// Case-insensitive include/exclude glob.
 	#[arg(long = "iglob", value_name = "GLOB")]
-	iglobs: Vec<String>,
+	iglobs: Vec<OsString>,
 
 	/// Search hidden files and directories.
 	#[arg(short = '.', long = "hidden")]
@@ -1025,7 +1025,9 @@ async fn resolve_patterns(host: &mut Host, cli: &Rg) -> Result<(Vec<String>, Vec
 		let Some(pattern) = rest.next() else {
 			return Err("rg: required pattern missing".to_string());
 		};
-		patterns.push(pattern.to_string_lossy().into_owned());
+		// As ripgrep 14.1.1 answers a pattern that is not UTF-8.
+		let pattern = pattern.to_str().ok_or("rg: pattern given is not valid UTF-8")?;
+		patterns.push(pattern.to_owned());
 		paths.extend(rest.cloned());
 	}
 	Ok((patterns, paths))
@@ -1207,6 +1209,8 @@ async fn build_path_filters(host: &mut Host, cli: &Rg) -> Result<Arc<PathFilters
 				.map_err(|error| format!("rg: --glob-case-insensitive: {error}"))?;
 		}
 		for glob in &cli.globs {
+			// A glob that is not UTF-8 is refused, as ripgrep refuses it.
+			let glob = glob.to_str().ok_or("rg: error parsing flag -g: value is not valid UTF-8")?;
 			overrides
 				.add(glob)
 				.map_err(|error| format!("rg: --glob {glob:?}: {error}"))?;
@@ -1217,6 +1221,7 @@ async fn build_path_filters(host: &mut Host, cli: &Rg) -> Result<Arc<PathFilters
 				.map_err(|error| format!("rg: --iglob: {error}"))?;
 		}
 		for glob in &cli.iglobs {
+			let glob = glob.to_str().ok_or("rg: error parsing flag --iglob: value is not valid UTF-8")?;
 			overrides
 				.add(glob)
 				.map_err(|error| format!("rg: --iglob {glob:?}: {error}"))?;
@@ -1580,7 +1585,9 @@ async fn process_input<M: Matcher, W: Write>(
 		builder.replacement(opts.replacement.clone());
 		let mut printer = builder.build(out);
 		if let Some(display) = display {
-			let path = PathBuf::from(String::from_utf8_lossy(display).into_owned());
+			// The name's bytes: ripgrep writes a path that is not UTF-8 as
+			// `{"bytes":"<base64>"}`, which names the file.
+			let path = PathBuf::from(crate::host::os_string(display));
 			let mut sink = printer.sink_with_path(matcher, &path);
 			push_all(matcher, scratch, &mut sink, &mut input, halt).await?;
 			let matched = sink.has_match();
@@ -2371,6 +2378,8 @@ impl AsyncUtility for Rg {
 	const NAME: &'static str = "rg";
 	const USAGE_ERROR: u8 = 2;
 	const CHECKS_STDOUT_PATH: bool = true;
+	/// ripgrep refuses a flag's value that is not UTF-8.
+	const TEXT_TAKES_LOSSY_COPY: bool = false;
 
 	/// Refuses grep's `-rn`; see [`refuse_grep_recursion`].
 	fn rewrite_argv(argv: Vec<OsString>) -> Result<Vec<OsString>, String> {

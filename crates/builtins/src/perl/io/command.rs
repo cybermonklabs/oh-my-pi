@@ -112,11 +112,12 @@ impl ChildContext {
 	/// Apply this interpreter's cwd and environment to a child command.
 	pub(in crate::perl) fn apply(&self, mut command: ShellCommand) -> ShellCommand {
 		command = command.current_dir(&self.cwd).env_clear();
+		// A value is handed on as its bytes, UTF-8 or not: the child reads the name `%ENV` holds.
 		for (name, value) in &self.env {
-			if let (Ok(name), Ok(value)) = (std::str::from_utf8(name), std::str::from_utf8(value))
-				&& !name.is_empty() && !name.contains(['\0', '=']) && !value.contains('\0')
+			if let Ok(name) = std::str::from_utf8(name)
+				&& !name.is_empty() && !name.contains(['\0', '=']) && !value.contains(&0)
 			{
-				command = command.env(name, value);
+				command = command.env(name, os_string(value));
 			}
 		}
 		for (index, fd) in self.streams.iter().enumerate() {

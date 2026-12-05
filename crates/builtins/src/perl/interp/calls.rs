@@ -914,7 +914,7 @@ impl Interp<'_> {
 					match &ungroup(e).kind {
 						ExprKind::Bareword(name) => {
 							self.stash(name);
-							return self.require_file(&format!("{}.pm", name.replace("::", "/")), Some(name)).map(Ret::One);
+							return self.require_file(format!("{}.pm", name.replace("::", "/")).as_bytes(), Some(name)).map(Ret::One);
 						}
 						ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) | ExprKind::Version(_) => {
 							let version = self.eval_scalar_async(e).await?;
@@ -928,21 +928,21 @@ impl Interp<'_> {
 								return Ok(Ret::One(Value::Int(1)));
 							}
 							let name = self.stringify(&v)?;
-							return self.require_file(&name.to_string_lossy(), None).map(Ret::One);
+							return self.require_file(&name.bytes, None).map(Ret::One);
 						}
 					}
 				} else {
 					let topic = self.topic();
 					let v = self.read_sv(&topic)?;
 					let filename = self.stringify(&v)?;
-					return self.require_file(&filename.to_string_lossy(), None).map(Ret::One);
+					return self.require_file(&filename.bytes, None).map(Ret::One);
 				}
 				Value::Int(1)
 			}
 			B::Do => {
 				let v = self.scalar_or_topic(expr).await?;
 				let file = self.stringify(&v)?;
-				return self.do_file(&file.to_string_lossy(), cx);
+				return self.do_file(&file.bytes, cx);
 			}
 			B::Caller => {
 				let level = if let Some(e) = expr { self.eval_scalar_async(e).await?.to_i64() } else { 0 };

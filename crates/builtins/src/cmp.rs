@@ -14,7 +14,7 @@ use std::{
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use omp_vfs::{BlockingFs, File};
 
-use crate::host::{Host, Stdin, Utility, format_usage, matches_parser};
+use crate::host::{Host, Stdin, Utility, format_usage, matches_parser, os_bytes_lossy};
 
 const OPT_PRINT_BYTES: &str = "print-bytes";
 const OPT_IGNORE_INITIAL: &str = "ignore-initial";
@@ -371,13 +371,8 @@ fn compare_inputs(
 		&& len1 != len2
 	{
 		if !options.quiet {
-			writeln!(
-				stdout,
-				"{} {} differ: size",
-				display_name(name1),
-				display_name(name2)
-			)
-			.map_err(io_message)?;
+			write_names(stdout, name1, name2)?;
+			writeln!(stdout, " differ: size").map_err(io_message)?;
 		}
 		return Ok(1);
 	}
@@ -510,13 +505,8 @@ fn report_difference(
 		return writeln!(out).map_err(io_message);
 	}
 	let position_name = if options.print_bytes { "byte" } else { "char" };
-	write!(
-		out,
-		"{} {} differ: {position_name} {byte_number}, line {line_number}",
-		display_name(name1),
-		display_name(name2)
-	)
-	.map_err(io_message)?;
+	write_names(out, name1, name2)?;
+	write!(out, " differ: {position_name} {byte_number}, line {line_number}").map_err(io_message)?;
 	if options.print_bytes {
 		write!(out, " is {left:3o} ").map_err(io_message)?;
 		write_visible_byte(out, left).map_err(io_message)?;
@@ -554,6 +544,14 @@ fn visible_byte_width(byte: u8) -> usize {
 	} else {
 		2
 	}
+}
+
+/// `name1 name2` as the files' bytes: `x\377 y differ: …` holds that byte.
+fn write_names(out: &mut impl Write, name1: &OsStr, name2: &OsStr) -> Result<(), String> {
+	let mut names = os_bytes_lossy(name1).into_owned();
+	names.push(b' ');
+	names.extend_from_slice(&os_bytes_lossy(name2));
+	out.write_all(&names).map_err(io_message)
 }
 
 fn display_name(name: &OsStr) -> String {

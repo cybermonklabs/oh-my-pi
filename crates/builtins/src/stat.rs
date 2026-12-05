@@ -264,8 +264,8 @@ for details about the options it supports.";
 	#[derive(Debug)]
 	pub enum OutputType<'a> {
 		Str(String),
-		#[cfg_attr(not(unix), allow(dead_code))]
-		OsStr(&'a OsString),
+		/// A name, printed as its bytes.
+		OsStr(Cow<'a, OsStr>),
 		Integer(i64),
 		Unsigned(u64),
 		UnsignedHex(u64),
@@ -280,7 +280,6 @@ for details about the options it supports.";
 		Shell,
 		#[default]
 		ShellEscapeAlways,
-		Quote,
 	}
 
 	impl std::str::FromStr for QuotingStyle {
@@ -538,14 +537,14 @@ for details about the options it supports.";
 	/// * `precision` - How many digits of precision, if any.
 	fn print_os_str(
 		out: &mut dyn Write,
-		s: &OsString,
+		s: &OsStr,
 		flags: Flags,
 		width: usize,
 		precision: Precision,
 	) {
-		// (upstream behavior); the `OsStr` output type is only produced by the
-		// `%m` mount-point directive, which is Unix-only. Elsewhere fall back to
-		// a lossy string so the code compiles and behaves sensibly.
+		// (upstream behavior); the `OsStr` output type holds a name (`%m`, `%n`,
+		// an unquoted `%N`), printed as its bytes on Unix. Elsewhere fall back
+		// to a lossy string.
 		#[cfg(unix)]
 		{
 			use std::os::unix::ffi::OsStrExt;
@@ -577,38 +576,42 @@ for details about the options it supports.";
 				let quote = if file_name.contains('\'') { '"' } else { '\'' };
 				format!("{quote}{file_name}{quote}")
 			},
-			QuotingStyle::Quote => file_name.to_string(),
 		}
 	}
 
-	fn get_quoted_file_name(
-		display_name: &str,
+	/// `%N`: the name quoted as `QUOTING_STYLE` asks; unquoted (the default
+	/// format's `File:` line), the name's bytes as given.
+	fn get_quoted_file_name<'a>(
+		display_name: &'a OsStr,
 		// directory for the `readlink` syscall; `display_name` stays as typed.
 		resolved: &Path,
 		file_type: FileType,
 		from_user: bool,
 		host: &mut Host,
-	) -> io::Result<String> {
+	) -> io::Result<OutputType<'a>> {
 		let quoting_style = host.var("QUOTING_STYLE")
 			.and_then(|style| style.parse().ok())
 			.unwrap_or_default();
 
-		if file_type.is_symlink() {
-			let quoted_display_name = quote_file_name(display_name, &quoting_style);
+		if file_type.is_symlink() && !from_user {
+			// The default format's `File:` line: `NAME -> TARGET`, each its bytes.
+			let mut line = display_name.to_os_string();
+			line.push(" -> ");
+			line.push(host.fs().read_link(resolved)?.as_os_str());
+			Ok(OutputType::OsStr(Cow::Owned(line)))
+		} else if file_type.is_symlink() {
+			let quoted_display_name = quote_file_name(&display_name.to_string_lossy(), &quoting_style);
 			match host.fs().read_link(resolved) {
 				Ok(dst) => {
 					let quoted_dst = quote_file_name(&dst.to_string_lossy(), &quoting_style);
-					Ok(format!("{quoted_display_name} -> {quoted_dst}"))
+					Ok(OutputType::Str(format!("{quoted_display_name} -> {quoted_dst}")))
 				},
 				Err(e) => Err(e),
 			}
+		} else if from_user {
+			Ok(OutputType::Str(quote_file_name(&display_name.to_string_lossy(), &quoting_style)))
 		} else {
-			let style = if from_user {
-				quoting_style
-			} else {
-				QuotingStyle::Quote
-			};
-			Ok(quote_file_name(display_name, &style))
+			Ok(OutputType::OsStr(Cow::Borrowed(display_name)))
 		}
 	}
 
@@ -640,7 +643,7 @@ for details about the options it supports.";
 		out: &mut dyn Write,
 		t: &Token,
 		meta: &StatFs,
-		display_name: &str,
+		display_name: &OsStr,
 	) {
 		match *t {
 			Token::Byte(byte) => write_raw_byte(out, byte),
@@ -664,7 +667,7 @@ for details about the options it supports.";
 					// maximum length of filenames
 					'l' => unsigned(meta.name_max),
 					// file name
-					'n' => OutputType::Str(display_name.to_string()),
+					'n' => OutputType::OsStr(Cow::Borrowed(display_name)),
 					// block size (for faster transfers)
 					's' => OutputType::Unsigned(meta.io_size),
 					// fundamental block size (for block counts)
@@ -1025,10 +1028,14 @@ for details about the options it supports.";
 			}
 		}
 
+		/// `stand_ins`: when the format held bytes that are not UTF-8, the block
+		/// whose characters stand for them in `format_str`, each written as
+		/// its byte.
 		fn generate_tokens(
 			format_str: &str,
 			use_printf: bool,
 			err: &mut dyn Write,
+			stand_ins: Option<crate::host::StandIns>,
 		) -> Result<Vec<Token>, StatError> {
 			let mut tokens = Vec::new();
 			let chars = format_str.chars().collect::<Vec<char>>();
@@ -1046,7 +1053,10 @@ for details about the options it supports.";
 							tokens.push(Token::Char('\\'));
 						}
 					},
-					Some(c) => tokens.push(Token::Char(*c)),
+					Some(&c) => tokens.push(match stand_ins.and_then(|stand_ins| stand_ins.byte(c)) {
+						Some(byte) => Token::Byte(byte),
+						None => Token::Char(c),
+					}),
 					None => break,
 				}
 				i += 1;
@@ -1079,15 +1089,21 @@ for details about the options it supports.";
 			if files.is_empty() {
 				return Err(StatError::MissingOperand);
 			}
-			let format_str = if matches.contains_id(options::PRINTF) {
+			let format_os = if matches.contains_id(options::PRINTF) {
 				matches
-					.get_one::<String>(options::PRINTF)
+					.get_one::<OsString>(options::PRINTF)
 					.expect("Invalid format string")
+					.as_os_str()
 			} else {
-				matches
-					.get_one::<String>(options::FORMAT)
-					.map_or("", |s| s.as_str())
+				matches.get_one::<OsString>(options::FORMAT).map_or(OsStr::new(""), OsString::as_os_str)
 			};
+			// The format's bytes: each that is not UTF-8 stands as a character
+			// of its own and is written back as itself, as GNU's stat writes it.
+			let format_bytes = crate::host::os_bytes_lossy(format_os);
+			let stand_ins = crate::host::StandIns::avoiding([format_bytes.as_ref()]);
+			let stood_in = std::str::from_utf8(&format_bytes).is_err().then_some(stand_ins);
+			let format_text = stand_ins.text(&format_bytes);
+			let format_str: &str = &format_text;
 
 			let use_printf = matches.contains_id(options::PRINTF);
 			let terse = matches.get_flag(options::TERSE);
@@ -1098,15 +1114,17 @@ for details about the options it supports.";
 					&Self::default_format(show_fs, terse, false),
 					use_printf,
 					&mut host.stderr,
+					None,
 				)?
 			} else {
-				Self::generate_tokens(format_str, use_printf, &mut host.stderr)?
+				Self::generate_tokens(format_str, use_printf, &mut host.stderr, stood_in)?
 			};
 			let default_dev_tokens =
 				Self::generate_tokens(
 					&Self::default_format(show_fs, terse, true),
 					use_printf,
 					&mut host.stderr,
+					None,
 				)?;
 
 			// mount points aren't displayed when showing filesystem information, or
@@ -1180,7 +1198,7 @@ for details about the options it supports.";
 			&self,
 			t: &Token,
 			meta: &Metadata,
-			display_name: &str,
+			display_name: &OsStr,
 			// directory for the `%m`/`%N` syscalls (upstream passed the raw
 			// operand); display output keeps `display_name` as typed. The
 			// SELinux `follow_symbolic_links` parameter is dropped along with
@@ -1254,20 +1272,16 @@ for details about the options it supports.";
 						'm' if !host.fs().is_native_local(resolved) => OutputType::Unknown,
 						#[cfg(unix)]
 						'm' => match self.find_mount_point(resolved, host) {
-							Some(s) => OutputType::OsStr(s),
+							Some(s) => OutputType::OsStr(Cow::Borrowed(s)),
 							None => OutputType::Str(String::new()),
 						},
 						// Windows mount points are not resolved
 						#[cfg(windows)]
 						'm' => OutputType::Str(String::new()),
 						// file name
-						'n' => OutputType::Str(display_name.to_string()),
+						'n' => OutputType::OsStr(Cow::Borrowed(display_name)),
 						// quoted file name with dereference if symbolic link
-						'N' => {
-							let file_name =
-								get_quoted_file_name(display_name, resolved, file_type, from_user, host)?;
-							OutputType::Str(file_name)
-						},
+						'N' => get_quoted_file_name(display_name, resolved, file_type, from_user, host)?,
 						// optimal I/O transfer size hint
 						'o' => unsigned(meta.blksize()),
 						// total size, in bytes
@@ -1362,7 +1376,7 @@ for details about the options it supports.";
 						// Usage
 						let mut out = Vec::with_capacity(256);
 						for t in tokens {
-							process_token_filesystem(&mut out, t, &meta, &display_name);
+							process_token_filesystem(&mut out, t, &meta, file);
 						}
 						let _ = host.stdout.write_all(&out);
 					},
@@ -1404,7 +1418,7 @@ for details about the options it supports.";
 							self.process_token_files(
 								t,
 								&meta,
-								&display_name,
+								file,
 								&resolved,
 								file_type,
 								self.from_user,
@@ -1592,12 +1606,14 @@ for details about the options it supports.";
 						"use the specified FORMAT instead of the default;\noutput a newline after each \
 						 use of FORMAT",
 					)
-					.value_name("FORMAT"),
+					.value_name("FORMAT")
+					.value_parser(clap::value_parser!(OsString)),
 			)
 			.arg(
 				Arg::new(options::PRINTF)
 					.long(options::PRINTF)
 					.value_name("FORMAT")
+					.value_parser(clap::value_parser!(OsString))
 					.help(
 						"like --format, but interpret backslash escapes,\nand do not output a mandatory \
 						 trailing newline;\nif you want a newline, include \\n in FORMAT",
@@ -1769,7 +1785,7 @@ for details about the options it supports.";
 				},
 				Token::Char('\n'),
 			];
-			assert_eq!(&expected, &Stater::generate_tokens(s, false, &mut Vec::new()).unwrap());
+			assert_eq!(&expected, &Stater::generate_tokens(s, false, &mut Vec::new(), None).unwrap());
 		}
 
 		#[test]
@@ -1803,7 +1819,7 @@ for details about the options it supports.";
 				Token::Byte(b'J'),
 				Token::Byte(b'\n'),
 			];
-			assert_eq!(&expected, &Stater::generate_tokens(s, true, &mut Vec::new()).unwrap());
+			assert_eq!(&expected, &Stater::generate_tokens(s, true, &mut Vec::new(), None).unwrap());
 		}
 
 		#[test]

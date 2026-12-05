@@ -90,7 +90,7 @@ pub(super) async fn locate(host: &Host, name: &str) -> Option<PathBuf> {
 	if Path::new(name).parent().is_some_and(|dir| !dir.as_os_str().is_empty()) {
 		return runnable(PathBuf::from(name)).await;
 	}
-	let search_path = host.var("PATH")?.to_owned();
+	let search_path = host.var_os("PATH")?.to_os_string();
 	for dir in std::env::split_paths(&search_path) {
 		if dir.as_os_str().is_empty() {
 			continue;

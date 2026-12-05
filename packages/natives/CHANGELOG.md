@@ -5,6 +5,7 @@
 ### Fixed
 
 - The built-in `awk` now reads a string that is not valid UTF-8 as GNU awk does in the current locale: in a UTF-8 locale each byte that is not part of a character is one character, and in the C locale each byte is one. Valid text is read as before ([#21024](https://github.com/can1357/oh-my-pi/pull/21024) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the bash tool's built-in commands reading a file or command name that is not UTF-8 as U+FFFD: they now take its bytes, as GNU's tools do, so `cat $'\xff'` and `rm $'\xff'` act on the file of that name. `ls --color` also compares suffixes by their bytes.
 
 ## [19.4.1] - 2026-12-01
 

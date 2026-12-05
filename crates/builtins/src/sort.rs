@@ -23,7 +23,8 @@ use crate::host::{ChildEnv, strip_errno};
 /// on the command's stderr instead of the host process's.
 #[derive(Clone)]
 pub struct Compressor {
-	prog: String,
+	/// The program's name as given: its bytes.
+	prog: OsString,
 	env:  ChildEnv,
 }
 
@@ -38,7 +39,7 @@ impl Compressor {
 	) -> SortResult<(Child, thread::JoinHandle<()>)> {
 		let mut command = self.env.command(&self.prog)
 			.map_err(|error| SortError::CompressProgExecutionFailed {
-				prog: self.prog.clone(),
+				prog: self.prog.to_string_lossy().into_owned(),
 				error,
 			})?;
 		command.stdin(stdin).stdout(stdout);
@@ -48,7 +49,7 @@ impl Compressor {
 		let mut child = command
 			.spawn()
 			.map_err(|err| SortError::CompressProgExecutionFailed {
-				prog:  self.prog.clone(),
+				prog:  self.prog.to_string_lossy().into_owned(),
 				error: err,
 			})?;
 		// Piped by `ChildEnv::command`, so this is always present.
@@ -1746,7 +1747,7 @@ pub fn ext_sort(
 				let _ = writeln!(
 					stderr,
 					"sort: could not run compress program '{}': {}",
-					compress.prog,
+					compress.prog.to_string_lossy(),
 					strip_errno(&err)
 				);
 				effective_settings.compress = None;
@@ -2605,9 +2606,9 @@ impl Ord for MergeHeapEntry<'_> {
 }
 
 /// Wait for the child to exit and check its exit code.
-fn check_child_success(mut child: Child, program: &str) -> SortResult<()> {
+fn check_child_success(mut child: Child, program: &OsStr) -> SortResult<()> {
 	matches!(child.wait().map(|e| e.code()), Ok(Some(0) | None) | Err(_))
-		.ok_or_else(|| SortError::CompressProgTerminatedAbnormally { prog: program.to_owned() }.into())
+		.ok_or_else(|| SortError::CompressProgTerminatedAbnormally { prog: program.to_string_lossy().into_owned() }.into())
 }
 
 /// A temporary file that can be written to.
@@ -5835,15 +5836,16 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 		settings.buffer_size = automatic_buffer_size(&fs, &files);
 	}
 
+	// The directory's bytes, from `-T` or the shell's `TMPDIR`.
 	let tmp_base = matches
-		.get_one::<String>(options::TMP_DIR)
+		.get_one::<OsString>(options::TMP_DIR)
 		.map(PathBuf::from)
-		.or_else(|| host.var("TMPDIR").map(PathBuf::from))
+		.or_else(|| host.var_os("TMPDIR").map(PathBuf::from))
 		.unwrap_or_else(|| PathBuf::from("/tmp"));
 	let mut tmp_dir = TmpDirWrapper::new(fs.clone(), host.resolve(tmp_base));
 
 	settings.compress = matches
-		.get_one::<String>(options::COMPRESS_PROG)
+		.get_one::<OsString>(options::COMPRESS_PROG)
 		.map(|prog| Compressor { prog: prog.clone(), env: host.child_env() });
 
 	if let Some(n_merge) = matches.get_one::<String>(options::BATCH_SIZE) {
@@ -6231,7 +6233,8 @@ fn uu_app() -> Command {
 				.long(options::TMP_DIR)
 				.help("use DIR for temporaries, not $TMPDIR or /tmp")
 				.value_name("DIR")
-				.value_hint(clap::ValueHint::DirPath),
+				.value_hint(clap::ValueHint::DirPath)
+				.value_parser(clap::value_parser!(OsString)),
 		)
 		.arg(
 			Arg::new(options::COMPRESS_PROG)
@@ -6241,7 +6244,8 @@ fn uu_app() -> Command {
 					 input from stdin and output to stdout",
 				)
 				.value_name("PROG")
-				.value_hint(clap::ValueHint::CommandName),
+				.value_hint(clap::ValueHint::CommandName)
+				.value_parser(clap::value_parser!(OsString)),
 		)
 		.arg(
 			Arg::new(options::BATCH_SIZE)

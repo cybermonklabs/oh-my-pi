@@ -325,7 +325,7 @@ pub(super) fn run(request: &Request, host: &mut Host) -> i32 {
 		})),
 	}
 	for argument in &request.args {
-		push_argument(&mut parameters, argument);
+		push_argument(&mut parameters, &argument.to_string_lossy());
 	}
 	let mut processes = Vec::new();
 	let mut status = 0;

@@ -43,7 +43,7 @@ use self::{
 	magic::{BINTEST, Buf, Db, Limits, Matcher, NoTail, Report, TEXTTEST, TailSource},
 };
 use crate::{
-	host::{Host, Utility, matches_parser, os_bytes_lossy, strip_errno},
+	host::{Host, Utility, matches_parser, os_bytes_lossy, os_string, strip_errno},
 	time_zone::shell_time_zone,
 };
 
@@ -537,7 +537,11 @@ impl Scan<'_> {
 					Err(err) => {
 						let reason = strip_errno(&err);
 						if self.opts.error {
-							self.fail(format!("unreadable symlink `{}' ({reason})", String::from_utf8_lossy(display)));
+							// The name's bytes: `ERROR:` text is written as it is.
+							let mut message = b"unreadable symlink `".to_vec();
+							message.extend_from_slice(display);
+							message.extend_from_slice(format!("' ({reason})").as_bytes());
+							self.fail(message);
 						} else if mime {
 							self.inode_mime("symlink");
 						} else if !silent {
@@ -1108,9 +1112,11 @@ struct Layout {
 	separator: Vec<u8>,
 }
 
-/// `file_mbswidth`.
-fn width(name: &[u8]) -> usize {
-	xutf::width_ansi_str(&String::from_utf8_lossy(name))
+/// The columns `name` takes as it is written ([`printable`]): a byte written
+/// as `\377` takes four, so the names after it line up as file 5.46 lines
+/// them up.
+fn width(name: &[u8], raw: bool) -> usize {
+	xutf::width_ansi_str(&String::from_utf8_lossy(&printable(name, raw)))
 }
 
 impl Scan<'_> {
@@ -1128,13 +1134,15 @@ impl Scan<'_> {
 		let display = os_bytes_lossy(name);
 		if wid > 0 && !layout.brief {
 			let shown: &[u8] = if std_in { b"/dev/stdin" } else { &display };
-			let _ = out.write_all(shown);
+			// As file(1) writes a name: each byte that does not print as part of
+			// a character as `\ooo`, unless `-r`.
+			let _ = out.write_all(&printable(shown, self.opts.raw));
 			if layout.nul > 0 {
 				let _ = out.write_all(b"\0");
 			}
 			if layout.nul < 2 {
 				let _ = out.write_all(&layout.separator);
-				let pad = if layout.no_pad { 0 } else { wid.saturating_sub(width(&display)) };
+				let pad = if layout.no_pad { 0 } else { wid.saturating_sub(width(&display, self.opts.raw)) };
 				let _ = write!(out, "{:pad$} ", "");
 			}
 		}
@@ -1169,7 +1177,7 @@ impl Scan<'_> {
 fn read_magic_files(host: &Host, list: &OsStr) -> io::Result<Vec<Vec<u8>>> {
 	let mut sources = Vec::new();
 	for entry in os_bytes_lossy(list).split(|&c| c == b':') {
-		let path = host.resolve(&*String::from_utf8_lossy(entry));
+		let path = host.resolve(os_string(entry));
 		let mut files = Vec::new();
 		if host.fs().is_dir(&path) {
 			for child in host.fs().read_dir(&path)? {
@@ -1211,8 +1219,11 @@ impl Utility for FileCli {
 		if flag(OPT_VERSION) {
 			let from = matches
 				.get_one::<OsString>(OPT_MAGIC_FILE)
-				.map_or(Cow::Borrowed("(builtin)"), |list| list.to_string_lossy());
-			let _ = writeln!(host.stdout, "file-5.41\nmagic file from {from}");
+				.map_or(Cow::Borrowed(&b"(builtin)"[..]), |list| os_bytes_lossy(list));
+			let mut line = b"file-5.41\nmagic file from ".to_vec();
+			line.extend_from_slice(&from);
+			line.push(b'\n');
+			let _ = host.stdout.write_all(&line);
 			return 0;
 		}
 		let usage = |host: &mut Host| {
@@ -1343,13 +1354,14 @@ impl Utility for FileCli {
 			}
 			let names: Vec<&[u8]> = names.strip_suffix(b"\n").unwrap_or(&names).split(|&c| c == b'\n').collect();
 			// Names read from standard input are not padded to a column.
-			let wid = if list == "-" { 1 } else { names.iter().map(|name| width(name)).max().unwrap_or(0) };
+			let raw = scan.opts.raw;
+			let wid = if list == "-" { 1 } else { names.iter().map(|name| width(name, raw)).max().unwrap_or(0) };
 			for name in names {
 				if host.is_cancelled() {
 					return 130;
 				}
-				let name = String::from_utf8_lossy(name);
-				failed |= scan.process(host, &mut out, &layout, OsStr::new(&*name), wid);
+				// The name's bytes, as `file -f` reads them.
+				failed |= scan.process(host, &mut out, &layout, &os_string(name), wid);
 			}
 		}
 
@@ -1357,7 +1369,7 @@ impl Utility for FileCli {
 		if brief == 2 {
 			layout.brief = files.len() <= 1;
 		}
-		let wid = files.iter().map(|name| width(&os_bytes_lossy(name))).max().unwrap_or(0);
+		let wid = files.iter().map(|name| width(&os_bytes_lossy(name), scan.opts.raw)).max().unwrap_or(0);
 		for name in files {
 			if host.is_cancelled() {
 				return 130;
