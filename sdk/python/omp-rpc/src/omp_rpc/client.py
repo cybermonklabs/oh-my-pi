@@ -959,11 +959,7 @@ class RpcClient(WireClient):
             {"type": "extension_ui_response", "id": request_id, "answers": wire_answers}
         )
 
-    def send_ui_data(
-        self,
-        request_id: str,
-        data: Mapping[str, str | bool | int | float | Sequence[str]],
-    ) -> None:
+    def send_ui_data(self, request_id: str, data: Mapping[str, str | bool | int | float | Sequence[str]]) -> None:
         """Answer a `form` request with the submitted values by control `name`.
 
         Use booleans for `<booldeck>` cards and omit skipped cards. Raises
@@ -973,9 +969,7 @@ class RpcClient(WireClient):
         wire_data: JsonObject = {}
         for name, value in data.items():
             if isinstance(value, float) and not math.isfinite(value):
-                raise ValueError(
-                    f"form field {name!r} must be a finite number, not {value!r}"
-                )
+                raise ValueError(f"form field {name!r} must be a finite number, not {value!r}")
             if isinstance(value, (str, bool, int, float)):
                 wire_data[name] = value
                 continue
