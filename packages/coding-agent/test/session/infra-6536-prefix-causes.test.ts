@@ -22,6 +22,7 @@ import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-me
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import * as capabilities from "@oh-my-pi/pi-coding-agent/capability";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -6853,6 +6854,71 @@ it("O5: a rebuild during a retry-fallback hop keeps the Model line", async () =>
 	await expectHopKeepsPrompt(async session => {
 		await session.refreshSkills();
 	});
+}, 60_000);
+
+it("O5: a rebuild still in flight when a retry-fallback hop switches the model keeps the primary's Model line, not the fallback's", async () => {
+	using dir = TempDir.createSync("@pi-prefix-causes-hop-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsWithFallbackYml());
+	const { requests, restore } = mockGatewayFetch(turn =>
+		turn === 1 ? overloaded() : answer(turn, { cacheWriteTokens: 100 }),
+	);
+	// The test's rebuild waits in its rule discovery until the hop has switched the model, so it renders after the switch
+	// and ahead of the hop's own prompt sync in the tool-registry queue.
+	const loadCapability = capabilities.loadCapability;
+	const waiting = Promise.withResolvers<void>();
+	const switched = Promise.withResolvers<void>();
+	let armed = false;
+	const discovery = vi.spyOn(capabilities, "loadCapability").mockImplementation(async (id, options) => {
+		if (id === "rules" && armed) {
+			armed = false;
+			waiting.resolve();
+			await switched.promise;
+		}
+		return await loadCapability(id, options);
+	});
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const primary = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!primary) throw new Error("Expected the gateway's claude-opus-5-5");
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({
+				"providers.cacheRetention": "long",
+				"retry.baseDelayMs": 1,
+				"retry.usageAwareFallback": false,
+				"retry.fallbackChains": { "anthropic/claude-opus-5-5": [`anthropic/${FALLBACK}`] },
+			}),
+			model: primary,
+			toolNames: ["read", "bash"],
+			contextFiles: [],
+			skills: [],
+		});
+		try {
+			session.subscribe(event => {
+				if (event.type === "model_changed" && session.model?.id === FALLBACK) switched.resolve();
+			});
+			armed = true;
+			const rebuild = session.refreshBaseSystemPrompt();
+			await waiting.promise;
+			// The primary is overloaded: the turn hops to the fallback while the rebuild is still in flight.
+			await session.prompt("task");
+			await rebuild;
+		} finally {
+			await session.dispose();
+		}
+
+		expect(requests.map(request => request.model)).toEqual(["claude-opus-5-5", FALLBACK]);
+		const modelLines = requests.map(request => /- Model: (\S+)/.exec(textOf(request.system))?.[1]);
+		expect(modelLines).toEqual(["anthropic/claude-opus-5-5", "anthropic/claude-opus-5-5"]);
+	} finally {
+		discovery.mockRestore();
+		restore();
+		authStorage.close();
+	}
 }, 60_000);
 
 // A resumed process withdraws the tool again before its first request, as an extension that withdrew it does at its

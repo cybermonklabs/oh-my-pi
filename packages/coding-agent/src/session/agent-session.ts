@@ -5615,10 +5615,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const toRoute = formatModelStringWithRouting(to);
 		const toRequested =
 			this.#requestedModel !== undefined && toRoute === formatModelStringWithRouting(this.#requestedModel);
+		// The agent wrote `to` just before this call. A hop records the Model line it keeps here, before any await, so a
+		// rebuild still in flight in the tool-registry queue renders the line of the route the requests left (`from`)
+		// whether it finishes before or after this switch's sync; a hop across the append-only layout keeps no line, and
+		// the prompt names `to` (`SessionTools.keepModelLineForHop`).
+		if (!toRequested) this.#tools.keepModelLineForHop(from);
 		const previousSystemPrompt = [...this.agent.state.systemPrompt];
 		const previousTools = [...this.agent.state.tools];
 		await this.#followModelSwitch(from, to);
-		// `from` is the route the requests went to: a hop keeps the Model line the prompt names for it.
+		// A hop rebuilds only for what `to`'s requests must carry; a return to the requested model ends the kept line.
 		await this.#tools.syncAfterModelChange(previousEditMode, from, { retryFallback: !toRequested });
 		// A refusal credit replays the refused request's frozen `system` and `tools`: it holds only while the switch,
 		// and the listeners of its `retry_fallback_applied`, kept both.
@@ -5724,12 +5729,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousEditMode = this.#tools.resolveActiveEditMode();
 		const served = this.#serveRequestedRoute();
 		if (!served) return false;
+		const hop =
+			served.changed &&
+			(this.#requestedModel === undefined ||
+				formatModelStringWithRouting(served.model) !== formatModelStringWithRouting(this.#requestedModel));
+		// As at a run's hop ({@link #installRoute}), the kept Model line is recorded with the model write.
+		if (hop) this.#tools.keepModelLineForHop(previousModel);
 		await this.#reconcileModelDependentState(served.model);
 		if (served.changed) {
-			const toRequested =
-				this.#requestedModel !== undefined &&
-				formatModelStringWithRouting(served.model) === formatModelStringWithRouting(this.#requestedModel);
-			await this.#tools.syncAfterModelChange(previousEditMode, previousModel, { retryFallback: !toRequested });
+			await this.#tools.syncAfterModelChange(previousEditMode, previousModel, { retryFallback: hop });
 		}
 		return served.changed;
 	}

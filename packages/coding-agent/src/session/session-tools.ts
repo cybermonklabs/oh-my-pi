@@ -1754,7 +1754,7 @@ interface RestoredTranscript {
 }
 
 /**
- * The Model line a retry-fallback hop keeps ({@link SessionTools.syncAfterModelChange}): `line` names the model the
+ * The Model line a retry-fallback hop keeps ({@link SessionTools.keepModelLineForHop}): `line` names the model the
  * prompt was rendered for while the requests go to `requests`, the model the hop moved them to.
  */
 interface KeptModelLine {
@@ -2896,10 +2896,10 @@ export class SessionTools {
 	}
 
 	/**
-	 * The model the system prompt's Model line names: the model the requests go to, unless a retry-fallback hop moved
-	 * them while keeping the line ({@link syncAfterModelChange}). A rebuild while they stay on the hop's model renders
-	 * the line the prompt already has, so the provider reads the cached conversation on; once they move to another
-	 * model, the line names that model.
+	 * The model the system prompt's Model line names: the model the requests go to, unless a retry-fallback hop that
+	 * keeps the cached prefix moved them while keeping the line ({@link keepModelLineForHop}). A rebuild while they stay
+	 * on the hop's model renders the line the prompt already has, so the provider reads the cached conversation on; once
+	 * they move to another model, the line names that model.
 	 */
 	get promptModelString(): string | undefined {
 		return this.#modelLineFor(this.#host.model());
@@ -2913,16 +2913,33 @@ export class SessionTools {
 	}
 
 	/**
+	 * Records the Model line a retry-fallback hop from `previousModel`, the model the requests went to, keeps while the
+	 * requests go to the hop's model ({@link promptModelString}). The hop's caller runs it right after the model write,
+	 * before its first await, so a rebuild still in flight in the tool-registry queue renders that line whether it
+	 * finishes before or after the hop's {@link syncAfterModelChange}. A hop that keeps the cached prefix keeps the line
+	 * the prompt names for `previousModel`: re-rendering it changed the prompt's bytes, and the provider then wrote the
+	 * whole cached conversation again on every hop. A hop across the append-only Responses layout shares no cached
+	 * prefix with the route it left, so it keeps no line: the prompt names the model the requests go to.
+	 */
+	keepModelLineForHop(previousModel: Model | undefined): void {
+		const currentModel = this.#host.model();
+		const line = this.#modelLineFor(previousModel);
+		const keepsPrefix = isAppendOnlyModel(previousModel) === isAppendOnlyModel(currentModel);
+		this.#keptModelLine =
+			keepsPrefix && line !== undefined && currentModel ? { line, requests: currentModel } : undefined;
+	}
+
+	/**
 	 * Rebuilds model-dependent tool prompts after a model change from `previousModel`, the model the requests went to.
 	 *
-	 * `retryFallback` marks a hop down the retry fallback chain. It keeps the Model line and the
-	 * Delegation wording the prompt was rendered with: re-rendering them changed the prompt's bytes,
-	 * and the provider then wrote the whole cached conversation again on every hop. The line stays
-	 * through any rebuild while the requests stay on the hop's model ({@link promptModelString}). It
-	 * still rebuilds when the hop changes what the request must carry for the new model: the edit-mode
-	 * policy (#11983), or the inline-descriptor decision, which also turns provider-side description
-	 * pruning on or off (#14200), or the append-only Responses layout (which has no shared cached prefix
-	 * with a non-append-only model). The kept key makes a later switch back to the rendered model a no-op.
+	 * `retryFallback` marks a hop down the retry fallback chain, whose Model line {@link keepModelLineForHop} recorded
+	 * at the hop's model write. The hop keeps the prompt it was rendered with, its Delegation wording and any kept Model
+	 * line: re-rendering them changed the prompt's bytes, and the provider then wrote the whole cached conversation
+	 * again on every hop. It still rebuilds when the hop changes what the request must carry for the new model: the
+	 * edit-mode policy (#11983), or the inline-descriptor decision, which also turns provider-side description pruning
+	 * on or off (#14200), or the append-only Responses layout, which has no shared cached prefix with a non-append-only
+	 * model: that hop keeps no line, so its rebuild names the model the requests go to. The kept key makes a later
+	 * switch back to the rendered model a no-op.
 	 * A deliberate switch (`/model`, `setModel`, a context promotion) that moves the requests to another
 	 * model ends the kept line, and re-renders when the prompt describes another model. A switch to the
 	 * model a hop already sends to moves nothing: it keeps the prompt and its line, since re-rendering
@@ -2939,8 +2956,6 @@ export class SessionTools {
 			const currentEditMode = this.resolveActiveEditMode();
 			const currentModel = this.#host.model();
 			if (options?.retryFallback) {
-				const line = this.#modelLineFor(previousModel);
-				this.#keptModelLine = line !== undefined && currentModel ? { line, requests: currentModel } : undefined;
 				const inlineDescriptorsChanged = this.#currentInlineDescriptors() !== this.#promptInlineDescriptors;
 				const appendOnlyChanged = isAppendOnlyModel(currentModel) !== this.#promptAppendOnly;
 				if (previousEditMode !== currentEditMode || inlineDescriptorsChanged || appendOnlyChanged) {

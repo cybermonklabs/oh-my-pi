@@ -4878,7 +4878,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				outReplies: outRepliesActive(settings, tuiTranscript),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
 				// The prompt names the model serving its requests (the route), not the requested model a child inherits;
-				// during a retry-fallback hop, the line the hop kept while the requests stay on the hop's model.
+				// during a retry-fallback hop that keeps the cached prefix, the line the hop kept while the requests stay
+				// on the hop's model.
 				model: session?.promptModelString ?? getActiveModelString(),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(renderSettings),
 				personality: agentKind === "sub" ? "none" : cfgPersonality.get(renderSettings),
