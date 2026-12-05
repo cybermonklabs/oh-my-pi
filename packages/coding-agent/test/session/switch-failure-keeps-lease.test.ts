@@ -4,7 +4,9 @@
  * - target with a missing or malformed header;
  * - refused switch to another project's session (both without `onCwdChange` and when `onCwdChange` returns `false`);
  * - target whose saved model cannot be restored.
- * A switch that commits to another session still releases the outgoing session's lease.
+ * A switch that commits to another session still releases the outgoing session's lease, also when a switch nested in
+ * it committed first. A dispose while a switch waits releases the lease too, whether that switch then rolls back or
+ * commits a reload of the same session, and so does the rollback of a draft lease the switch took after the dispose.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fsp from "node:fs/promises";
@@ -15,7 +17,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { findActiveSessionDraft, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SESSION_STORAGE_MODULE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
@@ -46,6 +48,20 @@ process.stdout.write(release ? "claimed" : "refused");
 	]);
 	expect(code, stderr).toBe(0);
 	return stdout;
+}
+
+/** A switch hook that holds the switch until the test answers; `reached` settles once the switch waits in it. */
+function gatedHook<T>(): { hook: () => Promise<T>; reached: Promise<void>; answer: (value: T) => void } {
+	const reached = Promise.withResolvers<void>();
+	const answer = Promise.withResolvers<T>();
+	return {
+		hook: () => {
+			reached.resolve();
+			return answer.promise;
+		},
+		reached: reached.promise,
+		answer: answer.resolve,
+	};
 }
 
 describe("switchSession failure keeps the current session's lease", () => {
@@ -299,6 +315,153 @@ describe("switchSession failure keeps the current session's lease", () => {
 			ownedAfterReload: true,
 			claimDuringReload: "refused",
 			ownedAfterDispose: false,
+		});
+	});
+
+	it("releases the lease when disposed while a refused switch waits in onCwdChange", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-dispose-rollback-");
+		temps.push(temp);
+		const cwd = path.join(temp.path(), "project-a");
+		const otherCwd = path.join(temp.path(), "project-b");
+		await fsp.mkdir(cwd, { recursive: true });
+		await fsp.mkdir(otherCwd, { recursive: true });
+		const session = await createOwnedSession(cwd, path.join(temp.path(), "sessions"));
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		const target = await storeTargetSession(otherCwd, path.join(temp.path(), "other-sessions"));
+		const gate = gatedHook<boolean>();
+		const switching = session.switchSession(target.file, { onCwdChange: gate.hook });
+		await gate.reached;
+		await session.dispose();
+		sessions.pop();
+		const ownedAfterDispose = isSessionLeaseHeld(currentId);
+		gate.answer(false);
+		const switched = await switching;
+
+		expect({
+			switched,
+			ownedBefore,
+			ownedAfterDispose,
+			ownedAfterRollback: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			switched: false,
+			ownedBefore: true,
+			ownedAfterDispose: false,
+			ownedAfterRollback: false,
+			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("releases the lease when disposed while a same-session reload waits, then commits", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-dispose-reload-");
+		temps.push(temp);
+		const cwd = temp.path();
+		const session = await createOwnedSession(cwd, path.join(cwd, "sessions"));
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// Held in the session-switch reconciler (interactive mode sets one), which runs after the switch loaded the
+		// session's secrets and before it commits. A reload held in `onCwdChange` cannot commit once disposed: the
+		// dispose closes the session's secrets, so loading them throws "This session is closed" and rolls the
+		// switch back.
+		const gate = gatedHook<void>();
+		session.setSessionSwitchReconciler(gate.hook);
+		const switching = session.switchSession(currentFile);
+		await gate.reached;
+		await session.dispose();
+		sessions.pop();
+		const ownedAfterDispose = isSessionLeaseHeld(currentId);
+		gate.answer();
+		const switched = await switching;
+
+		expect({
+			switched,
+			ownedBefore,
+			ownedAfterDispose,
+			ownedAfterCommit: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			switched: true,
+			ownedBefore: true,
+			ownedAfterDispose: false,
+			ownedAfterCommit: false,
+			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("releases the previous session's lease when a switch nested in the committing switch commits first", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-nested-");
+		temps.push(temp);
+		const cwd = temp.path();
+		const sessionDir = path.join(cwd, "sessions");
+		const first = await storeTargetSession(cwd, sessionDir);
+		const second = await storeTargetSession(cwd, sessionDir);
+		const session = await createOwnedSession(cwd, sessionDir);
+		const currentId = session.sessionId;
+		const currentFile = session.sessionFile!;
+		const ownedBefore = isSessionLeaseHeld(currentId);
+
+		// The session-switch reconciler runs inside the switch, before it commits; on its first call it starts and
+		// awaits a second switch, which runs nested in the first.
+		let nested: Promise<boolean> | undefined;
+		session.setSessionSwitchReconciler(async () => {
+			if (nested) return;
+			nested = session.switchSession(second.file);
+			await nested;
+		});
+		const switched = await session.switchSession(first.file);
+
+		expect({
+			switched,
+			nestedSwitched: await nested,
+			ownedBefore,
+			previousOwnedAfter: isSessionLeaseHeld(currentId),
+			otherProcessClaim: await probeOtherProcessClaim(temp, currentId, currentFile),
+		}).toEqual({
+			switched: true,
+			nestedSwitched: true,
+			ownedBefore: true,
+			previousOwnedAfter: false,
+			otherProcessClaim: "claimed",
+		});
+	});
+
+	it("releases the draft lease a switch to an empty session file takes after the session was disposed", async () => {
+		const temp = TempDir.createSync("@omp-switch-lease-dispose-draft-");
+		temps.push(temp);
+		const cwd = temp.path();
+		const sessionDir = path.join(cwd, "sessions");
+		const session = await createOwnedSession(cwd, sessionDir);
+		const currentId = session.sessionId;
+		const managerCwd = session.sessionManager.getCwd();
+		const emptyFile = path.join(sessionDir, "empty-target.jsonl");
+		await Bun.write(emptyFile, "");
+
+		// Held in the before-switch reconciler (interactive mode sets one), which the switch awaits before it detaches
+		// the lease and opens the target. The dispose closes the manager there. The switch then opens the empty file,
+		// whose new session takes a draft lease on the closed manager, and rolls back once loading the closed
+		// session's secrets throws.
+		const gate = gatedHook<void>();
+		session.setSessionBeforeSwitchReconciler(gate.hook);
+		const switching = session.switchSession(emptyFile);
+		await gate.reached;
+		await session.dispose();
+		sessions.pop();
+		gate.answer();
+		const outcome = await switching.then(String, error => (error instanceof Error ? error.message : String(error)));
+
+		expect({
+			outcome,
+			ownedAfter: isSessionLeaseHeld(currentId),
+			activeDraft: findActiveSessionDraft(draftCwd => path.resolve(draftCwd) === managerCwd) ?? null,
+		}).toEqual({
+			outcome: "This session is closed",
+			ownedAfter: false,
+			activeDraft: null,
 		});
 	});
 });
