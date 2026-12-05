@@ -50,6 +50,8 @@ export interface RpcSkillCommandOptions {
 	prebuilt?: BuiltSkillPromptMessage;
 	/** Called once the session admits the prompt. */
 	onPromptAdmitted?: () => void;
+	/** Called with the messages the skill prompt pushed onto the steer or follow-up queue (see `PromptOptions.onPromptQueued`). */
+	onPromptQueued?: PromptOptions["onPromptQueued"];
 	/** Reject with `PromptDroppedError` on a drop other than an input withdrawal. */
 	throwOnDrop?: boolean;
 	/** Images sent after the skill prompt text. */
@@ -106,6 +108,7 @@ export async function runRpcSkillCommand(
 			streamingBehavior,
 			queueChipText: invocation.queueChipText,
 			onPromptAdmitted,
+			onPromptQueued: options.onPromptQueued,
 			origin,
 			inputAdmission,
 			throwOnDrop: options.throwOnDrop,

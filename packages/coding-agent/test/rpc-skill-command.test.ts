@@ -4,7 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { buildSkillPromptMessage, renderSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { dispatchRpcSkillPrompt, tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import type { RpcSkillCommandSession } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-skill-invocation";
+import {
+	type RpcSkillCommandSession,
+	resolveRpcSkillInvocation,
+	runRpcSkillCommand,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-skill-invocation";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -542,6 +546,36 @@ describe("dispatchRpcSkillPrompt", () => {
 			expect(result).toEqual({ agentInvoked: true });
 			expect(Array.isArray(message?.content)).toBe(true);
 			expect(message?.content).toEqual([{ type: "text", text: expect.stringContaining("Body.") }, image]);
+		} finally {
+			await removeWithRetries(dir);
+		}
+	});
+});
+
+describe("runRpcSkillCommand", () => {
+	test("passes onPromptQueued to promptCustomMessage", async () => {
+		// A regression leaves a queued skill prompt untracked: when the host takes it back, it never reports.
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
+		const skillPath = path.join(dir, "SKILL.md");
+		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nBody.\n");
+
+		let options: { onPromptQueued?: unknown } | undefined;
+		const session: RpcSkillCommandSession = {
+			...skillPromptBuilder,
+			skillsSettings: { enableSkillCommands: true },
+			skills: [
+				{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" },
+			],
+			async promptCustomMessage(_message, nextOptions) {
+				options = nextOptions;
+				return true;
+			},
+		};
+		try {
+			const invocation = resolveRpcSkillInvocation(session, "/skill:reviewer go");
+			const onPromptQueued = () => {};
+			await runRpcSkillCommand(session, invocation!, { streamingBehavior: "followUp", onPromptQueued });
+			expect(options?.onPromptQueued).toBe(onPromptQueued);
 		} finally {
 			await removeWithRetries(dir);
 		}

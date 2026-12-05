@@ -6,6 +6,7 @@ import type { MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
+	type RpcPromptTicket,
 	reportPromptResult,
 	watchAndReportPromptResult,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
@@ -20,6 +21,7 @@ import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from ".
 import type { CostCapRefusal } from "../src/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { createDropTestSession, startLater, WAIT_MS } from "./helpers/rpc-prompt-drop";
+import { fakeSettleSession } from "./helpers/settle-session";
 
 afterEach(() => {
 	vi.restoreAllMocks();
@@ -28,12 +30,7 @@ afterEach(() => {
 /** Prompt results for a fake session whose streaming state the test drives. */
 function createHarness(costCapRefusal?: () => CostCapRefusal | undefined) {
 	const frames: object[] = [];
-	const session = {
-		isStreaming: false,
-		hasAdmittedSubmission: false,
-		queuedMessageCount: 0,
-		hasPendingAsyncWork: () => false,
-	};
+	const session = fakeSettleSession();
 	const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, { costCapRefusal });
 	return { frames, session, results };
 }
@@ -50,7 +47,7 @@ async function flushFrames(): Promise<void> {
 	}
 }
 
-function assistant(fields: Record<string, unknown>): AgentMessage {
+function assistant(fields: Record<string, unknown> = {}): AgentMessage {
 	return {
 		role: "assistant",
 		content: [],
@@ -451,6 +448,10 @@ describe("reportPromptResult with a real AgentSession", () => {
 	}, 30_000);
 });
 
+function outcome(id: string, status = "completed", fields: object = {}) {
+	return { type: "prompt_result", id, agentInvoked: true, status, sessionSettled: true, ...fields };
+}
+
 describe("RpcPromptResults", () => {
 	test("waits to report a joined steer until a yield leaves no steers queued", async () => {
 		const { frames, session, results } = createHarness();
@@ -744,9 +745,7 @@ describe("RpcPromptResults", () => {
 
 	test("reports a prompt the cost gate refused before dispatch as cost_cap, then settles the session", async () => {
 		const { frames, session } = createHarness();
-		const watcher = new RpcSessionSettleWatcher({ ...session, settleAsyncWork: async () => {} }, frame =>
-			frames.push(frame),
-		);
+		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
 		// An earlier run's stretch is still open: its settle check saw this prompt admitted.
 		watcher.markActive();
 		const gate: { refusal?: CostCapRefusal } = {};
@@ -776,6 +775,72 @@ describe("RpcPromptResults", () => {
 			},
 			{ type: "prompt_result", id: "req_aborted", agentInvoked: true, status: "aborted", sessionSettled: true },
 			{ type: "session_settled" },
+		]);
+	});
+
+	test.each<[string, (results: RpcPromptResults, ticket: RpcPromptTicket) => void, object]>([
+		["pre-dispatch drop", (results, ticket) => results.settle(ticket), outcome("req_second", "aborted")],
+		[
+			"local completion",
+			(results, ticket) => results.completeLocal(ticket),
+			outcome("req_second", "completed", { agentInvoked: false }),
+		],
+		[
+			"failure",
+			(results, ticket) => results.fail(ticket, "validation failed"),
+			outcome("req_second", "error", {
+				agentInvoked: false,
+				error: { message: "validation failed", retryable: false },
+			}),
+		],
+	])(
+		"prompt_result reading sessionSettled: false opens the stretch so a subsequent %s settles",
+		async (_exit, exit, expected) => {
+			const { frames, session } = createHarness();
+			const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+			const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
+				sessionSettled: () => watcher.isSettled(),
+				settledWithoutRun: () => void watcher.check(),
+			});
+
+			const first = results.begin("req_first");
+			const second = results.begin("req_second");
+			session.hasAdmittedSubmission = true;
+			results.settle(first);
+			await flushFrames();
+			await flushFrames();
+			expect(frames).toEqual([outcome("req_first", "aborted", { sessionSettled: false })]);
+
+			session.hasAdmittedSubmission = false;
+			exit(results, second);
+			await flushFrames();
+			await flushFrames();
+			expect(frames).toEqual([
+				outcome("req_first", "aborted", { sessionSettled: false }),
+				expected,
+				{ type: "session_settled" },
+			]);
+		},
+	);
+
+	// Guard: with no agent_start and no not-settled answer, no-run exits emit no session_settled.
+	test("guard: pre-dispatch drop, local completion, and failure write no session_settled when never unsettled", async () => {
+		const { frames, session } = createHarness();
+		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
+			sessionSettled: () => watcher.isSettled(),
+			settledWithoutRun: () => void watcher.check(),
+		});
+
+		results.settle(results.begin("req_drop"));
+		results.completeLocal(results.begin("req_local"));
+		results.fail(results.begin("req_fail"), "boom");
+		await flushFrames();
+		await flushFrames();
+		expect(frames).toEqual([
+			outcome("req_drop", "aborted"),
+			outcome("req_local", "completed", { agentInvoked: false }),
+			outcome("req_fail", "error", { agentInvoked: false, error: { message: "boom", retryable: false } }),
 		]);
 	});
 });
@@ -1140,5 +1205,197 @@ describe("initializeExtensions invokingTask rejection safety", () => {
 		}
 
 		expect(unhandled).toEqual([]);
+	});
+});
+
+describe("RpcPromptResults with input left queued", () => {
+	const userMessage = (text: string): AgentMessage => ({ role: "user", content: text, timestamp: 0 });
+
+	/** Prompt results over a fake steer/follow-up queue, with a real settle watcher behind `settledWithoutRun`. */
+	function createQueueHarness() {
+		const frames: object[] = [];
+		const queue = new Set<AgentMessage>();
+		const session = fakeSettleSession();
+		Object.defineProperty(session, "queuedMessageCount", { get: () => queue.size });
+		const watcher = new RpcSessionSettleWatcher(session, frame => frames.push(frame));
+		const results = new RpcPromptResults(session, frame => frames.push(frame), undefined, {
+			isQueued: (message: AgentMessage) => queue.has(message),
+			settledWithoutRun: () => void watcher.check(),
+		});
+		return {
+			frames,
+			session,
+			queue,
+			watcher,
+			results,
+			/** Feeds an event to the prompt results, then to the watcher, as RPC mode does. */
+			observe: (event: AgentSessionEvent) => {
+				results.observe(event);
+				watcher.observe(event);
+			},
+			/** Opens ticket `id` for a prompt that pushed its message onto the queue, as `onPromptQueued` reports. */
+			queuePrompt: (id: string) => {
+				const ticket = results.begin(id);
+				const message = userMessage(`${id}'s message`);
+				queue.add(message);
+				results.queued(ticket, [message]);
+				return { ticket, message };
+			},
+		};
+	}
+
+	test.each([
+		["reports an own run's abort at that run's yield while a follow-up stays queued", false],
+		["never gives an own-run prompt the outcome of the later run that drains the queue", true],
+	] as const)("%s", async (_name, laterRun) => {
+		const { frames, queue, results } = createQueueHarness();
+		const ticket = results.begin("P");
+		results.observe(agentStart);
+		// The abort holds a follow-up queued during P's run, and P's prompt resolves before that run's agent_end.
+		const followUp = userMessage("keep me queued");
+		queue.add(followUp);
+		results.settle(ticket);
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		if (laterRun) {
+			queue.delete(followUp);
+			results.observe(agentStart);
+			results.observe(agentEnd([assistant()]));
+			await flushFrames();
+		}
+		expect(frames).toEqual([outcome("P", "aborted", { sessionSettled: false })]);
+	});
+
+	test("writes an own run's prompt_result before the session_settled that closes its stretch", async () => {
+		const { frames, queue, results, watcher, observe } = createQueueHarness();
+		const ticket = results.begin("P");
+		observe(agentStart);
+		const followUp = userMessage("keep me queued");
+		queue.add(followUp);
+		results.settle(ticket);
+		observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		await flushFrames();
+		// The host removes the held follow-up, which leaves nothing to run.
+		queue.delete(followUp);
+		void watcher.check();
+		await flushFrames();
+		await flushFrames();
+		expect(frames).toEqual([outcome("P", "aborted", { sessionSettled: false }), { type: "session_settled" }]);
+	});
+
+	// A regression reports the prompt for a run that never read its message, or holds it behind other input.
+	test.each([
+		["waits at a yield while its own message stays queued", false],
+		["reports the first yield after its message left the queue, while other input stays queued", true],
+	] as const)("a prompt queued into a live run %s", async (_name, taken) => {
+		const { frames, session, queue, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		results.settle(ticket);
+		if (taken) queue.delete(message);
+		queue.add(userMessage("queued later"));
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		expect(frames).toEqual(taken ? [outcome("Q", "aborted", { sessionSettled: false })] : []);
+	});
+
+	test("withdraw reports a queued prompt the host takes back as aborted, before session_settled", async () => {
+		const { frames, session, queue, results, observe, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		observe(agentStart);
+		const { ticket, message } = queuePrompt("Q");
+		results.settle(ticket);
+		// An abort ends the run and holds the message.
+		session.isStreaming = false;
+		observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		expect(results.withdraw(() => queue.delete(message))).toBe(true);
+		await flushFrames();
+		await flushFrames();
+		expect(frames).toEqual([outcome("Q", "aborted"), { type: "session_settled" }]);
+	});
+
+	test("withdraw leaves a prompt whose message the run already took to report that run", async () => {
+		const { frames, session, queue, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		results.settle(ticket);
+		const other = userMessage("queued later");
+		queue.add(other);
+		// The run takes Q's message, then the host removes the other one.
+		queue.delete(message);
+		results.withdraw(() => queue.delete(other));
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant()]));
+		await flushFrames();
+		expect(frames).toEqual([outcome("Q")]);
+	});
+
+	test("withdraw before the prompt settles reports it once", async () => {
+		const { frames, session, queue, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		// The host takes the message back before the prompt's own promise settles.
+		results.withdraw(() => queue.delete(message));
+		results.settle(ticket);
+		await flushFrames();
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant()]));
+		await flushFrames();
+		expect(frames).toEqual([outcome("Q", "aborted", { sessionSettled: false })]);
+	});
+
+	test("a queued prompt settled on an idle session waits while its message stays queued", async () => {
+		// A regression reports it aborted at once, and its message then runs with no prompt_result.
+		const { frames, session, queue, results, queuePrompt } = createQueueHarness();
+		session.isStreaming = true;
+		const { ticket, message } = queuePrompt("Q");
+		// An abort ends the live run and holds the message before the prompt's promise settles.
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		results.settle(ticket);
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		// The held message runs later; that run is the prompt's outcome.
+		queue.delete(message);
+		results.observe(agentStart);
+		results.observe(agentEnd([assistant()]));
+		await flushFrames();
+		expect(frames).toEqual([outcome("Q")]);
+	});
+
+	test("a joined prompt waits for the queue to drain across a later run that leaves input queued", async () => {
+		// A regression gives it the outcome of a later run that never read the input it joined.
+		const { frames, session, queue, results } = createQueueHarness();
+		session.isStreaming = true;
+		results.observe(agentStart);
+		const ticket = results.begin("J");
+		// J's extension command queues a follow-up into live run A; J records no message of its own.
+		const followUp = userMessage("extension follow-up");
+		queue.add(followUp);
+		results.settle(ticket);
+		// An abort ends run A and holds the follow-up; run B starts and aborts while it stays queued.
+		session.isStreaming = false;
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		results.observe(agentStart);
+		results.observe(agentEnd([assistant({ stopReason: "aborted" })]));
+		await flushFrames();
+		expect(frames).toEqual([]);
+
+		// Run C reads the follow-up; its yield is J's outcome.
+		queue.delete(followUp);
+		results.observe(agentStart);
+		results.observe(agentEnd([assistant()]));
+		await flushFrames();
+		expect(frames).toEqual([outcome("J")]);
 	});
 });

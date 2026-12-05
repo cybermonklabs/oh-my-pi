@@ -7,6 +7,11 @@
  * drops before dispatch report their own outcome without waiting for a run.
  * Prompts that started or joined a run report at its yield (`agent_end` with
  * `yielded`). Hosts correlate on the command `id`.
+ *
+ * A prompt whose own run started reports that run's yield, even while a steer or
+ * follow-up stays queued. A prompt whose message went onto the steer/follow-up
+ * queue reports at the first yield after its own message left the queue, and
+ * `aborted` once a host queue edit takes that message back.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -34,8 +39,16 @@ interface OpenPrompt {
 	startsAtBegin: number;
 	/** Outcome of the first run started after acceptance, once the agent yielded it. */
 	ownOutcome?: RunOutcome;
-	/** Settled while another run was live: reported at the next yield that leaves nothing queued. */
+	/** The prompt's own message on the steer or follow-up queue: the last message `onPromptQueued` reported. */
+	queuedMessage?: AgentMessage;
+	/** Settled before the yield that carries its work (see {@link RpcPromptResults.observe}). */
 	waiting: boolean;
+	/**
+	 * A run had started since acceptance when it settled waiting: that run carries its work, so its next
+	 * yield reports it. Otherwise it joined a live run and, with no message of its own on a queue,
+	 * reports at the first yield that leaves no steer/follow-up queued, however many runs start first.
+	 */
+	ownRunStarted: boolean;
 	/** The cost gate's latest refusal at acceptance; a newer one refused this prompt before dispatch. */
 	refusalAtBegin: CostCapRefusal | undefined;
 }
@@ -50,9 +63,12 @@ interface OpenPrompt {
  * on the frame reports.
  *
  * A prompt dispatched as a fresh turn owns the first run that starts after it
- * was accepted, so a late `agent_end` from an earlier run never settles it. A
+ * was accepted, so a late `agent_end` from an earlier run never settles it, and
+ * it reports that run's yield even while a steer or follow-up stays queued. A
  * prompt queued into a live run (steer/follow-up) resolves while that run
- * streams and reports at the first yield after its message left the queue.
+ * streams and reports at the first yield after its own message left the queue;
+ * other queued input does not delay it, and a host queue edit that takes its
+ * message back reports it `aborted` (see {@link withdraw}).
  */
 export class RpcPromptResults {
 	#agentStarts = 0;
@@ -61,6 +77,8 @@ export class RpcPromptResults {
 	readonly #output: (frame: RpcPromptResultFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
+	readonly #isQueued: ((message: AgentMessage) => boolean) | undefined;
+	readonly #sessionSettled: (() => boolean) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
 	#refusalAtRunStart: CostCapRefusal | undefined;
 
@@ -68,19 +86,31 @@ export class RpcPromptResults {
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
 	 * @param scheduledTurn reports a host-scheduled turn not yet admitted (not settled).
 	 * @param hooks.costCapRefusal the session's latest cost-gate refusal; a new one before a prompt's run ends makes its outcome `cost_cap`.
-	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused or aborted before
-	 *   dispatch): no `agent_end` follows, so the host re-checks session settlement here.
+	 * @param hooks.isQueued whether `message` is still on the steer or follow-up queue; without it, a queued
+	 *   prompt's own message is not tracked (see {@link queued}).
+	 * @param hooks.sessionSettled reports whether the session is settled when a `prompt_result` is written,
+	 *   allowing the settle watcher to mark activity when `false` is reported.
+	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused, aborted before
+	 *   dispatch, completed locally, failed, or its queued message taken back): no `agent_end` follows, so
+	 *   the host re-checks session settlement here.
 	 */
 	constructor(
 		session: SessionSettleState,
 		output: (frame: RpcPromptResultFrame) => void,
 		scheduledTurn?: RpcScheduledTurnProbe,
-		hooks?: { costCapRefusal?: () => CostCapRefusal | undefined; settledWithoutRun?: () => void },
+		hooks?: {
+			costCapRefusal?: () => CostCapRefusal | undefined;
+			isQueued?: (message: AgentMessage) => boolean;
+			sessionSettled?: () => boolean;
+			settledWithoutRun?: () => void;
+		},
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
 		this.#costCapRefusal = hooks?.costCapRefusal;
+		this.#isQueued = hooks?.isQueued;
+		this.#sessionSettled = hooks?.sessionSettled;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
 	}
 
@@ -91,6 +121,7 @@ export class RpcPromptResults {
 			startsAtBegin: this.#agentStarts,
 			refusalAtBegin: this.#costCapRefusal?.(),
 			waiting: false,
+			ownRunStarted: false,
 		});
 		return ticket;
 	}
@@ -98,6 +129,16 @@ export class RpcPromptResults {
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
 	discard(ticket: RpcPromptTicket): void {
 		this.#open.delete(ticket);
+	}
+
+	/**
+	 * The prompt pushed `messages` onto the steer or follow-up queue (`PromptOptions.onPromptQueued`);
+	 * its own message is the last. It then reports at the first yield after that message left the
+	 * queue, or `aborted` when {@link withdraw} sees a queue edit take it back.
+	 */
+	queued(ticket: RpcPromptTicket, messages: readonly AgentMessage[]): void {
+		const open = this.#open.get(ticket);
+		if (open && this.#isQueued) open.queuedMessage = messages.at(-1);
 	}
 
 	/**
@@ -109,9 +150,15 @@ export class RpcPromptResults {
 		if (!open) return;
 		if (open.ownOutcome) {
 			this.#report(ticket, true, open.ownOutcome);
-		} else if (this.#session.isStreaming || this.#agentStarts > open.startsAtBegin) {
-			// Queued into a live run, or its own run paused for agent-owned follow-up work (e.g. a retry).
+		} else if (
+			this.#session.isStreaming ||
+			this.#agentStarts > open.startsAtBegin ||
+			(open.queuedMessage !== undefined && this.#isQueued?.(open.queuedMessage) === true)
+		) {
+			// Queued into a live run, its own run paused for agent-owned follow-up work (e.g. a retry),
+			// or its own message still queued on an idle session (held by an abort).
 			open.waiting = true;
+			open.ownRunStarted = this.#agentStarts > open.startsAtBegin;
 		} else {
 			// Idle with no run since acceptance: the cost gate refused the work, or an
 			// abort won the race before it reached the agent. A prompt that reports its
@@ -135,6 +182,7 @@ export class RpcPromptResults {
 	/** The prompt was handled locally without an agent turn. */
 	completeLocal(ticket: RpcPromptTicket): void {
 		this.#report(ticket, false, { status: "completed" });
+		this.#settledWithoutRun?.();
 	}
 
 	/** The prompt failed before reaching the agent; `code` classifies the failure when one applies. */
@@ -142,6 +190,7 @@ export class RpcPromptResults {
 		const error: RpcPromptError = { message, retryable: false };
 		if (code) error.code = code;
 		this.#report(ticket, false, { status: "error", error });
+		this.#settledWithoutRun?.();
 	}
 
 	/**
@@ -157,6 +206,27 @@ export class RpcPromptResults {
 			// change) keeps its ticket for the run it starts in the new session.
 			else if (this.#agentStarts > open.startsAtBegin) open.ownOutcome ??= { status: "aborted" };
 		}
+	}
+
+	/**
+	 * Run a host queue edit (`remove_queued_message`, `abort_and_restore_queue`). Every prompt whose
+	 * own queued message the edit took back reports `aborted`: the agent never read that message,
+	 * so no run reports it.
+	 */
+	withdraw<T>(edit: () => T): T {
+		const queued: [RpcPromptTicket, AgentMessage][] = [];
+		for (const [ticket, open] of this.#open) {
+			if (open.queuedMessage && this.#isQueued?.(open.queuedMessage)) queued.push([ticket, open.queuedMessage]);
+		}
+		const result = edit();
+		let withdrawn = false;
+		for (const [ticket, message] of queued) {
+			if (this.#isQueued?.(message)) continue;
+			this.#report(ticket, true, { status: "aborted" });
+			withdrawn = true;
+		}
+		if (withdrawn) this.#settledWithoutRun?.();
+		return result;
 	}
 
 	/** Track run boundaries; call after the event has been written so `prompt_result` follows its `agent_end`. */
@@ -184,15 +254,28 @@ export class RpcPromptResults {
 					},
 				}
 			: (this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages));
-		// A still-queued steer/follow-up has not been read by the agent yet.
+		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
 		const queueDrained = this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
-			if (open.waiting) {
-				if (queueDrained) this.#report(ticket, true, outcome);
-			} else if (!open.ownOutcome && this.#agentStarts > open.startsAtBegin) {
-				open.ownOutcome = outcome;
+			if (this.#ownsYield(open)) {
+				if (open.waiting) this.#report(ticket, true, outcome);
+				else open.ownOutcome ??= outcome;
+			} else if (open.waiting && !open.queuedMessage && queueDrained) {
+				this.#report(ticket, true, outcome);
 			}
 		}
+	}
+
+	/**
+	 * Whether this yield carries the prompt's work: with a queued message of its own, once the agent
+	 * took that message off the queue; once settled waiting, only if its own run had started by then
+	 * ({@link OpenPrompt.ownRunStarted}), so a joined prompt keeps waiting for a drained queue across
+	 * later runs; before it settles, once a run started after acceptance (recorded as `ownOutcome`).
+	 */
+	#ownsYield(open: OpenPrompt): boolean {
+		if (open.queuedMessage) return this.#isQueued?.(open.queuedMessage) !== true;
+		if (open.waiting) return open.ownRunStarted;
+		return this.#agentStarts > open.startsAtBegin;
 	}
 
 	/** The `cost_cap` outcome when the cost gate refused a request after `since`. */
@@ -214,7 +297,7 @@ export class RpcPromptResults {
 				id: ticket.id,
 				agentInvoked,
 				status: outcome.status,
-				sessionSettled: isSessionSettled(this.#session, this.#scheduledTurn),
+				sessionSettled: this.#sessionSettled?.() ?? isSessionSettled(this.#session, this.#scheduledTurn),
 			};
 			if (outcome.error) frame.error = outcome.error;
 			this.#output(frame);
