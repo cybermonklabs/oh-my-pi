@@ -12132,27 +12132,6 @@ mod tests {
 	}
 
 	#[test]
-	fn a_line_that_is_not_utf8_keeps_the_locale_reading() {
-		// `s/x*/-/g` leaves `é` as `-\303-\251-`, which is not UTF-8. In a UTF-8
-		// locale GNU sed 4.9's `.` then takes only the `-`s, and `\xC3` and `\xA9`
-		// take their bytes, alone or in an alternation. In C `.` takes every byte,
-		// and `\xC3` its byte. GNU's `.*` takes `\355\240\200`, a surrogate, which
-		// `.` alone does not. Each expectation is GNU's output.
-		for (locale, stdin, script, expected) in [
-			("C.UTF-8", "é\n".as_bytes(), r"s/x*/-/g;s/./X/g;s/\xC3//g;s/\xA9//g", &b"XXX\n"[..]),
-			("C.UTF-8", "é\n".as_bytes(), r"s/x*/-/g;s/./X/g;s/\xC3\|\xA9//g", b"XXX\n"),
-			("C", "é\n".as_bytes(), r"s/x*/-/2;s/\xC3\|x//g;s/./X/g", b"XX\n"),
-			("C.UTF-8", b"\xed\xa0\x80\n", "s/.*/<&>/", b"<\xed\xa0\x80>\n"),
-		] {
-			let (mut host, capture) = Host::for_test("sed", stdin, "/");
-			host.set_test_var("LC_ALL", locale);
-			let status = Sed { matches: test_matches(&[script]) }.run(&mut host);
-			assert_eq!(status, 0, "{locale} {script}: {}", capture.err());
-			assert_eq!(capture.stdout(), expected, "{locale} {script}");
-		}
-	}
-
-	#[test]
 	fn the_c_locale_reads_by_characters_where_an_escape_class_keeps_main_reading() {
 		// Beside an operator `\d`, `\D`, `\p`, `\P`, `\h` and `\H` keep `main`'s
 		// reading, a class of characters (GNU reads each as its letter), so in the
@@ -12180,10 +12159,11 @@ mod tests {
 	#[test]
 	fn a_line_is_read_by_the_units_gnu_sed_reads_for_it() {
 		// Each row is GNU sed 4.9's measured status and output, in the locale
-		// it names: byte escapes on lines that are and are not UTF-8, bracket
-		// expressions of bytes, the classes and `\w`, `\W`, `\s`, `\S` by the
-		// locale's tables, `I`, the word anchors, and an operator after a word
-		// anchor.
+		// it names: byte escapes on lines that are and are not UTF-8, apart from
+		// any character written as itself, bracket expressions of bytes, the
+		// classes and `\w`, `\W`, `\s`, `\S` by the locale's tables, `I`, the
+		// word anchors, an operator after a word anchor, and a substitution that
+		// changes nothing before one that reads the line.
 		for (locale, stdin, args, status, expected) in [
 			("C.UTF-8", &b"\xc3\xa9\n"[..], &[r"s/\xC3/X/"][..], 0, &b"X\xa9\n"[..]),
 			("C.UTF-8", &b"\xe2\x82\xac\n"[..], &[r"s/\xE2/E/"][..], 0, &b"E\x82\xac\n"[..]),
@@ -12248,6 +12228,16 @@ mod tests {
 			("C", &b"\xc3\xa9\xa9\n"[..], &[r"s/a\|a\{0\}/-/2"][..], 0, &b"\xc3-\xa9\xa9\n"[..]),
 			("C.UTF-8", &b"\xc3\xa9\xa9\n"[..], &[r"s/a\|a\{0\}/-/2"][..], 0, &b"\xc3-\xa9\xa9\n"[..]),
 			("C.UTF-8", &b"\xc2\xa0x\n"[..], &[r"s/^.\{2\}$/two/;s/\(.\)\1*/R/g"][..], 0, &b"RRR\n"[..]),
+			("C.UTF-8", &b"\xf4\x8f\xbe\x80\n"[..], &["s/\u{10ff80}/X/"][..], 0, &b"X\n"[..]),
+			("C", &b"\xf4\x8f\xbe\x80\n"[..], &["s/\u{10ff80}/X/"][..], 0, &b"X\n"[..]),
+			("C.UTF-8", &b"\xf4\x8f\xbe\x80\n"[..], &[r"s/\x80/X/"][..], 0, &b"\xf4\x8f\xbeX\n"[..]),
+			("C", &b"\xf4\x8f\xbe\x80\n"[..], &[r"s/\x80/X/"][..], 0, &b"\xf4\x8f\xbeX\n"[..]),
+			("C.UTF-8", &b"\xf4\x8f\xbe\x80\x80\n"[..], &["s/\u{10ff80}\\x80/X/"][..], 0, &b"X\n"[..]),
+			("C", &b"\x80\xf4\x8f\xbe\x80\n"[..], &["s/\\x80\u{10ff80}/X/"][..], 0, &b"X\n"[..]),
+			("C.UTF-8", &b"\xf4\x8f\xbe\x80\n"[..], &["s/[\u{10ff80}]/X/"][..], 0, &b"X\n"[..]),
+			("C", &b"\xf4\x8f\xbe\x80\n"[..], &["s/[\u{10ff80}]/X/"][..], 0, &b"X\x8f\xbe\x80\n"[..]),
+			("C", &b"1\xd9\xa12\n"[..], &[r"s/x*\D*/-/999;s/x*\D*/-/2"][..], 0, &b"1-\xd9\xa12\n"[..]),
+			("C", &b"1\xd9\xa12\n"[..], &[r"s/x*\D*//g;s/x*\D*/-/2"][..], 0, &b"1-\xd9\xa12\n"[..]),
 		] {
 			let (mut host, capture) = Host::for_test("sed", stdin, "/");
 			host.set_test_var("LC_ALL", locale);
