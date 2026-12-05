@@ -6,6 +6,7 @@
 
 - Fixed macOS background drags reporting success when their slider or scroll bar did not move; a Chrome or Electron slider the drag left short is finished with a press at the release, and one that still cannot be confirmed throws `InputFailed` ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed stale native addon caches never being reclaimed on Linux hosts running a systemd user session, such as most desktops and WSL
+- Fixed macOS `Process` handles accepting a different process that reused a pid with the same wall-clock start time after a clock step back, by also pinning and revalidating the kernel's per-boot unique process id ([#<PR>](https://github.com/can1357/oh-my-pi/pull/<PR>) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.4] - 2026-12-04
 
