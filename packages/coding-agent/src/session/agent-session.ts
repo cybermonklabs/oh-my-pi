@@ -2376,7 +2376,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#openUserWaits.set(waitId, {
 			prompt: prompt ?? UNNAMED_USER_WAIT_PROMPT,
 			...(options?.kind ? { kind: options.kind } : {}),
-			...(claim ?? {}),
+			...claim,
 		});
 		// The claim expires with the run that made it, not with whatever publishes next: a surface
 		// replaying the last frame must never read a call this dialog no longer speaks for.
@@ -12350,7 +12350,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *   its `stop` has the code `model_cooldown` (retryable), the route whose cooldown ends soonest and that
 	 *   deadline. The input stays in the session for the next turn.
 	 */
-	async resume(options?: { origin?: InputOrigin }): Promise<void> {
+	async resume(_options?: { origin?: InputOrigin }): Promise<void> {
 		if (!this.isStreaming) return this.#resumeIdle();
 		// waitForIdle() reads a pending unwind as busy. Hold one from the interrupt
 		// until the continuation is live, so a host driving this session to a result
@@ -19133,8 +19133,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!serving) {
 			throw new Error("No active model on session");
 		}
-		// The requested model the turn's route was chosen for: one requested after the choice supersedes the choice.
-		let requested: Model | undefined;
+		// The requested model the turn's route was chosen for, once chosen: one requested after the choice supersedes
+		// the choice.
+		const chosen: { requested?: Model } = {};
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
 			// A hold ends on disposal as well as on the caller's signal, and the
@@ -19145,7 +19146,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// replacement with that same identity can still change routing and wire
 			// behavior (baseUrl, requestModelId, compatibility settings, etc.).
 			if (this.model !== serving) throw new Error("Active model changed during ephemeral turn; retry.");
-			if (requested !== undefined && (this.#requestedModel ?? this.model) !== requested) {
+			if (chosen.requested !== undefined && (this.#requestedModel ?? this.model) !== chosen.requested) {
 				throw new Error("Requested model changed during ephemeral turn; retry.");
 			}
 			if (this.#sessionGeneration !== sessionGeneration) {
@@ -19157,7 +19158,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The side turn starts from the requested model, as the next run does, and is built for the route chosen
 		// for it before anything is built. The choice can wait for a cooldown: what changed under that wait counts too.
 		const choice = await this.#chooseConversationSideRoute(holdSignal);
-		requested = choice.requested;
+		chosen.requested = choice.requested;
 		const model = choice.route;
 		assertEphemeralTurnReady();
 		// A caller that judged the serving route's prompt cache sends nothing to another route, which holds none of it.

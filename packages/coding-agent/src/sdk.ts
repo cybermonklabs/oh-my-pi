@@ -86,7 +86,6 @@ import {
 	type ResolveCliModelResult,
 	type RestoredSessionModel,
 	resolveConfiguredModelPatterns,
-	resolveModelOverride,
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
