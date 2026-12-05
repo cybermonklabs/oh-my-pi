@@ -14,6 +14,7 @@ import { STALE_STAGING_MS, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
 	isCanonicalSessionIdPrefix,
+	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
 	SESSION_HEADER_PREFIX_BYTES,
 	SessionReadConflictError,
@@ -86,17 +87,22 @@ const REDIS_REFUSAL =
 // file orders its writes so that a failure at any of them leaves at most an
 // extra id row, which an id read passes over (it reads each file's header, and
 // ID_PATHS_SCRIPT leaves out a path whose key is gone), and never a stored file
-// without its row: `id_add` gives the path its new row before the file's
-// write, and `id_drop` takes its old row away after it. Each script also
-// checks, before its first write, that it can run each write to its end: it
-// reads every key it writes, so one that holds another type fails that read,
-// and, on Redis 7 and later, asks `redis.acl_check_cmd` whether this user may
-// run each write command on its keys (`may`, `may_hashes`), so a command the
-// user may not run fails the script there with NOPERM. Redis 6 has no such
-// call: there the write the user may not run fails the script, and the order
-// above holds. `id_read` does both checks for the id keys `id_add` and
-// `id_drop` may write for `path` (those that give it `id` only when `id` is
-// not ""), and returns the path's id, or false.
+// without its row: `id_offer` adds the path to its new id's set before the
+// file's write (one more candidate until the write lands), and `id_settle`,
+// after the file's write and its metadata, sets the path's id in the hash and
+// takes the path out of its old id's set. The hash so holds the id the path's
+// last write that ran to its end gave it, and a move or a delete takes the old
+// id from it. A move gives the destination the id the moved bytes' header
+// names, read in its script (see MOVE_SCRIPT). Each script also checks, before
+// its first write, that it can run each write to its end: it reads every key
+// it writes, so one that holds another type fails that read, and, on Redis 7
+// and later, asks `redis.acl_check_cmd` whether this user may run each write
+// command on its keys (`may`, `may_hashes`), so a command the user may not run
+// fails the script there with NOPERM. Redis 6 has no such call: there the
+// write the user may not run fails the script, and the order above holds.
+// `id_read` does both checks for the id keys `id_offer` and `id_settle` may
+// write for `path` (those that give it `id` only when `id` is not ""), and
+// returns the path's id, or false.
 const ID_ROWS = `local function may(command, ...)
 	if redis.acl_check_cmd and not redis.acl_check_cmd(command, ...) then
 		error({err = "NOPERM this user has no permissions to run the '" .. command .. "' command this script runs"})
@@ -125,24 +131,30 @@ local function id_read(ids, order, path, id)
 	end
 	return old
 end
-local function id_add(ids, order, path, old, id)
+local function id_offer(order, path, old, id)
 	if id == "" or old == id then
 		return
 	end
 	redis.call("SADD", order .. id, path)
 	redis.call("ZADD", order, 0, id)
-	redis.call("HSET", ids, path, id)
 end
-local function id_drop(ids, order, path, old, id)
-	if not old or old == id then
-		return
+local function id_unlist(order, path, id)
+	redis.call("SREM", order .. id, path)
+	if redis.call("SCARD", order .. id) == 0 then
+		redis.call("ZREM", order, id)
 	end
-	redis.call("SREM", order .. old, path)
-	if redis.call("SCARD", order .. old) == 0 then
-		redis.call("ZREM", order, old)
+end
+local function id_settle(ids, order, path, old, id)
+	if old == id or (not old and id == "") then
+		return
 	end
 	if id == "" then
 		redis.call("HDEL", ids, path)
+	else
+		redis.call("HSET", ids, path, id)
+	end
+	if old then
+		id_unlist(order, path, old)
 	end
 end`;
 
@@ -156,14 +168,18 @@ end`;
 // alone), or "" for none and for one that gets no row (`sessionIdRowKey`):
 // empty, longer than MAX_STORED_SESSION_ID_CHARS UTF-16 units, or holding a
 // U+0000 or a lone surrogate. `decode_line` decodes a line as `JSON.parse`
-// does, or gives nil where it would throw. `cjson` takes what `JSON.parse`
-// refuses (`NaN`, `Infinity`, hex numbers, `1.`, `01`, a raw control
-// character in a string), and refuses a lone surrogate escape, which
-// `JSON.parse` takes. Its `decode_invalid_numbers(false)` turns away only
-// some of those, and changes the setting of every script on the server for
-// as long as it runs, so the line is read first: a word outside a string must
-// be `true`, `false`, `null` or a JSON number (`json_word`), and a string
-// holds no byte below 0x20; each lone surrogate escape becomes a "\\u0000"
+// does, or gives nil where it would throw, and nil too for a line nested more
+// than MAX_SESSION_HEADER_NESTING levels, which gets no row on any store.
+// `cjson` takes what `JSON.parse` refuses (`NaN`, `Infinity`, hex numbers,
+// `1.`, `01`, a raw control character in a string, and anything after a raw
+// NUL, where it stops reading), and refuses a lone surrogate escape, which
+// `JSON.parse` takes. Its `decode_invalid_numbers(false)` turns away only some
+// of those, and changes the setting of every script on the server for as long
+// as it runs, so the line is read first: outside a string every byte must be
+// JSON's whitespace (space, tab, CR, LF), a bracket, a brace, a colon, a comma,
+// or part of a word that is `true`, `false`, `null` or a JSON number
+// (`json_word`); a string holds no byte below 0x20; the brackets and braces
+// open count the nesting. Each lone surrogate escape becomes a "\\u0000"
 // escape, so the title slot's text never keeps the header from its row, and
 // an id that held one holds a U+0000, which gets no row.
 const HEADER = `local function surrogate(line, at)
@@ -198,6 +214,7 @@ local function decode_line(line)
 	local out = {}
 	local from = 1
 	local at = 1
+	local depth = 0
 	local size = #line
 	while at <= size do
 		local byte = string.byte(line, at)
@@ -233,8 +250,19 @@ local function decode_line(line)
 					return nil
 				end
 				at = at + #word
-			else
+			elseif byte == 91 or byte == 123 then
+				depth = depth + 1
+				if depth > ${MAX_SESSION_HEADER_NESTING} then
+					return nil
+				end
 				at = at + 1
+			elseif byte == 93 or byte == 125 then
+				depth = depth - 1
+				at = at + 1
+			elseif byte == 44 or byte == 58 or byte == 32 or byte == 9 or byte == 10 or byte == 13 then
+				at = at + 1
+			else
+				return nil
 			end
 		end
 	end
@@ -304,8 +332,9 @@ end`;
 // content's header names ("" for none). A size other than the expected writes
 // nothing and returns {0, the size or -1}. Before the SET, its first write, the
 // script reads the hashes and checks its writes (see ID_ROWS), so one it could
-// not run fails it there, and it changes nothing; the new id row goes before
-// the SET and the old one after the metadata (see ID_ROWS).
+// not run fails it there, and it changes nothing; the path joins its new id's
+// set before the SET, and the hash and the old id's set change after the
+// metadata (see ID_ROWS).
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
 ${ID_ROWS}
 local expected = ARGV[6]
@@ -324,7 +353,7 @@ redis.call("HGET", KEYS[4], ARGV[2])
 may("SET", KEYS[1], "")
 may_hashes(ARGV[2], KEYS[2], KEYS[3], KEYS[4])
 local old = id_read(KEYS[5], KEYS[6], ARGV[2], ARGV[8])
-id_add(KEYS[5], KEYS[6], ARGV[2], old, ARGV[8])
+id_offer(KEYS[6], ARGV[2], old, ARGV[8])
 redis.call("SET", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 if ARGV[4] == "1" then
@@ -333,7 +362,7 @@ else
 	redis.call("HDEL", KEYS[3], ARGV[2])
 end
 redis.call("HSET", KEYS[4], ARGV[2], ARGV[7] .. " " .. ARGV[3])
-id_drop(KEYS[5], KEYS[6], ARGV[2], old, ARGV[8])
+id_settle(KEYS[5], KEYS[6], ARGV[2], old, ARGV[8])
 return {1, string.len(ARGV[1])}`;
 
 // One part of a streamed full write: appended to the write's staging key,
@@ -354,8 +383,9 @@ return size`;
 // staging key, the only write before they return. After those checks, before
 // the SET or RENAME, its first file write, the script reads the hashes and
 // checks its writes (see ID_ROWS), so one it could not run fails it there,
-// and it changes nothing (its caller then deletes the staging key); the new
-// id row goes before the SET or RENAME and the old one after the metadata.
+// and it changes nothing (its caller then deletes the staging key); the path
+// joins its new id's set before the SET or RENAME, and the hash and the old
+// id's set change after the metadata (see ID_ROWS).
 const WRITE_STAGED_SCRIPT = `-- OMP_WRITE_STAGED
 ${ID_ROWS}
 local expected = ARGV[5]
@@ -385,7 +415,7 @@ else
 end
 may_hashes(ARGV[1], KEYS[3], KEYS[4], KEYS[5])
 local old = id_read(KEYS[6], KEYS[7], ARGV[1], ARGV[8])
-id_add(KEYS[6], KEYS[7], ARGV[1], old, ARGV[8])
+id_offer(KEYS[7], ARGV[1], old, ARGV[8])
 if staged == 0 then
 	redis.call("SET", KEYS[2], "")
 else
@@ -399,7 +429,7 @@ else
 	redis.call("HDEL", KEYS[4], ARGV[1])
 end
 redis.call("HSET", KEYS[5], ARGV[1], ARGV[7] .. " " .. ARGV[2])
-id_drop(KEYS[6], KEYS[7], ARGV[1], old, ARGV[8])
+id_settle(KEYS[6], KEYS[7], ARGV[1], old, ARGV[8])
 return {1, staged}`;
 
 // The token a session's generation holds: the one the generation hash holds,
@@ -434,7 +464,8 @@ end`;
 // header's end one each), so only bytes with fewer are parsed. Before the
 // first write the script reads every hash it writes and checks its writes
 // (see ID_ROWS), so one it could not run fails it there, and it changes
-// nothing; the new id row goes before the APPEND and the old one after it.
+// nothing; the path joins its new id's set before the APPEND, and the hash
+// and the old id's set change after the metadata (see ID_ROWS).
 const APPEND_SCRIPT = `-- OMP_APPEND
 ${HELD_TOKEN}
 ${ID_ROWS}
@@ -461,7 +492,7 @@ may_hashes(ARGV[2], KEYS[2], KEYS[3], KEYS[4])
 local old = false
 if id then
 	old = id_read(KEYS[5], KEYS[6], ARGV[2], id)
-	id_add(KEYS[5], KEYS[6], ARGV[2], old, id)
+	id_offer(KEYS[6], ARGV[2], old, id)
 end
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	redis.call("HDEL", KEYS[4], ARGV[2])
@@ -470,7 +501,7 @@ local grown = redis.call("APPEND", KEYS[1], ARGV[1])
 redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 redis.call("HSET", KEYS[3], ARGV[2], token .. " " .. ARGV[3])
 if id then
-	id_drop(KEYS[5], KEYS[6], ARGV[2], old, id)
+	id_settle(KEYS[5], KEYS[6], ARGV[2], old, id)
 end
 return grown`;
 
@@ -724,15 +755,18 @@ return 1`;
 // source and destination paths, the destination's mtime, "1" when a taken
 // destination leaves everything as it was (returns 0), and the destination's
 // new generation token. A destination title the source has none for is
-// deleted, and so is a destination's id row; the source's id row becomes the
-// destination's. Before the RENAME, its first file write, the script reads
+// deleted, and so is a destination's id row. The destination's row is the id
+// the moved bytes' header names (see HEADER), read here, not the source's id
+// in the hash: on Redis 6 a write that failed after its bytes landed left the
+// hash's old id. Before the RENAME, its first file write, the script reads
 // the hashes and checks its writes (see ID_ROWS), so one it could not run
 // fails it there, and a missing source fails the RENAME: either way it
-// changes nothing. The destination's row of the source's id goes before the
-// RENAME; the source's row, and the destination's row of the file the move
-// replaces, after the metadata (see ID_ROWS).
+// changes nothing. The destination joins its id's set before the RENAME; the
+// hash, the source's sets (its id in the hash, and the header's) and the set
+// of the file the move replaces change after the metadata (see ID_ROWS).
 const MOVE_SCRIPT = `-- OMP_MOVE
 ${ID_ROWS}
+${HEADER}
 if ARGV[4] == "1" and redis.call("EXISTS", KEYS[2]) == 1 then
 	return 0
 end
@@ -742,18 +776,22 @@ redis.call("HGET", KEYS[5], ARGV[1])
 may("RENAME", KEYS[1], KEYS[2])
 may_hashes(ARGV[1], KEYS[3], KEYS[4], KEYS[5])
 local moved = ARGV[1] ~= ARGV[2]
-local moving = false
+local held = false
+local moving = ""
 local replaced = false
 if moved then
 	-- A missing source fails the RENAME, here before the id row writes, with the error the RENAME gives.
 	if redis.call("EXISTS", KEYS[1]) == 0 then
 		redis.call("RENAME", KEYS[1], KEYS[2])
 	end
-	moving = id_read(KEYS[6], KEYS[7], ARGV[1], "")
-	replaced = id_read(KEYS[6], KEYS[7], ARGV[2], moving or "")
-	if moving then
-		id_add(KEYS[6], KEYS[7], ARGV[2], replaced, moving)
+	local line = header_line(redis.call("GETRANGE", KEYS[1], 0, ${SESSION_HEADER_PREFIX_BYTES - 1}))
+	moving = line and header_id(line) or ""
+	held = id_read(KEYS[6], KEYS[7], ARGV[1], "")
+	replaced = id_read(KEYS[6], KEYS[7], ARGV[2], moving)
+	if moving ~= "" and moving ~= held then
+		may("SREM", KEYS[7] .. moving, ARGV[1])
 	end
+	id_offer(KEYS[7], ARGV[2], replaced, moving)
 end
 redis.call("RENAME", KEYS[1], KEYS[2])
 redis.call("HDEL", KEYS[3], ARGV[1])
@@ -767,11 +805,11 @@ end
 redis.call("HDEL", KEYS[5], ARGV[1])
 redis.call("HSET", KEYS[5], ARGV[2], ARGV[5] .. " " .. ARGV[3])
 if moved then
-	if moving then
-		redis.call("SREM", KEYS[7] .. moving, ARGV[1])
-		redis.call("HDEL", KEYS[6], ARGV[1])
+	id_settle(KEYS[6], KEYS[7], ARGV[1], held, "")
+	if moving ~= "" and moving ~= held then
+		id_unlist(KEYS[7], ARGV[1], moving)
 	end
-	id_drop(KEYS[6], KEYS[7], ARGV[2], replaced, moving or "")
+	id_settle(KEYS[6], KEYS[7], ARGV[2], replaced, moving)
 end
 return 1`;
 
@@ -825,7 +863,7 @@ for i, path in ipairs(paths) do
 	redis.call("HDEL", KEYS[1], path)
 	redis.call("HDEL", KEYS[2], path)
 	redis.call("HDEL", KEYS[3], path)
-	id_drop(KEYS[4], KEYS[5], path, olds[i], "")
+	id_settle(KEYS[4], KEYS[5], path, olds[i], "")
 end
 return #paths`;
 
@@ -874,7 +912,9 @@ for i = 2, #ARGV do
 		local line = header_line(redis.call("GETRANGE", key, 0, ${SESSION_HEADER_PREFIX_BYTES - 1}))
 		local id = line and header_id(line) or ""
 		if id ~= "" then
-			id_add(KEYS[1], KEYS[2], path, id_read(KEYS[1], KEYS[2], path, id), id)
+			local old = id_read(KEYS[1], KEYS[2], path, id)
+			id_offer(KEYS[2], path, old, id)
+			id_settle(KEYS[1], KEYS[2], path, old, id)
 			filled = filled + 1
 		end
 	end

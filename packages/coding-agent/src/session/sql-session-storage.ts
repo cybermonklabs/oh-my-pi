@@ -304,9 +304,12 @@ interface DialectQueries {
 	 * `substr(path, 1, n) = @dir`, as a key range from `@dir` in PAD SPACE
 	 * order would not. PostgreSQL takes the range only
 	 * under a code-point collation (see
-	 * {@link pathCollationKeepsDirectoryRange}). SQLite runs its statements
-	 * inside `BEGIN IMMEDIATE`, where no other writer runs; its parts delete
-	 * takes every part under `@dir`.
+	 * {@link pathCollationKeepsDirectoryRange}). PostgreSQL's first statement
+	 * returns the paths of the rows it deleted (`path`), those of rows another
+	 * client committed under `@dir` after the delete's lock among them, whose
+	 * id rows the delete then takes too (see `#deleteGoneIdRows`). SQLite runs
+	 * its statements inside `BEGIN IMMEDIATE`, where no other writer runs; its
+	 * parts delete takes every part under `@dir`.
 	 */
 	deleteUnder: Statement[];
 	/**
@@ -585,8 +588,12 @@ interface IdQueries {
 	 * PostgreSQL: put back the rows bound as `@p0`/`@s0` to
 	 * `@p<count - 1>`/`@s<count - 1>` (path, id), rows a delete took, each
 	 * whose path has a session row now, as this statement reads them (a writer
-	 * the delete's statement waited for has committed). A row there already
-	 * is left as it is.
+	 * the delete's statement waited for has committed). It locks each session
+	 * row it reads `FOR KEY SHARE` until the delete commits: a third store's
+	 * delete or move of that file waits for it and then takes the row put
+	 * back, and one that holds the session row already makes this statement
+	 * wait and then read the row gone, or a deadlock that one of the two runs
+	 * again. A row there already is left as it is.
 	 */
 	restoreLive: ((count: number) => Statement) | undefined;
 	/** MySQL: the row of `@path` (`path`, `session_id`), locked for the rest of the transaction. */
@@ -1533,22 +1540,26 @@ const PG_SID_INDEXES = statement(
 );
 /**
  * Whether the table `@table` has an index whose first key is `path` in the
- * `C` collation, on no expression and with no predicate, valid and a B-tree,
- * whatever its name: a range of `path COLLATE "C"` reads by it (the planner
- * takes an index only in the comparison's own collation, so not one in
- * `POSIX`, nor the primary key of a column in the database's default one,
- * whatever that compares like). On the id table the directory delete takes
- * the rows under a directory by that range ({@link IdQueries.deleteGoneUnder})
- * only where it finds one. The store makes it as `<table>_ids_cpath` with a
- * new id table; the database's owner may make it under another name,
- * `CONCURRENTLY`, which leaves an invalid index when it fails.
+ * `C` collation and its default operator class, on no expression and with
+ * no predicate, valid and a B-tree, whatever its name: a range of
+ * `path COLLATE "C"` reads by it (the planner takes an index only in the
+ * comparison's own collation, so not one in `POSIX`, nor the primary key of
+ * a column in the database's default one, whatever that compares like; and
+ * only with the operator class of `<` and `>=`, so not `text_pattern_ops`,
+ * whose `~<~` the range does not use). On the id table the directory delete
+ * takes the rows under a directory by that range
+ * ({@link IdQueries.deleteGoneUnder}) only where it finds one. The store
+ * makes it as `<table>_ids_cpath` with a new id table; the database's owner
+ * may make it under another name, `CONCURRENTLY`, which leaves an invalid
+ * index when it fails.
  */
 const PG_C_PATH_INDEXED = statement(
 	"postgres",
 	"SELECT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a " +
 		"ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid " +
-		"JOIN pg_catalog.pg_am m ON m.oid = c.relam WHERE i.indrelid = pg_catalog.to_regclass(@table) " +
-		"AND i.indexprs IS NULL AND i.indpred IS NULL AND i.indisvalid AND a.attname = 'path' AND m.amname = 'btree' " +
+		"JOIN pg_catalog.pg_am m ON m.oid = c.relam JOIN pg_catalog.pg_opclass o ON o.oid = i.indclass[0] " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indexprs IS NULL AND i.indpred IS NULL " +
+		"AND i.indisvalid AND a.attname = 'path' AND m.amname = 'btree' AND o.opcdefault " +
 		`AND i.indcollation[0] = 'pg_catalog."C"'::pg_catalog.regcollation) AS indexed`,
 );
 /**
@@ -1923,8 +1934,8 @@ function buildQueries(
 		({
 			postgres: [
 				sql(
-					`WITH gone AS (DELETE FROM ${table} WHERE ${startsWith("path", "@dir")} RETURNING path) ` +
-						`DELETE FROM ${parts} WHERE path IN (SELECT path FROM gone)`,
+					`WITH gone AS (DELETE FROM ${table} WHERE ${startsWith("path", "@dir")} RETURNING path), ` +
+						`parted AS (DELETE FROM ${parts} WHERE path IN (SELECT path FROM gone)) SELECT path FROM gone`,
 				),
 				sql(
 					`DELETE FROM ${parts} AS p WHERE ${underDirectory("p.path", range)} ` +
@@ -2410,8 +2421,8 @@ function buildQueries(
 							sql(
 								`INSERT INTO ${ids} (path, session_id) SELECT r.path, r.session_id FROM (VALUES ` +
 									Array.from({ length: count }, (_unused, index) => `(@p${index}, @s${index})`).join(", ") +
-									`) AS r (path, session_id) WHERE EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = r.path) ` +
-									"ON CONFLICT (path) DO NOTHING",
+									") AS r (path, session_id) WHERE EXISTS " +
+									`(SELECT 1 FROM ${table} AS f WHERE f.path = r.path FOR KEY SHARE) ON CONFLICT (path) DO NOTHING`,
 							)
 					: undefined,
 			lockRow: mysql ? sql(`SELECT path, session_id FROM ${ids} WHERE path = @path FOR UPDATE`) : undefined,
@@ -5888,7 +5899,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (newlines >= 2) return;
 		const rows = (await run(transaction, this.#q.readSlices, { path, prefix: at, suffix: 0 })) as SliceRow[];
-		const before = utf8Decoder.decode(
+		// The file's bytes from offset 0, as a full write passes them to the rule: a leading U+FEFF stays.
+		const before = utf8DecoderKeepingBom.decode(
 			joinSliceBytes(
 				rows.find(row => rowNumber(row.kind) === 0)?.head ?? null,
 				rows
@@ -6388,35 +6400,44 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// all their locks are then held before the first parts look (see #deleteParts).
 			const { present, locked } = await this.#lockSessionRowsForWrite(transaction, paths, there, under);
 			const ordered = [...new Set(paths)].sort();
-			// Only rows there are: a delete that finds no row still locks a gap on MySQL.
-			for (const path of ordered) {
-				this.#wrote(path);
-				if (!present || present.has(path)) await run(transaction, this.#q.deleteRow, { path });
-			}
+			// Only the paths whose session rows this attempt locked lose their row, parts and references: a file
+			// another store commits at a path whose row the lock did not find (absent from `there`, read before the
+			// first attempt, or missing at the lock) keeps them all, as no lock orders this delete after that store's
+			// write; a parts delete there would empty it. SQLite runs one writer at a time: every path.
+			const mine = this.#q.lockSessionRowsForWrite
+				? (present ?? new Set(locked.map(({ path }) => path)))
+				: undefined;
+			const owned = mine ? ordered.filter(path => mine.has(path)) : ordered;
+			for (const path of ordered) this.#wrote(path);
+			for (const path of owned) await run(transaction, this.#q.deleteRow, { path });
 			// The staging sets the directory delete does not take: those of a path not under `dir`, and on
 			// MySQL those of a path too long for `<path>#staging-` names, named by its hash instead
 			// (#stagingPrefix): the explicit paths', and those of every row under `dir`, locked above.
 			const staged = new Set(
 				paths.filter(path => !under || !path.startsWith(under.dir) || this.#hashesStaging(path)),
 			);
+			// PostgreSQL's directory delete returns the paths whose rows it deleted (DialectQueries.deleteUnder).
+			const removed: string[] = [];
 			if (under) {
 				if (this.#sqliteWrites) this.#sqliteWrites.every++;
 				for (const { path } of locked) {
 					if (path.startsWith(under.dir) && this.#hashesStaging(path)) staged.add(path);
 				}
 				const deletes = this.#directoryRange ? this.#q.deleteUnder : this.#q.deleteUnderScan;
-				for (const query of deletes) await run(transaction, query, under);
+				for (const query of deletes) {
+					for (const row of (await run(transaction, query, under)) as PathRow[]) removed.push(row.path);
+				}
 			}
-			for (const path of ordered) await this.#deleteParts(transaction, path);
+			for (const path of owned) await this.#deleteParts(transaction, path);
 			// In ascending order of the key ranges they lock, each from a path's staging prefix (#stagingPrefix),
 			// as every other delete of this transaction takes its locks.
 			for (const prefix of [...staged].map(path => this.#stagingPrefix(path)).sort()) {
 				await this.#deleteStagingFrom(transaction, prefix);
 			}
 			// The id rows of the deleted paths, after their session rows and parts (see #deleteGoneIdRows).
-			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
+			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present, removed);
 			// Then the blobs only the deleted sessions named: their rows are locked before their references go.
-			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, ordered, under));
+			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, owned, under));
 		});
 	}
 
@@ -6430,22 +6451,25 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * - PostgreSQL deletes the rows under the directory by the range of an
 	 *   index on `path COLLATE "C"` where the id table has one
 	 *   ({@link #idsPathIndexed}), with an id row a build that kept none left
-	 *   there; without one, the rows of `paths` and of the rows the delete
-	 *   locked under the directory (`locked`), each by its key.
+	 *   there; without one, the rows of `paths`, of the rows the delete locked
+	 *   under the directory (`locked`) and of the rows its directory delete
+	 *   deleted (`removed`, those of files another store committed there after
+	 *   the lock among them), each by its key.
 	 * - SQLite deletes the rows under the directory by the primary key's
 	 *   range, the rows of `paths` by key.
 	 * - MySQL and MariaDB read the rows that go without a lock, by key and by
 	 *   the primary key's range, and delete each by its key: a delete that
 	 *   finds no row would lock a gap.
 	 *
-	 * The session rows the delete locked (`locked`, `present`) are its own: a
-	 * writer of one of those paths waits for the delete to commit. Any other
-	 * row it takes is a path whose session row it found missing (an older
-	 * build's delete left the id row), where another store may be writing a
-	 * file again: its statement waits for that writer's id row, and the look at
-	 * the session table its guard made is older than that writer's commit. Such
-	 * a row is kept, or put back, when its session row is there after the wait
-	 * (see {@link #restoreIdRows}, {@link #deleteOlderIdRows}).
+	 * The session rows the delete locked or deleted (`locked`, `present`,
+	 * `removed`) are its own: a writer of one of those paths waits for the
+	 * delete to commit. Any other row it takes is a path whose session row it
+	 * found missing (an older build's delete left the id row), where another
+	 * store may be writing a file again: its statement waits for that writer's
+	 * id row, and the look at the session table its guard made is older than
+	 * that writer's commit. Such a row is kept, or put back, when its session
+	 * row is there after the wait (see {@link #restoreIdRows},
+	 * {@link #deleteOlderIdRows}).
 	 */
 	async #deleteGoneIdRows(
 		transaction: SqlSessionStorageTransaction,
@@ -6453,9 +6477,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		under: UnderDirectory | undefined,
 		locked: readonly PathRow[],
 		present: ReadonlySet<string> | undefined,
+		removed: readonly string[],
 	): Promise<void> {
 		const ids = this.#q.ids;
-		const ours = new Set([...locked.map(({ path }) => path), ...(present ?? [])]);
+		const ours = new Set([...locked.map(({ path }) => path), ...(present ?? []), ...removed]);
 		const keyed = new Set<string>();
 		if (ids.goneOf) {
 			for (const batch of batches(paths, BLOB_READ_BATCH)) {
@@ -6479,7 +6504,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The directory by its range, where a statement can take it by one.
 		const range = deleteGoneUnder && (this.#adapter !== "postgres" || this.#idsPathIndexed) ? under : undefined;
 		for (const path of paths) if (!range || !path.startsWith(range.dir)) keyed.add(path);
-		if (under && !range) for (const { path } of locked) keyed.add(path);
+		if (under && !range) for (const path of [...locked.map(row => row.path), ...removed]) keyed.add(path);
 		// PostgreSQL's deletes return the rows they took (the version a writer it waited for left); SQLite's none.
 		const taken: IdRow[] = [];
 		for (const path of [...keyed].sort()) taken.push(...((await run(transaction, deleteGone, { path })) as IdRow[]));
@@ -6495,9 +6520,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * rows it did not lock, those whose session row is there now: a statement
 	 * of its own reads every commit before it (READ COMMITTED), so it sees the
 	 * file of a writer that held the id row while the delete waited for it.
-	 * Each goes back as the delete took it, the writer's version
-	 * ({@link IdQueries.restoreLive}). Nothing to do in the usual delete, all
-	 * of whose rows are its own.
+	 * Each goes back as the delete took it, the writer's version, its session
+	 * row locked `FOR KEY SHARE` until the delete commits, so no third store
+	 * deletes or moves that file in between ({@link IdQueries.restoreLive}).
+	 * Nothing to do in the usual delete, all of whose rows are its own.
 	 */
 	async #restoreIdRows(transaction: SqlSessionStorageTransaction, rows: readonly IdRow[]): Promise<void> {
 		const restore = this.#q.ids.restoreLive;

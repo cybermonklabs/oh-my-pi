@@ -134,6 +134,30 @@ const HEADER_BODIES: Record<string, { body: string; id: string | undefined }> = 
 	"a header with 01": { body: `${rawHeader(ID_A, '"n":01')}${turn("t")}`, id: undefined },
 	"a header with +1": { body: `${rawHeader(ID_A, '"n":+1')}${turn("t")}`, id: undefined },
 	"a header with a raw tab in a string": { body: `${rawHeader(ID_A, '"note":"a\tb"')}${turn("t")}`, id: undefined },
+	// Bytes outside a string that JSON's grammar has no place for (a NUL among them, which PostgreSQL's text cannot
+	// hold, is in the Redis cases of rv3-sol.test.ts).
+	"a vertical tab before the header": { body: `\v${rawHeader(ID_A, '"n":1')}${turn("t")}`, id: undefined },
+	"a form feed after the header": { body: `${rawHeader(ID_A, '"n":1').slice(0, -1)}\f\n${turn("t")}`, id: undefined },
+	"a no-break space before the header": { body: `\u00a0${rawHeader(ID_A, '"n":1')}${turn("t")}`, id: undefined },
+	"a byte order mark before the header": { body: `\ufeff${rawHeader(ID_A, '"n":1')}${turn("t")}`, id: undefined },
+	"a DEL after the header": { body: `${rawHeader(ID_A, '"n":1').slice(0, -1)}\x7f\n${turn("t")}`, id: undefined },
+	"JSON's whitespace around the header": {
+		body: ` \t${rawHeader(ID_B, '"n":1').slice(0, -1)} \r\n${turn("t")}`,
+		id: ID_B,
+	},
+	// Nesting: a line nested more than 1,000 levels deep gets no row (cjson's cap), and is no title slot either.
+	"a header nested 1,000 levels deep": {
+		body: `${rawHeader(ID_B, `"deep":${"[".repeat(999)}${"]".repeat(999)}`)}${turn("t")}`,
+		id: ID_B,
+	},
+	"a header nested 1,001 levels deep": {
+		body: `${rawHeader(ID_A, `"deep":${"[".repeat(1000)}${"]".repeat(1000)}`)}${turn("t")}`,
+		id: undefined,
+	},
+	"a title slot nested 1,001 levels deep, then a header": {
+		body: `{"type":"title","v":1,"title":"x","updatedAt":"u","pad":"","deep":${"[".repeat(1000)}${"]".repeat(1000)}}\n${header(ID_C)}${turn("t")}`,
+		id: undefined,
+	},
 };
 
 /** The major version of the Redis server `client` talks to, from its `INFO server`. */
@@ -994,8 +1018,23 @@ describe("session id rows", () => {
 					return { left, statements: sent.filter(query => query.includes(ids)) };
 				};
 				// Each statement on the id table finds its rows by a key or a range of an index (an insert, of a row the
-				// delete put back, by its key); on PostgreSQL its plan, with sequential scans priced out, scans neither
-				// the id table nor the session table.
+				// delete put back, by its key); on PostgreSQL its plan, with sequential scans priced out, scans no
+				// table: no `Seq Scan`, and no index scan without an `Index Cond` (a walk of a whole index, which
+				// pricing sequential scans out may pick instead of a `Seq Scan`).
+				interface PlanNode {
+					"Node Type": string;
+					"Relation Name"?: string;
+					"Index Name"?: string;
+					"Index Cond"?: string;
+					Plans?: PlanNode[];
+				}
+				const scansOf = (node: PlanNode): string[] => [
+					...(node["Node Type"] === "Seq Scan" ? [`Seq Scan on ${node["Relation Name"]}`] : []),
+					...(/Index (Only )?Scan$/.test(node["Node Type"]) && node["Index Cond"] === undefined
+						? [`${node["Node Type"]} using ${node["Index Name"]} with no Index Cond`]
+						: []),
+					...(node.Plans ?? []).flatMap(scansOf),
+				];
 				const expectNoScan = async (statements: string[]): Promise<void> => {
 					expect(statements.length).toBeGreaterThan(0);
 					for (const query of statements) {
@@ -1006,17 +1045,17 @@ describe("session id rows", () => {
 					const planner = new SQL({ url: db.dsn, max: 1 });
 					try {
 						for (const query of statements) {
-							const plan = await planner.transaction(async transaction => {
+							const [row] = await planner.transaction(async transaction => {
 								await transaction.unsafe("SET LOCAL enable_seqscan = off");
-								return (await transaction.unsafe(`EXPLAIN (GENERIC_PLAN) ${query}`).simple()) as Array<{
-									"QUERY PLAN": string;
-								}>;
+								return (await transaction
+									.unsafe(`EXPLAIN (GENERIC_PLAN, FORMAT JSON) ${query}`)
+									.simple()) as Array<{ "QUERY PLAN": unknown }>;
 							});
-							const text = plan.map(row => row["QUERY PLAN"]).join("\n");
-							expect({ query, scans: /Seq Scan on/.test(text) ? text : undefined }).toEqual({
-								query,
-								scans: undefined,
-							});
+							const value = row?.["QUERY PLAN"];
+							const [plan] = (typeof value === "string" ? JSON.parse(value) : value) as Array<{
+								Plan: PlanNode;
+							}>;
+							expect({ query, scans: plan ? scansOf(plan.Plan) : ["no plan"] }).toEqual({ query, scans: [] });
 						}
 					} finally {
 						await planner.end();
@@ -1042,6 +1081,14 @@ describe("session id rows", () => {
 				expect(named.left).toEqual([...neighbours].sort());
 				expect(named.statements.some(query => query.includes('path COLLATE "C" >= '))).toBe(true);
 				await expectNoScan(named.statements);
+				// An index on path in the C collation with another operator class (`text_pattern_ops`) cannot serve
+				// the range: each row the delete found goes by its key again, and no plan walks a whole index.
+				await db.sql(`DROP INDEX ${db.table}_owners`);
+				await db.sql(`CREATE INDEX ${db.table}_pattern ON ${ids} (path COLLATE "C" text_pattern_ops)`);
+				const pattern = await deleteWithArtifacts();
+				await expectNoScan(pattern.statements);
+				expect(pattern.statements.some(query => query.includes("COLLATE"))).toBe(false);
+				expect(pattern.left).toEqual([...gone, ...neighbours].sort());
 			},
 			60_000,
 		);
@@ -1215,6 +1262,72 @@ describe("session id rows", () => {
 						await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${String(before?.level).replace("-", " ")}`);
 					}
 				}
+			},
+			60_000,
+		);
+	}
+
+	// A delete takes the parts and references only of the paths whose session rows it locked. On MySQL a delete that
+	// a write conflict runs again keeps its first look at which session rows there are, so a file another store wrote
+	// meanwhile at a path whose row was missing keeps its bytes, its references and its id row. PostgreSQL locks the
+	// rows of the paths as they are: there the same holds for a file written after the lock, before the delete's parts
+	// statements.
+	for (const { name, adapter, url } of [
+		{ name: "mysql, run again after a write conflict", adapter: "mysql" as const, url: MYSQL_URL },
+		{ name: "postgres", adapter: "postgres" as const, url: POSTGRES_URL },
+	]) {
+		it.skipIf(!url)(
+			`a delete takes no part or reference of a path whose session row it did not lock, on ${name}`,
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				let wrapper: HookedClient | undefined;
+				const deleter = await db.open({
+					claims: false,
+					wrap: client => {
+						wrapper = hooked(client);
+						return wrapper.client;
+					},
+				});
+				const writer = await db.open({ claims: false });
+				const path = sessionPath(1, ID_A);
+				const body = `${header(ID_B)}${turn("written again")}`;
+				const hash = "ab".repeat(32);
+				await deleter.writeText(path, `${header(ID_A)}${turn("first")}`);
+				await deleter.drain();
+				await writer.refresh();
+				await writer.unlink(path);
+				// The delete's first parts statement after its locks: on MySQL its look at the path's staging set, or
+				// at the path's own parts where it looks at them; on PostgreSQL its delete of either.
+				const first =
+					adapter === "mysql"
+						? /^SELECT 1 AS found FROM \S*_parts WHERE path /
+						: /^DELETE FROM \S*_parts WHERE path /;
+				let fired = false;
+				wrapper?.arm(first, async () => {
+					fired = true;
+					await writer.writeText(path, body);
+					await writer.drain();
+					await db.sql(`INSERT INTO ${db.table}_refs (path, sha256) VALUES (@1, @2)`, [path, hash]);
+					// On MySQL the attempt fails as a deadlock victim does, and the delete runs again.
+					if (adapter === "mysql") {
+						throw Object.assign(new Error("Deadlock found when trying to get lock"), { errno: 1213 });
+					}
+				});
+				await deleter.unlink(path);
+				await deleter.drain();
+				const refs = (await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [path])).map(row =>
+					String(row.sha256),
+				);
+				const rows = (await db.sql(`SELECT path, session_id FROM ${db.table}_ids`)).map(row => [
+					String(row.path),
+					String(row.session_id),
+				]);
+				expect({ fired, stored: (await db.row(path))?.content, refs, rows }).toEqual({
+					fired: true,
+					stored: body,
+					refs: [hash],
+					rows: [[path, ID_B]],
+				});
 			},
 			60_000,
 		);
@@ -1493,6 +1606,110 @@ describe("session id rows", () => {
 			expect({ failures, refusedSome: refused > 0 }).toEqual({ failures: [], refusedSome: true });
 		},
 		300_000,
+	);
+
+	it.skipIf(!REDIS_URL)(
+		"after a Redis rewrite that fails at a write its user may not run, each later operation leaves every stored file found by its header's id",
+		async () => {
+			const admin = new RedisClient(REDIS_URL ?? "");
+			const P0 = sessionPath(1, ID_A);
+			const P1 = sessionPath(2, ID_B);
+			const P4 = sessionPath(5, ID_G);
+			const rewrites: Record<string, (storage: RedisSessionStorage) => Promise<unknown>> = {
+				write: storage => storage.writeText(P0, `${header(ID_B)}${turn("b")}`),
+				writeNoId: storage => storage.writeText(P0, `${JSON.stringify({ type: "note" })}\n`),
+				staged: storage => storage.writeLinesAtomic(P0, [header(ID_C), turn("c")]),
+			};
+			const later: Record<string, (storage: RedisSessionStorage) => Promise<unknown>> = {
+				move: storage => storage.rename(P0, P4),
+				moveOver: storage => storage.rename(P0, P1),
+				replacingMove: storage => storage.rename(P1, P0),
+				unlink: storage => storage.unlink(P0),
+				deleteWithArtifacts: storage => storage.deleteSessionWithArtifacts(P0),
+				write: storage => storage.writeText(P0, `${header(ID_F)}${turn("f")}`),
+				staged: storage => storage.writeLinesAtomic(P0, [header(ID_F), turn("f")]),
+				append: async storage => {
+					const writer = storage.openWriter(P0);
+					try {
+						await writer.append(turn("more"));
+					} finally {
+						await writer.close().catch(() => undefined);
+					}
+				},
+			};
+			const commands = ["set", "append", "rename", "hset", "hdel", "sadd", "srem", "zadd", "zrem", "del", "persist"];
+			// The stored files whose header's id, whole or as a prefix, does not find them.
+			const unreachable = async (prefix: string): Promise<string[]> => {
+				const reader = await RedisSessionStorage.create({ client: admin, prefix });
+				const missing: string[] = [];
+				for (const key of (await admin.send("KEYS", [`${prefix}file:*`])) as string[]) {
+					const path = key.slice(`${prefix}file:`.length);
+					const id = storedSessionId((await admin.get(key)) ?? "");
+					if (id === undefined) continue;
+					const byId = ((await reader.findPathsById(id)) ?? []).map(entry => entry.path);
+					const byPrefix = ((await reader.findPathsByIdPrefix(id.slice(0, 8))) ?? []).map(entry => entry.path);
+					if (!byId.includes(path) || !byPrefix.includes(path))
+						missing.push(`${path.slice(-20)} (${id.slice(-2)})`);
+				}
+				return missing;
+			};
+			const failures: string[] = [];
+			let refused = 0;
+			try {
+				for (const [name, rewrite] of Object.entries(rewrites)) {
+					for (const command of commands) {
+						for (const [next, operation] of Object.entries(later)) {
+							const prefix = `omp-test:id-rows-acl-then:${crypto.randomUUID()}:`;
+							const seeding = await RedisSessionStorage.create({ client: admin, prefix });
+							await seeding.writeText(P0, `${header(ID_A)}${turn("a")}`);
+							await seeding.writeText(
+								`${P0.slice(0, -".jsonl".length)}/Sub.jsonl`,
+								`${header(SUB)}${turn("sub")}`,
+							);
+							await seeding.writeText(P1, `${header(ID_B)}${turn("p1")}`);
+							await seeding.drain();
+							const user = `id_rows_${crypto.randomUUID().replaceAll("-", "")}`;
+							const secret = Bun.randomUUIDv7();
+							await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@all", `-${command}`]);
+							const url = new URL(REDIS_URL ?? "");
+							url.username = user;
+							url.password = secret;
+							const limited = new RedisClient(url.toString());
+							try {
+								const storage = await RedisSessionStorage.create({ client: limited, prefix });
+								const failed = await rewrite(storage).then(
+									() => false,
+									() => true,
+								);
+								await storage.drain().catch(() => undefined);
+								if (failed) refused++;
+								// The hash holds the id of the path's last write that ran to its end: that of the bytes
+								// it holds now, or, when the write failed after its bytes landed, the id before it.
+								const held = (await admin.hget(`${prefix}ids`, P0)) ?? undefined;
+								const now = storedSessionId((await admin.get(`${prefix}file:${P0}`)) ?? "");
+								if (held !== now && held !== ID_A) {
+									failures.push(`${name} -${command}: the hash names ${held} for bytes that name ${now}`);
+								}
+								const after = await RedisSessionStorage.create({ client: admin, prefix });
+								await operation(after).catch(() => undefined);
+								await after.drain().catch(() => undefined);
+								const missing = await unreachable(prefix);
+								if (missing.length > 0) failures.push(`${name} -${command}, then ${next}: ${missing}`);
+							} finally {
+								limited.close();
+								await admin.send("ACL", ["DELUSER", user]);
+								const keys = (await admin.send("KEYS", [`${prefix}*`])) as string[];
+								if (keys.length > 0) await admin.send("DEL", keys);
+							}
+						}
+					}
+				}
+			} finally {
+				admin.close();
+			}
+			expect({ failures, refusedSome: refused > 0 }).toEqual({ failures: [], refusedSome: true });
+		},
+		600_000,
 	);
 
 	it.skipIf(!REDIS_URL)(

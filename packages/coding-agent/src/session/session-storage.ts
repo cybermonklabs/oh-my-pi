@@ -1085,6 +1085,37 @@ export function sessionIdRowKey(id: string): string | undefined {
 }
 
 /**
+ * Most levels of arrays and objects a header line may nest and still give
+ * its file an id row: the cap of `cjson`, which Redis's scripts decode a
+ * header with (its `decode_max_depth`, a line nested deeper fails to decode
+ * there), and so the cap of every store.
+ */
+export const MAX_SESSION_HEADER_NESTING = 1000;
+
+/**
+ * Whether the arrays and objects of `line`, a JSON text, nest at most
+ * {@link MAX_SESSION_HEADER_NESTING} levels: brackets counted outside its
+ * strings. A line too short to hold more opening brackets is not scanned.
+ */
+function nestsWithinCap(line: string): boolean {
+	if (line.length <= MAX_SESSION_HEADER_NESTING) return true;
+	let depth = 0;
+	let inString = false;
+	for (let at = 0; at < line.length; at++) {
+		const code = line.charCodeAt(at);
+		if (inString) {
+			// A backslash escapes the next character: an escaped quote does not end the string.
+			if (code === 0x5c) at++;
+			else if (code === 0x22) inString = false;
+		} else if (code === 0x22) inString = true;
+		else if (code === 0x5b || code === 0x7b) {
+			if (++depth > MAX_SESSION_HEADER_NESTING) return false;
+		} else if (code === 0x5d || code === 0x7d) depth--;
+	}
+	return true;
+}
+
+/**
  * The id row rule, one helper for every store and every path that sets a
  * file's bytes (a full or streamed write, an append, a batch of appends):
  * what the id table (SQL storage's `<table>_ids`, Redis storage's
@@ -1098,7 +1129,9 @@ export function sessionIdRowKey(id: string): string | undefined {
  * no row). `undefined` while `head` holds no such whole line: it is cut
  * short, or ends past that window. Else the row the file gets: the key of the
  * id the line names ({@link sessionIdRowKey}), or no id when the line names
- * none or one that gets no row. Redis's scripts read the bytes they hold by
+ * none or one that gets no row, or nests its arrays and objects more than
+ * {@link MAX_SESSION_HEADER_NESTING} levels deep (a first line nested that
+ * deep is no title slot either). Redis's scripts read the bytes they hold by
  * the same rule (`HEADER` in `redis-session-storage.ts`).
  */
 export function storedSessionHeader(head: string): { id: string | undefined } | undefined {
@@ -1106,7 +1139,8 @@ export function storedSessionHeader(head: string): { id: string | undefined } | 
 	const window = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
 	const first = window.indexOf("\n");
 	if (first === -1) return undefined;
-	const start = parseTitleSlotLine(window.slice(0, first)) ? first + 1 : 0;
+	const firstLine = window.slice(0, first);
+	const start = nestsWithinCap(firstLine) && parseTitleSlotLine(firstLine) ? first + 1 : 0;
 	const end = start === 0 ? first : window.indexOf("\n", start);
 	if (end === -1) return undefined;
 	// A character takes at most 3 bytes (a surrogate pair 4 for its two), so a short head needs no count.
@@ -1116,7 +1150,8 @@ export function storedSessionHeader(head: string): { id: string | undefined } | 
 	) {
 		return undefined;
 	}
-	const id = sessionHeaderLineId(window.slice(start, end));
+	const line = window.slice(start, end);
+	const id = nestsWithinCap(line) ? sessionHeaderLineId(line) : undefined;
 	return { id: id === undefined ? undefined : sessionIdRowKey(id) };
 }
 
