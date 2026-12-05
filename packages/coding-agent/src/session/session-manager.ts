@@ -2415,9 +2415,9 @@ export class SessionManager {
 	#resetToNewSession(
 		options?: NewSessionOptions,
 		forcedSessionFile?: string,
-		origin?: SessionBranchOrigin,
 		refuseHeldId = false,
 		deferBreadcrumb = false,
+		origin?: SessionBranchOrigin,
 	): string | undefined {
 		this.#diskTail = Promise.resolve();
 		this.#clearDiskError();
@@ -4914,7 +4914,7 @@ export class SessionManager {
 	): SessionManager {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const manager = new SessionManager(cwd, dir, true, storage);
-		manager.#resetToNewSession(options, undefined, undefined, options?.sessionId !== undefined);
+		manager.#resetToNewSession(options, undefined, options?.sessionId !== undefined);
 		return manager;
 	}
 
@@ -4933,7 +4933,7 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const manager = new SessionManager(cwd, sessionDir, true, storage);
 		// Refuse a held id now; the breadcrumb waits for the saved-session check.
-		manager.#resetToNewSession({ sessionId }, undefined, undefined, true, true);
+		manager.#resetToNewSession({ sessionId }, undefined, true, true);
 		await manager.#settleNewSessionId(sessionId);
 		return manager;
 	}
@@ -5017,7 +5017,6 @@ export class SessionManager {
 				sessionId: options?.sessionId,
 			},
 			options?.sessionFile,
-			undefined,
 			options?.sessionId !== undefined,
 			options?.sessionId !== undefined,
 		);
