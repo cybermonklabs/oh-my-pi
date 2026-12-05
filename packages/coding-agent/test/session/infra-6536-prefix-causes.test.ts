@@ -8244,6 +8244,148 @@ it("N8: drops the interrupted turn on reopen after a discard-mode rule interrupt
 	);
 }, 60_000);
 
+/**
+ * A rule interrupts the first answer, and a gate stops the continuation before its request goes out (as a cost cap
+ * does), so no answer follows the injection. Then manual Retry, live or after a reopen. Returns the Retry's request,
+ * and the whole of it but its session id.
+ */
+async function retryAfterUnansweredInterrupt(
+	mode: "keep" | "discard",
+	reopenBeforeRetry: boolean,
+): Promise<{ request: MessagesRequest; normalized: unknown }> {
+	let captured: MessagesRequest | undefined;
+	let cwd = "";
+	const runRetry = async (session: AgentSession, requests: MessagesRequest[]) => {
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+		expect(requests).toHaveLength(2);
+		captured = requests[1];
+	};
+	await withMaintenanceSession(
+		{ "compaction.enabled": false, "ttsr.enabled": true, "ttsr.contextMode": mode, "ttsr.interruptMode": "always" },
+		"Probe result.",
+		breaksRuleOnFirstTurn,
+		async (session, requests) => {
+			cwd = session.sessionManager.getCwd();
+			// The second model call is the continuation after the injection: the gate stops it before it is sent.
+			let modelCalls = 0;
+			session.agent.addBeforeModelCall(() => {
+				modelCalls++;
+				return modelCalls === 2 ? { stop: true, reason: "continuation stopped before its request" } : undefined;
+			});
+			await session.prompt("Prompt whose answer breaks a rule");
+			await session.waitForIdle();
+			expect(requests).toHaveLength(1);
+			// No answer follows the injection: it is the last message the session stores.
+			const tail = session.sessionManager
+				.getBranch()
+				.findLast(entry => entry.type === "message" || entry.type === "custom_message");
+			expect(tail).toMatchObject({ type: "custom_message", customType: "ttsr-injection" });
+			if (!reopenBeforeRetry) await runRetry(session, requests);
+		},
+		{ rules: [NO_FORBIDDEN_RULE], ...(reopenBeforeRetry ? { resume: runRetry } : {}) },
+	);
+	if (!captured) throw new Error("Expected the manual Retry request");
+	return {
+		request: captured,
+		normalized: JSON.parse(withoutCacheControl({ ...captured, metadata: undefined }).replaceAll(cwd, "<cwd>")),
+	};
+}
+
+// A rule's interrupt whose continuation never answered leaves the injection as the last row. Retry treats the
+// injection as context the interrupted turn trails, as it did before the injection was stored as a run's input: it
+// retries the interrupted turn, live and after a reopen, in `keep` and `discard` mode, and sends the injection.
+it.each([
+	["keep", "live"],
+	["keep", "after reopen"],
+	["discard", "live"],
+	["discard", "after reopen"],
+] as const)(
+	"N8: manual Retry after a %s-mode rule interrupt with no answer after the injection retries the turn (%s)",
+	async (mode, when) => {
+		const target = await retryAfterUnansweredInterrupt(mode, when === "after reopen");
+		expect(textOf(target.request.messages.filter(message => message.role === "assistant"))).not.toContain(
+			RULE_BREAKING_TEXT,
+		);
+		expect(textOf(target.request.messages)).toContain("violated user-defined rule");
+		if (when === "after reopen") {
+			const live = await retryAfterUnansweredInterrupt(mode, false);
+			expect(target.normalized).toEqual(live.normalized);
+		}
+	},
+	60_000,
+);
+
+/**
+ * A prompt whose answer fails after some text, then a custom message that starts a turn at idle (a background result),
+ * whose run a gate stops before its first request (as a cost cap does), so the custom message is the last row. Then
+ * manual Retry, live or after a reopen. Returns the Retry's request, and the whole of it but its session id.
+ */
+async function retryPastUnansweredCustomMessage(
+	reopenBeforeRetry: boolean,
+): Promise<{ request: MessagesRequest; normalized: unknown }> {
+	const BACKGROUND_RESULT = "Background job finished: build ok.";
+	let captured: MessagesRequest | undefined;
+	let cwd = "";
+	const runRetry = async (session: AgentSession, requests: MessagesRequest[]) => {
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+		expect(requests).toHaveLength(2);
+		captured = requests[1];
+	};
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn => (turn === 1 ? failsAfterPartialAnswer(turn) : answer(turn, { cacheWriteTokens: 100 })),
+		async (session, requests) => {
+			cwd = session.sessionManager.getCwd();
+			// The second model call is the custom message's run: the gate stops it before it is sent.
+			let modelCalls = 0;
+			session.agent.addBeforeModelCall(() => {
+				modelCalls++;
+				return modelCalls === 2 ? { stop: true, reason: "run stopped before its request" } : undefined;
+			});
+			await session.prompt("Prompt whose answer fails partially");
+			await session.sendCustomMessage(
+				{ customType: "background-result", content: BACKGROUND_RESULT, display: false, attribution: "agent" },
+				{ triggerTurn: true },
+			);
+			await session.waitForIdle();
+			expect(requests).toHaveLength(1);
+			// No answer follows the custom message: it is the last message the session stores.
+			const tail = session.sessionManager
+				.getBranch()
+				.findLast(entry => entry.type === "message" || entry.type === "custom_message");
+			expect(tail).toMatchObject({ type: "custom_message", customType: "background-result" });
+			if (!reopenBeforeRetry) await runRetry(session, requests);
+		},
+		reopenBeforeRetry ? { resume: runRetry } : undefined,
+	);
+	if (!captured) throw new Error("Expected the manual Retry request");
+	expect(textOf(captured.messages)).toContain(BACKGROUND_RESULT);
+	return {
+		request: captured,
+		normalized: JSON.parse(withoutCacheControl({ ...captured, metadata: undefined }).replaceAll(cwd, "<cwd>")),
+	};
+}
+
+// A custom message that started a turn no answer followed is context the failed turn before it trails, as it is for
+// one that started none: Retry replaces the failed turn and sends the custom message, live and after a reopen.
+it.each(["live", "after reopen"] as const)(
+	"N8: manual Retry after a failed turn and a custom message whose run was stopped before its request retries the turn (%s)",
+	async when => {
+		const target = await retryPastUnansweredCustomMessage(when === "after reopen");
+		expect(textOf(target.request.messages.filter(message => message.role === "assistant"))).not.toContain(
+			PARTIAL_ANSWER,
+		);
+		if (when === "after reopen") {
+			const live = await retryPastUnansweredCustomMessage(false);
+			expect(target.normalized).toEqual(live.normalized);
+		}
+	},
+	60_000,
+);
+
 /** An empty 429 with no wait hint, so an automatic retry waits its whole backoff before it asks again. */
 function emptyRateLimitWithoutWaitHint(): Response {
 	return Response.json(

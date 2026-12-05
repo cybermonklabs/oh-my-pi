@@ -197,23 +197,20 @@ function isTextOnlyTurn(message: AssistantMessage): boolean {
 }
 
 /**
- * End of the conversation in `messages`, before trailing context-only custom
- * messages: eval runtime snapshots (appended at startup and on display-context
- * rebuilds) and deliveries folded in without a turn — e.g. an `async-result`
- * landing while a user interrupt suppresses auto-resume, or a `triggerTurn: false`
- * note. They trail a failed turn without ending it. A user-authored custom prompt
- * and a custom message that started a turn (`startedTurn`) are conversation.
+ * End of the conversation in `messages`, before trailing context-only messages:
+ * eval runtime snapshots (appended at startup and on display-context rebuilds),
+ * deliveries folded in without a turn — e.g. an `async-result` landing while a
+ * user interrupt suppresses auto-resume, or a `triggerTurn: false` note — custom
+ * rows a run took as its input (`startedTurn`) that no answer followed, and rows
+ * kept out of context (`!!` runs, excluded extension rows). They trail a failed
+ * turn without ending it. A user-authored custom prompt that reaches the model is
+ * conversation.
  */
 function conversationEnd(messages: readonly AgentMessage[]): number {
 	let end = messages.length;
 	while (end > 0) {
 		const message = messages[end - 1];
-		if (
-			!isExcludedFromContext(message) &&
-			(message.role !== "custom" || isUserAuthoredMessage(message) || message.startedTurn === true)
-		) {
-			break;
-		}
+		if (!isExcludedFromContext(message) && (message.role !== "custom" || isUserAuthoredMessage(message))) break;
 		end--;
 	}
 	return end;
