@@ -1830,6 +1830,33 @@ mod tests {
 		assert!(process_file.path().exists());
 	}
 
+	/// `EPERM` prints the OS's text, `Operation not permitted`, as GNU's `rm`
+	/// does, not `EACCES`'s `Permission denied`, though Rust's `ErrorKind`
+	/// for both is `PermissionDenied`. In a sticky directory, unlinking a
+	/// file that neither the caller nor the directory's owner owns needs
+	/// `CAP_FOWNER`, and `unlinkat` refuses it with `EPERM`. As root, the test
+	/// takes `nobody`'s file system user ID on its own thread around the run
+	/// with [`AsNobody`](crate::host::AsNobody), which also clears
+	/// `CAP_FOWNER` from that thread's effective set and gives both back when
+	/// dropped; `rm` unlinks with `unlinkat` on this thread. It returns early
+	/// where the thread cannot take another file system user ID: in a process
+	/// that is not root, or where `setfsuid` does not take.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn eperm_from_unlinkat_is_operation_not_permitted() {
+		use std::os::unix::fs::PermissionsExt as _;
+
+		let cwd = tempdir().unwrap();
+		std::fs::set_permissions(cwd.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+		std::fs::write(cwd.path().join("f"), b"x").unwrap();
+		let Some(nobody) = crate::host::AsNobody::new() else { return };
+		let (code, capture) = run_util::<Rm>(&["-f", "f"], "", cwd.path());
+		drop(nobody);
+		let err = capture.err();
+		assert_eq!((code, err.as_str()), (1, "rm: cannot remove 'f': Operation not permitted\n"));
+		assert!(cwd.path().join("f").exists());
+	}
+
 	#[cfg(windows)]
 	#[test]
 	fn drive_relative_operands_resolve_against_host_cwd() {
