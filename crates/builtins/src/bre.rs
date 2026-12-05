@@ -1457,4 +1457,44 @@ mod tests {
 			);
 		}
 	}
+
+	/// A back-reference names a group closed before it in its own
+	/// alternative, and every group that a closed group holds; GNU grep 3.11
+	/// refuses the others with "Invalid back reference", measured. Regressed:
+	/// a group closed in another alternative was taken.
+	#[test]
+	fn a_back_reference_names_a_group_closed_in_its_own_alternative() {
+		for pattern in [r"\(a\)\|\(b\)\1", r"\(a\)\|b\1", r"\(\(a\)\|\(b\)\2\)", r"\(a\1\)", r"a\1"] {
+			assert_eq!(ere_err(pattern), Some(BreError::InvalidBackReference), "{pattern}");
+		}
+		for pattern in [r"\(\(a\)\|b\)\2", r"\(\(a\)\|b\)\1", r"\(a\)x\|\(b\)\2", r"\(a\)\|\(b\)\2", r"\(b\)\1"] {
+			assert_eq!(ere_err(pattern), None, "{pattern}");
+		}
+	}
+
+	/// The same in an ERE, for grep and for sed.
+	#[cfg(any(feature = "util.grep", feature = "util.sed"))]
+	#[test]
+	fn an_ere_back_reference_names_a_group_closed_in_its_own_alternative() {
+		for grep in [true, false] {
+			for pattern in [r"(a)|(b)\1", r"(a)|b\1", r"((a)|(b)\2)", r"(a\1)", r"a\1"] {
+				assert_eq!(
+					ere_to_rust(pattern, grep, RangeCase::Exact, Encoding::Utf8),
+					Err(BreError::InvalidBackReference),
+					"{pattern}"
+				);
+			}
+			for pattern in [
+				r"((a)|b)\2",
+				r"((a)|b)\1",
+				r"(a)x|(b)\2",
+				r"(a)|(b)\2",
+				r"(b)\1",
+				r"(a)*\1",
+				r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\9",
+			] {
+				assert!(ere_to_rust(pattern, grep, RangeCase::Exact, Encoding::Utf8).is_ok(), "{pattern}");
+			}
+		}
+	}
 }
