@@ -1372,9 +1372,11 @@ function convertMessageAt(
 export const RETRY_REPLACED_TURN_ENTRY_TYPE = "retry-replaced-turn";
 
 /**
- * The id of the session entry that stores an assistant message. A live reply gets it when it is persisted and a
- * restored one when the session is rebuilt, so a later Retry or resume finds the entry by id: the content a rebuild
- * hands out can differ from the stored text (secrets are unmasked), and a content match would then miss.
+ * The id of the session entry that stores an assistant message. A live reply gets it when it is persisted. A
+ * model-context rebuild hands out a reply that failed, was stopped or was cut off as a copy that has it, and every
+ * other reply as stored; a display transcript hands out every reply as stored. A later Retry, resume or drop then finds
+ * the entry by id: the content a rebuild hands out can differ from the stored text (secrets are unmasked), and a
+ * content match would then miss.
  */
 export const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 

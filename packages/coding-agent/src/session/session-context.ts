@@ -80,6 +80,20 @@ function sitsBetweenTurnAndReminder(message: AgentMessage | undefined): boolean 
 	);
 }
 
+/**
+ * A stored reply as a model-context rebuild hands it out. One that failed, was stopped or was cut off (a turn a Retry,
+ * a bare Resume or a drop may replace) goes out as a copy that knows the entry storing it
+ * ({@link kPersistedSessionEntryId}), so those paths find that entry by id even where the text they hold differs from
+ * the stored text (unmasked secrets). A reply that finished goes out as stored, and the stored message itself is never
+ * written to. A display transcript hands out every reply as stored: the screen finds a reply's block by that object.
+ */
+function rebuiltReply(message: PersistedAssistantMessage, entryId: string): PersistedAssistantMessage {
+	if (message.stopReason !== "error" && message.stopReason !== "aborted" && message.stopReason !== "length") {
+		return message;
+	}
+	return { ...message, [kPersistedSessionEntryId]: entryId };
+}
+
 /** `turn`, without the turns a rebuild left out after it, followed by those turns: all of them in path order. */
 function withTurnsLeftOutAfter(turn: LeftOutTurn): LeftOutTurn[] {
 	const after = getLeftOutTurns(turn);
@@ -595,10 +609,10 @@ export function buildSessionContext(
 	const appendMessage = (entry: SessionEntry) => {
 		handleEntryResetTracking(entry);
 		if (entry.type === "message") {
-			if (entry.message.role === "assistant") {
-				const assistant: PersistedAssistantMessage = entry.message;
-				assistant[kPersistedSessionEntryId] = entry.id;
-			}
+			const message =
+				!options?.transcript && entry.message.role === "assistant"
+					? rebuiltReply(entry.message, entry.id)
+					: entry.message;
 			// A failed turn automatic retry replaced carries `retryRecovery` and
 			// leaves model context (and manual Retry / resume durably records
 			// `RETRY_REPLACED_TURN_ENTRY_TYPE`); one a later turn continued from
@@ -616,8 +630,8 @@ export function buildSessionContext(
 					}
 					return;
 				}
-				if (turnLeftOut) {
-					leftOutTurns.push(entry.message);
+				if (message.role === "assistant" && turnLeftOut) {
+					leftOutTurns.push(message);
 					return;
 				}
 			} else if (
@@ -629,7 +643,7 @@ export function buildSessionContext(
 			} else {
 				keepLeftOutTurns();
 			}
-			pushMessage(entry.message);
+			pushMessage(message);
 		} else if (entry.type === "custom_message") {
 			keepLeftOutTurns();
 			if (
