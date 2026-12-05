@@ -9058,6 +9058,169 @@ it("O7: a prompt that takes no tool call keeps tool_choice none while the provid
 	expect(requests[1]?.tool_choice).toEqual({ type: "none" });
 }, 60_000);
 
+/**
+ * Runs a session on Umans' gateway, whose `web_search` the provider runs itself, on claude-sonnet-4-5 with `read` and
+ * `web_search`, through `run`; the gateway answers with `reply` of each request's number. Returns every request.
+ */
+async function withUmansWebSearchSession(
+	reply: (turn: number) => Response,
+	run: (session: AgentSession) => Promise<void>,
+): Promise<MessagesRequest[]> {
+	using dir = TempDir.createSync("@pi-prefix-causes-umans-web-search-");
+	await Bun.write(
+		dir.join("models.yml"),
+		`providers:
+  umans:
+    baseUrl: https://api.code.umans.ai
+    api: anthropic-messages
+    auth: apiKey
+    apiKey: umans-test-key
+    headers:
+      X-Umans-Websearch-Provider: native
+    models:
+      - {id: claude-sonnet-4-5, name: Claude Sonnet 4.5, reasoning: true, input: [text], contextWindow: 200000, maxTokens: 64000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+`,
+	);
+	const requests: MessagesRequest[] = [];
+	const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch(async (input, init) => {
+			if (String(input) !== "https://api.code.umans.ai/v1/messages") {
+				throw new Error(`Unexpected request to ${String(input)}`);
+			}
+			requests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+			return reply(requests.length);
+		}),
+	);
+	const authStorage = createInMemoryAuthStorage();
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("umans", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the umans claude-sonnet-4-5 model");
+		const { session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({ "providers.cacheRetention": "long" }),
+			model,
+			thinkingLevel: ThinkingLevel.High,
+			toolNames: ["read", "web_search"],
+			contextFiles: [],
+			skills: [],
+		});
+		try {
+			await run(session);
+		} finally {
+			await session.dispose();
+		}
+		return requests;
+	} finally {
+		fetchSpy.mockRestore();
+		authStorage.close();
+	}
+}
+
+/** A reply, the gateway's `turn`th, that stops at its output limit with no content and no output tokens. */
+function emptyLengthStop(turn: number): Response {
+	const events = [
+		{
+			type: "message_start",
+			message: {
+				id: `msg_${turn}`,
+				type: "message",
+				role: "assistant",
+				content: [],
+				model: "claude-sonnet-4-5",
+				stop_reason: null,
+				stop_sequence: null,
+				usage: { input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 100 },
+			},
+		},
+		{ type: "message_delta", delta: { stop_reason: "max_tokens", stop_sequence: null }, usage: { output_tokens: 0 } },
+		{ type: "message_stop" },
+	];
+	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+/** A reply, the gateway's `turn`th, that stops at its output limit while still thinking. */
+function thinkingLengthStop(turn: number): Response {
+	return streamedAnswer(
+		turn,
+		{ type: "thinking", thinking: "" },
+		[
+			{ type: "thinking_delta", thinking: "Planning the whole answer." },
+			{ type: "signature_delta", signature: "sig_length_stop" },
+		],
+		"max_tokens",
+		{ cacheWriteTokens: 100 },
+	);
+}
+
+// A turn that takes no tool call, the turn after a `/force:read` turn or a prompt with `toolChoice: "none"` (a
+// subagent's wrap-up), stops at its output limit with an empty reply or one that only thinks. The reply is dropped and
+// the turn is sent again. That retry is the same turn: it must send the stopped request's tools, system prompt and
+// tool choice, here the wire-level `tool_choice: none` that an attached tool the provider runs itself keeps, and ask for
+// no tool call in its messages once, as the stopped request did. A retry that resolves its tool choice again finds the
+// `/force:read` sequence or the prompt's choice used up and goes out with no `tool_choice`, so the model may call a tool
+// and the provider may run its search.
+it.each([
+	{ turn: "the turn after a /force:read turn", reply: "an empty reply", forced: true, stop: emptyLengthStop },
+	{
+		turn: "the turn after a /force:read turn",
+		reply: "a thinking-only reply",
+		forced: true,
+		stop: thinkingLengthStop,
+	},
+	{ turn: "a prompt that takes no tool call", reply: "an empty reply", forced: false, stop: emptyLengthStop },
+	{
+		turn: "a prompt that takes no tool call",
+		reply: "a thinking-only reply",
+		forced: false,
+		stop: thinkingLengthStop,
+	},
+])(
+	"O7: the retry of $turn after $reply at its output limit sends the stopped request's tool choice",
+	async ({ forced, stop }) => {
+		// The request that stops: the third after a forced turn (the second), else the second.
+		const stoppedTurn = forced ? 3 : 2;
+		const requests = await withUmansWebSearchSession(
+			turn =>
+				turn === stoppedTurn
+					? stop(turn)
+					: forced && turn === 2
+						? toolCallAnswer(turn, "read", { path: "README.md" }, { cacheWriteTokens: 100 })
+						: answer(turn, { cacheWriteTokens: 100 }),
+			async session => {
+				await session.prompt("task");
+				if (forced) {
+					session.setForcedToolChoice("read");
+					await session.prompt("read the README");
+				} else {
+					await session.prompt("wrap up", { toolChoice: "none" });
+				}
+				await session.waitForIdle();
+			},
+		);
+
+		// The stopped request and its retry, and no request after it.
+		expect(requests).toHaveLength(stoppedTurn + 1);
+		const stopped = requests[stoppedTurn - 1];
+		const retry = requests[stoppedTurn];
+		if (!stopped || !retry) throw new Error("Expected the stopped request and its retry");
+		// Precondition: the stopped request takes no tool call.
+		expect(stopped.tool_choice).toEqual({ type: "none" });
+		expect({ tools: retry.tools, system: retry.system, settings: messagesCacheSettings(retry) }).toEqual({
+			tools: stopped.tools,
+			system: stopped.system,
+			settings: messagesCacheSettings(stopped),
+		});
+		// The retry holds the stopped request's reminder and adds none of its own.
+		expect(copiesIn(retry.messages, NO_TOOL_REMINDER)).toBe(copiesIn(stopped.messages, NO_TOOL_REMINDER));
+	},
+	60_000,
+);
+
 /** `reply`, its stream held after its content block until `gate` settles: the block streamed, the reply not ended. */
 function heldAfterBlock(reply: Response, gate: () => Promise<void>): Response {
 	const body = reply.text();

@@ -29,6 +29,7 @@
 - Added `Agent.declaredTools()`: the tools the next main request declares, in wire order, the active tools as given and, while a tool stays on the roster, a withdrawn tool Anthropic keeps declared as the agent last sent it
 - Added `kimiApiFormatResolver` to the `Agent` options: the Kimi Code API format read at each main request, which the request goes out in and `declaredToolsFingerprint()` and `declaredTools()` read the model it goes out as in, so a host setting changed mid-session reaches the next request
 - Added `Agent.sentToolDefinition()` and `Agent.restoreSentToolDefinitions()`, with `SentToolDefinitions.get()`: a host reads the definition the agent last sent for a tool, and a resumed host gives back the definitions its transcript stores, so a withdrawn tool the conversation still declares goes out in the bytes the transcript's requests sent it in
+- Added `Agent.lastTurnToolChoice`, the hard tool choice the latest turn's request went out with, and `AgentContinueOptions.toolChoice` (`Agent.continue(signal, { toolChoice })`), which the run's first turn takes ahead of any queued directive, so a host's retry of a turn that ended with nothing to keep goes out with that turn's choice
 
 ### Changed
 
@@ -66,6 +67,7 @@
 - Fixed compaction of a long history continuing to send summary requests after it was cancelled or had already failed
 - Fixed an OpenAI remote compaction (V2 on the HTTP and Azure routes) sending the previous compaction's stored items with their `created_by` field, which the Responses API refuses on input.
 - Fixed the context estimate for a Claude model counting another model's thinking that the request leaves out: the tokenizer now follows `dropsForeignThinking`, the rule the request applies.
+- A turn that takes no tool call on an Anthropic Messages model adds its hidden reminder only when its messages hold none after the last reply, so a retry of such a turn whose reply was dropped asks for no tool call once, as the first request did
 
 ## [18.18.2] - 2026-11-08
 

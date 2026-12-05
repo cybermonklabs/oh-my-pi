@@ -66,6 +66,7 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	ToolChoice,
 } from "@oh-my-pi/pi-ai";
 import { resolveCacheRetention } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -527,6 +528,8 @@ export interface SessionMaintenanceHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		/** The tool choice the continued run's first turn goes out with; see `Agent.continue`. */
+		toolChoice?: ToolChoice;
 		onSkip?: (
 			reason:
 				| "aborted"
@@ -3696,7 +3699,14 @@ export class SessionMaintenance {
 						promptTokens: incompletePromptTokens,
 						attempt: this.#incompleteRecoveryAttempts,
 					});
-					this.#host.scheduleAgentContinue({ source: "incomplete-retry", delayMs: 100, generation });
+					// The retry is the dropped turn sent again: a turn that took no tool call stays one, and a forced
+					// one stays forced, where the queue that served that choice already moved past it.
+					this.#host.scheduleAgentContinue({
+						source: "incomplete-retry",
+						delayMs: 100,
+						generation,
+						toolChoice: this.#host.agent.lastTurnToolChoice,
+					});
 					return COMPACTION_CHECK_CONTINUATION;
 				}
 				logger.debug("Compaction triggered by response.incomplete (length stop, no promotion target)", {

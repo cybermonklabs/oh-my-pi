@@ -422,6 +422,14 @@ export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
 }
 
+export interface AgentContinueOptions {
+	/**
+	 * The tool choice of the turn the run sends again, served to its first turn ahead of any queued directive: a
+	 * retry of a turn that ended with nothing to keep goes out as that turn did (see {@link Agent.lastTurnToolChoice}).
+	 */
+	toolChoice?: ToolChoice;
+}
+
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
 interface CursorToolResultEntry {
 	toolResult: ToolResultMessage;
@@ -593,6 +601,8 @@ export class Agent {
 	#onToolChoiceUnavailable?: () => void;
 	#softToolRequirementState: NonNullable<AgentLoopConfig["softToolRequirementState"]> = { escalations: 0 };
 	#deferredToolChoice?: ToolChoice;
+	/** The hard tool choice getToolChoice served the latest turn; see {@link lastTurnToolChoice}. */
+	#lastTurnToolChoice?: ToolChoice;
 	#onPayload?: SimpleStreamOptions["onPayload"];
 	#onResponse?: SimpleStreamOptions["onResponse"];
 	#onSseEvent?: SimpleStreamOptions["onSseEvent"];
@@ -1837,6 +1847,15 @@ export class Agent {
 		this.#softToolRequirementState = { escalations: 0 };
 	}
 
+	/**
+	 * The hard tool choice the latest turn's request went out with: a queued or deferred directive, or the prompt's
+	 * `toolChoice`. `undefined` for the model's default and for a soft requirement, whose own state outlives the run.
+	 * A retry of a turn that ended with nothing to keep sends it again (`continue(signal, { toolChoice })`).
+	 */
+	get lastTurnToolChoice(): ToolChoice | undefined {
+		return this.#lastTurnToolChoice;
+	}
+
 	clearAllQueues() {
 		this.#steeringQueue = [];
 		this.#followUpQueue = [];
@@ -2125,12 +2144,12 @@ export class Agent {
 		return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
 	}
 
-	continue(signal?: AbortSignal): Promise<void> {
+	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
-		return this.#inLogContext(() => this.#continue(signal));
+		return this.#inLogContext(() => this.#continue(signal, options));
 	}
 
-	async #continue(signal?: AbortSignal) {
+	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -2146,6 +2165,7 @@ export class Agent {
 
 		try {
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
+			const firstTurnToolChoice = options?.toolChoice;
 			const messages = this.#state.messages;
 			if (messages.length === 0) {
 				// An empty transcript has nothing to resume, but a queued steer/follow-up
@@ -2157,13 +2177,23 @@ export class Agent {
 				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
-					await this.#runLoop([], { dequeued: { queue: "steering", messages: queuedSteering } }, signal, true);
+					await this.#runLoop(
+						[],
+						{ dequeued: { queue: "steering", messages: queuedSteering }, firstTurnToolChoice },
+						signal,
+						true,
+					);
 					return;
 				}
 				const queuedFollowUp = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
-					await this.#runLoop([], { dequeued: { queue: "followUp", messages: queuedFollowUp } }, signal, true);
+					await this.#runLoop(
+						[],
+						{ dequeued: { queue: "followUp", messages: queuedFollowUp }, firstTurnToolChoice },
+						signal,
+						true,
+					);
 					return;
 				}
 				throw new Error("No messages to continue from");
@@ -2175,27 +2205,37 @@ export class Agent {
 				// blocks and their results would break the provider's pairing
 				// invariant. Queued messages drain inside the resumed loop instead.
 				if (unpairedToolCallTail(messages)) {
-					await this.#runLoop(undefined, undefined, signal, true);
+					await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
 					return;
 				}
 				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
-					await this.#runLoop([], { dequeued: { queue: "steering", messages: queuedSteering } }, signal, true);
+					await this.#runLoop(
+						[],
+						{ dequeued: { queue: "steering", messages: queuedSteering }, firstTurnToolChoice },
+						signal,
+						true,
+					);
 					return;
 				}
 
 				const queuedFollowUp = await this.#dequeueQueuedMessagesAfterHooks("followUp", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
-					await this.#runLoop([], { dequeued: { queue: "followUp", messages: queuedFollowUp } }, signal, true);
+					await this.#runLoop(
+						[],
+						{ dequeued: { queue: "followUp", messages: queuedFollowUp }, firstTurnToolChoice },
+						signal,
+						true,
+					);
 					return;
 				}
 
 				throw new Error("Cannot continue from message role: assistant");
 			}
 
-			await this.#runLoop(undefined, undefined, signal, true);
+			await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
 		} finally {
 			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
 			resolve();
@@ -2228,10 +2268,14 @@ export class Agent {
 	 * opening turn's dequeued input rather than as prompts, because dequeued input stays the queue's
 	 * until a turn records it: a run that aborts first (e.g. while paused) leaves it for
 	 * {@link #restoreUndeliveredQueuedMessages} to requeue instead of recording it unanswered.
+	 * `firstTurnToolChoice` is {@link AgentContinueOptions.toolChoice}.
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & { dequeued?: { queue: QueuedMessageQueue; messages: AgentMessage[] } },
+		options?: AgentPromptOptions & {
+			dequeued?: { queue: QueuedMessageQueue; messages: AgentMessage[] };
+			firstTurnToolChoice?: ToolChoice;
+		},
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
@@ -2326,8 +2370,19 @@ export class Agent {
 		};
 
 		let claimedToolChoice: ToolChoice | undefined;
-		const getToolChoice = (): ToolChoiceDirective | undefined => {
+		let firstTurnToolChoice = options?.firstTurnToolChoice;
+		const resolveToolChoice = (): ToolChoiceDirective | undefined => {
 			claimedToolChoice = undefined;
+			// The retried turn's choice, claimed as a deferred one is, so a gate stop defers it to the next run.
+			const retried = firstTurnToolChoice;
+			firstTurnToolChoice = undefined;
+			if (retried !== undefined) {
+				const active = refreshToolChoiceForActiveTools(retried, this.#state.tools);
+				if (active !== undefined) {
+					claimedToolChoice = retried;
+					return active;
+				}
+			}
 			const deferred = this.#deferredToolChoice;
 			if (deferred !== undefined) {
 				this.#deferredToolChoice = undefined;
@@ -2349,6 +2404,11 @@ export class Agent {
 				return active;
 			}
 			return refreshToolChoiceForActiveTools(options?.toolChoice, this.#state.tools);
+		};
+		const getToolChoice = (): ToolChoiceDirective | undefined => {
+			const directive = resolveToolChoice();
+			this.#lastTurnToolChoice = directive === undefined || isSoftToolRequirement(directive) ? undefined : directive;
+			return directive;
 		};
 
 		const config: AgentLoopConfig = {

@@ -200,6 +200,25 @@ function hardToolChoiceBlocks(choice: ToolChoice | undefined, requiredTool: stri
 }
 
 /**
+ * Whether `messages` already ask for no tool call after their last reply: a turn that took no tool call and is sent
+ * again after its reply was dropped (a length-stop retry) still holds the reminder its first request added.
+ */
+function asksForNoToolCall(messages: readonly AgentMessage[]): boolean {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "assistant") return false;
+		if (
+			message.role === "developer" &&
+			Array.isArray(message.content) &&
+			message.content.some(block => block.type === "text" && block.text === toolFreeTurnPrompt)
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
  * Cadence (ms) for polling queued steering while an `interruptible` tool is in
  * flight, so a steer cuts the wait short instead of sitting idle until the
  * tool's own window elapses. A cheap synchronous queue check; latency-bounded
@@ -1521,7 +1540,7 @@ async function runLoopBody(
 						// result, and nothing of it runs while it streams (see below).
 						toolFreeTurn = choice === "none" && isAnthropicMessagesModel(config.getModel?.() ?? config.model);
 						turnToolChoice = choice;
-						if (toolFreeTurn) {
+						if (toolFreeTurn && !asksForNoToolCall(currentContext.messages)) {
 							const reminder = createAdditionalContextMessage(toolFreeTurnPrompt);
 							currentContext.messages.push(reminder);
 							newMessages.push(reminder);

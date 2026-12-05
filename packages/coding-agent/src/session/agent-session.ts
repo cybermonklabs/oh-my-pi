@@ -1167,6 +1167,8 @@ type ScheduledAgentContinueOptions = {
 	delayMs?: number;
 	generation?: number;
 	shouldContinue?: () => boolean;
+	/** The tool choice the continued run's first turn goes out with: a retried turn's own (see `Agent.continue`). */
+	toolChoice?: ToolChoice;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
 	onError?: (error: unknown) => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
@@ -7020,7 +7022,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a wake preparation; if the attempt ends without starting a run (`agent_start`), any preparation it committed is
 	 * cleared so a later agent-only batch never reuses it.
 	 */
-	async #continueAgent(signal?: AbortSignal): Promise<void> {
+	async #continueAgent(signal?: AbortSignal, toolChoice?: ToolChoice): Promise<void> {
 		if (this.agent.state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -7028,7 +7030,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const preparedBefore = this.#preparedRun;
 		this.#continueNeedsWakePreparation = true;
 		try {
-			await this.agent.continue(signal);
+			await this.agent.continue(signal, { toolChoice });
 		} finally {
 			this.#continueNeedsWakePreparation = false;
 			if (this.#pendingWithdrawnBatchRestore) {
@@ -7270,7 +7272,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (isAutomaticRetry && request.options.shouldContinue && !request.options.shouldContinue()) {
 						return { status: "skipped", reason: "should-continue-false" };
 					}
-					await this.#continueAgent(signal);
+					await this.#continueAgent(signal, request.options.toolChoice);
 					return { status: "completed" };
 				} catch (error) {
 					if (!(error instanceof AgentBusyError)) throw error;
