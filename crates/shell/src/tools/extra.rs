@@ -36,6 +36,12 @@
 //! `entr -r`) runs under a label of its own below the call's, so each signal
 //! reaches that command's tree alone, as one to its process group would;
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
+//!
+//! A program the lookup found whose `exec` still fails (a `#!` interpreter
+//! past `NAME_MAX`, a file busy being written) is the shell's diagnostic,
+//! unless the command asked to hear of it
+//! ([`ShellCommand::refusal_as_error`]: `env`): then the shell prints nothing
+//! and the utility gets the error, which it reports in its own words.
 
 use std::{
 	ffi::OsStr,
@@ -253,8 +259,16 @@ impl Extra {
 	}
 
 	/// `run` ended with `status`; `false` when it is not one of this call's
-	/// commands.
-	pub(super) fn on_done(&mut self, run: RunId, status: i32, signal: Option<i32>) -> bool {
+	/// commands. `refusal` is the error of its program's `exec` that failed,
+	/// for a command that asked to hear of it
+	/// ([`ShellCommand::refusal_as_error`]).
+	pub(super) fn on_done(
+		&mut self,
+		run: RunId,
+		status: i32,
+		signal: Option<i32>,
+		refusal: Option<i32>,
+	) -> bool {
 		let Some(at) = self.runs.iter().position(|r| r.id == run) else {
 			return false;
 		};
@@ -269,8 +283,9 @@ impl Extra {
 			},
 			None => CommandStatus::Exited(code),
 		};
+		let outcome = refusal.map_or(Ok(outcome), |errno| Err(io::Error::from_raw_os_error(errno)));
 		// The utility may have stopped waiting (cancelled).
-		let _ = reply.send(Ok(outcome));
+		let _ = reply.send(outcome);
 		true
 	}
 
@@ -417,6 +432,8 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	script.unexport_env = unexport_env;
 	script.source_snapshot = command.take_source_snapshot();
 	script.args = Some(args);
+	// Only the generated `exec` of a program: a builtin's failure is its own.
+	script.refusal_to_host = matches!(program, Program::Path(_)) && command.refusal_is_error();
 	// The working directory is logical, as after `cd`: `-execdir` hands over
 	// `<root>/./sub`, and the command's `$PWD` is `<root>/sub`.
 	script.cwd = command
@@ -586,9 +603,18 @@ impl Lookup {
 			};
 		}
 		let builtin = self.builtin(name);
+		// A tool or an extra given an option it does not implement goes to
+		// `PATH`'s program of its name, as ordinary dispatch defers it
+		// ([`super::defers_to_path`]), and runs where `PATH` has none; a
+		// builtin of the shell and a session command never defer.
+		let defers = || {
+			let args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
+			super::defers_to_path(args[0].as_bstr(), &args)
+		};
+		let deferred = builtin == Some(Builtin::Added) && defers();
 		// What pi adds to the shell's builtins has no program of its name to
 		// match, so `PATH` never refuses it: it runs in-process.
-		if builtin == Some(Builtin::Added) {
+		if !deferred && matches!(builtin, Some(Builtin::Added | Builtin::Session)) {
 			return Ok(Program::Builtin);
 		}
 		let path = command
@@ -616,13 +642,20 @@ impl Lookup {
 			}
 			return Ok(Program::Builtin);
 		}
-		search(path, cwd, name).map(Program::Path)
+		match search(path, cwd, name) {
+			// A deferred tool or extra whose program `PATH` lacks (`ENOENT`)
+			// runs after all, as ordinary dispatch falls back to it; where
+			// `PATH` holds one that cannot run, its error stays the answer.
+			Err(error) if deferred && error.kind() == io::ErrorKind::NotFound => Ok(Program::Builtin),
+			found => found.map(Program::Path),
+		}
 	}
 
 	/// What runs `name` in-process: an engine intrinsic or a shell the engine
 	/// runs itself (`env bash -c …`, `xargs sh -c …`), or what pi adds to
-	/// them, a tool, an extra this shell offers, or a session command of the
-	/// run in flight ([`PiHost::resolve`](crate::host::PiHost)).
+	/// them, a tool or an extra this shell offers, or a session command of the
+	/// run in flight, in the order [`PiHost::resolve`](crate::host::PiHost)
+	/// takes them.
 	fn builtin(&self, name: &OsStr) -> Option<Builtin> {
 		let name = os_bytes(name);
 		if IntrinsicId::lookup(&name, ModeId::Bash).is_some()
@@ -630,10 +663,16 @@ impl Lookup {
 		{
 			return Some(Builtin::Shell);
 		}
-		(self.config.lookup(name.as_bstr()).is_some()
+		if self.config.lookup(name.as_bstr()).is_some()
 			|| self.config.native_extra(name.as_bstr()).is_some()
-			|| self.config.commands.lookup(name.as_bstr()).is_some())
-		.then_some(Builtin::Added)
+		{
+			return Some(Builtin::Added);
+		}
+		self
+			.config
+			.commands
+			.lookup(name.as_bstr())
+			.map(|_| Builtin::Session)
 	}
 }
 
@@ -644,9 +683,15 @@ enum Builtin {
 	/// for the program of its name that `execvp` finds, so `PATH` can refuse
 	/// it ([`search`]).
 	Shell,
-	/// A tool, an extra or a session command. No program has its name, and it
-	/// runs in-process by design, so `PATH` never refuses it.
+	/// A tool or an extra. No program has its name, and it runs in-process by
+	/// design, so `PATH` never refuses it; an option it does not implement
+	/// defers it to `PATH`'s program ([`super::defers_to_path`]), and it runs
+	/// where `PATH` has none.
 	Added,
+	/// A session command of the run in flight: in-process like [`Self::Added`],
+	/// and never deferred to `PATH`, as ordinary dispatch runs it
+	/// (`Resolved::Device`).
+	Session,
 }
 
 fn has_separator(name: &OsStr) -> bool {
