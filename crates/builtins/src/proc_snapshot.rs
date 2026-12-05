@@ -2204,10 +2204,7 @@ pub struct HostProcesses {
 /// "after": a fork within one clock tick gives parent and child the same.
 #[must_use]
 pub const fn started_after(parent: (Option<u64>, u64), child: (Option<u64>, u64)) -> bool {
-	match (parent.0, child.0) {
-		(Some(parent_fork), Some(child_fork)) => parent_fork > child_fork,
-		_ => parent.1 > child.1,
-	}
+	parent.1 > child.1
 }
 
 /// One process as the chain walk sees it.
