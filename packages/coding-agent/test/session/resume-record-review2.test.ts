@@ -10,12 +10,20 @@ import {
 import {
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
+	interruptedTurnAbortOf,
+	restorableTurnReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import { isRecordedRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { isRecordedRecall, recallReducer } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import { readFromRecord } from "./reducer-readers";
+
+/** The recall reducer's answer for scope `memory` read from `compactionId`'s record, asking about `texts`. */
+const recallFromRecord = (s: SessionManager, compactionId: string, texts: string[] = []) =>
+	readFromRecord(s, compactionId, recallReducer, { scope: "memory", texts });
 
 const NOW = 1_800_000_000_000;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -67,7 +75,7 @@ describe("resume record, round 2 review", () => {
 		const v = view(s, c);
 		const full = findPersistedRecall({ getBranch: () => v.path }, "memory");
 		expect(full).toEqual({ text: "the recall", memories: [] });
-		expect(findPersistedRecall({ getBranch: () => v.partialPath }, "memory")).toEqual(full);
+		expect(recallFromRecord(s, c).persisted).toEqual(full);
 	});
 
 	it("keeps the recall the conversation carries when the compaction keeps no entry", () => {
@@ -80,7 +88,7 @@ describe("resume record, round 2 review", () => {
 		const v = view(s, c);
 		const full = findConversationRecall(v.path, () => "memory");
 		expect(full).toEqual({ text: "the recall", hidden: false });
-		expect(findConversationRecall(v.partialPath, () => "memory")).toEqual(full);
+		expect(recallFromRecord(s, c).conversation).toEqual(full);
 	});
 
 	it("finds the turn a killed process left unfinished across a compaction that keeps no entry", () => {
@@ -109,8 +117,9 @@ describe("resume record, round 2 review", () => {
 		});
 		const v = view(s, c);
 		expect(hasRestorableTurn(v.path)).toBe(true);
-		expect(hasRestorableTurn(v.partialPath)).toBe(hasRestorableTurn(v.path));
-		expect(createInterruptedTurnAbortMessage(v.partialPath)?.stopReason).toBe(
+		const restorable = readFromRecord(s, c, restorableTurnReducer, undefined);
+		expect(restorable.restorable).toBe(hasRestorableTurn(v.path));
+		expect(interruptedTurnAbortOf(restorable)?.stopReason).toBe(
 			createInterruptedTurnAbortMessage(v.path)?.stopReason,
 		);
 	});
@@ -140,7 +149,7 @@ describe("resume record, round 2 review", () => {
 		});
 		const v = view(s, c);
 		expect(hasRestorableTurn(v.path)).toBe(true);
-		expect(hasRestorableTurn(v.partialPath)).toBe(true);
+		expect(readFromRecord(s, c, restorableTurnReducer, undefined).restorable).toBe(true);
 	});
 
 	it("keeps every recall a stored prompt may end with since /clear", () => {
@@ -153,7 +162,7 @@ describe("resume record, round 2 review", () => {
 		const c = s.appendCompaction("summary", undefined, kept, 100);
 		const v = view(s, c);
 		expect(isRecordedRecall(v.path, "first recall")).toBe(true);
-		expect(isRecordedRecall(v.partialPath, "first recall")).toBe(isRecordedRecall(v.path, "first recall"));
+		expect(recallFromRecord(s, c, ["first recall"]).recorded).toEqual([isRecordedRecall(v.path, "first recall")]);
 	});
 
 	it("keeps the newest valid transfer marker when a newer one does not read", () => {
@@ -165,7 +174,7 @@ describe("resume record, round 2 review", () => {
 		const c = s.appendCompaction("summary", undefined, kept, 100);
 		const v = view(s, c);
 		expect(lastSessionTransfer(v.all)).toEqual({ kind: "departed", to: "/other/cwd" });
-		expect(lastSessionTransfer(v.resumed)).toEqual(lastSessionTransfer(v.all));
+		expect(readFromRecord(s, c, sessionFactsReducer, undefined).transfer).toEqual(lastSessionTransfer(v.all));
 	});
 
 	it("control: the same recall is found when the compaction keeps the turn", () => {
@@ -176,12 +185,8 @@ describe("resume record, round 2 review", () => {
 		s.appendMessage(assistant());
 		const c = s.appendCompaction("summary", undefined, kept, 100);
 		const v = view(s, c);
-		expect(findPersistedRecall({ getBranch: () => v.partialPath }, "memory")).toEqual(
-			findPersistedRecall({ getBranch: () => v.path }, "memory"),
-		);
-		expect(findDeliveredRecallChanges(v.partialPath, () => "memory")).toEqual(
-			findDeliveredRecallChanges(v.path, () => "memory"),
-		);
+		expect(recallFromRecord(s, c).persisted).toEqual(findPersistedRecall({ getBranch: () => v.path }, "memory"));
+		expect(recallFromRecord(s, c).changes).toEqual(findDeliveredRecallChanges(v.path, () => "memory"));
 	});
 
 	it("lets a custom tool that rebuilds its state from its own results at session start declare what it carries", () => {

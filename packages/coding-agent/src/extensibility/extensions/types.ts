@@ -103,6 +103,7 @@ import type { CarryRule, CarryRuleOptions, CarryRuleSpec } from "../../session/c
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { SessionReducer } from "../../session/session-reducers";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
 import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
@@ -2334,6 +2335,15 @@ export interface ExtensionAPI {
 	 */
 	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void;
 
+	/**
+	 * Register an open-time reader as a session reducer, whose bounded state each compaction's resume record stores.
+	 * Read it through `ctx.sessionManager.readReducer(reducer, query)`.
+	 */
+	registerSessionReducer<State, Answer, Query = void>(
+		reducer: SessionReducer<State, Answer, Query>,
+		settings?: unknown,
+	): void;
+
 	/** Execute a shell command. */
 	exec(command: string, args: string[], options?: ExecOptions): Promise<ExecResult>;
 
@@ -2742,6 +2752,8 @@ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionAction
 export interface Extension {
 	path: string;
 	resolvedPath: string;
+	/** Hash of the module bytes when imported, kept when a prepared factory is rebound. */
+	moduleHash?: string;
 	label?: string;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
@@ -2785,6 +2797,7 @@ export interface ExtensionPathEntry {
  */
 export interface PreparedExtension extends ExtensionPathEntry {
 	resolvedPath: string;
+	moduleHash?: string;
 	factory: ExtensionFactory | null;
 	error: string | null;
 }

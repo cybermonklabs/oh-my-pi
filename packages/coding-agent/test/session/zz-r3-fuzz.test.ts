@@ -47,13 +47,13 @@ import {
 	isRecordedRecall,
 	persistRecall,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
-import { observePromptCache } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { observePromptCache } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
 import {
 	checkpointStartedAtFromEntry,
 	completedRewindFromEntry,
 	isSuccessfulCheckpointEntry,
 } from "@oh-my-pi/pi-coding-agent/session/checkpoint-entries";
-import { type CarryRuleSpec, registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { getContextNotes } from "@oh-my-pi/pi-coding-agent/session/context-notes";
 import {
 	createInterruptedToolResults,
@@ -76,6 +76,11 @@ import {
 	SessionManager,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "@oh-my-pi/pi-coding-agent/session/session-stats";
+import {
+	fullReadSessionReducer,
+	registerSessionReducer,
+	type SessionReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { promptDigestOfEntry, storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import {
@@ -83,10 +88,17 @@ import {
 	getLatestTodoPhasesFromEntries,
 	getTodoHudVisibility,
 } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { fallbackRestoreReducer, newestOnPathReducer, sequenceReducer } from "./fixture-reducers";
 import { relayKinds, relayReads } from "./resume-record-relay-kinds";
+import { FENCED, onlyRecordOf, resumedCoreReaders, resumedRead, type ResumedView } from "./resumed-readers";
 
 const NOW = Date.now();
 const DAY = 24 * 60 * 60 * 1000;
+/**
+ * The time of the writes of `step`: the clock the session stamps its entries with, plus `step` seconds. A ledger time
+ * and the entry stamp beside it then come from one clock, as in a live session, and times grow with the step.
+ */
+const stepTime = (step: number): number => Date.now() + step * 1000;
 const UNRULED = "review2.fuzz.unruled";
 const UNRULED_MESSAGE = "review2.fuzz.unruled-message";
 const KEYED = "review2.fuzz.keyed";
@@ -96,31 +108,35 @@ registerCarryRule(AGED, "all", { maxAgeMs: 3 * DAY });
 /** A custom tool's results, which its extension carries the newest of. */
 const TOOL = "review2.fuzz.tool";
 registerCarryRule(TOOL, "newest");
-/** Round 3: a tool whose newest result on the path its extension carries, and one with the last three on the path. */
+/**
+ * Round 3: a tool whose newest result on the path its extension carries, and one whose last three results on the
+ * path its extension's reducer keeps.
+ */
 const TOOL_PATH = "review3.fuzz.tool-path";
 registerCarryRule(TOOL_PATH, "newest-on-path");
 const TOOL_LAST = "review3.fuzz.tool-last";
-registerCarryRule(TOOL_LAST, { rule: "all-on-path", limit: 3 });
-/** Round 3: folds whose state depends on the order of their entries, of every branch and of the path. */
-const seqFold: CarryRuleSpec = {
-	rule: "newest",
-	fold: (kept, entry) => {
-		const before = kept?.type === "custom" ? seqOf(kept.data) : [];
-		return {
-			...entry,
-			data: { seq: [...before, ...(entry.type === "custom" ? seqOf(entry.data) : [])] },
-		} as SessionEntry;
-	},
-};
+const isToolResultOf = (toolName: string) => (entry: SessionEntry) =>
+	entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === toolName;
+const TOOL_LAST_REDUCER = newestOnPathReducer("review3.fuzz.tool-last", isToolResultOf(TOOL_LAST), 3);
+registerCarryRule(TOOL_LAST, "none");
+registerSessionReducer(TOOL_LAST_REDUCER);
 function seqOf(data: unknown): number[] {
 	if (typeof data !== "object" || data === null) return [];
 	if ("seq" in data && Array.isArray(data.seq)) return data.seq as number[];
 	return "n" in data && typeof data.n === "number" ? [data.n] : [];
 }
+/** Round 3: sequences whose answer depends on the order of their entries, of every branch and of the path. */
 const SEQ = "review3.fuzz.seq";
-registerCarryRule(SEQ, seqFold);
+const SEQ_REDUCER = sequenceReducer("review3.fuzz.seq", SEQ, "file", seqOf);
+registerCarryRule(SEQ, "none");
+registerSessionReducer(SEQ_REDUCER);
 const SEQ_PATH = "review3.fuzz.seq-path";
-registerCarryRule(SEQ_PATH, { ...seqFold, rule: "newest-on-path" });
+const SEQ_PATH_REDUCER = sequenceReducer("review3.fuzz.seq-path", SEQ_PATH, "path", seqOf);
+registerCarryRule(SEQ_PATH, "none");
+registerSessionReducer(SEQ_PATH_REDUCER);
+/** An extension's fallback restore walk, through its reducer. */
+const FALLBACK_REDUCER = fallbackRestoreReducer("review3.fuzz.fallback", fallbackRestore);
+registerSessionReducer(FALLBACK_REDUCER);
 /** A message relay's and a phase tracker's kinds, with no rule declared. */
 const RELAY = relayKinds("fuzz-relay-");
 const BANKS = ["bank-a", "bank-b"];
@@ -205,7 +221,7 @@ const DIGESTS = ["d0", "d1", "d2"];
  * also hidden `memory-recall` messages, each repeating the text of some recall.
  */
 function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: boolean): void {
-	const at = NOW + step * 1000;
+	const at = stepTime(step);
 	const all = s.getEntries();
 	switch (r.int(74)) {
 		case 0:
@@ -279,7 +295,19 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 			});
 			return;
 		case 23:
-			s.appendCustomEntry("model-candidates", { selector: `candidates ${step}` });
+			// The candidates a list gave the requested model, in the shape the reader takes; one in five unreadable,
+			// which hides any older list, since the reader reads the newest entry only.
+			s.appendCustomEntry(
+				"model-candidates",
+				r.next() < 0.8
+					? {
+							role: r.pick(["session:list", "default"]),
+							primary: `anthropic/m${r.int(3)}`,
+							chain: [`openai/c${step}`],
+							...(r.next() < 0.5 && { tail: ["anthropic/t"] }),
+						}
+					: { selector: `candidates ${step}` },
+			);
 			return;
 		case 24:
 			s.appendCustomEntry("provider-fallbacks", r.next() < 0.7 ? { version: 1, fallbacks: [] } : { version: 9 });
@@ -287,7 +315,7 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 		case 25:
 			s.appendCustomEntry("model-cooldown", {
 				route: `anthropic/r${r.int(3)}`,
-				untilMs: r.next() < 0.5 ? NOW + 30 * DAY : NOW - 30 * DAY,
+				untilMs: r.next() < 0.5 ? at + 30 * DAY : at - 30 * DAY,
 				cause: "rate",
 			});
 			return;
@@ -558,6 +586,18 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 				recordedAt: new Date(at).toISOString(),
 			});
 			return;
+		case 66:
+			// A date and cwd reminder an injector placed: before a user turn or as a developer turn after one, in one of
+			// two conversations, some on a conversation's first turn or moved off an earlier anchor, one in ten unreadable.
+			s.appendCustomEntry("date-cwd-reminder", {
+				conversation: `conversation-${r.int(2)}`,
+				turn: `user#${step}`,
+				reminder: `Current date: 2026-12-${10 + r.int(3)}. Working directory: /work/${r.pick(["a", "b"])}.`,
+				placement: r.next() < 0.1 ? "aside" : r.pick(["prefix", "control"]),
+				...(r.next() < 0.3 && { firstTurn: `digest-${r.int(3)}` }),
+				...(r.next() < 0.2 && { movedFrom: `user#${step - 1}` }),
+			});
+			return;
 		default:
 			// A branch switch: to any entry, on any branch.
 			if (all.length > 0) s.branch(r.pick(all).id);
@@ -565,13 +605,27 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 }
 
 /**
+ * Before about one compaction in seven, the process was stopped first: an exit recorded after the branch's last turn,
+ * so a prompt or tool calls left without an answer are an unfinished turn whose exit was recorded.
+ */
+function stoppedBefore(s: SessionManager, r: Rng, at: number): void {
+	if (r.next() < 0.15) {
+		s.appendCustomEntry("session_exit", {
+			reason: "SIGTERM",
+			kind: "signal",
+			recordedAt: new Date(at).toISOString(),
+		});
+	}
+}
+
+/**
  * Appends a compaction at the leaf; returns its id. Most keep from one of the last entries of the path, or, for a
  * rollover, from a new request; some are native compactions that summarise every message and keep no entry, with a
  * replay-through entry and the turns appended while they ran or without; some follow a side call made just before
- * their first kept entry.
+ * their first kept entry; some follow a stop ({@link stoppedBefore}).
  */
 function compact(s: SessionManager, r: Rng, step: number): string {
-	const at = NOW + step * 1000;
+	const at = stepTime(step);
 	const roll = r.next();
 	if (roll < 0.3) {
 		if (r.next() < 0.15) s.appendResetBoundary();
@@ -580,6 +634,7 @@ function compact(s: SessionManager, r: Rng, step: number): string {
 		const messages = r.next() < 0.5 ? branch.filter(entry => entry.type === "message") : branch;
 		const through =
 			r.next() < 0.6 && messages.length >= 2 ? messages.at(-1 - r.int(Math.min(3, messages.length)))!.id : undefined;
+		stoppedBefore(s, r, at);
 		return s.appendCompaction(`native ${step}`, undefined, "", 100, {
 			preserveData: NATIVE_KEPT_NONE,
 			...(through && { providerReplayThroughEntryId: through }),
@@ -604,6 +659,7 @@ function compact(s: SessionManager, r: Rng, step: number): string {
 	const from = path[Math.max(0, path.length - 1 - r.int(4))]!;
 	// A rollover takes the request before its kept entries; any other keeps from a message or any entry near the leaf.
 	const rollover = r.next() < 0.2;
+	stoppedBefore(s, r, at);
 	return s.appendCompaction(`summary ${step}`, undefined, rollover ? kept : from.id, 100, {
 		details: rollover ? { kind: "experimental-context-rollover" } : undefined,
 	});
@@ -627,18 +683,18 @@ function builtAnew(session: SessionManager, compaction: CompactionEntry): Resume
 	});
 }
 
-/** The parts of a record a reader takes, without the id set's bits. */
+/**
+ * The parts of a record a rebuild must reproduce: the count, the id set's size and the copies. The reducers' states
+ * are not among them: a state may hold its build time, and one built on the previous record may hold less than one
+ * built from every entry. Their answers from both records are compared with the readers at every compaction of these
+ * generators (`session-reducers-compare.test.ts`).
+ */
 function comparable(record: ResumeRecord | undefined) {
 	if (!record) return undefined;
 	return {
 		entryCount: record.entryCount,
-		pathMessageCount: record.pathMessageCount,
-		usage: record.usage,
-		pinLastUsedAt: record.pinLastUsedAt,
 		idCount: record.ids?.filters.reduce((total, filter) => total + filter.count, 0),
-		carried: record.carried.map(
-			carried => `${carried.entry.id}:${carried.entry.type}:${carried.onPath}:${carried.pathMessages}`,
-		),
+		carried: record.carried.map(carried => `${carried.entry.id}:${carried.entry.type}:${carried.onPath}`),
 	};
 }
 
@@ -795,7 +851,10 @@ function readersAt(path: readonly SessionEntry[], entries: readonly SessionEntry
 		promptCache: observePromptCache(path),
 		tokens: new SessionStatsTracker({
 			agent: { state: { messages: [] } },
-			sessionManager: { getBranchView: () => path },
+			sessionManager: {
+				readReducer: (reducer: SessionReducer<unknown, unknown, undefined>) =>
+					fullReadSessionReducer(reducer, entries, path, Date.now(), undefined),
+			},
 		} as unknown as SessionStatsTrackerHost).getTokenTotals(),
 		// `#storedPrompt` looks a prompt up by its digest.
 		storedPrompts: [...storedPrompts].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
@@ -880,10 +939,26 @@ function usageOf(entries: readonly SessionEntry[]) {
 	return index.usageSnapshot();
 }
 
+/** The keys of `readersAt` whose readers read kinds their extensions' carry rules copy into the record. */
+const COPIED_KEYS = ["toolPath", "tool", "relay", "keyed", "unruledOnPath", "unruled", "aged"];
+/** Reads that the record could not serve (the typed error), by `readersAt` key, over the generated sessions. */
+const fenceHits = new Map<string, number>();
+
+/** The readers that read the record's derived state in round 4, over a full read: totals, count, pins, checkpoint. */
+function derivedAt(path: readonly SessionEntry[], entries: readonly SessionEntry[]) {
+	return {
+		usage: usageOf(entries),
+		compactionCount: entries.filter(entry => entry.type === "compaction").length,
+		pins: [...credentialPins(path)],
+		checkpoint: checkpointState(path, runningMessageCounts(path)),
+	};
+}
+
 /**
- * The differences between a full read and a resume from `compactionId`'s record, as lines; none when they agree. The
- * readers that a resume seeds from the record's derived state read it as the resume will: the usage totals, the
- * compaction count, the credential pins' last use and the checkpoint's message count.
+ * The differences between a full read and a resume from `compactionId`'s record, as lines; none when they agree. A
+ * resume reads each core reader from its reducer (the record's state plus the entries from the cut on), each
+ * extension reader whose kinds the record copies from the copies plus those entries, and each extension reader with a
+ * reducer from that reducer. A read the record cannot serve throws the typed error: it is counted, not compared.
  */
 function differences(s: SessionManager, compactionId: string): string[] {
 	const all = s.getEntries();
@@ -895,8 +970,18 @@ function differences(s: SessionManager, compactionId: string): string[] {
 	const pathCut = compactionKeptStart(path, compaction, index);
 	const fileCut = pathCut < path.length ? all.indexOf(path[pathCut]!) : all.length;
 	const resumed = [...record.carried.map(carried => carried.entry), ...all.slice(fileCut)];
-	const carriedOnPath = record.carried.filter(carried => carried.onPath);
-	const resumedPath = [...carriedOnPath.map(carried => carried.entry), ...path.slice(pathCut)];
+	const resumedPath = [
+		...record.carried.filter(carried => carried.onPath).map(carried => carried.entry),
+		...path.slice(pathCut),
+	];
+	const tail = onlyRecordOf(all.slice(fileCut), compactionId);
+	const byId = new Map(tail.map(entry => [entry.id, entry]));
+	const view: ResumedView = {
+		tail,
+		tailPath: path.slice(pathCut).map(entry => byId.get(entry.id)!),
+		record,
+		now: Date.now(),
+	};
 	const read: ReadContext = {
 		sessionId: s.getSessionId(),
 		events: path.slice(pathCut).flatMap(entry => {
@@ -909,39 +994,38 @@ function differences(s: SessionManager, compactionId: string): string[] {
 			return position.index !== -1 || position.start;
 		}),
 	};
-	const full = readersAt(path, all, read) as Record<string, unknown>;
-	const partial = readersAt(resumedPath, resumed, read) as Record<string, unknown>;
+	const full: Record<string, unknown> = { ...readersAt(path, all, read), ...derivedAt(path, all) };
+	const copied = readersAt(resumedPath, resumed, read) as Record<string, unknown>;
+	const partial: Record<string, unknown> = {
+		...resumedCoreReaders(view, read, {
+			scopes: SCOPES,
+			recallTexts: RECALL_TEXTS,
+			digests: DIGESTS,
+			banks: BANKS,
+			fallbackModel: FALLBACK_MODEL,
+			cooldownNow: NOW,
+		}),
+		...Object.fromEntries(COPIED_KEYS.map(key => [key, copied[key]])),
+		toolLast: resumedRead(view, TOOL_LAST_REDUCER, undefined),
+		seq: resumedRead(view, SEQ_REDUCER, undefined),
+		seqPath: resumedRead(view, SEQ_PATH_REDUCER, undefined),
+		fallback: resumedRead(view, FALLBACK_REDUCER, undefined),
+	};
 	const found: string[] = [];
 	for (const key of Object.keys(full)) {
+		if (!(key in partial)) {
+			found.push(`${key}: no resumed reader`);
+			continue;
+		}
+		if (partial[key] === FENCED) {
+			fenceHits.set(key, (fenceHits.get(key) ?? 0) + 1);
+			continue;
+		}
 		const a = stable(full[key]);
 		const b = stable(partial[key]);
 		if (a !== b) found.push(`${key}: full ${a.slice(0, 400)} | resumed ${b.slice(0, 400)}`);
 	}
-	const total = s.getUsageStatistics();
-	const tail = usageOf(all.slice(fileCut));
-	for (const key of Object.keys(total) as (keyof typeof total)[]) {
-		if (record.usage[key] + tail[key] !== total[key]) found.push(`usage.${key}`);
-	}
 	if (record.entryCount !== fileCut) found.push(`entryCount ${record.entryCount} != ${fileCut}`);
-	const compactions = (entries: readonly SessionEntry[]) =>
-		entries.filter(entry => entry.type === "compaction").length;
-	if (record.compactionCount + compactions(all.slice(fileCut)) !== compactions(all)) found.push("compactionCount");
-	const hashes = new Map<string, string>();
-	for (const { entry } of carriedOnPath) if (entry.type === "credential_pin") hashes.set(entry.provider, entry.hash);
-	const seed = new Map(
-		Object.entries(record.pinLastUsedAt).map(([provider, lastUsedAt]) => [
-			provider,
-			{ hash: hashes.get(provider)!, lastUsedAt },
-		]),
-	);
-	if (stable([...credentialPins(path.slice(pathCut), seed)]) !== stable([...credentialPins(path)])) found.push("pins");
-	const counts = [
-		...carriedOnPath.map(carried => carried.pathMessages!),
-		...runningMessageCounts(path.slice(pathCut), record.pathMessageCount),
-	];
-	if (stable(checkpointState(resumedPath, counts)) !== stable(checkpointState(path, runningMessageCounts(path)))) {
-		found.push("checkpoint");
-	}
 	return found;
 }
 
@@ -1017,10 +1101,12 @@ function byReader(failures: readonly string[]): string[] {
 describe("resume record, round 3 review: generated sessions with new sequences", () => {
 	it("gives each reader what a full read gives, 400 seeds", () => {
 		expect(byReader(generatedDifferences(400, false))).toEqual([]);
+		console.log(`reads the record could not serve, by reader: ${JSON.stringify(Object.fromEntries(fenceHits))}`);
 	}, 300_000);
 
 	it("does so too with hidden memory-recall messages, 400 seeds", () => {
 		expect(byReader(generatedDifferences(400, true))).toEqual([]);
+		console.log(`reads the record could not serve, by reader: ${JSON.stringify(Object.fromEntries(fenceHits))}`);
 	}, 300_000);
 });
 
@@ -1054,10 +1140,7 @@ describe("debug", () => {
 					"  carried SEQ:",
 					c.resume?.carried
 						.filter(i => isCustom(SEQ)(i.entry))
-						.map(
-							i =>
-								`${i.entry.id}:${i.onPath}:${i.derived}:${JSON.stringify(i.entry.type === "custom" ? i.entry.data : 0)}`,
-						)
+						.map(i => `${i.entry.id}:${i.onPath}:${JSON.stringify(i.entry.type === "custom" ? i.entry.data : 0)}`)
 						.join(" "),
 				);
 				const cut = compactionKeptStart(path, c, path.indexOf(c));
@@ -1208,3 +1291,5 @@ describe("e2e", () => {
 		expect(found).toEqual([]);
 	}, 1_200_000);
 });
+
+export { appendRandom, compact, seeded };

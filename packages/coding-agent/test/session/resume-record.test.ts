@@ -3,61 +3,44 @@ import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import { findUnfinishedRecord, retainedEntryId, toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
-import {
-	findConversationRecall,
-	findDeliveredRecallChanges,
-	findPersistedRecall,
-} from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
-import {
-	checkpointStartedAtFromEntry,
-	completedRewindFromEntry,
-	isSuccessfulCheckpointEntry,
-} from "@oh-my-pi/pi-coding-agent/session/checkpoint-entries";
+import { toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import { approvedPlanFileOf } from "@oh-my-pi/pi-coding-agent/session/cold-message";
-import {
-	type CarryRuleSpec,
-	carryOf,
-	compactionRolloverRequest,
-	registerCarryRule,
-} from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
-import { getContextNotes } from "@oh-my-pi/pi-coding-agent/session/context-notes";
-import { readSessionExit } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import { readModelMentions } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
+import { type CarryRuleSpec, carryOf, registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import {
 	buildResumeRecord,
 	RESUME_RECORD_MAX_BYTES,
 	readResumeIdSet,
 	readResumeRecord,
 } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import { readModelCandidatesEntry } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
-import { buildSessionContext, getReadableCompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import {
+	buildSessionContext,
+	getReadableCompactionEntry,
+	modelContextReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-context";
 import {
 	type CompactionEntry,
 	CURRENT_SESSION_VERSION,
-	entriesAfterLatestReset,
 	RESUME_RECORD_VERSION,
-	RESUME_STAND_IN_CUSTOM_TYPE,
 	type ResumeRecord,
 	type SessionEntry,
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import {
-	extractSessionInit,
-	SessionEntryIndex,
-	SessionManager,
-} from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { promptDigestOfEntry, storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { decodeReducerState, sessionReducerIdentities } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
-import {
-	createTodoHudStateData,
-	getLatestTodoPhasesFromEntries,
-	getTodoHudVisibility,
-} from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { createTodoHudStateData, getLatestTodoPhasesFromEntries } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import { readFromRecord, resumedReaderDifferences } from "./reducer-readers";
+import {
+	CARD_TIMES_REDUCER,
+	CARD_TYPE,
+	FALLBACK_REDUCER,
+	FOLDED_CARD_REDUCER,
+	FOLDED_CARD_TYPE,
+	fallbackRestoreView,
+} from "./resume-record-reducers";
 
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.now();
@@ -234,83 +217,13 @@ function resumedView(session: SessionManager, compactionId: string) {
 		entries,
 		path,
 		record,
-		/** The request a context-rollover compaction takes from before its cut, which only its record carries. */
-		requestId: path[compactionRolloverRequest(path, compaction, compactionIndex)]?.id,
 		pathCut,
 		fileCut,
-		/** The path a resume builds: the record's copies on the path, then the path from the cut on. */
+		/** The record's copies on the path, then the path from the cut on: what the extensions' rule kinds read. */
 		resumedPath: [...carriedOnPath.map(carried => carried.entry), ...path.slice(pathCut)],
-		/** The `message` entries on the resumed path up to and including each of its entries. */
-		resumedCounts: [
-			...carriedOnPath.map(carried => carried.pathMessages!),
-			...runningMessageCounts(path.slice(pathCut), record.pathMessageCount),
-		],
 		/** The entries a resume holds: the record's copies, then every entry from the cut on. */
 		resumedEntries: [...record.carried.map(carried => carried.entry), ...entries.slice(fileCut)],
 	};
-}
-
-function runningMessageCounts(entries: readonly SessionEntry[], from = 0): number[] {
-	let count = from;
-	return entries.map(entry => (entry.type === "message" ? ++count : count));
-}
-
-/**
- * A replay of the fallback restore read of an extension (`newestModelChange`): the newest model change on the
- * branch, the one before it, the change a run of live fallbacks before it started from, the thinking level in force
- * before that run (`"auto"` with none), and the newest thinking level.
- */
-function fallbackRestoreView(branch: readonly SessionEntry[]) {
-	const changeBefore = (end: number) =>
-		branch.findLastIndex((entry, index) => index < end && entry.type === "model_change");
-	const levelBefore = (end: number) => {
-		const at = branch.findLastIndex((entry, index) => index < end && entry.type === "thinking_level_change");
-		if (at < 0) return "auto";
-		const entry = branch[at]!;
-		const level = entry.type === "thinking_level_change" ? (entry.configured ?? entry.thinkingLevel) : undefined;
-		return typeof level === "string" && level !== "" ? level : undefined;
-	};
-	const isLiveFallback = (entry: SessionEntry) =>
-		entry.type === "model_change" && entry.role === "fallback" && entry.resolvedModelIsFallback === true;
-	const at = changeBefore(branch.length);
-	if (at < 0) return undefined;
-	let start = at;
-	for (let index = changeBefore(at); index >= 0 && isLiveFallback(branch[index]!); index = changeBefore(index)) {
-		start = index;
-	}
-	return {
-		entry: branch[at]!.id,
-		previous: branch[changeBefore(at)]?.id,
-		walkedFrom: branch[changeBefore(start)]?.id,
-		walkedFromLevel: levelBefore(start),
-		currentLevel: levelBefore(branch.length),
-	};
-}
-
-/**
- * A replay of `SessionTools.#recordedHold`'s fold for `digest`: from the newest prompt digest record on the branch
- * naming another prompt, the earliest hold record of `digest` in file order, reset by a hold end of `digest`.
- */
-function recordedHoldSince(branch: readonly SessionEntry[], entries: readonly SessionEntry[], digest: string) {
-	const other = branch.findLastIndex(entry => {
-		const recorded = promptDigestOfEntry(entry);
-		return recorded !== null && recorded !== digest;
-	});
-	let since: number | undefined;
-	for (let index = other < 0 ? 0 : entries.indexOf(branch[other]!) + 1; index < entries.length; index++) {
-		const entry = entries[index]!;
-		const data = dataOf(entry);
-		if (isCustom("system-prompt-hold-end")(entry) && data.digest === digest) since = undefined;
-		else if (isCustom("system-prompt-hold")(entry) && data.digest === digest && typeof data.since === "number") {
-			since = Math.min(data.since, since ?? data.since);
-		}
-	}
-	return since;
-}
-
-/** Each entry with its `parentId` set to the one before it, as a resume links the copies before the cut. */
-function linked(entries: readonly SessionEntry[]): SessionEntry[] {
-	return entries.map((entry, index) => ({ ...entry, parentId: index === 0 ? null : entries[index - 1]!.id }));
 }
 
 function usageOf(entries: readonly SessionEntry[]) {
@@ -319,74 +232,6 @@ function usageOf(entries: readonly SessionEntry[]) {
 	return index.usageSnapshot();
 }
 
-/** `SessionManager.getCredentialPins` over `path`, starting from `seed`. */
-function credentialPins(path: readonly SessionEntry[], seed = new Map<string, { hash: string; lastUsedAt: number }>()) {
-	const pins = new Map([...seed].map(([provider, pin]) => [provider, { ...pin }]));
-	for (const entry of path) {
-		if (entry.type === "credential_pin") {
-			pins.set(entry.provider, { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() });
-		} else if (entry.type === "message" && entry.message.role === "assistant") {
-			const pin = pins.get(entry.message.provider);
-			if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
-		}
-	}
-	return pins;
-}
-
-/** `AgentSession`'s checkpoint rehydration over `path`, `counts` giving the path messages up to each entry. */
-function checkpointState(path: readonly SessionEntry[], counts: readonly number[]) {
-	let completed: unknown;
-	let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
-	path.forEach((entry, index) => {
-		if (isSuccessfulCheckpointEntry(entry)) {
-			completed = undefined;
-			pending = {
-				entryId: entry.id,
-				startedAt: checkpointStartedAtFromEntry(entry) ?? entry.timestamp,
-				messageCount: counts[index]!,
-			};
-			return;
-		}
-		const done = completedRewindFromEntry(entry);
-		if (done) {
-			completed = done;
-			pending = undefined;
-		}
-	});
-	return { completed, pending };
-}
-
-/** `AgentSession`'s plan approval: the newest mode change that enters plan mode or names an approved plan. */
-function planApproval(path: readonly SessionEntry[]): string | null {
-	for (let index = path.length - 1; index >= 0; index--) {
-		const entry = path[index]!;
-		if (entry.type !== "mode_change") continue;
-		if (entry.mode === "plan" || entry.mode === "plan_paused") return null;
-		const planFile = approvedPlanFileOf(entry);
-		if (planFile !== null) return planFile;
-	}
-	return null;
-}
-
-const isType = (type: string) => (entry: SessionEntry) => entry.type === type;
-/** An entry's type, and for a `custom` entry or a `custom_message` its `customType`. */
-const kindOf = (entry: SessionEntry) =>
-	entry.type === "custom" || entry.type === "custom_message" ? `${entry.type}:${entry.customType}` : entry.type;
-/** The kinds the readers' selections keep past the carry rules (`selectCarried` in resume-record.ts). */
-const READER_SELECTED: ReadonlySet<string> = new Set([
-	"message",
-	"model_usage",
-	"compaction",
-	"model_change",
-	"thinking_level_change",
-	"custom:memory_recall",
-	"custom_message:memory-recall",
-	"custom:hindsight_retain",
-	"custom:hindsight_append",
-	"custom:hindsight_retain_pending",
-	"custom:hindsight_append_pending",
-	"custom:tool_execution_start",
-]);
 const isCustom = (customType: string) => (entry: SessionEntry) =>
 	(entry.type === "custom" || entry.type === "custom_message") && entry.customType === customType;
 const dataOf = (entry: SessionEntry): Record<string, unknown> =>
@@ -403,120 +248,41 @@ const ids = (entries: readonly SessionEntry[]) => entries.map(entry => entry.id)
  */
 function expectResumeMatchesFullRead(session: SessionManager, compactionId: string): ResumeRecord {
 	const view = resumedView(session, compactionId);
-	const { entries, path, record, pathCut, fileCut, resumedPath, resumedEntries } = view;
+	const { entries, path, record, pathCut, fileCut, resumedEntries } = view;
 	const scope = entries.slice(0, fileCut);
 	const pathScope = path.slice(0, pathCut);
 
-	// Totals: the scope's, and with the entries from the cut on, the session's.
+	// The count and the id set: the scope's.
 	expect(record.version).toBe(RESUME_RECORD_VERSION);
 	expect(record.entryCount).toBe(scope.length);
-	expect(record.pathMessageCount).toBe(pathScope.filter(isType("message")).length);
-	expect(record.usage).toEqual(usageOf(scope));
 	expect(record.sessionId).toBe(session.getSessionId());
 	const holdsId = readResumeIdSet(record.ids!);
 	expect(scope.every(entry => holdsId(entry.id))).toBe(true);
 	expect(record.ids!.filters.reduce((total, filter) => total + filter.count, 0)).toBe(scope.length);
-	const tail = usageOf(entries.slice(fileCut));
-	const total = session.getUsageStatistics();
-	for (const key of Object.keys(total) as (keyof typeof total)[])
-		expect(record.usage[key] + tail[key]).toBe(total[key]);
 
-	// Copies: verbatim, marked on the path or not, with the path messages up to each.
+	// Copies: verbatim, marked on the path or not, each chosen by an extension's carry rule; no core kind is copied.
 	const pathIds = new Set(ids(pathScope));
-	const counts = new Map(pathScope.map((entry, index) => [entry.id, runningMessageCounts(pathScope)[index]]));
 	const byId = new Map(entries.map(entry => [entry.id, entry]));
 	for (const carried of record.carried) {
 		const entry = byId.get(carried.entry.id)!;
 		expect(entries.indexOf(entry)).toBeLessThan(fileCut);
 		expect(carried.entry).toEqual(JSON.parse(JSON.stringify(entry)));
 		expect(carried.onPath).toBe(pathIds.has(entry.id));
-		expect(carried.pathMessages).toBe(carried.onPath ? counts.get(entry.id) : undefined);
-		// Each copy is chosen by a carry rule, by a reader's selection (a message, a tool start marker after the newest
-		// reply, a side call or the entry bounding the usage window, a model change of the fallback walk, a Hindsight
-		// record, a recall or a hidden recall), or named by the compaction (the rollover request).
-		expect(carryOf(entry).rule !== "none" || READER_SELECTED.has(kindOf(entry)) || entry.id === view.requestId).toBe(
-			true,
-		);
+		expect(carryOf(entry).rule).not.toBe("none");
 	}
 	expect(ids(record.carried.map(carried => carried.entry))).toEqual(
 		ids(scope).filter(id => record.carried.some(carried => carried.entry.id === id)),
 	);
 
-	// The model context, and each reader of the path at open.
-	const resumedContext = buildSessionContext(linked(resumedPath), path.at(-1)!.id);
-	expect(resumedContext).toEqual(buildSessionContext([...path], path.at(-1)!.id));
-	const pinHashes = new Map<string, string>();
-	for (const { entry, onPath } of record.carried) {
-		if (onPath && entry.type === "credential_pin") pinHashes.set(entry.provider, entry.hash);
-	}
-	const seed = new Map(
-		Object.entries(record.pinLastUsedAt).map(([provider, lastUsedAt]) => [
-			provider,
-			{ hash: pinHashes.get(provider)!, lastUsedAt },
-		]),
-	);
-	expect(record.pinLastUsedAt).toEqual(
-		Object.fromEntries([...credentialPins(pathScope)].map(([p, pin]) => [p, pin.lastUsedAt])),
-	);
-	expect(credentialPins(path.slice(pathCut), seed)).toEqual(session.getCredentialPins());
-	expect(checkpointState(resumedPath, view.resumedCounts)).toEqual(checkpointState(path, runningMessageCounts(path)));
-	expect(planApproval(resumedPath)).toBe(planApproval(path));
-	expect(getLatestTodoPhasesFromEntries([...resumedPath])).toEqual(getLatestTodoPhasesFromEntries([...path]));
-	expect(getContextNotes(resumedPath)).toEqual(getContextNotes(path));
-	expect(readModelMentions(resumedPath)).toEqual(readModelMentions(path));
-	expect(findPersistedRecall({ getBranch: () => [...resumedPath] }, "memory")).toEqual(
-		findPersistedRecall({ getBranch: () => [...path] }, "memory"),
-	);
-	for (const pick of [
-		isType("title_change"),
-		isType("reset_boundary"),
-		isType("mode_change"),
-		isCustom("goal-completed"),
-		isCustom("system-prompt-digest"),
-		isCustom("tool-definitions-digest"),
-	]) {
-		expect(resumedPath.findLast(pick)?.id).toBe(path.findLast(pick)?.id);
-	}
-	const phases = getLatestTodoPhasesFromEntries([...path]);
-	expect(getTodoHudVisibility([...resumedPath], phases)).toBe(getTodoHudVisibility([...path], phases));
-	expect(readModelCandidatesEntry(resumedPath)).toEqual(readModelCandidatesEntry(path));
-	expect(fallbackRestoreView(resumedPath)).toEqual(fallbackRestoreView(path));
-	expect(findConversationRecall(resumedPath, () => "memory")).toEqual(findConversationRecall(path, () => "memory"));
-	expect(findDeliveredRecallChanges(resumedPath, () => "memory")).toEqual(
-		findDeliveredRecallChanges(path, () => "memory"),
-	);
-	for (const digest of new Set(path.flatMap(entry => promptDigestOfEntry(entry) ?? []))) {
-		expect(recordedHoldSince(resumedPath, resumedEntries, digest)).toBe(recordedHoldSince(path, entries, digest));
-	}
-	const storedPrompts = (branch: readonly SessionEntry[]) => {
-		const prompts = new Map<string, unknown>();
-		for (const entry of branch) {
-			const stored = storedPromptOfEntry(entry);
-			if (stored) prompts.set(stored.digest, stored);
-		}
-		return prompts;
-	};
-	expect(storedPrompts(resumedPath)).toEqual(storedPrompts(path));
-	expect(ids(entriesAfterLatestReset(resumedPath).filter(isCustom("date-cwd-reminder")))).toEqual(
-		ids(entriesAfterLatestReset(path).filter(isCustom("date-cwd-reminder"))),
-	);
-
-	// Each reader of every branch at open.
-	expect(path.map(readSessionExit).findLast(exit => exit)).toEqual(
-		resumedPath.map(readSessionExit).findLast(exit => exit),
-	);
-	expect(lastSessionTransfer(resumedEntries)).toEqual(lastSessionTransfer(entries));
-	expect(resumedEntries.findLast(isCustom("provider-fallbacks"))?.id).toBe(
-		entries.findLast(isCustom("provider-fallbacks"))?.id,
-	);
-	expect(extractSessionInit(resumedEntries)).toEqual(extractSessionInit(entries));
-	for (const scope of ["bank-0", "bank-1"]) {
-		expect(retainedEntryId(resumedEntries, scope)).toBe(retainedEntryId(entries, scope));
-		expect(findUnfinishedRecord(resumedEntries, scope)?.data).toEqual(findUnfinishedRecord(entries, scope)?.data);
-	}
-	const running = (all: readonly SessionEntry[]) =>
-		ids(all.filter(entry => isCustom("model-cooldown")(entry) && Number(dataOf(entry).untilMs) > NOW));
-	expect(running(resumedEntries)).toEqual(running(entries));
+	// Each core reader at open, from its reducer read from the record plus the entries from the cut on: the full
+	// read's answer, or the typed error where the read reaches past what the record retains (the read then reads every
+	// entry). The recall texts the comparison asks of every scope include ones this session never recorded, which a
+	// bounded recall state cannot tell from texts it dropped.
+	const { differences, fenced } = resumedReaderDifferences(session, compactionId);
+	expect(differences).toEqual([]);
+	expect(fenced.filter(line => !line.includes("a recall text from before the cut"))).toEqual([]);
+	// The extensions' readers: the fallback restore walk from its reducer, the rule kinds from the copies.
+	expect(readFromRecord(session, compactionId, FALLBACK_REDUCER, undefined)).toEqual(fallbackRestoreView(path));
 	const anywhere = [EXT_TYPE, NOTE_TYPE, UNRULED_TYPE];
 	for (const customType of anywhere) {
 		expect(ids(resumedEntries.filter(isCustom(customType)))).toEqual(ids(entries.filter(isCustom(customType))));
@@ -528,10 +294,13 @@ function expectResumeMatchesFullRead(session: SessionManager, compactionId: stri
  * A session with every entry kind, a side branch, a late usage record off the
  * path, and three compactions: two on the main line, one on a branch that
  * leaves the second. Each record is checked as it is written, but for those
- * written after `beforeSecondCompaction` changes the first record.
+ * written after `beforeSecondCompaction` changes the first record. Unless
+ * `patchBeforeCut` is false, a patch between the first two compactions changes
+ * an entry before the first one's cut, so the second record is built anew.
  */
 async function generatedSession(options?: {
 	beforeSecondCompaction?: (session: SessionManager, firstCompaction: string) => void;
+	patchBeforeCut?: boolean;
 }) {
 	const session = SessionManager.inMemory();
 	session.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read"] });
@@ -574,8 +343,10 @@ async function generatedSession(options?: {
 	const r1 = expectResumeMatchesFullRead(session, c1);
 
 	appendEveryKind(session, 4);
-	// A patch of a copy the first record holds, which the next record must carry patched.
-	await session.patchEntries([{ entryId: third.note, entry: { content: "note 3, shortened" } }]);
+	// A patch of an entry before the first cut: the next record folds every entry anew, and carries the copy patched.
+	if (options?.patchBeforeCut !== false) {
+		await session.patchEntries([{ entryId: third.note, entry: { content: "note 3, shortened" } }]);
+	}
 	await session.setSessionName("Second title", "user");
 	session.appendModelChange("anthropic/claude-opus-4-1");
 	const branchPoint = session.appendMessage(user("branch from here", NOW + 9100));
@@ -622,28 +393,24 @@ describe("compaction resume records", () => {
 		appendEveryKind(session, 7);
 		expectResumeMatchesFullRead(session, c3);
 
-		// The copies follow the carry rules: the newest of a kind on the path, every running cooldown, never a label;
-		// of the thinking levels, the newest and the one before each model change a fallback restore walks back through.
+		// The copies follow the carry rules: no core kind is copied, its readers read their reducers' states.
 		const kinds = (record: ResumeRecord) => record.carried.map(carried => carryOf(carried.entry).kind);
 		for (const record of [r1, r2, r3]) {
 			expect(kinds(record)).not.toContain("label");
 			expect(kinds(record)).not.toContain("model_usage");
-			const changes = kinds(record).filter(kind => kind === "model_change").length;
-			expect(kinds(record).filter(kind => kind === "thinking_level_change").length).toBeLessThanOrEqual(changes + 1);
+			expect(kinds(record)).not.toContain("model_change");
+			expect(kinds(record)).not.toContain("thinking_level_change");
 			expect(
 				record.carried.some(c => isCustom("model-cooldown")(c.entry) && Number(dataOf(c.entry).untilMs) < NOW),
 			).toBe(false);
-			const roles = record.carried.flatMap(({ entry }) =>
-				entry.type === "model_change" ? [entry.role ?? "default"] : [],
-			);
-			expect(roles).toContain("smol");
 		}
-		// The context-rollover compaction carries the request its context takes from before its cut.
-		const requests = (record: ResumeRecord) =>
-			record.carried.flatMap(({ entry }) =>
-				entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
-			);
-		expect(requests(r3)).toContain("the rollover request");
+		// The model roles the context reads from before the cut, and the request a context-rollover compaction's
+		// context takes from before its cut, come from the model context reducer's state in the record.
+		const context = readFromRecord(session, c3, modelContextReducer, undefined);
+		expect(Object.keys(context.models)).toContain("smol");
+		expect(
+			context.messages.some(message => message.role === "user" && message.content === "the rollover request"),
+		).toBe(true);
 		const sizes = [r1, r2, r3].map(record => Buffer.byteLength(JSON.stringify(record), "utf8"));
 		for (const size of sizes) expect(size).toBeLessThan(RESUME_RECORD_MAX_BYTES);
 		console.log(`resume record sizes (bytes): ${sizes.join(", ")}`);
@@ -685,8 +452,11 @@ describe("compaction resume records", () => {
 		const c2 = session.appendCompaction("two", undefined, keptSecond, 10, {
 			details: { kind: "experimental-context-rollover" },
 		});
-		const record = expectResumeMatchesFullRead(session, c2);
-		expect(record.carried.find(c => c.entry.id === request)).toMatchObject({ onPath: true, pathMessages: 1 });
+		expectResumeMatchesFullRead(session, c2);
+		const context = readFromRecord(session, c2, modelContextReducer, undefined);
+		const requestEntry = session.getEntry(request);
+		if (requestEntry?.type !== "message") throw new Error("the request is a message");
+		expect(context.messages).toContainEqual(requestEntry.message);
 	});
 
 	it("gives a model that cannot replay the newest compaction the context of the older compaction's record", () => {
@@ -726,8 +496,7 @@ describe("compaction resume records", () => {
 		] as const) {
 			expect(getReadableCompactionEntry(path, model)?.id).toBe(compactionId);
 			const full = buildSessionContext([...path], leaf, undefined, { model });
-			const { resumedPath } = resumedView(session, compactionId);
-			expect(buildSessionContext(linked(resumedPath), leaf, undefined, { model })).toEqual(full);
+			expect(readFromRecord(session, compactionId, modelContextReducer, { model })).toEqual(full);
 			contexts.push(full);
 		}
 		expect(contexts[0]).not.toEqual(contexts[1]);
@@ -775,7 +544,10 @@ describe("compaction resume records", () => {
 		const record = readResumeRecord(first, session.getSessionId())!;
 		expect(record.entryCount).toBe(140_000);
 		expect(record.ids).toBeUndefined();
-		expect(record.carried.map(carried => carried.entry.type)).toContain("model_change");
+		// Without its id set the record still serves the readers: the model the context reads from before the cut.
+		expect(readFromRecord(session, first.id, modelContextReducer, undefined).models).toEqual(
+			buildSessionContext(session.getEntries(), session.getLeafId()).models,
+		);
 		const call = warn.mock.calls.find(([message]) => String(message).includes("without its id set"));
 		const { bytes, idSetBytes, capBytes } = call![1] as { bytes: number; idSetBytes: number; capBytes: number };
 		expect(idSetBytes).toBeGreaterThan(capBytes);
@@ -796,19 +568,24 @@ describe("compaction resume records", () => {
 		expect(first.resume!.sessionId).toBe(session.getSessionId());
 		expect(readResumeRecord(first, session.getSessionId())).toBeDefined();
 		expect(readResumeRecord(first, "another-session")).toBeUndefined();
-		// As a fork an older build copied would hold it: another session's record, with that session's totals.
+		// As a fork an older build copied would hold it: another session's record, with a copy only it holds.
 		const copied = first.resume!;
 		copied.sessionId = "another-session";
-		copied.usage.input += 1000;
+		const timestamp = new Date(NOW).toISOString();
+		const marker: SessionEntry = { type: "custom", customType: EXT_TYPE, id: "fork0001", parentId: null, timestamp };
+		copied.carried = [...copied.carried, { entry: marker, onPath: false }];
 		first.resume = copied;
 		const second = session.getEntry(
 			session.appendCompaction("two", undefined, session.appendMessage(user("kept two", NOW + 2)), 10),
 		) as CompactionEntry;
+		expect(second.resume!.carried.map(item => item.entry.id)).not.toContain("fork0001");
 		const before = session.getEntries().slice(0, second.resume!.entryCount);
-		expect(second.resume!.usage).toEqual(usageOf(before));
+		expect((decodeReducerState(second.resume!.reducers, usageReducer.id) as { totals: unknown }).totals).toEqual(
+			usageOf(before),
+		);
 	});
 
-	it("refuses a record with a negative or fractional count, an empty or short id set, or a copy past its counts", () => {
+	it("refuses a record with a negative count, an empty or short id set, a build time or a state it cannot read, or a copy that is no entry", () => {
 		const session = SessionManager.inMemory();
 		session.appendMessage(user("older", NOW));
 		const compaction = session.getEntry(
@@ -822,23 +599,17 @@ describe("compaction resume records", () => {
 			return readResumeRecord({ ...compaction, resume: record }, sessionId);
 		};
 		expect(changed(record => (record.entryCount = -1))).toBeUndefined();
-		expect(changed(record => (record.pathMessageCount = 0.5))).toBeUndefined();
+		expect(changed(record => (record.entryCount = 0.5))).toBeUndefined();
 		expect(changed(record => (record.ids!.filters = []))).toBeUndefined();
 		expect(changed(record => (record.ids!.filters[0]!.bits = ""))).toBeUndefined();
 		expect(changed(record => (record.ids!.filters[0]!.count += 1))).toBeUndefined();
-		expect(changed(record => (record.usage.cost = Number.NaN))).toBeUndefined();
-		const pastCount = changed(record => {
-			const timestamp = new Date(NOW).toISOString();
-			const entry: SessionEntry = {
-				type: "custom",
-				customType: EXT_TYPE,
-				id: "copy0001",
-				parentId: null,
-				timestamp,
-			};
-			record.carried = [{ entry, onPath: true, pathMessages: record.pathMessageCount + 1 }];
+		expect(changed(record => (record.builtAt = Number.NaN))).toBeUndefined();
+		expect(changed(record => (record.reducers.states[usageReducer.id] = "AAAA"))).toBeUndefined();
+		expect(changed(record => delete record.reducers.states[usageReducer.id])).toBeUndefined();
+		const noEntry = changed(record => {
+			record.carried = [{ entry: { id: 1 } as unknown as SessionEntry, onPath: true }];
 		});
-		expect(pastCount).toBeUndefined();
+		expect(noEntry).toBeUndefined();
 		// A record without its id set (one past its cap) is read: the older entries load before an id is minted.
 		expect(changed(record => delete record.ids)).toBeDefined();
 	});
@@ -871,28 +642,30 @@ describe("compaction resume records", () => {
 		expect(() => registerCarryRule(keyed, "newest", { maxAgeMs: -1 })).toThrow("positive number");
 	});
 
-	it("builds a second compaction's record from the first one's", async () => {
+	it("builds a second compaction's record from the first one's, and anew where a patch after the first cut changed an entry before it", async () => {
 		const marker = "fake0001";
-		const { session, c2 } = await generatedSession({
-			beforeSecondCompaction: (current, c1) => {
-				// Only the first record holds this copy and these totals: a record built anew could not have them.
-				const compaction = current.getEntry(c1) as CompactionEntry;
-				const record = compaction.resume!;
-				const timestamp = new Date(NOW).toISOString();
-				record.carried = [
-					...record.carried,
-					{
-						entry: { type: "custom", customType: EXT_TYPE, id: marker, parentId: null, timestamp, data: {} },
-						onPath: false,
-					},
-				];
-				record.usage.input += 1000;
-				compaction.resume = record;
-			},
-		});
-		const second = (session.getEntry(c2) as CompactionEntry).resume!;
-		expect(second.carried.map(carried => carried.entry.id)).toContain(marker);
-		expect(second.usage.input).toBe(usageOf(session.getEntries().slice(0, second.entryCount)).input + 1000);
+		/** Only the first record holds this copy: a record built anew could not have it. */
+		const addMarker = (current: SessionManager, c1: string) => {
+			const compaction = current.getEntry(c1) as CompactionEntry;
+			const record = compaction.resume!;
+			const timestamp = new Date(NOW).toISOString();
+			record.carried = [
+				...record.carried,
+				{
+					entry: { type: "custom", customType: EXT_TYPE, id: marker, parentId: null, timestamp, data: {} },
+					onPath: false,
+				},
+			];
+			compaction.resume = record;
+		};
+		const built = await generatedSession({ beforeSecondCompaction: addMarker, patchBeforeCut: false });
+		expect(
+			(built.session.getEntry(built.c2) as CompactionEntry).resume!.carried.map(item => item.entry.id),
+		).toContain(marker);
+		const patched = await generatedSession({ beforeSecondCompaction: addMarker });
+		expect(
+			(patched.session.getEntry(patched.c2) as CompactionEntry).resume!.carried.map(item => item.entry.id),
+		).not.toContain(marker);
 	});
 
 	it("builds the same record from the previous one as from every entry before the cut", async () => {
@@ -913,7 +686,7 @@ describe("compaction resume records", () => {
 			path,
 			compaction: { ...compaction, resume: undefined },
 			copy: entry => JSON.parse(JSON.stringify(entry)),
-			now: NOW,
+			now: compaction.resume!.builtAt,
 		});
 		expect(anew).toEqual(compaction.resume);
 	});
@@ -1006,11 +779,9 @@ describe("compaction resume records", () => {
 		const broken = (part: string) => () => {
 			throw new Error(`${part} broke`);
 		};
-		const rules: [string, "accepts" | "key" | "project" | "fold", CarryRuleSpec][] = [
+		const rules: [string, "accepts" | "key", CarryRuleSpec][] = [
 			["test.resume-record.throwing-accepts", "accepts", { rule: "newest", accepts: broken("accepts") }],
 			["test.resume-record.throwing-key", "key", { rule: "newest", key: broken("key") }],
-			["test.resume-record.throwing-project", "project", { rule: "all", project: broken("project") }],
-			["test.resume-record.throwing-fold", "fold", { rule: "newest", fold: broken("fold") }],
 		];
 		for (const [kind, part, spec] of rules) {
 			registerCarryRule(kind, spec);
@@ -1032,8 +803,8 @@ describe("compaction resume records", () => {
 		}
 	});
 
-	it("carries the entry that holds the path's newest time where the clock went back, and none where it did not", () => {
-		const card = "test.resume-record.card";
+	it("gives an extension's card-time reader, through its reducer, a full read's answer where the clock went back, and copies no core entry", () => {
+		const card = CARD_TYPE;
 		/** An extension's reader dating `event`'s first card on `branch` by the newest message time up to it. */
 		const cardTime = (branch: readonly SessionEntry[], event: string) => {
 			let newest = Number.NEGATIVE_INFINITY;
@@ -1045,12 +816,12 @@ describe("compaction resume records", () => {
 			}
 			return undefined;
 		};
-		const carriedIds = (record: ResumeRecord) => record.carried.map(item => item.entry.id);
+		const cardTimes = CARD_TIMES_REDUCER;
 		for (const clockGoesBack of [true, false]) {
 			setSystemTime(new Date(NOW + HOUR));
 			const session = SessionManager.inMemory();
 			session.appendModelChange("anthropic/claude-sonnet-4-5");
-			// A tool result, which no other selection carries, holds the newest time when the clock goes back after it.
+			// A tool result holds the newest time when the clock goes back after it.
 			const high = session.appendMessage(toolResult("read", {}, NOW + HOUR));
 			setSystemTime(new Date(clockGoesBack ? NOW - 30 * HOUR : NOW + 2 * HOUR));
 			session.appendMessage(assistant("the reply", "anthropic", NOW));
@@ -1059,59 +830,46 @@ describe("compaction resume records", () => {
 			const kept = session.appendMessage(user("kept", NOW));
 			const id = session.appendCompaction("summary", undefined, kept, 10);
 			session.appendCustomMessageEntry(card, "the card again", true, { event: "e1" });
+			session.appendCustomMessageEntry(card, "a later card", true, { event: "e2" });
 			setSystemTime();
 			const view = resumedView(session, id);
-			expect(cardTime(view.resumedPath, "e1")).toBe(cardTime(view.path, "e1"));
-			expect(carriedIds(view.record).includes(high)).toBe(clockGoesBack);
+			for (const event of ["e1", "e2"]) {
+				// Read at a time after the record's build, which the session's clock put two hours ahead.
+				expect(readFromRecord(session, id, cardTimes, event, NOW + 3 * HOUR)).toBe(cardTime(view.path, event));
+			}
+			expect(view.record.carried.some(item => item.entry.id === high)).toBe(false);
 		}
 	});
 
-	it("carries a stand-in for an entry that holds the newest time whose value a fold already holds", () => {
-		const card = "test.resume-record.folded-card";
-		registerCarryRule(card, {
-			rule: "newest",
-			fold: (kept, entry) =>
-				({
-					...entry,
-					details: { seen: [...((kept && (dataOf(kept).seen as number[])) ?? []), dataOf(entry).n] },
-				}) as SessionEntry,
-		});
-		setSystemTime(new Date(NOW + HOUR));
-		const session = SessionManager.inMemory();
-		session.appendModelChange("anthropic/claude-sonnet-4-5");
-		const first = session.appendCustomMessageEntry(card, "card one", true, { n: 1 });
-		setSystemTime(new Date(NOW - 30 * HOUR));
-		const second = session.appendCustomMessageEntry(card, "card two", true, { n: 2 });
-		const kept = session.appendMessage(user("kept", NOW));
-		const id = session.appendCompaction("summary", undefined, kept, 10);
-		setSystemTime();
-		const view = resumedView(session, id);
-		const copies = view.record.carried.filter(item => item.entry.id === first || item.entry.id === second);
-		expect(
-			copies.map(item => [item.entry.id, item.entry.type === "custom_message" && item.entry.customType]),
-		).toEqual([
-			[first, RESUME_STAND_IN_CUSTOM_TYPE],
-			[second, card],
-		]);
-		// The fold's reader reads each value once, and the newest time on the path is the first card's.
-		const seen = (entries: readonly SessionEntry[]) =>
-			entries
-				.filter(isCustom(card))
-				.flatMap(entry => (dataOf(entry).seen as number[] | undefined) ?? [dataOf(entry).n]);
-		expect(seen(view.resumedEntries)).toEqual([1, 2]);
+	it("gives an extension's fold over its cards, through its reducer, a full read's answer, and a record built on it the same", () => {
+		const card = FOLDED_CARD_TYPE;
+		registerCarryRule(card, "none");
+		/** The extension's readers: each card's value once, in order, and the newest message time on the path. */
+		const seen = (entries: readonly SessionEntry[]) => entries.filter(isCustom(card)).map(entry => dataOf(entry).n);
 		const newestTime = (branch: readonly SessionEntry[]) =>
 			Math.max(
 				...branch.flatMap(entry =>
 					entry.type === "message" || entry.type === "custom_message" ? [Date.parse(entry.timestamp)] : [],
 				),
 			);
-		expect(newestTime(view.resumedPath)).toBe(newestTime(view.path));
-		// A record built on this one keeps the stand-in and the fold as they are.
+		const folded = FOLDED_CARD_REDUCER;
+		setSystemTime(new Date(NOW + HOUR));
+		const session = SessionManager.inMemory();
+		session.appendModelChange("anthropic/claude-sonnet-4-5");
+		session.appendCustomMessageEntry(card, "card one", true, { n: 1 });
+		setSystemTime(new Date(NOW - 30 * HOUR));
+		session.appendCustomMessageEntry(card, "card two", true, { n: 2 });
+		const kept = session.appendMessage(user("kept", NOW));
+		const id = session.appendCompaction("summary", undefined, kept, 10);
+		setSystemTime();
+		const full = () => ({ seen: seen(session.getEntries()), newest: newestTime(session.getBranch()) });
+		expect(full()).toEqual({ seen: [1, 2], newest: NOW + HOUR });
+		expect(readFromRecord(session, id, folded, undefined)).toEqual(full());
+		expect(resumedView(session, id).record.carried.some(item => isCustom(card)(item.entry))).toBe(false);
+		// A record built on this one gives the same answer.
 		const later = session.appendMessage(user("later", NOW));
-		const next = resumedView(session, session.appendCompaction("two", undefined, later, 10)).record;
-		expect(next.carried.filter(item => item.entry.id === first || item.entry.id === second)).toEqual(
-			JSON.parse(JSON.stringify(copies)),
-		);
+		const next = session.appendCompaction("two", undefined, later, 10);
+		expect(readFromRecord(session, next, folded, undefined)).toEqual(full());
 	});
 
 	it("reads a record only under the version its rule declared when it was built", () => {
@@ -1220,29 +978,23 @@ describe("the readers a resume runs at open, and extensions' session_start hooks
 		using dir = TempDir.createSync("@omp-resume-record-open-");
 		const { session, c3 } = await generatedSession();
 		appendEveryKind(session, 7);
-		const { full, partial, view } = await writeOpenedFiles(dir.path(), session, c3);
+		const { full, partial } = await writeOpenedFiles(dir.path(), session, c3);
 		const whole = await openProbe(full);
 		const resumed = await openProbe(partial);
 
-		// What the next member seeds from the record: the totals, and the last use of a pin made before the cut.
-		const record = view.record;
-		const tailPins = new Set(
-			view.path.slice(view.pathCut).flatMap(entry => (entry.type === "credential_pin" ? [entry.provider] : [])),
-		);
-		const pins = resumed.credentialPins as [string, { hash: string; lastUsedAt: number }][];
-		resumed.credentialPins = pins.map(([provider, pin]) => [
-			provider,
-			tailPins.has(provider)
-				? pin
-				: { ...pin, lastUsedAt: Math.max(pin.lastUsedAt, record.pinLastUsedAt[provider]!) },
-		]);
-		// The copies count in the record's totals, not again in the entries the resume holds.
-		const usage = resumed.usage as Record<string, number>;
-		const copies = usageOf(record.carried.map(item => item.entry));
-		for (const key of Object.keys(usage) as (keyof typeof copies)[]) {
-			usage[key] = usage[key]! - copies[key] + record.usage[key];
-		}
-
+		// The child registers the reducers this process built the record under, and starts each read from the record.
+		const record = (session.getEntry(c3) as CompactionEntry).resume!;
+		const child = resumed.reducers as {
+			digest: string;
+			identities: unknown[];
+			storeMasksNothing: boolean;
+			recordBase: string;
+		};
+		expect(child.identities).toEqual(JSON.parse(JSON.stringify(sessionReducerIdentities())));
+		expect(child.digest).toBe(record.reducers.digest);
+		expect(child.storeMasksNothing).toBe(true);
+		expect(child.recordBase).toBe(record.cutEntryId);
+		// Each reader at open reads its reducer from the record plus the entries from the cut on.
 		expect(resumed).toEqual(whole);
 		if (process.env.OMP_TEST_RESUME_EXTENSIONS) {
 			expect(whole.trace).toContainEqual(expect.objectContaining({ loadErrors: [] }));

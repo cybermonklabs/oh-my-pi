@@ -1,0 +1,435 @@
+/**
+ * Session reducers: each reader that runs when a session opens, as a fold over the session's entries. A compaction's
+ * resume record (`resume-record.ts`) stores each registered reducer's state at the compaction's cut; a resumed read
+ * starts each reducer from that state and folds the entries from the cut on, and a full read folds every entry from
+ * `init()`. Both run the same `step`, so both give the same answer while a read stays inside what the stored state
+ * retains. A read past that bound throws {@link SessionHistoryNotLoadedError}, and the caller reads the older
+ * entries; no reducer answers from a shorter history in silence.
+ */
+import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-utils/entry-patches";
+import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
+import type { ResumeRecord, SessionEntry } from "./session-entries";
+import { SessionHistoryNotLoadedError } from "./session-history-error";
+
+/** `customType` of the record that blanks tool results in place (`tool-result-prunes.ts`). */
+const TOOL_RESULT_PRUNE_TYPE = "tool_result_prune";
+
+/**
+ * A deterministic fold of a session's entries. `step` reads neither the clock nor settings; settings a reducer
+ * depends on are given at registration ({@link SessionReducerOptions.settings}) and are part of the digest.
+ */
+export interface SessionReducer<State, Answer, Query = void> {
+	readonly id: string;
+	readonly version: number;
+	/** `path`: `step` sees the entries on the branch only; `file`: every entry, told whether it lies on the branch. */
+	readonly scope: "path" | "file";
+	/**
+	 * What a stored state keeps ({@link bound}): a read that needs more throws {@link SessionHistoryNotLoadedError}.
+	 * Part of the digest, so a record stored under another retention is not read.
+	 */
+	readonly retains: string;
+	init(): State;
+	step(state: State, entry: SessionEntry, context: { readonly onPath: boolean }): void;
+	/**
+	 * The state a record stores, built at `builtAt` (Unix ms): only what later reads can name inside {@link retains}.
+	 * It must give its own output back unchanged. Without it the state is stored as it is. A fold from `init()` is not
+	 * bounded, so it answers every read.
+	 */
+	bound?(state: State, builtAt: number): State;
+	/** The reader's answer; throws {@link SessionHistoryNotLoadedError} for a read past what a bounded state retains. */
+	read(state: State, now: number, query: Query): Answer;
+	validate(state: unknown): state is State;
+}
+
+/** A reducer of any state, answer and query, as the registry holds it. */
+export type AnySessionReducer = SessionReducer<unknown, unknown, never>;
+
+export interface SessionReducerOptions {
+	/** Hash of the module bytes of the extension that registered it. */
+	readonly moduleHash?: string;
+	/** The settings `bound` and `read` depend on: a value, or a function read each time the digest is taken. */
+	readonly settings?: unknown;
+}
+
+/** Each state is compressed apart, so a reader decodes only its own. */
+export interface SessionReducerSnapshot {
+	digest: string;
+	states: Record<string, string>;
+}
+
+interface RegisteredReducer {
+	readonly reducer: AnySessionReducer;
+	readonly moduleHash: string | undefined;
+	readonly settings: unknown;
+}
+
+const registry = new Map<string, RegisteredReducer>();
+/** Registrations deferred to the first use of the registry, so that registering never reads a module still loading. */
+const loaders: (() => void)[] = [];
+
+/** Run `load` (which registers reducers) before the registry is first read. */
+export function addSessionReducerLoader(load: () => void): void {
+	loaders.push(load);
+}
+
+function registered(): Map<string, RegisteredReducer> {
+	while (loaders.length > 0) loaders.shift()!();
+	return registry;
+}
+
+function canonical(value: unknown): string {
+	return JSON.stringify(value, (_key, item) =>
+		isRecord(item) ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : item,
+	);
+}
+
+/** The error a read past what `reducer`'s stored state retains throws: `what` names what the read needed. */
+export function pastReducerBound(reducer: { readonly id: string }, what: string): SessionHistoryNotLoadedError {
+	return new SessionHistoryNotLoadedError(`read ${reducer.id} (${what})`);
+}
+
+/** Register `reducer`; a later registration replaces the same id, as rebinding an extension does. */
+export function registerSessionReducer<State, Answer, Query>(
+	reducer: SessionReducer<State, Answer, Query>,
+	options: SessionReducerOptions = {},
+): void {
+	if (!reducer.id || !Number.isSafeInteger(reducer.version) || reducer.version < 1) {
+		throw new Error("A session reducer needs a nonempty id and a positive integer version");
+	}
+	if (typeof reducer.retains !== "string" || reducer.retains === "") {
+		throw new Error(`Session reducer ${reducer.id} must declare what its stored state retains`);
+	}
+	registry.set(reducer.id, {
+		reducer: reducer as unknown as AnySessionReducer,
+		moduleHash: options.moduleHash,
+		settings: options.settings,
+	});
+}
+
+/** The registered reducers, in id order. */
+export function sessionReducers(): AnySessionReducer[] {
+	const reducers = registered();
+	return [...reducers.keys()].sort().map(id => reducers.get(id)!.reducer);
+}
+
+/**
+ * Each registered reducer's identity, in id order: its id, version, scope, retention, module hash and settings (a
+ * settings function is read now). The digest a record stores is taken over these.
+ */
+export function sessionReducerIdentities(): {
+	id: string;
+	version: number;
+	scope: "path" | "file";
+	retains: string;
+	moduleHash: string | undefined;
+	settings: unknown;
+}[] {
+	const reducers = registered();
+	return [...reducers.keys()].sort().map(id => {
+		const { reducer, moduleHash, settings } = reducers.get(id)!;
+		return {
+			id,
+			version: reducer.version,
+			scope: reducer.scope,
+			retains: reducer.retains,
+			moduleHash,
+			settings: typeof settings === "function" ? settings() : settings,
+		};
+	});
+}
+
+/**
+ * A digest of every registered reducer's identity ({@link sessionReducerIdentities}): a record stores the digest it
+ * was built under, and its states are read, and built on, only under the same.
+ */
+export function sessionReducersDigest(): string {
+	return new Bun.CryptoHasher("sha256").update(canonical(sessionReducerIdentities())).digest("hex");
+}
+
+function encodeState(state: unknown): string {
+	return Buffer.from(
+		Bun.zstdCompressSync(Buffer.from(stringifyDeepJson(state) ?? "null"), { level: BLOCK_ZSTD_LEVEL }),
+	).toString("base64");
+}
+
+/** The state of reducer `id` that `snapshot` stores. */
+export function decodeReducerState(snapshot: SessionReducerSnapshot, id: string): unknown {
+	const bytes = Buffer.from(snapshot.states[id]!, "base64");
+	return JSON.parse(Buffer.from(Bun.zstdDecompressSync(bytes)).toString("utf8"));
+}
+
+/**
+ * Whether `value` is a snapshot of the registered reducers under the current digest; with `validateStates`, also
+ * whether every state decodes and its reducer takes it.
+ */
+export function validReducerSnapshot(value: unknown, validateStates = false): value is SessionReducerSnapshot {
+	if (!isRecord(value) || value.digest !== sessionReducersDigest() || !isRecord(value.states)) return false;
+	const reducers = registered();
+	if (Object.keys(value.states).length !== reducers.size) return false;
+	for (const id of reducers.keys()) if (typeof value.states[id] !== "string") return false;
+	if (!validateStates) return true;
+	try {
+		for (const [id, { reducer }] of reducers) {
+			if (!reducer.validate(decodeReducerState(value as unknown as SessionReducerSnapshot, id))) return false;
+		}
+	} catch {
+		return false;
+	}
+	return true;
+}
+
+function startState(reducer: AnySessionReducer, base: SessionReducerSnapshot | undefined): unknown {
+	const state = base ? decodeReducerState(base, reducer.id) : reducer.init();
+	if (!reducer.validate(state)) throw new Error(`Invalid state of session reducer ${reducer.id}`);
+	return state;
+}
+
+/**
+ * Every registered reducer's state after `entries` (file order; `onPath` holds the ids on the branch), started from
+ * `base` (a previous record's states) or from `init()`, each bounded as a record built at `builtAt` stores it.
+ */
+export function foldSessionReducers(
+	entries: readonly SessionEntry[],
+	onPath: ReadonlySet<string>,
+	builtAt: number,
+	base?: SessionReducerSnapshot,
+): SessionReducerSnapshot {
+	const digest = sessionReducersDigest();
+	const states: Record<string, string> = Object.create(null);
+	for (const [id, { reducer }] of registered()) {
+		let state = startState(reducer, base);
+		for (const entry of entries) {
+			const entryOnPath = onPath.has(entry.id);
+			if (reducer.scope === "file" || entryOnPath) reducer.step(state, entry, { onPath: entryOnPath });
+		}
+		if (reducer.bound) state = reducer.bound(state, builtAt);
+		states[id] = encodeState(state);
+	}
+	return { digest, states };
+}
+
+/** The ids a patch or prune record names, whose entries it changes in place; empty for any other entry. */
+function changedEntryIds(entry: SessionEntry): string[] {
+	if (entry.type !== "custom" || !isRecord(entry.data)) return [];
+	const list =
+		entry.customType === ENTRY_PATCH_CUSTOM_TYPE
+			? entry.data.patches
+			: entry.customType === TOOL_RESULT_PRUNE_TYPE
+				? entry.data.results
+				: undefined;
+	if (!Array.isArray(list)) return [];
+	return list.flatMap(item => (isRecord(item) && typeof item.entryId === "string" ? [item.entryId] : []));
+}
+
+/**
+ * Whether a patch or prune record among `entries` from `start` on changes an entry before `start` (or one `entries`
+ * does not hold): a state folded from the entries before `start` folded that entry as it was.
+ */
+export function changesBeforeCut(entries: readonly SessionEntry[], start: number): boolean {
+	let tail: Set<string> | undefined;
+	for (let at = start; at < entries.length; at++) {
+		const changed = changedEntryIds(entries[at]!);
+		if (changed.length === 0) continue;
+		if (!tail) {
+			tail = new Set<string>();
+			for (let index = start; index < entries.length; index++) tail.add(entries[index]!.id);
+		}
+		if (changed.some(id => !tail!.has(id))) return true;
+	}
+	return false;
+}
+
+/** A record's stored states to start from, with the index in `entries` of its cut entry. */
+export interface ReducerResumeBase {
+	readonly record: ResumeRecord;
+	readonly start: number;
+}
+
+/**
+ * The newest record on `path` whose states a read at `now` can start from, with the index in `entries` of its cut
+ * entry: one built under the current digest, no later than `now`, whose cut entry `entries` holds, and after whose cut
+ * no patch or prune record changes an entry before the cut (its states were folded from that entry as it was).
+ */
+export function reducerResumeBase(
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	now: number,
+): ReducerResumeBase | undefined {
+	for (let index = path.length - 1; index >= 0; index--) {
+		const entry = path[index]!;
+		// A cold compaction holds its fields behind accessors that read its record back from the store: one written
+		// without a resume record has no `resume` key, and is passed over without that read.
+		if (entry.type !== "compaction" || !Object.hasOwn(entry, "resume")) continue;
+		const record = entry.resume;
+		if (!record || !(now >= record.builtAt) || !validReducerSnapshot(record.reducers)) continue;
+		const start = entries.findIndex(candidate => candidate.id === record.cutEntryId);
+		if (start !== -1 && !changesBeforeCut(entries, start)) return { record, start };
+	}
+	return undefined;
+}
+
+/**
+ * `reducer`'s state after the entries of a session: from `base`'s stored state over `entries` from `base.start` on,
+ * or from `init()` over every entry. `path` is the branch, root first.
+ */
+export function foldSessionReducer<State, Answer, Query>(
+	reducer: SessionReducer<State, Answer, Query>,
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	base: ReducerResumeBase | undefined,
+): State {
+	const state = startState(reducer, base?.record.reducers) as State;
+	if (reducer.scope === "path") {
+		const from = base ? path.findIndex(entry => entry.id === base.record.cutEntryId) : 0;
+		for (let index = Math.max(from, 0); index < path.length; index++)
+			reducer.step(state, path[index]!, { onPath: true });
+		return state;
+	}
+	const ids = new Set(path.map(entry => entry.id));
+	for (let index = base?.start ?? 0; index < entries.length; index++) {
+		const entry = entries[index]!;
+		reducer.step(state, entry, { onPath: ids.has(entry.id) });
+	}
+	return state;
+}
+
+/**
+ * `reducer`'s answer over a session's `entries` (file order) and branch `path` at `now`: from the newest record that
+ * can serve it ({@link reducerResumeBase}) plus the entries from its cut on, else from every entry. Throws
+ * {@link SessionHistoryNotLoadedError} when the read needs more than the record's state retains; the caller then reads
+ * every entry ({@link fullReadSessionReducer}) once it holds them.
+ */
+export function readSessionReducer<State, Answer, Query>(
+	reducer: SessionReducer<State, Answer, Query>,
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	now: number,
+	query: Query,
+): Answer {
+	const base = reducerResumeBase(entries, path, now);
+	const state = foldSessionReducer(reducer, entries, path, base && servesReducer(base, reducer) ? base : undefined);
+	return reducer.read(state, now, query);
+}
+
+/** `reducer`'s answer folded from `init()` over every one of `entries`: a full read, which no bound limits. */
+export function fullReadSessionReducer<State, Answer, Query>(
+	reducer: SessionReducer<State, Answer, Query>,
+	entries: readonly SessionEntry[],
+	path: readonly SessionEntry[],
+	now: number,
+	query: Query,
+): Answer {
+	return reducer.read(foldSessionReducer(reducer, entries, path, undefined), now, query);
+}
+
+/** Whether `base`'s record stores a state of `reducer`. */
+function servesReducer(base: ReducerResumeBase, reducer: { readonly id: string }): boolean {
+	return Object.hasOwn(base.record.reducers.states, reducer.id);
+}
+
+interface CachedRead {
+	readonly path: readonly SessionEntry[];
+	readonly revision: string;
+	entriesLength: number;
+	pathLength: number;
+	/** The build time of the record the state started from; undefined for a fold from `init()`. */
+	readonly builtAt: number | undefined;
+	readonly state: unknown;
+}
+
+/**
+ * Reducer reads over one session that fold each entry once while the session only grows: a read folds the entries
+ * appended since the last read of the same reducer, as long as the entry list and the branch view are the arrays the
+ * last read folded (the session manager extends both in place on append), and `revision` (the manager's count of
+ * in-place changes and reloads) is the same. A read past a record's bound throws {@link SessionHistoryNotLoadedError},
+ * unless the caller holds every entry of the session (`holdsEveryEntry`): the read then folds every entry from
+ * `init()` and keeps that state. `useRecords` says whether a record's states may start a fold: a record's states are
+ * folded from the entries as their stored lines hold them, which equal the entries in memory only while the store
+ * masks nothing. The states are kept by the entry list they were folded from, weakly: a state can hold entries, and it
+ * goes with the list when the session manager replaces it (a new or branched session, a reload, the release at
+ * dispose), not at the next read.
+ */
+export class SessionReducerReads {
+	readonly #reads = new WeakMap<readonly SessionEntry[], Map<object, CachedRead>>();
+
+	read<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		entries: readonly SessionEntry[],
+		path: readonly SessionEntry[],
+		revision: string,
+		now: number,
+		query: Query,
+		holdsEveryEntry: boolean,
+		useRecords: () => boolean,
+	): Answer {
+		let cached = this.#reads.get(entries)?.get(reducer);
+		if (
+			!cached ||
+			cached.path !== path ||
+			cached.revision !== revision ||
+			entries.length < cached.entriesLength ||
+			path.length < cached.pathLength ||
+			(cached.builtAt !== undefined && now < cached.builtAt)
+		) {
+			const found = useRecords() ? reducerResumeBase(entries, path, now) : undefined;
+			const base = found && servesReducer(found, reducer) ? found : undefined;
+			cached = this.#fold(reducer, entries, path, revision, base);
+		} else {
+			this.#extend(reducer, entries, cached);
+		}
+		try {
+			return reducer.read(cached.state as State, now, query);
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError) || !holdsEveryEntry || cached.builtAt === undefined) {
+				throw error;
+			}
+			const full = this.#fold(reducer, entries, path, revision, undefined);
+			return reducer.read(full.state as State, now, query);
+		}
+	}
+
+	#fold<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		entries: readonly SessionEntry[],
+		path: readonly SessionEntry[],
+		revision: string,
+		base: ReducerResumeBase | undefined,
+	): CachedRead {
+		const cached: CachedRead = {
+			path,
+			revision,
+			entriesLength: entries.length,
+			pathLength: path.length,
+			builtAt: base?.record.builtAt,
+			state: foldSessionReducer(reducer, entries, path, base),
+		};
+		let byReducer = this.#reads.get(entries);
+		if (!byReducer) {
+			byReducer = new Map();
+			this.#reads.set(entries, byReducer);
+		}
+		byReducer.set(reducer, cached);
+		return cached;
+	}
+
+	#extend<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		entries: readonly SessionEntry[],
+		cached: CachedRead,
+	): void {
+		const { path, state } = cached;
+		const added = path.slice(cached.pathLength);
+		if (reducer.scope === "path") {
+			for (const entry of added) reducer.step(state as State, entry, { onPath: true });
+		} else {
+			const onPath = new Set(added.map(entry => entry.id));
+			for (let index = cached.entriesLength; index < entries.length; index++) {
+				const entry = entries[index]!;
+				reducer.step(state as State, entry, { onPath: onPath.has(entry.id) });
+			}
+		}
+		cached.entriesLength = entries.length;
+		cached.pathLength = path.length;
+	}
+}

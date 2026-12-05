@@ -399,12 +399,13 @@ import {
 	buildAsyncResultBatchMessage,
 } from "./async-job-delivery";
 import { type BashExecuteOptions, BashRunner, type BashRunnerHost } from "./bash-runner";
+import { semanticToolResult } from "./checkpoint-entries";
 import {
-	checkpointStartedAtFromEntry,
-	completedRewindFromEntry,
-	isSuccessfulCheckpointEntry,
-	semanticToolResult,
-} from "./checkpoint-entries";
+	branchFactsReducer,
+	MODEL_COOLDOWN_ENTRY_TYPE,
+	type ModelCooldownEntryData,
+	sessionFactsReducer,
+} from "./open-facts";
 import type { ClientBridge } from "./client-bridge";
 import {
 	type ClaudeResetAction,
@@ -451,12 +452,11 @@ import { type DateCwdReminderInjector, isDateCwdReminderControl } from "./date-c
 import { EvalRunner, type EvalRunnerHost, type PythonExecuteOptions } from "./eval-runner";
 import {
 	collectPendingToolCalls,
-	createInterruptedToolResults,
-	createInterruptedTurnAbortMessage,
-	hasRestorableTurn,
 	INTERRUPTED_TURN_ERROR,
+	interruptedTurnAbortOf,
 	ownedJobsAbortReason,
 	RESTORE_SKIPPED_CALL_DETAIL,
+	restorableTurnReducer,
 	restoreSkippedCallReason,
 	type RestoreSkippedCalls,
 	plainTurnAbortReason,
@@ -465,6 +465,7 @@ import {
 	summarizeToolArguments,
 	TOOL_EXECUTION_START_CUSTOM_TYPE,
 	type ToolExecutionStartData,
+	turnTailReducer,
 } from "./exit-diagnostics";
 import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance";
 import {
@@ -544,12 +545,7 @@ import {
 	toRestoredQueuedMessage,
 } from "./queued-messages";
 import { checkCodexBalance, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
-import {
-	areCandidatesOf,
-	type ModelCandidates,
-	readModelCandidatesEntry,
-	type ServingModel,
-} from "./retry-fallback-chains";
+import { areCandidatesOf, type ModelCandidates, type ServingModel } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
 	type AdvisorStats,
@@ -570,7 +566,6 @@ import {
 	type CacheWarmingMode,
 	type CacheWarmingStatus,
 	observedPromptCacheTier,
-	observedPromptCacheTtlMs,
 	type PromptCacheChange,
 	type PromptCacheEntry,
 	promptTokensOf,
@@ -580,6 +575,7 @@ import {
 } from "./cache-warmer";
 import { prewarmUnlessPaused } from "./connection-prewarm";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
+import { type BranchPromptCacheObservation, promptCacheReducer } from "./prompt-cache-observation";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "@oh-my-pi/pi-tui/status-line/host";
 import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "@oh-my-pi/pi-tui/chat/transcript-entry";
@@ -626,13 +622,11 @@ import {
 	customMessagesByType,
 	customMessagesOf,
 	type PreparedMemoryRecall,
-	promptDigestOfEntry,
 	type RefreshSkillsOptions,
 	SessionTools,
 	type SessionToolsHost,
 	type SettingsChangeOptions,
 	type SystemPromptPreparation,
-	toolsDigestOfEntry,
 } from "./session-tools";
 import { promptCacheModelKey, resolveKimiApiFormat, resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
@@ -764,19 +758,6 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
 /** Why a background delivery's receipt is discarded when its session is disposed before the record is written. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
-
-/** A cooldown the session's router recorded, kept in its transcript so a resume in a new process keeps it. */
-const MODEL_COOLDOWN_ENTRY_TYPE = "model-cooldown";
-interface ModelCooldownEntryData {
-	/** The cooling route (`provider/id` with its `@upstream`); absent for the cyber_policy hold. */
-	route?: string;
-	untilMs: number;
-	cause?: string;
-	/** Only walks read the route's cooldown (`RouteFailure.walkOnly`); absent for one that holds every request. */
-	walkOnly?: true;
-	/** The session tree's hold on every OpenAI route after OpenAI's refusal, until `untilMs` (the closure names its cause). */
-	openAiHold?: true;
-}
 
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -1087,113 +1068,6 @@ interface PromptCacheArm {
 	readonly tools: AgentTool[];
 	shape: PromptCacheShape;
 	readonly messages: readonly AgentMessage[];
-}
-
-/** What a branch says about the prompt cache its newest cached reply left. */
-interface BranchPromptCacheObservation {
-	reply: AssistantMessage;
-	/** Send time of the latest warm refresh after the reply that left the entry cached; 0 without one. */
-	warmedAt: number;
-	/** The latest warm refresh after the reply neither read nor wrote the cache. */
-	refreshMissed: boolean;
-	/** A compaction follows the reply. */
-	compacted: boolean;
-	/** Digest of the base prompt the reply was produced under; undefined when none is recorded. */
-	promptDigest: string | undefined;
-	/** Digest of the tool definitions the reply's request declared; undefined when none is recorded. */
-	toolsDigest: string | undefined;
-	/**
-	 * Lifetime the provider named for the entry, from the newest reply of the same model that reported its
-	 * cache-write split (a reply that only read the entry reports none); undefined when no reply named one.
-	 */
-	reportedTtlMs: number | undefined;
-}
-
-/**
- * A branch view folded up to `scanned`. The session manager extends its
- * memoized view in place on append and hands out a new array otherwise, so a
- * later read of the same array folds only the appended entries.
- */
-interface BranchPromptCacheScan {
-	branch: readonly SessionEntry[];
-	scanned: number;
-	/** Newest system prompt digest recorded in the scanned entries. */
-	digest: string | undefined;
-	/** Newest tool definitions digest recorded in the scanned entries. */
-	toolsDigest: string | undefined;
-	observation: BranchPromptCacheObservation | undefined;
-	/** The newest reply's model and the lifetime it named for the entry it wrote; see `reportedTtlMs`. */
-	reported: { provider: string; model: string; ttlMs: number } | undefined;
-}
-
-/** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
-function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
-	const { branch } = scan;
-	for (let index = scan.scanned; index < branch.length; index++) {
-		const entry = branch[index]!;
-		const digest = promptDigestOfEntry(entry);
-		if (digest !== null) {
-			scan.digest = digest;
-			continue;
-		}
-		const toolsDigest = toolsDigestOfEntry(entry);
-		if (toolsDigest !== null) {
-			scan.toolsDigest = toolsDigest;
-			continue;
-		}
-		const observation = scan.observation;
-		if (entry.type === "compaction") {
-			if (observation) observation.compacted = true;
-			continue;
-		}
-		// `/clear` starts a new transcript: nothing before the boundary is a prefix of the next request.
-		if (entry.type === "reset_boundary") {
-			scan.observation = undefined;
-			scan.reported = undefined;
-			continue;
-		}
-		// Failed, replaced and outdated refreshes carry no outcome: they say nothing about this entry.
-		if (entry.type === "model_usage" && entry.cacheRefresh !== undefined) {
-			if (!observation) continue;
-			const { sentAt, hit } = entry.cacheRefresh;
-			// A refresh that wrote the prefix again left it cached from its send, as a hit does.
-			const cached = hit || entry.usage.cacheWrite > 0;
-			observation.warmedAt = cached ? sentAt : 0;
-			observation.refreshMissed = !cached;
-			continue;
-		}
-		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
-		const reply = entry.message;
-		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
-		const ttlMs = observedPromptCacheTtlMs(reply.usage);
-		if (ttlMs !== undefined) scan.reported = { provider: reply.provider, model: reply.model, ttlMs };
-		const reported = scan.reported;
-		scan.observation = {
-			reply,
-			warmedAt: 0,
-			refreshMissed: false,
-			compacted: false,
-			promptDigest: scan.digest,
-			toolsDigest: scan.toolsDigest,
-			reportedTtlMs:
-				reported?.provider === reply.provider && reported.model === reply.model ? reported.ttlMs : undefined,
-		};
-	}
-	scan.scanned = branch.length;
-}
-
-/** What a fresh scan of `branch` observes of the prompt cache ({@link scanBranchPromptCache}), as an open reads it. */
-export function observePromptCache(branch: readonly SessionEntry[]): BranchPromptCacheObservation | undefined {
-	const scan: BranchPromptCacheScan = {
-		branch,
-		scanned: 0,
-		digest: undefined,
-		toolsDigest: undefined,
-		observation: undefined,
-		reported: undefined,
-	};
-	scanBranchPromptCache(scan);
-	return scan.observation;
 }
 
 type QueuedUsagePreflight = {
@@ -2175,8 +2049,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				shape: PromptCacheShape;
 		  }
 		| undefined;
-	/** {@link #branchPromptCacheObservation}'s fold of the current branch view. */
-	#branchPromptCacheScan: BranchPromptCacheScan | undefined;
 	#hindsightSessionState: HindsightSessionState | undefined = undefined;
 	readonly #memory: SessionMemory;
 	readonly rawSseDebugBuffer: RawSseDebugBuffer;
@@ -5674,11 +5546,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `cyber_policy` refusal included; a walk-only cooldown holds its walks and not its own model's prompt.
 	 */
 	#restoreRecordedCooldowns(): void {
-		const now = Date.now();
-		for (const entry of this.sessionManager.getEntries()) {
-			if (entry.type !== "custom" || entry.customType !== MODEL_COOLDOWN_ENTRY_TYPE) continue;
-			const data = entry.data as ModelCooldownEntryData | undefined;
-			if (!data || typeof data.untilMs !== "number" || data.untilMs <= now) continue;
+		for (const { data } of this.sessionManager.readReducer(sessionFactsReducer).cooldowns) {
 			if (data.openAiHold) {
 				if (!this.#ownedCyberPolicyClosure) continue;
 				this.#recordedCyberPolicyEnd = data.untilMs;
@@ -6003,10 +5871,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#exitRecorded = true;
 		// A pending call is always in the interrupted tail, after the cut: older bodies stay unread.
 		const pendingToolCalls = collectPendingToolCalls(this.sessionManager.getBranchFromCut());
-		if (
-			pendingToolCalls.length === 0 &&
-			!this.sessionManager.getEntries().some(entry => entry.type === "message" && entry.message.role === "assistant")
-		) {
+		if (pendingToolCalls.length === 0 && !this.sessionManager.readReducer(sessionFactsReducer).assistantWritten) {
 			return;
 		}
 		// A session that stopped under OMP_SESSION_EXCLUSIVE=1 writes nothing more: the marker would be dropped, and a
@@ -8945,24 +8810,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * The branch's newest reply that used the prompt cache, with what followed it
 	 * (the latest warm refresh, a compaction) and the system prompt digest
-	 * recorded before it. Each entry is folded once per branch view.
+	 * recorded before it ({@link promptCacheReducer}).
 	 */
 	#branchPromptCacheObservation(): BranchPromptCacheObservation | undefined {
-		const branch = this.sessionManager.getBranchView();
-		let scan = this.#branchPromptCacheScan;
-		if (scan?.branch !== branch) {
-			scan = {
-				branch,
-				scanned: 0,
-				digest: undefined,
-				toolsDigest: undefined,
-				observation: undefined,
-				reported: undefined,
-			};
-			this.#branchPromptCacheScan = scan;
-		}
-		if (scan.scanned < branch.length) scanBranchPromptCache(scan);
-		return scan.observation;
+		return this.sessionManager.readReducer(promptCacheReducer);
 	}
 
 	/** Prompt size (input + cacheRead + cacheWrite) of the most recent real provider response. */
@@ -11063,9 +10914,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#buildEvalStateContextMessage(messages: AgentMessage[]): CustomMessage | undefined {
 		const session = this.#evalToolSession;
 		if (!session) return undefined;
-		const historyHasEval = this.sessionManager
-			.getBranch()
-			.some(entry => entry.type === "message" && isEvalActivity(entry.message));
+		const historyHasEval = this.sessionManager.readReducer(branchFactsReducer).evalHistory;
 		const content = formatEvalStateContext(session, { historyHasEval });
 		if (!content) return undefined;
 		for (let index = messages.length - 1; index >= 0; index--) {
@@ -11388,35 +11237,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#rehydrateCheckpointRewindState(): void {
 		this.#clearCheckpointRuntimeState();
-		let completed: CompletedRewindState | undefined;
-		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
-		let messageCount = 0;
-		for (const entry of this.sessionManager.getBranch()) {
-			if (entry.type === "message") messageCount++;
-			if (isSuccessfulCheckpointEntry(entry)) {
-				completed = undefined;
-				pending = {
-					entryId: entry.id,
-					startedAt: checkpointStartedAtFromEntry(entry) ?? entry.timestamp,
-					messageCount,
-				};
-				continue;
-			}
-			const completedFromEntry = completedRewindFromEntry(entry);
-			if (completedFromEntry) {
-				completed = completedFromEntry;
-				pending = undefined;
-			}
-		}
-		if (pending) {
+		const restored = this.sessionManager.readReducer(branchFactsReducer).checkpoint;
+		if ("pending" in restored) {
 			this.#checkpointState = {
-				checkpointEntryId: pending.entryId,
-				startedAt: pending.startedAt,
-				checkpointMessageCount: pending.messageCount,
+				checkpointEntryId: restored.pending.entryId,
+				startedAt: restored.pending.startedAt,
+				checkpointMessageCount: restored.pending.messageCount,
 			};
 			return;
 		}
-		this.#lastCompletedRewind = completed;
+		this.#lastCompletedRewind = restored.completed;
 	}
 
 	getCheckpointState(): CheckpointState | undefined {
@@ -11609,18 +11439,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#adoptPlanApprovalFromBranch(): void {
 		this.#planReferenceApproval = undefined;
-		const branch = this.sessionManager.getBranchView();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.type !== "mode_change") continue;
-			if (entry.mode === "plan" || entry.mode === "plan_paused") return;
-			// An older mode change names its approved plan file from memory, as goal mode records one every turn.
-			const approvedPlanFile = approvedPlanFileOf(entry);
-			if (approvedPlanFile !== null) {
-				this.setPlanReferencePath(approvedPlanFile);
-				return;
-			}
-		}
+		const approvedPlanFile = this.sessionManager.readReducer(branchFactsReducer).planApproval;
+		if (approvedPlanFile !== undefined) this.setPlanReferencePath(approvedPlanFile);
 	}
 
 	/**
@@ -18255,17 +18075,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * a model, or with nothing left unfinished.
 	 */
 	async restoreInterruptedTurn(options: RestoreSkippedCalls = {}): Promise<boolean> {
-		const branch = this.sessionManager.getBranch();
-		if (this.isStreaming || !hasRestorableTurn(branch)) return false;
+		if (this.isStreaming) return false;
+		const restorable = this.sessionManager.readReducer(restorableTurnReducer);
+		if (!restorable.restorable) return false;
 		const model = this.model;
 		if (!model) return false;
-		const abort = createInterruptedTurnAbortMessage(
-			branch,
+		const abort = interruptedTurnAbortOf(
+			restorable,
 			{ api: model.api, provider: model.provider, model: model.id },
 			{ assumeExit: true },
 		);
 		if (abort) {
-			for (const result of createInterruptedToolResults(branch)) this.sessionManager.appendMessage(result);
+			for (const result of this.sessionManager.readReducer(turnTailReducer, undefined).interruptedToolResults) {
+				this.sessionManager.appendMessage(result);
+			}
 			this.sessionManager.appendMessage(abort);
 			this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
 		}
@@ -19106,7 +18929,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The candidates are read from the branch the switch restores, not from a sibling branch of the file.
 			const targetCandidates = options?.keepModel
 				? undefined
-				: readModelCandidatesEntry(this.sessionManager.getBranchView());
+				: this.sessionManager.readReducer(branchFactsReducer).modelCandidates;
 			this.#restoreRecordedCooldowns();
 			let targetModel = explicitModel;
 			let migratedThinkingLevel: ConfiguredThinkingLevel | undefined;
@@ -19222,11 +19045,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			const model = this.model;
 			if (model) {
-				const interruptedTurnAbort = createInterruptedTurnAbortMessage(this.sessionManager.getBranch(), {
-					api: model.api,
-					provider: model.provider,
-					model: model.id,
-				});
+				const interruptedTurnAbort = interruptedTurnAbortOf(
+					this.sessionManager.readReducer(restorableTurnReducer),
+					{
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+					},
+				);
 				if (interruptedTurnAbort) {
 					this.sessionManager.appendMessage(interruptedTurnAbort);
 					sessionContext = this.buildDisplaySessionContext();
@@ -19234,10 +19060,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 
-			const hasThinkingEntry = this.sessionManager.getBranch().some(entry => entry.type === "thinking_level_change");
-			const hasServiceTierEntry = this.sessionManager
-				.getBranch()
-				.some(entry => entry.type === "service_tier_change");
+			const { hasThinkingEntry, hasServiceTierEntry } = this.sessionManager.readReducer(branchFactsReducer);
 			const defaultThinkingLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(this.settings));
 			const configuredServiceTierByFamily = buildServiceTierByFamily(
 				cfgTierOpenai.get(this.settings),

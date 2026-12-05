@@ -4,7 +4,8 @@
  * `session_start` hooks of the extensions `OMP_TEST_RESUME_EXTENSIONS` names (paths joined by the path delimiter),
  * and prints what the readers and the hooks gave as JSON: the model context, the session's open-time state, the
  * manager's readers, and every action, UI call, log line, error and entry the hooks made. `resume-record.test.ts`
- * runs it on a full session and on the record of its newest compaction plus the entries from the cut on.
+ * runs it on a full session and on the record of its newest compaction plus the entries from the cut on. Each reader
+ * at open reads its session reducer: from the record's state plus the entries from the cut on where it can.
  */
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -21,12 +22,17 @@ import type {
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { readModelCandidatesEntry } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
+import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger } from "@oh-my-pi/pi-utils";
+import "./resume-record-reducers";
+import {
+	reducerResumeBase,
+	sessionReducerIdentities,
+	sessionReducersDigest,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 
 const file = process.argv[2];
 if (!file) throw new Error("Usage: resume-record-open-probe <session file>");
@@ -102,11 +108,18 @@ const observed = {
 	completedRewind: plain(session.getLastCompletedRewind()),
 	credentialPins: plain([...manager.getCredentialPins()]),
 	usage: plain(manager.getUsageStatistics()),
-	injectedTtsrRules: manager.getInjectedTtsrRules(),
+	injectedTtsrRules: manager.buildSessionContext().injectedTtsrRules,
 	assignedRole: manager.getLastModelChangeRole({ skipEphemeral: true }) ?? null,
-	sessionInit: plain(extractSessionInit(manager.getEntries())),
-	modelCandidates: plain(readModelCandidatesEntry(manager.getBranch())),
-	transfer: plain(lastSessionTransfer(manager.getEntries())),
+	sessionInit: plain(extractSessionInit([manager.readReducer(sessionFactsReducer).sessionInit ?? []].flat())),
+	modelCandidates: plain(manager.readReducer(branchFactsReducer).modelCandidates),
+	transfer: plain(manager.readReducer(sessionFactsReducer).transfer),
+	// The reducers this process registered, which a record must have been built under for a read to start from it.
+	reducers: {
+		digest: sessionReducersDigest(),
+		identities: plain(sessionReducerIdentities()),
+		storeMasksNothing: manager.storeMask() === null,
+		recordBase: reducerResumeBase(manager.getEntries(), manager.getBranch(), Date.now())?.record.cutEntryId ?? null,
+	},
 	appended: manager
 		.getEntries()
 		.slice(before)

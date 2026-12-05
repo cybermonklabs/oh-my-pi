@@ -89,6 +89,7 @@ import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
+	modelContextReducer,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
@@ -164,15 +165,11 @@ import {
 	visitSessionFile,
 } from "./session-loader";
 import { generateId, lacksEntryId, SessionEntryMigration, UnindexedCount } from "./session-migrations";
-import {
-	addEntryUsage,
-	buildResumeRecord,
-	emptyUsageStatistics,
-	entryUsage,
-	holdResumeRecord,
-	refreshedResumeRecord,
-	taskUsageFrom,
-} from "./resume-record";
+import { buildResumeRecord, holdResumeRecord, refreshedResumeRecord } from "./resume-record";
+import { changesBeforeCut, type SessionReducer, SessionReducerReads } from "./session-reducers";
+import "./core-reducers";
+import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
+import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
 import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
@@ -976,6 +973,7 @@ export type ReadonlySessionManager = Pick<
 	| "getEntries"
 	| "getTree"
 	| "getUsageStatistics"
+	| "readReducer"
 	| "putBlob"
 	| "putBlobSync"
 >;
@@ -1566,6 +1564,8 @@ export class SessionManager {
 	#bodyRevision = 0;
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
+	/** The session reducers' states over this session's entries ({@link readReducer}). */
+	readonly #reducerReads = new SessionReducerReads();
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -3494,12 +3494,16 @@ export class SessionManager {
 		const read = record ?? entry;
 		let source = withoutPatches ? withoutEntryPatches(read) : read;
 		if (withoutPatches && source.type === "compaction" && source.resume) {
+			const stored = source.resume;
+			const cut = this.#entries.findIndex(candidate => candidate.id === stored.cutEntryId);
 			const resume = refreshedResumeRecord(
-				source.resume,
+				stored,
 				id => this.#index.get(id),
 				target => JSON.parse(this.#lineFor(target, mask)) as SessionEntry,
+				cut === -1 || changesBeforeCut(this.#entries, cut),
 			);
-			source = { ...source, resume };
+			const { resume: _stale, ...compaction } = source;
+			source = resume ? { ...compaction, resume } : compaction;
 		}
 		const form = record === undefined ? "live" : "record";
 		const masked = isEntryPatchRecord(source)
@@ -6932,7 +6936,27 @@ export class SessionManager {
 	}
 
 	getUsageStatistics(): UsageStatistics {
-		return this.#index.usageSnapshot();
+		return this.readReducer(usageReducer).totals;
+	}
+
+	/**
+	 * `reducer`'s answer for `query` at `now`: from the newest resume record on the branch that stores its state, plus
+	 * the entries from that record's cut on, else from every entry; a read past what the record's state retains folds
+	 * every entry instead, as this manager holds them all. A record's states are folded from the entries as the store
+	 * holds them, so they start no fold while the store masks the entries this manager holds. Each entry is folded once
+	 * while the session only grows.
+	 */
+	readReducer<State, Answer>(reducer: SessionReducer<State, Answer, void>, query?: void, now?: number): Answer;
+	readReducer<State, Answer, Query>(reducer: SessionReducer<State, Answer, Query>, query: Query, now?: number): Answer;
+	readReducer<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query: Query,
+		now = Date.now(),
+	): Answer {
+		const revision = `${this.#bodyRevision}:${this.#loadRevision}`;
+		const branch = this.#index.branchView();
+		const unmasked = () => this.storeMask() === null;
+		return this.#reducerReads.read(reducer, this.#entries, branch, revision, now, query, true, unmasked);
 	}
 
 	/**
@@ -7868,16 +7892,7 @@ export class SessionManager {
 	 * the last turn seeds a warm sticky instead of a stale one.
 	 */
 	getCredentialPins(): Map<string, { hash: string; lastUsedAt: number }> {
-		const pins = new Map<string, { hash: string; lastUsedAt: number }>();
-		for (const entry of this.getBranch()) {
-			if (entry.type === "credential_pin") {
-				pins.set(entry.provider, { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() });
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
-				const pin = pins.get(entry.message.provider);
-				if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
-			}
-		}
-		return pins;
+		return this.readReducer(branchFactsReducer).credentialPins;
 	}
 
 	getLeafId(): string | null {
@@ -7895,7 +7910,8 @@ export class SessionManager {
 	 * role the session was last assigned.
 	 */
 	getLastModelChangeRole(options?: { skipEphemeral?: boolean }): string | undefined {
-		return lastModelChangeRole(this.#index.branchView(), options);
+		const facts = this.readReducer(branchFactsReducer);
+		return options?.skipEphemeral ? facts.assignedRole : facts.lastModelChangeRole;
 	}
 
 	/**
@@ -7904,13 +7920,7 @@ export class SessionManager {
 	 * newest change assigned a role, was a retry fallback hop, or none was recorded.
 	 */
 	getSessionLocalModelChange(): ModelChangeEntry | undefined {
-		const branch = this.getBranch();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.type !== "model_change") continue;
-			return entry.role === "temporary" || entry.role === PREWALK_MODEL_CHANGE_ROLE ? entry : undefined;
-		}
-		return undefined;
+		return this.readReducer(branchFactsReducer).sessionLocalModelChange;
 	}
 
 	getEntry(id: string): SessionEntry | undefined {
@@ -7979,10 +7989,11 @@ export class SessionManager {
 		// the ones it leaves behind go cold once the context no longer holds them.
 		const boundary = this.#staleColdBoundary(options);
 		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
-		const context = buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
-			resolveFrameData: data => this.resolveFrameData(data),
-			...options,
-		});
+		const buildOptions = { resolveFrameData: (data: string) => this.resolveFrameData(data), ...options };
+		// A transcript reads every entry; the model context is a reducer, read from the newest record and the tail.
+		const context = options?.transcript
+			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), buildOptions)
+			: this.readReducer(modelContextReducer, buildOptions);
 		if (boundary) {
 			// Applied: a hydration or a build that throws leaves the cut stale, so
 			// the next build applies it again instead of reading the entries it
@@ -8130,7 +8141,7 @@ export class SessionManager {
 
 	/** {@link conversationTip} of the session at its active leaf. */
 	getConversationTip(): SessionEntry | undefined {
-		return conversationTip(this.#entries, this.#index.branchView());
+		return this.readReducer(sessionFactsReducer).conversationTip;
 	}
 
 	/**

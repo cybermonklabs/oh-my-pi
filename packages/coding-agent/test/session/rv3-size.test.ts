@@ -1,23 +1,25 @@
 /**
  * Round 3 review: the size of each compaction's record in a 5-day long role session at 12 cards an hour, under the
- * bounded rules (`relayRules`) declared for the two extensions' kind names (here neutral names of the same lengths), built by this review's own
+ * bounded rules (`relayRules`) and the reducer (`relayReducer`) declared for the two extensions' kind names (here
+ * neutral names of the same lengths), built by this review's own
  * generator from the size section of the round 2 review (each hour: 12 cards with their delivery, replay and
  * consumer-state records, 4 turns, a person's message, a command with two receipts, an answers read, a gated write
  * and two phase-stall records; every 6 hours a follow change, a replay state, a held and a handed notice and a phase
  * reminder; a compaction every 4 hours keeping the last turn). Every record must be under RESUME_RECORD_MAX_BYTES as
  * the writer measures it, and the readers must agree with a full read. Then the cap itself: a record of exactly
- * 262,144 bytes is written whole, one of 262,145 is written without its id set, and one that is over the cap without
- * its id set is left out.
+ * 262,144 bytes is written whole and without a warning, one of 262,145 is written without its id set, and one that is
+ * over the cap without its id set is left out, each of the two with its warning; those sessions use fixed entry ids.
  */
-import { afterAll, describe, expect, it, setSystemTime } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { RESUME_RECORD_MAX_BYTES, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { stringifyDeepJson } from "@oh-my-pi/pi-utils";
-import { type RelayKinds, relayReads, relayRules } from "./resume-record-relay-kinds";
+import { readSessionReducer, registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { type RelayKinds, relayReads, relayReducer, relayRules, withRelayReducer } from "./resume-record-relay-kinds";
 
 const HOUR = 3_600_000;
 const START = Date.parse("2026-12-01T00:00:00.000Z");
@@ -43,6 +45,8 @@ const REAL: RelayKinds = {
 	phaseReminder: "phases-phase-reminder",
 };
 for (const [name, spec] of relayRules(REAL)) registerCarryRule(name, spec);
+const REAL_REDUCER = relayReducer(REAL);
+registerSessionReducer(REAL_REDUCER);
 
 function assistant(text: string): AssistantMessage {
 	return {
@@ -166,13 +170,16 @@ function roleSession(cardsPerHour: number, hours: number) {
 							: [],
 					);
 				const full = relayReads(REAL, all, branch, Date.now(), id, events);
-				const part = relayReads(
-					REAL,
-					resumed,
-					resumed.filter(entry => onPath.has(entry.id)),
-					Date.now(),
-					id,
-					events,
+				const part = withRelayReducer(
+					relayReads(
+						REAL,
+						resumed,
+						resumed.filter(entry => onPath.has(entry.id)),
+						Date.now(),
+						id,
+						events,
+					),
+					readSessionReducer(REAL_REDUCER, all.slice(fileCut), branch.slice(cut), Date.now(), { events }),
 				);
 				for (const key of Object.keys(full) as (keyof typeof full)[]) {
 					if (JSON.stringify(full[key]) !== JSON.stringify(part[key])) differ.push(key);
@@ -199,15 +206,37 @@ describe("the record of a 5-day long role session at 12 cards an hour, under the
 });
 
 describe("the cap the writer uses", () => {
-	/** A session whose record carries one unruled entry with `pad` characters, compacted at a fixed time. */
+	/** The `n`th of a fixed sequence of UUIDs: entry ids are their last 8 characters. */
+	const fixedUuid = (n: number): `${string}-${string}-${string}-${string}-${string}` =>
+		`00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+
+	/**
+	 * A session whose record carries one unruled entry with `pad` characters, compacted at a fixed time, with the same
+	 * entry ids every time. The record's compressed reducer states hold entry ids, and their stored size moves by a
+	 * base64 step or two with the ids, so two sessions with random ids differ by a few bytes besides the pad.
+	 */
 	function padded(pad: number) {
 		setSystemTime(new Date(START));
-		const s = SessionManager.inMemory();
-		s.appendCustomEntry("rv3.unruled-pad", { pad: "p".repeat(pad) });
-		const kept = s.appendMessage({ role: "user", content: "kept", timestamp: START });
-		const id = s.appendCompaction("c", undefined, kept, 1);
-		return (s.getEntry(id) as CompactionEntry).resume;
+		let next = 0;
+		const ids = spyOn(crypto, "randomUUID").mockImplementation(() => fixedUuid(next++));
+		try {
+			const s = SessionManager.inMemory();
+			s.appendCustomEntry("rv3.unruled-pad", { pad: "p".repeat(pad) });
+			const kept = s.appendMessage({ role: "user", content: "kept", timestamp: START });
+			const id = s.appendCompaction("c", undefined, kept, 1);
+			return (s.getEntry(id) as CompactionEntry).resume;
+		} finally {
+			ids.mockRestore();
+		}
 	}
+
+	let warn: ReturnType<typeof spyOn<typeof logger, "warn">>;
+	beforeEach(() => {
+		warn = spyOn(logger, "warn");
+	});
+	afterEach(() => warn.mockRestore());
+	/** The warnings the writer gave for records past the cap, as `[message, details]`. */
+	const capWarnings = () => warn.mock.calls.filter(([message]) => String(message).startsWith("Compaction"));
 
 	it("is 262,144 bytes: at it the record is whole, one byte over it goes without its id set, then is left out", () => {
 		expect(RESUME_RECORD_MAX_BYTES).toBe(262_144);
@@ -216,10 +245,22 @@ describe("the cap the writer uses", () => {
 		const atCap = padded(exact);
 		expect(writerBytes(atCap)).toBe(RESUME_RECORD_MAX_BYTES);
 		expect(atCap?.ids).toBeDefined();
+		expect(capWarnings()).toEqual([]);
 		const over = padded(exact + 1);
 		expect(over).toBeDefined();
 		expect(over?.ids).toBeUndefined();
+		expect(capWarnings().map(([message]) => message)).toEqual([
+			"Compaction resume record written without its id set: the id set takes it past its size cap",
+		]);
+		expect(capWarnings()[0]?.[1]).toMatchObject({
+			bytes: RESUME_RECORD_MAX_BYTES + 1,
+			capBytes: RESUME_RECORD_MAX_BYTES,
+		});
 		const idBytes = writerBytes(atCap) - writerBytes({ ...atCap, ids: undefined });
 		expect(padded(exact + idBytes + 10)).toBeUndefined();
+		expect(capWarnings().map(([message]) => message)).toEqual([
+			"Compaction resume record written without its id set: the id set takes it past its size cap",
+			"Compaction written without its resume record: the record passes its size cap",
+		]);
 	});
 });

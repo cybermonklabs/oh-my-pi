@@ -3,13 +3,21 @@ import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { buildResumeRecord, readResumeRecord, readResumeIdSet } from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import { addEntryUsage, emptyUsageStatistics, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import {
-	buildResumeRecord,
-	addEntryUsage,
-	emptyUsageStatistics,
-	readResumeRecord,
-	readResumeIdSet,
-} from "@oh-my-pi/pi-coding-agent/session/resume-record";
+	decodeReducerState,
+	fullReadSessionReducer,
+	reducerResumeBase,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
+import { modelMentionsReducer } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
+import { promptRecordsReducer } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { recallReducer } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import { readFromRecord, resumedReaderDifferences } from "./reducer-readers";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { applyEntryPatches } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
@@ -75,7 +83,7 @@ function view(session: SessionManager, compactionId: string) {
 	applyEntryPatches(resumed);
 	const onPath = new Set([...r.carried.filter(x => x.onPath).map(x => x.entry.id), ...path.slice(cut).map(x => x.id)]);
 	const partialPath = resumed.filter(x => onPath.has(x.id));
-	return { all, path, resumed, partialPath, r, fileCut };
+	return { all, path, resumed, partialPath, r, fileCut, compactionId };
 }
 function context(path: SessionEntry[]) {
 	const linked = path.map((entry, i) => ({ ...entry, parentId: i ? path[i - 1]!.id : null }));
@@ -98,7 +106,7 @@ describe("independent resume-record equivalence review", () => {
 		s.appendMessage(user("first prompt"));
 		s.appendCustomMessageEntry("memory-recall", "new hidden recall", false);
 		const v = view(s, compact(s));
-		expect(findConversationRecall(v.partialPath, () => "memory")).toEqual(
+		expect(readFromRecord(s, v.compactionId, recallReducer, { scope: "memory", texts: [] }).conversation).toEqual(
 			findConversationRecall(v.path, () => "memory"),
 		);
 	});
@@ -110,7 +118,7 @@ describe("independent resume-record equivalence review", () => {
 		s.appendCustomMessageEntry("memory-recall-changes", "first change", false, { scope: "memory", memories: [] });
 		s.appendCustomMessageEntry("memory-recall-changes", "second change", false, { scope: "memory", memories: [] });
 		const v = view(s, compact(s));
-		expect(findDeliveredRecallChanges(v.partialPath, () => "memory")).toEqual(
+		expect(readFromRecord(s, v.compactionId, recallReducer, { scope: "memory", texts: [] }).changes).toEqual(
 			findDeliveredRecallChanges(v.path, () => "memory"),
 		);
 	});
@@ -132,7 +140,9 @@ describe("independent resume-record equivalence review", () => {
 		const v = view(s, compact(s));
 		const full = findUnfinishedRecord(v.all, "memory");
 		expect(full).toBeDefined();
-		expect(findUnfinishedRecord(v.resumed, "memory")?.data).toEqual(full?.data);
+		expect(readFromRecord(s, v.compactionId, memoryTranscriptReducer, { scope: "memory" }).unfinished?.data).toEqual(
+			full?.data,
+		);
 	});
 
 	it("keeps the id that an existing memory position names before the cut", () => {
@@ -141,7 +151,9 @@ describe("independent resume-record equivalence review", () => {
 		const last = s.appendMessage(user("already retained"));
 		persistRetainedThrough(s, "memory", last, NOW);
 		const v = view(s, compact(s));
-		expect(retainedEntryId(v.resumed, "memory")).toBe(retainedEntryId(v.all, "memory"));
+		expect(readFromRecord(s, v.compactionId, memoryTranscriptReducer, { scope: "memory" }).retained?.entryId).toBe(
+			retainedEntryId(v.all, "memory"),
+		);
 	});
 
 	it("keeps an older valid memory record when a newer malformed record is ignored", () => {
@@ -150,24 +162,27 @@ describe("independent resume-record equivalence review", () => {
 		s.appendMessage(user("first prompt"));
 		s.appendCustomEntry("memory_recall", { version: 99, scope: "memory", text: "bad", memories: [] });
 		const v = view(s, compact(s));
-		expect(findPersistedRecall({ getBranch: () => v.partialPath }, "memory")).toEqual(
+		expect(readFromRecord(s, v.compactionId, recallReducer, { scope: "memory", texts: [] }).persisted).toEqual(
 			findPersistedRecall({ getBranch: () => v.path }, "memory"),
 		);
 	});
 
-	it("preserves structural fields when a compaction record is persisted with store masking", () => {
+	it("masks a copy as its entry and keeps the reducer states whole when a compaction record is persisted with store masking", () => {
 		const s = SessionManager.inMemory();
 		const provider = "synthetic-provider-value-4821";
 		s.appendCredentialPin(provider, "account-hash");
+		s.appendCustomEntry("review.masked-extension-state", { peer: provider });
 		const c = s.getEntry(compact(s)) as CompactionEntry;
 		const mask = new SessionStoreMasker({
 			env: () => ({ SERVICE_API_KEY: provider }),
 			agentDir: process.env.HOME!,
 		}).snapshot(process.cwd());
 		const stored = maskSessionEntry(clone(c), mask);
-		const carried = stored.resume!.carried.find(x => x.entry.type === "credential_pin")!;
-		const full = maskSessionEntry(clone(s.getEntries().find(e => e.type === "credential_pin")!), mask);
+		const carried = stored.resume!.carried.find(x => x.entry.type === "custom")!;
+		const full = maskSessionEntry(clone(s.getEntries().find(e => e.type === "custom")!), mask);
 		expect(carried.entry).toEqual(full);
+		expect(JSON.stringify(carried.entry)).not.toContain(provider);
+		expect(stored.resume!.reducers).toEqual(clone(c.resume!.reducers));
 	});
 
 	it("composes the same record from a previous snapshot after a new carry rule is declared", () => {
@@ -191,10 +206,18 @@ describe("independent resume-record equivalence review", () => {
 			compaction: c2,
 			copy: clone,
 		});
-		expect(c2.resume).toEqual(anew);
+		// The copies follow the rule declared now, as a record built from every entry; the reducers' answers are a full
+		// read's (their states hold the time they were built at, so the records differ there).
+		expect(c2.resume!.carried).toEqual(anew!.carried);
+		expect(c2.resume!.carried.map(item => (item.entry.type === "custom" ? item.entry.customType : ""))).toEqual([
+			kind,
+			kind,
+		]);
+		expect(c2.resume!.entryCount).toBe(anew!.entryCount);
+		expect(resumedReaderDifferences(s, c2.id).differences).toEqual([]);
 	});
 
-	it("carries both pins, cumulative mentions and TTSR, valid context notes, and a cleared todo", () => {
+	it("gives both pins, cumulative mentions and TTSR, valid context notes, and a cleared todo from the record", () => {
 		const s = SessionManager.inMemory();
 		s.appendCredentialPin("anthropic", "a");
 		s.appendCredentialPin("openai", "b");
@@ -207,11 +230,18 @@ describe("independent resume-record equivalence review", () => {
 		s.appendCustomEntry("user_todo_edit", { phases: [{ name: "old", tasks: [] }] });
 		s.appendCustomEntry("user_todo_edit", { phases: [] });
 		const v = view(s, compact(s));
-		expect(v.r.carried.filter(x => x.entry.type === "credential_pin")).toHaveLength(2);
-		expect(context(v.partialPath)).toEqual(context(v.path));
-		expect(readModelMentions(v.partialPath)).toEqual(readModelMentions(v.path));
-		expect(getContextNotes(v.partialPath)).toEqual(getContextNotes(v.path));
-		expect(getLatestTodoPhasesFromEntries(v.partialPath)).toEqual(getLatestTodoPhasesFromEntries(v.path));
+		expect(v.r.carried.filter(x => x.entry.type === "credential_pin")).toHaveLength(0);
+		expect([...readFromRecord(s, v.compactionId, branchFactsReducer, undefined).credentialPins.keys()]).toEqual([
+			"anthropic",
+			"openai",
+		]);
+		expect(readFromRecord(s, v.compactionId, modelContextReducer, undefined)).toEqual(context(v.path));
+		expect(readFromRecord(s, v.compactionId, modelMentionsReducer, undefined)).toEqual(readModelMentions(v.path));
+		expect(getContextNotes(v.path)).toMatchObject({ text: "valid notes" });
+		expect(readFromRecord(s, v.compactionId, todoReducer, undefined).phases).toEqual(
+			getLatestTodoPhasesFromEntries(v.path),
+		);
+		expect(resumedReaderDifferences(s, v.compactionId).differences).toEqual([]);
 	});
 
 	it("preserves off-path usage, running cooldowns and newest-anywhere fallbacks through repeated compaction", () => {
@@ -229,14 +259,16 @@ describe("independent resume-record equivalence review", () => {
 		const v = view(s, compact(s));
 		const totals = emptyUsageStatistics();
 		for (const entry of v.all.slice(0, v.fileCut)) addEntryUsage(totals, entry);
-		expect(v.r.usage).toEqual(totals);
-		expect(v.r.usage.cost).toBe(0.25);
-		expect(v.r.carried.find(x => x.entry.id === fallback)?.onPath).toBe(false);
-		expect(v.r.carried.find(x => x.entry.id === running)?.onPath).toBe(false);
-		expect(v.r.carried.some(x => x.entry.id === expired)).toBe(false);
+		const stored = decodeReducerState(v.r.reducers, usageReducer.id) as { totals: typeof totals };
+		expect(stored.totals).toEqual(totals);
+		expect(stored.totals.cost).toBe(0.25);
+		const facts = readFromRecord(s, v.compactionId, sessionFactsReducer, undefined);
+		expect(facts.providerFallbacks?.entryId).toBe(fallback);
+		expect(facts.cooldowns.map(cooldown => cooldown.entryId)).toEqual([running]);
+		expect(facts.cooldowns.map(cooldown => cooldown.entryId)).not.toContain(expired);
 	});
 
-	it("replays tail prune and patch records onto carried targets before the cut", async () => {
+	it("sends a resume to a full read where a tail prune or patch changes an entry before the cut", async () => {
 		const s = SessionManager.inMemory();
 		s.appendMessage(user("start"));
 		const todo = s.appendMessage({
@@ -248,16 +280,34 @@ describe("independent resume-record equivalence review", () => {
 			isError: false,
 			timestamp: NOW,
 		});
-		const note = s.appendCustomMessageEntry("session-transfer", "old content", false, { kind: "arrived" });
+		const note = s.appendCustomMessageEntry("session-transfer", "old content", false, {
+			kind: "arrived",
+			fromCwd: "/a",
+			cwd: "/b",
+		});
 		const c = compact(s);
+		const v0 = view(s, c);
+		expect(
+			reducerResumeBase(v0.all.slice(v0.fileCut), v0.path.slice(v0.path.indexOf(v0.all[v0.fileCut]!)), Date.now()),
+		).toBeDefined();
 		s.appendCustomEntry("tool_result_prune", { results: [{ entryId: todo, notice: "pruned", prunedAt: NOW }] });
 		await s.patchEntries([{ entryId: note, entry: { content: "patched" } }]);
 		const v = view(s, c);
+		// Its states folded those entries as they were: no reducer starts from it.
+		expect(
+			reducerResumeBase(v.all.slice(v.fileCut), v.path.slice(v.path.indexOf(v.all[v.fileCut]!)), Date.now()),
+		).toBeUndefined();
+		expect(reducerResumeBase(v.all, v.path, Date.now())).toBeUndefined();
+		// A full read applies the prune and the patch.
 		const full = clone(v.all);
 		applyToolResultPrunes(full);
 		applyEntryPatches(full);
-		expect(v.resumed.find(e => e.id === todo)).toEqual(full.find(e => e.id === todo));
-		expect(v.resumed.find(e => e.id === note)).toEqual(full.find(e => e.id === note));
+		const pathIds = new Set(v.path.map(entry => entry.id));
+		const fullPath = full.filter(entry => pathIds.has(entry.id));
+		expect(s.readReducer(sessionFactsReducer).transfer).toEqual(
+			fullReadSessionReducer(sessionFactsReducer, full, fullPath, Date.now(), undefined).transfer,
+		);
+		expect(s.readReducer(sessionFactsReducer).transfer).toMatchObject({ kind: "arrived" });
 	});
 	it("keeps the active branch's model candidates when a sibling has a newer list", () => {
 		const s = SessionManager.inMemory();
@@ -278,7 +328,9 @@ describe("independent resume-record equivalence review", () => {
 		});
 		s.branch(tip);
 		const v = view(s, compact(s));
-		expect(readModelCandidatesEntry(v.partialPath)).toEqual(readModelCandidatesEntry(v.path));
+		expect(readFromRecord(s, v.compactionId, branchFactsReducer, undefined).modelCandidates).toEqual(
+			readModelCandidatesEntry(v.path),
+		);
 	});
 
 	it("keeps the prompt transition that bounds a recorded settings hold", () => {
@@ -313,7 +365,9 @@ describe("independent resume-record equivalence review", () => {
 			return since;
 		};
 		expect(holdSince(v.path, v.all)).toBe(200);
-		expect(holdSince(v.partialPath, v.resumed)).toBe(holdSince(v.path, v.all));
+		expect(readFromRecord(s, v.compactionId, promptRecordsReducer, "current-prompt").hold?.since).toBe(
+			holdSince(v.path, v.all),
+		);
 	});
 
 	it("retains an earlier applicable HUD choice when a later record has a different target", () => {
@@ -326,7 +380,7 @@ describe("independent resume-record equivalence review", () => {
 		s.appendCustomEntry("todo_hud_state", createTodoHudStateData(s.getBranch(), phases, "dismissed"));
 		s.appendCustomEntry("todo_hud_state", lateChoice);
 		const v = view(s, compact(s));
-		expect(getTodoHudVisibility(v.partialPath, phases)).toBe(getTodoHudVisibility(v.path, phases));
+		expect(readFromRecord(s, v.compactionId, todoReducer, phases).hud).toBe(getTodoHudVisibility(v.path, phases));
 	});
 	it("rejects an unreadable id filter instead of claiming an older id is free", () => {
 		const s = SessionManager.inMemory();

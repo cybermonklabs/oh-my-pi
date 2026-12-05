@@ -10,7 +10,7 @@
  *   leaf id, header) answer from the snapshot; `ensureOnDisk`, `allocateArtifactPath`,
  *   `saveArtifact`, `getArtifactPath` and `putBlob` run on the sender's session manager. Synchronous
  *   transcript reads (`getEntries`, `getBranch`, `getTree`, `getEntry`, `getLeafEntry`, `getLabel`,
- *   `getUsageStatistics`), `putBlobSync` and `getArtifactManager` throw: the receiver can never block
+ *   `getUsageStatistics`, `readReducer`), `putBlobSync` and `getArtifactManager` throw: the receiver can never block
  *   on the sending thread, and shipping the transcript with every call is not viable.
  * - `isIdle()`/`hasQueuedMessages()` report the sender's state when the call was made.
  * - `abort()` aborts the sender's run (fire-and-forget).
@@ -28,6 +28,7 @@ import type { ArtifactManager } from "../../session/artifacts";
 import type { BlobPutOptions, BlobPutResult } from "../../session/blob-store";
 import type { SessionEntry, SessionHeader, SessionTreeNode, UsageStatistics } from "../../session/session-entries";
 import type { ReadonlySessionManager } from "../../session/session-manager";
+import type { SessionReducer } from "../../session/session-reducers";
 import { isMainThread } from "../identity";
 import type { RpcCodec } from "../rpc";
 
@@ -171,6 +172,14 @@ export class ToolContextSessionView implements ReadonlySessionManager {
 
 	getUsageStatistics(): UsageStatistics {
 		throw new CrossThreadSessionReadError("getUsageStatistics");
+	}
+
+	readReducer<State, Answer, Query>(
+		_reducer: SessionReducer<State, Answer, Query>,
+		_query?: Query,
+		_now?: number,
+	): Answer {
+		throw new CrossThreadSessionReadError("readReducer");
 	}
 }
 

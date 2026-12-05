@@ -14,6 +14,7 @@ import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { SubagentSpawnSpec } from "../task/spawn-spec";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { SessionReducerSnapshot } from "./session-reducers";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -205,13 +206,6 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 export const RESUME_RECORD_VERSION = 1;
 
 /**
- * `customType` of a resume record's stand-in for an entry it carries only for its place on the path (a compaction's
- * replay-through entry, the entry that holds the path's newest time) when an extension's fold already holds the
- * entry's value in another copy: its id, parent and time, which no reader reads as the entry's kind.
- */
-export const RESUME_STAND_IN_CUSTOM_TYPE = "resume-stand-in";
-
-/**
  * The state a resume derives from the entries before a compaction's cut (the first entry its
  * context keeps), so that a resume can read the session header and the entries from the cut on
  * alone. Its scope is every entry before the cut in file order, on every branch. "The path" is the
@@ -225,86 +219,34 @@ export interface ResumeRecord {
 	/** Digest of the carry rules extensions declared when it was built; a reader takes a record built under its own. */
 	rules: string;
 	/**
-	 * What the memory backend's reads of older messages needed, by the settings the record was built under: a
-	 * reader under other settings takes no record. `resume-record.ts` keeps the messages they read.
+	 * Each registered session reducer's state after the entries in the scope, bounded as the reducer declares, with the
+	 * digest of the reducers it was built under (`session-reducers.ts`): a reader under another digest takes none.
 	 */
-	memory: ResumeMemoryReads;
+	reducers: SessionReducerSnapshot;
+	/** Build time in Unix milliseconds: a reader whose clock is behind it takes no state from it. */
+	builtAt: number;
 	/** Entries in the scope. */
 	entryCount: number;
-	/** `message` entries in the scope on the path. */
-	pathMessageCount: number;
-	/**
-	 * The newest time (Unix ms of its `timestamp`) of a `message` or `custom_message` in the scope on the path, as a
-	 * running maximum: where an extension's fold of a later record starts its `pathTime`. Absent before any.
-	 */
-	pathTime?: number;
-	/** `compaction` entries in the scope, which the transcript's "compacted N times" line counts. */
-	compactionCount: number;
-	/** User messages in the scope that count as user turns (`isUserTurn`), which Hindsight's `countUserTurns` counts. */
-	userTurns: number;
 	/**
 	 * The id of the first entry from the cut on in file order (the compaction's first kept entry, or the compaction
-	 * itself where it keeps none): a count over the entries from it on, with this record's, counts every entry.
+	 * itself where it keeps none): a resume folds the entries from it on onto the record's states.
 	 */
 	cutEntryId: string;
-	/** Usage and cost of the entries in the scope, summed as `SessionManager.getUsageStatistics` sums them. */
-	usage: UsageStatistics;
-	/**
-	 * By provider, the last use of the newest credential pin on the path in the scope, as
-	 * `SessionManager.getCredentialPins` gives it: the pin's time, or a later assistant reply's.
-	 */
-	pinLastUsedAt: Record<string, number>;
 	/**
 	 * The id of every entry in the scope, as a set a new entry id is checked against. Absent where it would take the
 	 * record past its size cap: the older entries are then loaded before an id is minted.
 	 */
 	ids?: ResumeIdSet;
-	/**
-	 * The entries of the scope the carry rules keep (`carryOf` in cold-entry-policy.ts) and the readers that derive
-	 * state from several entries need (`resume-record.ts`), in file order.
-	 */
+	/** The entries of the scope the extensions' carry rules keep (`carryOf` in cold-entry-policy.ts), in file order. */
 	carried: ResumeCarriedEntry[];
 }
 
 /** An entry a {@link ResumeRecord} carries. */
 export interface ResumeCarriedEntry {
-	/**
-	 * The entry as its session line holds it, with the patches applied to it before the compaction; for a `derived`
-	 * copy, what an extension's rule made of it.
-	 */
+	/** The entry as its session line holds it, with the patches applied to it before the compaction. */
 	entry: SessionEntry;
 	/** Whether the entry lies on the path. */
 	onPath: boolean;
-	/** For an entry on the path: the `message` entries on the path up to and including it. */
-	pathMessages?: number;
-	/**
-	 * For an entry on the path whose kind an extension's rule names: what that rule's functions read as its
-	 * `CarryContext.pathTime`, the newest time of a `message` or `custom_message` on the path up to and including it.
-	 */
-	pathTime?: number;
-	/**
-	 * The copy an extension's rule projected or folded (`CarryRuleSpec.project`, `fold`): it is no session line, and
-	 * a later record or a rewrite keeps it as it is.
-	 */
-	derived?: true;
-	/** For a `derived` copy: the key of the entry it was made from (`EntryCarry.key`), whatever fields it holds. */
-	key?: string;
-	/** For a `derived` copy of an entry with several keys: each of them. */
-	keys?: string[];
-	/** For a `derived` copy: the Unix ms the entry it was made from stays in force until, where its rule gives one. */
-	until?: number;
-}
-
-/**
- * What the memory backend's reads of messages before the cut need, by the settings a record is built under: the
- * recall query's user turns and characters (`composeRecallQuery`, `truncateRecallQuery`), and whether Hindsight's
- * last-turn retain reads past its position, with how many user turns it sends again before it.
- */
-export interface ResumeMemoryReads {
-	recallTurns: number;
-	recallChars: number;
-	retain: boolean;
-	retainOverlapTurns: number;
 }
 
 /**

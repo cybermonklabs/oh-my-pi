@@ -235,7 +235,8 @@ import {
 	formatCredentialDisabledNotice,
 } from "./session/credential-disabled-notice";
 import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
-import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
+import { interruptedTurnAbortOf, restorableTurnReducer, turnTailReducer } from "./session/exit-diagnostics";
+import { branchFactsReducer } from "./session/open-facts";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
 import {
 	type CustomMessage,
@@ -258,7 +259,6 @@ import {
 	installRetryFallbackRole,
 	type ModelCandidates,
 	type RetryFallbackResolutionContext,
-	readModelCandidatesEntry,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
 import { resolveRetiredSessionModel, retiredSessionModelMigrationProviders } from "./session/retired-session-model";
@@ -2384,19 +2384,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// evidence that the old process can no longer finish that turn. Preserve the
 	// partial transcript and append one terminal aborted assistant record before
 	// rebuilding runtime context. The helper is idempotent once that record exists.
-	let existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
-	const interruptedTurnAbort = createInterruptedTurnAbortMessage(existingBranch);
+	const interruptedTurnAbort = interruptedTurnAbortOf(sessionManager.readReducer(restorableTurnReducer));
 	if (interruptedTurnAbort) {
-		for (const result of createInterruptedToolResults(existingBranch)) sessionManager.appendMessage(result);
+		for (const result of sessionManager.readReducer(turnTailReducer, undefined).interruptedToolResults) {
+			sessionManager.appendMessage(result);
+		}
 		sessionManager.appendMessage(interruptedTurnAbort);
-		existingBranch = logger.time("getRecoveredSessionBranch", () => sessionManager.getBranch());
 	}
 	let existingSession = logger.time("loadSessionContext", () =>
 		deobfuscateSessionContext(sessionManager.buildSessionContext(), obfuscator),
 	);
-	const hasExistingSession = existingBranch.length > 0;
-	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
-	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
+	const hasExistingSession = sessionManager.getLeafEntry() !== undefined;
+	const branchFacts = sessionManager.readReducer(branchFactsReducer);
+	const { hasThinkingEntry, hasServiceTierEntry } = branchFacts;
 
 	const deferredModelPatterns = Array.isArray(options.modelPattern)
 		? options.modelPattern.map(pattern => pattern.trim()).filter(Boolean)
@@ -2447,7 +2447,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// read from the branch the session restores, not from a sibling branch of its file.
 	let listCandidates: ModelCandidates | undefined;
 	if (hasExistingSession && deferredModelPatterns.length === 0) {
-		const recorded = readModelCandidatesEntry(existingBranch);
+		const recorded = branchFacts.modelCandidates;
 		if (recorded && (!options.model || areCandidatesOf(recorded, options.model, modelRegistry))) {
 			listCandidates = recorded;
 		}
@@ -3990,15 +3990,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// has selected its final model, use that model to terminate the
 		// interrupted turn before the live agent consumes the restored context.
 		if (model) {
-			const selectedModelAbort = createInterruptedTurnAbortMessage(existingBranch, {
+			const selectedModelAbort = interruptedTurnAbortOf(sessionManager.readReducer(restorableTurnReducer), {
 				api: model.api,
 				provider: model.provider,
 				model: model.id,
 			});
 			if (selectedModelAbort) {
-				for (const result of createInterruptedToolResults(existingBranch)) sessionManager.appendMessage(result);
+				for (const result of sessionManager.readReducer(turnTailReducer, undefined).interruptedToolResults) {
+					sessionManager.appendMessage(result);
+				}
 				sessionManager.appendMessage(selectedModelAbort);
-				existingBranch = logger.time("getRecoveredUserTailBranch", () => sessionManager.getBranch());
 				existingSession = logger.time("loadRecoveredUserTailContext", () =>
 					deobfuscateSessionContext(sessionManager.buildSessionContext(), obfuscator),
 				);

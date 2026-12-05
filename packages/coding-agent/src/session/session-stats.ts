@@ -30,6 +30,7 @@ import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { cfgSkillful } from "./settings";
+import { usageReducer } from "./session-usage";
 
 /** Non-message accounting recorded with a provider prompt. */
 interface NonMessageSnapshot {
@@ -155,42 +156,6 @@ function sentImagesAsCounted(
 /** A native server tool's result: the server inserted it, so its turn's `usage.output` does not count it. */
 function isServerToolResult(block: AssistantMessage["content"][number]): boolean {
 	return block.type === "anthropicServerTool" && block.block.type !== "server_tool_use";
-}
-
-/** Whether `entry` bounds the model calls a context's usage window counts before its first kept entry. */
-export function isUsageWindowBoundary(entry: SessionEntry): boolean {
-	return (
-		entry.type === "message" ||
-		entry.type === "custom_message" ||
-		entry.type === "branch_summary" ||
-		entry.type === "compaction" ||
-		entry.type === "reset_boundary"
-	);
-}
-
-/** Model calls belonging to the same active transcript window as `agent.state.messages`. */
-function forEachActiveModelUsage(branch: readonly SessionEntry[], visit: (usage: Usage) => void): void {
-	const latestCompaction = getLatestCompactionEntry(branch);
-	const compactionIndex = latestCompaction ? branch.lastIndexOf(latestCompaction) : -1;
-	let resetIndex = -1;
-	for (let index = branch.length - 1; index > compactionIndex; index--) {
-		if (branch[index].type === "reset_boundary") {
-			resetIndex = index;
-			break;
-		}
-	}
-	let startIndex = 0;
-	if (resetIndex > compactionIndex) {
-		startIndex = resetIndex + 1;
-	} else if (latestCompaction) {
-		const firstKeptIndex = branch.findIndex(entry => entry.id === latestCompaction.firstKeptEntryId);
-		startIndex = firstKeptIndex >= 0 ? firstKeptIndex : compactionIndex + 1;
-		while (startIndex > 0 && !isUsageWindowBoundary(branch[startIndex - 1])) startIndex--;
-	}
-	for (let index = startIndex; index < branch.length; index++) {
-		const entry = branch[index];
-		if (entry.type === "model_usage") visit(entry.usage);
-	}
 }
 
 /** Computes session totals and tracks the in-flight context estimate. */
@@ -383,7 +348,7 @@ export class SessionStatsTracker {
 				if (usage) addUsage(usage);
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		for (const usage of this.#host.sessionManager.readReducer(usageReducer).activeModelUsage) addUsage(usage);
 		return tokens;
 	}
 
@@ -454,7 +419,7 @@ export class SessionStatsTracker {
 				}
 			}
 		}
-		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
+		for (const usage of this.#host.sessionManager.readReducer(usageReducer).activeModelUsage) addUsage(usage);
 		return {
 			sessionFile: this.#host.sessionManager.getSessionFile(),
 			sessionId: this.#host.sessionId(),

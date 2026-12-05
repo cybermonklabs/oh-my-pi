@@ -1,14 +1,15 @@
 /**
- * Round 3 review of the resume record: one case per round 2 item (1-5, 7-16), each in a shape of its own, run at the
- * round 3 head and, unchanged, at the round 2 head as the control. Each case compares a real reader over the whole
- * session with the same reader over what a resume from a compaction's record holds: the record's copies, then every
- * entry from the compaction's cut on (patch and prune records applied, as the round 2 reviews read them).
+ * Round 3 review of the resume record: one case per round 2 item (1-5, 7-16), each in a shape of its own. Each case
+ * compares a real reader over the whole session with what a resume from a compaction's record reads: each core
+ * reader's session reducer from the record's state plus the entries from the cut on, and each extension reader over
+ * the record's copies plus those entries (patch and prune records applied, as the round 2 reviews read them).
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { composeRecallQuery, truncateRecallQuery } from "@oh-my-pi/pi-coding-agent/hindsight/content";
+import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import {
 	findUnfinishedRecord,
 	nextRetainWindow,
@@ -23,39 +24,40 @@ import {
 	findPersistedRecall,
 	isRecordedRecall,
 	persistRecall,
+	recallReducer,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import {
 	type CarryRule,
 	type CarryRuleSpec,
 	registerCarryRule,
 } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
-import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { applyEntryPatches } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import {
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
+	interruptedTurnAbortOf,
 	readSessionExit,
+	restorableTurnReducer,
+	turnTailReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import { observePromptCache, promptCacheReducer } from "@oh-my-pi/pi-coding-agent/session/prompt-cache-observation";
 import { buildResumeRecord, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { buildSessionContext, modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	conversationTip,
 	hasConversationalHistory,
 	SessionManager,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionStatsTracker, type SessionStatsTrackerHost } from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
+import { promptRecordsReducer, storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { applyToolResultPrunes } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
 import { TempDir } from "@oh-my-pi/pi-utils";
-
-// The transfer reader moved in round 3 (`session-transfer-marker.ts`).
-const transfer = { lastSessionTransfer };
-// Readers round 3 exports and round 2 keeps private: undefined at round 2.
-const agentSessionModule: Record<string, unknown> = await import("@oh-my-pi/pi-coding-agent/session/agent-session");
-const observePromptCache = agentSessionModule.observePromptCache as
-	| ((branch: readonly SessionEntry[]) => unknown)
-	| undefined;
+import { activeModelUsage, readFromRecord, resumedReaderDifferences, resumeRead } from "./reducer-readers";
+import { tokenTotals } from "./resumed-readers";
 
 const NOW = Date.now();
 const HOUR = 3_600_000;
@@ -149,20 +151,14 @@ function builtAnew(session: SessionManager, compaction: CompactionEntry) {
 const carriedIds = (record: { carried: readonly { entry: SessionEntry }[] } | undefined) =>
 	record?.carried.map(carried => carried.entry.id);
 
+const messageTexts = (messages: readonly { role: string; content?: unknown }[]) =>
+	messages.map(message => `${message.role}:${JSON.stringify("content" in message ? message.content : "")}`);
 function contextTexts(branch: readonly SessionEntry[]) {
 	const linked = branch.map((entry, index) => ({ ...entry, parentId: index ? branch[index - 1]!.id : null }));
-	return buildSessionContext(linked, linked.at(-1)!.id).messages.map(
-		message => `${message.role}:${JSON.stringify("content" in message ? message.content : "")}`,
-	);
+	return messageTexts(buildSessionContext(linked, linked.at(-1)!.id).messages);
 }
-const tokens = (branch: readonly SessionEntry[]) =>
-	new SessionStatsTracker({
-		agent: { state: { messages: [] } },
-		sessionManager: { getBranchView: () => branch },
-	} as unknown as SessionStatsTrackerHost).getTokenTotals();
 /** `composeRecallQuery` + `truncateRecallQuery` as a memory backend builds its query before the next prompt. */
-function recallQuery(entries: readonly SessionEntry[]) {
-	const history = extractMessagesFrom(entries, 0);
+function recallQuery(history: readonly { role: string; content: string }[]) {
 	const latest = "the next prompt";
 	return truncateRecallQuery(
 		composeRecallQuery(latest, [...history, { role: "user", content: latest }], 3),
@@ -170,7 +166,11 @@ function recallQuery(entries: readonly SessionEntry[]) {
 		4000,
 	);
 }
-/** agent-session.ts `isEvalActivity`, as round 3 exports it from eval/state.ts (round 2 keeps it private). */
+/** The recall query over every entry of `entries`, and from the memory transcript reducer's last three turns. */
+const fullRecallQuery = (entries: readonly SessionEntry[]) => recallQuery(extractMessagesFrom(entries, 0));
+const resumedRecallQuery = (session: SessionManager, compactionId: string) =>
+	recallQuery(readFromRecord(session, compactionId, memoryTranscriptReducer, { recallTurns: 3 }).recallMessages ?? []);
+/** agent-session.ts `isEvalActivity`, the reader the branch facts reducer's `evalHistory` replaced. */
 function isEvalActivity(message: { role: string; toolName?: string; content?: unknown }): boolean {
 	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval"))
 		return true;
@@ -203,8 +203,9 @@ describe("item 1: a compaction that keeps no entry", () => {
 			});
 			const v = view(s, c);
 			expect(hasRestorableTurn(v.path)).toBe(true);
-			expect(hasRestorableTurn(v.resumedPath)).toBe(true);
-			expect(clone(createInterruptedTurnAbortMessage(v.resumedPath, FALLBACK))).toEqual(
+			const restorable = readFromRecord(s, c, restorableTurnReducer, undefined);
+			expect(restorable.restorable).toBe(true);
+			expect(clone(interruptedTurnAbortOf(restorable, FALLBACK))).toEqual(
 				clone(createInterruptedTurnAbortMessage(v.path, FALLBACK)),
 			);
 		}
@@ -223,12 +224,9 @@ describe("item 1: a compaction that keeps no entry", () => {
 		const v = view(s, c);
 		for (const scope of ["scope-a", "scope-b"]) {
 			expect(findPersistedRecall({ getBranch: () => [...v.path] }, scope)).toBeDefined();
-			expect(findPersistedRecall({ getBranch: () => [...v.resumedPath] }, scope)).toEqual(
-				findPersistedRecall({ getBranch: () => [...v.path] }, scope),
-			);
-			expect(findConversationRecall(v.resumedPath, () => scope)).toEqual(
-				findConversationRecall(v.path, () => scope),
-			);
+			const recall = readFromRecord(s, c, recallReducer, { scope, texts: [] });
+			expect(recall.persisted).toEqual(findPersistedRecall({ getBranch: () => [...v.path] }, scope));
+			expect(recall.conversation).toEqual(findConversationRecall(v.path, () => scope));
 		}
 	});
 
@@ -245,12 +243,13 @@ describe("item 1: a compaction that keeps no entry", () => {
 		const c = s.appendCompaction("all", undefined, "", 100, { preserveData: NATIVE_KEPT_NONE });
 		const v = view(s, c);
 		const isAssistant = (entry: SessionEntry) => entry.type === "message" && entry.message.role === "assistant";
-		expect(v.resumed.some(isAssistant)).toBe(v.all.some(isAssistant));
-		expect(conversationTip(v.resumed, v.resumedPath)?.id).toBe(conversationTip(v.all, v.path)?.id);
-		expect(hasConversationalHistory(v.resumed)).toBe(hasConversationalHistory(v.all));
+		const facts = readFromRecord(s, c, sessionFactsReducer, undefined);
+		expect(facts.assistantWritten).toBe(v.all.some(isAssistant));
+		expect(facts.conversationTip?.id).toBe(conversationTip(v.all, v.path)?.id);
+		expect(facts.conversationalHistory).toBe(hasConversationalHistory(v.all));
 	});
 
-	it.skipIf(!observePromptCache)("gives the prompt-cache observation the reply that read the cache", () => {
+	it("gives the prompt-cache observation the reply that read the cache", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange(MODEL);
 		s.appendMessage(user("q1"));
@@ -259,8 +258,8 @@ describe("item 1: a compaction that keeps no entry", () => {
 		s.appendMessage(assistant("not cached"));
 		const c = s.appendCompaction("all", undefined, "", 100, { preserveData: NATIVE_KEPT_NONE });
 		const v = view(s, c);
-		expect(observePromptCache!(v.path)).toBeDefined();
-		expect(clone(observePromptCache!(v.resumedPath))).toEqual(clone(observePromptCache!(v.path)));
+		expect(observePromptCache(v.path)).toBeDefined();
+		expect(clone(readFromRecord(s, c, promptCacheReducer, undefined))).toEqual(clone(observePromptCache(v.path)));
 	});
 
 	it("gives the recall query the last turns of the conversation", () => {
@@ -272,8 +271,8 @@ describe("item 1: a compaction that keeps no entry", () => {
 		}
 		const c = s.appendCompaction("all", undefined, "", 100, { preserveData: NATIVE_KEPT_NONE });
 		const v = view(s, c);
-		expect(recallQuery(v.all)).toContain("question 5");
-		expect(recallQuery(v.resumed)).toBe(recallQuery(v.all));
+		expect(fullRecallQuery(v.all)).toContain("question 5");
+		expect(resumedRecallQuery(s, c)).toBe(fullRecallQuery(v.all));
 	});
 });
 
@@ -288,10 +287,22 @@ describe("items 2, 3, 11: readers that take any recall since /clear, or the newe
 		s.appendMessage(user("q"));
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
-		for (const text of ["before the clear", "first after", "second after", "third after"]) {
-			expect(isRecordedRecall(v.resumedPath, text)).toBe(isRecordedRecall(v.path, text));
-		}
 		expect(isRecordedRecall(v.path, "first after")).toBe(true);
+		// The record keeps the text of each scope's newest recall: those are read from it. A text it dropped throws the
+		// typed error, and the resume reads every entry.
+		for (const [text, fenced] of [
+			["before the clear", true],
+			["first after", true],
+			["second after", false],
+			["third after", false],
+		] as const) {
+			const read = resumeRead(s, c, recallReducer, { scope: "scope-a", texts: [text] });
+			expect({ text, recorded: read.answer.recorded, fenced: read.fenced }).toEqual({
+				text,
+				recorded: [isRecordedRecall(v.path, text)],
+				fenced,
+			});
+		}
 	});
 
 	it("item 3: keeps the newest valid transfer marker behind a newer forked marker with no source", () => {
@@ -300,8 +311,8 @@ describe("items 2, 3, 11: readers that take any recall since /clear, or the newe
 		s.appendCustomMessageEntry("session-transfer", "forked", true, { kind: "forked", to: "/c" });
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
-		expect(transfer.lastSessionTransfer(v.all)).toEqual({ kind: "arrived", fromCwd: "/a", cwd: "/b" });
-		expect(transfer.lastSessionTransfer(v.resumed)).toEqual(transfer.lastSessionTransfer(v.all));
+		expect(lastSessionTransfer(v.all)).toEqual({ kind: "arrived", fromCwd: "/a", cwd: "/b" });
+		expect(readFromRecord(s, c, sessionFactsReducer, undefined).transfer).toEqual(lastSessionTransfer(v.all));
 	});
 
 	it("item 11: keeps the newest exit record readSessionExit reads behind a newer one with no kind", () => {
@@ -317,7 +328,7 @@ describe("items 2, 3, 11: readers that take any recall since /clear, or the newe
 		const v = view(s, c);
 		const newestExit = (branch: readonly SessionEntry[]) => clone(branch.map(readSessionExit).findLast(exit => exit));
 		expect(newestExit(v.path)?.kind).toBe("signal");
-		expect(newestExit(v.resumedPath)).toEqual(newestExit(v.path));
+		expect(clone(readFromRecord(s, c, turnTailReducer, "process-exit").exit)).toEqual(newestExit(v.path));
 	});
 });
 
@@ -397,7 +408,7 @@ describe("items 7, 8: the model context and the write at open", () => {
 		s.appendMessage(user("q3"));
 		const v = view(s, c);
 		expect(contextTexts(v.path).join("\n")).toContain("a2, appended while the compaction ran");
-		expect(contextTexts(v.resumedPath)).toEqual(contextTexts(v.path));
+		expect(messageTexts(readFromRecord(s, c, modelContextReducer, undefined).messages)).toEqual(contextTexts(v.path));
 	});
 
 	it("item 8: writes no abort record at open for a turn that ended in a custom tool's result and a reply", () => {
@@ -414,10 +425,12 @@ describe("items 7, 8: the model context and the write at open", () => {
 			recordedAt: new Date(NOW).toISOString(),
 		});
 		const v = view(s, c);
+		const now = Date.now();
 		expect(createInterruptedTurnAbortMessage(v.path, FALLBACK)).toBeUndefined();
-		expect(createInterruptedTurnAbortMessage(v.resumedPath, FALLBACK)).toBeUndefined();
-		expect(createInterruptedTurnAbortMessage(v.resumedPath, FALLBACK, { assumeExit: true })).toEqual(
-			createInterruptedTurnAbortMessage(v.path, FALLBACK, { assumeExit: true }),
+		const restorable = readFromRecord(s, c, restorableTurnReducer, undefined, now);
+		expect(interruptedTurnAbortOf(restorable, FALLBACK)).toBeUndefined();
+		expect(interruptedTurnAbortOf(restorable, FALLBACK, { assumeExit: true })).toEqual(
+			createInterruptedTurnAbortMessage(v.path, FALLBACK, { assumeExit: true, now }),
 		);
 	});
 });
@@ -444,7 +457,7 @@ describe("items 9, 10: Hindsight, and a record built on the previous one", () =>
 		});
 		const v = view(s, c);
 		expect(findUnfinishedRecord(v.all, "bank")).toBeDefined();
-		expect(clone(findUnfinishedRecord(v.resumed, "bank")?.data)).toEqual(
+		expect(clone(readFromRecord(s, c, memoryTranscriptReducer, { scope: "bank" }).unfinished?.data)).toEqual(
 			clone(findUnfinishedRecord(v.all, "bank")?.data),
 		);
 	});
@@ -458,10 +471,12 @@ describe("items 9, 10: Hindsight, and a record built on the previous one", () =>
 		persistRetainedThrough(s, "bank", "an-id-no-entry-has", NOW);
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
-		expect(retainedEntryId(v.resumed, "bank")).toBe(retainedEntryId(v.all, "bank"));
-		const window = (entries: readonly SessionEntry[]) =>
-			nextRetainWindow(entries, "bank", { everyNTurns: 1, overlapTurns: 1 })?.messages.map(m => m.content);
-		expect(window(v.resumed)).toEqual(window(v.all));
+		const retain = { everyNTurns: 1, overlapTurns: 1 };
+		const resumed = readFromRecord(s, c, memoryTranscriptReducer, { scope: "bank", retain });
+		expect(resumed.retained?.entryId).toBe(retainedEntryId(v.all, "bank"));
+		expect(resumed.retainWindow?.messages.map(m => m.content)).toEqual(
+			nextRetainWindow(v.all, "bank", retain)?.messages.map(m => m.content),
+		);
 	});
 
 	it("item 10: three compactions, a hidden recall and a marker naming entries before the first cut", () => {
@@ -483,10 +498,15 @@ describe("items 9, 10: Hindsight, and a record built on the previous one", () =>
 		const c3 = s.getEntry(s.appendCompaction("three", undefined, k3, 100)) as CompactionEntry;
 		expect(carriedIds(c3.resume)).toEqual(carriedIds(builtAnew(s, c3)));
 		const v = view(s, c3.id);
-		expect(findConversationRecall(v.resumedPath, () => "scope-a")).toEqual(
-			findConversationRecall(v.path, () => "scope-a"),
+		// The record built on the previous one holds no text of the old recall, so it cannot tell whose the hidden recall
+		// is: the read throws the typed error, and the resume reads every entry.
+		const recall = resumeRead(s, c3.id, recallReducer, { scope: "scope-a", texts: [] });
+		expect(recall).toEqual({ answer: expect.anything(), fenced: true });
+		expect(recall.answer.conversation).toEqual(findConversationRecall(v.path, () => "scope-a"));
+		expect(readFromRecord(s, c3.id, memoryTranscriptReducer, { scope: "bank" }).retained?.entryId).toBe(
+			retainedEntryId(v.all, "bank"),
 		);
-		expect(retainedEntryId(v.resumed, "bank")).toBe(retainedEntryId(v.all, "bank"));
+		expect(resumedReaderDifferences(s, c3.id).differences).toEqual([]);
 	});
 });
 
@@ -522,8 +542,10 @@ describe("items 12, 13: totals and extension rules", () => {
 		const kept = s.appendMessage(user("q2"));
 		const c = s.appendCompaction("one", undefined, kept, 100);
 		const v = view(s, c);
-		expect(tokens(v.path).total).toBeGreaterThan(0);
-		expect(tokens(v.resumedPath)).toEqual(tokens(v.path));
+		// `getTokenTotals` with no agent messages: the usage of the active window the usage reducer replaced.
+		const full = tokenTotals(activeModelUsage(v.path));
+		expect(full.total).toBeGreaterThan(0);
+		expect(tokenTotals(readFromRecord(s, c, usageReducer, undefined).activeModelUsage)).toEqual(full);
 	});
 
 	it("item 13a: with maxAgeMs and a key, an entry a newer one ended (aged out) does not come back", () => {
@@ -563,7 +585,7 @@ describe("items 12, 13: totals and extension rules", () => {
 });
 
 describe("item 15: a full rewrite", () => {
-	it("refreshes the record's copy of a user message the recall query reads, patched after the compaction", async () => {
+	it("leaves out the record of a compaction whose earlier entry a patch changed, so a resume reads every entry", async () => {
 		using dir = TempDir.createSync("@omp-rv3-rewrite-");
 		const storage = new FileSessionStorage();
 		const s = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
@@ -578,9 +600,13 @@ describe("item 15: a full rewrite", () => {
 		await s.close();
 		const text = await Bun.file(file).text();
 		const reopened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
-		const v = view(reopened, c);
-		expect(recallQuery(v.all)).toContain("a redacted question");
-		expect(recallQuery(v.resumed)).toBe(recallQuery(v.all));
+		// The reducers' states were folded over the entry before the patch: the rewrite writes the compaction without
+		// its record, and the reader folds every entry.
+		expect((reopened.getEntry(c) as CompactionEntry).resume).toBeUndefined();
+		expect(recallQuery(reopened.readReducer(memoryTranscriptReducer, { recallTurns: 3 }).recallMessages ?? [])).toBe(
+			fullRecallQuery(reopened.getEntries()),
+		);
+		expect(fullRecallQuery(reopened.getEntries())).toContain("a redacted question");
 		expect(text).not.toContain("a secret question");
 		await reopened.close();
 	});
@@ -600,7 +626,7 @@ describe("item 16: readers read in code in round 2", () => {
 		const hasEval = (branch: readonly SessionEntry[]) =>
 			branch.some(entry => entry.type === "message" && isEvalActivity(entry.message as never));
 		expect(hasEval(v.path)).toBe(true);
-		expect(hasEval(v.resumedPath)).toBe(hasEval(v.path));
+		expect(readFromRecord(s, c, branchFactsReducer, undefined).evalHistory).toBe(hasEval(v.path));
 	});
 
 	it("a stored prompt behind a newer append-only record of the same digest", () => {
@@ -618,9 +644,11 @@ describe("item 16: readers read in code in round 2", () => {
 					entry.customType === "system-prompt" &&
 					(entry.data as { modelKey?: string; digest: string }).modelKey === undefined &&
 					(entry.data as { digest: string }).digest === "d1",
-			)?.id;
+			);
 		expect(stored(v.path)).toBeDefined();
-		expect(stored(v.resumedPath)).toBe(stored(v.path));
+		expect(readFromRecord(s, c, promptRecordsReducer, "d1").storedPrompt).toEqual(
+			storedPromptOfEntry(stored(v.path)!) ?? undefined,
+		);
 	});
 });
 

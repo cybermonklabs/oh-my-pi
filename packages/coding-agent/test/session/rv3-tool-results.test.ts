@@ -1,23 +1,25 @@
 /**
- * Round 3 review: the interrupted-turn recovery at open (`sdk.ts`: `createInterruptedTurnAbortMessage`, then
- * `createInterruptedToolResults` appends a result for each call of the last assistant reply that no result answers)
- * over a resume from a compaction that keeps no entry, after a batch of several tool calls whose results were all
- * recorded before the compaction. Control: the same with a compaction that keeps the turn.
+ * Round 3 review: the interrupted-turn recovery at open (`sdk.ts`: the abort record, then a result for each call of
+ * the last assistant reply that no result answers) over a resume from a compaction that keeps no entry, after a batch
+ * of several tool calls whose results were all recorded before the compaction: the readers over the whole session
+ * against their reducers read from the record plus the entries from the cut on. Control: the same with a compaction
+ * that keeps the turn.
  */
 import { describe, expect, it } from "bun:test";
-import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import {
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
+	interruptedTurnAbortOf,
+	restorableTurnReducer,
+	turnTailReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { readFromRecord } from "./reducer-readers";
 
 const NOW = Date.now();
 const NATIVE_KEPT_NONE = { anthropicCompaction: { provider: "anthropic", content: "native summary", exactTail: true } };
-const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 
 function batch(calls: string[]): AssistantMessage {
 	return {
@@ -47,11 +49,17 @@ const result = (id: string): ToolResultMessage => ({
 	timestamp: NOW,
 });
 
-/** What the open appends before its first request (sdk.ts), over `branch`. */
-function appendedAtOpen(branch: Parameters<typeof createInterruptedToolResults>[0]) {
-	const abort = createInterruptedTurnAbortMessage(branch);
-	if (!abort) return [];
+/** What the open appends before its first request (sdk.ts), from the readers over `branch`. */
+function appendedAtOpen(branch: readonly SessionEntry[]) {
+	if (!createInterruptedTurnAbortMessage(branch)) return [];
 	return [...createInterruptedToolResults(branch).map(message => message.toolCallId), "abort"];
+}
+
+/** What the open appends, from the reducers read from `compactionId`'s record plus the entries from its cut on. */
+function appendedAtResume(session: SessionManager, compactionId: string) {
+	if (!interruptedTurnAbortOf(readFromRecord(session, compactionId, restorableTurnReducer, undefined))) return [];
+	const tail = readFromRecord(session, compactionId, turnTailReducer, "process-exit");
+	return [...tail.interruptedToolResults.map(message => message.toolCallId), "abort"];
 }
 
 describe("the tool results the open appends after a batch, across a compaction that keeps no entry", () => {
@@ -71,22 +79,9 @@ describe("the tool results the open appends after a batch, across a compaction t
 				kind: "signal",
 				recordedAt: new Date(NOW).toISOString(),
 			});
-			const all = s.getEntries();
-			const branch = s.getBranch();
-			const index = branch.findIndex(entry => entry.id === c);
-			const compaction = branch[index] as CompactionEntry;
-			const record = readResumeRecord(compaction, s.getSessionId())!;
-			const pathCut = compactionKeptStart(branch, compaction, index);
-			const fileCut = pathCut < branch.length ? all.indexOf(branch[pathCut]!) : all.length;
-			const resumed = clone([...record.carried.map(carried => carried.entry), ...all.slice(fileCut)]);
-			const onPath = new Set([
-				...record.carried.filter(carried => carried.onPath).map(carried => carried.entry.id),
-				...branch.slice(pathCut).map(entry => entry.id),
-			]);
-			const resumedPath = resumed.filter(entry => onPath.has(entry.id));
 			// Every call of the batch has its result: the open appends the abort record alone.
-			expect(appendedAtOpen(branch)).toEqual(["abort"]);
-			expect(appendedAtOpen(resumedPath)).toEqual(appendedAtOpen(branch));
+			expect(appendedAtOpen(s.getBranch())).toEqual(["abort"]);
+			expect(appendedAtResume(s, c)).toEqual(appendedAtOpen(s.getBranch()));
 		});
 	}
 });

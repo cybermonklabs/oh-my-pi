@@ -37,6 +37,7 @@ import {
 	registerCarryRule as registerEntryCarryRule,
 } from "../../session/cold-entry-policy";
 import type { CustomMessagePayload } from "../../session/messages";
+import { registerSessionReducer, type SessionReducer } from "../../session/session-reducers";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import { isFilesystemSourcePath } from "../../tools/path-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
@@ -439,7 +440,15 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 
 	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void {
-		registerEntryCarryRule(name, rule, options, extensionBuild(this.extension.resolvedPath));
+		registerEntryCarryRule(name, rule, options, this.extension.moduleHash);
+	}
+
+	registerSessionReducer<State, Answer, Query = void>(
+		reducer: SessionReducer<State, Answer, Query>,
+		settings?: unknown,
+	): void {
+		if (reducer.id.startsWith("core.")) throw new Error("Extensions cannot replace a core session reducer");
+		registerSessionReducer(reducer, { moduleHash: this.extension.moduleHash, settings });
 	}
 
 	agentsList() {
@@ -519,13 +528,9 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 	}
 }
 
-/** Hashes of extension module files, by path and modification time: an extension's build ({@link extensionBuild}). */
-const extensionBuilds = new Map<string, { mtimeMs: number; size: number; build: string }>();
-
 /**
- * The build of the extension whose module is `resolvedPath`: a hash of the module file's bytes (an installed bundle
- * holds all its code), so a compaction's resume record built under another build of the extension is not read
- * (`registerCarryRule` in cold-entry-policy.ts). Undefined for an inline extension, which has no module file.
+ * Hash the module before import. Prepared factories keep this value, so rebinding cannot accidentally name bytes
+ * that changed on disk after the code was loaded. Inline factories have no module file.
  */
 function extensionBuild(resolvedPath: string): string | undefined {
 	let stat: fs1.Stats;
@@ -535,11 +540,7 @@ function extensionBuild(resolvedPath: string): string | undefined {
 		return undefined;
 	}
 	if (!stat.isFile()) return undefined;
-	const known = extensionBuilds.get(resolvedPath);
-	if (known && known.mtimeMs === stat.mtimeMs && known.size === stat.size) return known.build;
-	const build = Bun.hash(readFileSync(resolvedPath)).toString(16);
-	extensionBuilds.set(resolvedPath, { mtimeMs: stat.mtimeMs, size: stat.size, build });
-	return build;
+	return new Bun.CryptoHasher("sha256").update(readFileSync(resolvedPath)).digest("hex");
 }
 
 /**
@@ -601,6 +602,7 @@ export async function importExtensionModule(
 	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
+		const moduleHash = extensionBuild(resolvedPath);
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 
@@ -614,7 +616,7 @@ export async function importExtensionModule(
 			};
 		}
 
-		return { path: extensionPath, scope, factory, resolvedPath, error: null };
+		return { path: extensionPath, scope, factory, resolvedPath, moduleHash, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
 		return {
@@ -640,6 +642,7 @@ async function bindExtension(
 	}
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
+		extension.moduleHash = imported.moduleHash;
 		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
 		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
 
