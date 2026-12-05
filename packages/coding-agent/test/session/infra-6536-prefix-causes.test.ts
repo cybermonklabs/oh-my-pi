@@ -45,6 +45,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readDiscardedLaunch, TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -7160,9 +7161,10 @@ it("N8: reopen and bare Resume after a partial failure at the tail matches live 
 	expect(reopened.request.messages.length).toBeGreaterThan(2);
 }, 60_000);
 
-// T16: P1 -> C+ (startedTurn: true) -> E2 (empty 429 at low effort), then bare Resume: live `unansweredPrompt` stops
-// at P1, keeps E2 (with its low control) and sends the continue directive. Reopened bare Resume must do the same.
-it("N8: reopen and bare Resume after P1, a startedTurn custom message, and E2 keeps E2 and sends the directive", async () => {
+// T16: a prompt whose answer fails partially, a custom message stored with `startedTurn: true`, then an empty 429 at
+// low effort, then bare Resume: live `unansweredPrompt` stops at the prompt, keeps the empty 429 (with its low control)
+// and sends the continue directive. Reopened bare Resume must do the same.
+it("N8: reopen and bare Resume after a partial failure, a startedTurn custom message, and an empty 429 keeps the 429 and sends the directive", async () => {
 	const controls = (request: MessagesRequest) =>
 		request.messages.flatMap((message, index) => (message.role === "system" ? [{ index, message }] : []));
 	const captureBareResume = async (
@@ -7226,6 +7228,70 @@ it("N8: reopen and bare Resume after P1, a startedTurn custom message, and E2 ke
 	expect(controls(reopened.request)).toEqual(controls(live.request));
 	expect(textOf(reopened.request.messages)).toContain(PARTIAL_ANSWER);
 	expect(JSON.stringify(controls(reopened.request))).toContain('"effort":"low"');
+}, 60_000);
+
+// A prompt, its partial failure, a custom message stored with `startedTurn: true`, then a thinking-only `length`
+// cut-off turn, then bare Resume. Live, `unansweredPrompt` stops at the partial failure, so Resume sends the continue
+// directive. A rebuild carries the failure on the prompt and keeps the cut-off turn: a reopened bare Resume must count
+// the failure where the live context held it and send the same directive.
+it("N8: reopen and bare Resume after a carried failure, a startedTurn custom message and a length cut-off sends the directive", async () => {
+	const captureBareResume = async (
+		reopenBeforeResume: boolean,
+	): Promise<{ request: MessagesRequest; cwd: string }> => {
+		let resumedRequest: MessagesRequest | undefined;
+		let cwd = "";
+		const resume = async (session: AgentSession, requests: MessagesRequest[]) => {
+			await session.resume();
+			await session.waitForIdle();
+			expect(requests).toHaveLength(3);
+			resumedRequest = requests[2];
+		};
+		await withMaintenanceSession(
+			{ "compaction.enabled": false },
+			"Probe result.",
+			turn => {
+				if (turn === 1) return failsAfterPartialAnswer(turn);
+				if (turn === 2) {
+					return streamedAnswer(
+						turn,
+						{ type: "thinking", thinking: "" },
+						[
+							{ type: "thinking_delta", thinking: "Planning a long answer" },
+							{ type: "signature_delta", signature: "sig" },
+						],
+						"max_tokens",
+					);
+				}
+				return answer(turn, { cacheWriteTokens: 100 });
+			},
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				await session.prompt("Prompt with partial failure");
+				await session.sendCustomMessage(
+					{
+						customType: "trigger-note",
+						content: "Custom message triggering a turn that runs out of output.",
+						display: false,
+						attribution: "agent",
+					},
+					{ triggerTurn: true },
+				);
+				await session.waitForIdle();
+				expect(requests).toHaveLength(2);
+				if (!reopenBeforeResume) await resume(session, requests);
+			},
+			reopenBeforeResume ? { resume } : undefined,
+		);
+		if (!resumedRequest) throw new Error("Expected a bare-resume request");
+		return { request: resumedRequest, cwd };
+	};
+
+	const live = await captureBareResume(false);
+	const reopened = await captureBareResume(true);
+	const normalize = (entry: { request: MessagesRequest; cwd: string }) =>
+		JSON.parse(withoutCacheControl(entry.request.messages).replaceAll(entry.cwd, "<cwd>"));
+	expect(normalize(reopened)).toEqual(normalize(live));
+	expect(textOf(reopened.request.messages)).toContain(PARTIAL_ANSWER);
 }, 60_000);
 
 // T5: custom messages that start a turn via drained followUp or hidden next-turn triggerTurn during a failing
@@ -7850,6 +7916,46 @@ it("N8: keeps the failed turn and the reminder that continued it on reopen after
 	);
 }, 60_000);
 
+// A provider rejects a turn whose function call it found malformed after the turn's text rendered. The turn is kept
+// and a corrective reminder continues it. The reminder is stored with the turn, so a reopen restores the failed turn
+// before it and the model gets the same reminder the live request sent.
+it("N8: keeps the failed turn and the reminder that continued it on reopen after a malformed function call", async () => {
+	const MALFORMED = "Generation failed with finish reason: MALFORMED_FUNCTION_CALL";
+	await withMaintenanceSession(
+		{ "compaction.enabled": false },
+		"Probe result.",
+		turn =>
+			turn === 1
+				? eventStream([
+						messageStart(turn),
+						{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+						{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: PARTIAL_ANSWER } },
+						{ type: "error", error: { type: "api_error", message: MALFORMED } },
+					])
+				: answer(turn, { cacheWriteTokens: 100 }),
+		async (session, requests) => {
+			await session.prompt("Prompt whose function call is malformed");
+			await session.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(textOf(requests[1]!.messages)).toContain(PARTIAL_ANSWER);
+			expect(textOf(requests[1]!.messages)).toContain("the function call was malformed");
+			await session.prompt("Next prompt after the malformed call");
+			expect(requests).toHaveLength(3);
+		},
+		{
+			resume: async (session, requests) => {
+				const before = requests[2]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(4);
+				const after = requests[3]!;
+				expectContinues(before, after);
+				expect(textOf(after.messages)).toContain(PARTIAL_ANSWER);
+				expect(textOf(after.messages)).toContain("the function call was malformed");
+			},
+		},
+	);
+}, 60_000);
+
 // T25: with secrets on, the text of a carried failed turn is unmasked while its stored entry is masked. A reopened
 // Retry finds the entry by id, so it writes the retry-replaced-turn entry a live Retry writes.
 it("N8: reopen and Retry of a carried failed reply that holds a masked secret writes the retry-replaced-turn entry", async () => {
@@ -7895,8 +8001,9 @@ it("N8: reopen and Retry of a carried failed reply that holds a masked secret wr
 }, 60_000);
 
 // T26: an auto-retry that keeps the failed turn (its unexecuted tool calls are replay-safe) sends the turn and its
-// synthetic results on every later request, so a reopen keeps it inline as well.
-it("N8: keeps a failed turn that an auto-retry kept, with its results, on reopen", async () => {
+// synthetic results on every later request, so a reopen keeps it inline as well, while the user still sees the
+// compact "retried" note its `retryRecovery` gives.
+it("N8: keeps a failed turn that an auto-retry kept, with its results, on reopen, and shows it as retried", async () => {
 	await withMaintenanceSession(
 		{ "compaction.enabled": false, "retry.enabled": true, "retry.maxRetries": 2, "retry.baseDelayMs": 1 },
 		"Probe result.",
@@ -7920,10 +8027,22 @@ it("N8: keeps a failed turn that an auto-retry kept, with its results, on reopen
 					])
 				: answer(turn, { cacheWriteTokens: 100 }),
 		async (session, requests) => {
+			let retryErrors: unknown[] | undefined;
+			session.subscribe(event => {
+				if (event.type === "auto_retry_end") retryErrors = event.retryErrors;
+			});
 			await session.prompt("Prompt whose tool turn fails");
 			await session.waitForIdle();
 			expect(requests).toHaveLength(2);
 			expect(JSON.stringify(requests[1]!.messages)).toContain("toolu_kept_1");
+			// Callers and the user see the kept turn as a recovered attempt, as before.
+			expect(retryErrors).toHaveLength(1);
+			const kept = session.sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && entry.message.role === "assistant");
+			if (kept?.type !== "message" || kept.message.role !== "assistant") throw new Error("Expected the kept turn");
+			expect(kept.message.retryRecovery?.status).toBe("recovered");
+			expect(resolveAssistantErrorPresentation(kept.message).kind).toBe("compact-recovered");
 			await session.prompt("Next prompt after the kept turn");
 			expect(requests).toHaveLength(3);
 			expect(toolResultOf(requests[2]!, "toolu_kept_1")).toBeDefined();

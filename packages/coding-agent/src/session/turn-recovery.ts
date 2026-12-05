@@ -4988,7 +4988,9 @@ export class TurnRecovery {
 		let tail = end;
 		while (tail > 0 && isCutOffAssistant(messages[tail - 1])) tail--;
 		if (tail < end) {
-			const prompt = unansweredPrompt(messages, tail);
+			// The failed turns a rebuild carried before the cut-off turns stand where the live context held them.
+			const before = expandCarriedTurnsForResume(messages.slice(0, tail));
+			const prompt = before ? unansweredPrompt(before, before.length) : unansweredPrompt(messages, tail);
 			if (prompt) {
 				for (let i = tail; i < end; i++) {
 					const dropped = messages[i];
