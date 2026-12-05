@@ -7,7 +7,11 @@
 //! expansion is `${VARNAME}`, `--env0-from` takes the place of uutils' `-f`,
 //! and the environment prints shell-quoted. The command runs through the
 //! shell's own dispatch ([`Host::run_command`]), so builtins run in-process;
-//! its environment changes live only in the worker subshell that runs it.
+//! its environment changes live only in the worker subshell that runs it. A
+//! command it cannot run is env's to report, as GNU `env` reports one
+//! `execvp` refused (`env: 'NAME': ERROR`, 127 for `ENOENT`, else 126), also
+//! when only the program's `exec` tells
+//! ([`ShellCommand::refusal_as_error`]).
 //!
 //! Signal options cannot change the host process's dispositions or mask,
 //! which every other command shares. A command starts with an empty signal
@@ -538,13 +542,23 @@ impl Run<'_> {
 		if let Ok(stdin) = self.host.stdin.file().to_fd() {
 			command = command.stdin(stdin);
 		}
+		// A program whose `exec` the system refuses is env's to report, as
+		// coreutils' `env` reports a command `execvp` refused (126; 127 for
+		// `ENOENT`), instead of the shell's diagnostic.
+		command = command.refusal_as_error();
 		match self.host.run_command(command) {
 			Ok(status) => Ok(status.code()),
 			Err(error) => {
 				let (code, text) = match error.kind() {
 					io::ErrorKind::Interrupted => return Err(EXIT_INTERRUPTED),
 					io::ErrorKind::NotFound => (EXIT_ENOENT, "No such file or directory".to_owned()),
-					io::ErrorKind::PermissionDenied => {
+					// `PermissionDenied` is `EPERM` as well as `EACCES`: only
+					// `EACCES`, or an error with no errno, takes this text, and
+					// any other errno is spelled as `strerror` spells it
+					// (`Operation not permitted`), as GNU's `env` prints it.
+					io::ErrorKind::PermissionDenied
+						if error.raw_os_error().is_none_or(|errno| errno == libc::EACCES) =>
+					{
 						(EXIT_CANNOT_INVOKE, "Permission denied".to_owned())
 					},
 					_ => (EXIT_CANNOT_INVOKE, strip_errno(&error)),
@@ -1612,6 +1626,72 @@ mod tests {
 			let (code, _, err) = env(&["/"]).await;
 			assert_eq!((code, err.as_str()), (126, "env: '/': Permission denied\n"));
 		}
+	}
+
+	/// `EPERM` from `execve` prints `strerror`'s text, `Operation not
+	/// permitted`, as GNU's `env` does, though Rust's `ErrorKind` for it is
+	/// `PermissionDenied`, as for `EACCES`. A copy of `/bin/true` gets a file
+	/// capability, with the effective bit, that the process's bounding set
+	/// lacks, and `execve` refuses such a file with `EPERM`. The test returns
+	/// early where it cannot set that up: in a process without
+	/// `CAP_SETFCAP` (one that is not root), on a file system that keeps no
+	/// `security.capability` or is mounted `nosuid`, or where the bounding
+	/// set lacks no capability.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn eperm_from_execve_is_operation_not_permitted() {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+
+		let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+		let bounding = status
+			.lines()
+			.find_map(|line| line.strip_prefix("CapBnd:"))
+			.and_then(|bits| u64::from_str_radix(bits.trim(), 16).ok());
+		let last = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+			.ok()
+			.and_then(|cap| cap.trim().parse::<u32>().ok());
+		let (Some(bounding), Some(last)) = (bounding, last) else {
+			eprintln!("skipped: no bounding set to read");
+			return;
+		};
+		let Some(cap) = (0..=last.min(63)).find(|&cap| bounding & (1 << cap) == 0) else {
+			eprintln!("skipped: the bounding set lacks no capability");
+			return;
+		};
+		let dir = tempfile::tempdir().unwrap();
+		let program = dir.path().join("capped");
+		std::fs::copy("/bin/true", &program).unwrap();
+		let path = CString::new(program.as_os_str().as_bytes()).unwrap();
+		// `vfs_cap_data` revision 2 with the effective bit: `cap` in the
+		// permitted set, nothing in the inheritable set.
+		let permitted = 1u64 << cap;
+		let mut data = Vec::with_capacity(20);
+		data.extend_from_slice(&0x0200_0001u32.to_le_bytes());
+		for half in [permitted as u32, (permitted >> 32) as u32] {
+			data.extend_from_slice(&half.to_le_bytes());
+			data.extend_from_slice(&0u32.to_le_bytes());
+		}
+		let attr = c"security.capability";
+		// SAFETY: both names are NUL-terminated and `data` outlives the call.
+		let set = unsafe {
+			libc::setxattr(path.as_ptr(), attr.as_ptr(), data.as_ptr().cast(), data.len(), 0)
+		};
+		if set != 0 {
+			eprintln!("skipped: setxattr: {}", std::io::Error::last_os_error());
+			return;
+		}
+		// SAFETY: a `statvfs` of zeros is valid; the call fills it.
+		let mut mount: libc::statvfs = unsafe { std::mem::zeroed() };
+		// SAFETY: `path` is NUL-terminated and `mount` is writable.
+		let stat = unsafe { libc::statvfs(path.as_ptr(), &raw mut mount) };
+		if stat != 0 || mount.f_flag & libc::ST_NOSUID != 0 {
+			eprintln!("skipped: the file system is mounted nosuid");
+			return;
+		}
+		let name = program.to_str().unwrap();
+		let (code, _, err) = env(&[name]).await;
+		let want = format!("env: '{name}': Operation not permitted\n");
+		assert_eq!((code, err.as_str()), (126, want.as_str()));
 	}
 
 	#[tokio::test]
