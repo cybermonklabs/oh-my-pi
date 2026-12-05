@@ -68,8 +68,6 @@ const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig =
 const RETAIN_MARKER = "hindsight_retain";
 /** The custom entry a retain appends before it sends: the window it is about to send. */
 const RETAIN_PENDING = "hindsight_retain_pending";
-/** The custom entry an append-mode retain appends after the bank answers. */
-const APPEND_MARKER = "hindsight_append";
 
 /** The instant each row of a block with the controlled clock starts at. */
 const T0 = Date.UTC(2026, 10, 30, 12, 0, 0);
@@ -1715,20 +1713,12 @@ async function forkAfterRefusal(
 	};
 }
 
-/** The entry ids that markers of either type in `file` name when they say the bank refused their window. */
+/** The entry ids that markers in `file` name when they say the bank refused their window. */
 async function refusedMarkerNames(file: string): Promise<unknown[]> {
 	return jsonLines(await textOf(file)).flatMap(entry => {
 		const retain = customData(entry, RETAIN_MARKER);
 		if (typeof retain === "object" && retain !== null && "refused" in retain && retain.refused === true) {
 			return [namedEntryOf(retain)];
-		}
-		const append = customData(entry, APPEND_MARKER);
-		if (typeof append === "object" && append !== null && "refused" in append && append.refused === true) {
-			return [
-				"lastEntryCodes" in append && isCodes(append.lastEntryCodes)
-					? String.fromCharCode(...append.lastEntryCodes)
-					: undefined,
-			];
 		}
 		return [];
 	});
@@ -2188,55 +2178,6 @@ describe("Hindsight last-turn retain position", () => {
 			[scope, codesOf(scope)],
 			[scope, codesOf(scope)],
 		]);
-	});
-
-	it("a switch from append to last-turn sends no message the append document holds", async () => {
-		const dir = tempDir();
-		const bank = new FakeBank();
-		const writer = new Process(newSession(dir), bank, { autoRetain: false });
-		writer.userTurn("question one");
-		writer.userTurn("question two");
-		const replyTwo = entryIdOf(writer.sessionManager, "reply to question two");
-		const headerId = writer.sessionManager.getHeader()?.id ?? writer.state.sessionId;
-		const scope = retainScope();
-		const docId = `${headerId}-a-0123456789abcdef0123456789abcdef`;
-		bank.store(
-			docId,
-			transcriptOf([
-				["user", "question one"],
-				["assistant", "reply to question one"],
-				["user", "question two"],
-				["assistant", "reply to question two"],
-			]),
-			{ session_id: headerId },
-		);
-		writer.sessionManager.appendCustomEntry(APPEND_MARKER, {
-			version: 1,
-			scopeCodes: codesOf(scope),
-			lastEntryCodes: codesOf(replyTwo),
-			documentCodes: codesOf(docId),
-			lastOperationCodes: codesOf("11111111-1111-4111-8111-111111111111"),
-			openOperationCodes: [],
-			replaceNext: false,
-			refused: false,
-		});
-		const file = sessionFileOf(writer.sessionManager);
-		await writer.exit();
-
-		const from = bank.requests.length;
-		const resumed = new Process(await reopen(dir, file), bank);
-		resumed.cardTurn("card one");
-		await resumed.endTurn();
-		resumed.userTurn("question three");
-		await resumed.endTurn();
-		await resumed.exit();
-
-		const lastTurnReqs = bank.requests.slice(from);
-		expect(lastTurnReqs.map(request => messageTexts(request.transcript))).toEqual([
-			["reply to card one"],
-			turn("three"),
-		]);
-		expectEachOnce(bank, [...turn("one"), ...turn("two"), "reply to card one", ...turn("three")]);
 	});
 
 	it("a marker of the earlier scope format (with a token hash) reads as none: today's window once, then the new marker", async () => {

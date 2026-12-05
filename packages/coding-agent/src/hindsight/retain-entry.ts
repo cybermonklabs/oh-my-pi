@@ -7,10 +7,9 @@
  * and a turn that no user message started (a custom message such as a notification) is not
  * skipped. Entries are read in the session file's order (`getEntries()`), as the transcript
  * is extracted, so the marker is found across a `/clear` reset boundary and in a copy of the
- * file that keeps entry ids (a fork). A `hindsight_append` marker of the same scope also
- * counts as a position, so `last-turn` continues after an append document. A window starts
- * no earlier than the session's retention start (`retentionStart` in `./transcript`), so a
- * `/tan` fork sends none of the transcript it inherited.
+ * file that keeps entry ids (a fork). A window starts no earlier than the session's
+ * retention start (`retentionStart` in `./transcript`), so a `/tan` fork sends none of the
+ * transcript it inherited.
  *
  * Before a retain sends a window, it appends a pending record of it: the transcript it sends
  * in parts (each under session persistence's string cap), the parts of its document id and
@@ -38,9 +37,6 @@ import { type HindsightMessageEntry, messageEntryAt } from "./transcript";
 export const HINDSIGHT_RETAIN_ENTRY_TYPE = "hindsight_retain";
 
 export const HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE = "hindsight_retain_pending";
-
-/** Custom entry type written by append-mode retains; read here so `last-turn` continues past it. */
-const HINDSIGHT_APPEND_ENTRY_TYPE = "hindsight_append";
 
 /**
  * Maximum UTF-16 code units per stored transcript part: stays below session persistence's
@@ -133,30 +129,6 @@ function isHindsightRetainEntryData(data: unknown): data is HindsightRetainEntry
 	);
 }
 
-/** Position fields of a `hindsight_append` marker, read so `last-turn` continues past an append document. */
-interface HindsightAppendMarkerData {
-	version: 1;
-	scopeCodes: number[];
-	lastEntryCodes: number[];
-	refused?: boolean;
-	firstEntryCodes?: number[];
-}
-
-function isHindsightAppendMarkerData(data: unknown): data is HindsightAppendMarkerData {
-	return (
-		typeof data === "object" &&
-		data !== null &&
-		"version" in data &&
-		data.version === 1 &&
-		"scopeCodes" in data &&
-		isCodes(data.scopeCodes) &&
-		"lastEntryCodes" in data &&
-		isCodes(data.lastEntryCodes) &&
-		(!("refused" in data) || typeof data.refused === "boolean") &&
-		(!("firstEntryCodes" in data) || isCodes(data.firstEntryCodes))
-	);
-}
-
 function markerOf(entry: SessionEntry, scope: string): HindsightRetainEntryData | undefined {
 	if (entry.type !== "custom" || entry.customType !== HINDSIGHT_RETAIN_ENTRY_TYPE) return undefined;
 	const data = entry.data;
@@ -165,36 +137,24 @@ function markerOf(entry: SessionEntry, scope: string): HindsightRetainEntryData 
 	return matches ? data : undefined;
 }
 
-function appendMarkerOf(entry: SessionEntry, scope: string): HindsightAppendMarkerData | undefined {
-	if (entry.type !== "custom" || entry.customType !== HINDSIGHT_APPEND_ENTRY_TYPE) return undefined;
-	const data = entry.data;
-	return isHindsightAppendMarkerData(data) && codesMatch(data.scopeCodes, scope) ? data : undefined;
-}
-
-/** The entry a marker of `scope` names, of either marker type; undefined for any other entry. */
+/** The entry a marker of `scope` names; undefined for any other entry. */
 function markerPosition(entry: SessionEntry, scope: string): string | undefined {
 	const marker = markerOf(entry, scope);
-	if (marker) return marker.lastEntryCodes ? fromCodes(marker.lastEntryCodes) : marker.lastEntryId;
-	const appendMarker = appendMarkerOf(entry, scope);
-	return appendMarker ? fromCodes(appendMarker.lastEntryCodes) : undefined;
+	if (!marker) return undefined;
+	return marker.lastEntryCodes ? fromCodes(marker.lastEntryCodes) : marker.lastEntryId;
 }
 
-/** The entry a marker of `scope` names when it says the bank refused its window, of either marker type; undefined otherwise. */
+/** The entry a marker of `scope` names when it says the bank refused its window; undefined otherwise. */
 function refusedPosition(entry: SessionEntry, scope: string): string | undefined {
 	const marker = markerOf(entry, scope);
-	if (marker) {
-		if (!marker.refused) return undefined;
-		return marker.lastEntryCodes ? fromCodes(marker.lastEntryCodes) : marker.lastEntryId;
-	}
-	const appendMarker = appendMarkerOf(entry, scope);
-	return appendMarker?.refused ? fromCodes(appendMarker.lastEntryCodes) : undefined;
+	if (!marker?.refused) return undefined;
+	return marker.lastEntryCodes ? fromCodes(marker.lastEntryCodes) : marker.lastEntryId;
 }
 
 /**
  * Index in `entries` of the last entry of a window of `scope` that the bank refused: the largest
- * index that a refused marker of `scope`, of either type, names among the entries before it in
- * file order. Reads the entries from the newest down to `from` only; -1 when no such index is at
- * or after `from`.
+ * index that a refused marker of `scope` names among the entries before it in file order. Reads
+ * the entries from the newest down to `from` only; -1 when no such index is at or after `from`.
  */
 function refusedThrough(entries: readonly SessionEntry[], scope: string, from = 0): number {
 	const named = new Set<string>();
@@ -395,8 +355,6 @@ function retainScopes(entries: readonly SessionEntry[]): Map<string, boolean> {
 		const data = entry.data;
 		if (entry.customType === HINDSIGHT_RETAIN_ENTRY_TYPE && isHindsightRetainEntryData(data)) {
 			scopes.set(data.scopeCodes ? fromCodes(data.scopeCodes) : data.scope, true);
-		} else if (entry.customType === HINDSIGHT_APPEND_ENTRY_TYPE && isHindsightAppendMarkerData(data)) {
-			scopes.set(fromCodes(data.scopeCodes), true);
 		} else if (entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE && isHindsightRetainPendingEntryData(data)) {
 			const scope = fromCodes(data.scopeCodes);
 			if (!scopes.has(scope)) scopes.set(scope, false);
@@ -425,12 +383,10 @@ function refusedRanges(entries: readonly SessionEntry[], scope: string): Array<{
 		const named = markerPosition(entry, scope);
 		if (named !== undefined) {
 			const last = seen.get(named);
-			if (last !== undefined && refusedPosition(entry, scope) !== undefined) {
-				const marker = markerOf(entry, scope);
-				const appendMarker = marker ? undefined : appendMarkerOf(entry, scope);
-				const ownFirst = marker?.firstEntryCodes ?? appendMarker?.firstEntryCodes;
-				let first = ownFirst ? seen.get(fromCodes(ownFirst)) : undefined;
-				if (first === undefined && marker) {
+			const marker = markerOf(entry, scope);
+			if (last !== undefined && marker?.refused) {
+				let first = marker.firstEntryCodes ? seen.get(fromCodes(marker.firstEntryCodes)) : undefined;
+				if (first === undefined) {
 					const record = records.findLast(
 						data =>
 							codesMatch(data.lastEntryCodes, named) &&
@@ -541,9 +497,9 @@ export interface RetainWindowOptions {
  * one, the last `everyNTurns + overlapTurns` user turns, as before markers existed, or the
  * whole session when it holds no more user turns than that, so a session's first retain
  * keeps what came before its first user message. In every case, and for `forced` too, no
- * window starts at or before the last entry of a window that a marker of `scope`, of either
- * type, says the bank refused ({@link refusedThrough}): the bank would refuse that text again,
- * and the new messages sent with it. Undefined when there is nothing to send.
+ * window starts at or before the last entry of a window that a marker of `scope` says the
+ * bank refused ({@link refusedThrough}): the bank would refuse that text again, and the new
+ * messages sent with it. Undefined when there is nothing to send.
  *
  * The messages are read back from the newest entry, no further than the window reaches
  * (without a marker, to one user turn before it, which tells whether the session holds more
