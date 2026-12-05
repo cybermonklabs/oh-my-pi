@@ -1131,8 +1131,9 @@ mod tests {
 	}
 
 	/// Repository `.ts` / `.py` / `.rs` sources, sorted for determinism. With a
-	/// budget, files are taken on a stride so the sample spans the whole tree
-	/// instead of one directory, skipping anything over 64 KiB.
+	/// budget, a file is taken when the hash of its path from the root is
+	/// 0 mod 38, so the sample spans the whole tree and whether a file is taken
+	/// does not depend on the other files; anything over 64 KiB is skipped.
 	async fn repo_files(byte_budget: Option<usize>) -> Vec<PathBuf> {
 		let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
 		let opts = pi_walker::walk::Options { gitignore: true, skip_git: true, ..Default::default() };
@@ -1162,27 +1163,47 @@ mod tests {
 		let Some(budget) = byte_budget else {
 			return files;
 		};
-		let stride = (files.len() / 240).max(1);
 		let mut picked = Vec::new();
 		let mut used = 0;
-		for path in files.iter().step_by(stride) {
-			let Ok(meta) = std::fs::metadata(path) else {
+		for path in files {
+			// Picked by its own path, so files added elsewhere move no pick;
+			// a candidate added near 64 KiB still takes up to 64 KiB of budget.
+			let rel = path.strip_prefix(&root).expect("walked under the root");
+			if path_hash(rel) % 38 != 0 {
+				continue;
+			}
+			let Ok(meta) = std::fs::metadata(&path) else {
 				continue;
 			};
 			let len = meta.len() as usize;
 			if len == 0 || len > 64 * 1024 {
 				continue;
 			}
-			// Skip a file that does not fit rather than end the sample there: a
-			// file added anywhere before that point shifts every later stride
-			// pick, and ending at the first misfit made the count hinge on it.
+			// Skip a file that does not fit rather than end the sample there, so
+			// the count does not hinge on the first misfit.
 			if used + len > budget {
 				continue;
 			}
 			used += len;
-			picked.push(path.clone());
+			picked.push(path);
 		}
 		picked
+	}
+
+	/// FNV-1a 64 over the path's components joined by `/`, so the sample is the
+	/// same on every platform and from one run to the next.
+	fn path_hash(rel: &Path) -> u64 {
+		const PRIME: u64 = 0x0100_0000_01b3;
+		let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+		for (i, part) in rel.components().enumerate() {
+			if i > 0 {
+				hash = (hash ^ u64::from(b'/')).wrapping_mul(PRIME);
+			}
+			for &byte in part.as_os_str().as_encoded_bytes() {
+				hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+			}
+		}
+		hash
 	}
 
 	fn sweep_corpus(files: &[PathBuf]) -> (usize, usize) {
