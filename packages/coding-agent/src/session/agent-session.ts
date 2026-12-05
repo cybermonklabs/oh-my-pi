@@ -15782,6 +15782,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyModel = undefined;
 
 		let cwdChangeTarget: string | undefined;
+		let claimTaken = false;
 		try {
 			if (switchingToDifferentSession) {
 				// Stop and settle in-flight advisors while the old-session feeds can
@@ -15791,6 +15792,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
+			// Hold the outgoing session's ownership lease until the switch commits so a
+			// failure or refusal never leaves a window where another process can claim it.
+			this.sessionManager.takeSessionClaim();
+			claimTaken = true;
 			await this.sessionManager.setSessionFile(sessionPath);
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
@@ -15992,6 +15997,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#advisors.restoreCost(costs, providersBySlug);
 			}
 			this.#bash.finishSessionTransition(bashTransition, true);
+			if (claimTaken) {
+				this.sessionManager.commitSessionClaim();
+				claimTaken = false;
+			}
 			// Keep the old reservations during rollback; the target is committed now,
 			// so the snapshotted old queues can no longer be restored.
 			this.#releaseTtsrReservations(previousSteeringMessages);
@@ -16012,6 +16021,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} catch (error) {
+			// Before restoreState, so a throw there cannot leave the outgoing lease detached.
+			if (claimTaken) this.sessionManager.restoreSessionClaim();
 			this.sessionManager.restoreState(previousSessionState);
 			this.#secrets.restore(previousObfuscator);
 			this.#restoreSamplingOverrides();
