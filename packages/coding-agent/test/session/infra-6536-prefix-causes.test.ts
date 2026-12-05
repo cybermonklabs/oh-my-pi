@@ -34,6 +34,7 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
@@ -8159,6 +8160,90 @@ it("N8: drops the interrupted turn on reopen after a discard-mode rule interrupt
 	);
 }, 60_000);
 
+// In `discard` mode, when a hook-context row sits between the interrupted turn and the injection, the live session
+// drops only the interrupted turn and keeps the hook-context row. Because the drop itself is recorded on the turn,
+// a reopen drops the interrupted turn too instead of restoring it before the hook-context row.
+it("N8: drops the interrupted turn on reopen after a discard-mode rule interrupt with a hook-context row before the injection", async () => {
+	const HOOK_CONTEXT = "Hook context admitted after the rule interrupt.";
+	await withMaintenanceSession(
+		{
+			"compaction.enabled": false,
+			"ttsr.enabled": true,
+			"ttsr.contextMode": "discard",
+			"ttsr.interruptMode": "always",
+		},
+		"Probe result.",
+		breaksRuleOnFirstTurn,
+		async (session, requests) => {
+			let injectedHookContext = false;
+			const unsubscribe = session.subscribe(event => {
+				if (
+					injectedHookContext ||
+					event.type !== "message_end" ||
+					event.message.role !== "assistant" ||
+					event.message.stopReason !== "aborted"
+				) {
+					return;
+				}
+				injectedHookContext = true;
+				session.agent.emitExternalEvent({
+					type: "message_end",
+					message: {
+						role: "developer",
+						content: [{ type: "text", text: HOOK_CONTEXT }],
+						attribution: "agent",
+						timestamp: Date.now(),
+					},
+				});
+			});
+			await session.prompt("Prompt whose answer breaks a rule");
+			await session.waitForIdle();
+			unsubscribe();
+			expect(requests).toHaveLength(2);
+			expect(textOf(requests[1]!.messages.filter(message => message.role === "assistant"))).not.toContain(
+				RULE_BREAKING_TEXT,
+			);
+			expect(textOf(requests[1]!.messages)).toContain(HOOK_CONTEXT);
+			expect(textOf(requests[1]!.messages)).toContain("violated user-defined rule");
+			// Confirm the stored order: interrupted turn, then hook-context row, then the discard injection.
+			const branch = session.sessionManager.getBranch();
+			const interruptedIndex = branch.findIndex(
+				entry =>
+					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "aborted",
+			);
+			const hookIndex = branch.findIndex(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "developer" &&
+					textOf(entry.message.content).includes(HOOK_CONTEXT),
+			);
+			const injectionIndex = branch.findIndex(
+				entry => entry.type === "custom_message" && entry.customType === "ttsr-injection",
+			);
+			expect(interruptedIndex).toBeGreaterThan(-1);
+			expect(hookIndex).toBeGreaterThan(interruptedIndex);
+			expect(injectionIndex).toBeGreaterThan(hookIndex);
+			await session.prompt("Next prompt after the interrupt");
+			expect(requests).toHaveLength(3);
+		},
+		{
+			rules: [NO_FORBIDDEN_RULE],
+			resume: async (session, requests) => {
+				const before = requests[2]!;
+				await session.prompt("Continue after reopen");
+				expect(requests).toHaveLength(4);
+				const after = requests[3]!;
+				expectContinues(before, after);
+				expect(textOf(after.messages.filter(message => message.role === "assistant"))).not.toContain(
+					RULE_BREAKING_TEXT,
+				);
+				expect(textOf(after.messages)).toContain(HOOK_CONTEXT);
+				expect(textOf(after.messages)).toContain("violated user-defined rule");
+			},
+		},
+	);
+}, 60_000);
+
 /** An empty 429 with no wait hint, so an automatic retry waits its whole backoff before it asks again. */
 function emptyRateLimitWithoutWaitHint(): Response {
 	return Response.json(
@@ -8250,6 +8335,162 @@ it.each([
 	},
 	60_000,
 );
+
+/** The `retry-replaced-turn` entries of the session's branch, each with its data. */
+function retryReplacedEntries(session: AgentSession): unknown[] {
+	return session.sessionManager
+		.getBranch()
+		.flatMap(entry => (entry.type === "custom" && entry.customType === "retry-replaced-turn" ? [entry.data] : []));
+}
+
+/** One way the live context drops a failed prompt's turn: the gateway's reply to it, and how the session runs it. */
+interface DroppedTurnCase {
+	settings?: Record<string, unknown>;
+	failure: () => Response;
+	/** Sees each session event while the failing prompt runs. */
+	onFailureEvent?: (session: AgentSession, event: AgentSessionEvent) => void;
+	/** Runs the failing prompt with a goal active. */
+	goal?: boolean;
+	/** Checks the live session once the failing prompt settled. */
+	afterFailure?: (session: AgentSession) => void;
+}
+
+/**
+ * The request a prompt at high effort sends after the gateway's second reply failed a prompt at low effort and the
+ * live context dropped that turn: in the live session, and in a reopened one. The whole request is compared but its
+ * session id, which a second session does not share. `marks` are the `retry-replaced-turn` entries the live session
+ * holds once the failing prompt settled.
+ */
+async function requestsAfterDroppedTurn(
+	failureCase: DroppedTurnCase,
+): Promise<{ live: unknown; reopened: unknown; marks: unknown[] }> {
+	let marks: unknown[] = [];
+	const capture = async (reopenBeforePrompt: boolean): Promise<unknown> => {
+		let captured: MessagesRequest | undefined;
+		let cwd = "";
+		const promptAfterFailure = async (session: AgentSession, requests: MessagesRequest[]) => {
+			session.setThinkingLevel(ThinkingLevel.High);
+			await session.prompt("Prompt after the dropped turn");
+			expect(requests).toHaveLength(3);
+			captured = requests[2];
+		};
+		await withMaintenanceSession(
+			{ "compaction.enabled": false, ...failureCase.settings },
+			"Probe result.",
+			turn => (turn === 2 ? failureCase.failure() : answer(turn, { cacheWriteTokens: 100 })),
+			async (session, requests) => {
+				cwd = session.sessionManager.getCwd();
+				session.setThinkingLevel(ThinkingLevel.High);
+				await session.prompt("Answer at high effort");
+				session.setThinkingLevel(ThinkingLevel.Low);
+				if (failureCase.goal) {
+					const now = Date.now();
+					session.setGoalModeState({
+						enabled: true,
+						mode: "active",
+						goal: {
+							id: "goal-dropped-turn",
+							objective: "finish the ongoing work",
+							status: "active",
+							tokensUsed: 0,
+							timeUsedSeconds: 0,
+							createdAt: now,
+							updatedAt: now,
+						},
+					});
+				}
+				const unsubscribe = session.subscribe(event => failureCase.onFailureEvent?.(session, event));
+				await session.prompt("Prompt that fails at low effort");
+				await session.waitForIdle();
+				unsubscribe();
+				if (failureCase.goal) session.setGoalModeState(undefined);
+				expect(requests).toHaveLength(2);
+				failureCase.afterFailure?.(session);
+				if (!reopenBeforePrompt) {
+					marks = retryReplacedEntries(session);
+					await promptAfterFailure(session, requests);
+				}
+			},
+			reopenBeforePrompt ? { resume: promptAfterFailure } : undefined,
+		);
+		if (!captured) throw new Error("Expected the request after the dropped turn");
+		return JSON.parse(withoutCacheControl({ ...captured, metadata: undefined }).replaceAll(cwd, "<cwd>"));
+	};
+	const live = await capture(false);
+	return { live, reopened: await capture(true), marks };
+}
+
+// An empty 429 at a changed effort starts an auto-retry, which drops the failed turn from the live context before it
+// waits. Cancelling the wait leaves no retry to record that: the drop is recorded once, so the request after a reopen
+// is the one the live session sends, without the failed turn's controls.
+it("N8: sends the live request after an empty 429 whose retry wait was cancelled, on reopen", async () => {
+	const { live, reopened, marks } = await requestsAfterDroppedTurn({
+		settings: { "retry.enabled": true, "retry.maxRetries": 2, "retry.baseDelayMs": 5_000 },
+		failure: emptyRateLimitWithoutWaitHint,
+		// The user cancels the retry while it waits. `auto_retry_start` comes just before the wait starts, in the same
+		// task: a zero-delay timer runs once the wait is armed, with no real delay.
+		onFailureEvent: (session, event) => {
+			if (event.type === "auto_retry_start") setTimeout(() => session.abortRetry(), 0);
+		},
+	});
+	expect(reopened).toEqual(live);
+	expect(JSON.stringify(live)).not.toContain('"effort":"low"');
+	// The drop at the wait and the error tail after the cancel see the same turn: one entry records it.
+	expect(marks).toEqual([{ entryId: expect.any(String), dropped: true }]);
+}, 60_000);
+
+// A 413 that no compaction can answer is a dead end: the live context drops the failed turn and keeps it stored for
+// the transcript. The drop is recorded, so the request after a reopen is the one the live session sends.
+it("N8: sends the live request after an HTTP 413 dead end, on reopen", async () => {
+	const { live, reopened } = await requestsAfterDroppedTurn({ failure: payloadTooLarge });
+	expect(reopened).toEqual(live);
+	expect(JSON.stringify(live)).not.toContain('"effort":"low"');
+}, 60_000);
+
+// With a goal active the same dead end goes through the goal's own compaction check, which stores the empty 413 and
+// ends the run there. It records the drop too, so the request after a reopen is the one the live session sends.
+it("N8: sends the live request after an HTTP 413 dead end with a goal active, on reopen", async () => {
+	const { live, reopened, marks } = await requestsAfterDroppedTurn({ failure: payloadTooLarge, goal: true });
+	expect(reopened).toEqual(live);
+	expect(JSON.stringify(live)).not.toContain('"effort":"low"');
+	expect(marks).toEqual([{ entryId: expect.any(String), dropped: true }]);
+}, 60_000);
+
+// A context overflow that arrives after some text is stored with that text; no compaction or promotion can answer it,
+// so the live context drops it. The drop is recorded, so a reopen does not send the turn the live requests left out.
+it("N8: sends the live request after a context overflow that stored text, on reopen", async () => {
+	const OVERFLOWED = "Partial answer before the context overflow";
+	const { live, reopened, marks } = await requestsAfterDroppedTurn({
+		failure: () =>
+			eventStream([
+				messageStart(2),
+				{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+				{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: OVERFLOWED } },
+				{
+					type: "error",
+					error: {
+						type: "invalid_request_error",
+						message: "prompt is too long: 1000001 tokens > 1000000 maximum",
+					},
+				},
+			]),
+		afterFailure: session => {
+			const stored = session.sessionManager
+				.getBranch()
+				.some(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "assistant" &&
+						entry.message.stopReason === "error" &&
+						textOf(entry.message.content).includes(OVERFLOWED),
+				);
+			expect(stored).toBe(true);
+		},
+	});
+	expect(reopened).toEqual(live);
+	expect(JSON.stringify(live)).not.toContain(OVERFLOWED);
+	expect(marks).toEqual([{ entryId: expect.any(String), dropped: true }]);
+}, 60_000);
 
 // T28 (guard): a failed turn at the open tail goes through a native compaction, a handoff and /btw the way it does
 // live. A side request converts the history the session holds, so a reopened session sends the same messages.

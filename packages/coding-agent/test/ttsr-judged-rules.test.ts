@@ -73,6 +73,7 @@ function setup(rules: Rule[], judge: Judge) {
 		},
 		sessionGeneration: () => generation,
 		persistAppendedMessage: vi.fn(),
+		recordDroppedTurn: vi.fn(),
 	} satisfies TtsrCoordinatorHost;
 	return {
 		coordinator: new TtsrCoordinator(host, manager),

@@ -70,12 +70,10 @@ export interface TtsrCoordinatorHost {
 	deliverRuleWarning(content: string, ruleNames: string[]): Promise<void>;
 	/** Changes when the session is replaced; verdicts from an older generation are dropped. */
 	sessionGeneration(): number;
-	/**
-	 * Stores a message appended to the agent's context without a `message_end`, in emission order. With `continuesTurn`
-	 * false it is stored without `startedTurn`: it follows a turn the live context dropped, so a rebuild does not count
-	 * it as a row that continues that turn.
-	 */
-	persistAppendedMessage(message: AgentMessage, continuesTurn: boolean): void;
+	/** Stores a message appended to the agent's context without a `message_end`, in emission order. */
+	persistAppendedMessage(message: AgentMessage): void;
+	/** Records that the live context dropped a stored failed turn, so a rebuild drops it too. */
+	recordDroppedTurn(message: AssistantMessage): void;
 }
 
 /** Coordinates TTSR stream matching, interruption, injection, and resume gates. */
@@ -728,9 +726,48 @@ export class TtsrCoordinator {
 				}
 				this.#abortPending = false;
 				this.#perToolInjections.clear();
-				const discarded = this.#manager?.getSettings().contextMode === "discard";
-				if (discarded) {
-					this.#host.agent.replaceMessages(this.#host.agent.state.messages.slice(0, targetAssistantIndex));
+				if (this.#manager?.getSettings().contextMode === "discard") {
+					// Drop only the interrupted turn: the assistant, its tool results (an orphaned result is a
+					// provider 400), the hook context the loop appends right after them, and the empty aborted
+					// assistant the unwinding run may append. Messages admitted meanwhile (queued follow-ups,
+					// notices) belong to no discarded turn. Any empty aborted assistant qualifies: it carries
+					// nothing to lose.
+					const messages = this.#host.agent.state.messages;
+					const target = messages[targetAssistantIndex];
+					const toolCallIds = new Set<string>();
+					if (target.role === "assistant") {
+						for (const block of target.content) if (block.type === "toolCall") toolCallIds.add(block.id);
+					}
+					let followsDroppedResult = false;
+					const droppedTurns: AgentMessage[] = [];
+					this.#host.agent.replaceMessages(
+						messages.filter((message, index) => {
+							if (index === targetAssistantIndex) {
+								droppedTurns.push(message);
+								return false;
+							}
+							if (message.role === "toolResult") {
+								followsDroppedResult = toolCallIds.has(message.toolCallId);
+								return !followsDroppedResult;
+							}
+							const hookContext =
+								followsDroppedResult && message.role === "developer" && message.attribution === "agent";
+							followsDroppedResult = false;
+							if (hookContext) return false;
+							const emptyAborted =
+								index > targetAssistantIndex &&
+								message.role === "assistant" &&
+								message.stopReason === "aborted" &&
+								message.content.length === 0;
+							if (emptyAborted) droppedTurns.push(message);
+							return !emptyAborted;
+						}),
+					);
+					// No later live request holds a dropped turn and no retry answers it, whatever row the session
+					// stores after it: record the drop, so a rebuild drops the turn too.
+					for (const turn of droppedTurns) {
+						if (turn.role === "assistant") this.#host.recordDroppedTurn(turn);
+					}
 				}
 				const injection = this.#getInjectionContent();
 				if (injection) {
@@ -745,11 +782,9 @@ export class TtsrCoordinator {
 						timestamp: Date.now(),
 					};
 					this.#host.agent.appendMessage(injected);
-					// The session stores it as it stores every input a run takes, and records the injected rules then;
-					// in `keep` mode it continues the interrupted turn and is stored with `startedTurn`, while in
-					// `discard` mode no later live request holds that turn, so it is stored without `startedTurn` and
-					// a reopen drops the turn too.
-					this.#host.persistAppendedMessage(injected, !discarded);
+					// The session stores it as it stores every input a run takes, with `startedTurn`, and records the
+					// injected rules then.
+					this.#host.persistAppendedMessage(injected);
 					this.#manager?.markInjectedByNames(details.rules);
 				}
 				this.#host.scheduleAgentContinue({

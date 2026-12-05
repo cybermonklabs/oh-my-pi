@@ -568,7 +568,8 @@ export function buildSessionContext(
 	// Whether the latest assistant entry was left out of model context: the
 	// continue reminder recorded right after a turn goes with it.
 	let turnLeftOut = false;
-	// Assistant entries durably marked as replaced by Retry or resume on this branch.
+	// Assistant entries durably marked on this branch as replaced by Retry or
+	// resume, or as dropped from the live context.
 	const retryReplacedEntryIds = new Set<string>();
 	if (!options?.transcript) {
 		for (const entry of path) {
@@ -615,9 +616,10 @@ export function buildSessionContext(
 					: entry.message;
 			// A failed turn automatic retry replaced carries `retryRecovery` and
 			// leaves model context (and manual Retry / resume durably records
-			// `RETRY_REPLACED_TURN_ENTRY_TYPE`); one a later turn continued from
-			// (`continued`: a retry, a stream-stall or a malformed-call continuation
-			// kept it, and the continuation succeeded) stays, as it does in live context.
+			// `RETRY_REPLACED_TURN_ENTRY_TYPE`, as a live drop does with `dropped`);
+			// one a later turn continued from (`continued`: a retry, a stream-stall or
+			// a malformed-call continuation kept it, and the continuation succeeded)
+			// stays, as it does in live context.
 			if (!options?.transcript && entry.message.role === "assistant") {
 				const { retryRecovery, continued } = entry.message;
 				const retried = (Boolean(retryRecovery) && continued !== true) || retryReplacedEntryIds.has(entry.id);

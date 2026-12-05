@@ -1404,6 +1404,24 @@ export class TurnRecovery {
 		return this.#dropPersistedAssistantTurn(message);
 	}
 
+	/**
+	 * Durably records that the live context dropped `message`, a stored failed turn that no retry answers and no later
+	 * row records (a `retry-replaced-turn` entry with `dropped: true`), so a rebuild drops it too while a manual Retry
+	 * may still select it until Retry's own entry marks it replaced. A no-op for a turn that did not fail, one the
+	 * live context still holds, one the session never stored, and one a `retry-replaced-turn` entry already marks.
+	 */
+	async recordDroppedTurn(message: AssistantMessage): Promise<void> {
+		if (message.stopReason !== "error" && message.stopReason !== "aborted") return;
+		if (
+			this.#host.agent.state.messages.some(
+				candidate => candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, message),
+			)
+		) {
+			return;
+		}
+		await this.#recordRetryReplacedTurn(message, { dropped: true });
+	}
+
 	/** Runs recovery compaction and restores the failed turn when no rewrite occurs. */
 	runRecoveryCompactionWithRollback(
 		reason: "overflow" | "incomplete",
@@ -4651,6 +4669,11 @@ export class TurnRecovery {
 		// synthetic results and cannot repeat a side effect.
 		if (!preserveFailedTurn) {
 			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
+			// No later live request holds the turn, and a retry that ends without an answer (cancelled during the
+			// wait, or failed locally) records nothing on it: record the drop now, without delaying the wait.
+			this.recordDroppedTurn(message).catch(error =>
+				logger.debug("Recording a turn auto-retry dropped failed", { error: String(error) }),
+			);
 		}
 
 		// A thinking/response loop retried into identical context loops again. Inject a
@@ -5073,8 +5096,11 @@ export class TurnRecovery {
 		return prompt;
 	}
 
-	/** Durably records that Retry replaced `message` so later rebuilds never resurrect it. */
-	async #recordRetryReplacedTurn(message: AssistantMessage): Promise<void> {
+	/**
+	 * Durably records that Retry replaced `message` (or, with `dropped: true`, that the live context dropped it without
+	 * a Retry replacing it) so later rebuilds never resurrect it.
+	 */
+	async #recordRetryReplacedTurn(message: AssistantMessage, options?: { dropped?: boolean }): Promise<void> {
 		try {
 			await this.#host.waitForSessionMessagePersistence(message);
 		} catch (err) {
@@ -5082,7 +5108,7 @@ export class TurnRecovery {
 				error: err instanceof Error ? err.message : String(err),
 			});
 		}
-		this.#appendRetryReplacedEntry(message);
+		this.#appendRetryReplacedEntry(message, options);
 	}
 
 	#assistantBranchEntry(branch: readonly SessionEntry[], message: AssistantMessage): SessionEntry | undefined {
@@ -5105,35 +5131,41 @@ export class TurnRecovery {
 		);
 	}
 
-	#appendRetryReplacedEntry(message: AssistantMessage): void {
-		const entry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), message);
-		if (entry) {
-			this.#host.sessionManager.appendCustomEntry(RETRY_REPLACED_TURN_ENTRY_TYPE, { entryId: entry.id });
-		}
+	#appendRetryReplacedEntry(message: AssistantMessage, options?: { dropped?: boolean }): void {
+		const branch = this.#host.sessionManager.getBranchView();
+		const entry = this.#assistantBranchEntry(branch, message);
+		if (!entry) return;
+		// One mark per drop: a turn an earlier entry already marks gets no second `dropped` entry.
+		if (options?.dropped && this.#hasRetryReplacedEntry(branch, entry.id, true)) return;
+		this.#host.sessionManager.appendCustomEntry(
+			RETRY_REPLACED_TURN_ENTRY_TYPE,
+			options?.dropped ? { entryId: entry.id, dropped: true } : { entryId: entry.id },
+		);
 	}
 
-	/** Whether `branch` marks the entry `entryId` replaced. */
-	#hasRetryReplacedEntry(branch: readonly SessionEntry[], entryId: string): boolean {
+	/** Whether `branch` marks the entry `entryId` replaced; a `dropped: true` mark counts only with `countDropped`. */
+	#hasRetryReplacedEntry(branch: readonly SessionEntry[], entryId: string, countDropped: boolean): boolean {
 		return branch.some(
 			candidate =>
 				candidate.type === "custom" &&
 				candidate.customType === RETRY_REPLACED_TURN_ENTRY_TYPE &&
 				isRecord(candidate.data) &&
-				candidate.data.entryId === entryId,
+				candidate.data.entryId === entryId &&
+				(countDropped || candidate.data.dropped !== true),
 		);
 	}
 
 	/**
 	 * The newest stored failed assistant turn at the tail of the persisted display transcript that no Retry or
-	 * automatic retry has replaced yet. Only the transcript's end decides, so no entry before the newest compaction is
-	 * read.
+	 * automatic retry has replaced yet (a turn marked only `dropped: true` still qualifies until a Retry replaces it).
+	 * Only the transcript's end decides, so no entry before the newest compaction is read.
 	 */
 	#retryableStoredAssistantTurn(): AssistantMessage | undefined {
 		const selected = retryableTranscriptTurn(this.#host.sessionManager.buildTranscriptSinceCompaction());
 		if (!selected) return undefined;
 		const branch = this.#host.sessionManager.getBranchView();
 		const entry = this.#assistantBranchEntry(branch, selected);
-		if (!entry || this.#hasRetryReplacedEntry(branch, entry.id)) return undefined;
+		if (!entry || this.#hasRetryReplacedEntry(branch, entry.id, false)) return undefined;
 		return selected;
 	}
 

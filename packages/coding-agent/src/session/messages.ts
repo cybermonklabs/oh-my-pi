@@ -1368,7 +1368,12 @@ function convertMessageAt(
 	return convert(m, m.role === "assistant" && followedByInterruptedThinking(messages, index));
 }
 
-/** Custom session entry type durably recording `{ entryId }` of a failed assistant turn that Retry or resume replaced. */
+/**
+ * Custom session entry type durably recording `{ entryId }` of a failed assistant turn that Retry or resume replaced,
+ * or `{ entryId, dropped: true }` when the live context dropped the turn without a Retry replacing it. A rebuild
+ * leaves the turn out either way; a manual Retry may still select a `dropped: true` turn until Retry's own entry marks
+ * it replaced.
+ */
 export const RETRY_REPLACED_TURN_ENTRY_TYPE = "retry-replaced-turn";
 
 /**
