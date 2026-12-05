@@ -60,6 +60,15 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	 * session storage.
 	 */
 	storage?: SessionStorage;
+	/**
+	 * `false`: list the transcripts from the storage's index as it stands. Default `true`:
+	 * refresh it first, so a shared store (`session.storage: sql`) shows the transcripts
+	 * another process wrote since this one loaded it, at the cost of loading the store's
+	 * whole index again. A caller passes `false` when no other process can have written a
+	 * transcript this process has not loaded: a launch whose session held no entry when it
+	 * got it (a session that ran no turn has no advisor transcript).
+	 */
+	refresh?: boolean;
 }
 
 interface AdvisorTranscriptCostFileSnapshot {
@@ -94,7 +103,7 @@ export async function loadAdvisorTranscriptCosts(
 	const snapshots: AdvisorTranscriptCostFileSnapshot[] = [];
 	if (sessionFile?.endsWith(JSONL_SUFFIX)) {
 		const directory = sessionFile.slice(0, -JSONL_SUFFIX.length);
-		await storage.refresh?.();
+		if (options.refresh !== false) await storage.refresh?.();
 		let files: string[] = [];
 		try {
 			files = storage.listFilesSync(directory, "*.jsonl");

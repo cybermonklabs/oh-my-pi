@@ -38,15 +38,18 @@ export type CostGateProtocol = {
 	watchCap: RpcMethod<[listener: (capped: boolean) => boolean | Promise<boolean>], boolean>;
 };
 
+/** Whether main's closure holds, and when its cooldown ends (epoch ms; `null` while no hold stands). */
+export type CyberPolicyHoldState = { readonly active: boolean; readonly endsAt: number | null };
+
 /** Protocol of kind {@link CYBER_POLICY_CLOSURE_KIND}. */
 export type CyberPolicyClosureProtocol = {
 	record: RpcMethod<[], void>;
 	/**
-	 * Subscribe `listener` to changes of whether the closure holds; returns whether it holds now.
+	 * Subscribe `listener` to changes of the closure's hold; returns the hold now.
 	 * Main drops the subscription once the listener returns `false` (its worker closure was
 	 * collected) or the worker exits.
 	 */
-	watch: RpcMethod<[listener: (active: boolean) => boolean | Promise<boolean>], boolean>;
+	watch: RpcMethod<[listener: (hold: CyberPolicyHoldState) => boolean | Promise<boolean>], CyberPolicyHoldState>;
 };
 
 /** Protocol of kind {@link EVENT_BUS_KIND}. */
@@ -166,8 +169,8 @@ export class RemoteCostGate implements CostGateApi {
  */
 export class RemoteCyberPolicyClosure implements CyberPolicyClosureApi {
 	readonly #remote: RemoteObject<CyberPolicyClosureProtocol>;
-	/** Main's {@link CyberPolicyClosureApi.active}, kept current by the watch; `undefined` before it. */
-	#active: boolean | undefined;
+	/** Main's hold, kept current by the watch; `undefined` before it. */
+	#hold: CyberPolicyHoldState | undefined;
 	readonly #listeners = new Set<() => void>();
 
 	constructor(remote: RemoteObject<CyberPolicyClosureProtocol>) {
@@ -175,24 +178,29 @@ export class RemoteCyberPolicyClosure implements CyberPolicyClosureApi {
 	}
 
 	get active(): boolean {
-		return this.#active ?? this.#watch();
+		return (this.#hold ?? this.#watch()).active;
 	}
 
-	#watch(): boolean {
+	get endsAt(): number | undefined {
+		return (this.#hold ?? this.#watch()).endsAt ?? undefined;
+	}
+
+	#watch(): CyberPolicyHoldState {
 		// Weak: main holds the listener until the worker exits; a collected closure ends the watch.
 		const closure = new WeakRef(this);
-		this.#active = this.#remote.callSync("watch", active => {
+		this.#hold = this.#remote.callSync("watch", hold => {
 			const target = closure.deref();
 			if (!target) return false;
-			target.#adopt(active);
+			target.#adopt(hold);
 			return true;
 		});
-		return this.#active;
+		return this.#hold;
 	}
 
-	#adopt(active: boolean): void {
-		if (this.#active === active) return;
-		this.#active = active;
+	#adopt(hold: CyberPolicyHoldState): void {
+		const before = this.#hold;
+		this.#hold = hold;
+		if (before?.active === hold.active && before?.endsAt === hold.endsAt) return;
 		for (const listener of Array.from(this.#listeners)) {
 			try {
 				listener();
@@ -207,14 +215,15 @@ export class RemoteCyberPolicyClosure implements CyberPolicyClosureApi {
 	}
 
 	record(): void {
-		if (this.#active === undefined) this.#watch();
+		if (this.#hold === undefined) this.#watch();
 		this.#remote.notify("record");
-		this.#adopt(true);
+		// Held at once; main's answer brings the cooldown's end.
+		if (!this.#hold?.active) this.#adopt({ active: true, endsAt: null });
 	}
 
-	/** Listeners run after {@link active} has adopted the change. */
+	/** Listeners run after the mirror has adopted a change of main's hold: its start, a later end, or its end. */
 	onChange(onChange: () => void): () => void {
-		if (this.#active === undefined) this.#watch();
+		if (this.#hold === undefined) this.#watch();
 		this.#listeners.add(onChange);
 		return () => {
 			this.#listeners.delete(onChange);

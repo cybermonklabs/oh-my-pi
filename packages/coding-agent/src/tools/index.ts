@@ -211,6 +211,12 @@ export interface DeferredDiagnosticsEntry {
 	isStale(): boolean;
 }
 
+/** The exact session alias a provider response was allowed to use before recording its input. */
+export interface AcceptedModelAlias {
+	readonly agent: AgentDefinition;
+	isValid(): boolean;
+}
+
 /** Session context for tool factories */
 export interface ToolSession {
 	/** Current working directory */
@@ -447,6 +453,8 @@ export interface ToolSession {
 	getSessionSpawns: () => string | null;
 	/** Session-scoped agent definitions (user-tagged model pseudonyms) merged after discovered agents. */
 	getSessionAgents?: () => readonly AgentDefinition[];
+	/** Only the named alias, and only for the originating tool execution's accepted live input. */
+	authorizeModelAliasForToolCall?: (name: string) => AcceptedModelAlias | undefined;
 	/**
 	 * Session agents baked into the current base prompt surface. The task
 	 * description lists these instead of the live set so tagging a model
@@ -471,8 +479,13 @@ export interface ToolSession {
 	advertisedPerCallModels?: () => PerCallModelAdvertisement | undefined;
 	/** Get resolved model string if explicitly set for this session */
 	getModelString?: () => string | undefined;
-	/** Get the current session model string, regardless of how it was chosen */
+	/** The route serving this session's run: the tools' formats (edit variant, file display) follow it. */
 	getActiveModelString?: () => string | undefined;
+	/**
+	 * What a child that inherits this session's model asks for: the requested model with its `@upstream` pin, then
+	 * the candidates its list gave it. The child's own first run chooses its route among them.
+	 */
+	getRequestedModelPatterns?: () => string[] | undefined;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */

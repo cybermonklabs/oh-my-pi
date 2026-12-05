@@ -730,6 +730,61 @@ describe("AgentSession advisor toggle", () => {
 			await result.session.dispose();
 		}
 	});
+	it("refreshes the store's index for the startup advisor restore only for a session that held entries", async () => {
+		// A session that ran no turn has no advisor transcript the index the store loaded could miss;
+		// one with turns may have one its previous process wrote after that load.
+		const load = vi.spyOn(advisorModule, "loadAdvisorTranscriptCosts");
+		const refreshAtStart = async (manager: SessionManager): Promise<boolean | undefined> => {
+			load.mockClear();
+			const result = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				sessionManager: manager,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({ "async.enabled": false, "compaction.enabled": false }),
+				model,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				workspaceTree: {
+					rootPath: tempDir.path(),
+					rendered: "",
+					truncated: false,
+					totalLines: 0,
+					agentsMdFiles: [],
+				},
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			try {
+				await result.session.advisorCostRestore;
+				expect(load).toHaveBeenCalledTimes(1);
+				return load.mock.calls[0]?.[1]?.refresh;
+			} finally {
+				await result.session.dispose();
+			}
+		};
+		const withTurn = (): SessionManager => {
+			const manager = SessionManager.create(tempDir.path(), tempDir.path());
+			manager.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+			manager.appendMessage(advisorMessage(0, 2));
+			return manager;
+		};
+		try {
+			expect(await refreshAtStart(SessionManager.create(tempDir.path(), tempDir.path()))).toBe(false);
+			expect(await refreshAtStart(withTurn())).toBe(true);
+			// At its root a session's branch is empty, but it still holds its turns.
+			const atRoot = withTurn();
+			atRoot.resetLeaf();
+			expect(atRoot.getBranch()).toEqual([]);
+			expect(await refreshAtStart(atRoot)).toBe(true);
+		} finally {
+			load.mockRestore();
+		}
+	});
 	it("seeds persisted advisor spend when no turn has been billed yet", () => {
 		enableAdvisor();
 		session.restoreInitialAdvisorCosts(new Map([["", 0.5]]));

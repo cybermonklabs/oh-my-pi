@@ -37,6 +37,13 @@ export interface SessionHandoffHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
+	/**
+	 * The route a side request of the session's conversation goes to: the router's choice from the session's
+	 * requested model (not the route that served the last run), made before the request is built (it waits within
+	 * `retry.maxDelayMs`; past it, a `ModelCooldownError`). It throws, and nothing is sent, when no route can serve
+	 * and the requested model lacks more than a key (the turn's own tests pass it over).
+	 */
+	chooseSideRoute(signal?: AbortSignal): Promise<Model>;
 	obfuscator(): SecretObfuscator | undefined;
 	model(): Model | undefined;
 	sessionId(): string;
@@ -110,10 +117,12 @@ export class SessionHandoff {
 		try {
 			throwIfHandoffAborted(handoffSignal);
 
-			const model = this.#host.model();
-			if (!model) {
+			if (!this.#host.model()) {
 				throw new Error("No model selected for handoff");
 			}
+			// The handoff starts from the requested model, as the next run does, and is built for the route chosen
+			// for it before anything is built.
+			const model = await this.#host.chooseSideRoute(handoffSignal);
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, this.#host.sessionId());
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
@@ -147,8 +156,9 @@ export class SessionHandoff {
 			];
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
 			// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
-			// live turn sent, so the request reads the turn's cached system prompt and conversation.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages);
+			// live turn sent, so the request reads the turn's cached system prompt and conversation; built for the
+			// route chosen above.
+			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model });
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),

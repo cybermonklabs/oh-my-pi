@@ -85,6 +85,7 @@ interface PendingInvoker {
 
 export class ToolChoiceQueue {
 	#queue: ToolChoiceDirective[] = [];
+	#skippedLabel: string | undefined;
 	/**
 	 * In-flight yield awaiting resolve()/reject(). May outlive the run that
 	 * claimed it: a pre-model gate stop ends the run without a `turn_end`, and
@@ -138,17 +139,32 @@ export class ToolChoiceQueue {
 	 * as in-flight until resolve() or reject() is called.
 	 */
 	nextToolChoice(): ToolChoice | undefined {
-		while (this.#queue.length > 0) {
-			const head = this.#queue[0]!;
+		for (let index = 0; index < this.#queue.length;) {
+			const head = this.#queue[index]!;
+			if (head.label === this.#skippedLabel) {
+				index++;
+				continue;
+			}
 			const result = head.generator.next();
 			if (result.done) {
-				this.#queue.shift();
+				this.#queue.splice(index, 1);
 				continue;
 			}
 			this.#inFlight = { directive: head, yielded: result.value, invoked: false };
 			return result.value;
 		}
 		return undefined;
+	}
+
+	/** Hide a directive for one synchronous selection without consuming it. */
+	withoutLabel<T>(label: string, select: () => T): T {
+		const previous = this.#skippedLabel;
+		this.#skippedLabel = label;
+		try {
+			return select();
+		} finally {
+			this.#skippedLabel = previous;
+		}
 	}
 
 	// ── Lifecycle ─────────────────────────────────────────────────────────
@@ -212,6 +228,10 @@ export class ToolChoiceQueue {
 	/** True if there is an in-flight yield that hasn't been resolved or rejected. */
 	get hasInFlight(): boolean {
 		return this.#inFlight !== undefined;
+	}
+
+	isInFlightLabel(label: string): boolean {
+		return this.#inFlight?.directive.label === label;
 	}
 
 	/** Return the in-flight directive's onInvoked handler and mark it when called. */

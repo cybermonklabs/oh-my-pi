@@ -476,6 +476,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		let entries: Summary[] = [];
 		let steering: AgentMessage[] = [];
 		let stateError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
 		let hadBeforeAgentStartHandler = false;
 		const warnings: string[] = [];
 		const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
@@ -521,6 +522,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 					.flatMap(entry => (entry.type === "message" ? [summary(entry.message)] : []));
 				steering = [...session.agent.peekSteeringQueue()];
 				stateError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
 			},
 			{
 				reply: turn => {
@@ -559,7 +561,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				},
 			},
 		);
-		return { requests, trace, state, entries, steering, stateError, warnings, hadBeforeAgentStartHandler };
+		return { requests, trace, state, entries, steering, stateError, routeStop, warnings, hadBeforeAgentStartHandler };
 	}
 
 	it("O1: a stream guard's direct recovery that the fail-closed check refuses leaves a queued user steer queued, as the base does, with only built-in handlers", async () => {
@@ -593,13 +595,12 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(result.warnings).not.toContain("streaming edit recovery continue failed");
 	}, 60_000);
 
-	it("O1: a stream guard's direct recovery with a user before_agent_start handler is refused at step 4 with the steer delivered", async () => {
+	it("O1: a stream guard's direct recovery with a user before_agent_start handler stops at its route boundary with the steer recorded", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-stream-guard-refused-steer-user-handler-");
 		const result = await runRefusedStreamGuardRecovery(dir, [appendsGuide]);
 
-		// A user extension's before_agent_start handler puts the run in the can-switch column: the dequeue hook skips
-		// its check, so the steer is prepared and delivered with the error turn, leaving the steering queue empty.
-		const refused = expect.stringContaining("Usage preflight blocked: ");
+		// sami 7aa98165/50581373: the route hook refuses before step 4 and records pending input with the stop,
+		// without inventing an assistant error reply. The former step-4 error-turn assertion is moot for this case.
 		expect(result.requests).toHaveLength(1);
 		expect(result.trace).toEqual(["agent_start", "agent_start", "agent_end", "agent_end"]);
 		expect(result.state).toEqual([
@@ -608,16 +609,19 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			["toolResult", null, null],
 			["custom", null, null],
 			["user", null, null],
-			["assistant", "error", refused],
 		]);
 		expect(result.entries).toEqual([
 			["assistant", "aborted", "Streaming edit preview failed"],
 			["toolResult", null, null],
 			["user", null, null],
-			["assistant", "error", refused],
 		]);
 		expect(result.steering).toEqual([]);
-		expect(result.stateError).toContain("Usage preflight blocked: ");
+		expect(result.stateError).toBeUndefined();
+		expect(result.routeStop).toMatchObject({
+			code: "no_route",
+			route: "anthropic/claude-opus-5-5",
+			retryable: false,
+		});
 		expect(result.warnings).not.toContain("streaming edit recovery continue failed");
 	}, 60_000);
 
@@ -823,7 +827,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(copiesIn(requests[1]?.system, `${GUIDE} #${hookCalls}`)).toBe(1);
 	}, 60_000);
 
-	it("O1: a wake that switches to a model in reserve is checked and blocked under fail-closed usage policy", async () => {
+	it("O1: a wake's switch to a model in reserve keeps this run's route and is refused on the next run until reserve ends", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-wake-fail-closed-");
 		await Bun.write(
 			dir.join("models.yml"),
@@ -839,6 +843,10 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 `,
 		);
 		const healthChecks: string[] = [];
+		let sonnetInReserve = true;
+		let stopped: AgentSession["lastRouteStop"];
+		let requestedAfterWake: string | undefined;
+		let servingAfterWake: string | undefined;
 		const switchToReserveOnWake: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				if (event.reason === "wake") {
@@ -855,11 +863,21 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const { requests } = await runProcess(
 			dir,
 			undefined,
-			async session => {
+			async (session, _nextRequest, requests) => {
 				await session.prompt("task");
 				await session.refreshBaseSystemPrompt();
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
+				servingAfterWake = session.model?.id;
+				requestedAfterWake = session.requestedModel?.id;
+				// 7aa98165/ff99dfd9 make the old same-run switch moot. This run stayed on Opus; the next run
+				// tries requested Sonnet and refuses it at the route boundary while it is in reserve.
+				await session.followUp("a new run on requested Sonnet while it is in reserve");
+				await session.waitForIdle();
+				stopped = session.lastRouteStop;
+				expect(requests).toHaveLength(2);
+				sonnetInReserve = false;
+				await session.prompt("task once Sonnet's reserve ended");
 				finalModelId = session.model?.id;
 				finalSystemPrompt = [...session.systemPrompt];
 				finalError = session.agent.state.error;
@@ -868,18 +886,21 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				extensions: [switchToReserveOnWake],
 				replaceExtensions: true,
 				bindExtensions: true,
+				toolNames: ["read", "edit"],
 				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
 				settings: {
 					"retry.enabled": false,
 					"retry.usageAwareFallback": true,
 					"retry.usageReservePolicy": "fail-closed",
 					"retry.modelFallback": false,
+					includeModelInPrompt: true,
+					"edit.modelVariants": { "claude-opus-5-5": "patch", "claude-sonnet-4-6": "replace" },
 				},
 				setupAuth: authStorage => {
 					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
 						const modelId = opts?.modelId ?? "";
 						healthChecks.push(modelId);
-						const inReserve = modelId === "claude-sonnet-4-6";
+						const inReserve = sonnetInReserve && modelId === "claude-sonnet-4-6";
 						const report: ModelUsageHealth = {
 							state: inReserve ? "reserve" : "healthy",
 							accounts: [
@@ -898,16 +919,29 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			},
 		);
 
-		expect(requests).toHaveLength(1);
+		expect(requests).toHaveLength(3);
 		expect(requests[0]?.model).toBe("claude-opus-5-5");
 		expect(copiesIn(requests[0]?.system, GUIDE)).toBe(1);
+		expect(servingAfterWake).toBe("claude-opus-5-5");
+		expect(requestedAfterWake).toBe("claude-sonnet-4-6");
+		expect(requests[1]?.model).toBe("claude-opus-5-5");
+		expect(copiesIn(requests[1]?.system, GUIDE)).toBe(1);
+		expect(JSON.stringify(requests[1]?.system)).toContain("anthropic/claude-opus-5-5");
+		expect(JSON.stringify(requests[1]?.system)).not.toContain("anthropic/claude-sonnet-4-6");
+		expect(stopped).toMatchObject({ code: "no_route", route: "anthropic/claude-sonnet-4-6", retryable: false });
+		expect(requests[2]?.model).toBe("claude-sonnet-4-6");
+		expect(copiesIn(requests[2]?.system, GUIDE)).toBe(1);
+		expect(JSON.stringify(requests[2]?.system)).toContain("anthropic/claude-sonnet-4-6");
+		expect(requests[1]?.tools?.find(tool => tool.name === "edit")?.input_schema).not.toEqual(
+			requests[2]?.tools?.find(tool => tool.name === "edit")?.input_schema,
+		);
 		expect(healthChecks).toContain("claude-sonnet-4-6");
 		expect(finalModelId).toBe("claude-sonnet-4-6");
 		expect(finalSystemPrompt).toContain(GUIDE);
-		expect(finalError).toContain("reserve policy is fail-closed");
+		expect(finalError).toBeUndefined();
 	}, 60_000);
 
-	it("O1: a wake that switches to a model that cannot read the last native compaction sends the rebuilt history", async () => {
+	it("O1: a wake's cross-provider switch keeps this run's native history and rebuilds the requested model's history and prompt on the next run", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-wake-compaction-");
 		await Bun.write(
 			dir.join("models.yml"),
@@ -972,6 +1006,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const sessionFile = seedManager.getSessionFile();
 		if (!sessionFile) throw new Error("Expected a persisted seed session");
 
+		const openaiRequests: (GatewayRequest & { model?: string })[] = [];
+		const healthChecks: string[] = [];
 		const switchToClaudeOnWake: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				if (event.reason === "wake") {
@@ -985,13 +1021,34 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const { requests } = await runProcess(
 			dir,
 			sessionFile,
-			async session => {
+			async (session, _nextRequest, requests) => {
+				// The former same-run Claude switch is moot under 7aa98165/ff99dfd9. Capture both wire APIs:
+				// this run must use GPT's native context, then the next run rebuilds for requested Claude.
+				vi.spyOn(globalThis, "fetch").mockImplementation(
+					asGlobalFetch(async (input, init) => {
+						const url = String(input);
+						if (url.endsWith("/responses")) {
+							openaiRequests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+							return completionsAnswer("openai-responses", openaiRequests.length);
+						}
+						if (url === `${GATEWAY}/v1/messages`) {
+							requests.push(JSON.parse(requestBodyText(init) ?? "{}"));
+							return answer(requests.length, { cacheWriteTokens: 100 });
+						}
+						throw new Error(`Unexpected request to ${url}`);
+					}),
+				);
 				// Precondition: while on gpt-5.4, active history starts at the OpenAI remote compaction boundary.
 				const beforeWake = JSON.stringify(session.agent.state.messages);
 				expect(beforeWake).toContain(PLACEHOLDER);
 				expect(beforeWake).not.toContain(FACT);
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
+				expect(session.model?.id).toBe("gpt-5.4");
+				expect(session.requestedModel?.id).toBe("claude-opus-5-5");
+				expect(openaiRequests).toHaveLength(1);
+				expect(requests).toHaveLength(0);
+				await session.prompt("next run on requested Claude");
 			},
 			{
 				provider: "openai",
@@ -999,14 +1056,35 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				extensions: [switchToClaudeOnWake],
 				replaceExtensions: true,
 				bindExtensions: true,
-				settings: { "compaction.enabled": false, "retry.enabled": false, "retry.usageAwareFallback": false },
+				toolNames: ["read", "edit"],
+				settings: {
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"retry.usageAwareFallback": true,
+					includeModelInPrompt: true,
+					"edit.modelVariants": { "gpt-5.4": "patch", "claude-opus-5-5": "replace" },
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						healthChecks.push(opts?.modelId ?? "");
+						return { state: "healthy", accounts: [] };
+					});
+				},
 			},
 		);
 
+		expect(openaiRequests).toHaveLength(1);
+		expect(openaiRequests[0]?.model).toBe("gpt-5.4");
+		expect(JSON.stringify(openaiRequests[0])).toContain(NATIVE_STATE);
+		expect(JSON.stringify(openaiRequests[0])).toContain(GUIDE);
+		expect(JSON.stringify(openaiRequests[0])).toContain("openai/gpt-5.4");
+		expect(healthChecks).toContain("gpt-5.4");
+		expect(healthChecks).toContain("claude-opus-5-5");
 		expect(requests).toHaveLength(1);
 		const sent = requests[0];
 		expect(sent?.model).toBe("claude-opus-5-5");
 		expect(copiesIn(sent?.system, GUIDE)).toBe(1);
+		expect(JSON.stringify(sent?.system)).toContain("anthropic/claude-opus-5-5");
 		const history = JSON.stringify(sent?.messages);
 		expect(history).toContain(FACT);
 		expect(history).toContain("Post-compaction reply.");
@@ -1015,7 +1093,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(history).not.toContain(NATIVE_STATE);
 	}, 60_000);
 
-	it("O1: a scheduled continuation on an account in reserve whose wake selects a healthy model goes out on the healthy model", async () => {
+	it("O1: a wake that requests a healthy model while its serving route enters reserve is refused now and serves the healthy model on the next run", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-wake-reserve-to-healthy-");
 		await Bun.write(
 			dir.join("models.yml"),
@@ -1031,9 +1109,15 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 `,
 		);
 		let sonnetInReserve = false;
+		const healthChecks: string[] = [];
+		let refused: string | undefined;
+		let requestedAfterWake: string | undefined;
+		let servingAfterWake: string | undefined;
 		const switchToHealthyOnWake: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				if (event.reason === "wake") {
+					// The route was healthy at this run's boundary; it enters reserve while its wake prepares.
+					sonnetInReserve = true;
 					const healthy = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
 					if (!healthy) throw new Error("Expected claude-opus-5-5");
 					await pi.setModel(healthy);
@@ -1044,13 +1128,18 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const { requests } = await runProcess(
 			dir,
 			undefined,
-			async session => {
+			async (session, _nextRequest, requests) => {
 				await session.prompt("task");
-				// Sonnet enters reserve before the scheduled retry; the scheduler must not refuse before the wake
-				// handler has a chance to switch to healthy Opus.
-				sonnetInReserve = true;
+				// A switch in this wake requests the next run's model (7aa98165/ff99dfd9). Step 4 must refuse
+				// this run's now-reserved Sonnet route, not send the request to the newly requested Opus.
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
+				refused = session.agent.state.error;
+				requestedAfterWake = session.requestedModel?.id;
+				servingAfterWake = session.model?.id;
+				expect(requests).toHaveLength(1);
+				expect(session.systemPrompt).toContain(GUIDE);
+				await session.prompt("next task on the healthy requested model");
 			},
 			{
 				provider: "anthropic",
@@ -1068,6 +1157,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				setupAuth: authStorage => {
 					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
 						const inReserve = sonnetInReserve && opts?.modelId === "claude-sonnet-4-6";
+						healthChecks.push(opts?.modelId ?? "");
 						const report: ModelUsageHealth = {
 							state: inReserve ? "reserve" : "healthy",
 							accounts: [
@@ -1091,6 +1181,11 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(retried?.model).toBe("claude-opus-5-5");
 		expect(copiesIn(retried?.system, GUIDE)).toBe(1);
 		expect(JSON.stringify(retried?.messages)).toContain("task");
+		expect(refused).toContain("reserve policy is fail-closed");
+		expect(servingAfterWake).toBe("claude-sonnet-4-6");
+		expect(requestedAfterWake).toBe("claude-opus-5-5");
+		expect(healthChecks).toContain("claude-sonnet-4-6");
+		expect(healthChecks).toContain("claude-opus-5-5");
 	}, 60_000);
 
 	it("O1: a usage fallback across a compaction boundary preserves a delivered batch staged for the request", async () => {
@@ -1275,7 +1370,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(copiesIn(retried.system, WAKE_GUIDE)).toBe(1);
 	}, 60_000);
 
-	it("O1: a dropped steer under a reserve account whose wake selects a healthy model goes out on the healthy model", async () => {
+	it("O1: a dropped steer followed by a wake's healthy-model choice refuses this run's newly reserved route and uses the healthy model on the next run", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-dropped-steer-reserve-");
 		await Bun.write(
 			dir.join("models.yml"),
@@ -1291,9 +1386,14 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 `,
 		);
 		let sonnetInReserve = false;
+		const healthChecks: string[] = [];
+		let refused: string | undefined;
+		let requestedAfterWake: string | undefined;
+		let servingAfterWake: string | undefined;
 		const switchToHealthyOnWake: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				if (event.reason === "wake") {
+					sonnetInReserve = true;
 					const healthy = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
 					if (!healthy) throw new Error("Expected claude-opus-5-5");
 					await pi.setModel(healthy);
@@ -1304,11 +1404,10 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const { requests } = await runProcess(
 			dir,
 			undefined,
-			async session => {
+			async (session, _nextRequest, requests) => {
 				await session.prompt("task");
-				// Sonnet enters reserve before retry, while a pending steer sits in the steering queue and is vetoed
-				// at dequeue by the gate. The dequeue hook must not refuse on pre-wake Sonnet before the wake runs.
-				sonnetInReserve = true;
+				// The steer is vetoed after the healthy Sonnet route was chosen. Its wake then requests Opus,
+				// while Sonnet enters reserve; only the next run can adopt that requested model.
 				const pendingSteer = {
 					role: "user" as const,
 					content: [{ type: "text" as const, text: "dropped steer" }],
@@ -1321,6 +1420,12 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				};
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
+				refused = session.agent.state.error;
+				servingAfterWake = session.model?.id;
+				requestedAfterWake = session.requestedModel?.id;
+				expect(requests).toHaveLength(1);
+				expect(session.systemPrompt).toContain(GUIDE);
+				await session.prompt("next task on the requested healthy model");
 			},
 			{
 				provider: "anthropic",
@@ -1338,6 +1443,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				setupAuth: authStorage => {
 					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
 						const inReserve = sonnetInReserve && opts?.modelId === "claude-sonnet-4-6";
+						healthChecks.push(opts?.modelId ?? "");
 						const report: ModelUsageHealth = {
 							state: inReserve ? "reserve" : "healthy",
 							accounts: [
@@ -1361,6 +1467,11 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(retried?.model).toBe("claude-opus-5-5");
 		expect(copiesIn(retried?.system, GUIDE)).toBe(1);
 		expect(JSON.stringify(retried?.messages)).not.toContain("dropped steer");
+		expect(refused).toContain("reserve policy is fail-closed");
+		expect(servingAfterWake).toBe("claude-sonnet-4-6");
+		expect(requestedAfterWake).toBe("claude-opus-5-5");
+		expect(healthChecks).toContain("claude-sonnet-4-6");
+		expect(healthChecks).toContain("claude-opus-5-5");
 	}, 60_000);
 
 	it("O1: a withdrawn steer's thinking level and model switch are rolled back before the continuing request", async () => {
@@ -1608,7 +1719,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(JSON.stringify(queuedReq.messages)).toContain("queued-only switch to healthy");
 	}, 60_000);
 
-	it("O1: a queued-only batch that stays in reserve is prepared and then refused at step 4 with no request sent", async () => {
+	it("O1: a queued-only batch that stays in reserve is prepared and then stopped at the route boundary with no request sent", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-queued-only-refused-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		let opusInReserve = false;
@@ -1622,6 +1733,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			});
 		};
 		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
 		const { requests } = await runProcess(
 			dir,
 			undefined,
@@ -1631,6 +1743,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				await session.followUp("queued-only stays in reserve");
 				await session.waitForIdle();
 				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
 			},
 			{
 				extensions: [trackQueuedHook],
@@ -1663,7 +1776,9 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 
 		expect(queuedHookRan).toBe(true);
 		expect(requests).toHaveLength(1);
-		expect(finalError).toContain("reserve policy is fail-closed");
+		// sami 7aa98165/50581373 replaces the old step-4 error turn with the run-boundary stop.
+		expect(finalError).toBeUndefined();
+		expect(routeStop).toMatchObject({ code: "no_route", route: "anthropic/claude-opus-5-5", retryable: false });
 	}, 60_000);
 
 	it("O1: inside an open prompt turn, an agent-only batch delivered at a continuation's first dequeue keeps the turn's preparation", async () => {
@@ -1835,7 +1950,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 
 				session.subscribe(event => {
 					if (event.type === "model_changed") {
-						modelChangedEvents.push(`${session.model?.provider}/${session.model?.id}`);
+						// sami ff99dfd9 publishes the requested model; the current run keeps its serving route.
+						modelChangedEvents.push(`${session.requestedModel?.provider}/${session.requestedModel?.id}`);
 					}
 					if (!withdrew && event.type === "thinking_level_changed") {
 						withdrew = true;
@@ -2005,7 +2121,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(requests).toHaveLength(1);
 	}, 60_000);
 
-	it("O1: a confirmed delivered steer on a non-queued-only continuation governs the request with no wake", async () => {
+	it("O1: a confirmed steer's prompt governs this run on its serving route, and its model choice and route-specific prompt apply on the next run", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-confirmed-steer-");
 		await Bun.write(
 			dir.join("models.yml"),
@@ -2024,6 +2140,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const WAKE_GUIDE = "UNEXPECTED-WAKE-4A";
 		let opusInReserve = false;
 		const reasons: string[] = [];
+		const healthChecks: string[] = [];
 		const steerSwitchesToHealthy: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				reasons.push(event.reason);
@@ -2042,9 +2159,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const { requests } = await runProcess(
 			dir,
 			undefined,
-			async session => {
+			async (session, _nextRequest, requests) => {
 				await session.prompt("task");
-				opusInReserve = true;
 				session.agent.steer({
 					role: "user",
 					content: [{ type: "text", text: "confirmed steer switches model" }],
@@ -2052,6 +2168,12 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				});
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
+				expect(session.model?.id).toBe("claude-opus-5-5");
+				expect(session.requestedModel?.id).toBe("claude-sonnet-4-6");
+				expect(requests).toHaveLength(2);
+				// The old route can now enter reserve: the next run must use requested Sonnet, not spend Opus.
+				opusInReserve = true;
+				await session.prompt("next task on requested Sonnet");
 			},
 			{
 				provider: "anthropic",
@@ -2059,16 +2181,20 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				extensions: [steerSwitchesToHealthy],
 				replaceExtensions: true,
 				bindExtensions: true,
+				toolNames: ["read", "edit"],
 				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
 				settings: {
 					"retry.enabled": false,
 					"retry.usageAwareFallback": true,
 					"retry.usageReservePolicy": "fail-closed",
 					"retry.modelFallback": false,
+					includeModelInPrompt: true,
+					"edit.modelVariants": { "claude-opus-5-5": "patch", "claude-sonnet-4-6": "replace" },
 				},
 				setupAuth: authStorage => {
 					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
 						const modelId = opts?.modelId ?? "";
+						healthChecks.push(modelId);
 						const inReserve = opusInReserve && modelId === "claude-opus-5-5";
 						const report: ModelUsageHealth = {
 							state: inReserve ? "reserve" : "healthy",
@@ -2088,14 +2214,25 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			},
 		);
 
-		expect(requests).toHaveLength(2);
+		expect(requests).toHaveLength(3);
 		expect(reasons).not.toContain("wake");
 		expect(reasons[0]).toBe("prompt");
 		const retried = requests[1] as MessagesRequest & { model?: string };
-		expect(retried.model).toBe("claude-sonnet-4-6");
+		expect(retried.model).toBe("claude-opus-5-5");
 		expect(copiesIn(retried.system, STEER_GUIDE)).toBe(1);
 		expect(copiesIn(retried.system, WAKE_GUIDE)).toBe(0);
 		expect(JSON.stringify(retried.messages)).toContain("confirmed steer switches model");
+		expect(JSON.stringify(retried.system)).toContain("anthropic/claude-opus-5-5");
+		expect(JSON.stringify(retried.system)).not.toContain("anthropic/claude-sonnet-4-6");
+		const next = requests[2];
+		expect(next?.model).toBe("claude-sonnet-4-6");
+		expect(JSON.stringify(next?.system)).toContain("anthropic/claude-sonnet-4-6");
+		expect(copiesIn(next?.system, GUIDE)).toBe(1);
+		expect(retried.tools?.find(tool => tool.name === "edit")?.input_schema).not.toEqual(
+			next?.tools?.find(tool => tool.name === "edit")?.input_schema,
+		);
+		expect(healthChecks).toContain("claude-opus-5-5");
+		expect(healthChecks).toContain("claude-sonnet-4-6");
 	}, 60_000);
 
 	it("O1: an automatic retry scheduled inside an open IRC-wake turn keeps the wake's override and gets no second wake", async () => {
@@ -2280,8 +2417,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
 		let sessionRef: AgentSession | undefined;
 		let attempts = 0;
-		// Every attempt switches to the other model, so the base prompt it was prepared from is never current when
-		// the attempt ends and `#prepareAgentStart` throws `AgentStartPolicyChangedError` after its last attempt.
+		// The preparation changes model and thinking state; the runner wrapper below fails after those writes.
 		const switchModelEveryAttempt: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				if (event.reason === "prompt" && event.prompt.includes("policy-changing follow-up") && sessionRef) {
@@ -2305,6 +2441,15 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				sessionRef = session;
 				session.setThinkingLevel(ThinkingLevel.High);
 				await session.prompt("task");
+				// sami ff99dfd9 no longer rebuilds a running route for a requested-model write, so switching on every
+				// attempt no longer makes the base stale. Fail the preparation after its handler's mutations instead.
+				const runner = session.extensionRunner!;
+				const prepare = runner.emitBeforeAgentStart.bind(runner);
+				runner.emitBeforeAgentStart = async (...args) => {
+					const result = await prepare(...args);
+					if (args[0].includes("policy-changing follow-up")) throw new Error("Queued policy preparation failed");
+					return result;
+				};
 				await session.followUp("policy-changing follow-up");
 				await session.waitForIdle();
 				finalModelId = session.model?.id;
@@ -2324,7 +2469,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			},
 		);
 
-		expect(attempts).toBe(3);
+		expect(attempts).toBe(1);
 		expect(requests).toHaveLength(1);
 		expect(finalModelId).toBe("claude-opus-5-5");
 		expect(finalThinkingLevel).toBe(ThinkingLevel.High);
@@ -2411,7 +2556,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(fallbackAfterSteer).toBe(true);
 	}, 60_000);
 
-	it("O1: step 4 does not reuse a ready flag left by a batch withdrawn inside an IRC-wake run", async () => {
+	it("O1: a stale ready flag from a batch withdrawn inside an IRC-wake run does not bypass the next run's route admission", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-no-stale-preflight-flag-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		let inReserve = false;
@@ -2419,6 +2564,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		let sessionRef: AgentSession | undefined;
 		let queuedDuringWake = false;
 		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
 		const { requests } = await runProcess(
 			dir,
 			undefined,
@@ -2446,6 +2592,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				await session.followUp("must be refused at step 4");
 				await session.waitForIdle();
 				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
 			},
 			{
 				reply: turn => {
@@ -2487,7 +2634,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 
 		expect(withdrew).toBe(true);
 		expect(requests).toHaveLength(1);
-		expect(finalError).toContain("reserve policy is fail-closed");
+		expect(finalError).toBeUndefined();
+		expect(routeStop).toMatchObject({ code: "no_route", route: "anthropic/claude-opus-5-5", retryable: false });
 	}, 60_000);
 
 	/**
@@ -2526,10 +2674,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		await Bun.write(dir.join("models.yml"), threeClaudeModelsYml());
 		let sessionRef: AgentSession | undefined;
 		let attempts = 0;
-		// Every attempt switches to another model, so the base prompt the wake was prepared from is never current when
-		// the attempt ends and the preparation throws `AgentStartPolicyChangedError` after its last attempt. The first
-		// switch goes to haiku: the base prompt's Model line names opus, the primary the fallback serves sonnet for,
-		// so a switch to opus would leave the base as it was.
+		// The wake changes model and thinking state; the runner wrapper below fails after those writes.
+		// Choose haiku so the requested-model selection really changes, even when the serving route is sonnet.
 		const switchModelEveryWake: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				if (event.reason === "wake" && sessionRef) {
@@ -2557,6 +2703,15 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				await session.prompt("task");
 				fallbackBeforeRetry = session.servingModel?.isFallback;
 				await session.refreshBaseSystemPrompt();
+				// As above, make the wake preparation fail after its handler writes, independently of whether
+				// sami ff99dfd9 rebuilds the serving route's base for a requested-model write.
+				const runner = session.extensionRunner!;
+				const prepare = runner.emitBeforeAgentStart.bind(runner);
+				runner.emitBeforeAgentStart = async (...args) => {
+					const result = await prepare(...args);
+					if (args[3] === "wake") throw new Error("Wake policy preparation failed");
+					return result;
+				};
 				expect(await session.retry()).toBe(true);
 				await session.waitForIdle();
 				finalModelId = session.model?.id;
@@ -2597,7 +2752,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			},
 		);
 
-		expect(attempts).toBe(3);
+		expect(attempts).toBe(1);
 		expect(fallbackBeforeRetry).toBe(true);
 		expect(requests).toHaveLength(1);
 		expect(finalModelId).toBe("claude-sonnet-5-5");
@@ -2685,13 +2840,14 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(finalError).toContain("reserve policy is fail-closed");
 	}, 60_000);
 
-	it("O1: step 4 does not reuse a ready flag from a steer cleared while the dequeue hook awaited, in a stream-guard run", async () => {
+	it("O1: a stale ready flag from a cleared steer in a stream-guard run does not bypass the next run's route admission", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-stream-guard-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		await Bun.write(dir.join("sample.txt"), "alpha\n");
 		let sessionRef: AgentSession | undefined;
 		let queuedSteer = false;
 		let finalError: string | undefined;
+		let routeStop: AgentSession["lastRouteStop"];
 		const { requests } = await runProcess(
 			dir,
 			undefined,
@@ -2713,6 +2869,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				await session.followUp("a follow-up that step 4 must refuse");
 				await session.waitForIdle();
 				finalError = session.agent.state.error;
+				routeStop = session.lastRouteStop;
 			},
 			{
 				reply: turn => {
@@ -2743,7 +2900,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 
 		expect(queuedSteer).toBe(true);
 		expect(requests).toHaveLength(2);
-		expect(finalError).toContain("reserve policy is fail-closed");
+		expect(finalError).toBeUndefined();
+		expect(routeStop).toMatchObject({ code: "no_route", route: "anthropic/claude-opus-5-5", retryable: false });
 	}, 60_000);
 
 	it("O1: a withdrawal at commit brings back the retry-fallback state a handler cleared without changing the model", async () => {
@@ -3046,8 +3204,10 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		const switchToPrimaryAndWait: ExtensionFactory = pi => {
 			pi.on("before_agent_start", async (event, ctx) => {
 				if (event.reason === "prompt" && event.prompt.includes("steer withdrawn while its handlers await")) {
-					const opus = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
-					if (!opus) throw new Error("Expected claude-opus-5-5");
+					// Switch the requested model (opus) to a different requested model, not back to opus from its
+					// serving fallback: sami ff99dfd9 keeps those two values apart.
+					const opus = ctx.modelRegistry.find("anthropic", "claude-haiku-5-5");
+					if (!opus) throw new Error("Expected claude-haiku-5-5");
 					await pi.setModel(opus);
 					handlerWaiting.resolve();
 					await steerWithdrawn.promise;
@@ -3067,8 +3227,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				await session.prompt("task");
 				fallbackBeforeSteer = session.servingModel?.isFallback;
 				session.subscribe(event => {
-					// The rollback's undo switches back to sonnet; the rest of the undo still awaits after this event.
-					if (withdrawn && event.type === "model_changed" && session.model?.id === "claude-sonnet-5-5") {
+					// The rollback restores the requested opus choice; the route may still serve on sonnet.
+					if (withdrawn && event.type === "model_changed" && session.requestedModel?.id === "claude-opus-5-5") {
 						undoSwitched.resolve();
 					}
 				});
@@ -3456,7 +3616,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(finalError).toContain("reserve policy is fail-closed");
 	}, 60_000);
 
-	describe("O1: a refused run whose preparation can switch the model leaves an error turn that reaches no later request", () => {
+	describe("O1: a refused run whose preparation can switch the model leaves no reply from its route stop in any later request", () => {
 		const REFUSAL_SETTINGS = {
 			"retry.enabled": false,
 			"retry.baseDelayMs": 1,
@@ -3514,6 +3674,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		async function automaticRetryAfterItsPreparationEnded(dir: TempDir, refuse: boolean) {
 			const health = { reserve: false };
 			let refused = 0;
+			let stopped = false;
 			let retryEnd: string | undefined;
 			const live = await runProcess(
 				dir,
@@ -3535,6 +3696,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 					await ended.promise;
 					await session.waitForIdle();
 					refused = refusals(session);
+					stopped = session.lastRouteStop?.code === "no_route";
 					health.reserve = false;
 					await session.prompt("next");
 				},
@@ -3562,7 +3724,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 					setupAuth: healthOf(health),
 				},
 			);
-			return { live: live.requests, reopened: reopened.requests, refused, retryEnd };
+			return { live: live.requests, reopened: reopened.requests, refused, stopped, retryEnd };
 		}
 
 		/**
@@ -3574,6 +3736,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		async function followUpDrain(dir: TempDir, refuse: boolean, agentOnly: boolean) {
 			const health = { reserve: false };
 			let refused = 0;
+			let stopped = false;
 			const live = await runProcess(
 				dir,
 				undefined,
@@ -3584,6 +3747,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 						await session.followUp(FOLLOW_UP, undefined, agentOnly ? { synthetic: true } : undefined);
 						await session.waitForIdle();
 						refused = refusals(session);
+						stopped = session.lastRouteStop?.code === "no_route";
 						health.reserve = false;
 					} else {
 						const content = [{ type: "text" as const, text: FOLLOW_UP }];
@@ -3608,7 +3772,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 					setupAuth: healthOf(health),
 				},
 			);
-			return { live: live.requests, reopened: reopened.requests, refused };
+			return { live: live.requests, reopened: reopened.requests, refused, stopped };
 		}
 
 		it("an automatic retry after its turn's preparation ended, with a before_agent_start handler", async () => {
@@ -3617,8 +3781,11 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			const withRefusal = await automaticRetryAfterItsPreparationEnded(dir, true);
 			const without = await automaticRetryAfterItsPreparationEnded(dir, false);
 
-			expect(withRefusal.refused).toBe(1);
-			expect(withRefusal.retryEnd).toStartWith("Retry continuation failed locally: Usage preflight blocked");
+			// sami 7aa98165/50581373 stops at the route boundary without an assistant error turn. Keep the full
+			// live/reopened byte comparisons below: the refused attempt still reaches no later request.
+			expect(withRefusal.stopped).toBe(true);
+			expect(withRefusal.refused).toBe(0);
+			expect(withRefusal.retryEnd).toStartWith("No model this turn can use may serve it:");
 			expect(without.refused).toBe(0);
 			expect(without.retryEnd).toBe("Retry cancelled");
 			expect(withRefusal.live).toHaveLength(3);
@@ -3633,7 +3800,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			const withRefusal = await followUpDrain(dir, true, false);
 			const without = await followUpDrain(dir, false, false);
 
-			expect(withRefusal.refused).toBe(1);
+			expect(withRefusal.stopped).toBe(true);
+			expect(withRefusal.refused).toBe(0);
 			expect(without.refused).toBe(0);
 			expect(withRefusal.live).toHaveLength(2);
 			expect(without.live).toHaveLength(2);
@@ -3647,7 +3815,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			const withRefusal = await followUpDrain(dir, true, true);
 			const without = await followUpDrain(dir, false, true);
 
-			expect(withRefusal.refused).toBe(1);
+			expect(withRefusal.stopped).toBe(true);
+			expect(withRefusal.refused).toBe(0);
 			expect(without.refused).toBe(0);
 			expect(withRefusal.live).toHaveLength(2);
 			expect(without.live).toHaveLength(2);
@@ -4328,7 +4497,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			60_000,
 		);
 
-		it("Q0 (C7 1a / C8 1a): a queued-message drain whose queue empties during its pre-dispatch awaits still refuses before dispatch, as the base does", async () => {
+		it("Q0 (C7 1a / C8 1a): a queued-message drain whose queue empties during its pre-dispatch awaits cancels with no run", async () => {
 			using dir = TempDir.createSync("@pi-prefix-causes-pre-q0-");
 			await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 			const health = { reserve: false };
@@ -4393,7 +4562,8 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			expect(requests).toHaveLength(1);
 			expect(events).toEqual([]);
 			expect(healthChecksWhileReserve).toBeGreaterThanOrEqual(1);
-			expect(warnings).toContain("agent.continue failed after scheduling");
+			// sami c9609f16 ties this preflight to its queued input: cancellation is not a usage refusal.
+			expect(warnings).not.toContain("agent.continue failed after scheduling");
 		}, 60_000);
 
 		it("calling beginDispose while the pre-dispatch usage check awaits skips the continuation, as the base does", async () => {
@@ -5475,8 +5645,12 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			undefined,
 			async session => {
 				session.setThinkingLevel(ThinkingLevel.Low);
-				session.agent.setThinkingLevel(toReasoningEffort(ThinkingLevel.High));
-				session.agent.setDisableReasoning(shouldDisableReasoning(ThinkingLevel.High));
+				// sami 7aa98165 re-applies the session's effort at the run boundary. Mutate the agent after that
+				// boundary, before this call, as a collab update arriving while the run is active does.
+				session.agent.addBeforeModelCallHook(() => {
+					session.agent.setThinkingLevel(toReasoningEffort(ThinkingLevel.High));
+					session.agent.setDisableReasoning(shouldDisableReasoning(ThinkingLevel.High));
+				});
 				await session.prompt("task");
 				await session.compact(undefined, { suppressContinuation: true });
 			},
@@ -5595,8 +5769,10 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 			undefined,
 			async session => {
 				session.setThinkingLevel(ThinkingLevel.Low);
-				session.agent.setThinkingLevel(toReasoningEffort(ThinkingLevel.Off));
-				session.agent.setDisableReasoning(shouldDisableReasoning(ThinkingLevel.Off));
+				session.agent.addBeforeModelCallHook(() => {
+					session.agent.setThinkingLevel(toReasoningEffort(ThinkingLevel.Off));
+					session.agent.setDisableReasoning(shouldDisableReasoning(ThinkingLevel.Off));
+				});
 				await session.prompt("task");
 				// As the composer prediction does: the cap only where it leaves the request unchanged.
 				capPreservesRequest = session.ephemeralMaxTokensPreservesRequest();
@@ -9873,10 +10049,10 @@ function gatewayModelsWithOpus48Yml(): string {
 	return `${gatewayModelsYml()}      - {id: ${MODEL_WITHOUT_PER_MESSAGE_EFFORT}, name: Claude Opus 4.8, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25}}\n`;
 }
 
-// An extension's `context` handler switches model and thinking level once, as a fallback restore does. The request
-// the handler ran for is already bound to the previous model: it must keep the previous request's model and thinking
-// fields (reading its cache), and the next request must carry the new model and the new thinking level together.
-it("N3: a model and thinking change made in a context handler applies to the next request", async () => {
+// A context handler's requested-model write cannot move sami's serving route within a run (7aa98165/ff99dfd9).
+// The call already being built keeps its model and settings together; a later call of the run keeps its route,
+// and the next run adopts the requested model and effort together.
+it("N3: a model and thinking change made in a context handler keeps the run's route and applies to the next run", async () => {
 	using dir = TempDir.createSync("@pi-prefix-causes-context-switch-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsWithOpus48Yml());
 	const { requests, restore } = mockGatewayFetch(turn =>
@@ -9928,6 +10104,7 @@ it("N3: a model and thinking change made in a context handler applies to the nex
 			});
 			await session.prompt("first task");
 			await session.prompt("second task");
+			await session.prompt("third task");
 		} finally {
 			await session.dispose();
 		}
@@ -9937,16 +10114,18 @@ it("N3: a model and thinking change made in a context handler applies to the nex
 		authStorage.close();
 	}
 
-	expect(requests).toHaveLength(3);
-	const [first, second, third] = requests;
+	expect(requests).toHaveLength(4);
+	const [first, second, third, fourth] = requests;
 	expect(first?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
 	expect(first).toHaveProperty("output_config.effort", "high");
 	// The request the handler ran for stays on the initial model with the initial thinking settings.
 	expect(second?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
 	expectEachContinuesWithSettings([first!, second!]);
-	// The next request takes the model and thinking level the handler set, together.
-	expect(third?.model).toBe("claude-opus-5-5");
-	expect(third).toHaveProperty("output_config.effort", "low");
+	// The continuation stays on the run's route; only the following run installs the new model.
+	expect(third?.model).toBe(MODEL_WITHOUT_PER_MESSAGE_EFFORT);
+	expect(third).toHaveProperty("output_config.effort", "high");
+	expect(fourth?.model).toBe("claude-opus-5-5");
+	expect(fourth).toHaveProperty("output_config.effort", "low");
 }, 60_000);
 
 /**

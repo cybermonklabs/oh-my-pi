@@ -118,6 +118,8 @@ export interface AgentSessionHandle {
 	readonly sessionFile: string | undefined;
 	/** Current model, when selected. */
 	readonly model: Model | undefined;
+	/** The model the session asked for; `model` is the route serving its runs. */
+	readonly requestedModel: Model | undefined;
 	/** Effective thinking level applied to the agent. */
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	/** Model actually serving requests when a fallback is active. */

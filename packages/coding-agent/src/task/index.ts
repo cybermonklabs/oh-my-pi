@@ -27,7 +27,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, hasFsCode, isRecord, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { ToolSession } from "..";
+import type { AcceptedModelAlias, ToolSession } from "../tools";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
@@ -730,6 +730,7 @@ interface SyncSpawnRef {
 	item: ResolvedTaskItem;
 	index: number;
 	run?: SpawnRun;
+	acceptedModelAlias?: AcceptedModelAlias;
 	preAllocatedId?: string;
 }
 
@@ -1258,6 +1259,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		index: number;
 		agentId?: string;
 		detached: boolean;
+		acceptedModelAlias?: AcceptedModelAlias;
 	}): SpawnRun {
 		return new SpawnRun(
 			this.#permit,
@@ -1274,6 +1276,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawn.detached ? run.onArtifactsRetained : undefined,
 					run.tools,
 					spawn.spawnCallId,
+					spawn.acceptedModelAlias,
 				),
 			{ agentId: spawn.agentId, detached: spawn.detached },
 		);
@@ -1294,8 +1297,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (spawn.taskFile !== undefined) return undefined;
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
 		let blocking: boolean;
+		let acceptedModelAlias: AcceptedModelAlias | undefined;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			const policy = await this.#resolveSpawnPreflight(spawn);
+			blocking = policy.effectiveAgent.blocking === true;
+			acceptedModelAlias = policy.acceptedModelAlias;
 		} catch {
 			return undefined;
 		}
@@ -1304,7 +1310,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
 		// A streamed launch belongs to the call that streams it, also before its `tool_execution_start`.
-		return this.#launch({ toolCallId, spawnCallId: toolCallId, params: spawn, index, agentId, detached });
+		return this.#launch({
+			toolCallId,
+			spawnCallId: toolCallId,
+			params: spawn,
+			index,
+			agentId,
+			detached,
+			acceptedModelAlias,
+		});
 	}
 
 	/**
@@ -1506,7 +1520,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			const result = await this.#executeSyncFanout(
 				toolCallId,
 				params,
-				spawnItems.map((item, index) => ({ item, index, run: adopted.get(index) })),
+				spawnItems.map((item, index) => ({
+					item,
+					index,
+					run: adopted.get(index),
+					acceptedModelAlias: policies[index]?.acceptedModelAlias,
+				})),
 				defaultAgent,
 				signal,
 				onUpdate,
@@ -1565,6 +1584,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			index: number;
 			blocking: boolean;
 			run: SpawnRun | undefined;
+			acceptedModelAlias?: AcceptedModelAlias;
 			progress: AgentProgress;
 		}> = [];
 		for (const [index, item] of spawnItems.entries()) {
@@ -1581,6 +1601,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				index,
 				blocking: itemBlocking[index],
 				run,
+				acceptedModelAlias: policy.acceptedModelAlias,
 				progress: {
 					index,
 					id: agentId,
@@ -1644,6 +1665,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
 					agentId: spawn.agentId,
 					run: spawn.run,
+					acceptedModelAlias: spawn.acceptedModelAlias,
 					progress: spawn.progress,
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
@@ -1754,6 +1776,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				index: spawn.index,
 				preAllocatedId: spawn.agentId,
 				run: spawn.run,
+				acceptedModelAlias: spawn.acceptedModelAlias,
 			})),
 			onItemProgress: onUpdate
 				? (index, progress) => {
@@ -1816,6 +1839,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		agentId: string;
 		/** Run already started while the call streamed; the job adopts it instead of launching. */
 		run?: SpawnRun;
+		acceptedModelAlias?: AcceptedModelAlias;
 		progress: AgentProgress;
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
@@ -1829,6 +1853,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			spawnParams,
 			agentId,
 			run,
+			acceptedModelAlias,
 			progress,
 			ircEnabled,
 			buildDetails,
@@ -1883,9 +1908,6 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						progress.resolvedModelIsFallback = nextProgress.resolvedModel
 							? nextProgress.resolvedModelIsFallback
 							: undefined;
-						progress.resolvedModelFallbackReason = nextProgress.resolvedModel
-							? nextProgress.resolvedModelFallbackReason
-							: undefined;
 						progress.advisor = nextProgress.advisor ?? progress.advisor;
 						progress.completionPercent = nextProgress.completionPercent ?? progress.completionPercent;
 						progress.stage = nextProgress.stage ?? progress.stage;
@@ -1919,6 +1941,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: progress.index,
 					agentId,
 					detached: true,
+					acceptedModelAlias,
 				}));
 				activeRun.attach({
 					signal: runSignal,
@@ -1990,13 +2013,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						progress.resolvedModelIdentity = singleResult.resolvedModelIdentity;
 						progress.resolvedThinkingLevel = singleResult.resolvedThinkingLevel;
 						progress.resolvedModelIsFallback = singleResult.resolvedModelIsFallback;
-						progress.resolvedModelFallbackReason = singleResult.resolvedModelFallbackReason;
 					} else {
 						delete progress.resolvedModel;
 						delete progress.resolvedModelIdentity;
 						delete progress.resolvedThinkingLevel;
 						delete progress.resolvedModelIsFallback;
-						delete progress.resolvedModelFallbackReason;
 					}
 					onSettled?.(resultFailed);
 					const statusText = resultFailed
@@ -2075,6 +2096,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					index: spawn.index,
 					agentId: spawn.preAllocatedId,
 					detached: false,
+					acceptedModelAlias: spawn.acceptedModelAlias,
 				});
 			run.attach({ signal, onUpdate });
 			return await run.result;
@@ -2156,6 +2178,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						index: spawn.index,
 						agentId: spawn.preAllocatedId,
 						detached: false,
+						acceptedModelAlias: spawn.acceptedModelAlias,
 					});
 				run.attach({
 					signal: workerSignal,
@@ -2211,6 +2234,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		onArtifactsRetained?: (cleanup: () => Promise<void>) => void,
 		tools?: TextTap,
 		spawnCallId: string = toolCallId,
+		acceptedModelAlias?: AcceptedModelAlias,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		const startTime = Date.now();
 		const assignment = (params.task ?? "").trim();
@@ -2233,6 +2257,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				assignment,
 				context,
 				agent: params.agent,
+				acceptedModelAlias,
 				sourceSession: params.sourceSession,
 				...spawnModelFields(params),
 				...this.#resultParams(params),
