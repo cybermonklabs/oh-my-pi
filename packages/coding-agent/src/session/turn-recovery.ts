@@ -2806,20 +2806,15 @@ export class TurnRecovery {
 		const heldEntries: RetryFallbackEntry[] = [];
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
+				if (this.#host.modelRegistry.isSelectorSuppressed(selector.raw)) continue;
+				// A refusal walk visits any one model at most once per turn. Without this a
+				// pair of chains naming each other alternates: each hop is a model the walk
+				// has already been refused on, and the budget no longer stops it.
+				if (options?.refusalWalk && this.#refusalWalkTried.has(formatRetryFallbackBaseSelector(selector))) continue;
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
-				// No walk sends a request to a model that refused in the turn, under
-				// any name: the walk passes over an entry whose resolved model refused
-				// (`#refusedInTurn`), whether the entry names it by an alias, another
-				// spelling, another route, or as the same model on another provider, and
-				// whether this walk follows the refusal or a later failure of another
-				// kind. Without this a pair of chains naming each other alternates in a
-				// refusal walk: each hop is a model the walk has already been refused
-				// on, and the budget no longer stops it.
-				if (this.#refusedInTurn(candidate)) continue;
-				if (this.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
 				// must never be applied as one: `findRetryFallbackCandidates` excludes
