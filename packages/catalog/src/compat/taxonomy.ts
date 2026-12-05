@@ -520,18 +520,6 @@ export function routingVariantPlain(provider: string, wireModel: string): string
 	return undefined;
 }
 
-/** The standard-lane id when `model` ends in a declared effort lane for `provider`. */
-export function stripEffortLane(provider: string, model: string): string {
-	const lowerProvider = provider.toLowerCase();
-	for (const lane of rules.taxonomy.collapse.lanes) {
-		if (!lane.providers.includes(lowerProvider)) continue;
-		const split = model.length - lane.suffix.length;
-		if (split < 0) continue;
-		if (model.slice(split).toLowerCase() === lane.suffix) return model.slice(0, split);
-	}
-	return model;
-}
-
 /** The declared collapse suffix vocabulary (read-only view for collapse logic). */
 export function collapseVocabulary() {
 	return rules.taxonomy.collapse;
