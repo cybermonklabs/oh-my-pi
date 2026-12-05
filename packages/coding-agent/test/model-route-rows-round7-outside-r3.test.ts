@@ -122,36 +122,39 @@ describe("c-member-tests rows outside R3: review round 7 of the member (e23d9142
 	}
 
 	// Round 7, finding 3, outside R3: an OpenRouter `only` upstream allowlist, which LINUX's files never name.
-	it.failing("round 7, finding 3 (preserve upstream restrictions during metadata refresh): a session that requests GLM restricted to two upstreams while Opus serves for it keeps the restriction through discovery's window refresh, and its next request on GLM after the cooldown carries the allowlist", async () => {
-		const glm = rows.model("openrouter", "z-ai/glm-4.7");
-		const restricted = restrictedTo(glm, UPSTREAMS);
-		const glmRoute = routeOf(restricted);
-		// Discovery reports another context window for GLM's catalog row.
-		const land = holdDiscovery({ ...glm, contextWindow: Math.floor((glm.contextWindow ?? 200_000) / 2) });
-		const startedAt = Date.now();
-		const { live, requests } = rows.session({
-			model: restricted,
-			chains: { [glmRoute]: [OPUS_ROUTE] },
-			maxRetries: 0,
-			extra: { rebindModelAfterDiscovery: true },
-			answer: (model, attempt) => (routeOf(model) === glmRoute && attempt === 1 ? OVERLOADED : OK),
-		});
-		const sent = sentModels(live);
+	it.failing(
+		"round 7, finding 3 (preserve upstream restrictions during metadata refresh): a session that requests GLM restricted to two upstreams while Opus serves for it keeps the restriction through discovery's window refresh, and its next request on GLM after the cooldown carries the allowlist",
+		async () => {
+			const glm = rows.model("openrouter", "z-ai/glm-4.7");
+			const restricted = restrictedTo(glm, UPSTREAMS);
+			const glmRoute = routeOf(restricted);
+			// Discovery reports another context window for GLM's catalog row.
+			const land = holdDiscovery({ ...glm, contextWindow: Math.floor((glm.contextWindow ?? 200_000) / 2) });
+			const startedAt = Date.now();
+			const { live, requests } = rows.session({
+				model: restricted,
+				chains: { [glmRoute]: [OPUS_ROUTE] },
+				maxRetries: 0,
+				extra: { rebindModelAfterDiscovery: true },
+				answer: (model, attempt) => (routeOf(model) === glmRoute && attempt === 1 ? OVERLOADED : OK),
+			});
+			const sent = sentModels(live);
 
-		await turn(live, "GLM fails over: Opus serves");
-		const cooldownEnd = rows.coolingUntil(glmRoute) ?? startedAt + 5 * 60_000;
-		await land();
-		clockAt(cooldownEnd + 1_000);
-		await turn(live, "After GLM's cooldown");
+			await turn(live, "GLM fails over: Opus serves");
+			const cooldownEnd = rows.coolingUntil(glmRoute) ?? startedAt + 5 * 60_000;
+			await land();
+			clockAt(cooldownEnd + 1_000);
+			await turn(live, "After GLM's cooldown");
 
-		expect({
-			routes: routesOf(requests),
-			sentToGlm: sent.filter(model => model.provider === "openrouter").map(allowlistOf),
-		}).toEqual({
-			routes: [glmRoute, OPUS_ROUTE, glmRoute],
-			sentToGlm: [UPSTREAMS, UPSTREAMS],
-		});
-	});
+			expect({
+				routes: routesOf(requests),
+				sentToGlm: sent.filter(model => model.provider === "openrouter").map(allowlistOf),
+			}).toEqual({
+				routes: [glmRoute, OPUS_ROUTE, glmRoute],
+				sentToGlm: [UPSTREAMS, UPSTREAMS],
+			});
+		},
+	);
 });
 
 describe("c-member-tests rows outside R3: review round 7 triage (e23d9142), side requests", () => {
@@ -197,14 +200,10 @@ describe("c-member-tests rows outside R3: review round 7 triage (e23d9142), side
 	it("round 7, finding 12 (exclude over-cap summary routes before comparing deadlines): with a low effort cap, manual compaction ignores a cooling over-cap role model and reports the eligible summary model's deadline", async () => {
 		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
 		expect(modelSupportsEffortCeiling(rows.model("openai", "gpt-4o-mini"), Effort.Low)).toBe(true);
-		const { live, calls } = summarySession(
-			{},
-			() => OK,
-			{
-				roles: { slow: DEEPSEEK_ROUTE },
-				extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
-			},
-		);
+		const { live, calls } = summarySession({}, () => OK, {
+			roles: { slow: DEEPSEEK_ROUTE },
+			extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
+		});
 
 		const now = Date.now();
 		const deepseekEnds = now + HOUR_MS; // T1 < T2, over the low effort cap
@@ -228,14 +227,10 @@ describe("c-member-tests rows outside R3: review round 7 triage (e23d9142), side
 	// Round 7, finding 12, outside R3; fixed with verdict finding S5, as the row above.
 	it("round 7, finding 12 (exclude over-cap summary routes before comparing deadlines): without cooldowns, a low-capped manual compaction does not send a summary request to an over-cap role model", async () => {
 		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
-		const { live, requests } = summarySession(
-			{},
-			() => OK,
-			{
-				roles: { smol: DEEPSEEK_ROUTE },
-				extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
-			},
-		);
+		const { live, requests } = summarySession({}, () => OK, {
+			roles: { smol: DEEPSEEK_ROUTE },
+			extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
+		});
 		const deepseek = rows.model("openrouter", "deepseek/deepseek-v4-pro");
 		const mini = rows.model("openai", "gpt-4o-mini");
 		const sonnet = rows.model("anthropic", "claude-sonnet-4-5");
@@ -270,60 +265,67 @@ describe("c-member-tests rows outside R3: review round 7 of the member (e23d9142
 
 	describe("round 7, finding 14 (bind the fallback receipt to the run that produced the answer)", () => {
 		// Round 7, finding 14, outside R3: the fallback receipt of a run during which another model was chosen, which only a person picking a model mid-run in a LINUX pane reaches.
-		it.failing("a model a person selects while fallback Opus answers for overloaded Sol leaves that answer attributed to Opus as a fallback, and Opus's success is announced", async () => {
-			let live: AgentSession | undefined;
-			let selected = false;
-			const answer = (async (model: Model) => {
-				if (routeOf(model) === SOL_ROUTE) return OVERLOADED;
-				if (routeOf(model) === OPUS_ROUTE && live && !selected) {
-					// The person's choice (RPC `set_model`) lands while Opus's answer is in flight.
-					selected = true;
-					await withTimeout(live.setModel(rows.model("openai", "gpt-4o-mini")), 5_000, "The selection hung");
-				}
-				return OK;
-			}) as RowSessionOptions["answer"];
-			const session = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer });
-			live = session.live;
-			const succeeded: string[] = [];
-			live.subscribe(event => {
-				if (event.type === "retry_fallback_succeeded") succeeded.push(event.model);
-			});
+		it.failing(
+			"a model a person selects while fallback Opus answers for overloaded Sol leaves that answer attributed to Opus as a fallback, and Opus's success is announced",
+			async () => {
+				let live: AgentSession | undefined;
+				let selected = false;
+				const answer = (async (model: Model) => {
+					if (routeOf(model) === SOL_ROUTE) return OVERLOADED;
+					if (routeOf(model) === OPUS_ROUTE && live && !selected) {
+						// The person's choice (RPC `set_model`) lands while Opus's answer is in flight.
+						selected = true;
+						await withTimeout(live.setModel(rows.model("openai", "gpt-4o-mini")), 5_000, "The selection hung");
+					}
+					return OK;
+				}) as RowSessionOptions["answer"];
+				const session = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, answer });
+				live = session.live;
+				const succeeded: string[] = [];
+				live.subscribe(event => {
+					if (event.type === "retry_fallback_succeeded") succeeded.push(event.model);
+				});
 
-			await turn(live, "Sol is overloaded: Opus answers");
+				await turn(live, "Sol is overloaded: Opus answers");
 
-			const reply = lastAssistant(live);
-			const serving = live.servingModel;
-			expect({
-				answeredBy: reply && `${reply.provider}/${reply.model}`,
-				selectedWhileItAnswered: selected,
-				receipt: { model: serving?.modelIdentity, isFallback: serving?.isFallback },
-				succeeded: succeeded.filter(model => model.startsWith(OPUS_ROUTE)).length,
-			}).toEqual({
-				answeredBy: OPUS_ROUTE,
-				selectedWhileItAnswered: true,
-				receipt: { model: OPUS_ROUTE, isFallback: true },
-				succeeded: 1,
-			});
-		});
+				const reply = lastAssistant(live);
+				const serving = live.servingModel;
+				expect({
+					answeredBy: reply && `${reply.provider}/${reply.model}`,
+					selectedWhileItAnswered: selected,
+					receipt: { model: serving?.modelIdentity, isFallback: serving?.isFallback },
+					succeeded: succeeded.filter(model => model.startsWith(OPUS_ROUTE)).length,
+				}).toEqual({
+					answeredBy: OPUS_ROUTE,
+					selectedWhileItAnswered: true,
+					receipt: { model: OPUS_ROUTE, isFallback: true },
+					succeeded: 1,
+				});
+			},
+		);
 
 		// Round 7, finding 14, outside R3: the fallback receipt of a run during which another model was chosen, which only a person picking a model mid-run in a LINUX pane reaches.
-		it.failing("a task whose model A is overloaded is answered by its fallback B; a model C selected for the task while B answers leaves the task's receipt and published progress naming B as a fallback", async () => {
-			const run = await runFallbackTask();
+		it.failing(
+			"a task whose model A is overloaded is answered by its fallback B; a model C selected for the task while B answers leaves the task's receipt and published progress naming B as a fallback",
+			async () => {
+				const run = await runFallbackTask();
 
-			expect({
-				exitCode: run.exitCode,
-				answeredBy: run.requests.at(-1),
-				selected: run.selected,
-				receipt: run.receipt,
-				published: run.published,
-			}).toEqual({
-				exitCode: 0,
-				answeredBy: "route-b",
-				selected: true,
-				receipt: { model: "mock/route-b", isFallback: true },
-				published: { model: "mock/route-b", isFallback: true },
-			});
-		}, 30_000);
+				expect({
+					exitCode: run.exitCode,
+					answeredBy: run.requests.at(-1),
+					selected: run.selected,
+					receipt: run.receipt,
+					published: run.published,
+				}).toEqual({
+					exitCode: 0,
+					answeredBy: "route-b",
+					selected: true,
+					receipt: { model: "mock/route-b", isFallback: true },
+					published: { model: "mock/route-b", isFallback: true },
+				});
+			},
+			30_000,
+		);
 	});
 });
 

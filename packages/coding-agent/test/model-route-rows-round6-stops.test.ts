@@ -105,7 +105,12 @@ describe("c-member-tests rows: review round 6 of the member (9aa51ddd, 95153588)
 		rows.onCleanup(() => dir.removeSync());
 		const cooldownEnd = coolEveryRoute();
 		const sessionManager = SessionManager.create(dir.path(), dir.path());
-		const { live, requests } = rows.session({ model: rows.sol, chains: SOL_TO_OPUS, sessionManager, answer: () => OK });
+		const { live, requests } = rows.session({
+			model: rows.sol,
+			chains: SOL_TO_OPUS,
+			sessionManager,
+			answer: () => OK,
+		});
 
 		await turn(live, FIRST_PROMPT);
 		expect(routesOf(requests)).toEqual([]);

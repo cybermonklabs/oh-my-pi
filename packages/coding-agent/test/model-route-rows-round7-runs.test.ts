@@ -87,7 +87,11 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice
 			},
 			answer: (model, attempt) =>
 				routeOf(model) === SOL_ROUTE && attempt === 1
-					? { content: [{ type: "toolCall", name: "write", arguments: { path: "xd://propose", content: "demo" } }] }
+					? {
+							content: [
+								{ type: "toolCall", name: "write", arguments: { path: "xd://propose", content: "demo" } },
+							],
+						}
 					: OK,
 		});
 		live = session.live;
