@@ -6327,12 +6327,18 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				authStorage,
 				modelRegistry,
 				oauthAccountPools: options.oauthAccountPools,
-				assertDispatchModel: subagentDispatchAssertion(
-					allowedProvider,
-					perCallModelGrants
-						? perCallDispatchApproval(perCallModelGrants, modelRegistry, spawnEffortCeiling)
+				assertDispatchModel:
+					perCallModelGrants || allowedProvider !== undefined
+						? (dispatchModel: Model) => {
+								if (allowedProvider !== undefined && dispatchModel.provider !== allowedProvider) {
+									throw new Error("Offline mode: subagent dispatch must use the active parent provider.");
+								}
+								if (perCallModelGrants) {
+									assertPerCallModelApproved(dispatchModel, perCallModelGrants, modelRegistry);
+									assertModelFitsTaskEffortCeiling(dispatchModel, spawnEffortCeiling);
+								}
+							}
 						: undefined,
-				),
 				subagentEventBus: options.subagentEventBus,
 				// The ceiling of this spawn: the session's, and a revive in memory keeps it.
 				thinkingLevelCeiling: spawnEffortCeiling,
