@@ -2207,17 +2207,14 @@ export class SessionAdvisors {
 	): Omit<RouteRequest<RouteCandidate>, "signal"> {
 		const candidates = this.#advisorRouteCandidates(advisor);
 		const excluded = (model: Model): boolean => this.#advisorExcludes(advisor, model);
-		const keeps = (model: Model): boolean =>
-			this.#canReplayAdvisorHistory(advisor, model) && (fits?.(model) ?? true);
+		const keeps = (model: Model): boolean => this.#canReplayAdvisorHistory(advisor, model) && (fits?.(model) ?? true);
 		const router = this.#host.modelRouter();
 		let anotherKeeps: boolean | undefined;
 		const passedOver = (model: Model): boolean => {
 			if (keeps(model)) return false;
 			anotherKeeps ??= candidates.some(
 				candidate =>
-					!excluded(candidate.model) &&
-					router.cooldownOf(candidate) === undefined &&
-					keeps(candidate.model),
+					!excluded(candidate.model) && router.cooldownOf(candidate) === undefined && keeps(candidate.model),
 			);
 			return anotherKeeps;
 		};

@@ -6317,7 +6317,11 @@ export class SessionMaintenance {
 									// Same side-stream transport as #compactWithFallbackModel: routes the summary
 									// request through the session's cooldown check, pause gate and concurrency cap.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
-										const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+										const stream = await this.#host.sideStreamFn(
+											requestModel,
+											requestContext,
+											requestOptions,
+										);
 										return stream.result();
 									},
 								},

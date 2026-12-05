@@ -170,7 +170,7 @@ export function describeCooldown(cooling: CoolingRoute, boundMs: number): string
 /**
  * The stop of a turn no route may serve and none cooling ({@link AgentRouteStop} `no_route`): not retryable, naming
  * `requested`, the model the turn asked for. The run's route hook ends a run with it when every candidate is above
- * the effort cap or held back by the turn's own tests, and the usage check before a turn refuses with it under the
+ * the effort cap or held back by the turn's own tests, and when the usage check before the run refused it under the
  * `fail-closed` reserve policy; `reason` says which.
  */
 export function noRouteStop(requested: Model, reason: string): AgentRouteStop {

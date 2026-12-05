@@ -194,22 +194,31 @@ function getSingleRoutingOnly(routing: unknown): string | undefined {
 	return typeof upstream === "string" && upstream ? upstream : undefined;
 }
 
-function getSingleUpstreamRoute(model: Model<Api>): string | undefined {
+/** The upstream routing block an aggregator request of `model` carries (OpenRouter's, Vercel AI Gateway's), if any. */
+function getUpstreamRouting(model: Model<Api>): unknown {
 	const compat = model.compat;
 	if (!compat || typeof compat !== "object") return undefined;
 	if (modelMatchesHost(model, "vercelAIGateway") && "vercelGatewayRouting" in compat) {
-		return getSingleRoutingOnly(compat.vercelGatewayRouting);
+		return compat.vercelGatewayRouting;
 	}
 	if (modelMatchesHost(model, "openrouter") && "openRouterRouting" in compat) {
-		return getSingleRoutingOnly(compat.openRouterRouting);
+		return compat.openRouterRouting;
 	}
 	return undefined;
 }
 
 export function formatModelStringWithRouting(model: Model<Api>): string {
 	const selector = formatModelString(model);
-	const upstream = getSingleUpstreamRoute(model);
+	const upstream = getSingleRoutingOnly(getUpstreamRouting(model));
 	return upstream ? `${selector}@${upstream}` : selector;
+}
+
+/**
+ * Whether `a` and `b` carry the same upstream routing. A route ({@link formatModelStringWithRouting}) names only a
+ * single-upstream `only`, so two models of one route may still restrict their requests to different upstreams.
+ */
+export function hasSameUpstreamRouting(a: Model<Api>, b: Model<Api>): boolean {
+	return Bun.deepEquals(getUpstreamRouting(a), getUpstreamRouting(b));
 }
 
 /** Registry surface {@link resolveSpawnModelIdentity} reads: every model, with credentials or without. */

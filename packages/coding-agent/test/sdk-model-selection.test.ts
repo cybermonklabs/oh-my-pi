@@ -2111,7 +2111,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			const { requests, failure } = await promptOutcome(session);
 			expect(requests).toEqual([]);
-			expect(failure).toContain("reserve policy is fail-closed");
+			// The run's route hook ends the run with the usage check's refusal: the prompt resolves, the stop says why.
+			expect(failure).toBeUndefined();
+			expect(session.lastRouteStop).toMatchObject({ code: "no_route", retryable: false });
+			expect(session.lastRouteStop?.reason).toContain("reserve policy is fail-closed");
 		} finally {
 			await session.dispose();
 		}

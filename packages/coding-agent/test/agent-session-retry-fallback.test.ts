@@ -1904,9 +1904,17 @@ describe("AgentSession retry fallback", () => {
 		cfgRetryUsageReservePolicy.override(settings, "fail-closed");
 		expect(cfgRetryUsageReservePolicy.get(settings)).toBe("fail-closed");
 
-		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
+		// The run's route hook ends the run with the usage check's refusal, before it reads the usage again.
+		await session.prompt("Do not spend reserve");
+		await session.waitForIdle();
+		expect(session.lastRouteStop).toMatchObject({
+			code: "no_route",
+			retryable: false,
+			route: `${primaryModel.provider}/${primaryModel.id}`,
+		});
+		expect(session.lastRouteStop?.reason).toContain("reserve policy is fail-closed");
 		expect(confirmFallback).toHaveBeenCalledTimes(1);
-		// The run's route hook reads the usage once more before the pre-call checks.
+		// The first prompt's run's route hook reads the usage once more before the pre-call checks.
 		expect(usageHealth).toHaveBeenCalledTimes(4);
 	});
 	it("reselects a healthy same-provider account before considering a model fallback", async () => {
@@ -2521,300 +2529,307 @@ describe("AgentSession retry fallback", () => {
 		"claimed preparation",
 		"held settings",
 		"accepted held settings",
-	] as const)("withdraws a queued input whose usage preflight found the primary spent, with no switch to roll back (%s)", async scenario => {
-		const heldSettings = scenario === "held settings" || scenario === "accepted held settings";
-		const primary = getBundledModel("anthropic", heldSettings ? "claude-opus-5-5" : "claude-sonnet-4-5");
-		const fallback = getBundledModel("anthropic", "claude-sonnet-4-6");
-		if (!primary || !fallback) throw new Error("Expected bundled test models");
-		const fallbackSelector = formatModelString(fallback);
-		const primarySelector = formatModelString(primary);
-		const independent = scenario === "coalesced independent continuation";
-		const independentText = "Answer the independent request";
-		const tag = "bridge-msg-withdrawn";
-		const text = "Withdraw me before the queue claim";
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			includeModelInPrompt: false,
-			inlineToolDescriptors: "off",
-			"providers.cacheRetention": "long",
-			"retry.usageAwareFallback": true,
-			"retry.usageReservePolicy": "auto",
-			"retry.fallbackChains": { default: [`${fallbackSelector}:low`] },
-			"edit.modelVariants": { [fallback.id]: "replace" },
-		});
-		settings.setModelRole("default", primarySelector);
-		let depleted = false;
-		// The queued input's usage preflight reads the spent primary first; that read waits until released.
-		const spentRead = Promise.withResolvers<void>();
-		const releaseSpentRead = Promise.withResolvers<void>();
-		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
-			if (!depleted || options.modelId !== primary.id) return { state: "healthy", accounts: [] };
-			if (agent.hasQueuedMessages()) {
-				spentRead.resolve();
-				await releaseSpentRead.promise;
-			}
-			return { state: "depleted", accounts: [] };
-		});
-		const streamStarted = Promise.withResolvers<void>();
-		const firstResponse = Promise.withResolvers<MockResponse>();
-		const requestedModels: string[] = [];
-		const mock = createMockModel({
-			responses: [
-				() => {
-					streamStarted.resolve();
-					return firstResponse.promise;
-				},
-				{ content: ["surviving input answered"] },
-			],
-		});
-		const edit: AgentTool = {
-			name: "edit",
-			label: "Edit",
-			description: "Edit a file",
-			parameters: type({}),
-			execute: async () => {
-				throw new Error("Unexpected tool call");
-			},
-		};
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model: primary, systemPrompt: ["Test"], tools: [edit], messages: [] },
-			streamFn: (model, context, options) => {
-				// As in `streamSimple`, the process's model-call guards hold a request to a cooling route.
-				const held = heldModelCall(model);
-				if (held) return held;
-				requestedModels.push(formatModelString(model));
-				return mock.stream(model, context, options);
-			},
-		});
-		const rebuilding = Promise.withResolvers<void>();
-		const releaseRebuild = Promise.withResolvers<void>();
-		const laterHookStarted = Promise.withResolvers<void>();
-		const releaseLaterHook = Promise.withResolvers<void>();
-		const fallbackEvents: AgentSessionEvent[] = [];
-		let fallbackRenders = 0;
-		const current: AgentSession = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			operatorPromptDigest: heldSettings ? "test-operator" : undefined,
-			toolRegistry: new Map([[edit.name, edit]]),
-			thinkingLevel: Effort.High,
-			rebuildSystemPrompt: async () => {
-				const active = current.model;
-				const variant = active && editVariantForModel(settings, formatModelString(active));
-				const personality = cfgPersonality.get(current.toolCallSettings ?? settings);
-				const extra = heldSettings ? [`personality:${personality}`] : [];
-				const settingsRead = new Map([[cfgPersonality, personality]]);
-				if (variant === "replace") {
-					const render = ++fallbackRenders;
-					rebuilding.resolve();
-					await releaseRebuild.promise;
-					return { systemPrompt: [`edit:replace:${render}`, ...extra], settingsRead };
-				}
-				return { systemPrompt: [`edit:${variant ?? "hashline"}`, ...extra], settingsRead };
-			},
-		});
-		session = current;
-		current.subscribe(event => {
-			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
-		});
-		await current.refreshBaseSystemPrompt();
-		if (scenario === "later dequeue hook" || heldSettings) {
-			agent.addBeforeQueuedMessageDequeueHook(async () => {
-				laterHookStarted.resolve();
-				await releaseLaterHook.promise;
+	] as const)(
+		"withdraws a queued input whose usage preflight found the primary spent, with no switch to roll back (%s)",
+		async scenario => {
+			const heldSettings = scenario === "held settings" || scenario === "accepted held settings";
+			const primary = getBundledModel("anthropic", heldSettings ? "claude-opus-5-5" : "claude-sonnet-4-5");
+			const fallback = getBundledModel("anthropic", "claude-sonnet-4-6");
+			if (!primary || !fallback) throw new Error("Expected bundled test models");
+			const fallbackSelector = formatModelString(fallback);
+			const primarySelector = formatModelString(primary);
+			const independent = scenario === "coalesced independent continuation";
+			const independentText = "Answer the independent request";
+			const tag = "bridge-msg-withdrawn";
+			const text = "Withdraw me before the queue claim";
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				includeModelInPrompt: false,
+				inlineToolDescriptors: "off",
+				"providers.cacheRetention": "long",
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "auto",
+				"retry.fallbackChains": { default: [`${fallbackSelector}:low`] },
+				"edit.modelVariants": { [fallback.id]: "replace" },
 			});
-		} else if (scenario === "claimed preparation") {
-			const prepare = agent.prepareQueuedMessages!;
-			agent.prepareQueuedMessages = async (messages, signal, queue) => {
-				const preparation = await prepare(messages, signal, queue);
-				laterHookStarted.resolve();
-				await releaseLaterHook.promise;
-				return preparation;
+			settings.setModelRole("default", primarySelector);
+			let depleted = false;
+			// The queued input's usage preflight reads the spent primary first; that read waits until released.
+			const spentRead = Promise.withResolvers<void>();
+			const releaseSpentRead = Promise.withResolvers<void>();
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+				if (!depleted || options.modelId !== primary.id) return { state: "healthy", accounts: [] };
+				if (agent.hasQueuedMessages()) {
+					spentRead.resolve();
+					await releaseSpentRead.promise;
+				}
+				return { state: "depleted", accounts: [] };
+			});
+			const streamStarted = Promise.withResolvers<void>();
+			const firstResponse = Promise.withResolvers<MockResponse>();
+			const requestedModels: string[] = [];
+			const mock = createMockModel({
+				responses: [
+					() => {
+						streamStarted.resolve();
+						return firstResponse.promise;
+					},
+					{ content: ["surviving input answered"] },
+				],
+			});
+			const edit: AgentTool = {
+				name: "edit",
+				label: "Edit",
+				description: "Edit a file",
+				parameters: type({}),
+				execute: async () => {
+					throw new Error("Unexpected tool call");
+				},
 			};
-		}
-		const setSystemPrompt = vi.spyOn(agent, "setSystemPrompt");
-		const selectionEntries = () =>
-			current.sessionManager
-				.getEntries()
-				.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
-		const before = selectionEntries();
-		const running = current.prompt("Start on the primary");
-		let selecting: Promise<{ switched: boolean }> | undefined;
-		try {
-			await withTimeout(streamStarted.promise, 2_000, "primary stream did not start");
-			if (heldSettings) {
-				const previous = cfgPersonality.get(settings);
-				cfgPersonality.set(settings, "friendly");
-				await current.holdToolDeclarationChange([{ setting: cfgPersonality, previous }]);
-				expect(current.sessionManager.getEntries()).toContainEqual(
-					expect.objectContaining({ type: "custom", customType: "system-prompt-hold" }),
-				);
-				expect(current.withheldPromptBuild).toContain("personality:friendly");
-				// The original model's cache remains warm. An accepted switch to a
-				// different model still makes its held settings due.
-				const touchedAt = Date.now();
-				vi.spyOn(current, "observedPromptCacheEntry").mockImplementation(() =>
-					current.model?.id === primary.id
-						? {
-								model: primary,
-								tier: "long",
-								touchedAt,
-								promptTokens: 1_000,
-								refreshMissed: false,
-								inferred: true,
-							}
-						: undefined,
-				);
-				expect(agent.state.systemPrompt).toEqual(["edit:hashline", `personality:${previous}`]);
-			}
-			depleted = true;
-			if (scenario === "idle drain" || independent) {
-				firstResponse.resolve({ content: ["primary done"] });
-				await running;
-				await current.waitForIdle();
-				await current.runModeExitTeardown(async () => {
-					agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now(), tag });
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [edit], messages: [] },
+				streamFn: (model, context, options) => {
+					// As in `streamSimple`, the process's model-call guards hold a request to a cooling route.
+					const held = heldModelCall(model);
+					if (held) return held;
+					requestedModels.push(formatModelString(model));
+					return mock.stream(model, context, options);
+				},
+			});
+			const rebuilding = Promise.withResolvers<void>();
+			const releaseRebuild = Promise.withResolvers<void>();
+			const laterHookStarted = Promise.withResolvers<void>();
+			const releaseLaterHook = Promise.withResolvers<void>();
+			const fallbackEvents: AgentSessionEvent[] = [];
+			let fallbackRenders = 0;
+			const current: AgentSession = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+				operatorPromptDigest: heldSettings ? "test-operator" : undefined,
+				toolRegistry: new Map([[edit.name, edit]]),
+				thinkingLevel: Effort.High,
+				rebuildSystemPrompt: async () => {
+					const active = current.model;
+					const variant = active && editVariantForModel(settings, formatModelString(active));
+					const personality = cfgPersonality.get(current.toolCallSettings ?? settings);
+					const extra = heldSettings ? [`personality:${personality}`] : [];
+					const settingsRead = new Map([[cfgPersonality, personality]]);
+					if (variant === "replace") {
+						const render = ++fallbackRenders;
+						rebuilding.resolve();
+						await releaseRebuild.promise;
+						return { systemPrompt: [`edit:replace:${render}`, ...extra], settingsRead };
+					}
+					return { systemPrompt: [`edit:${variant ?? "hashline"}`, ...extra], settingsRead };
+				},
+			});
+			session = current;
+			current.subscribe(event => {
+				if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+			});
+			await current.refreshBaseSystemPrompt();
+			if (scenario === "later dequeue hook" || heldSettings) {
+				agent.addBeforeQueuedMessageDequeueHook(async () => {
+					laterHookStarted.resolve();
+					await releaseLaterHook.promise;
 				});
-			} else {
-				expect(
-					await sendSessionUserInput(current, text, {
-						deliverAs: scenario === "followUp" ? "followUp" : "steer",
-						tag,
-					}),
-				).toEqual({ handled: "prompt" });
-				if (scenario === "surviving steer") await current.steer("Keep this queued input");
-				firstResponse.resolve({ content: ["primary done"], usage: { input: 1_000, cacheWrite: 1_000 } });
+			} else if (scenario === "claimed preparation") {
+				const prepare = agent.prepareQueuedMessages!;
+				agent.prepareQueuedMessages = async (messages, signal, queue) => {
+					const preparation = await prepare(messages, signal, queue);
+					laterHookStarted.resolve();
+					await releaseLaterHook.promise;
+					return preparation;
+				};
 			}
-			await withTimeout(spentRead.promise, 2_000, "the queued input's usage preflight did not read the spent primary");
-			// R3: the preflight switches nothing. The session requests and serves the primary, on the primary's prompt.
-			expect(current.model?.id).toBe(primary.id);
-			expect(current.requestedModel?.id).toBe(primary.id);
-			expect(agent.state.systemPrompt).toEqual(
-				heldSettings ? ["edit:hashline", "personality:default"] : ["edit:hashline"],
-			);
-			if (scenario === "newer selection") {
-				// Deliberately choose the same candidate. A selection during a run writes the requested model; the run
-				// keeps its route, and the withdrawn input owns nothing of the selection.
-				selecting = current.setModel(fallback);
-				await withTimeout(selecting, 2_000, "the newer selection did not settle");
-				expect(current.requestedModel?.id).toBe(fallback.id);
+			const setSystemPrompt = vi.spyOn(agent, "setSystemPrompt");
+			const selectionEntries = () =>
+				current.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+			const before = selectionEntries();
+			const running = current.prompt("Start on the primary");
+			let selecting: Promise<{ switched: boolean }> | undefined;
+			try {
+				await withTimeout(streamStarted.promise, 2_000, "primary stream did not start");
+				if (heldSettings) {
+					const previous = cfgPersonality.get(settings);
+					cfgPersonality.set(settings, "friendly");
+					await current.holdToolDeclarationChange([{ setting: cfgPersonality, previous }]);
+					expect(current.sessionManager.getEntries()).toContainEqual(
+						expect.objectContaining({ type: "custom", customType: "system-prompt-hold" }),
+					);
+					expect(current.withheldPromptBuild).toContain("personality:friendly");
+					// The original model's cache remains warm. An accepted switch to a
+					// different model still makes its held settings due.
+					const touchedAt = Date.now();
+					vi.spyOn(current, "observedPromptCacheEntry").mockImplementation(() =>
+						current.model?.id === primary.id
+							? {
+									model: primary,
+									tier: "long",
+									touchedAt,
+									promptTokens: 1_000,
+									refreshMissed: false,
+									inferred: true,
+								}
+							: undefined,
+					);
+					expect(agent.state.systemPrompt).toEqual(["edit:hashline", `personality:${previous}`]);
+				}
+				depleted = true;
+				if (scenario === "idle drain" || independent) {
+					firstResponse.resolve({ content: ["primary done"] });
+					await running;
+					await current.waitForIdle();
+					await current.runModeExitTeardown(async () => {
+						agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now(), tag });
+					});
+				} else {
+					expect(
+						await sendSessionUserInput(current, text, {
+							deliverAs: scenario === "followUp" ? "followUp" : "steer",
+							tag,
+						}),
+					).toEqual({ handled: "prompt" });
+					if (scenario === "surviving steer") await current.steer("Keep this queued input");
+					firstResponse.resolve({ content: ["primary done"], usage: { input: 1_000, cacheWrite: 1_000 } });
+				}
+				await withTimeout(
+					spentRead.promise,
+					2_000,
+					"the queued input's usage preflight did not read the spent primary",
+				);
+				// R3: the preflight switches nothing. The session requests and serves the primary, on the primary's prompt.
 				expect(current.model?.id).toBe(primary.id);
-			}
-			if (scenario === "surviving steer") current.setThinkingLevel(Effort.Medium);
-			const laterGate = scenario === "later dequeue hook" || scenario === "claimed preparation" || heldSettings;
-			if (laterGate) {
-				// The usage preflight ends before the later gate: it cooled the spent primary and switched nothing.
-				releaseSpentRead.resolve();
-				await withTimeout(laterHookStarted.promise, 2_000, "the queue preparation gate did not start");
+				expect(current.requestedModel?.id).toBe(primary.id);
 				expect(agent.state.systemPrompt).toEqual(
 					heldSettings ? ["edit:hashline", "personality:default"] : ["edit:hashline"],
 				);
-				expect(modelRegistry.selectorSuppression(primarySelector)).toBeDefined();
-				if (scenario === "later dequeue hook") expect(selectionEntries()).toEqual(before);
-			}
-			if (scenario === "accepted held settings") {
-				// The input is delivered. Its request to the cooling primary is held, and the turn goes on in a new run
-				// whose route hook serves the fallback; the session still requests the primary.
+				if (scenario === "newer selection") {
+					// Deliberately choose the same candidate. A selection during a run writes the requested model; the run
+					// keeps its route, and the withdrawn input owns nothing of the selection.
+					selecting = current.setModel(fallback);
+					await withTimeout(selecting, 2_000, "the newer selection did not settle");
+					expect(current.requestedModel?.id).toBe(fallback.id);
+					expect(current.model?.id).toBe(primary.id);
+				}
+				if (scenario === "surviving steer") current.setThinkingLevel(Effort.Medium);
+				const laterGate = scenario === "later dequeue hook" || scenario === "claimed preparation" || heldSettings;
+				if (laterGate) {
+					// The usage preflight ends before the later gate: it cooled the spent primary and switched nothing.
+					releaseSpentRead.resolve();
+					await withTimeout(laterHookStarted.promise, 2_000, "the queue preparation gate did not start");
+					expect(agent.state.systemPrompt).toEqual(
+						heldSettings ? ["edit:hashline", "personality:default"] : ["edit:hashline"],
+					);
+					expect(modelRegistry.selectorSuppression(primarySelector)).toBeDefined();
+					if (scenario === "later dequeue hook") expect(selectionEntries()).toEqual(before);
+				}
+				if (scenario === "accepted held settings") {
+					// The input is delivered. Its request to the cooling primary is held, and the turn goes on in a new run
+					// whose route hook serves the fallback; the session still requests the primary.
+					releaseRebuild.resolve();
+					releaseLaterHook.resolve();
+					await running;
+					await current.waitForIdle();
+					expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
+					expect(current.requestedModel?.id).toBe(primary.id);
+					// The route's switch renders the fallback's prompt more than once (its install, then the held settings due).
+					expect(mock.calls[1]?.context.systemPrompt?.[0]).toMatch(/^edit:replace:\d+$/);
+					expect(agent.state.systemPrompt).toContain("personality:friendly");
+					expect(fallbackEvents).toHaveLength(1);
+					return;
+				}
+				if (independent) {
+					agent.replaceMessages([
+						...agent.state.messages,
+						{ role: "user", content: independentText, timestamp: Date.now() },
+					]);
+					current.resumeAfterAskReanswer();
+				}
+
+				const result = current.withdrawQueued([tag]);
+				expect(result.withdrawn).toEqual([
+					expect.objectContaining({
+						tag,
+						state: "queued",
+						queue: scenario === "followUp" ? "followUp" : "steering",
+					}),
+				]);
+				expect(result.taken).toEqual([]);
+				releaseSpentRead.resolve();
 				releaseRebuild.resolve();
 				releaseLaterHook.resolve();
+				await selecting;
 				await running;
-				await current.waitForIdle();
-				expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
-				expect(current.requestedModel?.id).toBe(primary.id);
-				// The route's switch renders the fallback's prompt more than once (its install, then the held settings due).
-				expect(mock.calls[1]?.context.systemPrompt?.[0]).toMatch(/^edit:replace:\d+$/);
-				expect(agent.state.systemPrompt).toContain("personality:friendly");
-				expect(fallbackEvents).toHaveLength(1);
-				return;
-			}
-			if (independent) {
-				agent.replaceMessages([
-					...agent.state.messages,
-					{ role: "user", content: independentText, timestamp: Date.now() },
+				await withTimeout(current.waitForIdle(), 2_000, "session did not settle after withdrawal");
+
+				const kept = scenario === "surviving steer" || independent;
+				const explicit = scenario === "newer selection";
+				// Nothing to roll back: the requested model is the one a person chose, and the route is the router's. The
+				// surviving input goes on in a new run on the fallback while the primary cools; otherwise no run follows,
+				// and the session serves the primary until the next run's route hook chooses.
+				expect(current.requestedModel?.id).toBe(explicit ? fallback.id : primary.id);
+				expect(current.model?.id).toBe(kept ? fallback.id : primary.id);
+				expect(agent.state.systemPrompt).toEqual([
+					kept ? "edit:replace:1" : "edit:hashline",
+					...(heldSettings ? ["personality:default"] : []),
 				]);
-				current.resumeAfterAskReanswer();
-			}
-
-			const result = current.withdrawQueued([tag]);
-			expect(result.withdrawn).toEqual([
-				expect.objectContaining({
-					tag,
-					state: "queued",
-					queue: scenario === "followUp" ? "followUp" : "steering",
-				}),
-			]);
-			expect(result.taken).toEqual([]);
-			releaseSpentRead.resolve();
-			releaseRebuild.resolve();
-			releaseLaterHook.resolve();
-			await selecting;
-			await running;
-			await withTimeout(current.waitForIdle(), 2_000, "session did not settle after withdrawal");
-
-			const kept = scenario === "surviving steer" || independent;
-			const explicit = scenario === "newer selection";
-			// Nothing to roll back: the requested model is the one a person chose, and the route is the router's. The
-			// surviving input goes on in a new run on the fallback while the primary cools; otherwise no run follows,
-			// and the session serves the primary until the next run's route hook chooses.
-			expect(current.requestedModel?.id).toBe(explicit ? fallback.id : primary.id);
-			expect(current.model?.id).toBe(kept ? fallback.id : primary.id);
-			expect(agent.state.systemPrompt).toEqual([
-				kept ? "edit:replace:1" : "edit:hashline",
-				...(heldSettings ? ["personality:default"] : []),
-			]);
-			expect(requestedModels).toEqual(kept ? [primarySelector, fallbackSelector] : [primarySelector]);
-			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(text);
-			expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(text);
-			if (kept) {
-				// The route runs at its chain entry's effort; the session keeps its own level.
-				expect(current.thinkingLevel).toBe(independent ? Effort.High : Effort.Medium);
-				expect(mock.calls[1]?.options?.reasoning).toBe(Effort.Low);
-				expect(JSON.stringify(mock.calls[1].context.messages)).toContain(
-					independent ? independentText : "Keep this queued input",
-				);
-				// The route is no selection: no model_change entry, and the move is announced once.
-				expect(selectionEntries().filter(entry => entry.type === "model_change")).toEqual(
-					before.filter(entry => entry.type === "model_change"),
-				);
-				expect(fallbackEvents).toHaveLength(1);
-			} else {
-				expect(fallbackRenders).toBe(0);
-				expect(setSystemPrompt.mock.calls).not.toContainEqual([["edit:replace:1"]]);
-				const fallbackEntries = selectionEntries().filter(
-					entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE,
-				);
-				expect(fallbackEntries).toEqual([]);
-				expect(fallbackEvents).toEqual([]);
-				if (!explicit) {
-					expect(current.thinkingLevel).toBe(Effort.High);
-					expect(selectionEntries()).toEqual(before);
+				expect(requestedModels).toEqual(kept ? [primarySelector, fallbackSelector] : [primarySelector]);
+				expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(text);
+				expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(text);
+				if (kept) {
+					// The route runs at its chain entry's effort; the session keeps its own level.
+					expect(current.thinkingLevel).toBe(independent ? Effort.High : Effort.Medium);
+					expect(mock.calls[1]?.options?.reasoning).toBe(Effort.Low);
+					expect(JSON.stringify(mock.calls[1].context.messages)).toContain(
+						independent ? independentText : "Keep this queued input",
+					);
+					// The route is no selection: no model_change entry, and the move is announced once.
+					expect(selectionEntries().filter(entry => entry.type === "model_change")).toEqual(
+						before.filter(entry => entry.type === "model_change"),
+					);
+					expect(fallbackEvents).toHaveLength(1);
+				} else {
+					expect(fallbackRenders).toBe(0);
+					expect(setSystemPrompt.mock.calls).not.toContainEqual([["edit:replace:1"]]);
+					const fallbackEntries = selectionEntries().filter(
+						entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE,
+					);
+					expect(fallbackEntries).toEqual([]);
+					expect(fallbackEvents).toEqual([]);
+					if (!explicit) {
+						expect(current.thinkingLevel).toBe(Effort.High);
+						expect(selectionEntries()).toEqual(before);
+					}
+					// A withdrawal during the usage read cancels the preflight, which records nothing; past that read the
+					// spent primary cools, and no input ends the cooldown.
+					expect(modelRegistry.selectorSuppression(primarySelector) !== undefined).toBe(laterGate);
 				}
-				// A withdrawal during the usage read cancels the preflight, which records nothing; past that read the
-				// spent primary cools, and no input ends the cooldown.
-				expect(modelRegistry.selectorSuppression(primarySelector) !== undefined).toBe(laterGate);
+				if (heldSettings) {
+					// The first run after the primary's cooldown ends goes back to it, on its held prompt.
+					modelRegistry.clearSuppressedSelectors();
+					depleted = false;
+					await current.prompt("Check the actual prompt on the restored model");
+					expect(requestedModels).toEqual([primarySelector, primarySelector]);
+					expect(mock.calls[1]?.context.systemPrompt).toContain("personality:default");
+					expect(mock.calls[1]?.context.systemPrompt).not.toContain("personality:friendly");
+					expect(mock.calls[1]?.context.systemPrompt).toContain("edit:hashline");
+				}
+			} finally {
+				firstResponse.resolve({ content: ["primary done"] });
+				releaseSpentRead.resolve();
+				releaseRebuild.resolve();
+				releaseLaterHook.resolve();
+				await selecting?.catch(() => {});
+				await running.catch(() => {});
 			}
-			if (heldSettings) {
-				// The first run after the primary's cooldown ends goes back to it, on its held prompt.
-				modelRegistry.clearSuppressedSelectors();
-				depleted = false;
-				await current.prompt("Check the actual prompt on the restored model");
-				expect(requestedModels).toEqual([primarySelector, primarySelector]);
-				expect(mock.calls[1]?.context.systemPrompt).toContain("personality:default");
-				expect(mock.calls[1]?.context.systemPrompt).not.toContain("personality:friendly");
-				expect(mock.calls[1]?.context.systemPrompt).toContain("edit:hashline");
-			}
-		} finally {
-			firstResponse.resolve({ content: ["primary done"] });
-			releaseSpentRead.resolve();
-			releaseRebuild.resolve();
-			releaseLaterHook.resolve();
-			await selecting?.catch(() => {});
-			await running.catch(() => {});
-		}
-	});
+		},
+	);
 
 	it.each(["withdrawn", "delivered", "newer effort", "native abort", "superseded"] as const)(
 		"a queued input's usage preflight cools the spent primary and the next run serves the fallback; a withdrawal leaves nothing to roll back (%s)",
@@ -2915,7 +2930,11 @@ describe("AgentSession retry fallback", () => {
 				if (scenario === "withdrawn") {
 					// Withdrawn while its preflight reads the spent primary: the cancelled preflight cools nothing and
 					// switches nothing, so no fallback is served and there is nothing to roll back.
-					await withTimeout(spentRead.promise, 2_000, "the queued input's usage preflight did not read the primary");
+					await withTimeout(
+						spentRead.promise,
+						2_000,
+						"the queued input's usage preflight did not read the primary",
+					);
 					expect(current.withdrawQueued([tag]).withdrawn).toEqual([
 						expect.objectContaining({ tag, state: "queued", queue: "followUp" }),
 					]);
@@ -2929,7 +2948,14 @@ describe("AgentSession retry fallback", () => {
 						entries: fallbackEntries().length,
 						calls: mock.calls.length,
 						cooling: modelRegistry.selectorSuppression(primarySelector) !== undefined,
-					}).toEqual({ model: primary.id, requested: primary.id, events: 0, entries: 0, calls: 1, cooling: false });
+					}).toEqual({
+						model: primary.id,
+						requested: primary.id,
+						events: 0,
+						entries: 0,
+						calls: 1,
+						cooling: false,
+					});
 					expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(tag);
 					return;
 				}
@@ -3128,11 +3154,7 @@ describe("AgentSession retry fallback", () => {
 			// The next run's route hook passes over the spent primary and serves the SDK-fitted fallback, whose
 			// request waits for its credential; the session still requests the primary and records no selection.
 			const next = current.prompt("Answer a new question on the fallback");
-			await withTimeout(
-				resolvingCredential.promise,
-				2_000,
-				"the fitted fallback request did not reach credentials",
-			);
+			await withTimeout(resolvingCredential.promise, 2_000, "the fitted fallback request did not reach credentials");
 			expect(current.model).toMatchObject({ id: fallback.id, contextWindow: 1_050_000 });
 			expect(current.requestedModel?.id).toBe(primary.id);
 			expect(selectionEntries()).toEqual(before);
@@ -3500,7 +3522,14 @@ describe("AgentSession retry fallback", () => {
 			modelRegistry,
 		});
 
-		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
+		await session.prompt("Do not spend reserve");
+		await session.waitForIdle();
+		expect(session.lastRouteStop).toMatchObject({
+			code: "no_route",
+			retryable: false,
+			route: `${primaryModel.provider}/${primaryModel.id}`,
+		});
+		expect(session.lastRouteStop?.reason).toContain("reserve policy is fail-closed");
 	});
 
 	it("does not degrade Fireworks Fast or retry a chain after queued fail-closed preflight", async () => {
@@ -3847,7 +3876,12 @@ describe("AgentSession retry fallback", () => {
 		await healthStarted.promise;
 		await session.setModelTemporary(selectedModel, undefined, { ephemeral: true });
 		releaseHealth.resolve();
-		await expect(prompting).rejects.toThrow(`reserve reached for ${selectedModel.provider}/${selectedModel.id}`);
+		await prompting;
+		await session.waitForIdle();
+		expect(session.lastRouteStop?.code).toBe("no_route");
+		expect(session.lastRouteStop?.reason).toContain(
+			`reserve reached for ${selectedModel.provider}/${selectedModel.id}`,
+		);
 
 		expect(usageHealth).toHaveBeenCalledTimes(2);
 		expect(usageChecks).toEqual([primaryModel.id, selectedModel.id]);
