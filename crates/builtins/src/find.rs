@@ -6088,15 +6088,24 @@ mod tests {
 		assert!(ran.is_empty(), "{ran:?}");
 	}
 
-	/// Any other refusal of a `-exec ... {} +` line is the shell's
-	/// diagnostic and status 126: find writes nothing of its own, exits 1,
-	/// and does not split the line. So is `ENAMETOOLONG`, a path's error.
+	/// Any other refusal of a `-exec ... {} +` line is a command find could
+	/// not run: find reports it in the system's words, exits 1, and does not
+	/// split the line. So is `ENAMETOOLONG`, a path's error. A file the shell
+	/// runs as a script instead (`ENOEXEC`) is a command that failed: find
+	/// writes nothing of its own and exits 1.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn exec_plus_does_not_split_other_refusals() {
-		for errno in [libc::EACCES, libc::ENOEXEC, libc::ENOMEM, libc::ETXTBSY, libc::ENAMETOOLONG] {
+		for (errno, text) in [
+			(libc::EACCES, "Permission denied"),
+			(libc::ENOEXEC, ""),
+			(libc::ENOMEM, "Cannot allocate memory"),
+			(libc::ETXTBSY, "Text file busy"),
+			(libc::ENAMETOOLONG, "File name too long"),
+		] {
 			let (code, err, tried, ran) = refused_above(0, errno).await;
-			assert_eq!((code, err.as_str()), (1, ""), "errno {errno}");
+			let expected = if text.is_empty() { String::new() } else { format!("Failed to run true: {text}\n") };
+			assert_eq!((code, err), (1, expected), "errno {errno}");
 			assert_eq!(tried, [10], "errno {errno}");
 			assert!(ran.is_empty(), "errno {errno}: {ran:?}");
 		}

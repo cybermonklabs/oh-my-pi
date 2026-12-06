@@ -1704,16 +1704,28 @@ mod tests {
 		);
 	}
 
-	/// Any other refusal is the shell's diagnostic and status 126, as for a
-	/// command that failed: xargs goes on (status 123), and the line is not
-	/// split. So is `ENAMETOOLONG`, a path's error, which fewer arguments
-	/// cannot help.
+	/// Any other refusal is a command that could not run: xargs reports it in
+	/// the system's words and exits 126, and the line is not split. So is
+	/// `ENAMETOOLONG`, a path's error, which fewer arguments cannot help. A
+	/// file the shell runs as a script instead (`ENOEXEC`) is a command that
+	/// failed: xargs goes on (status 123).
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn other_refusals_are_not_split() {
-		for errno in [libc::EACCES, libc::ENOEXEC, libc::ENOMEM, libc::ETXTBSY, libc::ENAMETOOLONG] {
+		for (errno, text) in [
+			(libc::EACCES, "Permission denied"),
+			(libc::ENOEXEC, ""),
+			(libc::ENOMEM, "Cannot allocate memory"),
+			(libc::ETXTBSY, "Text file busy"),
+			(libc::ENAMETOOLONG, "File name too long"),
+		] {
 			let (code, stderr, tried, ran) = refused_above(0, errno).await;
-			assert_eq!((code, stderr.as_str()), (123, ""), "errno {errno}");
+			let expected = if text.is_empty() {
+				(123, String::new())
+			} else {
+				(126, format!("xargs: Command could not be run: {text}\n"))
+			};
+			assert_eq!((code, stderr), expected, "errno {errno}");
 			assert_eq!(tried, [10], "errno {errno}");
 			assert!(ran.is_empty(), "errno {errno}: {ran:?}");
 		}
