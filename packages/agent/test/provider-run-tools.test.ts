@@ -141,6 +141,34 @@ it("a turn that takes no tool call sends no tool_choice while the provider runs 
 	});
 });
 
+// The host's gate (`beforeModelCall`, as the session cost cap) refuses the request of a turn that takes no tool call.
+// That request was never sent, so the hidden reminder it carried must not stay in the history: the next prompt's
+// request, which takes tools, must not tell the model that tools are disabled.
+it("a turn that takes no tool call leaves no reminder behind when the gate refuses its request", async () => {
+	let refuse = false;
+	const requests: Request[] = [];
+	const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+		requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+		return textReply("ok");
+	};
+	const agent = new Agent({
+		initialState: { model: umansModel(), systemPrompt: ["Test"], tools: [readTool], messages: [] },
+		streamFn: (streamModel, context, options) => streamSimple(streamModel, context, { ...options, fetch }),
+		getApiKey: () => "test",
+	});
+	agent.setBeforeModelCall(() => (refuse ? { stop: true, reason: "cost cap" } : undefined));
+
+	await agent.prompt("first");
+	refuse = true;
+	await agent.prompt("wrap up", { toolChoice: "none" });
+	refuse = false;
+	await agent.prompt("next");
+
+	// Precondition: the refused request was never sent.
+	expect(requests).toHaveLength(2);
+	expect(await requests[1]!.text()).not.toContain("Tools disabled for this reply");
+});
+
 // A payload hook can change the tools the request declares after the loop prepared it. The decision follows the request
 // as sent: a hook that adds the gateway's own `web_search` to a request that declared only `read` must leave it with
 // `tool_choice: none`, or the gateway would run the search.
