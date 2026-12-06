@@ -58,6 +58,12 @@ export function sessionPublishTarget(fpath: string): string {
 	return fpath;
 }
 
+/** Metadata load scope. Exact path keys retain their spelling; directories include recursive descendants. */
+export type SessionStorageScope =
+	| { type: "all" }
+	| { type: "path"; path: string }
+	| { type: "directory"; path: string };
+
 export interface SessionStorageStat {
 	size: number;
 	mtimeMs: number;
