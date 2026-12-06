@@ -74,6 +74,7 @@ function getOpenAIModel(): Model {
 
 /** A `/v1/messages` request body, as far as these tests read it. */
 interface WireRequest {
+	system?: unknown;
 	tools?: { name: string }[];
 	tool_choice?: unknown;
 }
@@ -595,6 +596,47 @@ describe("handoff helpers", () => {
 			tools: first?.tools,
 			toolChoice: { type: "none" },
 		});
+		expect(document).toBe("## Goal\nGo on without tools");
+	});
+
+	test("generateHandoffFromContext asks a reply that ends its turn on a tool call again with tool_choice none", async () => {
+		// Claude can end its turn (`end_turn`) on a tool call, which the adapter reads as a plain stop: that reply holds
+		// no document either, and `/handoff` would fail on its empty text. The retry keeps the tools and system prompt
+		// of the first request, and the call runs nowhere.
+		const tool = createHandoffTool();
+		const executed = vi.spyOn(tool, "execute");
+		const { requests, fetch } = recordingFetch(turn =>
+			turn === 1
+				? sseBlocksReply([
+						{
+							block: { type: "tool_use", id: "toolu_1", name: "handoff_probe", input: {} },
+							deltas: [{ type: "input_json_delta", partial_json: "{}" }],
+						},
+					])
+				: sseBlocksReply([
+						{
+							block: { type: "text", text: "" },
+							deltas: [{ type: "text_delta", text: "## Goal\nGo on without tools" }],
+						},
+					]),
+		);
+		const context = {
+			systemPrompt: ["Live system prompt"],
+			tools: [tool],
+			messages: [{ role: "user" as const, content: "prepare handoff", timestamp: 1 }],
+		};
+
+		const document = await generateHandoffFromContext(context, getTestModel(), {
+			streamOptions: { apiKey: "test", fetch },
+		});
+
+		const [first, ...later] = (await Promise.all(requests.map(request => request.json()))) as WireRequest[];
+		expect(first?.tool_choice).toBeUndefined();
+		expect(later.map(body => body.tool_choice)).toEqual([{ type: "none" }]);
+		expect(later.map(body => JSON.stringify([body.tools, body.system]))).toEqual([
+			JSON.stringify([first?.tools, first?.system]),
+		]);
+		expect(executed).not.toHaveBeenCalled();
 		expect(document).toBe("## Goal\nGo on without tools");
 	});
 

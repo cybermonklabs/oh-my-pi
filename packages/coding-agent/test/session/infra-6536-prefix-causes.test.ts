@@ -9734,9 +9734,10 @@ const NO_TOOL_REMINDER = "Tools disabled for this reply";
 
 // `/force:read` forces `read` for one turn and takes no tool call in the turn after it, which went out with
 // `tool_choice: none`. That turn holds the forced turn's reply: it must send no `tool_choice`, as the requests before
-// it, ask for no tool call in its messages instead, and run no tool call its reply makes anyway, so the run ends there.
+// it, ask for no tool call in its messages instead, and run no tool call its reply makes anyway. Its reply stops for
+// that call, so the turn asks once more with `tool_choice: none`, as the wrap-up row below shows.
 it("O7: the turn after a forced turn sends no tool_choice", async () => {
-	let last: unknown;
+	let declined: unknown;
 	const requests = await withForcedChoiceSession(
 		"claude-opus-5-5",
 		gatewayModelsYml(),
@@ -9746,28 +9747,29 @@ it("O7: the turn after a forced turn sends no tool_choice", async () => {
 			await session.prompt("task");
 			session.setForcedToolChoice("read");
 			await session.prompt("read the README");
-			last = session.messages.at(-1);
+			declined = session.messages.at(-2);
 		},
 	);
 
-	expectEachContinuesWithSettings(requests);
+	expectEachContinuesWithSettings(requests.slice(0, 3));
 	expect(textOf(requests[2]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
-	// The forced turn's `read` ran; the next turn's did not, and no request followed it.
-	expect(requests).toHaveLength(3);
-	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+	// The forced turn's `read` ran; the next turn's did not.
+	expect(requests).toHaveLength(4);
+	expect(declined).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
 }, 60_000);
 
 // The turn after a `/force:read` turn takes no tool call, and its reply makes a complete `read` call but stops at its
-// output limit. The loop pairs the call with a skipped result and asks for the rest of the reply: that continuation is
-// still the turn that takes no tool call, so the `read` call it makes does not run either.
-it("O7: the continuation of a reply that takes no tool call and stops at its output limit runs no tool call", async () => {
+// output limit. The loop pairs the call with a skipped result and asks once for the rest of the reply, with
+// `tool_choice: none`: a tool call that continuation makes does not run either, and ends the turn, also when it stops
+// at its output limit again, where a continuation that kept the request open to tool calls could go on without end.
+it("O7: a reply that takes no tool call and stops at its output limit after one gets one continuation with tool_choice none", async () => {
 	let last: unknown;
 	const requests = await withForcedChoiceSession(
 		"claude-opus-5-5",
 		gatewayModelsYml(),
 		ThinkingLevel.High,
 		turn =>
-			turn === 3
+			turn >= 3 && turn <= 5
 				? streamedAnswer(
 						turn,
 						{ type: "tool_use", id: `toolu_${turn}`, name: "read", input: {} },
@@ -9775,7 +9777,7 @@ it("O7: the continuation of a reply that takes no tool call and stops at its out
 						"max_tokens",
 						{ cacheWriteTokens: 100 },
 					)
-				: readsUpTo(4)(turn),
+				: readsUpTo(2)(turn),
 		async session => {
 			await session.prompt("task");
 			session.setForcedToolChoice("read");
@@ -9786,14 +9788,19 @@ it("O7: the continuation of a reply that takes no tool call and stops at its out
 
 	// Precondition: the turn after the forced one takes no tool call.
 	expect(textOf(requests[2]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
-	// The continuation's `read` did not run, and no request followed it.
+	// One continuation followed, with `tool_choice: none`; its `read` did not run, and no request followed it.
 	expect(requests).toHaveLength(4);
+	expect(requests[3]?.tool_choice).toEqual({ type: "none" });
 	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
 }, 60_000);
 
 // A prompt that takes no tool call (`toolChoice: "none"`), as a subagent's wrap-up after its request budget is spent
-// sends it, holds the earlier replies of the session: the same rule holds for it.
-it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
+// sends it, holds the earlier replies of the session: the same rule holds for it. Its reply here is only a `read`
+// call, which does not run, and holds no answer: the turn asks once more with `tool_choice: none` and ends with that
+// request's answer. That request writes the conversation to the cache again, but only after the model called a tool it
+// was told it has none of; a turn that ended on the declined call would leave the wrap-up with no answer.
+it("O7: a prompt that takes no tool call sends no tool_choice, and asks once more with tool_choice none after a tool call", async () => {
+	let declined: unknown;
 	let last: unknown;
 	const requests = await withForcedChoiceSession(
 		"claude-opus-5-5",
@@ -9803,14 +9810,19 @@ it("O7: a prompt that takes no tool call sends no tool_choice", async () => {
 		async session => {
 			await session.prompt("task");
 			await session.prompt("wrap up", { toolChoice: "none" });
+			declined = session.messages.at(-2);
 			last = session.messages.at(-1);
 		},
 	);
 
-	expectEachContinuesWithSettings(requests);
-	expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
-	expect(requests).toHaveLength(2);
-	expect(last).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+	expect(requests).toHaveLength(3);
+	const [before, toolFree, again] = requests;
+	expectEachContinuesWithSettings([before!, toolFree!]);
+	expect(textOf(toolFree?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
+	expect(declined).toMatchObject({ role: "toolResult", toolName: "read", details: { executed: false } });
+	expect(again?.tool_choice).toEqual({ type: "none" });
+	expectContinues(toolFree, again);
+	expect(last).toMatchObject({ role: "assistant", content: [{ type: "text", text: "seen 3" }] });
 }, 60_000);
 
 // The same on a session's first prompt, before any reply: with no tool attached that the provider runs itself, the
@@ -10154,7 +10166,7 @@ it("O7: a prompt that takes no tool call starts no speculative tool work or suba
 	const subagents = vi.spyOn(executorModule, "runSubprocess").mockRejectedValue(new Error("No subagent may start"));
 	// The loop has handled the end of the streamed call.
 	const streamed = Promise.withResolvers<void>();
-	let last: unknown;
+	let declined: unknown;
 	let discarded: string[] = [];
 	try {
 		const requests = await withForcedChoiceSession(
@@ -10177,16 +10189,17 @@ it("O7: a prompt that takes no tool call starts no speculative tool work or suba
 				});
 				await session.prompt("task");
 				await session.prompt("wrap up", { toolChoice: "none" });
-				last = session.messages.at(-1);
+				declined = session.messages.at(-2);
 				discarded = session.sessionManager.getEntries().flatMap(entry => readDiscardedLaunch(entry) ?? []);
 			},
 			["read", "task"],
 		);
 
-		// Preconditions: the turn takes no tool call, and the `task` call its reply streamed did not run.
-		expect(requests).toHaveLength(2);
+		// Preconditions: the turn takes no tool call, and the `task` call its reply streamed did not run (the turn's one
+		// continuation followed it).
+		expect(requests).toHaveLength(3);
 		expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
-		expect(last).toMatchObject({ role: "toolResult", toolName: "task", details: { executed: false } });
+		expect(declined).toMatchObject({ role: "toolResult", toolName: "task", details: { executed: false } });
 		expect({ fed: fed.length, started: subagents.mock.calls.length, discarded }).toEqual({
 			fed: 0,
 			started: 0,
@@ -10206,7 +10219,7 @@ it("O7: a prompt that takes no tool call opens no argument stream or edit previe
 	const settled = Promise.withResolvers<void>();
 	const call = { path: "sample.txt", edits: [{ diff: "@@\n-missing\n+replacement\n" }] };
 	let previewUpdates = 0;
-	let last: unknown;
+	let declined: unknown;
 	let fileTextAfter = "";
 	try {
 		const requests = await withForcedChoiceSession(
@@ -10238,7 +10251,7 @@ it("O7: a prompt that takes no tool call opens no argument stream or edit previe
 				await session.prompt("task");
 				await session.prompt("wrap up", { toolChoice: "none" });
 				await session.waitForIdle();
-				last = session.messages.at(-1);
+				declined = session.messages.at(-2);
 				fileTextAfter = await Bun.file(targetPath).text();
 			},
 			["read", "edit"],
@@ -10248,12 +10261,15 @@ it("O7: a prompt that takes no tool call opens no argument stream or edit previe
 		// Preconditions: the turn takes no tool call, and the `edit` call its reply streamed did not run.
 		expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
 		expect(fileTextAfter).toBe("alpha\n");
+		// No preview opened or reported, and no recovery request followed the declined call: only the turn's one
+		// continuation, with `tool_choice: none`.
 		expect({ opens: openArgStream.mock.calls.length, previewUpdates, requests: requests.length }).toEqual({
 			opens: 0,
 			previewUpdates: 0,
-			requests: 2,
+			requests: 3,
 		});
-		expect(last).toMatchObject({ role: "toolResult", toolName: "edit", details: { executed: false } });
+		expect(requests[2]?.tool_choice).toEqual({ type: "none" });
+		expect(declined).toMatchObject({ role: "toolResult", toolName: "edit", details: { executed: false } });
 	} finally {
 		openArgStream.mockRestore();
 	}
