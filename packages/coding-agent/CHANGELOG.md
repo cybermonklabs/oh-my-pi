@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed legacy extensions evaluating a source file twice in one load when the load reached it in more than one way (a relative import and a package import, two packages importing it by name, or an import and a `require()`), which split its module-level state and `instanceof` checks between two copies and let a reload keep serving the old copy to one of them
 
 ## [19.4.5] - 2026-12-05
 
