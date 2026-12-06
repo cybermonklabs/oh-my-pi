@@ -2871,7 +2871,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(fallbackAfterRetry).toBe(true);
 	}, 60_000);
 
-	it("O1: step 4 does not reuse a ready flag from a steer cleared while the dequeue hook awaited, in an IRC-wake run", async () => {
+	it("O1: an IRC-wake run whose queued steer is cleared during its usage check, with the account then in reserve, is refused under fail-closed and sends no request", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-irc-wake-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		let sessionRef: AgentSession | undefined;
@@ -2911,7 +2911,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(finalError).toContain("reserve policy is fail-closed");
 	}, 60_000);
 
-	it("O1: step 4 does not reuse a ready flag from a steer cleared while the dequeue hook awaited, in an idle-delivery run", async () => {
+	it("O1: an idle-delivery run whose queued steer is cleared during its usage check, with the account then in reserve, is refused under fail-closed and sends no request", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-cleared-steer-idle-delivery-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 		let sessionRef: AgentSession | undefined;
