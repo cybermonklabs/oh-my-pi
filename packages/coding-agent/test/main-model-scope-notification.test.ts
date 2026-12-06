@@ -19,6 +19,7 @@ import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storag
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { isInteractiveHost, setAgentDir, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { disableStartupChrome } from "./helpers/Ucodingagen27";
+import { ownedExtensionsResult } from "./helpers/sdk-bare-session";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { createTestSession, type TestSessionContext } from "./utilities";
@@ -145,7 +146,7 @@ describe("startup model fallback notice after first-run setup", () => {
 						return {
 							session: testSession.session,
 							setToolUIContext: () => {},
-							extensionsResult: options.preloadedExtensions,
+							extensionsResult: ownedExtensionsResult(options.preloadedExtensions),
 							eventBus: options.eventBus,
 							modelFallbackMessage: fallbackMessage,
 						};

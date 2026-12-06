@@ -5173,7 +5173,11 @@ function isScopedPrepared(prepared: PreparedExtensionInput): prepared is Prepare
 	return prepared.scope !== undefined;
 }
 
-/** Normalize before worker placement, without copying already-canonical lists. */
+/**
+ * Normalize before worker placement, without copying already-canonical lists.
+ * Already-scoped outer arrays must retain identity for on-thread warm revives:
+ * the parent splices these live forwarded arrays as sources load or suspend.
+ */
 function withExtensionEntries(options: ExecutorOptions): SubagentRunOptions {
 	const { preloadedExtensionPaths: paths, preloadedPreparedExtensions: prepared } = options;
 	return {
