@@ -53,7 +53,11 @@ describe("prepared extension rebinding", () => {
 		try {
 			const parentEventBus = new EventBus();
 			const childEventBus = new EventBus();
-			const parent = await loadExtensions([extensionPath], parentDirectory, parentEventBus);
+			const parent = await loadExtensions(
+				[{ path: extensionPath, scope: "project" }],
+				parentDirectory,
+				parentEventBus,
+			);
 			const prepared = parent.preparedExtensions;
 			expect(prepared).toHaveLength(1);
 			expect(Reflect.get(globalThis, counterKey)).toBe(1);

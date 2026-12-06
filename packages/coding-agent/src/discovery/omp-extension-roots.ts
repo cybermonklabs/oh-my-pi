@@ -21,10 +21,21 @@ import * as path from "node:path";
 import { getAgentDir, isEnoent, logger, MAIN_CONFIG_FILENAMES, tryParseJson } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import { readDirEntries, readFile } from "../capability/fs";
-import type { ExtensionRootMode, LoadContext } from "../capability/types";
+import type { ExtensionRootMode, LoadContext, SourceMeta } from "../capability/types";
 import { getEnabledPlugins } from "../extensibility/plugins/loader";
 import { expandTilde } from "../tools/path-utils";
 import { listClaudePluginRoots } from "./helpers";
+
+/** The lane supplying an OMP extension-package root. */
+export type OmpExtensionRootOrigin = "explicit" | "configured" | "installed";
+
+export const OMP_PLUGINS_PROVIDER_ID = "omp-plugins";
+
+/** Only OMP's own explicit/configured package hooks have explicit extension scope. */
+export function isOwnPackageRootHook(source: SourceMeta): boolean {
+	if (source.provider !== OMP_PLUGINS_PROVIDER_ID) return false;
+	return source.origin === "explicit" || source.origin === "configured";
+}
 
 /** A resolved extension package directory wired into the discovery surfaces. */
 export interface OmpExtensionRoot {
@@ -34,6 +45,8 @@ export interface OmpExtensionRoot {
 	name: string;
 	/** Scope from which the path was sourced. */
 	level: "user" | "project";
+	/** First lane that supplied this directory. */
+	origin: OmpExtensionRootOrigin;
 }
 
 interface InjectedRoot {
@@ -41,6 +54,7 @@ interface InjectedRoot {
 	/** Relative CLI spelling, rebound against the active project on discovery. */
 	relativePath?: string;
 	level: "user" | "project";
+	origin: OmpExtensionRootOrigin;
 }
 
 /** Extension sub-discovery mode; re-exported alias of {@link ExtensionRootMode}. */
@@ -136,7 +150,9 @@ export function injectOmpExtensionCliRoots(
 	for (const root of injectedCliRoots) merged.set(root.path, root);
 	for (const { path: resolved, relativePath } of expanded) {
 		// CLI scope mirrors how `--extension` is treated elsewhere — user-level overrides win.
-		if (!merged.has(resolved)) merged.set(resolved, { path: resolved, relativePath, level: "user" });
+		if (!merged.has(resolved)) {
+			merged.set(resolved, { path: resolved, relativePath, level: "user", origin: "explicit" });
+		}
 	}
 	injectedCliRoots = [...merged.values()];
 }
@@ -280,9 +296,9 @@ export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtens
 	// Explicit lane, in precedence order: caller-provided reload value, then the
 	// construction-time invocation scope, then process-level CLI injection.
 	const explicitSeed: InjectedRoot[] = ctx.extensionRoots
-		? ctx.extensionRoots.explicit.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user" }))
+		? ctx.extensionRoots.explicit.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user", origin: "explicit" }))
 		: scopedRoots
-			? scopedRoots.paths.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user" }))
+			? scopedRoots.paths.map(raw => ({ path: resolveAgainst(raw, ctx), level: "user", origin: "explicit" }))
 			: injectedCliRoots.map(root =>
 					root.relativePath ? { ...root, path: path.resolve(ctx.cwd, root.relativePath) } : root,
 				);
@@ -310,6 +326,7 @@ export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtens
 			...(configured?.entries.map((raw): InjectedRoot => ({
 				path: resolveAgainst(raw, ctx),
 				level: configured.level,
+				origin: "configured",
 			})) ?? []),
 			...installedPlugins,
 		];
@@ -328,8 +345,8 @@ export async function listOmpExtensionRoots(ctx: LoadContext): Promise<OmpExtens
 	const roots: OmpExtensionRoot[] = [];
 	for (let i = 0; i < unique.length; i++) {
 		if (!directoryFlags[i]) continue;
-		const { path: p, level } = unique[i];
-		roots.push({ path: p, level, name: path.basename(p) });
+		const { path: p, level, origin } = unique[i];
+		roots.push({ path: p, level, origin, name: path.basename(p) });
 	}
 	return roots;
 }
@@ -372,7 +389,7 @@ async function listInstalledPluginRoots(ctx: LoadContext): Promise<InjectedRoot[
 		);
 		return installedRoots
 			.filter(root => !marketplaceRealpaths.has(root.realpath))
-			.map(({ path: p, scope }) => ({ path: p, level: scope }));
+			.map(({ path: p, scope }) => ({ path: p, level: scope, origin: "installed" }));
 	} catch (err) {
 		logger.debug("listInstalledPluginRoots: enumeration failed", { error: String(err) });
 		return [];

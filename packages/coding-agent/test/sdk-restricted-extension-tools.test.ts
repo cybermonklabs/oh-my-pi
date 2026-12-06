@@ -43,7 +43,7 @@ const toolsExtension: ExtensionFactory = pi => {
 };
 
 const prepared = (factory: ExtensionFactory): PreparedExtension[] => [
-	{ path: "<inline-0>", resolvedPath: "<inline-0>", factory, error: null },
+	{ path: "<inline-0>", scope: "inline", resolvedPath: "<inline-0>", factory, error: null },
 ];
 
 describe("restricted sessions and extension tools (#20291)", () => {
@@ -143,7 +143,7 @@ describe("restricted sessions and extension tools (#20291)", () => {
 			allowRestrictedExtensionTools: true,
 			preloadedPreparedExtensions: [
 				...prepared(toolsExtension),
-				{ path: "<inline-1>", resolvedPath: "<inline-1>", factory: enableProbe, error: null },
+				{ path: "<inline-1>", scope: "inline", resolvedPath: "<inline-1>", factory: enableProbe, error: null },
 			],
 		});
 		expect(session.getActiveToolNames().sort()).toEqual(["probe_x", "read"]);
