@@ -150,6 +150,40 @@ export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
 }
 
+/** Metadata a synchronous caller needs to have loaded in an indexed store. Directories include descendants. */
+export type SessionStorageScope =
+	| { type: "all" }
+	| { type: "path"; path: string }
+	| { type: "directory"; path: string };
+
+/** A directory's literal key prefix, including its separator (also for filesystem roots). */
+export function sessionDirectoryPrefix(directory: string): string {
+	const resolved = path.resolve(directory);
+	return resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`;
+}
+
+export function sessionScopeContains(scope: SessionStorageScope, key: string, cwd = process.cwd()): boolean {
+	if (scope.type === "all") return true;
+	if (scope.type === "path") return scope.path === key;
+	if (!path.basename(key)) return false;
+	// Match the same parent-directory resolution as directChildKeyName. Resolving
+	// the full key instead would lose admitted names such as "./" and "child/..".
+	const directory = path.resolve(cwd, scope.path);
+	const parent = path.resolve(cwd, path.dirname(key));
+	return parent === directory || parent.startsWith(sessionDirectoryPrefix(directory));
+}
+
+/** Missing metadata is unknown, not evidence that the remote file does not exist. */
+export class SessionIndexScopeError extends Error {
+	constructor(readonly scope: SessionStorageScope) {
+		super(
+			`Session metadata is not loaded for ${scope.type === "all" ? "all paths" : scope.path}. ` +
+				"Await storage.load(scope) before synchronous access.",
+		);
+		this.name = "SessionIndexScopeError";
+	}
+}
+
 export interface SessionStorage {
 	/**
 	 * `true` when synchronous writes ({@link writeTextSync} and a writer's
@@ -168,6 +202,24 @@ export interface SessionStorage {
 	 * it.
 	 */
 	confirmWrites?(path: string): Promise<void>;
+	/**
+	 * Load metadata before synchronous access; omitted scope means the whole index.
+	 * Indexed stores reuse complete scopes and throw SessionIndexScopeError for
+	 * unknown synchronous access. File/memory stores omit this capability.
+	 * Use refresh instead when another process may have changed an already-loaded scope.
+	 */
+	load?(scope?: SessionStorageScope): Promise<void>;
+	/** Replace metadata in this scope with a fresh backend read; omitted scope means the whole index. */
+	refresh?(scope?: SessionStorageScope): Promise<void>;
+	/** Enumerate every key; indexed stores throw SessionIndexScopeError until the whole index is loaded. */
+	listAllFilesSync?(): string[];
+	/**
+	 * Discover every raw key without requiring or certifying metadata completeness.
+	 * Optional key-only alternative for filename lookups; consumers load metadata
+	 * only for matching keys. Without it, discovery uses listAllFilesSync after
+	 * load(all), or the existing filesystem scan when neither capability exists.
+	 */
+	listAllFiles?(): Promise<string[]>;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
 	/**
@@ -1867,6 +1919,10 @@ export class MemorySessionStorage implements SessionStorage {
 			files.push(key);
 		}
 		return files;
+	}
+
+	listAllFilesSync(): string[] {
+		return [...this.#files.keys()];
 	}
 
 	exists(path: string): Promise<boolean> {

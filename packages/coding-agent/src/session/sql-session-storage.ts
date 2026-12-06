@@ -1,9 +1,15 @@
+import * as path from "node:path";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "./indexed-session-storage";
-import { SessionWriteConflictError } from "./session-storage";
+import {
+	sessionDirectoryPrefix,
+	sessionScopeContains,
+	type SessionStorageScope,
+	SessionWriteConflictError,
+} from "./session-storage";
 import { enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
 
@@ -84,7 +90,7 @@ interface DialectQueries {
 	delete: string;
 	/** Move a row from one path to another. */
 	rename: string;
-	/** Warm the synchronous index without transferring full content. */
+	/** Size/title projection shared by whole-index and scoped metadata reads. */
 	loadIndex: string;
 	/** Read the full content for the async `readText` surface. */
 	readFull: string;
@@ -92,8 +98,11 @@ interface DialectQueries {
 	readSlices: string;
 }
 
-interface IndexRow {
+interface PathRow {
 	path: string;
+}
+
+interface IndexRow extends PathRow {
 	byte_len: number | bigint | string;
 	mtime_ms: number | bigint | string;
 	title?: string | null;
@@ -112,6 +121,8 @@ interface SliceRow {
 
 const DEFAULT_TABLE = "omp_session_files";
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+/** Below SQLite's legacy 999-parameter limit; also bounds fallback query payloads on remote engines. */
+const INDEX_PATH_BATCH_SIZE = 500;
 const utf8Decoder = new TextDecoder("utf-8");
 
 function detectAdapter(client: SqlSessionStorageClient): SqlSessionStorageAdapter {
@@ -262,9 +273,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	}
 
 	/**
-	 * Apply the dialect-correct DDL (unless `createTable: false` is set) and warm
-	 * the metadata index with every existing row. Must be awaited before passing
-	 * the storage into `SessionManager.create()`.
+	 * Apply the dialect-correct DDL (unless `createTable: false` is set).
+	 * Metadata is loaded on demand, not at startup. Await `load(scope)` before
+	 * synchronous storage calls, or use the async SessionManager factories.
 	 */
 	static async create(options: SqlSessionStorageOptions): Promise<SqlSessionStorage> {
 		const backend = new SqlSessionStorageBackend(options);
@@ -322,8 +333,71 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 	}
 
-	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		const rows = (await this.#client.unsafe(this.#q.loadIndex)) as IndexRow[];
+	loadIndex(): Promise<SessionStorageIndexEntry[]> {
+		return this.#readIndex(this.#q.loadIndex);
+	}
+
+	listPaths(): Promise<string[]> {
+		// SQLite otherwise chooses its covering path index, which changes the
+		// table-scan order used by loadIndex and filename tie-breaking.
+		return this.#readPaths(this.#adapter === "sqlite" ? " NOT INDEXED" : "");
+	}
+
+	async #readPaths(suffix: string): Promise<string[]> {
+		const rows = (await this.#client.unsafe(`SELECT path FROM ${this.#table}${suffix}`)) as PathRow[];
+		return rows.map(row => row.path);
+	}
+
+	async loadIndexScope(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<SessionStorageIndexEntry[]> {
+		const placeholder = this.#adapter === "postgres" ? "$1" : "?";
+		if (scope.type === "path")
+			return this.#readIndex(`${this.#q.loadIndex} WHERE path = ${placeholder}`, [scope.path]);
+		const cwd = process.cwd();
+		const column = this.#adapter === "postgres" ? 'path COLLATE "C"' : "path";
+		const key = this.#adapter === "mysql" ? "BINARY path" : column;
+		// Existing stores admit relative paths and lexical aliases. A raw prefix
+		// cannot find all aliases, including paths outside the prefix that resolve
+		// into it. Inspect identifiers only; fetch sizes/titles only after filtering.
+		// Windows accepts additional drive-relative, UNC and mixed-separator forms,
+		// so its compatibility fallback inspects all key identifiers.
+		const aliases =
+			path.sep === "\\"
+				? undefined
+				: [
+						`${key} NOT LIKE '/%'`,
+						`${key} LIKE '%//%'`,
+						`${key} LIKE '%/./%'`,
+						`${key} LIKE '%/../%'`,
+						`${key} LIKE '%/.'`,
+						`${key} LIKE '%/..'`,
+						`(${key} LIKE '%/' AND ${key} <> '/')`,
+					].join(" OR ");
+		const prefix = sessionDirectoryPrefix(scope.path);
+		const upper = `${prefix.slice(0, -1)}${String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1)}`;
+		const second = this.#adapter === "postgres" ? "$2" : "?";
+		const [canonical, candidates] = await Promise.all([
+			aliases === undefined
+				? Promise.resolve([])
+				: this.#readIndex(
+						`${this.#q.loadIndex} WHERE ${column} > ${placeholder} AND ${column} < ${second} AND NOT (${aliases})`,
+						[prefix, upper],
+					),
+			this.#readPaths(aliases === undefined ? "" : ` WHERE ${aliases}`),
+		]);
+		const rows = canonical.filter(row => sessionScopeContains(scope, row.path, cwd));
+		const extra = candidates.filter(key => sessionScopeContains(scope, key, cwd));
+		for (let offset = 0; offset < extra.length; offset += INDEX_PATH_BATCH_SIZE) {
+			const batch = extra.slice(offset, offset + INDEX_PATH_BATCH_SIZE);
+			const placeholders = batch.map((_, index) => (this.#adapter === "postgres" ? `$${index + 1}` : "?"));
+			rows.push(
+				...(await this.#readIndex(`${this.#q.loadIndex} WHERE path IN (${placeholders.join(", ")})`, batch)),
+			);
+		}
+		return rows;
+	}
+
+	async #readIndex(query: string, values?: unknown[]): Promise<SessionStorageIndexEntry[]> {
+		const rows = (await this.#client.unsafe(query, values)) as IndexRow[];
 		return rows.map(row => ({
 			path: row.path,
 			size: rowNumber(row.byte_len),

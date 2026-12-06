@@ -2,8 +2,18 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- SQL and Redis SDK storage now load session metadata on demand; synchronous callers must await `storage.load(scope)` first, or use `SessionManager.createAsync` and the existing async open/list factories
+
+### Changed
+
+- SQL and Redis SDK sessions now load size/title metadata on demand instead of eagerly loading it for every project; directory and filename-only discovery scan key identifiers to preserve legacy path aliases without reading unrelated sizes or titles
+
 ### Fixed
 
+- Fixed moving SQL and Redis SDK sessions trying to rename a local file instead of their stored transcript
+- Fixed session metadata listings and refreshes consuming queued SQL or Redis write failures before `flush()` could report them
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 
 ## [19.4.7] - 2026-12-06

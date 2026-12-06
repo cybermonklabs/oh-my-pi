@@ -4,7 +4,7 @@ import {
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "./indexed-session-storage";
-import { SessionWriteConflictError } from "./session-storage";
+import { sessionScopeContains, type SessionStorageScope, SessionWriteConflictError } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
 
 /**
@@ -38,7 +38,7 @@ export interface RedisSessionStorageOptions {
 	 */
 	prefix?: string;
 	/**
-	 * Maximum number of keys returned per SCAN batch when warming the metadata index.
+	 * SCAN count hint for file-key identifier discovery, including metadata loads.
 	 * Default 500.
 	 */
 	scanCount?: number;
@@ -77,6 +77,10 @@ redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 return 1`;
 
+const READ_INDEX_SCRIPT = `-- OMP_READ_INDEX
+if redis.call("EXISTS", KEYS[1]) == 0 then return {} end
+return {redis.call("STRLEN", KEYS[1]), redis.call("HGET", KEYS[2], ARGV[1]), redis.call("HGET", KEYS[3], ARGV[1])}`;
+
 function encodeTitleMeta(title: SessionTitleUpdate): string {
 	return JSON.stringify(title);
 }
@@ -108,10 +112,9 @@ function decodeTitleMeta(raw: string | undefined): SessionTitleUpdate | undefine
  */
 export class RedisSessionStorage extends IndexedSessionStorage {
 	/**
-	 * Warm the metadata index with every existing session key under the configured
-	 * prefix and return the ready-to-use storage. Must be awaited before passing
-	 * the storage into `SessionManager.create()` so synchronous lookups (session
-	 * resume, recent sessions, EPERM-backup recovery) see the existing keyspace.
+	 * Return initialized storage without scanning the session keyspace.
+	 * Await `load(scope)` before synchronous storage calls, or use the async
+	 * SessionManager factories.
 	 */
 	static async create(options: RedisSessionStorageOptions): Promise<RedisSessionStorage> {
 		const storage = new RedisSessionStorage(new RedisSessionStorageBackend(options));
@@ -137,23 +140,14 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
 		const filePrefix = this.#fileKey("");
+		const seen = new Set<string>();
 		const metaRaw = await this.#client.hgetall(this.#metaKey());
 		const titleRaw = await this.#client.hgetall(this.#titleMetaKey());
 		const meta: Record<string, string> = metaRaw ?? {};
 		const titles: Record<string, string> = titleRaw ?? {};
-		const seen = new Set<string>();
-		let cursor = "0";
-		do {
-			const [next, batch] = await this.#client.scan(
-				cursor,
-				"MATCH",
-				`${filePrefix}*`,
-				"COUNT",
-				String(this.#scanCount),
-			);
-			cursor = next;
-			for (const key of batch) seen.add(key);
-		} while (cursor !== "0");
+		for await (const keys of this.#scanFileKeys()) {
+			for (const key of keys) seen.add(key);
+		}
 
 		const fallbackMtimeMs = Date.now();
 		return Promise.all(
@@ -173,6 +167,76 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				};
 			}),
 		);
+	}
+
+	async listPaths(): Promise<string[]> {
+		const filePrefix = this.#fileKey("");
+		const paths = new Set<string>();
+		for await (const keys of this.#scanFileKeys()) {
+			for (const key of keys) paths.add(key.slice(filePrefix.length));
+		}
+		return [...paths];
+	}
+
+	async *#scanFileKeys(): AsyncGenerator<string[]> {
+		const pattern = `${this.#fileKey("").replace(/[\\*?[\]]/g, "\\$&")}*`;
+		let cursor = "0";
+		do {
+			const [next, keys] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
+			cursor = next;
+			yield keys;
+		} while (cursor !== "0");
+	}
+
+	async loadIndexScope(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<SessionStorageIndexEntry[]> {
+		if (scope.type === "path") {
+			const row = await this.#readIndexPath(scope.path);
+			return row ? [row] : [];
+		}
+		const cwd = process.cwd();
+		const fallbackMtimeMs = Date.now();
+		const filePrefix = this.#fileKey("");
+		const seen = new Set<string>();
+		const rows: SessionStorageIndexEntry[] = [];
+		// Raw keys may be relative or contain dot segments/mixed separators. Only
+		// scanning the requested literal prefix would silently miss legacy aliases.
+		// Every directory read scans owned key identifiers, never unrelated sizes,
+		// titles or contents. MATCH does not bound Redis's keyspace traversal.
+		for await (const keys of this.#scanFileKeys()) {
+			const paths: string[] = [];
+			for (const key of keys) {
+				const file = key.slice(filePrefix.length);
+				if (!sessionScopeContains(scope, file, cwd) || seen.has(file)) continue;
+				seen.add(file);
+				paths.push(file);
+			}
+			for (const row of await Promise.all(paths.map(key => this.#readIndexPath(key, fallbackMtimeMs)))) {
+				if (row) rows.push(row);
+			}
+		}
+		return rows;
+	}
+
+	async #readIndexPath(path: string, fallbackMtimeMs = Date.now()): Promise<SessionStorageIndexEntry | undefined> {
+		const result = await this.#client.send("EVAL", [
+			READ_INDEX_SCRIPT,
+			"3",
+			this.#fileKey(path),
+			this.#metaKey(),
+			this.#titleMetaKey(),
+			path,
+		]);
+		if (!Array.isArray(result) || result.length === 0) return undefined;
+		const mtimeMs = result[1] === null || result[1] === false ? Number.NaN : Number(result[1]);
+		const title = decodeTitleMeta(typeof result[2] === "string" ? result[2] : undefined);
+		return {
+			path,
+			size: Number(result[0]),
+			mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : fallbackMtimeMs,
+			title: title?.title,
+			titleSource: title?.source,
+			titleUpdatedAt: title?.updatedAt,
+		};
 	}
 
 	readFull(path: string): Promise<string | null> {

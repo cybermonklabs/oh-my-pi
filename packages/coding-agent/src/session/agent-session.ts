@@ -15832,7 +15832,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
 			if (options?.preserveLocalCwd) {
-				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
+				await this.sessionManager.setCwdWithoutRelocationAsync(previousSessionState.cwd);
 			} else {
 				if (!options?.onCwdChange && path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
 					throw SESSION_CWD_CHANGE_REJECTED;

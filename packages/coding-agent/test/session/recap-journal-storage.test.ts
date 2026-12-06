@@ -43,7 +43,11 @@ describe("the idle recap journal", () => {
 			journals: true,
 			open: async () => {
 				sqliteClient = new SQL(`sqlite://${path.join(dirs.dir, "s.db")}`);
-				return SessionManager.create(dirs.cwd, undefined, await SqlSessionStorage.create({ client: sqliteClient }));
+				return SessionManager.createAsync(
+					dirs.cwd,
+					undefined,
+					await SqlSessionStorage.create({ client: sqliteClient }),
+				);
 			},
 		},
 		{
