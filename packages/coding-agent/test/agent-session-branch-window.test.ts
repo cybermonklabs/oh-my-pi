@@ -3081,14 +3081,34 @@ describe("AgentSession: interleavings at the branch window", () => {
 		});
 		const aborted = session.abort();
 		await reached(atCleanup.promise, "abort to finish its cancellation and goal cleanup before its advisor move");
+		// Claim, abort's advisor move and claim callback, in the order they run. Abort registered its continuation on
+		// `resumeAbort` when it awaited it, so this later reaction runs right after abort's tail, which reaches its
+		// advisor move and `finally` with no await.
+		const order: string[] = [];
+		void resumeAbort.promise.then(() => {
+			order.push("abort move");
+		});
 		const realPrompt = Agent.prototype.prompt as AgentPromptSignature;
 		const claimThenResumeAbort: AgentPromptSignature = function (input, imagesOrOptions, options) {
 			const claimed = realPrompt.call(this, input, imagesOrOptions, options);
+			order.push("claim");
 			// Queued ahead of the claim loop's one-microtask probe, before the claim callback marks the batch.
 			resumeAbort.resolve();
 			return claimed;
 		};
 		vi.spyOn(session.agent, "prompt").mockImplementationOnce(claimThenResumeAbort);
+		const promptWithRetry = TurnRecovery.prototype.promptAgentWithIdleRetry;
+		vi.spyOn(TurnRecovery.prototype, "promptAgentWithIdleRetry").mockImplementationOnce(function (
+			this: TurnRecovery,
+			...args: Parameters<TurnRecovery["promptAgentWithIdleRetry"]>
+		) {
+			const onClaimed = args[3];
+			args[3] = () => {
+				order.push("claim callback");
+				onClaimed?.();
+			};
+			return promptWithRetry.apply(this, args);
+		});
 		session.queueDeferredMessage({
 			role: "custom",
 			customType: "advisor",
@@ -3099,6 +3119,7 @@ describe("AgentSession: interleavings at the branch window", () => {
 		});
 		await reached(aborted, "abort's advisor move to run between the claim and its callback");
 		await reached(session.waitForIdle(), "the claimed hidden turn to settle");
+		expect(order).toEqual(["claim", "abort move", "claim callback"]);
 		expect(claims).toEqual(["prompt"]);
 		expect(model.requests).toHaveLength(1);
 		expect(model.texts()[0]?.filter(text => text === advice)).toHaveLength(1);
