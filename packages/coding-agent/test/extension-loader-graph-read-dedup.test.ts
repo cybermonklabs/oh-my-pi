@@ -109,7 +109,7 @@ describe("Extension Loader Graph Read Dedup", () => {
 		const entry = path.join(root, "entry.ts");
 		fs.writeFileSync(entry, 'export { default } from "test-dep";');
 
-		const realpath = spyOn(fs.promises, "realpath");
+		const realpath = spyOn(fs.realpathSync, "native");
 		try {
 			const graph = await __collectLegacyPiExtensionSourcesForTests(entry);
 			expect(graph.has(target)).toBe(true);

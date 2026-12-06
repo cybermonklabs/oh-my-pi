@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- A legacy extension's source file that one load reaches in more than one way (a relative import and a package import, or an import and a `require()`) is now evaluated once per load, so its module-level state and `instanceof` checks hold; before, the second way could evaluate a second copy of the file, and a reload could keep serving the old copy to that way. A `require()` through any function an extension file gets (Bun's `require`, `import.meta.require`, a `createRequire` with any base, or the CommonJS `require`), whatever the call form or specifier, reaches the load's copy of a file of the extension and the native module of any other target
 
 ## [19.4.5] - 2026-12-05
 

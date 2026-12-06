@@ -33,6 +33,7 @@ afterAll(async () => {
 /**
  * Each template is the source with `<I>` / `<R>` marking specifiers the rewrite pins to the import /
  * require target; in the source both read `"tracked-dep"`, and an unmarked `"tracked-dep"` must stay.
+ * `<B>` / `</B>` mark a callee the rewrite wraps in the `createRequire` binder; the source drops them.
  */
 const rewriteCases: Array<[name: string, template: string[]]> = [
 	[
@@ -149,7 +150,7 @@ const rewriteCases: Array<[name: string, template: string[]]> = [
 			'import { createRequire as makeNodeRequire } from "node:module";',
 			'import * as nodeModule from "node:module";',
 			"const direct = makeNodeRequire(import.meta.url)(<R>);",
-			'const viaModule = nodeModule.createRequire("./anchor")(<R>);',
+			'const viaModule = <B>nodeModule.createRequire</B>("./anchor")("tracked-dep");',
 			'const relative = makeNodeRequire(import.meta.url)("./sibling");',
 			"const createRequire = () => makeRequire;",
 			'const shadowed = createRequire(import.meta.url)("tracked-dep");',
@@ -159,9 +160,18 @@ const rewriteCases: Array<[name: string, template: string[]]> = [
 	],
 ];
 
-const sourceOf = (template: string[]) => template.join("\n").replace(/<[IR]>/g, '"tracked-dep"');
+const sourceOf = (template: string[]) =>
+	template
+		.join("\n")
+		.replace(/<[IR]>/g, '"tracked-dep"')
+		.replace(/<\/?B>/g, "");
 const expectedOf = (template: string[]) =>
-	template.join("\n").replaceAll("<I>", JSON.stringify(importTarget)).replaceAll("<R>", JSON.stringify(requireTarget));
+	template
+		.join("\n")
+		.replaceAll("<I>", JSON.stringify(importTarget))
+		.replaceAll("<R>", JSON.stringify(requireTarget))
+		.replaceAll("<B>", "globalThis.__ompLegacyPiBindCreateRequire(")
+		.replaceAll("</B>", ")");
 const rewrite = (source: string) => __rewriteLegacyExtensionSourceForTests(source, rewriteImporter);
 
 describe("legacy Pi Babel AST behavior baseline", () => {
