@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { type ExtensionPathEntry, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import {
 	partitionStartupExtensions,
 	recordStartupVerdicts,
@@ -64,23 +64,24 @@ describe("startup-deferred extensions", () => {
 		expect(loaded.errors).toEqual([]);
 		await recordStartupVerdicts(storage, loaded.extensions);
 
-		const paths = [toolOnly, withShortcut, ...drawing, todoBackend, neverLoaded];
+		const scoped = (paths: string[]): ExtensionPathEntry[] => paths.map(path => ({ path, scope: "project" }));
+		const paths = scoped([toolOnly, withShortcut, ...drawing, todoBackend, neverLoaded]);
 		const partition = (todoBackendId: string) =>
 			partitionStartupExtensions(storage, paths, kit.dir.path(), todoBackendId);
 		expect(await partition("native")).toEqual({
-			eager: [withShortcut, ...drawing, neverLoaded],
-			deferred: [toolOnly, todoBackend],
+			eager: scoped([withShortcut, ...drawing, neverLoaded]),
+			deferred: scoped([toolOnly, todoBackend]),
 		});
 		expect(await partition("demo")).toEqual({
-			eager: [withShortcut, ...drawing, todoBackend, neverLoaded],
-			deferred: [toolOnly],
+			eager: scoped([withShortcut, ...drawing, todoBackend, neverLoaded]),
+			deferred: scoped([toolOnly]),
 		});
 
 		// An edited source may now register something startup needs: load it eagerly again.
 		fs.appendFileSync(toolOnly, "\n// edited\n");
 		expect(await partition("native")).toEqual({
-			eager: [toolOnly, withShortcut, ...drawing, neverLoaded],
-			deferred: [todoBackend],
+			eager: scoped([toolOnly, withShortcut, ...drawing, neverLoaded]),
+			deferred: scoped([todoBackend]),
 		});
 	});
 
@@ -95,7 +96,7 @@ describe("startup-deferred extensions", () => {
 			eventBus,
 			disableExtensionDiscovery: undefined,
 			preloadedExtensions: await loadExtensions([eagerPath], kit.dir.path(), eventBus),
-			deferredExtensionPaths: [deferredPath],
+			deferredExtensionPaths: [{ path: deferredPath, scope: "project" }],
 			rules: [],
 			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
@@ -108,7 +109,20 @@ describe("startup-deferred extensions", () => {
 		expect(session.getAllToolNames()).toContain("deferred_probe");
 		expect(session.getEnabledToolNames()).toContain("deferred_probe");
 		expect(fs.readFileSync(logPath, "utf8")).toBe("eager\ndeferred\n");
-		// Subagents and forks inherit the deferred source like an eager one.
-		expect(session.extensionPaths).toContain(deferredPath);
+
+		// A caller that forwards only project-scoped sources hands the deferred one to an in-process child elsewhere;
+		// had its scope fallen back to explicit, the child would start without the tool.
+		const childDir = kit.dir.join("child");
+		await fs.promises.mkdir(childDir);
+		const child = await kit.start({
+			cwd: childDir,
+			parentTaskPrefix: "deferred-child",
+			preloadedPreparedExtensions: session.preparedExtensions?.filter(prepared => prepared.scope === "project"),
+			toolNames: ["read"],
+		});
+		expect(child.getEnabledToolNames()).toContain("deferred_probe");
+		const tool = child.getToolByName("deferred_probe");
+		if (!tool) throw new Error("deferred_probe was not registered in the child");
+		expect((await tool.execute("deferred-child", {})).content).toEqual([{ type: "text", text: "ok" }]);
 	});
 });

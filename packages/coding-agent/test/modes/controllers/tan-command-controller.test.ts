@@ -427,7 +427,15 @@ describe("TanCommandController", () => {
 	it.each([
 		[
 			"prepared extensions",
-			[{ path: "/ext/provider.ts", resolvedPath: "/ext/provider.ts", factory: null, error: null }],
+			[
+				{
+					path: "/ext/provider.ts",
+					scope: "explicit",
+					resolvedPath: "/ext/provider.ts",
+					factory: null,
+					error: null,
+				},
+			],
 		],
 		["an empty prepared list", []],
 	] as [string, PreparedExtension[]][])(
@@ -439,7 +447,7 @@ describe("TanCommandController", () => {
 				configured: [],
 				configuredLevel: "user",
 			};
-			const extensionPaths = ["/ext/provider.ts"];
+			const extensionPaths = [{ path: "/ext/provider.ts", scope: "explicit" }];
 			const tan = await dispatch("chase the tangent", {
 				context: { preparedExtensions: prepared, effectiveExtensionRoots, extensionPaths },
 			});

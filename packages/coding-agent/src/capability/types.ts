@@ -149,9 +149,9 @@ export interface SourceMeta {
 	/** Whether this came from user-level, project-level, or native config */
 	level: "user" | "project" | "native";
 	/**
-	 * Registry or CLI source that supplied a plugin root, when the provider
-	 * tracks it (currently `claude-plugins`: `"omp"` for omp's own registry,
-	 * `"plugin-dir"` for `--plugin-dir`).
+	 * Source that supplied a plugin or extension-package root, when tracked.
+	 * `claude-plugins` uses `"omp"` for omp's own registry and `"plugin-dir"` for
+	 * `--plugin-dir`; `omp-plugins` hooks use `"explicit"`, `"configured"` or `"installed"`.
 	 */
 	origin?: string;
 	/**

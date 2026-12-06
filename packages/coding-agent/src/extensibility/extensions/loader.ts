@@ -23,6 +23,7 @@ import { type Hook, hookCapability } from "../../capability/hook";
 import { isServiceTierFamily, isServiceTierForFamily } from "../../config/service-tier";
 import { loadCapability } from "../../discovery";
 import { getExtensionNameFromPath } from "../../discovery/helpers";
+import { isOwnPackageRootHook } from "../../discovery/omp-extension-roots";
 import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
@@ -49,10 +50,13 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	ExtensionFactory,
+	ExtensionPathEntry,
 	ExtensionRuntime as IExtensionRuntime,
+	ExtensionScope,
 	LoadExtensionsResult,
 	MessageRenderer,
 	PreparedExtension,
+	PreparedExtensionInput,
 	ProviderConfig,
 	RegisteredCommand,
 	ShortcutConflict,
@@ -62,6 +66,7 @@ import type {
 	ToolInfo,
 	TranscriptPresenter,
 } from "./types";
+import { toExtensionPathEntry } from "./types";
 
 installLegacyPiSpecifierShim();
 
@@ -531,8 +536,12 @@ async function runExtensionFactory(
 	}
 }
 
-/** Import one extension module and resolve its factory without binding it to a session. */
-export async function importExtensionModule(extensionPath: string, cwd: string): Promise<PreparedExtension> {
+/** Import one source and retain its scope; bare paths are explicit. */
+export async function importExtensionModule(
+	input: string | ExtensionPathEntry,
+	cwd: string,
+): Promise<PreparedExtension> {
+	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
@@ -541,16 +550,23 @@ export async function importExtensionModule(extensionPath: string, cwd: string):
 		if (typeof factory !== "function") {
 			return {
 				path: extensionPath,
+				scope,
 				factory: null,
 				resolvedPath,
 				error: `Extension does not export a valid factory function: ${extensionPath}`,
 			};
 		}
 
-		return { path: extensionPath, factory, resolvedPath, error: null };
+		return { path: extensionPath, scope, factory, resolvedPath, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { path: extensionPath, factory: null, resolvedPath, error: `Failed to load extension: ${message}` };
+		return {
+			path: extensionPath,
+			scope,
+			factory: null,
+			resolvedPath,
+			error: `Failed to load extension: ${message}`,
+		};
 	}
 }
 
@@ -594,7 +610,7 @@ export async function loadExtensionFromFactory(
 }
 
 /**
- * Load extensions from paths.
+ * Load extensions from source entries; bare paths are explicit.
  *
  * Module import (the dominant cold-start cost — file I/O plus module
  * evaluation) runs concurrently across extensions; factory binding then runs
@@ -602,7 +618,7 @@ export async function loadExtensionFromFactory(
  * (last-wins collisions, shared runtime flag defaults) stay deterministic.
  */
 export async function loadExtensions(
-	paths: string[],
+	paths: readonly (string | ExtensionPathEntry)[],
 	cwd: string,
 	eventBus?: EventBus,
 	runtime?: IExtensionRuntime,
@@ -617,7 +633,7 @@ export async function loadExtensions(
  * live session's runtime so they share its flag values and wired actions.
  */
 export async function bindPreparedExtensions(
-	preparedExtensions: readonly PreparedExtension[],
+	preparedInputs: readonly PreparedExtensionInput[],
 	cwd: string,
 	eventBus?: EventBus,
 	runtime: IExtensionRuntime = new ExtensionRuntime(),
@@ -625,6 +641,7 @@ export async function bindPreparedExtensions(
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
 	const resolvedEventBus = eventBus ?? new EventBus();
+	const preparedExtensions = preparedInputs.map(prepared => toExtensionPathEntry(prepared));
 
 	for (const prepared of preparedExtensions) {
 		const { extension, error } = await bindExtension(prepared.path, prepared, cwd, resolvedEventBus, runtime);
@@ -643,7 +660,7 @@ export async function bindPreparedExtensions(
 		extensions,
 		errors,
 		runtime,
-		preparedExtensions: [...preparedExtensions],
+		preparedExtensions,
 	};
 }
 
@@ -760,35 +777,34 @@ export interface DiscoverExtensionPathOptions {
 	includeAmbientHooks?: boolean;
 }
 
+/** Deduplicate by real file, retaining a lexical key for missing paths. */
+export async function extensionPathKey(extPath: string): Promise<string> {
+	const resolved = path.resolve(extPath);
+	return fs.realpath(resolved).catch(() => resolved);
+}
+
 export async function discoverExtensionPaths(
 	configuredPaths: string[],
 	cwd: string,
 	disabledExtensionIds?: string[],
 	options: DiscoverExtensionPathOptions = {},
-): Promise<string[]> {
-	const allPaths: string[] = [];
-	const seen = new Set<string>();
+): Promise<ExtensionPathEntry[]> {
+	const entries: ExtensionPathEntry[] = [];
+	const byKey = new Map<string, ExtensionPathEntry>();
 	const disabled = new Set(disabledExtensionIds ?? []);
 	const loadOptions = disabledExtensionIds ? { cwd, disabledExtensions: disabledExtensionIds } : { cwd };
 
 	const isDisabledName = (name: string): boolean => disabled.has(`extension-module:${name}`);
 
-	// Key on the real file so a symlink and its target load once, e.g. an
-	// extensions/ symlink plus the same file passed with --extension. Missing
-	// paths keep their lexical key so the loader still reports them.
-	const addPath = async (extPath: string): Promise<void> => {
-		const resolved = path.resolve(extPath);
-		const key = await fs.realpath(resolved).catch(() => resolved);
-		if (!seen.has(key)) {
-			seen.add(key);
-			allPaths.push(extPath);
-		}
-	};
-
-	const addPaths = async (paths: string[]): Promise<void> => {
-		for (const extPath of paths) {
-			if (isDisabledName(getExtensionNameFromPath(extPath))) continue;
-			await addPath(extPath);
+	const addPath = async (extPath: string, scope: ExtensionScope): Promise<void> => {
+		const key = await extensionPathKey(extPath);
+		const found = byKey.get(key);
+		if (!found) {
+			const entry = { path: extPath, scope };
+			byKey.set(key, entry);
+			entries.push(entry);
+		} else if (scope === "explicit") {
+			found.scope = scope;
 		}
 	};
 
@@ -805,7 +821,7 @@ export async function discoverExtensionPaths(
 			providers: ["native"],
 		});
 		for (const ext of discovered.items) {
-			await addPath(ext.path);
+			await addPath(ext.path, ext.level);
 		}
 	}
 
@@ -816,26 +832,34 @@ export async function discoverExtensionPaths(
 	if (ambient) {
 		if (options.includeAmbientHooks !== false) {
 			const hooks = await loadCapability<Hook>(hookCapability.id, loadOptions);
-			for (const hookPath of hooks.items
-				.map(hook => hook.path)
-				.filter(hookPath => isExtensionFile(path.basename(hookPath)))) {
-				await addPath(hookPath);
+			for (const hook of hooks.items.filter(item => isExtensionFile(path.basename(item.path)))) {
+				await addPath(hook.path, isOwnPackageRootHook(hook._source) ? "explicit" : hook.level);
 			}
 		}
 	} else {
 		for (const configuredPath of configuredPaths) {
-			await addPaths(await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd)));
+			for (const hookPath of await discoverHooksInPackageRoot(resolvePath(configuredPath, cwd))) {
+				if (isDisabledName(getExtensionNameFromPath(hookPath))) continue;
+				await addPath(hookPath, "explicit");
+			}
 		}
 	}
 
-	// 3–4. Installed-plugin entries (ambient only), then explicitly configured
-	// paths. Configured file paths bypass the disabled-name filter.
-	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: ambient })) {
+	// 3. Installed-plugin entries keep the plugin's install scope.
+	if (ambient) {
+		for (const module of await listPackageExtensionModules([], cwd, { plugins: true })) {
+			if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
+			await addPath(module.path, module.level);
+		}
+	}
+	// 4. Configured paths are explicit, regardless of the setting's level.
+	// Configured files still bypass the disabled-name filter.
+	for (const module of await listPackageExtensionModules(configuredPaths, cwd, { plugins: false })) {
 		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
-		await addPath(module.path);
+		await addPath(module.path, "explicit");
 	}
 
-	return allPaths;
+	return entries;
 }
 
 /**

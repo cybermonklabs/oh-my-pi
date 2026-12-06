@@ -114,8 +114,8 @@ describe("disabledExtensions runtime filtering", () => {
 		const [disabledRow] = await moduleRows(disabledIds);
 		expect([disabledRow?.state, disabledRow?.disabledReason]).toEqual(["disabled", "item-disabled"]);
 		const loaded = await discoverExtensionPaths([...roots.configured], project, disabledIds);
-		expect(loaded).not.toContain(hello);
-		expect(loaded).toContain(loose);
+		expect(loaded.map(entry => entry.path)).not.toContain(hello);
+		expect(loaded).toContainEqual({ path: loose, scope: "explicit" });
 	});
 
 	test("omits a package module the package's hook factory already loads", async () => {
@@ -139,14 +139,19 @@ describe("disabledExtensions runtime filtering", () => {
 				.map(row => row.id);
 
 		// Hook discovery adds the file first, so the module id cannot unload it: no row.
-		expect(await discoverExtensionPaths([fleet], project, ["extension-module:guard"])).toContain(guard);
+		expect(await discoverExtensionPaths([fleet], project, ["extension-module:guard"])).toContainEqual({
+			path: guard,
+			scope: "explicit",
+		});
 		expect(await moduleIds([])).toEqual([]);
 
 		// With the hook disabled, only the package lane loads the file and the module id gates it.
 		const hookOff = ["hook:pre:guard:guard.ts"];
 		expect(await moduleIds(hookOff)).toEqual(["extension-module:guard"]);
-		expect(await discoverExtensionPaths([fleet], project, [...hookOff, "extension-module:guard"])).not.toContain(
-			guard,
-		);
+		expect(
+			(await discoverExtensionPaths([fleet], project, [...hookOff, "extension-module:guard"])).map(
+				entry => entry.path,
+			),
+		).not.toContain(guard);
 	});
 });

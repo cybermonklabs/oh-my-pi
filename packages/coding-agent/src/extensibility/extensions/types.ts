@@ -2750,16 +2750,37 @@ export interface Extension {
 	registersProviders?: boolean;
 }
 
+/** Where an extension was found, or `inline` for a caller-supplied factory. */
+export type ExtensionScope = "project" | "user" | "explicit" | "inline";
+
+/** An extension source with its discovery scope, forwarded between sessions. */
+export interface ExtensionPathEntry {
+	path: string;
+	scope: ExtensionScope;
+}
+
 /**
  * Imported extension factory detached from any session runtime. The same
  * prepared module may be rebound to multiple session-scoped ExtensionAPI
- * instances without evaluating its module graph again.
+ * instances without evaluating its module graph again. Keeps its discovery scope.
  */
-export interface PreparedExtension {
-	path: string;
+export interface PreparedExtension extends ExtensionPathEntry {
 	resolvedPath: string;
 	factory: ExtensionFactory | null;
 	error: string | null;
+}
+
+/** Host-built prepared inputs without scope are explicit. */
+export type PreparedExtensionInput = Omit<PreparedExtension, "scope"> & { scope?: ExtensionScope };
+
+/** Normalize public legacy inputs without mutating caller-owned objects. */
+export function toExtensionPathEntry(input: PreparedExtensionInput): PreparedExtension;
+export function toExtensionPathEntry(input: string | ExtensionPathEntry): ExtensionPathEntry;
+export function toExtensionPathEntry(
+	input: string | ExtensionPathEntry | PreparedExtensionInput,
+): ExtensionPathEntry | PreparedExtensionInput {
+	if (typeof input === "string") return { path: input, scope: "explicit" };
+	return input.scope === undefined ? { ...input, scope: "explicit" } : input;
 }
 
 /** Result of loading extensions. */

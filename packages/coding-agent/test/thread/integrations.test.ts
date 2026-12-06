@@ -14,7 +14,7 @@ import { MCPManager } from "../../src/mcp/manager";
 import type { MCPStdioServerConfig } from "../../src/mcp/types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry } from "../../src/registry/agent-registry";
-import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
+import { createMCPProxyTools, type SubagentRunOptions } from "../../src/task/executor";
 import { isMainThread } from "../../src/thread/identity";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
@@ -235,7 +235,7 @@ describe("integrations thread service", () => {
 		let artifacts = path.join(dir, "artifacts-a");
 		const local: LocalProtocolOptions = { getArtifactsDir: () => artifacts, getSessionId: () => "parent" };
 		const roots = { explicit: ["/ext"], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
-		const options: ExecutorOptions = {
+		const options: SubagentRunOptions = {
 			cwd: dir,
 			agent: { name: "probe", description: "probe", systemPrompt: "", source: "bundled" },
 			task: "t",
@@ -266,19 +266,28 @@ describe("integrations thread service", () => {
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
 	}, 20_000);
 
-	it("re-binds a parent-prepared extension against the worker's own ExtensionAPI", async () => {
-		const prepared = await importExtensionModule(path.join(FIXTURES, "integrations-extension.ts"), dir);
+	it("re-binds scoped prepared extensions in the worker and again after a real codec round trip", async () => {
+		const file = path.join(FIXTURES, "integrations-extension.ts");
+		const prepared = await importExtensionModule({ path: file, scope: "user" }, dir);
 		expect(prepared.error).toBeNull();
 		const local = await bindPreparedExtensions([prepared], dir);
 		expect(local.extensions.flatMap(extension => [...extension.commands.keys()])).toEqual(["thread-main"]);
 
-		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["thread-worker"], errors: [] });
+		const remote = await probe.bindExtensions([prepared], dir);
+		expect(remote.commands).toEqual(["thread-worker"]);
+		expect(remote.errors).toEqual([]);
+		// A caller that forwards only user-scoped sources keeps this module only while its scope survives both crossings.
+		const userScoped = remote.preparedExtensions.filter(entry => entry.scope === "user");
+		const rebound = await bindPreparedExtensions(userScoped, dir);
+		expect(rebound.errors).toEqual([]);
+		expect(rebound.extensions.flatMap(extension => [...extension.commands.keys()])).toEqual(["thread-main"]);
 	}, 20_000);
 
 	it("binds module-backed extensions in the worker and reports, once, an inline factory it cannot import", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const inline: PreparedExtension = {
 			path: "<inline-0>",
+			scope: "inline",
 			resolvedPath: "<inline-0>",
 			factory: function sdkInlineFactory(pi) {
 				pi.registerCommand("inline-hook", { description: "SDK inline factory", handler: async () => {} });
@@ -289,10 +298,9 @@ describe("integrations thread service", () => {
 
 		// Two worker-hosted spawns: neither treats the `<inline-0>` source id as a module to import.
 		for (let spawn = 0; spawn < 2; spawn++) {
-			expect(await probe.bindExtensions([inline, fileBacked], dir)).toEqual({
-				commands: ["thread-worker"],
-				errors: [],
-			});
+			const remote = await probe.bindExtensions([inline, fileBacked], dir);
+			expect(remote.commands).toEqual(["thread-worker"]);
+			expect(remote.errors).toEqual([]);
 		}
 		// The lost hooks are reported by the parent once, naming the extension, not dropped silently.
 		const reports = warn.mock.calls.filter(([, context]) => context?.extension === inline.path);

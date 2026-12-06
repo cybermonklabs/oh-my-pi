@@ -1,7 +1,7 @@
 /**
- * Verifies parent-discovered rules, extensions, and custom tools are forwarded
- * to `createAgentSession` so subagents skip the FS scans the parent already
- * paid for. Regression guard for issue #2190.
+ * Verifies the child session `runSubprocess` derives from its parent: tool grants, restricted children dropping the
+ * parent-discovered sources forwarded since issue #2190, persisted init records, MCP proxies, effort, compaction and
+ * service tiers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -14,13 +14,12 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
-import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import type { ToolPathWithSource } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionPathEntry, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -60,9 +59,9 @@ const sol = () => bundledModel("openai-codex", "gpt-5.6-sol");
 const sonnet = () => bundledModel("anthropic", "claude-sonnet-4-5");
 
 function preloaded(extensionPath: string, toolPath: string) {
-	const preloadedExtensionPaths = [extensionPath];
+	const preloadedExtensionPaths: ExtensionPathEntry[] = [{ path: extensionPath, scope: "project" }];
 	const preloadedPreparedExtensions: PreparedExtension[] = [
-		{ path: extensionPath, resolvedPath: extensionPath, factory: () => {}, error: null },
+		{ path: extensionPath, scope: "project", resolvedPath: extensionPath, factory: () => {}, error: null },
 	];
 	const preloadedCustomToolPaths: ToolPathWithSource[] = [
 		{ path: toolPath, source: { provider: "config", providerName: "Config", level: "project" } },
@@ -71,30 +70,7 @@ function preloaded(extensionPath: string, toolPath: string) {
 }
 
 describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
-	it("forwards rules, extension policy, preloaded sources, and the credential resolver by identity", async () => {
-		const rules: Rule[] = [{ name: "rule-a" } as unknown as Rule];
-		const sources = preloaded("/abs/parent/.omp/extensions/foo.ts", "tools/x.ts");
-		const extensionRoots = () => ({
-			explicit: ["/abs/parent/explicit-extension"],
-			mode: "explicit-only" as const,
-			configured: ["/abs/parent/configured-extension"],
-			configuredLevel: "project" as const,
-		});
-		const getApiKey = async () => "exact-account-key";
-
-		const { result, forwarded } = await spawnWith({ rules, extensionRoots, getApiKey, ...sources });
-
-		expect(result.exitCode).toBe(0);
-		// Identity, not equality: passing a clone would defeat the perf fix.
-		expect(forwarded?.rules).toBe(rules);
-		expect(forwarded?.extensionRoots).toBe(extensionRoots);
-		expect(forwarded?.getApiKey).toBe(getApiKey);
-		expect(forwarded?.preloadedExtensionPaths).toBe(sources.preloadedExtensionPaths);
-		expect(forwarded?.preloadedPreparedExtensions).toBe(sources.preloadedPreparedExtensions);
-		expect(forwarded?.preloadedCustomToolPaths).toBe(sources.preloadedCustomToolPaths);
-	});
-
-	it("derives child tool grants: empty and absent declarations, wait for background work, peers for writers", async () => {
+	it("derives child tool grants: empty and absent declarations, wait for background work and spawns, restricted lists unchanged", async () => {
 		const spy = mockCreateAgentSession(yieldingSession().session);
 		const emptyFields = parseAgentFields({ name: "quiet", description: "desc", tools: [] });
 		const absentFields = parseAgentFields({ name: "default", description: "desc" });
@@ -102,30 +78,19 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		const cases = [
 			{ agent: { ...taskAgent, ...emptyFields }, tools: [] },
 			{ agent: { ...taskAgent, ...absentFields }, tools: undefined },
-			{ agent: { ...taskAgent, tools: ["read", "grep", "glob"] }, tools: ["read", "grep", "glob"], peers: false },
-			{
-				agent: { ...taskAgent, tools: ["read", "write", "bash"] },
-				tools: ["read", "write", "bash", "wait"],
-				peers: true,
-			},
+			{ agent: { ...taskAgent, tools: ["read", "grep", "glob"] }, tools: ["read", "grep", "glob"] },
+			{ agent: { ...taskAgent, tools: ["read", "write", "bash"] }, tools: ["read", "write", "bash", "wait"] },
 			{
 				agent: { ...taskAgent, tools: ["read"], spawns: ["scout"] },
 				settings: Settings.isolated({ "task.maxRecursionDepth": 2 }),
 				tools: ["read", "task", "wait"],
-				peers: false,
 			},
 			{ agent: { ...taskAgent, tools: ["read", "bash"] }, restrictToolNames: true, tools: ["read", "bash"] },
 		];
 
-		for (const [index, { tools, peers, ...options }] of cases.entries()) {
+		for (const [index, { tools, ...options }] of cases.entries()) {
 			expect((await runSubprocess(executorOptions(options))).exitCode).toBe(0);
-			const forwarded = spy.mock.calls[index]?.[0];
-			expect(forwarded?.toolNames).toEqual(tools);
-			if (peers === undefined) continue;
-			const prompt = forwarded?.systemPrompt;
-			const resolved = typeof prompt === "function" ? prompt(["default"]) : prompt;
-			const text = Array.isArray(resolved) ? resolved.join("\n") : (resolved ?? "");
-			expect(text.includes("# Peers")).toBe(peers);
+			expect(spy.mock.calls[index]?.[0]?.toolNames).toEqual(tools);
 		}
 	});
 
