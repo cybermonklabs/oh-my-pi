@@ -40,8 +40,9 @@
 //! A program the lookup found whose `exec` still fails (a `#!` interpreter
 //! past `NAME_MAX`, a file busy being written) is the shell's diagnostic,
 //! unless the command asked to hear of it
-//! ([`ShellCommand::refusal_as_error`]: `env`): then the shell prints nothing
-//! and the utility gets the error, which it reports in its own words.
+//! ([`ShellCommand::refusal_as_error`]: `env`, `flock`, `entr`, `watchexec`
+//! and `direnv exec`): then the shell prints nothing and the utility gets
+//! the error, which it reports in its own words.
 
 use std::{
 	ffi::OsStr,

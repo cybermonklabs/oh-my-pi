@@ -1778,3 +1778,107 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
 }
+
+/// The process that holds [`busy_program`]'s copy open for writing; it is
+/// killed, by its own pid, when dropped.
+#[cfg(target_os = "linux")]
+struct Holder(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Holder {
+	fn drop(&mut self) {
+		let _ = self.0.kill();
+		let _ = self.0.wait();
+	}
+}
+
+/// A copy of `/bin/true` at `bin/busy` that `execve` refuses with `ETXTBSY`
+/// (`Text file busy`) while the returned holder runs: a shell that opened
+/// it for writing on fd 3, then became `sleep`. A `cp` child makes the
+/// copy, so neither write descriptor is ever this process's: a child that
+/// another test forks meanwhile holds none, and no other test's run fails
+/// with `Text file busy`. `None`, with a `skipped:` line, only where the
+/// copy runs and exits 0 instead.
+#[cfg(target_os = "linux")]
+fn busy_program(bin: &Path) -> Option<Holder> {
+	use std::io::BufRead as _;
+
+	let program = bin.join("busy");
+	let mut copy = std::process::Command::new("cp");
+	let copied = copy.arg("/bin/true").arg(&program).status();
+	assert!(matches!(&copied, Ok(status) if status.success()), "cp /bin/true: {copied:?}");
+	let child = std::process::Command::new("sh")
+		.args(["-c", "exec 3>>\"$1\" && echo open && exec sleep 600", "sh"])
+		.arg(&program)
+		.stdin(std::process::Stdio::null())
+		.stdout(std::process::Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut holder = Holder(child);
+	let mut opened = io::BufReader::new(holder.0.stdout.take().unwrap());
+	let mut line = String::new();
+	opened.read_line(&mut line).unwrap();
+	assert_eq!(line, "open\n", "the holder of {}", program.display());
+	match std::process::Command::new(&program).status() {
+		Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => Some(holder),
+		Ok(status) if status.success() => {
+			eprintln!("skipped: execve of a file open for writing gave {status:?}, not ETXTBSY");
+			None
+		},
+		ran => panic!("execve of a file open for writing gave {ran:?}, expected ETXTBSY"),
+	}
+}
+
+/// Runs `command` in a new directory holding `a.txt`, with its `bin` first
+/// on `PATH`, where `busy` is a program `execve` refuses with `ETXTBSY`
+/// ([`busy_program`]), and asserts its status, stdout and stderr. Returns
+/// early only where `busy` runs and exits 0 instead.
+#[cfg(target_os = "linux")]
+async fn assert_busy(command: &str, expected: (i32, &str, &str)) {
+	let (_dir, root) = watched_dir();
+	let bin = root.join("bin");
+	std::fs::create_dir(&bin).unwrap();
+	let Some(_holder) = busy_program(&bin) else {
+		return;
+	};
+	let line = format!("PATH={}:$PATH; {command}", bin.display());
+	let ran = run(&mut session_in(&root, &[]), &line).await;
+	assert_eq!((ran.status, ran.stdout.as_str(), ran.stderr.as_str()), expected, "{command}");
+}
+
+/// `flock` reports a command `execve` refuses (`ETXTBSY`) as util-linux's
+/// `flock` does, with status 69, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flock_reports_a_busy_program_in_its_own_words() {
+	let stderr = "flock: failed to execute busy: Text file busy\n";
+	assert_busy("flock lock busy", (69, "", stderr)).await;
+}
+
+/// `entr` reports a utility `execve` refuses (`ETXTBSY`) as entr's does,
+/// with status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn entr_reports_a_busy_utility_in_its_own_words() {
+	let stderr = "entr: exec busy: Text file busy\n";
+	assert_busy("printf 'a.txt\\n' | entr -nz busy", (1, "", stderr)).await;
+}
+
+/// `watchexec` reports a command `execve` refuses (`ETXTBSY`) in the form
+/// of its own missing-program case, with the refusal's words, and exits
+/// 126; the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watchexec_reports_a_busy_program_as_a_missing_one() {
+	let stderr = "[Running: busy]\nwatchexec: busy: Text file busy\n[Command exited with 126]\n";
+	assert_busy("watchexec -1 -n busy", (126, "", stderr)).await;
+}
+
+/// `direnv exec` reports a command `execve` refuses (`ETXTBSY`) as
+/// direnv's does, with status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direnv_exec_reports_a_busy_program_in_its_own_words() {
+	let stderr = "\u{1b}[31mdirenv: error text file busy\u{1b}[0m\n";
+	assert_busy("direnv exec . busy", (1, "", stderr)).await;
+}
