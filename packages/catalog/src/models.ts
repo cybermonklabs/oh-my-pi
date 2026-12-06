@@ -220,6 +220,9 @@ export function calculateCost<TApi extends Api>(model: Model<TApi>, usage: Usage
 	return calculateUsageCost(model.cost, usage, timestamp);
 }
 
+/** Lifetime a prompt-cache write is billed at: five minutes or one hour. */
+export type CacheLifetime = "5m" | "1h";
+
 /**
  * Price cache-write tokens, honoring the TTL breakdown when the provider reports one.
  *

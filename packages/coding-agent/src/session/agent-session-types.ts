@@ -28,6 +28,7 @@ import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
+import type { AnySetting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
@@ -37,6 +38,7 @@ import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { ExtensionRunner, PreparedExtension } from "../extensibility/extensions";
+import type { AgentSession } from "./agent-session";
 import type { CacheWarmer } from "./cache-warmer";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
@@ -50,6 +52,7 @@ import type { XdevState } from "../tools/xdev";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
 import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
 import type { CostGateApi } from "./cost-gate";
+import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
 import type { SessionManager } from "./session-manager";
 
 /** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
@@ -201,8 +204,13 @@ export interface AgentSessionConfig {
 	disableExtensionDiscovery?: boolean;
 	/** Cost gate of the session tree; refuses this session's model requests at `session.maxCost`. */
 	costGate?: CostGateApi;
-	/** Whether the session spawn policy permits the read-only `scout` subagent. Defaults to true. */
-	scoutAllowedBySpawnPolicy?: boolean;
+	/**
+	 * The session tree's cyber-policy closure; a subagent receives its root's. Without one the session
+	 * owns a closure of its own, which only its own prompts from a person end.
+	 */
+	cyberPolicyClosure?: CyberPolicyClosureApi;
+	/** The session's spawn policy (an agent's `spawns` frontmatter): which agents it may spawn. Defaults to `*`, any. */
+	spawns?: string;
 	/** Whether the caller explicitly requested yolo/auto-approve behavior for this session. */
 	autoApprove?: boolean;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */
@@ -350,6 +358,19 @@ export interface AgentSessionConfig {
 	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	/** Each setting the startup system prompt's build read, with the value it read: a bound prompt holds their changes. */
+	baseSettingsRead?: ReadonlyMap<AnySetting, unknown>;
+	/**
+	 * Digest of the prompt inputs the operator gives explicitly, or undefined when they cannot be compared; a
+	 * resumed transcript's stored prompt is sent again only while it is unchanged.
+	 */
+	operatorPromptDigest?: string;
+	/**
+	 * The session a `/tan` clone forks while that session withholds a change (`TanCommandController`): the clone's
+	 * fixed system prompt is that session's build, so a prompt the copied transcript stores is restored under that
+	 * session's operator inputs, not the clone's.
+	 */
+	tanParent?: AgentSession;
 	/** Tools mounted under `xd://`, for `/tools` display. */
 	getXdevToolEntries?: () => Array<{ name: string; summary: string }>;
 	/** `xd://` presentation state backed by the canonical tool map. */
@@ -439,8 +460,20 @@ export interface AgentSessionConfig {
 	autoTitle?: boolean;
 }
 
+/**
+ * Where a piece of input came from, set only where it crosses the session's outer boundary.
+ * `"outside"`: a person, or the harness or an RPC client on their behalf (typed input, an RPC
+ * prompt, steer, follow-up or skill command, the CLI's initial message, the `.`/`c` continue, an
+ * extension relaying a person's turn). Anything else, unset included, came from inside the session:
+ * its extensions, loops, job results, queued drains, other agents. Only outside input ends the
+ * session's cyber-policy closure.
+ */
+export type InputOrigin = "outside" | "inside";
+
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/** Where this prompt came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -450,8 +483,8 @@ export interface PromptOptions {
 	 */
 	runCommands?: boolean;
 	/**
-	 * Reject with `PromptDroppedError` when the prompt is dropped before
-	 * reaching the agent, instead of resolving `true` (default: false).
+	 * Reject with `PromptDroppedError` when `prompt()` or `promptCustomMessage()`
+	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
 	/** Image attachments. */
@@ -468,6 +501,8 @@ export interface PromptOptions {
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Caller correlation id recorded as `tag` on the user message this prompt submits (see `sendUserInput`). */
+	tag?: string;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -521,6 +556,8 @@ export interface DroppedPrompt {
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
+	/** Where this follow-up came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -533,6 +570,8 @@ export interface FollowUpOptions {
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
+	/** Where this steer came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
@@ -545,6 +584,8 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** Where this message came from; see {@link InputOrigin}. Default: inside. */
+	origin?: InputOrigin;
 }
 
 /** Result from a handoff operation. */
@@ -557,6 +598,8 @@ export interface HandoffResult {
 export interface SessionHandoffOptions {
 	autoTriggered?: boolean;
 	signal?: AbortSignal;
+	/** `"outside"` when a person or an RPC client asked for this handoff; see {@link InputOrigin}. */
+	origin?: InputOrigin;
 }
 
 /** Result from cycleModel(). */
