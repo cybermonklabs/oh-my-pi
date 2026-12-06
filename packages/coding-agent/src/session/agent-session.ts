@@ -1157,6 +1157,20 @@ function isEvalActivity(message: AgentMessage): boolean {
 	);
 }
 
+/** Removes, in place, one occurrence for each entry of `removed`, the earliest first, and keeps the rest in order. */
+function removeOccurrences(messages: AgentMessage[], removed: readonly AgentMessage[]): void {
+	if (removed.length === 0) return;
+	const left = new Map<AgentMessage, number>();
+	for (const message of removed) left.set(message, (left.get(message) ?? 0) + 1);
+	let kept = 0;
+	for (const message of messages) {
+		const count = left.get(message) ?? 0;
+		if (count > 0) left.set(message, count - 1);
+		else messages[kept++] = message;
+	}
+	messages.length = kept;
+}
+
 export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
@@ -1283,6 +1297,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#pendingNextTurnMessagesValue;
 	}
 	set #pendingNextTurnMessages(messages: CustomMessage[]) {
+		// A mark never outlives its occurrence: occurrences that leave the queue take their marks along (a taker that
+		// holds them moved them first, see #holdNextTurnMarks).
+		for (const message of this.#pendingNextTurnMessagesValue) {
+			const marks = this.#putBackNextTurn.get(message);
+			if (!marks) continue;
+			const left = messages.filter(queued => queued === message).length;
+			if (left === 0) this.#putBackNextTurn.delete(message);
+			else if (marks.length > left) marks.length = left;
+		}
 		this.#pendingNextTurnMessagesValue = messages;
 		this.#wakeQueueDrainWaiters();
 	}
@@ -1674,8 +1697,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The first-entry branch whose awaited `newSession()` may already have switched the manager. */
 	#branchMove: { fromSessionId: string; generation: number } | undefined;
 	/**
-	 * One generation mark for each occurrence a failed drain puts back during a branch commit.
-	 * A switch removes the occurrences it replaced, from the queue or from a claim that took them.
+	 * One generation mark for each queued occurrence a failed drain put back during a branch commit after taking it
+	 * before that branch cleared the queue. A taker holds the marks of what it took (#holdNextTurnMarks) until it puts
+	 * the occurrences back or they leave with it, so a switch removes the occurrences it replaced, from the queue or
+	 * from a claim that took them, and never a later use of the same message.
 	 */
 	readonly #putBackNextTurn = new WeakMap<AgentMessage, number[]>();
 	#sessionTransitionDepth = 0;
@@ -7011,18 +7036,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Removes the earliest occurrences with marks below the cutoff, in place. Each removal consumes one mark.
-	 * Returns the removed occurrences in order, or undefined if none were stale.
+	 * Removes the earliest occurrences with marks below the cutoff, in place. Each removal consumes one mark of `marks`
+	 * (the queue's, or those a taker holds). Returns the removed occurrences in order, or undefined if none were stale.
 	 */
-	#takeStaleNextTurn(messages: AgentMessage[]): AgentMessage[] | undefined {
+	#takeStaleNextTurn(
+		messages: AgentMessage[],
+		marks: Pick<WeakMap<AgentMessage, number[]>, "get"> = this.#putBackNextTurn,
+	): AgentMessage[] | undefined {
 		if (this.#branchCutoff === 0) return undefined;
 		let taken: AgentMessage[] | undefined;
 		let kept = 0;
 		for (const message of messages) {
-			const marks = this.#putBackNextTurn.get(message);
-			const stale = marks ? marks.findIndex(generation => generation < this.#branchCutoff) : -1;
-			if (marks && stale !== -1) {
-				marks.splice(stale, 1);
+			const own = marks.get(message);
+			const stale = own ? own.findIndex(generation => generation < this.#branchCutoff) : -1;
+			if (own && stale !== -1) {
+				own.splice(stale, 1);
 				taken ??= [];
 				taken.push(message);
 			} else {
@@ -7031,6 +7059,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		messages.length = kept;
 		return taken;
+	}
+
+	/** Moves the marks of `taken`, occurrences that just left the queue, to `held`, which their taker keeps. */
+	#holdNextTurnMarks(taken: readonly AgentMessage[], held: Map<AgentMessage, number[]>): void {
+		for (const message of taken) {
+			const marks = this.#putBackNextTurn.get(message);
+			if (!marks) continue;
+			this.#putBackNextTurn.delete(message);
+			held.set(message, [...(held.get(message) ?? []), ...marks]);
+		}
+	}
+
+	/**
+	 * Marks occurrences a drain put back into the queue: each takes back the mark it held, and, when `generation` is
+	 * given and a branch commit is open, each unmarked one gets it, so a switch removes it.
+	 */
+	#markPutBackNextTurn(
+		putBack: readonly AgentMessage[],
+		held: ReadonlyMap<AgentMessage, number[]>,
+		generation: number | undefined,
+	): void {
+		const mark = this.#branchCommits.size > 0 ? generation : undefined;
+		const counts = new Map<AgentMessage, number>();
+		for (const message of putBack) counts.set(message, (counts.get(message) ?? 0) + 1);
+		for (const [message, count] of counts) {
+			const marks = (held.get(message) ?? []).slice(0, count);
+			if (mark !== undefined) while (marks.length < count) marks.push(mark);
+			if (marks.length === 0) continue;
+			const queued = this.#putBackNextTurn.get(message);
+			if (queued) queued.push(...marks);
+			else this.#putBackNextTurn.set(message, marks);
+		}
 	}
 
 	/**
@@ -10782,6 +10842,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			taskSignal?: AbortSignal;
 			/** Records stale occurrences a hidden drain must leave out if it puts its batch back. */
 			takenStale?: AgentMessage[];
+			/** The marks a hidden drain holds for its batch; this prompt's own take of the queue adds those it takes. */
+			nextTurnMarks?: Map<AgentMessage, number[]>;
 		},
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
@@ -10907,6 +10969,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			for (const msg of takenNextTurn) {
 				messages.push(msg);
 			}
+			// The marks of what this turn took leave the queue with it; its claim removes stale occurrences by them.
+			const nextTurnMarks = options?.nextTurnMarks ?? new Map<AgentMessage, number[]>();
+			this.#holdNextTurnMarks(takenNextTurn, nextTurnMarks);
 			this.#pendingNextTurnMessages = [];
 
 			// Auto-read @filepath mentions
@@ -11108,7 +11173,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						waitsForAgentRun = true;
 						return "wait-for-agent-run";
 					}
-					const takenStale = this.#takeStaleNextTurn(messages);
+					const takenStale = this.#takeStaleNextTurn(messages, nextTurnMarks);
 					if (takenStale) {
 						for (const stale of takenStale) options?.takenStale?.push(stale);
 						// If the drain's last message was stale, it needs another input from its batch to run.
@@ -12116,9 +12181,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		const queuedMessages = [...this.#pendingNextTurnMessages];
+		// The batch takes its occurrences' marks along; its claim removes its stale occurrences by them.
+		const marks = new Map<AgentMessage, number[]>();
+		this.#holdNextTurnMarks(queuedMessages, marks);
 		this.#pendingNextTurnMessages = [];
 		// A switch after this take could not remove the batch's stale occurrences from the queue.
 		const cutoffAtTake = this.#branchCutoff;
+		// A branch closes its commit and clears the queue in one step: a branch that does so after this take, or a
+		// session change, would have cleared the batch too.
+		const clearsAtTake = this.#branchCommitsClosed;
+		const sessionGeneration = this.#sessionGeneration;
 		const message = queuedMessages[queuedMessages.length - 1];
 		if (!message) {
 			return;
@@ -12127,39 +12199,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const prependMessages = queuedMessages.slice(0, -1);
 		const textContent = this.#getCustomMessageTextContent(message);
 		const takenStale: AgentMessage[] = [];
+		// Leaves the queue as it would be without this take. The occurrences the claim removed as stale stay out, and
+		// so do those a switch since the take made stale. With no clear since the take, the rest go back as they were.
+		// After one, a failed batch goes back only if its transcript stays, and a branch commit still open marks it so
+		// the switch removes it; a dropped batch does not go back.
+		const putBack = (failed: boolean): void => {
+			const cleared = this.#branchCommitsClosed !== clearsAtTake || this.#sessionGeneration !== sessionGeneration;
+			if (cleared && (!failed || branch.generation < this.#currentBranchCutoff())) return;
+			removeOccurrences(queuedMessages, takenStale);
+			if (this.#branchCutoff > cutoffAtTake) this.#takeStaleNextTurn(queuedMessages, marks);
+			this.#pendingNextTurnMessages = [...queuedMessages, ...this.#pendingNextTurnMessages];
+			this.#markPutBackNextTurn(queuedMessages, marks, cleared ? branch.generation : undefined);
+		};
+		let branchDropped = false;
 		try {
-			await this.#promptWithMessage(message, textContent, branch, {
+			const sent = await this.#promptWithMessage(message, textContent, branch, {
 				prependMessages,
 				skipPostPromptRecoveryWait: true,
 				taskSignal,
 				takenStale,
+				nextTurnMarks: marks,
+				onPromptDropped: () => {
+					branchDropped = true;
+				},
 			});
+			if (sent !== true && branchDropped) putBack(false);
 		} catch (error) {
-			// Put the original batch back unless its transcript was replaced. Marks let a switch remove
-			// its stale occurrences even if another turn has already taken them from the queue.
-			if (branch.generation >= this.#currentBranchCutoff()) {
-				if (takenStale.length > 0) {
-					// The claim already consumed these marks, so leave the removed occurrences out.
-					const left = new Map<AgentMessage, number>();
-					for (const stale of takenStale) left.set(stale, (left.get(stale) ?? 0) + 1);
-					let kept = 0;
-					for (const queued of queuedMessages) {
-						const count = left.get(queued) ?? 0;
-						if (count > 0) left.set(queued, count - 1);
-						else queuedMessages[kept++] = queued;
-					}
-					queuedMessages.length = kept;
-				}
-				if (this.#branchCutoff > cutoffAtTake) this.#takeStaleNextTurn(queuedMessages);
-				this.#pendingNextTurnMessages = [...queuedMessages, ...this.#pendingNextTurnMessages];
-				if (this.#branchCommits.size > 0) {
-					for (const queued of queuedMessages) {
-						const marks = this.#putBackNextTurn.get(queued);
-						if (marks) marks.push(branch.generation);
-						else this.#putBackNextTurn.set(queued, [branch.generation]);
-					}
-				}
-			}
+			// Leave the hidden next-turn messages queued for the next explicit prompt.
+			putBack(true);
 			throw error;
 		}
 	}
