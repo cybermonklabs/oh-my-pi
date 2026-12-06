@@ -458,8 +458,9 @@ export async function initDb(): Promise<Database> {
 			reparseModifiedSince(database, ORIGIN_BACKFILL_KEY, ORIGIN_SINCE_MS);
 		})();
 	}
-	// The rows an older writer stored after the migration, without origins: each sync repairs their sessions
-	// (`prepareSessionSync`), so the index is empty unless such a writer ran since the last sync.
+	// The rows an older writer stored after the migration, without origins: each sync repairs their sessions from
+	// their journals (`prepareSessionSync`). After a repair whose journals were readable, the index is empty until such
+	// a writer runs again; the rows of a deleted journal cannot be reconciled and stay in it.
 	db.run("CREATE INDEX IF NOT EXISTS idx_messages_origin_missing ON messages(session_file) WHERE origin IS NULL");
 	if (!messageColumns.some(column => column.name === "premium_requests")) {
 		db.run("ALTER TABLE messages ADD COLUMN premium_requests REAL NOT NULL DEFAULT 0");
@@ -1160,8 +1161,12 @@ export function getDataVersion(): number | null {
 /**
  * Start a sync: drop the cursors of the sessions holding a row that an older writer stored without its
  * origin, so this sync derives them again as for any lost cursor. Each row gets its origin, and a marked
- * copy's row yields to its call's first stored row. Reads only the partial index of such rows, which is
- * empty unless an older writer ran since the last sync. Returns whether a reconciliation replay is pending.
+ * copy's row yields to its call's first stored row. Reads only the partial index of such rows; after a
+ * repair whose journals were readable, it is empty until an older writer runs again. The repair has two
+ * limits. A copy written before `copyOf` existed carries no marker, so its row stays a call of its own. A
+ * deleted journal cannot be derived again, so its rows keep their NULL origin and their usage and stay in the
+ * index: each later sync finds them again without reading another journal or dropping another session's
+ * cursor for them. Returns whether a reconciliation replay is pending.
  */
 export function prepareSessionSync(): boolean {
 	if (!db) return false;

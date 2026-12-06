@@ -125,7 +125,27 @@ All non-header entries include:
 
 Recovery copies have optional `copyOf`, the original entry's id. A copy of a copy keeps that same origin, its usage fields, and its cache-refresh metadata. Whole-journal accounting counts the first entry for each `copyOf ?? id`; active-branch accounting still reads the active copy. Forks preserve the marker, so a fork without the original counts its first retained copy once. Older builds can read the optional field but ignore it and double-count usage when both original and copy are present.
 
-`omp stats` stores a call's logical `origin` (`copyOf ?? id`) beside its physical `entry_id` in `stats.db`. Its first-writer fork guard counts `(origin, timestamp)` once across journals and within a journal: the first stored row owns the call, and request details and reply links keep physical ids. Copied tails stay incremental. The migration that adds the column fills existing rows with `origin = entry_id` and, once, derives again the transcripts modified since 2026-12-06T07:53:12Z, the author time of the commit that first wrote recovery copies, which did not yet write `copyOf`; so a marked copy that an older reader stored as a call of its own yields to its call's first stored row. The column is nullable, so an older writer that omits it can still insert rows. Each sync derives again the sessions holding rows with a NULL origin, found through a partial index that stays empty unless an older writer ran, so those rows get their origins and duplicates leave the first stored row. Copies written before the `copyOf` marker existed carry no marker and remain indistinguishable from separate calls.
+`omp stats` stores a call's logical `origin` (`copyOf ?? id`) beside its physical `entry_id` in `stats.db`.
+Its fork guard counts `(origin, timestamp)` once across journals and within a journal.
+The first stored row owns the call, while request details and reply links keep physical ids.
+Copied tails stay incremental.
+
+The origin-column migration fills existing rows with `origin = entry_id`.
+The migration also re-derives transcripts modified since 2026-12-06T07:53:12Z once.
+Marked copies cached by an older reader then yield to their call's first stored row.
+The floor is the author time of the commit that first wrote recovery copies, before those copies carried `copyOf`.
+The nullable column lets older writers continue to insert rows.
+Each sync finds their NULL-origin rows through a partial index and re-derives only those sessions.
+If every indexed row's journal is readable, the repair empties the index until an older writer inserts such rows again.
+
+A readable source journal is the repair's prerequisite.
+The repair has two limits:
+
+- Copies written before `copyOf` existed have no marker and cannot be distinguished from separate calls.
+- A deleted journal's cached NULL-origin rows cannot be reconciled.
+  They keep their NULL origins and stored usage in the partial index.
+  Later syncs find them again, without re-reading other journals, changing other sessions' cursors or logging a warning because of those rows.
+  The sync succeeds and processes other sessions normally.
 
 ## Entry Taxonomy
 

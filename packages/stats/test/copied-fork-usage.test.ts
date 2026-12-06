@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
 import { syncAllSessions } from "@oh-my-pi/omp-stats/aggregator";
 import { closeDb, getFileOffsets, getRecentRequests, initDb, insertMessageStats } from "@oh-my-pi/omp-stats/db";
 import * as parser from "@oh-my-pi/omp-stats/parser";
 import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
-import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, getStatsDbPath, logger } from "@oh-my-pi/pi-utils";
 import type { MessageStatsInput } from "@oh-my-pi/omp-stats/types";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
@@ -375,5 +376,80 @@ describe("copied model calls an older writer stored", () => {
 			cursors: getFileOffsets(journals.files),
 			missing,
 		}).toEqual({ ...repaired, missing: { rows: 0 } });
+	});
+
+	it("guard: keeps a deleted journal's rows as an older writer stored them, and each later sync reads no journal, moves no cursor and logs no warning", async () => {
+		const journals = await syncedCopies("--tmp--legacy-deleted-journal");
+		const [deleted, ...readable] = journals.files;
+		const database = await initDb();
+		const olderRows = await parsedRows(deleted);
+		database.query("DELETE FROM messages WHERE session_file = ?").run(deleted);
+		storeAsOlderWriter(database, olderRows);
+		await fs.rm(deleted);
+		const untouchedCursors = getFileOffsets(readable);
+		const asStored = {
+			session_file: deleted,
+			origin: null,
+			input_tokens: once.input,
+			output_tokens: once.output,
+			cost_total: once.cost,
+		};
+		const state = () => ({
+			totals: totals(),
+			requests: storedRequests(),
+			cursors: getFileOffsets(journals.files),
+			unreconciled: database
+				.query(
+					`SELECT session_file, entry_id, origin, input_tokens, output_tokens, cost_total
+					FROM messages INDEXED BY idx_messages_origin_missing WHERE origin IS NULL ORDER BY entry_id`,
+				)
+				.all(),
+		});
+		const before = state();
+		const warnings: logger.LogEvent[] = [];
+		const stopCapture = logger.registerLogSink(event => {
+			if (event.level === "warn" || event.level === "error") warnings.push(event);
+		});
+		const reads = spyOn(parser, "parseSessionFile");
+		const sync = async (files?: readonly string[]) => {
+			reads.mockClear();
+			await syncAllSessions({ workers: 1, files });
+			return { reads: reads.mock.calls.map(([file]) => file).sort(), ...state() };
+		};
+		try {
+			// Only the deleted journal needs repair. Even its first sync leaves every readable journal untouched.
+			const { reads: repairReads, ...repaired } = await sync(journals.files);
+			expect({
+				reads: repairReads,
+				totals: repaired.totals,
+				requests: repaired.requests,
+				calls: storedCalls(),
+				unreconciled: repaired.unreconciled,
+				otherCursors: getFileOffsets(readable),
+			}).toEqual({
+				reads: [],
+				totals: before.totals,
+				requests: before.requests,
+				calls: [...journals.calls, [firstCopy.id, deleted]].sort(),
+				unreconciled: [
+					{ ...asStored, entry_id: firstCopy.id },
+					{ ...asStored, entry_id: "same-original" },
+				],
+				otherCursors: untouchedCursors,
+			});
+			// Each later sync start finds those rows again: a full sync, which no longer lists the journal, and a sync
+			// that still names it.
+			const later = [await sync(), await sync(journals.files)];
+			expect({ later, warnings }).toEqual({
+				later: [
+					{ reads: [], ...repaired },
+					{ reads: [], ...repaired },
+				],
+				warnings: [],
+			});
+		} finally {
+			reads.mockRestore();
+			stopCapture();
+		}
 	});
 });
