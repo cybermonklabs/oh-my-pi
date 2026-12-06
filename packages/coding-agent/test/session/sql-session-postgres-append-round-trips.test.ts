@@ -1,12 +1,13 @@
 /**
  * An append on PostgreSQL takes three round trips on a warm pooled
- * connection, from the store's call to its return, whatever the size of its
- * batch: the opening, the read-only read and the lease fence in one simple
- * query that carries the store's own identifiers and no content; one
- * statement whose values are all bound (the size check, the row's growth,
- * the parts, the id row of bytes that land at offset 0 or complete the
- * header line, the references); `COMMIT`. Its error cases give the errors
- * they gave in more round trips, and write nothing.
+ * connection, from the store's call to its return, for a batch whose parts
+ * fit the bound of one statement's bytes (1,023 MiB): the opening, the
+ * read-only read and the lease fence in one simple query that carries the
+ * store's own identifiers and no content; one statement whose values are all
+ * bound (the size check, the row's growth, the parts, the id row of bytes
+ * that land at offset 0 or complete the header line, the references);
+ * `COMMIT`. Its error cases give the errors they gave in more round trips,
+ * and write nothing.
  *
  * Counted through a counting proxy in this process
  * (`../helpers/postgres-counting-proxy.ts`): one round trip is one
@@ -14,9 +15,11 @@
  * connection, where the client prepares it in a round trip of its own. The
  * store's pool holds one connection, so every append meets the statements an
  * earlier one prepared. Runs when `OMP_TEST_SQL_POSTGRES_URL` names a
- * throwaway PostgreSQL database by host and port.
+ * throwaway PostgreSQL database by host and port; the plpgsql case also needs
+ * `OMP_TEST_SQL_POSTGRES_NO_PLPGSQL_URL`, and the encoding cases
+ * `OMP_TEST_SQL_POSTGRES_ASCII_URL` and `OMP_TEST_SQL_POSTGRES_LATIN1_URL`.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import {
 	SessionLeaseLostError,
@@ -26,14 +29,21 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, getBlobsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { type CountingProxy, type StatementRecord, startCountingProxy } from "../helpers/postgres-counting-proxy";
 import { type LeaseDb, openLeaseDb, rejection, STILL, transcript } from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
+/** A database where the login is no superuser and may not use plpgsql (USAGE on it revoked from PUBLIC). */
+const NO_PLPGSQL_URL = process.env.OMP_TEST_SQL_POSTGRES_NO_PLPGSQL_URL;
+/** Databases created `ENCODING 'SQL_ASCII'` and `ENCODING 'LATIN1'`. */
+const ASCII_URL = process.env.OMP_TEST_SQL_POSTGRES_ASCII_URL;
+const LATIN1_URL = process.env.OMP_TEST_SQL_POSTGRES_LATIN1_URL;
 const ID = "01a1f600-0000-7000-8000-000000000001";
 const TIMEOUT = 60_000;
+/** The warning of each connection the store closes because no transaction can repair it. */
+const REPAIR_WARNING = "SqlSessionStorage closed a PostgreSQL connection it cannot repair";
 /** A title slot, appended alone before the header in the id row cases. */
 const SLOT = serializeTitleSlot({ title: "Slot", source: "user", updatedAt: "2026-12-05T00:00:03.000Z" });
 
@@ -66,10 +76,13 @@ interface Rig extends AsyncDisposable {
 	measure(run: () => Promise<unknown>): Promise<Measured>;
 }
 
-/** `connection`: start parameters of the store's connections (a superuser may set `max_stack_depth` there). */
+/**
+ * `connection`: start parameters of the store's connections (a superuser may set `max_stack_depth` there);
+ * `statementBytes`: the store's `pgAppendStatementBytes`.
+ */
 async function openRig(
 	url: string,
-	options: { claims?: boolean; connection?: Record<string, string> } = {},
+	options: { claims?: boolean; connection?: Record<string, string>; statementBytes?: number } = {},
 ): Promise<Rig> {
 	const db = await openLeaseDb("postgres", url);
 	const target = new URL(url);
@@ -85,6 +98,7 @@ async function openRig(
 		leaseTable: db.leaseTable,
 		claims,
 		lease: STILL,
+		pgAppendStatementBytes: options.statementBytes,
 	});
 	const file = path.join(db.dir.path(), "sessions", "-append-", `2026-12-05T00-00-00-000Z_${ID}.jsonl`);
 	const release = claims ? await storage.acquireSessionClaim?.(ID, file) : undefined;
@@ -157,10 +171,13 @@ function expectThreeRoundTrips(measured: Measured, table: string, claimed: boole
 	expect(first?.params).toEqual([]);
 	expect(opening).not.toContain("marker-");
 	expect(opening).not.toContain("append-round-trips");
-	// The check of the read-only default, which raises before the fence runs on a default the store honours.
+	// The check of the read-only default, which fails before the fence runs on a default the store honours, in plain
+	// SQL: a login may have no procedural language.
 	expect(opening).toContain(
-		"; DO $omp$BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only' ",
+		"; SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' THEN 'omp_read_only_default' ELSE '0' END " +
+			"AS integer) FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only'",
 	);
+	expect(opening).not.toContain("; DO ");
 	if (claimed) {
 		expect(opening).toMatch(
 			new RegExp(
@@ -458,6 +475,9 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 			const header = (id: string, extra = ""): string =>
 				`{"type":"session","version":3,"id":"${id}","timestamp":"2026-11-17T00:00:00.000Z","cwd":"/project"${extra}}\n`;
 			const nested = (levels: number): string => `,"deep":${"[".repeat(levels - 1)}${"]".repeat(levels - 1)}`;
+			// A first line shaped as a title slot with `v` written as given: a slot only where JSON.parse reads it as 1.
+			const slotWithV = (v: string): string =>
+				`{"type":"title","v":${v},"title":"T","updatedAt":"2026-12-05T00:00:00.000Z","pad":""}\n`;
 			const cases: Array<{ name: string; body: string; statement: "decides" | "leaves it to the store" }> = [
 				{ name: "an id holding U+FFFF", body: header(`${ID}\uffff`), statement: "decides" },
 				{
@@ -474,6 +494,21 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				{ name: "nested 65 levels", body: header(ID, nested(65)), statement: "leaves it to the store" },
 				{ name: "nested 1,000 levels", body: header(ID, nested(1000)), statement: "leaves it to the store" },
 				{ name: "nested 1,001 levels", body: header(ID, nested(1001)), statement: "decides" },
+				{
+					name: "a title slot whose v JSON.parse reads as 1 (1.0000000000000001), then the header",
+					body: slotWithV("1.0000000000000001") + header(ID),
+					statement: "decides",
+				},
+				{
+					name: "a first line whose v JSON.parse reads as no 1 (1.0000000000000003), then a header",
+					body: slotWithV("1.0000000000000003") + header(ID),
+					statement: "decides",
+				},
+				{
+					name: "an id of 100 characters past U+FFFF (200 UTF-16 units in 400 bytes)",
+					body: header("😀".repeat(100)),
+					statement: "leaves it to the store",
+				},
 			];
 			const dir = path.dirname(rig.file);
 			const results: unknown[] = [];
@@ -810,6 +845,202 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 			expect(rig.storage.sessionClaimLost?.(ID)).toBe(true);
 			await writer.close().catch(() => undefined);
 			expect((await rig.db.row(rig.file))?.content).toBe(stored);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"fails an append whose fence statement fails (its lease table renamed away) with that error, once, on its own connection, writing nothing",
+		async () => {
+			// If this regresses, an error after BEGIN in the first round trip counts as a failed opening again: the
+			// store closes the connection, warns, and runs the append on up to 3 new connections.
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			const renamed = `${rig.db.table}_gone`;
+			await rig.db.sql(`ALTER TABLE ${rig.db.leaseTable} RENAME TO ${renamed}`);
+			const warn = spyOn(logger, "warn");
+			let error: unknown;
+			let measured: Measured | undefined;
+			let repairs = -1;
+			try {
+				measured = await rig.measure(async () => {
+					error = await rejection(writer.append(line(1)));
+				});
+				repairs = warn.mock.calls.filter(([message]) => message === REPAIR_WARNING).length;
+			} finally {
+				warn.mockRestore();
+				await rig.db.sql(`ALTER TABLE ${renamed} RENAME TO ${rig.db.leaseTable}`);
+			}
+			expect({
+				error,
+				shape: measured && shapeOf(measured),
+				newConnections: measured?.newConnections,
+				repairs,
+			}).toEqual({
+				error: expect.objectContaining({ errno: "42P01" }),
+				shape: { roundTrips: 2, parses: 0, statements: ["BEGIN", "COMMIT"] },
+				newConnections: 0,
+				repairs: 0,
+			});
+			await writer.close().catch(() => undefined);
+			expect((await rig.db.row(rig.file))?.content).toBe(stored);
+		},
+		TIMEOUT,
+	);
+
+	it.skipIf(!NO_PLPGSQL_URL)(
+		"appends where the login may not use plpgsql, in 3 round trips, and still refuses a read-only default the session keeps",
+		async () => {
+			// If this regresses, the read-only check uses a procedural language again, and every append of such a
+			// login fails.
+			await using rig = await openRig(NO_PLPGSQL_URL ?? "");
+			const { writer, stored } = await warmWriter(rig);
+			const measured = await rig.measure(() => writer.append(line(1)));
+			expectThreeRoundTrips(measured, rig.db.table, true);
+			await writer.close();
+			const readOnly = new SQL(rig.proxied, {
+				max: 1,
+				idleTimeout: 0,
+				connection: { default_transaction_read_only: "on" },
+			});
+			try {
+				const refusing = await SqlSessionStorage.create({
+					client: readOnly,
+					table: rig.db.table,
+					createTable: false,
+				});
+				const readOnlyWriter = refusing.openWriter(rig.file);
+				const error = await rejection(readOnlyWriter.append(line(2)));
+				expect(String(error)).toContain("default_transaction_read_only");
+				await readOnlyWriter.close().catch(() => undefined);
+			} finally {
+				await readOnly.end();
+			}
+			expect((await rig.db.row(rig.file))?.content).toBe(stored + line(1));
+		},
+		TIMEOUT,
+	);
+
+	for (const [encoding, encodedUrl] of [
+		["SQL_ASCII", ASCII_URL],
+		["LATIN1", LATIN1_URL],
+	] as const) {
+		it.skipIf(!encodedUrl)(
+			`appends on a ${encoding} database as on a UTF8 one, and leaves the id row of a header completed past offset 0 to the store's rule`,
+			async () => {
+				// If this regresses, the append statement names a character the database encoding cannot hold, which
+				// the planner folds and refuses (54000), and every append on such a database fails; or the statement
+				// reads a header there by byte and character counts that are no UTF-8 ones.
+				await using rig = await openRig(encodedUrl ?? "", { claims: false });
+				// Characters every one of these encodings holds.
+				const encoded = (n: number): string =>
+					`${JSON.stringify({ type: "custom", customType: "encoded", id: `e${n}`, data: `marker-${n} é ü ß ñ` })}\n`;
+				const header = transcript(ID, "encoded é");
+				const writer = rig.storage.openWriter(rig.file);
+				await writer.append(header);
+				const appended = shapeOf(await rig.measure(() => writer.append(encoded(1))));
+				await writer.close();
+				// The slot alone, then the header past offset 0: the statement reads no header on this database, so the
+				// store applies the rule after it.
+				const later = path.join(path.dirname(rig.file), `2026-12-05T00-00-03-000Z_${ID}.jsonl`);
+				const slotWriter = rig.storage.openWriter(later);
+				await slotWriter.append(SLOT);
+				const completed = shapeOf(await rig.measure(() => slotWriter.append(header)));
+				await slotWriter.close();
+				expect({
+					content: (await rig.db.row(rig.file))?.content,
+					ids: await idRowsOf(rig, rig.file),
+					appended,
+					later: (await rig.db.row(later))?.content,
+					laterIds: await idRowsOf(rig, later),
+					completed: {
+						first: completed.statements.slice(0, 2),
+						last: completed.statements.at(-1),
+						readAgain: completed.statements.length > 3,
+					},
+				}).toEqual({
+					content: header + encoded(1),
+					ids: [ID],
+					appended: { roundTrips: 3, parses: 0, statements: ["BEGIN", "WITH", "COMMIT"] },
+					later: SLOT + header,
+					laterIds: [ID],
+					completed: { first: ["BEGIN", "WITH"], last: "COMMIT", readAgain: true },
+				});
+			},
+			TIMEOUT,
+		);
+	}
+
+	it(
+		"splits a batch past the statement's byte bound: the statement carries the parts within it, the rest go in after it, in the same transaction",
+		async () => {
+			// If this regresses, one statement binds every part of a batch up to the largest rung, and a batch of a
+			// gigabyte makes a Bind message past PostgreSQL's 1 GiB limit, which ends the connection. Scaled down:
+			// the store's bound is 1.5 MiB here (1,023 MiB by default), and three lines of 600,000 bytes are three
+			// parts, of which two fit.
+			await using rig = await openRig(url, { statementBytes: 1536 * 1024 });
+			const { writer, stored } = await warmWriter(rig);
+			const big = (n: number): string =>
+				`${JSON.stringify({ type: "custom", customType: "big", id: `b${n}`, data: `marker-${n} ${"x".repeat(600_000)}` })}\n`;
+			// The first batch prepares the statements; the second is measured warm.
+			const first = [big(1), big(2), big(3)];
+			await queueTogether(writer, first);
+			const second = [big(4), big(5), big(6)];
+			const measured = await rig.measure(() => queueTogether(writer, second));
+			const carried = (record: StatementRecord): string[] =>
+				["marker-4", "marker-5", "marker-6"].filter(mark => record.params.some(value => value?.includes(mark)));
+			expect({
+				shape: shapeOf(measured),
+				carried: measured.statements.map(carried),
+				newConnections: measured.newConnections,
+			}).toEqual({
+				shape: { roundTrips: 4, parses: 0, statements: ["BEGIN", "WITH", "INSERT", "COMMIT"] },
+				carried: [[], ["marker-4", "marker-5"], ["marker-6"], []],
+				newConnections: 0,
+			});
+			await writer.close();
+			const content = (await rig.db.row(rig.file))?.content;
+			expect(content === stored + first.join("") + second.join("")).toBe(true);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"reads the id an append's bytes name only where it expects them at offset 0, and leaves bytes that land there unexpected to its rule after the statement",
+		async () => {
+			// If this regresses, every append parses its first 64 KiB for an id the statement uses only at offset 0,
+			// or bytes that land at offset 0 after another writer emptied the file get no row, or a wrong one.
+			await using rig = await openRig(url, { claims: false });
+			const writer = rig.storage.openWriter(rig.file);
+			const boundId = (measured: Measured): boolean | undefined =>
+				measured.statements.find(record => record.sql.startsWith("WITH size AS"))?.params.includes(ID);
+			const atStart = await rig.measure(() => writer.append(transcript(ID, "first")));
+			const later = await rig.measure(() => writer.append(line(1)));
+			// Another writer empties the file: this writer's next append lands at offset 0, where it expected the
+			// bytes after its last line.
+			const other = await rig.db.open({ claims: false });
+			await other.writeText(rig.file, "");
+			const otherId = "01a1f600-0000-7000-8000-0000000000ee";
+			const replacement = transcript(otherId, "after the emptying");
+			const unexpected = shapeOf(await rig.measure(() => writer.append(replacement)));
+			await writer.close();
+			expect({
+				boundAtStart: boundId(atStart),
+				boundLater: boundId(later),
+				unexpected: {
+					first: unexpected.statements.slice(0, 2),
+					last: unexpected.statements.at(-1),
+					readAgain: unexpected.statements.length > 3,
+				},
+				content: (await rig.db.row(rig.file))?.content,
+				ids: await idRowsOf(rig, rig.file),
+			}).toEqual({
+				boundAtStart: true,
+				boundLater: false,
+				unexpected: { first: ["BEGIN", "WITH"], last: "COMMIT", readAgain: true },
+				content: replacement,
+				ids: [otherId],
+			});
 		},
 		TIMEOUT,
 	);

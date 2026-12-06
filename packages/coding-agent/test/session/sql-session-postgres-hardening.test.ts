@@ -105,12 +105,13 @@ const READ_OPENING = pgOpening("read", NONE);
 /** The openings the store may begin a transaction with; each locks `search_path` to `pg_catalog, pg_temp`. */
 const OPENINGS: readonly string[] = [pgOpening("write", NONE), READ_OPENING];
 /**
- * An append's check of the read-only default, after its opening: it fails with the store's own SQLSTATE, OMPRO, on
- * a read-only default the session keeps, before the append's fence runs.
+ * An append's check of the read-only default, after its opening: on a read-only default the session keeps it casts
+ * the store's mark to an integer, which fails (SQLSTATE 22P02), before the append's fence runs.
  */
 const READ_ONLY_CHECK =
-	"DO $omp$BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_settings WHERE name = 'default_transaction_read_only' " +
-	"AND setting = 'on' AND reset_val = 'on') THEN RAISE EXCEPTION USING ERRCODE = 'OMPRO';END IF;END$omp$";
+	"SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' " +
+	"THEN 'omp_read_only_default' ELSE '0' END AS integer) FROM pg_catalog.pg_settings " +
+	"WHERE name = 'default_transaction_read_only'";
 /** How an append's first round trip begins: the write opening, then the read-only check, in one simple query. */
 const APPEND_BEGUN = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
 
