@@ -1427,10 +1427,10 @@ describe("system prompt of a resumed session", () => {
 		}, 30_000);
 	}
 
-	// A top-level tool the stored record names that this process never registers changes the tool list itself, which
-	// comes first in cache order: the entry cannot be read, so the stored prompt goes, and this process's own build
-	// lists the tool nowhere, `eval`'s description included, leaving no notice to take it back.
-	it("R4: a restart without a top-level tool the stored prompt lists sends this process's own build, which lists the tool nowhere", async () => {
+	// A top-level tool the stored record names that this process never registers (its extension is not loaded): the
+	// request declares it from the definition the transcript stores, as the transcript's last request did, so the cache
+	// entry stays readable and the stored prompt goes out, and the request's tail tells the model the tool is gone.
+	it("R4: a restart without a top-level tool the stored prompt lists keeps the stored prompt and tells the model the tool is gone", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-system-prompt-");
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const live = await runProcess(
@@ -1457,13 +1457,13 @@ describe("system prompt of a resumed session", () => {
 		// Precondition: the transcript's last request declared `legion` at the top level and listed it to cells.
 		expect(lastBefore.tools?.map(tool => tool.name)).toContain("legion");
 		expect(evalDescription(lastBefore)).toContain("`legion`");
-		expect(first.tools?.map(tool => tool.name)).not.toContain("legion");
-		expect(evalDescription(first)).not.toContain("`legion`");
-		const system = withoutCacheControl(first.system);
-		expect(system).not.toContain("`legion`");
-		expect(system).toContain("Build with ninja.");
-		expect(instructionSectionNotices(first)).toEqual([]);
-		expect(textOf(first.messages)).not.toContain("Tool availability changed.");
+		expect(firstPromptDifference(lastBefore, first)).toBeUndefined();
+		// The extension's tool, declared last, is the one this process never registers: the request's tail names it gone.
+		const gone = lastBefore.tools?.at(-1)?.name;
+		expect(copiesIn(first.messages.slice(lastBefore.messages.length), `No longer available: ${gone}.`)).toBe(1);
+		const notices = instructionSectionNotices(first);
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("Build with ninja.");
 	}, 30_000);
 
 	// A device the stored record names that this process never registers (its extension is not loaded): the stored
@@ -1540,24 +1540,16 @@ describe("system prompt of a resumed session", () => {
 			expect(copiesIn(opening.messages, removal)).toBe(0);
 			expect(copiesIn(withdrawn.messages, removal)).toBe(1);
 			expect(evalDescription(withdrawn)).toContain("`bash`");
-			if (available) {
-				expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(withdrawn.tools));
-				expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(withdrawn.system));
-				expect(copiesIn(first.messages, removal)).toBe(1);
-				expect(copiesIn(first.messages.slice(withdrawn.messages.length), removal)).toBe(0);
-				expect(copiesIn(first.messages.slice(withdrawn.messages.length), addition)).toBe(1);
-				expect(firstPromptDifference(withdrawn, first)).toBeUndefined();
-				expect(instructionSectionNotices(first)).toEqual([expect.stringContaining("Build with ninja.")]);
-			} else {
-				expect(textOf(first.system)).toContain("Build with ninja.");
-				expect(first.tools?.map(tool => tool.name)).toEqual(["read", "eval"]);
-				expect(evalDescription(first)).toBeDefined();
-				expect(evalDescription(first)).not.toContain("`bash`");
-				// The inherited withdrawal is history; nothing in the new request tail needs to repeat or undo it.
-				const tail = first.messages.slice(withdrawn.messages.length);
-				expect(copiesIn(tail, removal)).toBe(0);
-				expect(copiesIn(tail, addition)).toBe(0);
-			}
+			// Either way the request declares `bash` as the transcript's requests did, so it reads the cache entry.
+			expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(withdrawn.tools));
+			expect(withoutCacheControl(first.system)).toBe(withoutCacheControl(withdrawn.system));
+			expect(firstPromptDifference(withdrawn, first)).toBeUndefined();
+			expect(instructionSectionNotices(first)).toEqual([expect.stringContaining("Build with ninja.")]);
+			// The inherited withdrawal is history; the new request tail only tells a tool available again.
+			const tail = first.messages.slice(withdrawn.messages.length);
+			expect(copiesIn(first.messages, removal)).toBe(1);
+			expect(copiesIn(tail, removal)).toBe(0);
+			expect(copiesIn(tail, addition)).toBe(available ? 1 : 0);
 		}, 30_000);
 	}
 

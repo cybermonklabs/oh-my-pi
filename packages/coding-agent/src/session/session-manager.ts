@@ -7788,6 +7788,7 @@ export class SessionManager {
 		attribution: MessageAttribution | undefined = "agent",
 		timestamp?: number,
 		tag?: string,
+		startedTurn?: boolean,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({ customType, content, display, details, attribution });
 		const fresh = this.#freshEntryFields();
@@ -7800,6 +7801,7 @@ export class SessionManager {
 			details: stripInternalDetailsFields(normalized.details),
 			attribution: normalized.attribution,
 			...(tag !== undefined && { tag }),
+			...(startedTurn ? { startedTurn: true } : {}),
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider

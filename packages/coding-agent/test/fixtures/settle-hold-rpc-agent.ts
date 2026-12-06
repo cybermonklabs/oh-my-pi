@@ -22,6 +22,11 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 //   a follow-up queued on an idle session waits there, before agent_start, until the
 //   next abort or until the host takes that follow-up back; every other call reports
 //   unknown usage health at once;
+// - input containing "refuse-step4" or "hold-step4" arms a plan for the drain it starts (whose
+//   before_agent_start handler could switch the model, so its first check only holds): the
+//   drain's first usage check and its run's route choice read unknown health, and step 4 of the
+//   admission point then reads reserve, which the fail-closed reserve policy refuses
+//   ("refuse-step4"), or holds until its signal aborts after notifying "step4 held" ("hold-step4");
 // - a prompt containing "agent-followup" queues an agent-attributed follow-up on
 //   turn_start and notifies the client once it is queued;
 // - a model call whose last user message contains "long turn" stays open until the
@@ -54,6 +59,8 @@ let holdRelease: PromiseWithResolvers<void> | undefined;
 let goalHookRelease: PromiseWithResolvers<void> | undefined;
 let preflightHoldArmed = false;
 let agentFollowUpRequested = false;
+let step4Plan: "refuse" | "hold" | undefined;
+let step4Calls = 0;
 const extension = await loadExtensionFromFactory(
 	pi => {
 		pi.on("before_agent_start", async event => {
@@ -67,6 +74,15 @@ const extension = await loadExtensionFromFactory(
 		pi.on("input", event => {
 			if (event.text.includes("hold-preflight")) preflightHoldArmed = true;
 			if (event.text.includes("agent-followup")) agentFollowUpRequested = true;
+			const plan = event.text.includes("refuse-step4")
+				? "refuse"
+				: event.text.includes("hold-step4")
+					? "hold"
+					: undefined;
+			if (plan) {
+				step4Plan = plan;
+				step4Calls = 0;
+			}
 			return undefined;
 		});
 		pi.on("turn_start", () => {
@@ -123,19 +139,44 @@ const session = new AgentSession({
 		"compaction.enabled": false,
 		"retry.enabled": false,
 		"retry.usageAwareFallback": true,
+		// Only the "refuse-step4" plan reports a reserve; every other call reads unknown health.
+		"retry.usageReservePolicy": "fail-closed",
 	}),
 	modelRegistry,
 	extensionRunner,
 });
-authStorage.health.model = (_provider, { signal }) => {
-	if (!preflightHoldArmed) return Promise.resolve({ state: "unknown" as const, accounts: [] });
-	preflightHoldArmed = false;
+function holdUntilAbort(signal: AbortSignal | undefined, notice: string): Promise<never> {
 	const aborted = Promise.withResolvers<never>();
 	const release = () => aborted.reject(signal?.reason);
 	if (signal?.aborted) release();
 	else signal?.addEventListener("abort", release, { once: true });
-	session.emitNotice("info", "preflight held");
+	session.emitNotice("info", notice);
 	return aborted.promise;
+}
+authStorage.health.model = (_provider, { signal }) => {
+	if (step4Plan) {
+		// Call 1 is the drain's first check, call 2 its run's route choice, call 3 step 4 of the admission point.
+		if (++step4Calls === 3) {
+			const plan = step4Plan;
+			step4Plan = undefined;
+			if (plan === "hold") return holdUntilAbort(signal, "step4 held");
+			return Promise.resolve({
+				state: "reserve" as const,
+				accounts: [
+					{
+						credentialId: 1,
+						credentialType: "oauth" as const,
+						state: "reserve" as const,
+						remainingFraction: 0.05,
+					},
+				],
+			});
+		}
+		return Promise.resolve({ state: "unknown" as const, accounts: [] });
+	}
+	if (!preflightHoldArmed) return Promise.resolve({ state: "unknown" as const, accounts: [] });
+	preflightHoldArmed = false;
+	return holdUntilAbort(signal, "preflight held");
 };
 const originalAbort = session.abort.bind(session);
 session.abort = async (...args) => {

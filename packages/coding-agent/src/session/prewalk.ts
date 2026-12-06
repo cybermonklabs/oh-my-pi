@@ -343,6 +343,16 @@ export class PrewalkCoordinator {
 	}
 
 	/**
+	 * Whether starting a new user task ({@link beginAutoTask}) may move the model: back from an auto handoff the session
+	 * still sits on.
+	 */
+	mayMoveModelForTask(): boolean {
+		if (this.#autoMode() !== "on") return false;
+		const handoff = this.#handoff;
+		return handoff?.auto === true && this.#onHandoffTarget(handoff);
+	}
+
+	/**
 	 * Starts judging a new user task. Undefined when auto-prewalk is off for this turn or an arm already owns it.
 	 * Never rejects: a failed judgment resolves undefined, so the turn proceeds as if auto-prewalk were off.
 	 */

@@ -407,6 +407,28 @@ alongside the session. Even a session containing only
 side questions is made resumable. `--no-session` keeps history in memory only.
 Ordinary transcript export/share does not include these sidecar records.
 
+A topic's turns can send instruction-section notices: hidden notes that tell the
+model of a context or rule file, or the skill list, changed after the session's
+system prompt was built. Each follow-up replays the earlier turns with their
+notices where they were sent, so its request starts with the bytes of the
+earlier requests and reads their cached prefix. The topic keeps these notices in
+an `entry-<id>.notices` file beside its `entry-<id>.json` record. The file is
+JSON: each notice as it was sent (its full text and the section it tells), the
+turn it came before, and what it was computed against (the system prompt's
+digest, the number of main-conversation messages, and the id of the newest
+main-conversation entry). The TUI and RPC hosts write it, atomically and before
+the record, with the terminal checkpoint of a turn that answered; a turn that
+kept no notices removes it, and a failed or cancelled turn leaves it as it is. A
+follow-up, also after a restart, reads it and replays each notice before its
+turn while the system prompt and the main conversation are still the ones the
+notices were computed against; a new notice goes after the replayed history.
+Deleting the session removes the file with the topic, and a vanished record's
+leftover file is removed when a topic with that id is first written. The file
+has no `.json` suffix because older builds read every `.json` name in the
+directory as a record and would then fail to open the history; they ignore this
+file and read every topic. A topic saved without the file tells an earlier edit
+again after its replayed history, as before.
+
 Each topic uses an OS-backed cross-process lease and a revision check before an
 atomic replacement. Running turns keep their lease until a terminal checkpoint;
 another process cannot overwrite a live owner or a stale topic snapshot. A

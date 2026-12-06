@@ -3144,4 +3144,44 @@ describe("runGcCommand replay data stripping", () => {
 		expect(call.thoughtSignature).toBeUndefined();
 		expect(nestingOf(call.arguments)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
 	}, 20_000);
+
+	test("a restored partial-error reply that is the latest surviving turn keeps its record", async () => {
+		const id = Bun.randomUUIDv7();
+		const file = path.join(getSessionsDir(root), "project", `${id}.jsonl`);
+		const lines = [
+			header(id),
+			prompt("first"),
+			assistant([
+				{ type: "thinking", thinking: "old", thinkingSignature: "EqQBold" },
+				{ type: "text", text: "first answer" },
+			]),
+			prompt("second"),
+			// Failed with partial text, then another prompt followed (which got an empty 429):
+			// on resume, the partial reply is restored and is the last surviving assistant reply,
+			// so gc --strip must protect its JSONL line rather than its carrier prompt's line.
+			assistant(
+				[
+					{ type: "thinking", thinking: "partial", thinkingSignature: "EqQBpartial" },
+					{ type: "text", text: "partial output" },
+				],
+				{
+					stopReason: "error",
+					requestControls: { messageIndex: 2, effort: { topLevel: "high", tail: "low" } },
+				},
+			),
+			prompt("third"),
+			assistant([], { stopReason: "error", errorStatus: 429 }),
+		];
+		await writeTranscript(file, lines, 40);
+
+		const result = await runGcCommand({ flags: { agentDir: root, strip: true, apply: true } });
+
+		expect(result.strip).toMatchObject({ wouldStrip: 1, stripped: 1, records: 1, errors: [] });
+		const after = (await Bun.file(file).text()).split("\n").slice(0, -1);
+		expect(JSON.parse(after[2]!).message.content).toEqual([
+			{ type: "thinking", thinking: "old" },
+			{ type: "text", text: "first answer" },
+		]);
+		expect(after[4]).toBe(lines[4]);
+	});
 });

@@ -1,12 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { setLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Agent } from "../src/agent";
 import { normalizeTools } from "../src/agent-loop";
 import { toolSpecsFingerprint } from "../src/append-only-context";
+import { latestToolDeclaration } from "../src/sent-tool-definitions";
 import type { AgentTool } from "../src/types";
 import { withNativeDialectEnv } from "./helpers";
 
@@ -150,5 +152,26 @@ describe("Agent — a refused request's tool declaration", () => {
 				toolSpecsFingerprint(normalizeTools([read], { injectIntent: false }) ?? []),
 			);
 		});
+	});
+});
+
+describe("latestToolDeclaration — the failed turns a session rebuild left out", () => {
+	const declaring = (names: string[], messageIndex: number) => ({
+		messageIndex,
+		tools: { declared: names, deferred: [], active: names },
+	});
+	const user = (text: string): UserMessage => ({ role: "user", content: text, timestamp: 0 });
+
+	it("reads the declaration only a left-out failed turn holds, unless a retry's answer follows it", () => {
+		const failed: AssistantMessage = { ...reply(declaring(["probe", "read"], 2)), content: [], stopReason: "error" };
+		const prompt = user("prompt whose request failed");
+		setLeftOutTurns(prompt, [failed]);
+		const history: Message[] = [user("first prompt"), reply(declaring(["probe"], 1)), prompt];
+
+		// The live context held the failed turn after the prompt, at the tail and once a later prompt follows.
+		expect(latestToolDeclaration(history)?.declared).toEqual(["probe", "read"]);
+		expect(latestToolDeclaration([...history, user("next prompt")])?.declared).toEqual(["probe", "read"]);
+		// A retry dropped the failed turn before it asked again: its answer follows the prompt.
+		expect(latestToolDeclaration([...history, reply()])?.declared).toEqual(["probe"]);
 	});
 });

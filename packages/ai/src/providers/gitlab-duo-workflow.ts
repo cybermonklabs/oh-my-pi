@@ -23,11 +23,11 @@ import type {
 	ToolResultMessage,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { toolWireSchema } from "../utils/schema/wire";
-import { withoutDispatchHold } from "../utils/transport-fetch";
+import { withoutDispatchHold, withoutDispatchReport } from "../utils/transport-fetch";
 import chatmlHistoryNote from "./gitlab-duo-workflow-chatml-note.md" with { type: "text" };
 import { redactSensitiveCredentials } from "./transform-messages";
 
@@ -1092,7 +1092,10 @@ async function runGitLabDuoWorkflow(
 	const apiKey = options.apiKey;
 	if (!apiKey) throw new AIError.MissingApiKeyError("gitlab-duo-agent");
 	const baseUrl = normalizeGitLabBaseUrl(model.baseUrl || DEFAULT_GITLAB_BASE_URL);
-	const fetchImpl = options.fetch ?? fetch;
+	// Setup REST calls (`/api/graphql`, `/direct_access`, `/workflows`) still wait on the caller's dispatch hold,
+	// but they carry namespace and workflow identifiers rather than the conversation: the model dispatch is
+	// reported only when the WebSocket sends the model frame below (`reportDispatch(options.beforeDispatch)`).
+	const fetchImpl = options.fetch ? withoutDispatchReport(options.fetch) : fetch;
 	const providerSessionState = getGitLabDuoWorkflowProviderSessionState(
 		options.providerSessionState,
 		baseUrl,
@@ -2219,6 +2222,7 @@ export function runGitLabDuoWorkflowSocket(
 			if (holdsSend()) return;
 			try {
 				for (const frame of frames) ws.send(JSON.stringify(frame));
+				reportDispatch(options.beforeDispatch);
 			} catch (error) {
 				close();
 				settle("closed", error);

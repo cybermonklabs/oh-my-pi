@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -19,6 +19,86 @@ function lastAgentMessage(session: AgentSession): AssistantMessage {
 		throw new Error("Expected trailing assistant message");
 	}
 	return message as AssistantMessage;
+}
+
+const ZERO_USAGE = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+/**
+ * A custom row a run took as its input, which the session stores with `startedTurn: true`: a rule's injection, or a
+ * background result delivered at idle. The before-model-call gate (a cost cap) stopped that run before its first
+ * request, so no answer follows it.
+ */
+const STARTED_TURN_ROWS = [
+	["a rule injection", "ttsr-injection", "Output interrupted: violated user-defined rule."],
+	["a background result", "async-result", "Background job bg_1 finished: build ok"],
+] as const;
+
+function startedTurnRow(customType: string, content: string): AgentMessage {
+	return {
+		role: "custom",
+		customType,
+		content,
+		display: false,
+		attribution: "agent",
+		startedTurn: true,
+		timestamp: Date.now(),
+	};
+}
+
+/** Esc during the `ask` tool: the tool-calling turn, its cancelled result, then the aborted boundary. */
+function interruptedAskTurn(model: Model): AgentMessage[] {
+	return [
+		{
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call_1", name: "ask", arguments: { value: "which?" } }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: ZERO_USAGE,
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "ask",
+			content: [{ type: "text", text: "Ask tool was cancelled by the user" }],
+			isError: true,
+			timestamp: Date.now(),
+		},
+		{
+			role: "assistant",
+			content: [{ type: "text", text: "" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: ZERO_USAGE,
+			stopReason: "aborted",
+			errorMessage: "Interrupted by user",
+			timestamp: Date.now(),
+		},
+	];
+}
+
+const valueSchema = type({ value: type("string") });
+function recordingTool(name: string, executed: string[]): AgentTool<typeof valueSchema, { value: string }> {
+	return {
+		name,
+		label: name,
+		description: `${name} tool`,
+		parameters: valueSchema,
+		async execute(_toolCallId, params) {
+			executed.push(params.value);
+			return { content: [{ type: "text", text: `ok:${params.value}` }], details: params };
+		},
+	};
 }
 
 describe("AgentSession manual retry", () => {
@@ -531,6 +611,120 @@ describe("AgentSession manual retry", () => {
 		expect(delivery.role === "custom" ? delivery.customType : undefined).toBe("async-result");
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried with job result" });
 	});
+
+	/** An Anthropic session over `mock` with `messages` as its context, retries and compaction off. */
+	function startedTurnSession(
+		mock: MockModel,
+		{
+			tools = [],
+			messages = [],
+			sessionManager = SessionManager.inMemory(),
+		}: { tools?: AgentTool[]; messages?: AgentMessage[]; sessionManager?: SessionManager } = {},
+	): AgentSession {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const agent = new Agent({
+			getApiKey: requested => `${requested.provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools, messages },
+			streamFn: mock.stream,
+		});
+		const started = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
+		});
+		started.subscribe(() => {});
+		return started;
+	}
+
+	// The custom row is the last row. It is context the aborted turn trails, as it is for a row that started no turn,
+	// so the session offers the Retry of the aborted tool call and retries it with the custom row kept.
+	it.each(STARTED_TURN_ROWS)(
+		"retries an aborted tool-call turn past %s no answer followed",
+		async (_label, customType, content) => {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+			const executed: string[] = [];
+			const mock = createMockModel({ responses: [{ content: ["retried past the row"], stopReason: "stop" }] });
+			session = startedTurnSession(mock, {
+				tools: [recordingTool("ask", executed)],
+				messages: [
+					{ role: "user", content: "ask me", timestamp: Date.now() },
+					...interruptedAskTurn(model),
+					startedTurnRow(customType, content),
+				],
+			});
+
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+
+			expect(executed).toEqual([]);
+			expect(mock.calls).toHaveLength(1);
+			const messages = session.agent.state.messages;
+			expect(messages.map(message => message.role)).toEqual([
+				"user",
+				"assistant",
+				"toolResult",
+				"custom",
+				"assistant",
+			]);
+			const kept = messages[3];
+			expect(kept.role === "custom" ? kept.customType : undefined).toBe(customType);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried past the row" });
+		},
+	);
+
+	// The same after a reopen. The rebuild leaves the failed tool-call turn and its result out of the active context and
+	// carries them on the prompt, since the custom row after them started a turn: the Retry picks the carried turn. The
+	// "Retry" offer reads the stored transcript, which ends with the custom row.
+	it.each(STARTED_TURN_ROWS)(
+		"retries a stored failed tool-call turn past %s no answer followed, after a reopen",
+		async (_label, customType, content) => {
+			const mock = createMockModel({
+				responses: [
+					{
+						content: [{ type: "toolCall", name: "write", arguments: { path: "plan.md", content: "x" } }],
+						stopReason: "error",
+						errorMessage: "OpenAI completions stream stalled while waiting for the next event",
+					},
+					{ content: ["recovered past the row"], stopReason: "stop" },
+				],
+			});
+			const sessionManager = SessionManager.inMemory();
+			session = startedTurnSession(mock, { sessionManager });
+			await session.prompt("write before the row");
+			await session.waitForIdle();
+			sessionManager.appendCustomMessageEntry(
+				customType,
+				content,
+				false,
+				undefined,
+				"agent",
+				Date.now(),
+				undefined,
+				true,
+			);
+
+			const reopenedManager = SessionManager.inMemory();
+			reopenedManager.restoreState(sessionManager.captureState());
+			await session.dispose();
+			session = undefined;
+			const restoredMessages = reopenedManager.buildSessionContext().messages;
+			// The failed turn left the active context: the rebuild ends with the prompt and the custom row (stored with
+			// `startedTurn: true` where the session records that mark).
+			expect(restoredMessages.map(message => message.role)).toEqual(["user", "custom"]);
+
+			session = startedTurnSession(mock, { sessionManager: reopenedManager, messages: restoredMessages });
+			expect(session.hasAbortedToolCallTail).toBe(true);
+			await expect(session.retry()).resolves.toBe(true);
+			await session.waitForIdle();
+			expect(mock.calls).toHaveLength(2);
+			expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "recovered past the row" });
+		},
+	);
 
 	it("retries a persisted failed turn after rebuilding provider context", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");

@@ -120,7 +120,7 @@ describe("a resumed transcript whose previous process withdrew a tool the wire s
 		expect(continuesCachedPrompt(last, afterRestart)).toBe(true);
 	}, 60_000);
 
-	it("writes the cached prompt once when the resumed process no longer has the withdrawn tool", async () => {
+	it("keeps reading the cached prompt when the resumed process no longer has the withdrawn tool", async () => {
 		const dir = TempDir.createSync("@pi-restored-prompt-withdrawn-tool-");
 		cleanups.push(() => dir.remove());
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -145,8 +145,8 @@ describe("a resumed transcript whose previous process withdrew a tool the wire s
 		const last = live.requests.at(-1);
 		const [first] = resumed.requests;
 		if (!last || !first) throw new Error("Expected both processes' requests");
-		// Precondition: the resumed process declares other tools, so its first request reads none of the entry.
-		expect(withoutCacheControl(first.tools)).not.toBe(withoutCacheControl(last.tools));
+		// The resumed process declares the withdrawn tool as the transcript stores it, and reads the entry.
+		expect(withoutCacheControl(first.tools)).toBe(withoutCacheControl(last.tools));
 		// Requests whose tool definitions or system prompt differ from the request before them: each one writes the
 		// whole cached conversation.
 		let previous = last;
@@ -160,6 +160,6 @@ describe("a resumed transcript whose previous process withdrew a tool the wire s
 			}
 			previous = request;
 		}
-		expect(rewrites).toBe(1);
+		expect(rewrites).toBe(0);
 	}, 60_000);
 });
