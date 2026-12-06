@@ -1035,6 +1035,12 @@ interface BranchStamp {
 	waitEpoch: number;
 }
 
+/** Input a hidden drain may restore, plus advice abort moved out of its queue candidates. */
+interface HeldNextTurnBatch {
+	messages: CustomMessage[];
+	advisorCardsToPreserve?: CustomMessage[];
+}
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
 	finish: (error?: unknown) => void | Promise<void>;
@@ -1289,6 +1295,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessagesValue: CustomMessage[] = [];
+	/** Put-back candidates of hidden drains that have not settled; later filter writes remove candidates too. */
+	readonly #heldNextTurnBatches = new Set<HeldNextTurnBatch>();
 	#scheduledHiddenNextTurnGenerationValue: number | undefined = undefined;
 	/** Resolvers woken on any change to an input that {@link queuedMessageCount} reads, or on dispose. */
 	readonly #queueDrainWaiters = new Set<() => void>();
@@ -1308,6 +1316,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		this.#pendingNextTurnMessagesValue = messages;
 		this.#wakeQueueDrainWaiters();
+	}
+
+	#filterPendingNextTurnMessages(keep: (message: CustomMessage) => boolean): void {
+		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(keep);
+		for (const batch of this.#heldNextTurnBatches) {
+			// The prompt still owns its original input and marks until it settles. Only surviving candidates take
+			// marks back to the queue (#markPutBackNextTurn); a later use of the same object is a separate occurrence.
+			batch.messages = batch.messages.filter(keep);
+		}
+	}
+
+	/** Whether a hidden drain's put-back candidates hold a message that `match` selects. */
+	#heldNextTurnHas(match: (message: CustomMessage) => boolean): boolean {
+		for (const batch of this.#heldNextTurnBatches) if (batch.messages.some(match)) return true;
+		return false;
 	}
 
 	get #scheduledHiddenNextTurnGeneration(): number | undefined {
@@ -3268,7 +3291,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
 			extractQueuedAdvisorCards: () => this.#extractQueuedAdvisorCards(),
 			dropPendingAdvisorCards: () => {
-				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isAdvisorCard(message));
+				this.#filterPendingNextTurnMessages(message => !isAdvisorCard(message));
 			},
 			preserveAdvisorCard: card => this.#preserveAdvisorCard(card),
 			hasPendingNextTurnMessages: () => this.#pendingNextTurnMessages.length > 0,
@@ -5122,7 +5145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						.slice(0, 1);
 		if (superseded.length === 0) return;
 		const dropped = new Set(superseded.map(({ message }) => message));
-		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !dropped.has(message));
+		this.#filterPendingNextTurnMessages(message => !dropped.has(message));
 	}
 
 	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
@@ -6415,12 +6438,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#clearPendingSessionStopContinuations(): void {
-		if (!this.#pendingNextTurnMessages.some(message => message.customType === "session-stop-continuation")) {
-			return;
-		}
-		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(
-			message => message.customType !== "session-stop-continuation",
-		);
+		const isContinuation = (message: CustomMessage): boolean => message.customType === "session-stop-continuation";
+		if (!this.#pendingNextTurnMessages.some(isContinuation) && !this.#heldNextTurnHas(isContinuation)) return;
+		this.#filterPendingNextTurnMessages(message => !isContinuation(message));
 	}
 
 	#sessionStopContinuationContext(result: SessionStopEventResult | undefined): string | undefined {
@@ -9161,7 +9181,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.replaceQueues(filteredSteering, filteredFollowUp);
 			this.#reconcileQueuedMessageDrain();
 		}
-		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !isVibeContext(message));
+		this.#filterPendingNextTurnMessages(message => !isVibeContext(message));
 
 		if (!historyChanged) return;
 		this.#advisors.resetAllRuntimes("vibe-mode-exit");
@@ -12203,20 +12223,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const prependMessages = queuedMessages.slice(0, -1);
 		const textContent = this.#getCustomMessageTextContent(message);
+		const batch: HeldNextTurnBatch = { messages: queuedMessages };
 		const takenStale: AgentMessage[] = [];
-		// Leaves the queue as it would be without this take. The occurrences the claim removed as stale stay out, and
-		// so do those a switch since the take made stale. With no clear since the take, the rest go back as they were.
-		// After one, a failed batch goes back only if its transcript stays, and a branch commit still open marks it so
-		// the switch removes it; a dropped batch does not go back.
+		// Leaves the queue as it would be without this take. Filtered candidates and occurrences the claim removed
+		// as stale stay out, as do those a switch since the take made stale. With no clear since the take, the rest
+		// go back as they were. After a clear, a failed batch goes back only if its transcript stays, and an open
+		// branch commit marks it so the switch removes it; a dropped batch does not go back.
 		const putBack = (failed: boolean): void => {
 			const cleared = this.#branchCommitsClosed !== clearsAtTake || this.#sessionGeneration !== sessionGeneration;
 			if (cleared && (!failed || branch.generation < this.#currentBranchCutoff())) return;
-			removeOccurrences(queuedMessages, takenStale);
-			if (this.#branchCutoff > cutoffAtTake) this.#takeStaleNextTurn(queuedMessages, marks);
-			this.#pendingNextTurnMessages = [...queuedMessages, ...this.#pendingNextTurnMessages];
-			this.#markPutBackNextTurn(queuedMessages, marks, cleared ? branch.generation : undefined);
+			const remaining = batch.messages;
+			removeOccurrences(remaining, takenStale);
+			if (this.#branchCutoff > cutoffAtTake) this.#takeStaleNextTurn(remaining, marks);
+			this.#pendingNextTurnMessages = [...remaining, ...this.#pendingNextTurnMessages];
+			this.#markPutBackNextTurn(remaining, marks, cleared ? branch.generation : undefined);
 		};
 		let branchDropped = false;
+		let claimed = false;
+		this.#heldNextTurnBatches.add(batch);
 		try {
 			const sent = await this.#promptWithMessage(message, textContent, branch, {
 				prependMessages,
@@ -12227,12 +12251,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptDropped: () => {
 					branchDropped = true;
 				},
+				onPromptClaimed: () => {
+					claimed = true;
+				},
 			});
 			if (sent !== true && branchDropped) putBack(false);
 		} catch (error) {
 			// Leave the hidden next-turn messages queued for the next explicit prompt.
 			putBack(true);
 			throw error;
+		} finally {
+			this.#heldNextTurnBatches.delete(batch);
+			// Abort moves held advice out of the queue, but the prompt may still deliver it. Record only unsent
+			// advice, after setup unwinds, and never restore it as queued work or duplicate a claimed message.
+			const advice = batch.advisorCardsToPreserve;
+			if (!claimed && advice) {
+				const cleared = this.#branchCommitsClosed !== clearsAtTake || this.#sessionGeneration !== sessionGeneration;
+				const cutoff = this.#currentBranchCutoff();
+				if (!cleared || branch.generation >= cutoff) {
+					removeOccurrences(advice, takenStale);
+					this.#takeStaleNextTurn(advice, marks);
+					for (const card of advice) this.#preserveAdvisorCard(card);
+				}
+			}
 		}
 	}
 
@@ -13907,8 +13948,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// turn as follow-ups instead. A prompt still in its setup has sent nothing yet, so
 			// recording them now puts them ahead of it, as for any later prompt.
 			const parkedAdvisorCards = this.#pendingNextTurnMessages.filter(isAdvisorCard);
-			if (parkedAdvisorCards.length > 0) {
-				this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(m => !isAdvisorCard(m));
+			if (parkedAdvisorCards.length > 0 || this.#heldNextTurnHas(isAdvisorCard)) {
+				for (const batch of this.#heldNextTurnBatches) {
+					for (const card of batch.messages) {
+						if (isAdvisorCard(card)) (batch.advisorCardsToPreserve ??= []).push(card);
+					}
+				}
+				this.#filterPendingNextTurnMessages(message => !isAdvisorCard(message));
 			}
 			for (const message of [...strandedMessages, ...parkedAdvisorCards]) {
 				if (isAdvisorCard(message)) this.#preserveAdvisorCard(message);
