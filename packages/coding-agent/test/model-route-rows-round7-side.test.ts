@@ -6,12 +6,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import {
-	type AssistantMessage,
-	type Context,
-	type Model,
-	streamSimple,
-} from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type Context, Effort, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -21,8 +16,10 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { startCompletionProbe } from "@oh-my-pi/pi-coding-agent/task/completion-probe";
+import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import {
+	expectCooldownStop,
 	HOUR_MS,
 	OK,
 	OPUS_ROUTE,
@@ -33,11 +30,14 @@ import {
 	SOL_ROUTE,
 	seedTurns,
 	settle,
+	stopOfError,
 	turn,
 	useRouteRows,
 } from "./helpers/model-route-rows";
 
 const MINI_ROUTE = "openai/gpt-4o-mini";
+const SONNET_ROUTE = "anthropic/claude-sonnet-4-5";
+const DEEPSEEK_ROUTE = "openrouter/deepseek/deepseek-v4-pro";
 const GLM_ROUTE = "openrouter/z-ai/glm-4.7";
 const SOL_TO_OPUS = { [SOL_ROUTE]: [OPUS_ROUTE] };
 const VISION_API = "r7-side-vision-api";
@@ -302,6 +302,78 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 		const sideRoutes = routesOf(requests.filter(request => request.by === "side"));
 		expect(sideRoutes).toEqual([]);
 		expect(handedOff.error).toBeDefined();
+	});
+
+	/** A session on Sonnet with two turns behind it, whose first summary model is gpt-4o-mini. */
+	function summarySession(
+		settings: Record<string, unknown>,
+		answer: (model: Model, attempt: number, context: Context) => MockResponse,
+		options?: { roles?: Record<string, string>; extra?: Partial<ConstructorParameters<typeof AgentSession>[0]> },
+	) {
+		const sonnet = rows.model("anthropic", "claude-sonnet-4-5");
+		expect(sonnet.compactionModel).toBe(MINI_ROUTE);
+		return rows.session({
+			model: sonnet,
+			settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1, ...settings },
+			roles: options?.roles,
+			extra: options?.extra,
+			seed: manager => seedTurns(manager, sonnet, 2),
+			answer,
+		});
+	}
+
+	// Fixed at the member's round 7 by the fix of verdict finding S5 (the effort cap no longer exempts a requested
+	// candidate, `src/session/model-router.ts`): both rows pass at sami 54e755b0 and fail at ba438879.
+	it("round 7, finding 12 (exclude over-cap summary routes before comparing deadlines): with a low effort cap, manual compaction ignores a cooling over-cap role model and reports the eligible summary model's deadline", async () => {
+		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
+		expect(modelSupportsEffortCeiling(rows.model("openai", "gpt-4o-mini"), Effort.Low)).toBe(true);
+		const { live, calls } = summarySession({}, () => OK, {
+			roles: { slow: DEEPSEEK_ROUTE },
+			extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
+		});
+
+		const now = Date.now();
+		const deepseekEnds = now + HOUR_MS; // T1 < T2, over the low effort cap
+		const miniEnds = now + 2 * HOUR_MS; // T2, eligible under low effort cap
+		const laterEnds = now + 5 * HOUR_MS;
+		rows.registry.suppressSelector(DEEPSEEK_ROUTE, deepseekEnds, "usage: one hour");
+		rows.registry.suppressSelector(MINI_ROUTE, miniEnds, "usage: two hours");
+		for (const model of rows.registry.getAvailable()) {
+			const route = routeOf(model);
+			if (route !== DEEPSEEK_ROUTE && route !== MINI_ROUTE) {
+				rows.registry.suppressSelector(route, laterEnds, "usage: five hours");
+			}
+		}
+
+		const compacted = await settle(live.compact());
+
+		expect(calls).toEqual([]);
+		expectCooldownStop(stopOfError(compacted.error), MINI_ROUTE, miniEnds);
+	});
+
+	it("round 7, finding 12 (exclude over-cap summary routes before comparing deadlines): without cooldowns, a low-capped manual compaction does not send a summary request to an over-cap role model", async () => {
+		expect(modelSupportsEffortCeiling(rows.model("openrouter", "deepseek/deepseek-v4-pro"), Effort.Low)).toBe(false);
+		const { live, requests } = summarySession({}, () => OK, {
+			roles: { smol: DEEPSEEK_ROUTE },
+			extra: { thinkingLevel: Effort.Low, thinkingLevelCeiling: Effort.Low },
+		});
+		const deepseek = rows.model("openrouter", "deepseek/deepseek-v4-pro");
+		const mini = rows.model("openai", "gpt-4o-mini");
+		const sonnet = rows.model("anthropic", "claude-sonnet-4-5");
+		// Restrict available summary models to [mini, sonnet, deepseek] and make mini and sonnet keyless so only
+		// over-cap deepseek has a key.
+		vi.spyOn(rows.registry, "getAvailable").mockReturnValue([mini, sonnet, deepseek]);
+		const getApiKey = rows.registry.getApiKey.bind(rows.registry);
+		vi.spyOn(rows.registry, "getApiKey").mockImplementation((model, ...rest) => {
+			const route = routeOf(model);
+			if (route === MINI_ROUTE || route === SONNET_ROUTE) return Promise.resolve(undefined);
+			return getApiKey(model, ...rest);
+		});
+
+		await settle(live.compact());
+
+		const summaryRoutes = routesOf(requests.filter(request => request.by === "side"));
+		expect(summaryRoutes).not.toContain(DEEPSEEK_ROUTE);
 	});
 
 	it.each([
@@ -706,7 +778,9 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 			expectedNonEmpty: request.route === EYE_ROUTE,
 		}));
 		expect(observed.length).toBeGreaterThan(0);
-		expect(observed.every(entry => entry.hasTools && entry.descriptionsNonEmpty === entry.expectedNonEmpty)).toBe(true);
+		expect(observed.every(entry => entry.hasTools && entry.descriptionsNonEmpty === entry.expectedNonEmpty)).toBe(
+			true,
+		);
 	});
 
 	it("round 7, earlier finding 17 (side-request content: owned-dialect history): a side turn routed to an owned-dialect model (GLM) does not send native tool-call history", async () => {
