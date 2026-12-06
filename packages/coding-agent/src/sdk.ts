@@ -141,6 +141,8 @@ import {
 	type Extension,
 	type ExtensionContext,
 	type ExtensionFactory,
+	type ExtensionPathEntry,
+	type ExtensionScope,
 	ExtensionRunner,
 	ExtensionToolWrapper,
 	type ExtensionUIContext,
@@ -148,9 +150,10 @@ import {
 	type LoadExtensionsResult,
 	loadExtensionFromFactory,
 	loadExtensions,
-	type PreparedExtension,
+	type PreparedExtensionInput,
 	type RegisteredTool,
 	type ToolDefinition,
+	toExtensionPathEntry,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
@@ -158,6 +161,7 @@ import { formatExtensionLoadNotifications } from "./extensibility/extensions/loa
 import {
 	discoverSessionExtensionPaths,
 	type ExtensionDiscoveryOptions,
+	isSessionExtensionsRootOwned,
 	loadSessionExtensions,
 } from "./extensibility/extensions/session-discovery";
 import { recordStartupVerdicts } from "./extensibility/extensions/startup-deferral";
@@ -866,6 +870,9 @@ export interface CreateAgentSessionOptions {
 	 * call). Used by the CLI when extensions are loaded early to parse custom
 	 * flags — the same process owns the returned instances, so reusing them is
 	 * safe.
+	 * Scopes are caller-owned snapshots, including public `loadSessionExtensions`
+	 * results from different roots. Only the CLI's internally marked same-options
+	 * early result follows this session's live discovery scopes.
 	 *
 	 * NEVER pass this across session boundaries (e.g. parent → subagent).
 	 * `Extension` instances close over a parent-bound `ExtensionAPI` (cwd,
@@ -875,34 +882,42 @@ export interface CreateAgentSessionOptions {
 	 *
 	 * @internal
 	 */
-	preloadedExtensions?: LoadExtensionsResult;
+	preloadedExtensions?: Omit<LoadExtensionsResult, "extensions" | "preparedExtensions"> & {
+		extensions: readonly Extension[];
+		preparedExtensions?: readonly PreparedExtensionInput[];
+	};
 	/**
 	 * Extension sources whose binding waits until the session's first
 	 * {@link AgentSession.loadDeferredExtensions} call (the CLI starts it once the
 	 * composer accepts input; every submission and turn awaits it). They bind
 	 * into the session runtime of {@link preloadedExtensions}, after it. Ignored
 	 * for restricted-tool sessions.
+	 * Caller-supplied scopes are snapshots, unless paired with the CLI's internally
+	 * marked same-options early result.
+	 * Accepts scoped entries or bare paths (explicit).
 	 *
 	 * @internal
 	 */
-	deferredExtensionPaths?: readonly string[];
+	deferredExtensionPaths?: readonly (string | ExtensionPathEntry)[];
 	/**
 	 * Pre-discovered extension source paths. When provided, the filesystem-scan
 	 * inside `discoverExtensionPaths()` is skipped — the session still calls
 	 * `loadExtensions()` itself so each `Extension` is bound to THIS session's
 	 * `ExtensionAPI` (cwd, eventBus, runtime).
 	 *
-	 * Compatibility pass-through for callers that do not have prepared factories.
+	 * Accepts scoped entries or bare paths (explicit). Outputs always carry scope.
+	 * Caller scopes survive ambient rediscovery; this session's explicit selections take precedence.
 	 */
-	preloadedExtensionPaths?: string[];
+	preloadedExtensionPaths?: readonly (string | ExtensionPathEntry)[];
 	/**
 	 * Session-independent imported extension factories. Child sessions, including
 	 * restricted children, rebind these to their own ExtensionAPI without
-	 * re-evaluating the module graph. Restricted children retain hooks/providers,
-	 * but never expose extension-contributed tools.
+	 * re-evaluating the module graph. Host-built inputs without scope are explicit.
+	 * Restricted children retain hooks/providers; tools require the restricted-tool opt-in.
+	 * Caller scopes survive ambient rediscovery; removing a temporary explicit selection restores them.
 	 * @internal
 	 */
-	preloadedPreparedExtensions?: readonly PreparedExtension[];
+	preloadedPreparedExtensions?: readonly PreparedExtensionInput[];
 	/**
 	 * Pre-discovered custom-tool source paths from `.omp/tools/`, `.claude/tools/`,
 	 * plugins, etc. When provided, the filesystem-scan inside
@@ -1198,6 +1213,17 @@ export interface CreateAgentSessionResult {
 	eventBus: EventBus;
 	/** Root-scoped bus carrying this session tree's `task:subagent:*` frames. */
 	subagentEventBus?: EventBus;
+}
+
+/** Loaded filesystem sources with their prepared scope, excluding synthetic source ids. */
+function boundExtensionPaths(result: LoadExtensionsResult): ExtensionPathEntry[] {
+	const scopes = new Map((result.preparedExtensions ?? []).map(prepared => [prepared.resolvedPath, prepared.scope]));
+	return result.extensions
+		.filter(extension => isFilesystemSourcePath(extension.resolvedPath))
+		.map(extension => ({
+			path: extension.resolvedPath,
+			scope: scopes.get(extension.resolvedPath) ?? "explicit",
+		}));
 }
 
 export type DialectFormat = "auto" | "native" | Dialect;
@@ -3323,7 +3349,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.customToolPaths = customToolPaths;
 
 		// Load extensions. Four paths:
-		//   1. `preloadedExtensions` (CLI): caller already loaded — reuse the
+		//   1. `preloadedExtensions`: caller already loaded — reuse the
 		//      Extension instances. Shallow-clone `extensions` so the inline
 		//      push below cannot mutate the caller's array. `runtime` is shared
 		//      so flag values set pre-creation flow into the live session.
@@ -3335,27 +3361,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		//   4. No preload: run the full session discovery.
 		// `disableExtensionDiscovery` is honored implicitly: a caller that set
 		// the flag and pre-resolved the result already reflects that choice.
-		let extensionPaths: string[];
+		let extensionPaths: ExtensionPathEntry[];
 		let extensionsResult: LoadExtensionsResult;
+		let callerOwnedExtensionScopes = true;
 		if (!restrictToolNames && options.preloadedExtensions) {
+			callerOwnedExtensionScopes = !isSessionExtensionsRootOwned(options.preloadedExtensions);
 			extensionsResult = {
 				...options.preloadedExtensions,
 				extensions: [...options.preloadedExtensions.extensions],
-				preparedExtensions: options.preloadedExtensions.preparedExtensions?.slice(),
+				preparedExtensions: options.preloadedExtensions.preparedExtensions?.map(prepared =>
+					toExtensionPathEntry(prepared),
+				),
 			};
 			// Capture paths for downstream forwarding; filter inline-factory
 			// entries (`<inline-N>`) — those are per-session, not source paths.
-			extensionPaths = extensionsResult.extensions.map(ext => ext.resolvedPath).filter(isFilesystemSourcePath);
+			extensionPaths = boundExtensionPaths(extensionsResult);
 		} else if (restrictToolNames || options.preloadedPreparedExtensions) {
 			// Restricted children retain parent hooks, not ambient discovery, new
 			// extension inputs, or parent-bound instances. Their tools are admitted only
 			// with `allowRestrictedExtensionTools`.
 			const preparedExtensions = options.preloadedPreparedExtensions ?? [];
-			// As above, `<inline-N>` source ids are not source paths: a child falling back to
-			// this list would try to import them as modules.
-			extensionPaths = preparedExtensions
-				.filter(prepared => isFilesystemSourcePath(prepared.resolvedPath))
-				.map(prepared => prepared.path);
 			extensionsResult = await logger.time(
 				"bindPreparedExtensions",
 				bindPreparedExtensions,
@@ -3363,16 +3388,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cwd,
 				eventBus,
 			);
+			extensionPaths = (extensionsResult.preparedExtensions ?? [])
+				.filter(prepared => isFilesystemSourcePath(prepared.resolvedPath))
+				.map(prepared => ({ path: prepared.path, scope: prepared.scope }));
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to bind extension", { path, error });
 			}
 		} else if (options.preloadedExtensionPaths) {
-			extensionPaths = options.preloadedExtensionPaths;
+			extensionPaths = options.preloadedExtensionPaths.map(entry => toExtensionPathEntry(entry));
 			extensionsResult = await logger.time("loadExtensions", loadExtensions, extensionPaths, cwd, eventBus);
 			for (const { path, error } of extensionsResult.errors) {
 				logger.error("Failed to load extension", { path, error });
 			}
 		} else {
+			callerOwnedExtensionScopes = false;
 			extensionPaths = await logger.time("discoverSessionExtensionPaths", () =>
 				discoverSessionExtensionPaths(options, cwd, settings),
 			);
@@ -3412,6 +3441,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					extensionsResult.preparedExtensions ??= [];
 					extensionsResult.preparedExtensions.push({
 						path: sourceId,
+						scope: "inline",
 						resolvedPath: sourceId,
 						factory,
 						error: null,
@@ -3440,7 +3470,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (extension) extensionsResult.extensions.push(extension);
 			customToolGenerations.set(scopeKey, { extension, paths: customToolPaths });
 		}
-		const deferredExtensionPaths = restrictToolNames ? [] : (options.deferredExtensionPaths ?? []);
+		const deferredExtensionPaths = restrictToolNames
+			? []
+			: (options.deferredExtensionPaths?.map(entry => toExtensionPathEntry(entry)) ?? []);
 		// Deferred extensions append to the forwarded lists after the session
 		// captured them, so subagents and forks still inherit them.
 		if (deferredExtensionPaths.length > 0) extensionsResult.preparedExtensions ??= [];
@@ -3451,6 +3483,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const forwardablePreparedExtensions = new Map(
 			(extensionsResult.preparedExtensions ?? []).map(prepared => [prepared.resolvedPath, prepared]),
 		);
+		// Save caller provenance before settings can temporarily promote it. CLI early
+		// results and ordinary discovery instead follow this session's live roots.
+		let callerExtensionScopes: Map<string, ExtensionScope> | undefined;
+		if (agentKind === "main") {
+			if (callerOwnedExtensionScopes) {
+				callerExtensionScopes = new Map();
+				for (const entry of forwardableExtensionPaths) {
+					callerExtensionScopes.set(resolvePath(entry.path, cwd), entry.scope);
+				}
+				for (const [resolvedPath, prepared] of forwardablePreparedExtensions) {
+					callerExtensionScopes.set(resolvedPath, prepared.scope);
+				}
+			}
+			if ((callerOwnedExtensionScopes || !options.preloadedExtensions) && deferredExtensionPaths.length > 0) {
+				callerExtensionScopes ??= new Map();
+				for (const entry of deferredExtensionPaths) {
+					callerExtensionScopes.set(resolvePath(entry.path, cwd), entry.scope);
+				}
+			}
+		}
 
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
@@ -6158,8 +6210,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// deferred sources load through the session's deferred loader instead.
 			const attemptedExtensionPaths = new Set(
 				[
-					...forwardableExtensionPaths,
-					...deferredExtensionPaths,
+					...forwardableExtensionPaths.map(entry => entry.path),
+					...deferredExtensionPaths.map(entry => entry.path),
 					...extensionsResult.errors.map(failure => failure.path),
 				].map(extensionPath => resolvePath(extensionPath, cwd)),
 			);
@@ -6172,7 +6224,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					scopeCwd,
 					[],
 				);
-				return new Set(governedPaths.map(extensionPath => resolvePath(extensionPath, scopeCwd)));
+				return new Set(governedPaths.map(entry => resolvePath(entry.path, scopeCwd)));
 			};
 			const loadCustomToolGeneration = async (
 				scopeCwd: string,
@@ -6214,8 +6266,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					0,
 					extensionPaths.length,
 					...forwardableExtensionPaths.filter(
-						extensionPath =>
-							!suspendedSources.has(extensionPath) && !suspendedSources.has(resolvePath(extensionPath, cwd)),
+						entry => !suspendedSources.has(entry.path) && !suspendedSources.has(resolvePath(entry.path, cwd)),
 					),
 				);
 				extensionsResult.preparedExtensions?.splice(
@@ -6252,15 +6303,35 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					governedExtensionsByScope.set(scopeKey, scopeGoverned);
 					if (startupGoverned) governedExtensionsByScope.set(startupScopeKey, startupGoverned);
 					governed = new Set([...governedExtensionsByScope.values()].flatMap(scope => [...scope]));
-					enabled = new Set(enabledPaths.map(extensionPath => resolvePath(extensionPath, cwdNow)));
+					const enabledEntries = enabledPaths.map(entry => ({ ...entry, path: resolvePath(entry.path, cwdNow) }));
+					enabled = new Set(enabledEntries.map(entry => entry.path));
+					const enabledScopes = new Map(enabledEntries.map(entry => [entry.path, entry.scope]));
+					const scopeForSource = (resolvedPath: string): ExtensionScope | undefined => {
+						const discoveredScope = enabledScopes.get(resolvedPath);
+						return discoveredScope === "explicit"
+							? discoveredScope
+							: (callerExtensionScopes?.get(resolvedPath) ?? discoveredScope);
+					};
+					for (let index = 0; index < forwardableExtensionPaths.length; index++) {
+						const entry = forwardableExtensionPaths[index];
+						const resolvedPath = resolvePath(entry.path, cwd);
+						const scope = scopeForSource(resolvedPath);
+						if (scope && scope !== entry.scope) forwardableExtensionPaths[index] = { ...entry, scope };
+					}
+					for (const [resolvedPath, prepared] of forwardablePreparedExtensions) {
+						const scope = scopeForSource(resolvedPath);
+						if (scope && scope !== prepared.scope) {
+							forwardablePreparedExtensions.set(resolvedPath, { ...prepared, scope });
+						}
+					}
 					const loadedPaths = new Set(
 						extensionRunner.getLoadedExtensions().map(extension => extension.resolvedPath),
 					);
-					const unloaded = [...enabled].filter(
-						extensionPath => !loadedPaths.has(extensionPath) && !attemptedExtensionPaths.has(extensionPath),
+					const unloaded = enabledEntries.filter(
+						entry => !loadedPaths.has(entry.path) && !attemptedExtensionPaths.has(entry.path),
 					);
 					if (unloaded.length > 0) {
-						for (const extensionPath of unloaded) attemptedExtensionPaths.add(extensionPath);
+						for (const entry of unloaded) attemptedExtensionPaths.add(entry.path);
 						const runtime = extensionsResult.runtime;
 						const loaded = await loadExtensions(unloaded, cwdNow, eventBus, runtime);
 						for (const { path: extensionPath, error } of loaded.errors) {
@@ -6275,7 +6346,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						for (const prepared of loaded.preparedExtensions ?? []) {
 							forwardablePreparedExtensions.set(prepared.resolvedPath, prepared);
 						}
-						forwardableExtensionPaths.push(...loaded.extensions.map(extension => extension.resolvedPath));
+						forwardableExtensionPaths.push(...boundExtensionPaths(loaded));
 						added.push(...loaded.extensions);
 						// Tools, commands and handlers join the live session; shortcuts, renderers,
 						// link schemes and composer shapes are wired into the UI only at startup.
@@ -6843,7 +6914,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const loaded = await logger.time(
 					"loadDeferredExtensions",
 					loadExtensions,
-					[...deferredExtensionPaths],
+					deferredExtensionPaths,
 					cwd,
 					eventBus,
 					runtime,
@@ -6860,7 +6931,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					modelRegistry.registerProvider(name, config, sourceId);
 				}
 				const deferredPrepared = loaded.preparedExtensions ?? [];
-				const deferredPaths = loaded.extensions.map(extension => extension.resolvedPath);
+				const deferredPaths = boundExtensionPaths(loaded);
 				forwardedPreparedExtensions.push(...deferredPrepared);
 				extensionPaths.push(...deferredPaths);
 				for (const prepared of deferredPrepared) forwardablePreparedExtensions.set(prepared.resolvedPath, prepared);

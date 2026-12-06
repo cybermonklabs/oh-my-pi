@@ -6,6 +6,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -161,10 +162,16 @@ describe("/move re-scopes project-discovered capabilities", () => {
 				const names = [`${label}_ext_tool`, `${label}_custom_tool`];
 				expect(tools()).toEqual(expect.arrayContaining(names));
 				expect(taskDescription()).toContain(`${label}-agent`);
+				const extensionPath = path.join(sessionManager.getCwd(), ".omp", "extensions", `${label}.ts`);
+				expect(live.extensionPaths).toContainEqual({ path: extensionPath, scope: "project" });
+				expect(live.preparedExtensions).toEqual(
+					expect.arrayContaining([expect.objectContaining({ path: extensionPath, scope: "project" })]),
+				);
 				if (previous) {
 					for (const name of [`${previous}_ext_tool`, `${previous}_custom_tool`])
 						expect(tools()).not.toContain(name);
 					expect(taskDescription()).not.toContain(`${previous}-agent`);
+					expect(live.extensionPaths?.some(entry => entry.path.endsWith(`${path.sep}${previous}.ts`))).toBe(false);
 					expect(live.getEnabledToolNames()).toEqual(expect.arrayContaining(names));
 				}
 			}
@@ -184,6 +191,21 @@ describe("/move re-scopes project-discovered capabilities", () => {
 				expect((await mcpSettled).failed).toEqual([]);
 				expect(hasMcpProbe(label)).toBe(true);
 				expect(hasMcpProbe(previous)).toBe(false);
+			}
+
+			// The same loaded file can move between ambient and explicit provenance without rebinding.
+			const selected = path.join(cwdA, ".omp", "extensions", "alpha.ts");
+			for (const [configured, scope] of [
+				[[selected], "explicit"],
+				[[], "project"],
+			] as const) {
+				cfgExtensions.set(settings, [...configured]);
+				await live.refreshProjectScope();
+				expect(live.extensionPaths).toContainEqual({ path: selected, scope });
+				expect(live.preparedExtensions).toEqual(
+					expect.arrayContaining([expect.objectContaining({ path: selected, scope })]),
+				);
+				expect(tools()).toContain("alpha_ext_tool");
 			}
 		} finally {
 			await session?.dispose();

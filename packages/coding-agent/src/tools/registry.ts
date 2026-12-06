@@ -16,6 +16,7 @@ import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
+	ExtensionPathEntry,
 	PreparedExtension,
 	TodoBackendChange,
 } from "../extensibility/extensions/types";
@@ -261,7 +262,7 @@ export interface ToolSession {
 	 * `ExtensionAPI` (cwd, eventBus, runtime). Inline extension factories
 	 * (`<inline-N>`) are NOT included — those are session-local.
 	 */
-	extensionPaths?: string[];
+	extensionPaths?: ExtensionPathEntry[];
 	/** Imported extension factories safe to rebind in child sessions. */
 	preparedExtensions?: PreparedExtension[];
 	/**

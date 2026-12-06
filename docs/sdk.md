@@ -347,15 +347,38 @@ const { session } = await createAgentSession({
 - `additionalExtensionPaths`: load extra extension files
 - `disableExtensionDiscovery`: disable ambient scanning; explicit paths and
   inline factories still load
-- `preloadedExtensions`: reuse an extension set loaded early by the same
-  session-owning process. Never pass loaded extension instances from a parent
-  to another session; use `preloadedPreparedExtensions` so each session gets its
-  own `ExtensionAPI` binding.
+- `preloadedExtensions`: reuse an extension set loaded before creating this
+  session. Its scopes are caller-owned snapshots, including results from the
+  public `loadSessionExtensions` helper with different discovery roots. Never
+  pass loaded extension instances from a parent to another session. Use
+  `preloadedPreparedExtensions` so each session gets its own `ExtensionAPI` binding.
+- `preloadedExtensionPaths`: caller-supplied scoped sources to import and bind.
+  Bare strings remain accepted and mean `explicit`.
 - `preloadedPreparedExtensions`: already-imported factories to rebind, including
-  in restricted children; does not reevaluate the module graph.
+  in restricted children. This does not reevaluate the module graph. Inputs
+  without scope mean `explicit`.
+- `deferredExtensionPaths` (`@internal`): sources bound at deferred startup.
+  Scoped entries and bare strings (`explicit`) retain caller-owned scope.
 - `extensionRoots`: a live owner-root provider for child discovery and revival.
   Its explicit roots, discovery mode, and configured roots take precedence over
   the child's local extension-loading inputs.
+
+Discovery and forwarding outputs use `{ path, scope }` entries, with scope
+`project`, `user`, `explicit`, or `inline`. Prepared factories carry the same
+scope. Caller inputs can be frozen.
+
+During live refresh, this session's explicit selection takes precedence over a
+caller-supplied scope. Otherwise, caller scope takes precedence over ambient
+discovery. Removing a temporary settings selection restores the caller's original
+scope, not the ambient scope of the same file.
+
+The CLI's early loader is different: it uses the session's own options, cwd, and
+settings, and internally marks its result as root-owned. Its scopes follow live
+discovery, just like a session without preloads. Removing a configured project
+file therefore restores `project`, rather than retaining stale `explicit` scope.
+The public `loadSessionExtensions` helper does not mark results this way: its
+caller may use different roots. These scope rules do not change source
+suspension, child cwd selection, or revival policy.
 
 ### Runtime tool set changes
 
