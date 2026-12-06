@@ -6417,7 +6417,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// The spawner's objects: the live inputs of this build and of its warm revives.
 			const live: SubagentLiveInputs = {
 				...spawnerLiveInputs(options, subagentAgentIdentity),
-				skills: subagentSkills(options),
 				authStorage,
 				modelRegistry,
 				oauthAccountPools: options.oauthAccountPools,
