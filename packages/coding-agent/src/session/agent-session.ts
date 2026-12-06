@@ -12335,9 +12335,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw error;
 		} finally {
 			this.#heldNextTurnBatches.delete(batch);
-			// Abort moved these cards before the claim and the claim left them out. Preserve them once even when
-			// other input claimed; a batch already claimed when abort ran contributes no cards here.
-			const advice = batch.advisorCardsToPreserve;
+			// Abort moved these cards out of the queue. An unclaimed batch delivers none of them, so each is
+			// preserved. A claimed batch's run delivers each card its claim kept, since abort can move a card in the
+			// microtask between the claim and `onPromptClaimed`; only the cards the claim left out, which
+			// `advisorCardMarks` holds, are preserved then.
+			const moved = batch.advisorCardsToPreserve;
+			const advice = batch.claimed ? moved?.filter(card => batch.advisorCardMarks?.has(card)) : moved;
 			if (advice) {
 				const cleared = this.#branchCommitsClosed !== clearsAtTake || this.#sessionGeneration !== sessionGeneration;
 				const cutoff = this.#currentBranchCutoff();
