@@ -6313,7 +6313,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const scope =
 							discoveredScope === "explicit"
 								? discoveredScope
-								: (callerExtensionScopes?.get(resolvedPath) ?? discoveredScope);
+								: discoveredScope;
 						if (scope && scope !== entry.scope) forwardableExtensionPaths[index] = { ...entry, scope };
 					}
 					for (const [resolvedPath, prepared] of forwardablePreparedExtensions) {
@@ -6321,7 +6321,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const scope =
 							discoveredScope === "explicit"
 								? discoveredScope
-								: (callerExtensionScopes?.get(resolvedPath) ?? discoveredScope);
+								: discoveredScope;
 						if (scope && scope !== prepared.scope) {
 							forwardablePreparedExtensions.set(resolvedPath, { ...prepared, scope });
 						}
