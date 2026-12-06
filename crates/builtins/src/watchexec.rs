@@ -1638,6 +1638,10 @@ impl Session {
 		if let Some(stdin) = stdin {
 			command = command.stdin(stdin);
 		}
+		// A program whose `exec` the system refuses is watchexec's to report,
+		// in the form of a missing one with the refusal's words and 126
+		// (`report`), instead of the shell's diagnostic.
+		command = command.refusal_as_error();
 		let (signals, receiver) = flume::unbounded();
 		let started = Instant::now();
 		match host.spawn_command_async(command.signals(receiver)).await {
@@ -1670,6 +1674,8 @@ impl Session {
 				let (code, name) = match error.kind() {
 					io::ErrorKind::NotFound => (127, "command not found"),
 					io::ErrorKind::PermissionDenied => (126, "permission denied"),
+					// The system refused to run it (`ETXTBSY`, `ENOTDIR`).
+					_ if error.raw_os_error().is_some() => (126, ""),
 					_ => (1, ""),
 				};
 				let program = plan.display.split(' ').next().unwrap_or_default();
