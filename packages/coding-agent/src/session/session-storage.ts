@@ -20,6 +20,7 @@ import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
 import type { SessionStorageIndexEntry } from "./indexed-session-storage";
+import type { SessionTitleSlotEntry } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
 	overlayTitleSlotContent,
@@ -568,8 +569,12 @@ export interface SessionStorage {
 	 * instead on backends without it.
 	 */
 	readTextRangeSync?(path: string, start: number, end: number): string;
-	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
-	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
+	/**
+	 * Read the requested UTF-8 byte windows from the head and tail of the file.
+	 * `keepBom` keeps a leading U+FEFF in the head for callers that judge the
+	 * stored header; omitted, the backend keeps its display decoding.
+	 */
+	readTextSlices(path: string, prefixBytes: number, suffixBytes: number, keepBom?: boolean): Promise<[string, string]>;
 	/**
 	 * The UTF-8 text from byte `offset` to the end, and the size in bytes the
 	 * read observed; an offset at or past the end reads as `""`. Optional:
@@ -1038,15 +1043,18 @@ export function sessionHeaderIdInPrefix(prefix: string): string | undefined {
 	if (parseTitleSlotFromContent(prefix)) prefix = prefix.slice(prefix.indexOf("\n") + 1);
 	const end = prefix.indexOf("\n");
 	if (end === -1) return undefined;
-	return sessionHeaderLineId(prefix.slice(0, end));
+	return sessionHeaderLineRecord(prefix.slice(0, end))?.id;
 }
 
-/** The id a session header line (without its newline) names, or `undefined` when it is no session header or names none. */
-function sessionHeaderLineId(line: string): string | undefined {
+/** A session header line, parsed: a JSON object whose `type` is "session" and whose `id` is a string. */
+export type SessionHeaderRecord = Record<string, unknown> & { type: "session"; id: string };
+
+/** A session header line (without its newline), parsed, or `undefined` when it is no session header. */
+function sessionHeaderLineRecord(line: string): SessionHeaderRecord | undefined {
 	try {
 		const entry: unknown = JSON.parse(line);
 		if (entry && typeof entry === "object" && "type" in entry && entry.type === "session" && "id" in entry) {
-			return typeof entry.id === "string" ? entry.id : undefined;
+			return typeof entry.id === "string" ? (entry as SessionHeaderRecord) : undefined;
 		}
 	} catch {}
 	return undefined;
@@ -1116,6 +1124,40 @@ function nestsWithinCap(line: string): boolean {
 }
 
 /**
+ * The stored session header of a file whose bytes start with `head`, by the
+ * id row rule ({@link storedSessionHeader}): the header line, parsed, and the
+ * title slot before it, if any. `undefined` while `head` holds no whole
+ * header line within the window. `header` is `undefined` when the line is no
+ * session header (not a JSON object whose `type` is "session" with a string
+ * `id`) or nests its arrays and objects past the cap. The one parser of the
+ * stored header: the id rows, and every lookup or continuation search that
+ * decides which file opens, read a header by it.
+ */
+export function storedSessionHeaderRecord(
+	head: string,
+): { header: SessionHeaderRecord | undefined; slot: SessionTitleSlotEntry | undefined } | undefined {
+	// A character takes a byte at least, so the window's bytes lie within its first that many characters.
+	const cut = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
+	const window = cut.isWellFormed() ? cut : cut.toWellFormed();
+	const first = window.indexOf("\n");
+	if (first === -1) return undefined;
+	const firstLine = window.slice(0, first);
+	const slot = nestsWithinCap(firstLine) ? parseTitleSlotLine(firstLine) : undefined;
+	const start = slot ? first + 1 : 0;
+	const end = start === 0 ? first : window.indexOf("\n", start);
+	if (end === -1) return undefined;
+	// A character takes at most 3 bytes (a surrogate pair 4 for its two), so a short head needs no count.
+	if (
+		3 * (end + 1) > SESSION_HEADER_PREFIX_BYTES &&
+		Buffer.byteLength(window.slice(0, end + 1)) > SESSION_HEADER_PREFIX_BYTES
+	) {
+		return undefined;
+	}
+	const line = window.slice(start, end);
+	return { header: nestsWithinCap(line) ? sessionHeaderLineRecord(line) : undefined, slot };
+}
+
+/**
  * The id row rule, one helper for every store and every path that sets a
  * file's bytes (a full or streamed write, an append, a batch of appends):
  * what the id table (SQL storage's `<table>_ids`, Redis storage's
@@ -1136,27 +1178,13 @@ function nestsWithinCap(line: string): boolean {
  * which every store writes as U+FFFD, so it reads one as U+FFFD too, and a
  * full write, a streamed one and an append of the same text give one row.
  * Redis's scripts read the bytes they hold by the same rule (`HEADER` in
- * `redis-session-storage.ts`).
+ * `redis-session-storage.ts`). The header is read by
+ * {@link storedSessionHeaderRecord}.
  */
 export function storedSessionHeader(head: string): { id: string | undefined } | undefined {
-	// A character takes a byte at least, so the window's bytes lie within its first that many characters.
-	const cut = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
-	const window = cut.isWellFormed() ? cut : cut.toWellFormed();
-	const first = window.indexOf("\n");
-	if (first === -1) return undefined;
-	const firstLine = window.slice(0, first);
-	const start = nestsWithinCap(firstLine) && parseTitleSlotLine(firstLine) ? first + 1 : 0;
-	const end = start === 0 ? first : window.indexOf("\n", start);
-	if (end === -1) return undefined;
-	// A character takes at most 3 bytes (a surrogate pair 4 for its two), so a short head needs no count.
-	if (
-		3 * (end + 1) > SESSION_HEADER_PREFIX_BYTES &&
-		Buffer.byteLength(window.slice(0, end + 1)) > SESSION_HEADER_PREFIX_BYTES
-	) {
-		return undefined;
-	}
-	const line = window.slice(start, end);
-	const id = nestsWithinCap(line) ? sessionHeaderLineId(line) : undefined;
+	const stored = storedSessionHeaderRecord(head);
+	if (stored === undefined) return undefined;
+	const id = stored.header?.id;
 	return { id: id === undefined ? undefined : sessionIdRowKey(id) };
 }
 
@@ -1942,13 +1970,19 @@ export class FileSessionStorage implements SessionStorage {
 		return (fromByte ? file.slice(fromByte) : file).stream();
 	}
 
-	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	async readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		keepBom = false,
+	): Promise<[string, string]> {
+		const headDecoder = keepBom ? utf8DecoderKeepingBom : utf8Decoder;
 		// A gzip member cannot be read end-first, so an archived transcript is
 		// inflated whole and then windowed. Only the listing of an archive hits
 		// this; the live tree keeps the two bounded reads.
 		if (isArchivedSessionPath(path)) {
 			const bytes = await inflateArchivedBytes(path);
-			const head = utf8Decoder.decode(bytes.subarray(0, prefixBytes));
+			const head = headDecoder.decode(bytes.subarray(0, prefixBytes));
 			const tail =
 				suffixBytes > 0
 					? utf8DecoderKeepingBom.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes)))
@@ -1956,7 +1990,7 @@ export class FileSessionStorage implements SessionStorage {
 			return [head, tail];
 		}
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
-			utf8Decoder.decode(head),
+			headDecoder.decode(head),
 			utf8DecoderKeepingBom.decode(tail),
 		]);
 	}

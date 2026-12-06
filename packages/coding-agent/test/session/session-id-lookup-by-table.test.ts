@@ -5,19 +5,26 @@
  * table. And a lookup by a whole id or an id prefix, and a continuation search, judge each file by
  * the header stored now: after another store rewrote a file with the same size and mtime, the file
  * opens as the session it holds now, and a later file is followed as a continuation only while its
- * stored header says it continues the session. SQLite always; PostgreSQL (with and without the index
- * on `path COLLATE "C"`), MySQL and Redis when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL`
- * and `OMP_TEST_REDIS_URL` name throwaway ones.
+ * stored header says it continues the session. `--continue`'s walk up to the session its pick
+ * continues finds it by its generated name on every store, file storage included. SQLite always;
+ * PostgreSQL (with and without the index on `path COLLATE "C"`), MySQL and Redis when
+ * `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name throwaway ones.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import { findSessionContinuation, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import {
+	findRecentSessionContinuation,
+	findSessionContinuation,
+	listSessions,
+	resolveResumableSession,
+} from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -42,11 +49,16 @@ const STORES: ReadonlyArray<{
 	{ name: "redis", kind: "redis", url: REDIS_URL },
 ];
 
+/** A session header, optionally naming the session its conversation continues. */
+function header(id: string, cwd: string, timestamp: string, continuationOf?: string) {
+	return { type: "session", version: 3, id, cwd, timestamp, ...(continuationOf ? { continuationOf } : {}) };
+}
+
 /** A transcript of session `id`, started in `cwd`, with one prompt. */
 function transcript(id: string, cwd: string): string {
 	const timestamp = "2026-12-05T00:00:00.000Z";
-	return `${[
-		{ type: "session", version: 3, id, cwd, timestamp },
+	return lines([
+		header(id, cwd, timestamp),
 		{
 			type: "message",
 			id: "u1",
@@ -54,54 +66,68 @@ function transcript(id: string, cwd: string): string {
 			timestamp,
 			message: { role: "user", content: "hello", timestamp: 1 },
 		},
-	]
-		.map(entry => JSON.stringify(entry))
-		.join("\n")}\n`;
+	]);
+}
+
+/** A user turn `id` at `at`, its text its id. */
+function prompt(id: string, at: string) {
+	return { type: "message", id, parentId: null, timestamp: at, message: { role: "user", content: id, timestamp: 1 } };
+}
+
+/** The JSONL of `entries`. */
+function lines(entries: object[]): string {
+	return `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
 }
 
 let tempDir: TempDir | undefined;
-let previousAgentDir = "";
+let agentState: AsyncDisposableStack;
 
-beforeEach(() => {
-	previousAgentDir = getAgentDir();
-	tempDir = TempDir.createSync("@omp-session-id-by-table-");
-	setAgentDir(tempDir.join("agent"));
+beforeEach(async () => {
+	await using acquired = new AsyncDisposableStack();
+	agentState = acquired;
+	tempDir = acquired.adopt(TempDir.createSync("@omp-session-id-by-table-"), dir => dir.remove());
+	useAgentDir(acquired, tempDir.join("agent"));
+	agentState = acquired.move();
 });
 
-afterEach(() => {
-	setAgentDir(previousAgentDir);
-	tempDir?.removeSync();
+afterEach(async () => {
+	await agentState.disposeAsync();
 	tempDir = undefined;
 });
 
-/** A store of `kind` that keeps an id table, a store to open beside it on the same tables or keys, and their disposal. */
+/** A store, a store to open beside it on the same tables or keys, and their disposal. */
 async function openStore(
-	store: (typeof STORES)[number],
+	store: (typeof STORES)[number] | { kind: "file" },
 ): Promise<{ storage: SessionStorage; another(): Promise<SessionStorage>; dispose(): Promise<void> }> {
-	if (store.kind === "redis") {
+	await using acquired = new AsyncDisposableStack();
+	let storage: SessionStorage;
+	let another: () => Promise<SessionStorage>;
+	if (store.kind === "file") {
+		storage = new FileSessionStorage();
+		another = async () => new FileSessionStorage();
+	} else if (store.kind === "redis") {
 		const client = new RedisClient(store.url ?? "");
 		const prefix = `omp-test:id-by-table:${crypto.randomUUID()}:`;
-		return {
-			storage: await RedisSessionStorage.create({ client, prefix }),
-			another: () => RedisSessionStorage.create({ client, prefix }),
-			async dispose() {
+		acquired.defer(async () => {
+			try {
 				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
 				if (keys.length > 0) await client.send("DEL", keys);
+			} finally {
 				client.close();
-			},
-		};
+			}
+		});
+		storage = await RedisSessionStorage.create({ client, prefix });
+		another = () => RedisSessionStorage.create({ client, prefix });
+	} else {
+		const db: LeaseDb = acquired.use(await openLeaseDb(store.kind, store.url ?? ""));
+		// The first store creates the C index; the test stores observe its presence at open.
+		await (await db.open({ claims: false })).drain();
+		if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
+		storage = await db.open({ claims: false });
+		another = () => db.open({ claims: false });
 	}
-	const db: LeaseDb = await openLeaseDb(store.kind, store.url ?? "");
-	// The store that makes the tables makes the C index with them; dropped, the next store opens without it.
-	await (await db.open({ claims: false })).drain();
-	if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
-	return {
-		storage: await db.open({ claims: false }),
-		another: () => db.open({ claims: false }),
-		async dispose() {
-			await db[Symbol.asyncDispose]();
-		},
-	};
+	const resources = acquired.move();
+	return { storage, another, dispose: () => resources.disposeAsync() };
 }
 
 describe("a whole session id found by the id table", () => {
@@ -220,15 +246,6 @@ describe("a continuation search after another store rewrote a later file with th
 					// that saw a file's mtime picks a later one for its next write of it.
 					const writers = [await another(), await another(), await another(), await another()];
 					const OTHER = "03c3fa00-3333-7000-8000-0000000000c3";
-					const prompt = (id: string, at: string) => ({
-						type: "message",
-						id,
-						parentId: null,
-						timestamp: at,
-						message: { role: "user", content: id, timestamp: 1 },
-					});
-					const lines = (entries: object[]): string =>
-						`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
 					// Each store picks a file's mtime from its own clock: both writes of a later file take the same
 					// millisecond, a second further for each direction, past every mtime a store saw before.
 					let time = realNow() + 10_000;
@@ -306,6 +323,115 @@ describe("a continuation search after another store rewrote a later file with th
 					]);
 				} finally {
 					Date.now = realNow;
+					await dispose();
+				}
+			},
+			60_000,
+		);
+	}
+});
+
+const STORES_WITH_FILES = [{ name: "file storage", kind: "file", url: "file" } as const, ...STORES];
+
+describe("--continue's walk up to the session its pick continues", () => {
+	for (const store of STORES_WITH_FILES) {
+		it.skipIf(!store.url)(
+			`finds the parent by its generated name and takes another branch's newest copy, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				const { storage, dispose } = await openStore(store);
+				try {
+					const cwd = tempDir.join("role");
+					fs.mkdirSync(cwd, { recursive: true });
+					const dir = computeDefaultSessionDir(cwd, storage);
+					storage.ensureDirSync(dir);
+					// A session, and two copies of its conversation that went on from it on two branches: the
+					// first copy is the pick, the second holds the newest turn. Only the walk up to the session
+					// the pick continues reaches the second copy.
+					const PARENT = "04d4fb00-4444-7000-8000-0000000000d4";
+					const parent = path.join(dir, `2026-12-05T00-00-00-001Z_${PARENT}.jsonl`);
+					const picked = path.join(dir, `2026-12-05T00-00-01-000Z_${X}.jsonl`);
+					const other = path.join(dir, `2026-12-05T00-00-02-000Z_${Y}.jsonl`);
+					await storage.writeText(
+						parent,
+						lines([header(PARENT, cwd, "2026-12-05T00:00:00.000Z"), prompt("u1", "2026-12-05T00:00:01.000Z")]),
+					);
+					await storage.writeText(
+						picked,
+						lines([
+							header(X, cwd, "2026-12-05T00:00:01.000Z", PARENT),
+							prompt("u1", "2026-12-05T00:00:01.000Z"),
+							prompt("u2", "2026-12-05T00:00:02.000Z"),
+						]),
+					);
+					await storage.writeText(
+						other,
+						lines([
+							header(Y, cwd, "2026-12-05T00:00:02.000Z", PARENT),
+							prompt("u1", "2026-12-05T00:00:01.000Z"),
+							prompt("u3", "2026-12-05T00:00:03.000Z"),
+						]),
+					);
+					await storage.drain();
+					const found = await findRecentSessionContinuation(picked, storage);
+					expect({ to: found && path.basename(found.session.path), relation: found?.relation }).toEqual({
+						to: path.basename(other),
+						relation: "other",
+					});
+				} finally {
+					await dispose();
+				}
+			},
+			60_000,
+		);
+	}
+});
+
+describe("a leading BOM is stored text, not part of a session header", () => {
+	for (const store of STORES_WITH_FILES) {
+		it.skipIf(!store.url)(
+			`rejects a BOM-prefixed header for lookups and continuation searches, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				const { storage, dispose } = await openStore(store);
+				try {
+					const cwd = tempDir.join("role");
+					fs.mkdirSync(cwd, { recursive: true });
+					const dir = computeDefaultSessionDir(cwd, storage);
+					storage.ensureDirSync(dir);
+					const parent = path.join(dir, `2026-12-05T00-00-00-001Z_${Y}.jsonl`);
+					const file = path.join(dir, `2026-12-05T00-00-02-000Z_${X}.jsonl`);
+					await storage.writeText(
+						parent,
+						lines([header(Y, cwd, "2026-12-05T00:00:00.000Z"), prompt("u1", "2026-12-05T00:00:01.000Z")]),
+					);
+					await storage.writeText(
+						file,
+						`\uFEFF${lines([
+							header(X, cwd, "2026-12-05T00:00:00.000Z", Y),
+							prompt("u1", "2026-12-05T00:00:01.000Z"),
+							prompt("u2", "2026-12-05T00:00:03.000Z"),
+						])}`,
+					);
+					await storage.drain();
+					expect((await storage.findPathsById?.(X)) ?? []).toEqual([]);
+					// Display keeps its lenient read and its cache; neither can authorize an open or a link.
+					expect((await listSessions(dir, storage)).some(session => session.id === X)).toBe(true);
+					const result = {
+						whole: (await resolveResumableSession(X, cwd, undefined, storage))?.session.id,
+						prefix: (await resolveResumableSession(X.slice(0, 8), cwd, undefined, storage))?.session.id,
+						continuation: (await findSessionContinuation(parent, storage))?.session.id,
+						recent: (await findRecentSessionContinuation(parent, storage))?.session.id,
+						bomStart: (await findRecentSessionContinuation(file, storage))?.session.id,
+					};
+					expect(result).toEqual({
+						whole: undefined,
+						prefix: undefined,
+						continuation: undefined,
+						recent: undefined,
+						bomStart: undefined,
+					});
+				} finally {
 					await dispose();
 				}
 			},

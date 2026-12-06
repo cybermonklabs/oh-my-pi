@@ -1065,7 +1065,7 @@ Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project
 
 - `getRecentSessions(sessionDir, limit?)` -> lightweight welcome metadata, default limit 4
 - `findMostRecentSession(sessionDir)` -> newest by mtime
-- `findMostRecentNonEmptySession(sessionDir)` -> newest resumable content, used by `continueRecent`
+- `findMostRecentNonEmptySession(sessionDir)` -> newest resumable content, used by `continueRecent` and RPC `open_session`; it reads each file's stored bytes again, as a lookup does (below)
 - `listSessions(sessionDir, storage)` / `SessionManager.list(...)` -> project scope with lifecycle status
 - `listSessionsReadOnly(...)` -> same metadata without backup recovery
 - `listAllSessions(storage)` / `SessionManager.listAll()` -> project buckets under the managed sessions root, not arbitrary custom directories
@@ -1073,6 +1073,12 @@ Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project
 - `resolveResumableSession(...)` -> local lookup then optional global fallback
 
 `getRecentSessions()` sorts file stats and first looks up titles in `history.db`'s `session_titles` index; unindexed files fall back to content scanning and backfill their title. `findMostRecentSession()` reads a 4 KiB prefix. Status-enabled full/non-empty scans read that prefix plus a bounded 32 KiB tail. Scans are stat-keyed and cached; large full lists use bounded parallel workers. Normal per-directory scans also recover the newest orphaned EPERM backup when its primary JSONL is missing.
+
+A scan that decides which file opens (a lookup by session id or prefix, the continuation searches of `--resume` and `--continue`, and `findMostRecentNonEmptySession`) neither reads nor fills that cache: on SQL and Redis storage another process can rewrite a file with the same size and mtime. It judges each file by its stored header, by the rule the id rows use (`storedSessionHeaderRecord` in `session-storage.ts`): the file's first line, or its second after a title slot, must be a JSON object whose `type` is `session` with a string `id`. The header must nest no more than 1,000 levels, and its terminating newline must fit within the file's first 64 KiB. A file whose header line is not such a header is no match, whatever a later line names, and a continuation is followed only from the `continuationOf` of such a header. The listings and the picker keep their lenient display read.
+
+These scans keep a leading UTF-8 BOM as U+FEFF when decoding the head. It is stored text, so the header rule rejects it rather than accepting a header the id table rejects. Display scans accept a BOM-prefixed header.
+
+`--continue`'s walk from the session it picks up to the session that one continues (`findRecentSessionContinuation`) finds it in the same directory by its generated name `<time>_<id>.jsonl`, matched by name in the directory listing, then among the files whose names hold no id and the files of the directory the id table names for the id (SQL and Redis storage), each judged by its stored header. Indexed storage's listing matches only `*`, `*.ext` and exact names, so the walk matches names itself.
 
 `SessionManager.list()`/`listAll()` sort pinned sessions first; raw listing helpers sort newest first. Empty filtering is picker/continue-specific, not applied to id lookup or maintenance. Resume matching is case-insensitive and accepts session id prefixes, full filename prefixes, or the id suffix after the timestamp. Explicit `sessionDir` disables global fallback unless `allowGlobalFallback: true` is requested.
 

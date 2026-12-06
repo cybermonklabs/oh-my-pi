@@ -90,11 +90,14 @@ export interface SessionStorageBackend {
 	 * At most the first `prefixBytes` and the last `suffixBytes` of the
 	 * stored bytes, as text, and the title metadata, from one read. Each count
 	 * is one {@link normalizeByteLimit} gave: a whole number, 0 for no window.
+	 * With `keepBom`, decoding the head keeps a leading U+FEFF as stored text,
+	 * so a header check does not accept a header the id rows reject.
 	 */
 	readSlices(
 		path: string,
 		prefixBytes: number,
 		suffixBytes: number,
+		keepBom?: boolean,
 	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]>;
 	/**
 	 * A window of the stored bytes, the session's stored size in bytes, and
@@ -538,7 +541,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	 */
 	readonly #asyncWriteTail = new Map<string, Promise<void>>();
 	#nextMtimeMs = 0;
-	/** Paths changed locally while each in-flight {@link refresh} read the backend. */
+	/** Paths changed locally while each in-flight backend read of the index ({@link #readWindowed}) ran. */
 	readonly #refreshWindows = new Set<Set<string>>();
 	/**
 	 * The first failure of a drain-tracked backend op per path, until a {@link drain} of that path, or of
@@ -632,21 +635,39 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async #loadIndex(): Promise<void> {
+		await this.#readWindowed(
+			() => this.#backend.loadIndex(),
+			(rows, settled) => {
+				const fresh = new Map<string, IndexEntry>();
+				for (const row of rows) fresh.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
+				for (const path of this.#index.keys()) {
+					if (!fresh.has(path) && settled(path)) this.#index.delete(path);
+				}
+				for (const [path, entry] of fresh) {
+					if (!settled(path)) continue;
+					this.#index.set(path, entry);
+					if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
+				}
+			},
+		);
+	}
+
+	/**
+	 * Run `read`, a backend read of index rows, then `apply` its result. A
+	 * path this storage had an operation in flight for when the read began, or
+	 * changed while it ran, is not `settled`: the read cannot describe a write
+	 * it may predate, so `apply` keeps that path's local entry.
+	 */
+	async #readWindowed<T>(
+		read: () => Promise<T>,
+		apply: (result: T, settled: (path: string) => boolean) => void,
+	): Promise<T> {
 		const window = new Set<string>(this.#pendingFrames.keys());
 		this.#refreshWindows.add(window);
 		try {
-			const rows = await this.#backend.loadIndex();
-			const fresh = new Map<string, IndexEntry>();
-			for (const row of rows) fresh.set(row.path, { size: row.size, mtimeMs: row.mtimeMs });
-			const settled = (path: string): boolean => !window.has(path) && !this.#pendingFrames.has(path);
-			for (const path of [...this.#index.keys()]) {
-				if (!fresh.has(path) && settled(path)) this.#index.delete(path);
-			}
-			for (const [path, entry] of fresh) {
-				if (!settled(path)) continue;
-				this.#index.set(path, entry);
-				if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
-			}
+			const result = await read();
+			apply(result, path => !window.has(path) && !this.#pendingFrames.has(path));
+			return result;
 		} finally {
 			this.#refreshWindows.delete(window);
 		}
@@ -833,21 +854,25 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link SessionStorage.findPathsById}, as the backend's id table answers
 	 * it. Each file it names is loaded into this storage's index by its key,
 	 * with the size and time the same read gave, so a file another process
-	 * committed since the last {@link refresh} reads like any other; a path
-	 * this storage has a write in flight for keeps its local entry, as in a
-	 * refresh.
+	 * committed since the last {@link refresh} reads like any other. As in a
+	 * refresh ({@link #readWindowed}), a path this storage has a write in
+	 * flight for, or changed while the read ran (an unlink, an append), keeps
+	 * its local entry.
 	 */
 	async findPathsById(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		const entries = await this.#backend.findPathsById?.(id);
-		for (const entry of entries ?? []) {
-			if (this.#pendingFrames.has(entry.path)) continue;
-			this.#index.set(entry.path, { size: entry.size, mtimeMs: entry.mtimeMs });
-			// A refresh whose read began before this one keeps the entry: its read may predate the file.
-			this.#touch(entry.path);
-			if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
-		}
-		return entries;
+		return this.#readWindowed(
+			async () => this.#backend.findPathsById?.(id),
+			(entries, settled) => {
+				for (const entry of entries ?? []) {
+					if (!settled(entry.path)) continue;
+					this.#index.set(entry.path, { size: entry.size, mtimeMs: entry.mtimeMs });
+					// A refresh whose read began before this one keeps the entry: its read may predate the file.
+					this.#touch(entry.path);
+					if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
+				}
+			},
+		);
 	}
 
 	/** {@link SessionStorage.findPathsByIdPrefix}, as the backend's id table answers it. */
@@ -876,14 +901,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * slot the read's own title makes laid over the prefix
 	 * ({@link overlayTitleSlotPrefix}); the suffix is the stored one.
 	 */
-	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	async readTextSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		keepBom = false,
+	): Promise<[string, string]> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		if (!this.#index.has(path)) throw enoent(path);
 		const prefixLimit = normalizeByteLimit(prefixBytes);
 		const suffixLimit = normalizeByteLimit(suffixBytes);
 		if (prefixLimit === 0 && suffixLimit === 0) return ["", ""];
 		await this.#awaitPath(path);
-		const [prefix, suffix, title] = await this.#backend.readSlices(path, prefixLimit, suffixLimit);
+		const [prefix, suffix, title] = await this.#backend.readSlices(path, prefixLimit, suffixLimit, keepBom);
 		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
 	}
 

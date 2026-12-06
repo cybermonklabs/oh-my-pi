@@ -3833,7 +3833,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async releaseHeld(): Promise<void> {
 		const settle = this.#exitSettle ?? (async () => {});
-		for (const claim of [...this.#leases.values()]) {
+		for (const claim of this.#leases.values()) {
 			// A claim whose last reference is gone is releasing already.
 			if (claim.refs <= 0) continue;
 			const [file] = claim.paths.keys();
@@ -5073,6 +5073,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		path: string,
 		prefixBytes: number,
 		suffixBytes: number,
+		keepBom = false,
 	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("readSlices", this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
@@ -5088,7 +5089,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (!session) throw enoent(path);
 		return [
-			utf8Decoder.decode(joinSliceBytes(session.head, headParts)),
+			(keepBom ? utf8DecoderKeepingBom : utf8Decoder).decode(joinSliceBytes(session.head, headParts)),
 			utf8DecoderKeepingBom.decode(joinSliceBytes(session.tail, tailParts)),
 			rowTitle(session),
 		];
@@ -6328,7 +6329,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 									: null;
 						if (size === null) throw new Error(`SqlSessionStorage: an append batch found no row of ${path}`);
 						let offset = size - len;
+						const inWindow = this.#ids && len > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
+						let head = "";
 						for (const part of appendedParts(lines)) {
+							if (inWindow && head.length < SESSION_HEADER_PREFIX_BYTES) {
+								head += part.content.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
+							}
 							// On SQLite each part's rowid comes from the clock read here (see partRowids).
 							await run(transaction, this.#q.insertPart, {
 								path,
@@ -6339,12 +6345,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							offset += part.bytes;
 						}
 						// The id row rule: a batch that lands at offset 0, or completes the header line, names the row.
-						if (this.#ids && len > 0) {
-							let head = "";
-							for (const line of lines) {
-								head += line.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
-								if (head.length >= SESSION_HEADER_PREFIX_BYTES) break;
-							}
+						if (inWindow) {
 							const landing = { at: size - len, newlines: newlinesOf(grown?.newlines) };
 							await this.#idRowOfAppend(transaction, path, landing, head);
 						}
