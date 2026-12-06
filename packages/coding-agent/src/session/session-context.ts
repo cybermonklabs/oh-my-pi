@@ -12,7 +12,10 @@ import {
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
-import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	isEmptyErrorTurn,
+	shouldDropTruncatedThinkingOnlyAssistant,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	getLeftOutTurns,
 	type LeftOutTurn,
@@ -28,7 +31,6 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
-	isEmptyErrorTurn,
 	kPersistedSessionEntryId,
 	messageAfterLeftOutTurns,
 	type PersistedAssistantMessage,

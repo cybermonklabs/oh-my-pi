@@ -25,7 +25,10 @@ import {
 	parseRateLimitReason,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	isEmptyErrorTurn,
+	shouldDropTruncatedThinkingOnlyAssistant,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -82,7 +85,6 @@ import {
 	assistantTurnProducedOutput,
 	type CustomMessage,
 	isEmptyAssistantStop,
-	isEmptyErrorTurn,
 	isExcludedFromContext,
 	isUserAuthoredMessage,
 	operatorTitleText,

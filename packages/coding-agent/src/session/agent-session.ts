@@ -100,7 +100,11 @@ import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/provider
 import type { OpenAIResponsesPrefixStore } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 import { filterAppendOnlyMessages, isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { onProviderFallback } from "@oh-my-pi/pi-ai/providers/provider-fallbacks";
-import { isAnthropicMessagesModel, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	isAnthropicMessagesModel,
+	isEmptyErrorTurn,
+	withCredentialRedaction,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -499,7 +503,6 @@ import {
 	inputThinkingOwner,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
-	isEmptyErrorTurn,
 	isExcludedFromContext,
 	kPersistedSessionEntryId,
 	type PersistedAssistantMessage,
