@@ -172,6 +172,32 @@ entries, and entries expanded from configured directories (under OMP Extension
 Packages) — and toggles the same ids. Configured file paths have no row because
 the list cannot disable them.
 
+### Forwarded source scopes
+
+Discovery and session forwarding use `{ path, scope }` entries. The scope is
+`project`, `user`, `explicit`, or `inline`; prepared factories carry the same
+scope. SDK path inputs still accept bare strings as `explicit`, and host-built
+prepared inputs without scope also mean `explicit`. Frozen caller inputs are
+not mutated.
+
+Preloaded paths, prepared factories, and caller-supplied deferred sources retain
+their caller-owned scope snapshots. The same applies to arbitrary
+`preloadedExtensions` results, including the legacy bridge and the public
+`loadSessionExtensions` helper. That helper can load extra paths under different
+roots from the eventual session, so its result is not automatically root-owned.
+
+On refresh, this session's explicit selection wins. Otherwise, the original
+caller scope wins over ambient discovery. Removing a temporary explicit settings
+selection restores the caller scope, such as `user`, even when the file is
+ambiently discoverable as `project`.
+
+Only the CLI's early producer marks its same-options result as root-owned. Its
+eager and deferred sources follow the live session's discovery scopes. Without
+preloads, sources also follow live discovery. Removing an explicit settings
+selection of a project-native file therefore restores `project` in these cases.
+Scope updates retain the source path's spelling and position. This distinction
+does not change availability, child cwd selection, or revival policy.
+
 ### Live source changes
 
 In the main session, changes to `extensions` or `disabledExtensions`, and a
@@ -273,16 +299,15 @@ In `sdk.ts`, configured order is:
 
 De-duplication:
 
-- absolute path based
-- first seen path wins
-- later duplicates are ignored
+- real file based, with an absolute-path fallback for missing files
+- first path spelling and position retained
+- later duplicates reuse the existing entry
 
 Implication: if the same module path is both auto-discovered and explicitly configured, it is loaded once at the first position (auto-discovered stage).
 
-De-duplication does not use realpaths: different symlink spellings can remain
-distinct discovery entries. Module evaluation runs concurrently, so top-level
-module side effects have no path-order guarantee. Factory invocation and
-registration remain sequential in the discovered order.
+Module evaluation runs concurrently, so top-level module side effects have no
+path-order guarantee. Factory invocation and registration remain sequential in
+the discovered order.
 
 ---
 

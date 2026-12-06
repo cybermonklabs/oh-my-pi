@@ -7,7 +7,7 @@ import type { EventBus } from "../../utils/event-bus";
 import { cfgDisabledExtensions, cfgExtensions } from "../settings";
 import { discoverExtensionPaths, loadExtensions } from "./loader";
 import { partitionStartupExtensions, recordStartupVerdicts } from "./startup-deferral";
-import type { LoadExtensionsResult } from "./types";
+import type { ExtensionPathEntry, LoadExtensionsResult } from "./types";
 
 /** Session extension sources, independent of the session runtime. */
 export interface ExtensionDiscoveryOptions {
@@ -21,6 +21,18 @@ export interface ExtensionDiscoveryOptions {
 	includeAmbientHooks?: boolean;
 }
 
+const rootOwnedSessionExtensions = new WeakSet<object>();
+
+/** @internal Only the CLI's same-options early producer may mark a result root-owned. */
+export function markSessionExtensionsRootOwned(result: LoadExtensionsResult): void {
+	rootOwnedSessionExtensions.add(result);
+}
+
+/** @internal Read the original preload result before the SDK clones it. */
+export function isSessionExtensionsRootOwned(result: object): boolean {
+	return rootOwnedSessionExtensions.has(result);
+}
+
 /**
  * Path-only counterpart of {@link loadSessionExtensions}. Subagents reuse the
  * parent's scan but bind their own ExtensionAPI (cwd, event bus, runtime).
@@ -29,7 +41,7 @@ export async function discoverSessionExtensionPaths(
 	options: ExtensionDiscoveryOptions,
 	cwd: string,
 	settings: Settings,
-): Promise<string[]> {
+): Promise<ExtensionPathEntry[]> {
 	const roots = options.extensionRoots?.();
 	const explicit = roots?.explicit ?? options.additionalExtensionPaths ?? [];
 	const explicitOnly = roots ? roots.mode === "explicit-only" : options.disableExtensionDiscovery;
@@ -50,6 +62,10 @@ export async function discoverSessionExtensionPaths(
  * instances via the SDK's `preloadedExtensions` option. With `deferStartupSafe`,
  * sources with a current startup-safe verdict are returned as `deferredPaths`
  * instead, for the SDK's `deferredExtensionPaths` option.
+ *
+ * Public results are caller-owned scope snapshots, even when passed to a session
+ * with different roots. Only the CLI's same-options early producer marks its
+ * result as following the live session's discovery roots.
  */
 export async function loadSessionExtensions(
 	options: ExtensionDiscoveryOptions,
@@ -57,7 +73,7 @@ export async function loadSessionExtensions(
 	settings: Settings,
 	eventBus: EventBus,
 	loadOptions: { deferStartupSafe?: boolean } = {},
-): Promise<LoadExtensionsResult & { deferredPaths: string[] }> {
+): Promise<LoadExtensionsResult & { deferredPaths: ExtensionPathEntry[] }> {
 	const paths = await discoverSessionExtensionPaths(options, cwd, settings);
 	const storage = settings.getStorage();
 	const { eager, deferred } =

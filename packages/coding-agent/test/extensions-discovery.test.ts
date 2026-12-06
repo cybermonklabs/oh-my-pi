@@ -4,15 +4,21 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { getCapability } from "@oh-my-pi/pi-coding-agent/capability";
+import { type Hook, hookCapability } from "@oh-my-pi/pi-coding-agent/capability/hook";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
+import { withOmpExtensionRootScope } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import {
 	discoverAndLoadExtensions,
 	discoverExtensionPaths,
 	loadExtensions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { discoverSessionExtensionPaths } from "@oh-my-pi/pi-coding-agent/sdk";
 import { __saveDirsForTests, getPluginsDir, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { filterUserScoped } from "./utils/filter-user-extensions";
+import { restoreEnvValue } from "./helpers/settings-test-state";
+import { clearDiscoveryCaches } from "./helpers/tcodingagen30-discovery-plugins";
 
 describe("extensions discovery", () => {
 	let tempDir: TempDir;
@@ -180,7 +186,7 @@ describe("extensions discovery", () => {
 		try {
 			await expect(
 				discoverExtensionPaths([packageDir], tempDir.path(), undefined, { ambient: false }),
-			).resolves.toEqual([entry]);
+			).resolves.toEqual([{ path: entry, scope: "explicit" }]);
 		} finally {
 			readdirSpy.mockRestore();
 		}
@@ -353,8 +359,8 @@ describe("extensions discovery", () => {
 			ambient: true,
 			includeAmbientHooks: false,
 		});
-		expect(paths).toContain(nativeExtensionPath);
-		expect(paths).not.toContain(hookPath);
+		expect(paths).toContainEqual({ path: nativeExtensionPath, scope: "project" });
+		expect(paths.map(entry => entry.path)).not.toContain(hookPath);
 	});
 
 	it("loadExtensions only loads explicit paths without discovery", async () => {
@@ -372,5 +378,135 @@ describe("extensions discovery", () => {
 		expect(result.extensions).toHaveLength(1);
 		expect(result.extensions[0].tools.has("explicit")).toBe(true);
 		expect(result.extensions[0].tools.has("discovered")).toBe(false);
+	});
+
+	describe("discovery scope boundaries", () => {
+		const envKeys = [
+			"OMP_PROFILE",
+			"PI_PROFILE",
+			"PI_CONFIG_DIR",
+			"PI_CODING_AGENT_DIR",
+			"OMP_CONFIG_ROOT",
+			"XDG_DATA_HOME",
+			"XDG_STATE_HOME",
+			"XDG_CACHE_HOME",
+		] as const;
+		let savedEnv: Array<string | undefined>;
+		let restoreDirs: () => void;
+		let userAgent: string;
+
+		beforeEach(() => {
+			restoreDirs = __saveDirsForTests();
+			savedEnv = envKeys.map(key => process.env[key]);
+			for (const key of envKeys) delete process.env[key];
+			vi.spyOn(os, "homedir").mockReturnValue(tempDir.join("scope-home"));
+			userAgent = tempDir.join("user-agent");
+			setAgentDir(userAgent);
+			clearDiscoveryCaches();
+		});
+		afterEach(() => {
+			closeExtensionParseCacheForTests();
+			clearDiscoveryCaches();
+			vi.restoreAllMocks();
+			envKeys.forEach((key, index) => restoreEnvValue(key, savedEnv[index]));
+			restoreDirs();
+		});
+
+		it("distinguishes ambient levels and promotes a project symlink selected explicitly in place", async () => {
+			const project = write(extensionsDir, "project.ts", extensionCodeWithTool("project-scope"));
+			const user = write(userAgent, "extensions/user.ts", extensionCodeWithTool("user-scope"));
+			const nativeHook = hook("native-scope.ts");
+			const userHook = write(userAgent, "hooks/pre/user-hook.ts");
+			const selected = tempDir.join("project-alias.ts");
+			fs.symlinkSync(project, selected, "file");
+			const ambient = await discoverExtensionPaths([], tempDir.path());
+			expect(ambient).toEqual(
+				expect.arrayContaining([
+					{ path: project, scope: "project" },
+					{ path: user, scope: "user" },
+					{ path: nativeHook, scope: "project" },
+					{ path: userHook, scope: "user" },
+				]),
+			);
+			const entries = await discoverExtensionPaths([selected], tempDir.path());
+			expect(entries.find(entry => entry.path === project)?.scope).toBe("explicit");
+			expect(entries.map(entry => entry.path)).toEqual(ambient.map(entry => entry.path));
+			const loaded = await loadExtensions(entries.filter(entry => entry.scope === "explicit"), tempDir.path());
+			expect(loaded.errors).toEqual([]);
+			expect(loaded.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["project-scope"]);
+		});
+
+		it("keeps installed plugin modules and hooks at their authoritative project or user scope", async () => {
+			for (const [pluginsDir, name] of [
+				[path.join(agentDir, "plugins"), "project-plugin"],
+				[getPluginsDir(), "user-plugin"],
+			]) {
+				const root = path.join(pluginsDir, "node_modules", name);
+				write(pluginsDir, "package.json", JSON.stringify({ dependencies: { [name]: "1.0.0" } }));
+				write(
+					root,
+					"package.json",
+					JSON.stringify({ name, version: "1.0.0", omp: { extensions: [`./${name}.ts`] } }),
+				);
+				write(root, `${name}.ts`, extensionCodeWithTool(name));
+				write(root, `hooks/pre/${name}-hook.ts`);
+			}
+			const entries = await discoverExtensionPaths([], tempDir.path());
+			expect(Object.fromEntries(entries.map(entry => [path.basename(entry.path), entry.scope]))).toEqual({
+				"project-plugin.ts": "project",
+				"project-plugin-hook.ts": "project",
+				"user-plugin.ts": "user",
+				"user-plugin-hook.ts": "user",
+			});
+			const loaded = await loadExtensions(entries, tempDir.path());
+			expect(loaded.errors).toEqual([]);
+			expect(loaded.extensions.flatMap(extension => [...extension.tools.keys()]).sort()).toEqual([
+				"project-plugin",
+				"user-plugin",
+			]);
+		});
+
+		it("recognizes only OMP explicit and configured package hooks as explicit", async () => {
+			const explicitRoot = tempDir.join("explicit-root");
+			const configuredRoot = tempDir.join("configured-root");
+			const ownHook = write(explicitRoot, "hooks/pre/own.ts", extensionCodeWithTool("own-hook"));
+			const configuredHook = write(configuredRoot, "hooks/pre/configured.ts");
+			write(agentDir, "config.yml", `extensions: ${JSON.stringify([configuredRoot])}\n`);
+			const foreignPath = write(
+				tempDir.path(),
+				"foreign/hooks/pre/foreign.ts",
+				extensionCodeWithTool("foreign-hook"),
+			);
+			const foreign: Hook = {
+				name: "foreign",
+				path: foreignPath,
+				type: "pre",
+				tool: "*",
+				level: "project",
+				_source: {
+					provider: "claude-plugins",
+					providerName: "Claude Code Marketplace",
+					path: foreignPath,
+					level: "project",
+					origin: "explicit",
+				},
+			};
+			const provider = getCapability<Hook>(hookCapability.id)?.providers.find(item => item.id === "claude-plugins");
+			if (!provider) throw new Error("claude-plugins hook provider is not registered");
+			vi.spyOn(provider, "load").mockResolvedValue({ items: [foreign] });
+			const entries = await withOmpExtensionRootScope([explicitRoot], "merge", () =>
+				discoverExtensionPaths([explicitRoot, configuredRoot], tempDir.path()),
+			);
+			expect(entries).toEqual(
+				expect.arrayContaining([
+					{ path: ownHook, scope: "explicit" },
+					{ path: configuredHook, scope: "explicit" },
+					{ path: foreignPath, scope: "project" },
+				]),
+			);
+			const loaded = await loadExtensions(entries.filter(entry => entry.scope === "explicit"), tempDir.path());
+			expect(loaded.errors).toEqual([]);
+			expect(loaded.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["own-hook"]);
+		});
 	});
 });

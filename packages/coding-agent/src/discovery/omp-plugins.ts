@@ -41,10 +41,10 @@ import {
 	parseRequestIdFormat,
 	scanSkillsFromDir,
 } from "./helpers";
-import { listOmpExtensionRoots, type OmpExtensionRoot } from "./omp-extension-roots";
+import { listOmpExtensionRoots, OMP_PLUGINS_PROVIDER_ID, type OmpExtensionRoot } from "./omp-extension-roots";
 import { resolvePluginStdioPaths } from "./substitute-plugin-root";
 
-const PROVIDER_ID = "omp-plugins";
+const PROVIDER_ID = OMP_PLUGINS_PROVIDER_ID;
 const DISPLAY_NAME = "OMP Extension Packages";
 const DESCRIPTION =
 	"Sub-discovery (skills, hooks, tools, commands, rules, prompts, .mcp.json) inside extension packages";
@@ -162,6 +162,7 @@ async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
 	const results = await Promise.all(
 		tasks.map(({ root, hookType }) =>
 			loadFilesFromDir<Hook>(ctx, path.join(root.path, "hooks", hookType), PROVIDER_ID, root.level, {
+				origin: root.origin,
 				transform: (name, _content, filePath, source) => {
 					const baseName = name.includes(".") ? name.slice(0, name.lastIndexOf(".")) : name;
 					const tool = baseName === "*" ? "*" : baseName;

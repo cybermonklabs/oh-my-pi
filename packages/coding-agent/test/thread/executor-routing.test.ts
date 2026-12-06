@@ -15,6 +15,7 @@ import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details"
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { importExtensionModule } from "../../src/extensibility/extensions/loader";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
@@ -323,6 +324,31 @@ function rootSession(): AgentSession {
 }
 
 describe("subagent runs routed into pooled workers", () => {
+	it("imports a frozen scopeless prepared module in the receiving worker before its session starts", async () => {
+		const file = path.join(cwd, "legacy-prepared.ts");
+		const marker = path.join(cwd, "legacy-prepared.json");
+		await Bun.write(file, `export default pi => pi.on("session_start", async (_event, ctx) => {
+			await Bun.write(${JSON.stringify(marker)}, JSON.stringify({
+				cwd: ctx.cwd, onMain: require("node:worker_threads").isMainThread,
+			}));
+		});`);
+		const prepared = await importExtensionModule(file, cwd);
+		expect(prepared.error).toBeNull();
+		const legacy = Object.freeze({
+			path: prepared.path,
+			resolvedPath: prepared.resolvedPath,
+			factory: prepared.factory,
+			error: prepared.error,
+		});
+		const result = await runSubprocess(runOptions("LegacyPrepared", "ping", {
+			preloadedPreparedExtensions: Object.freeze([legacy]),
+		}));
+		expect(result.error).toBeUndefined();
+		expect(result.output).toBe("pong");
+		expect(await Bun.file(marker).json()).toEqual({ cwd, onMain: false });
+		expect(Reflect.has(legacy, "scope")).toBe(false);
+	});
+
 	it("warms a worker with a throwaway session sealed off from main, then runs subagents there", async () => {
 		const failures: string[] = [];
 		const unregister = logger.registerLogSink(event => {
