@@ -9,6 +9,7 @@
 - The built-in `column -s` now refuses a separator its locale cannot decode: a byte above 0x7f in the C locale, or a byte sequence that is not UTF-8 in a UTF-8 locale. It exits 1 with `failed to parse input separator: Invalid or incomplete multibyte or wide character` before reading any input, as util-linux's `column` does.
 - Fixed the built-in `lsof FILE` taking a plain file for a mount point when the file's device number differs from its directory's, as it does on overlay file systems, and so listing every open file on that device instead of the file's holders. A name now selects its whole file system only when the mount table lists it.
 - In a UTF-8 locale, the built-in `sed` now refuses a bracket expression that contains a script byte that is not UTF-8. The C locale and bytes outside bracket expressions are unchanged.
+- Fixed built-in `grep -i` in UTF-8 locales matching letters GNU grep keeps apart (`k`/Kelvin sign, `ß`/`ẞ`, `ω`/Ohm sign), and fixed `grep -i -f` with an empty pattern file selecting every line instead of none ([#PR_NUMBER](https://github.com/can1357/oh-my-pi/pull/PR_NUMBER) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.5] - 2026-12-05
 
