@@ -260,7 +260,7 @@ pub struct Script {
 	/// and [`Shell::exec_refusal`] has the error. Set it only for a script
 	/// whose one `exec` runs the command of a host that reports a command it
 	/// cannot run in its own words: the program `timeout` or `nohup` runs,
-	/// and `env`'s.
+	/// and that of `env`, `flock`, `entr`, `watchexec` or `direnv exec`.
 	pub refusal_to_host: bool,
 	/// The new subshell stands for a program the caller runs (`timeout
 	/// prog`), as bash runs one: it starts with `xtrace` off and none of the

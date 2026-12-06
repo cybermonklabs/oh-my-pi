@@ -779,6 +779,10 @@ async fn execute(plan: &Plan<'_>, host: &mut Host) -> i32 {
 	if let Ok(stdin) = host.stdin.file().to_fd() {
 		shell_command = shell_command.stdin(stdin);
 	}
+	// A program whose `exec` the system refuses is flock's to report, as
+	// util-linux's `flock` reports a command `execvp` refused (69), instead
+	// of the shell's diagnostic.
+	shell_command = shell_command.refusal_as_error();
 	let status = match host.run_command_async(shell_command).await {
 		Ok(status) => status.code(),
 		Err(error) if error.kind() == io::ErrorKind::Interrupted => 130,
