@@ -32,7 +32,7 @@ use std::{
 use clap::Parser;
 
 use crate::{
-	host::{AsyncUtility, Host, ShellCommand, strip_errno},
+	host::{AsyncUtility, Host, ShellCommand, is_access_refusal, strip_errno},
 	openfile::OpenFile,
 };
 
@@ -785,7 +785,12 @@ async fn execute(plan: &Plan<'_>, host: &mut Host) -> i32 {
 		Err(error) => {
 			let reason = match error.kind() {
 				io::ErrorKind::NotFound => Cow::Borrowed("No such file or directory"),
-				io::ErrorKind::PermissionDenied => Cow::Borrowed("Permission denied"),
+				// Only the access refusal takes this text: any other errno,
+				// such as `EPERM`, is spelled as `strerror` spells it
+				// (`Operation not permitted`), as util-linux's `flock` prints it.
+				io::ErrorKind::PermissionDenied if is_access_refusal(&error) => {
+					Cow::Borrowed("Permission denied")
+				},
 				_ => Cow::Owned(strip_errno(&error)),
 			};
 			let name = command_name(command, host).into_owned();
@@ -1427,6 +1432,24 @@ mod tests {
 			run.err,
 			"flock: failed to execute no-such-command-flock-test: No such file or directory\n"
 		);
+		assert!(free(&other_handle(dir.path())));
+	}
+
+	/// Failure mode: a command that `exec` refuses with `EPERM` is reported
+	/// with the text of `EACCES`, `Permission denied`, as Rust's `ErrorKind`
+	/// for both is `PermissionDenied`, where util-linux's `flock` prints
+	/// `strerror`'s `Operation not permitted`. Returns early where
+	/// [`eperm_program`](crate::host::eperm_program) cannot make the program.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_command_refused_with_eperm_is_operation_not_permitted() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let programs = tempfile::tempdir().expect("program directory");
+		let Some(program) = crate::host::eperm_program(programs.path()) else { return };
+		let name = program.to_str().expect("utf-8 path");
+		let run = flock(&["lock", name], dir.path()).await;
+		assert_eq!(run.code, 69);
+		assert_eq!(run.err, format!("flock: failed to execute {name}: Operation not permitted\n"));
 		assert!(free(&other_handle(dir.path())));
 	}
 

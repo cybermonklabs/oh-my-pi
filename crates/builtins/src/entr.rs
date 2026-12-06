@@ -33,7 +33,7 @@ use futures::{FutureExt as _, future::BoxFuture};
 
 use crate::{
 	extras::Fd,
-	host::{AsyncUtility, CommandStatus, Host, ShellCommand, strip_errno},
+	host::{AsyncUtility, CommandStatus, Host, ShellCommand, is_access_refusal, strip_errno},
 };
 
 /// The release whose behavior this follows, as the usage text prints it.
@@ -1381,10 +1381,16 @@ impl Session {
 	fn ended(&self, host: &mut Host, status: io::Result<CommandStatus>) -> CommandStatus {
 		status.unwrap_or_else(|error| {
 			let program = if self.options.shell { &self.shell } else { &self.utility[0] };
-			// The host reports a command it cannot find or run by kind alone.
+			// The host reports a command it cannot find or run by kind, with its
+			// errno where it has one.
 			let reason = match error.kind() {
 				io::ErrorKind::NotFound => "No such file or directory".to_owned(),
-				io::ErrorKind::PermissionDenied => "Permission denied".to_owned(),
+				// Only the access refusal takes this text: any other errno,
+				// such as `EPERM`, is spelled as `strerror` spells it
+				// (`Operation not permitted`).
+				io::ErrorKind::PermissionDenied if is_access_refusal(&error) => {
+					"Permission denied".to_owned()
+				},
 				_ => strip_errno(&error),
 			};
 			warn(host, format_args!("exec {}: {reason}", program.display()));
@@ -1674,6 +1680,23 @@ mod watching {
 		watching.nudge(|| append(&root.join("a.txt")), |out| runs(out) >= 1).await;
 		let (code, out, _) = watching.exit().await;
 		assert_eq!((code, out.as_str()), (3, "ran\n"));
+	}
+
+	/// Failure mode: a utility that `exec` refuses with `EPERM` is reported
+	/// with the text of `EACCES`, `Permission denied`, as Rust's `ErrorKind`
+	/// for both is `PermissionDenied`, where `strerror` says `Operation not
+	/// permitted`. Returns early where
+	/// [`eperm_program`](crate::host::eperm_program) cannot make the program.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_utility_refused_with_eperm_is_operation_not_permitted() {
+		let (_dir, root) = tree(&["a.txt"]);
+		let programs = tempfile::tempdir().expect("program directory");
+		let Some(program) = crate::host::eperm_program(programs.path()) else { return };
+		let name = program.to_str().expect("utf-8 path");
+		let (code, out, err) = Watching::start(&root, &["-z", name], "a.txt\n").exit().await;
+		let want = format!("entr: exec {name}: Operation not permitted\n");
+		assert_eq!((code, out.as_str(), err.as_str()), (1, "", want.as_str()));
 	}
 
 	/// Failure mode: a file added to the directory of a listed file goes

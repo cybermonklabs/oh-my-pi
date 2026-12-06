@@ -38,7 +38,7 @@ use self::{
 };
 use crate::{
 	extras::Fd,
-	host::{AsyncUtility, CommandStatus, Host, ShellCommand, strip_errno},
+	host::{AsyncUtility, CommandStatus, Host, ShellCommand, is_access_refusal, strip_errno},
 };
 
 /// The release whose behavior this follows.
@@ -1669,7 +1669,13 @@ impl Session {
 				// The program could not be run at all.
 				let (code, name) = match error.kind() {
 					io::ErrorKind::NotFound => (127, "command not found"),
-					io::ErrorKind::PermissionDenied => (126, "permission denied"),
+					// Only the access refusal takes this text: any other errno,
+					// such as `EPERM`, is spelled as `strerror` spells it
+					// (`Operation not permitted`), with the same status.
+					io::ErrorKind::PermissionDenied if is_access_refusal(&error) => {
+						(126, "permission denied")
+					},
+					io::ErrorKind::PermissionDenied => (126, ""),
 					_ => (1, ""),
 				};
 				let program = plan.display.split(' ').next().unwrap_or_default();
