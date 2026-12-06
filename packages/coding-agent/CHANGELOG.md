@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed an extension passed through a symlinked or `/./` path loading a second time, so its handlers ran twice, when the session refreshed its extensions after `/move` or a change to `extensions` or `disabledExtensions`; `disabledExtensions` now treats such a path as the file it points to ([#<ALIAS_PR>](https://github.com/can1357/oh-my-pi/pull/<ALIAS_PR>) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.7] - 2026-12-06
 
 ### Added
