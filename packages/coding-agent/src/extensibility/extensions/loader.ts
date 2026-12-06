@@ -652,6 +652,18 @@ export function isExtensionFile(name: string): boolean {
 	return name.endsWith(".ts") || name.endsWith(".js");
 }
 
+/**
+ * The real-file identity of an extension path, for comparing sources: the
+ * realpath of the resolved path, so a symlink and its target, or a `/./`
+ * spelling and the plain one, share an identity. A path that cannot be
+ * resolved (e.g. a missing file) keeps its lexical identity, so the loader
+ * still reports it. An identity is never a path to load or display.
+ */
+export async function extensionPathIdentity(extensionPath: string): Promise<string> {
+	const resolved = path.resolve(extensionPath);
+	return fs.realpath(resolved).catch(() => resolved);
+}
+
 const CONFIGURED_EXTENSION_DIRECTORY_OPTIONS = {
 	indexNames: ["index.ts", "index.js"],
 	isScanFile: isExtensionFile,
@@ -774,11 +786,9 @@ export async function discoverExtensionPaths(
 	const isDisabledName = (name: string): boolean => disabled.has(`extension-module:${name}`);
 
 	// Key on the real file so a symlink and its target load once, e.g. an
-	// extensions/ symlink plus the same file passed with --extension. Missing
-	// paths keep their lexical key so the loader still reports them.
+	// extensions/ symlink plus the same file passed with --extension.
 	const addPath = async (extPath: string): Promise<void> => {
-		const resolved = path.resolve(extPath);
-		const key = await fs.realpath(resolved).catch(() => resolved);
+		const key = await extensionPathIdentity(extPath);
 		if (!seen.has(key)) {
 			seen.add(key);
 			allPaths.push(extPath);

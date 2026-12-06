@@ -185,7 +185,10 @@ resume with their prior widgets; newly discovered sources are imported and join
 the live session (their `session_start` handlers run then). Suspension does not
 stop extension-owned timers. A suspended override of a built-in tool restores
 the native tool. Modules are never unloaded or re-evaluated. Governed sources include those
-discovered from every directory the session was scoped to. Inline and
+discovered from every directory the session was scoped to. Sources are matched
+by real file: a file the session already loaded or tried to load is not
+imported again under a symlinked or `/./` spelling, and a caller-preloaded
+spelling of a governed file is governed like that file. Inline and
 caller-preloaded sources outside the governed discovery set are left alone.
 Explicit-only sessions ignore these settings and directory changes.
 
@@ -273,16 +276,15 @@ In `sdk.ts`, configured order is:
 
 De-duplication:
 
-- absolute path based
-- first seen path wins
+- real-file based: a symlink and its target, or a `/./` spelling and the plain one, are one path; a path that cannot be resolved (e.g. a missing file) keeps its absolute path, so the loader still reports it
+- first seen path wins, under the spelling it was found with
 - later duplicates are ignored
 
 Implication: if the same module path is both auto-discovered and explicitly configured, it is loaded once at the first position (auto-discovered stage).
 
-De-duplication does not use realpaths: different symlink spellings can remain
-distinct discovery entries. Module evaluation runs concurrently, so top-level
-module side effects have no path-order guarantee. Factory invocation and
-registration remain sequential in the discovered order.
+Module evaluation runs concurrently, so top-level module side effects have no
+path-order guarantee. Factory invocation and registration remain sequential in
+the discovered order.
 
 ---
 

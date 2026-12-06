@@ -155,6 +155,7 @@ import {
 } from "./extensibility/extensions";
 import type { UserWaitTracker } from "./extensibility/extensions/user-wait";
 import { formatExtensionLoadNotifications } from "./extensibility/extensions/load-errors";
+import { extensionPathIdentity } from "./extensibility/extensions/loader";
 import {
 	discoverSessionExtensionPaths,
 	type ExtensionDiscoveryOptions,
@@ -6181,30 +6182,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// source resumes, and a newly enabled source is imported and joins the live runner.
 			// Modules are never unloaded. Governed = discoverable, from any cwd this session
 			// was scoped to, with every `extensions` entry seen this session and nothing
-			// disabled; caller-preloaded and inline extensions are never touched. Custom tools
+			// disabled; caller-preloaded sources outside that set and inline extensions are
+			// never touched. Sources compare by real-file identity (`extensionPathIdentity`),
+			// so a symlinked or `/./` spelling of a loaded file is that file: it is not
+			// imported again, and it is governed as its canonical path is. Custom tools
 			// load as one generation per cwd and only the session cwd's generation is active.
 			let extensionReconcile: Promise<void> = Promise.resolve();
 			const seenConfiguredExtensions = new Set(buildSessionExtensionRoots().configured);
+			// Identities of the governed sources, per scope cwd.
 			const governedExtensionsByScope = new Map<string, Set<string>>();
 			// Sources already imported or attempted (startup failures were reported then);
-			// deferred sources load through the session's deferred loader instead.
-			const attemptedExtensionPaths = new Set(
-				[
-					...forwardableExtensionPaths,
-					...deferredExtensionPaths,
-					...extensionsResult.errors.map(failure => failure.path),
-				].map(extensionPath => resolvePath(extensionPath, cwd)),
-			);
+			// deferred sources load through the session's deferred loader instead. Their
+			// identities are read on the first reconcile.
+			const startupAttemptedExtensionPaths = [
+				...forwardableExtensionPaths,
+				...deferredExtensionPaths,
+				...extensionsResult.errors.map(failure => failure.path),
+			].map(extensionPath => resolvePath(extensionPath, cwd));
+			let attemptedExtensions: Set<string> | undefined;
 			const discoverGovernedExtensions = async (
 				roots: EffectiveExtensionRoots,
 				scopeCwd: string,
+				identityOf: (resolvedPath: string) => Promise<string>,
 			): Promise<Set<string>> => {
 				const governedPaths = await discoverExtensionPaths(
 					[...roots.explicit, ...seenConfiguredExtensions],
 					scopeCwd,
 					[],
 				);
-				return new Set(governedPaths.map(extensionPath => resolvePath(extensionPath, scopeCwd)));
+				return new Set(
+					await Promise.all(governedPaths.map(extensionPath => identityOf(resolvePath(extensionPath, scopeCwd)))),
+				);
 			};
 			const loadCustomToolGeneration = async (
 				scopeCwd: string,
@@ -6267,6 +6275,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const scopeKey = path.resolve(cwdNow);
 				const roots = buildSessionExtensionRoots();
 				const added: Extension[] = [];
+				// Each resolved source path's identity, read once per reconcile.
+				const identities = new Map<string, Promise<string>>();
+				const identityOf = (resolvedPath: string): Promise<string> => {
+					let identity = identities.get(resolvedPath);
+					if (!identity) {
+						identity = extensionPathIdentity(resolvedPath);
+						identities.set(resolvedPath, identity);
+					}
+					return identity;
+				};
+				// Identity of each loaded file source. Inline and custom-tool source ids name no
+				// file, so they have none and are never governed.
+				const loadedIdentities = new Map<Extension, string>();
+				const recordLoadedIdentities = async (extensions: readonly Extension[]): Promise<void> => {
+					const sources = extensions.filter(extension => isFilesystemSourcePath(extension.resolvedPath));
+					const sourceIdentities = await Promise.all(sources.map(extension => identityOf(extension.resolvedPath)));
+					for (const [index, extension] of sources.entries()) {
+						loadedIdentities.set(extension, sourceIdentities[index]);
+					}
+				};
 				let governed: Set<string> | undefined;
 				let enabled: Set<string> | undefined;
 				// Explicit-only sessions (`--no-extensions`, trusted allowlists) ignore discovery and both settings.
@@ -6275,24 +6303,33 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					resetCapabilities();
 					const startupScopeKey = path.resolve(cwd);
 					const [scopeGoverned, startupGoverned, enabledPaths] = await Promise.all([
-						discoverGovernedExtensions(roots, cwdNow),
+						discoverGovernedExtensions(roots, cwdNow, identityOf),
 						governedExtensionsByScope.has(startupScopeKey) || startupScopeKey === scopeKey
 							? undefined
-							: discoverGovernedExtensions(roots, cwd),
+							: discoverGovernedExtensions(roots, cwd, identityOf),
 						discoverSessionExtensionPaths({ extensionRoots: () => roots }, cwdNow, settings),
 					]);
 					governedExtensionsByScope.set(scopeKey, scopeGoverned);
 					if (startupGoverned) governedExtensionsByScope.set(startupScopeKey, startupGoverned);
 					governed = new Set([...governedExtensionsByScope.values()].flatMap(scope => [...scope]));
-					enabled = new Set(enabledPaths.map(extensionPath => resolvePath(extensionPath, cwdNow)));
-					const loadedPaths = new Set(
-						extensionRunner.getLoadedExtensions().map(extension => extension.resolvedPath),
-					);
-					const unloaded = [...enabled].filter(
-						extensionPath => !loadedPaths.has(extensionPath) && !attemptedExtensionPaths.has(extensionPath),
-					);
+					const enabledSources = enabledPaths.map(extensionPath => resolvePath(extensionPath, cwdNow));
+					const [enabledIdentities] = await Promise.all([
+						Promise.all(enabledSources.map(identityOf)),
+						recordLoadedIdentities(extensionRunner.getLoadedExtensions()),
+					]);
+					enabled = new Set(enabledIdentities);
+					const loadedSources = new Set(loadedIdentities.values());
+					attemptedExtensions ??= new Set(await Promise.all(startupAttemptedExtensionPaths.map(identityOf)));
+					const attempted = attemptedExtensions;
+					// Import each enabled file that no spelling has loaded or attempted, under the
+					// first spelling discovery gave it.
+					const unloaded: string[] = [];
+					for (const [index, identity] of enabledIdentities.entries()) {
+						if (loadedSources.has(identity) || attempted.has(identity)) continue;
+						attempted.add(identity);
+						unloaded.push(enabledSources[index]);
+					}
 					if (unloaded.length > 0) {
-						for (const extensionPath of unloaded) attemptedExtensionPaths.add(extensionPath);
 						const runtime = extensionsResult.runtime;
 						const loaded = await loadExtensions(unloaded, cwdNow, eventBus, runtime);
 						for (const { path: extensionPath, error } of loaded.errors) {
@@ -6309,6 +6346,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						}
 						forwardableExtensionPaths.push(...loaded.extensions.map(extension => extension.resolvedPath));
 						added.push(...loaded.extensions);
+						await recordLoadedIdentities(loaded.extensions);
 						// Tools, commands and handlers join the live session; shortcuts, renderers,
 						// link schemes and composer shapes are wired into the UI only at startup.
 						const needsRestart = loaded.extensions
@@ -6342,14 +6380,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const activeGeneration = customToolGenerations.get(scopeKey)?.extension;
 				const generations = new Set<Extension>();
 				for (const { extension } of customToolGenerations.values()) if (extension) generations.add(extension);
-				const { suspended, resumed } = extensionRunner.setSuspendedExtensions(extension =>
-					generations.has(extension)
-						? extension !== activeGeneration
-						: governed !== undefined &&
-							enabled !== undefined &&
-							governed.has(extension.resolvedPath) &&
-							!enabled.has(extension.resolvedPath),
-				);
+				const { suspended, resumed } = extensionRunner.setSuspendedExtensions(extension => {
+					if (generations.has(extension)) return extension !== activeGeneration;
+					const identity = loadedIdentities.get(extension);
+					return (
+						governed !== undefined &&
+						enabled !== undefined &&
+						identity !== undefined &&
+						governed.has(identity) &&
+						!enabled.has(identity)
+					);
+				});
 				syncForwardedSources(scopeKey);
 				if (restrictToolNames) return;
 				const suspendedToolNames = new Set(suspended.flatMap(extension => [...extension.tools.keys()]));
