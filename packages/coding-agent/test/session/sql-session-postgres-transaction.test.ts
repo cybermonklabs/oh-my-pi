@@ -269,8 +269,11 @@ interface FakeServer {
 	 * bytes are its `byte_len` in {@link sessions}, which a chunked read answers as one part of that many bytes.
 	 */
 	partBytes: Map<string, number>;
-	/** Statements every connection refuses with a server error of the SQLSTATE; a `fatal` one also ends the connection. */
-	refuse: Array<{ match: RegExp; sqlstate: string; fatal?: true }>;
+	/**
+	 * Statements every connection refuses with a server error of the SQLSTATE; a `fatal` one also ends the connection,
+	 * and a `once` one refuses only the first statement it matches.
+	 */
+	refuse: Array<{ match: RegExp; sqlstate: string; fatal?: true; once?: true }>;
 	/** Statements at which the server ends the connection (a FATAL), each once, on whichever connection runs it first. */
 	ends: RegExp[];
 }
@@ -322,6 +325,7 @@ function answer(
 ): SqlSessionStorageResult {
 	const refusal = server.refuse.find(({ match }) => match.test(sql));
 	if (refusal) {
+		if (refusal.once) server.refuse.splice(server.refuse.indexOf(refusal), 1);
 		const error = serverError(refusal.sqlstate, connection);
 		throw refusal.fatal ? Object.assign(error, { severity: "FATAL" }) : error;
 	}
@@ -1558,27 +1562,52 @@ describe("the lease", () => {
 		release?.();
 	});
 
-	it("an append whose connection ends in its first round trip with no answer is not run again: close(), the error thrown once, no warning, nothing written", async () => {
+	it("an append whose connection ends in its first round trip with no answer runs once more on a new connection: close(), no COMMIT on it, no warning, the line stored once", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage } = await openOnFake({}, { claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
-		// No answer at all: the store cannot tell whether BEGIN had run.
+		// No answer at all: the first round trip commits nothing, so nothing of the append is left behind.
 		fake.script({ opening: "ends before its answer" });
 		const from = fake.connections.length;
-		const size = fake.server.sessions.get(FILE);
+		const size = fake.server.sessions.get(FILE) ?? 0;
 		const writer = storage.openWriter(FILE);
-		expect(await rejection(writer.append("line\n"))).toMatchObject({ code: CONNECTION_CLOSED });
-		const [ended, ...more] = fake.connections.slice(from);
+		await writer.append("line\n");
+		const [ended, again, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);
 		expect(sqls(ended)).toHaveLength(1);
 		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
+		expect(sqls(again).slice(1)).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
+		expect(ends(again)).toEqual({ releases: 1, closes: 0 });
 		expect(repairs()).toEqual([]);
-		expect(fake.server.sessions.get(FILE)).toBe(size);
-		await writer.close().catch(() => undefined);
+		expect(fake.server.sessions.get(FILE)).toBe(size + Buffer.byteLength("line\n"));
+		await writer.close();
 		release?.();
 	});
 
-	it("an append whose connection a FATAL ends in its first round trip (57P01, a backend ended while its fence waits) is not run again: the COMMIT after it fails, close(), that error thrown once, no warning, nothing written", async () => {
+	it("an append whose connection a FATAL of class 57P0 ends in its first round trip (57P01, a backend ended while its fence waits) runs once more on a new connection, which takes its fence again: no COMMIT on the ended one, no warning, the line stored once", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage } = await openOnFake({}, { claims: true });
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		fake.server.refuse.push({ match: HELD_LITERAL, sqlstate: "57P01", fatal: true, once: true });
+		const from = fake.connections.length;
+		const size = fake.server.sessions.get(FILE) ?? 0;
+		const writer = storage.openWriter(FILE);
+		await writer.append("line\n");
+		const [ended, again, ...more] = fake.connections.slice(from);
+		expect(more).toEqual([]);
+		expect(sqls(ended)).toHaveLength(1);
+		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
+		const [fenced, ...rest] = sqls(again);
+		expect(fenced?.split("; ")).toContainEqual(expect.stringMatching(HELD_LITERAL));
+		expect(rest).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
+		expect(ends(again)).toEqual({ releases: 1, closes: 0 });
+		expect(repairs()).toEqual([]);
+		expect(fake.server.sessions.get(FILE)).toBe(size + Buffer.byteLength("line\n"));
+		await writer.close();
+		release?.();
+	});
+
+	it("an append whose connection ends in its first round trip a second time is not run again: both connections closed, the second's error thrown, no warning, nothing written", async () => {
 		const repairs = watchRepairs();
 		const { fake, storage } = await openOnFake({}, { claims: true });
 		const release = await storage.acquireSessionClaim?.(ID, FILE);
@@ -1588,14 +1617,108 @@ describe("the lease", () => {
 		const writer = storage.openWriter(FILE);
 		const error = await rejection(writer.append("line\n"));
 		fake.server.refuse.length = 0;
-		expect(error).toMatchObject({ errno: "57P01" });
-		const [ended, ...more] = fake.connections.slice(from);
-		expect(more).toEqual([]);
-		expect(sqls(ended).slice(1)).toEqual(["COMMIT"]);
-		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
+		expect(error).toMatchObject({ errno: "57P01", message: serverMessage("57P01", from + 2) });
+		const tried = fake.connections.slice(from);
+		expect(tried.map(connection => sqls(connection).length)).toEqual([1, 1]);
+		expect(tried.map(ends)).toEqual([
+			{ releases: 0, closes: 1 },
+			{ releases: 0, closes: 1 },
+		]);
 		expect(repairs()).toEqual([]);
 		expect(fake.server.sessions.get(FILE)).toBe(size);
 		await writer.close().catch(() => undefined);
+		release?.();
+	});
+
+	it("the attempt after an ended connection takes its fence again: a lease lost meanwhile refuses it with SessionLeaseLostError, nothing written, the claim lost", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage } = await openOnFake({}, { claims: true });
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		fake.script({ opening: "ends before its answer" });
+		// Another holder took the lease: the new connection's fence finds no row of this store's.
+		fake.server.claimed.clear();
+		const from = fake.connections.length;
+		const size = fake.server.sessions.get(FILE);
+		const writer = storage.openWriter(FILE);
+		const error = await rejection(writer.append("line\n"));
+		expect(error).toBeInstanceOf(SessionLeaseLostError);
+		expect(error).toMatchObject({ path: FILE, sessionId: ID });
+		const [ended, again, ...more] = fake.connections.slice(from);
+		expect(more).toEqual([]);
+		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
+		expect(sqls(again).slice(1)).toEqual(["ROLLBACK"]);
+		expect(ends(again)).toEqual({ releases: 1, closes: 0 });
+		expect(repairs()).toEqual([]);
+		expect(storage.sessionClaimLost?.(ID)).toBe(true);
+		expect(fake.server.sessions.get(FILE)).toBe(size);
+		await writer.close().catch(() => undefined);
+		release?.();
+	});
+
+	it("an append whose connection a pooler's FATAL ends in its first round trip (08P01, as PgBouncer's query_wait_timeout) runs once more on a new connection: no COMMIT on the ended one, no warning, the line stored once", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage } = await openOnFake({}, { claims: true });
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		fake.server.refuse.push({ match: HELD_LITERAL, sqlstate: "08P01", fatal: true, once: true });
+		const from = fake.connections.length;
+		const size = fake.server.sessions.get(FILE) ?? 0;
+		const writer = storage.openWriter(FILE);
+		await writer.append("line\n");
+		const [ended, again, ...more] = fake.connections.slice(from);
+		expect(more).toEqual([]);
+		expect(sqls(ended)).toHaveLength(1);
+		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
+		expect(sqls(again).slice(1)).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
+		expect(ends(again)).toEqual({ releases: 1, closes: 0 });
+		expect(repairs()).toEqual([]);
+		expect(fake.server.sessions.get(FILE)).toBe(size + Buffer.byteLength("line\n"));
+		await writer.close();
+		release?.();
+	});
+
+	it("an append whose connection a pooler's FATAL ends in its first round trip, once the lease was lost meanwhile, is refused by the new connection's fence with SessionLeaseLostError, nothing written", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage } = await openOnFake({}, { claims: true });
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		fake.server.refuse.push({ match: HELD_LITERAL, sqlstate: "08P01", fatal: true, once: true });
+		// Another holder took the lease: the ended attempt's fence never ran, the new one's finds no row of this store's.
+		fake.server.claimed.clear();
+		const from = fake.connections.length;
+		const size = fake.server.sessions.get(FILE);
+		const writer = storage.openWriter(FILE);
+		const error = await rejection(writer.append("line\n"));
+		expect(error).toBeInstanceOf(SessionLeaseLostError);
+		expect(error).toMatchObject({ path: FILE, sessionId: ID });
+		const [ended, again, ...more] = fake.connections.slice(from);
+		expect(more).toEqual([]);
+		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
+		expect(sqls(again).slice(1)).toEqual(["ROLLBACK"]);
+		expect(repairs()).toEqual([]);
+		expect(storage.sessionClaimLost?.(ID)).toBe(true);
+		expect(fake.server.sessions.get(FILE)).toBe(size);
+		await writer.close().catch(() => undefined);
+		release?.();
+	});
+
+	it("an append whose first round trip error leaves a connection that cannot run the COMMIT after it has ended too: close(), the append once more on a new connection, the line stored once", async () => {
+		const repairs = watchRepairs();
+		const { fake, storage } = await openOnFake({}, { claims: true });
+		const release = await storage.acquireSessionClaim?.(ID, FILE);
+		// An error the store cannot tell from a live connection's, then a connection that ends at the COMMIT.
+		fake.server.refuse.push({ match: HELD_LITERAL, sqlstate: "XX000", once: true });
+		fake.script({ commit: "ends" });
+		const from = fake.connections.length;
+		const size = fake.server.sessions.get(FILE) ?? 0;
+		const writer = storage.openWriter(FILE);
+		await writer.append("line\n");
+		const [ended, again, ...more] = fake.connections.slice(from);
+		expect(more).toEqual([]);
+		expect(sqls(ended).slice(1)).toEqual(["COMMIT"]);
+		expect(ends(ended)).toEqual({ releases: 0, closes: 1 });
+		expect(sqls(again).slice(1)).toEqual([expect.stringMatching(APPEND), "COMMIT"]);
+		expect(repairs()).toEqual([]);
+		expect(fake.server.sessions.get(FILE)).toBe(size + Buffer.byteLength("line\n"));
+		await writer.close();
 		release?.();
 	});
 

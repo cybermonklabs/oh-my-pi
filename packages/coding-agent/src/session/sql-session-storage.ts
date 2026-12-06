@@ -1517,35 +1517,43 @@ function isPgReadOnlyRefusal(error: unknown): boolean {
  * What a failure leaves of a PostgreSQL transaction of the store (see
  * `#postgres`): `unopened` before the opening's answer, `open` in the
  * transaction, `over` once an append's first round trip failed after `BEGIN`
- * and the store's `COMMIT` ended the transaction, `lost` when that `COMMIT`
- * failed too.
+ * and the store's `COMMIT` ended the transaction, `ended` when the
+ * connection ended in an append's first round trip, which committed nothing.
  */
-type PgTransactionState = "unopened" | "open" | "over" | "lost";
+type PgTransactionState = "unopened" | "open" | "over" | "ended";
 /**
  * Where an error in answer to an append's first round trip (see `#postgres`)
- * leaves its transaction. A server error with a SQLSTATE may have left the
- * connection open, so the store sends `COMMIT`: in the transaction block the
- * error aborted it ends the block, and PostgreSQL answers `ROLLBACK`
- * (`over`: `BEGIN` had run, and the error is the opening's `SET LOCAL`'s, the
+ * leaves its transaction. A `FATAL` (a backend the server ended with
+ * `pg_terminate_backend`, a shutdown or an idle session timeout, a pooler's
+ * own end of a connection such as PgBouncer's `08P01` on
+ * `query_wait_timeout`) and a connection that closed with no answer are
+ * `ended`: the first round trip commits nothing, so nothing of the append is
+ * left behind. Any other server error, which may have left the connection
+ * open, makes the store send `COMMIT`: in the transaction block the error
+ * aborted it ends the block, and PostgreSQL answers `ROLLBACK` (`over`:
+ * `BEGIN` had run, and the error is the opening's `SET LOCAL`'s, the
  * read-only check's or the fence's); with no block open it answers `COMMIT`
  * (`unopened`: the error answered `BEGIN` itself, as a pooler's own refusal
- * does). A `COMMIT` that fails, as on a connection a `FATAL` ended, leaves
- * the connection to close (`lost`). An error with no SQLSTATE (a connection
- * that ended with no answer, where the store cannot tell whether `BEGIN` had
- * run), and SQLSTATE 25006 or 42501, which close the connection wherever
- * they come from, are `open`: handled as errors after an opening.
+ * does). A connection that cannot run that `COMMIT` has ended too (`ended`).
+ * SQLSTATE 25006 or 42501, which close the connection wherever they come
+ * from, and an error that is neither the server's nor a closed connection's
+ * are `open`: handled as errors after an opening.
  */
 async function pgFirstRoundTripEnd(
 	reserved: SqlSessionStorageReservedConnection,
 	error: unknown,
 ): Promise<PgTransactionState> {
 	const sqlstate = pgSqlstate(error);
-	if (sqlstate === undefined || sqlstate === "25006" || sqlstate === "42501") return "open";
+	if (sqlstate === undefined) return pgErrorCode(error) === "ERR_POSTGRES_CONNECTION_CLOSED" ? "ended" : "open";
+	if (error instanceof Error && "severity" in error && (error.severity === "FATAL" || error.severity === "PANIC")) {
+		return "ended";
+	}
+	if (sqlstate === "25006" || sqlstate === "42501") return "open";
 	try {
 		const ended = await reserved.unsafe("COMMIT");
 		return ended.command === "ROLLBACK" ? "over" : "unopened";
 	} catch {
-		return "lost";
+		return "ended";
 	}
 }
 const utf8Decoder = new TextDecoder("utf-8");
@@ -4991,25 +4999,33 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * query's answer is a failed opening only when it answered `BEGIN`
 	 * itself; after `BEGIN` (from a `SET LOCAL` of the opening, the check or
 	 * a statement of `after`) the transaction is ended and the error thrown,
-	 * once. Which one it was, {@link pgFirstRoundTripEnd} tells.
+	 * once. A connection that ended in that query (any `FATAL`, a `COMMIT`
+	 * after its error that cannot run, or no answer at all) left nothing
+	 * behind, since the query commits nothing: the store runs the attempt
+	 * once more on a new connection, whose fence is read again. Which one it
+	 * was, {@link pgFirstRoundTripEnd} tells.
 	 *
 	 * A failure:
 	 * - Repairless: an error in answer to the opening (a pooler's own refusal
 	 *   included; with `after`, one in answer to `BEGIN`), a connection that
-	 *   ended before that answer (but with `after`, where the store cannot tell
-	 *   that answer from the rest of the query's), or SQLSTATE 25006
-	 *   (`read_only_sql_transaction`) or 42501 (`insufficient_privilege`) from
-	 *   a later statement: the connection carries something no transaction
-	 *   sets back (`cloudsql_session_read_only = locked`, a `SET SESSION
+	 *   ended before that answer (with `after`, see the next case), or
+	 *   SQLSTATE 25006 (`read_only_sql_transaction`) or 42501
+	 *   (`insufficient_privilege`) from a later statement: the connection
+	 *   carries something no transaction sets back
+	 *   (`cloudsql_session_read_only = locked`, a `SET SESSION
 	 *   AUTHORIZATION`). The store sends no `ROLLBACK`, closes the
 	 *   connection, so no caller gets it again, writes
 	 *   {@link PG_REPAIR_WARNING}, and runs the attempt again on a new one, at
 	 *   most {@link PG_REPAIR_RETRIES} times. The last attempt's error is
 	 *   thrown, marked for {@link repairsSpent}.
-	 * - The connection ended after the opening's answer, `COMMIT` included,
-	 *   or, with `after`, in the first round trip: the store closes it and
-	 *   throws, and runs nothing again, since whether `work` committed is
-	 *   unknown and an append is not idempotent.
+	 * - With `after`, a connection that ended in the first round trip (any
+	 *   `FATAL`, or no answer): the store closes it and runs the attempt once
+	 *   more on a new one, which reads its fence again, so a lease that no
+	 *   longer holds refuses it; a second connection that ends there is
+	 *   closed and its error thrown.
+	 * - The connection ended after the opening's answer, `COMMIT` included:
+	 *   the store closes it and throws, and runs nothing again, since whether
+	 *   `work` committed is unknown and an append is not idempotent.
 	 * - With `after`, a server error after `BEGIN` in the first round trip:
 	 *   the `COMMIT` that told so ended the transaction, so `release()`, and
 	 *   the error thrown ({@link READ_ONLY_REFUSAL} for the check's).
@@ -5027,7 +5043,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		after?: readonly string[],
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
-		for (let attempt = 1; ; attempt++) {
+		// Whether the attempt ran again once already because its connection ended in the first round trip.
+		let endedOnce = false;
+		for (let attempt = 1; ;) {
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new Error(PG_NO_RESERVE);
 			const reserved = await reserving;
@@ -5064,6 +5082,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const sqlstate = pgSqlstate(err);
 				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
 				const left = state as PgTransactionState;
+				if (left === "ended") {
+					await reserved.close();
+					if (endedOnce) throw err;
+					endedOnce = true;
+					logger.debug("SqlSessionStorage runs an append again: its connection ended in the first round trip", {
+						operation,
+						sqlstate: sqlstate ?? pgErrorCode(err),
+					});
+					continue;
+				}
 				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
 					logger.warn(PG_REPAIR_WARNING, {
@@ -5072,7 +5100,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						message: toError(err).message,
 						attempt,
 					});
-					if (attempt <= PG_REPAIR_RETRIES) continue;
+					if (attempt <= PG_REPAIR_RETRIES) {
+						attempt++;
+						continue;
+					}
 					if (typeof err === "object" && err !== null) this.#spentRepairs.add(err);
 					throw err;
 				}
@@ -5080,7 +5111,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await reserved.release();
 					throw err;
 				}
-				if (left === "lost" || pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
+				if (pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
 					await reserved.close();
 					throw err;
 				}

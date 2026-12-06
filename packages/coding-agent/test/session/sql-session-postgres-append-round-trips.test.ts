@@ -20,6 +20,7 @@
  * `OMP_TEST_SQL_POSTGRES_ASCII_URL` and `OMP_TEST_SQL_POSTGRES_LATIN1_URL`.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as net from "node:net";
 import * as path from "node:path";
 import {
 	SessionLeaseLostError,
@@ -32,7 +33,15 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { type CountingProxy, type StatementRecord, startCountingProxy } from "../helpers/postgres-counting-proxy";
-import { type LeaseDb, openLeaseDb, rejection, STILL, transcript } from "./sql-session-lease-fixture";
+import {
+	type LeaseDb,
+	openLeaseDb,
+	rejection,
+	reserveWrapped,
+	STILL,
+	transcript,
+	until,
+} from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 /** A database where the login is no superuser and may not use plpgsql (USAGE on it revoked from PUBLIC). */
@@ -210,6 +219,107 @@ async function idRowsOf(rig: Rig, file: string): Promise<unknown[]> {
 	return (await rig.db.sql(`SELECT session_id FROM ${rig.db.table}_ids WHERE path = @1`, [file])).map(
 		row => row.session_id,
 	);
+}
+
+/**
+ * The pid of a backend of `db`'s database, other than those of `except`, that waits for a lock: an append's fence,
+ * while another transaction holds the lease row.
+ */
+async function fenceWaiter(db: LeaseDb, except: readonly number[] = []): Promise<number> {
+	const deadline = performance.now() + 10_000;
+	for (;;) {
+		const rows = await db.sql(
+			"SELECT pid FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database() " +
+				"AND pid <> pg_backend_pid()",
+		);
+		const pid = rows.map(row => Number(row.pid)).find(found => !except.includes(found));
+		if (pid !== undefined) return pid;
+		if (performance.now() > deadline) throw new Error("no append's fence came to wait for the lease row");
+		// The server's lock queue gives the test no event to await, so it is read again.
+		await Bun.sleep(20);
+	}
+}
+
+/** End backend `pid` as an operator's `pg_terminate_backend` does, and wait until it is gone. */
+async function terminate(db: LeaseDb, pid: number): Promise<void> {
+	await db.sql("SELECT pg_terminate_backend(@1)", [pid]);
+	await until(
+		async () => (await db.sql("SELECT 1 FROM pg_stat_activity WHERE pid = @1", [pid])).length === 0,
+		10_000,
+		{
+			what: `backend ${pid} to end`,
+		},
+	);
+}
+
+/** Another holder takes {@link ID}'s lease over, as a takeover would. */
+async function takeLease(db: LeaseDb): Promise<void> {
+	await db.sql(`UPDATE ${db.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`, [ID]);
+}
+
+/** A forwarder to a PostgreSQL server that drops a client's connection on command (see {@link droppingProxy}). */
+interface DroppingProxy {
+	/** The server's URL, through the forwarder. */
+	readonly url: string;
+	/** Drop the connection that sends the next simple query beginning with `BEGIN`, before any byte of it goes on. */
+	arm(): void;
+	/** How many connections it dropped. */
+	dropped(): number;
+	close(): Promise<void>;
+}
+
+/**
+ * A TCP forwarder to `url`'s server that, once armed, drops the client's connection, unanswered, at its next simple
+ * query that begins with `BEGIN` (an append's first round trip), as a network or a pooler can.
+ */
+async function droppingProxy(url: string): Promise<DroppingProxy> {
+	const target = new URL(url);
+	let armed = false;
+	let dropped = 0;
+	const sockets = new Set<net.Socket>();
+	const server = net.createServer(client => {
+		const upstream = net.connect(Number(target.port || 5432), target.hostname);
+		for (const socket of [client, upstream]) {
+			sockets.add(socket);
+			socket.on("error", () => undefined);
+			socket.on("close", () => {
+				sockets.delete(socket);
+				client.destroy();
+				upstream.destroy();
+			});
+		}
+		client.on("data", (chunk: Buffer) => {
+			// A simple query message: `Q`, its length in 4 bytes, then its text.
+			if (armed && chunk[0] === 0x51 && chunk.toString("utf8", 5, 10) === "BEGIN") {
+				armed = false;
+				dropped++;
+				client.destroy();
+				return;
+			}
+			upstream.write(chunk);
+		});
+		upstream.on("data", (chunk: Buffer) => client.write(chunk));
+	});
+	const listening = Promise.withResolvers<void>();
+	server.listen(0, "127.0.0.1", () => listening.resolve());
+	await listening.promise;
+	const address = server.address();
+	const proxied = new URL(url);
+	proxied.hostname = "127.0.0.1";
+	proxied.port = String(typeof address === "object" && address !== null ? address.port : 0);
+	return {
+		url: proxied.href,
+		arm: () => {
+			armed = true;
+		},
+		dropped: () => dropped,
+		close: () => {
+			const closed = Promise.withResolvers<void>();
+			for (const socket of sockets) socket.destroy();
+			server.close(() => closed.resolve());
+			return closed.promise;
+		},
+	};
 }
 
 describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three round trips", () => {
@@ -882,6 +992,216 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				newConnections: 0,
 				repairs: 0,
 			});
+			await writer.close().catch(() => undefined);
+			expect((await rig.db.row(rig.file))?.content).toBe(stored);
+		},
+		TIMEOUT,
+	);
+
+	for (const lease of ["held", "lost"] as const) {
+		it(
+			`runs an append once more on a new connection where the server ended its pooled connection while it sat reserved and idle, the lease ${lease}: ${lease === "held" ? "the line stored once" : "refused with SessionLeaseLostError, nothing written"}`,
+			async () => {
+				// If this regresses, an idle pooled connection a server ended (a restart, an idle timeout) fails the
+				// append that uses it next, where the base ran it again on a new one; or the attempt after it does not
+				// read its fence again and writes under a lease another holder took.
+				await using rig = await openRig(url, { claims: false });
+				const ended: number[] = [];
+				let armed = false;
+				const storage = await rig.db.open({
+					lease: STILL,
+					wrap: client => ({
+						...client,
+						options: client.options,
+						unsafe: client.unsafe.bind(client),
+						...reserveWrapped(client, connection => ({
+							async unsafe(query: string, values?: unknown[]) {
+								if (armed) {
+									armed = false;
+									// The server ends this reserved connection's backend while it sits idle, before the
+									// store's first statement on it.
+									const [row] = (await connection.unsafe("SELECT pg_backend_pid() AS pid")) as Array<{
+										pid: number;
+									}>;
+									const pid = Number(row?.pid);
+									await terminate(rig.db, pid);
+									ended.push(pid);
+								}
+								return connection.unsafe(query, values);
+							},
+						})),
+					}),
+				});
+				const release = await storage.acquireSessionClaim?.(ID, rig.file);
+				const header = transcript(ID, "an idle connection ended");
+				const writer = storage.openWriter(rig.file);
+				await writer.append(header);
+				if (lease === "lost") await takeLease(rig.db);
+				armed = true;
+				const error = await writer.append(line(1)).then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+				await writer.close().catch(() => undefined);
+				const lost = storage.sessionClaimLost?.(ID);
+				release?.();
+				expect({ ended: ended.length, error, lost, content: (await rig.db.row(rig.file))?.content }).toEqual(
+					lease === "held"
+						? { ended: 1, error: undefined, lost: false, content: header + line(1) }
+						: { ended: 1, error: expect.any(SessionLeaseLostError), lost: true, content: header },
+				);
+			},
+			TIMEOUT,
+		);
+
+		it(
+			`runs an append once more on a new connection where its connection dropped with no answer in the first round trip, the lease ${lease}: ${lease === "held" ? "the line stored once" : "refused with SessionLeaseLostError, nothing written"}`,
+			async () => {
+				// If this regresses, an append whose connection a network or a pooler dropped before its first round
+				// trip answered fails, though nothing of it reached the server.
+				await using rig = await openRig(url, { claims: false });
+				const dropping = await droppingProxy(url);
+				try {
+					const storage = await rig.db.open({ lease: STILL, dsn: dropping.url });
+					const release = await storage.acquireSessionClaim?.(ID, rig.file);
+					const header = transcript(ID, "a connection dropped");
+					const writer = storage.openWriter(rig.file);
+					await writer.append(header);
+					if (lease === "lost") await takeLease(rig.db);
+					dropping.arm();
+					const error = await writer.append(line(1)).then(
+						() => undefined,
+						(err: unknown) => err,
+					);
+					await writer.close().catch(() => undefined);
+					const lost = storage.sessionClaimLost?.(ID);
+					release?.();
+					expect({
+						dropped: dropping.dropped(),
+						error,
+						lost,
+						content: (await rig.db.row(rig.file))?.content,
+					}).toEqual(
+						lease === "held"
+							? { dropped: 1, error: undefined, lost: false, content: header + line(1) }
+							: { dropped: 1, error: expect.any(SessionLeaseLostError), lost: true, content: header },
+					);
+				} finally {
+					await dropping.close();
+				}
+			},
+			TIMEOUT,
+		);
+	}
+
+	it(
+		"refuses an append whose backend ended while its fence waited, once the lease was lost meanwhile: the new connection's fence refuses it, with SessionLeaseLostError, writing nothing",
+		async () => {
+			// If this regresses, the attempt after an ended connection does not read its fence again, and writes
+			// under a lease another holder took.
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			const locker = new SQL(url, { max: 1 });
+			const locked = Promise.withResolvers<void>();
+			const take = Promise.withResolvers<void>();
+			const holding = locker.begin(async transaction => {
+				await transaction.unsafe(`SELECT holder FROM ${rig.db.leaseTable} WHERE session_id = $1 FOR UPDATE`, [ID]);
+				locked.resolve();
+				await take.promise;
+				// Another holder takes the lease over.
+				await transaction.unsafe(
+					`UPDATE ${rig.db.leaseTable} SET holder = 'another-holder' WHERE session_id = $1`,
+					[ID],
+				);
+			});
+			try {
+				await locked.promise;
+				const appending = rejection(writer.append(line(1)));
+				const first = await fenceWaiter(rig.db);
+				await terminate(rig.db, first);
+				// The append runs once more on a new connection, whose fence waits for the lease row again.
+				await fenceWaiter(rig.db, [first]);
+				take.resolve();
+				await holding;
+				const error = await appending;
+				expect(error).toBeInstanceOf(SessionLeaseLostError);
+				expect(error).toMatchObject({ path: rig.file, sessionId: ID });
+			} finally {
+				take.resolve();
+				await holding.catch(() => undefined);
+				await locker.end();
+			}
+			expect(rig.storage.sessionClaimLost?.(ID)).toBe(true);
+			await writer.close().catch(() => undefined);
+			expect((await rig.db.row(rig.file))?.content).toBe(stored);
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"stores an append whose backend ended while its fence waited exactly once, on a new connection, while the lease still holds",
+		async () => {
+			// If this regresses, the append fails where its first round trip, which commits nothing, lost its
+			// connection, or the attempt after it writes the line twice.
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			const unlock = await rig.db.lockLeaseRow(ID);
+			let unlocked = false;
+			const release = async (): Promise<void> => {
+				if (unlocked) return;
+				unlocked = true;
+				await unlock();
+			};
+			let measured: Measured | undefined;
+			try {
+				const appending = rig.measure(() => writer.append(line(1)));
+				const first = await fenceWaiter(rig.db);
+				await terminate(rig.db, first);
+				await fenceWaiter(rig.db, [first]);
+				await release();
+				measured = await appending;
+			} finally {
+				await release();
+			}
+			await writer.close();
+			const content = (await rig.db.row(rig.file))?.content ?? "";
+			expect({
+				content: content === stored + line(1),
+				once: content.split(line(1)).length - 1,
+				newConnections: measured?.newConnections,
+				last: measured?.statements.at(-1)?.sql,
+				claimLost: rig.storage.sessionClaimLost?.(ID),
+			}).toEqual({ content: true, once: 1, newConnections: 1, last: "COMMIT", claimLost: false });
+		},
+		TIMEOUT,
+	);
+
+	it(
+		"runs an append at most once more: a second backend ended while its fence waits fails it with that error, writing nothing",
+		async () => {
+			// If this regresses, an append whose connections keep ending is run again and again.
+			await using rig = await openRig(url);
+			const { writer, stored } = await warmWriter(rig);
+			const unlock = await rig.db.lockLeaseRow(ID);
+			let error: unknown;
+			let measured: Measured | undefined;
+			try {
+				const appending = rig.measure(async () => {
+					error = await rejection(writer.append(line(1)));
+				});
+				const first = await fenceWaiter(rig.db);
+				await terminate(rig.db, first);
+				const second = await fenceWaiter(rig.db, [first]);
+				await terminate(rig.db, second);
+				measured = await appending;
+			} finally {
+				await unlock();
+			}
+			expect({ error, newConnections: measured?.newConnections }).toEqual({
+				error: expect.objectContaining({ errno: "57P01" }),
+				newConnections: 1,
+			});
+			expect(rig.storage.sessionClaimLost?.(ID)).toBe(false);
 			await writer.close().catch(() => undefined);
 			expect((await rig.db.row(rig.file))?.content).toBe(stored);
 		},

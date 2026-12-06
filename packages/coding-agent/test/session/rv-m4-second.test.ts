@@ -167,7 +167,7 @@ describe.skipIf(!URL_ENV)("member 4 second review: PostgreSQL appends answer as 
 	);
 
 	it(
-		"a connection terminated while the fence waits for the lease row fails the append and writes nothing",
+		"a connection terminated while the fence waits for the lease row runs the append once more and stores it once",
 		async () => {
 			await using db = await openLeaseDb("postgres", url);
 			const rig = await claimedStore(db, 3, "terminated");
@@ -184,9 +184,12 @@ describe.skipIf(!URL_ENV)("member 4 second review: PostgreSQL appends answer as 
 				}
 				const outcome = await appending;
 				console.log(`terminated outcome: ${outcome}`);
+				// The architect's decision on member 4's ended connections (retry once, only where the connection ended):
+				// the first round trip commits nothing, so the append runs once more on a new connection, whose fence
+				// finds the lease still held, and the line is stored once. The base gave 57P01 and wrote nothing.
 				expect({ appended: outcome === "appended", content: (await db.row(rig.file))?.content }).toEqual({
-					appended: false,
-					content: rig.header,
+					appended: true,
+					content: rig.header + entry(1),
 				});
 			} finally {
 				await rig.close();
