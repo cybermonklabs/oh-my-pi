@@ -1728,7 +1728,17 @@ describe("session id rows", () => {
 			// As an older build writes: the file key and its time, no id row and no fill mark.
 			await admin.set(`${prefix}file:${file}`, `${header(ID_A)}${turn("older")}`);
 			await admin.hset(`${prefix}meta`, file, "1796462400000");
-			await admin.send("ACL", ["SETUSER", user, "on", `>${secret}`, "~*", "+@read", "+@connection", "+eval"]);
+			await admin.send("ACL", [
+				"SETUSER",
+				user,
+				"on",
+				`>${secret}`,
+				"~*",
+				"+@read",
+				"+@connection",
+				"+select",
+				"+eval",
+			]);
 			const url = new URL(REDIS_URL ?? "");
 			url.username = user;
 			url.password = secret;

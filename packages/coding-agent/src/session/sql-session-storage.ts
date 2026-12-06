@@ -2773,7 +2773,7 @@ function* appendedParts(lines: readonly string[]): Generator<{ content: string; 
  */
 export class SqlSessionStorage extends IndexedSessionStorage {
 	/** Always set: the SQL backend reads a session part by part. */
-	declare readonly readChunks: (path: string, fromByte?: number) => AsyncIterable<Uint8Array>;
+	declare readonly readChunks: NonNullable<IndexedSessionStorage["readChunks"]>;
 	readonly #backend: SqlSessionStorageBackend;
 	/**
 	 * Set only when the store claims sessions (`claims` on a database other

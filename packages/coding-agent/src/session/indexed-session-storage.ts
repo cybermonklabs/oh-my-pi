@@ -470,23 +470,49 @@ async function* storedChunks(read: AsyncIterable<SessionStorageChunk>): AsyncGen
  * are. The bytes before `fromByte` are never read.
  */
 async function* titledChunks(read: AsyncIterable<SessionStorageChunk>, fromByte: number): AsyncGenerator<Uint8Array> {
+	const titled = titledBytes(fromByte);
+	for await (const item of read) {
+		const bytes = titled(item);
+		if (bytes) yield bytes;
+	}
+}
+
+/**
+ * {@link titledChunks} one item at a time: for each item of a backend's
+ * chunked read from `fromByte`, in order, the bytes it gives in its place,
+ * `undefined` for none. A reader that loads the stored bytes takes from the
+ * same read the bytes a titled read gives.
+ */
+export function titledBytes(fromByte: number): (item: SessionStorageChunk) => Uint8Array | undefined {
 	// The stored bytes the slot stands in for that are still to come.
 	let skip = 0;
-	for await (const item of read) {
+	return item => {
 		if (!(item instanceof Uint8Array)) {
-			if (item.title && fromByte < SESSION_TITLE_SLOT_BYTES) {
-				yield Buffer.from(serializeTitleSlot(item.title), "utf-8").subarray(fromByte);
-				skip = SESSION_TITLE_SLOT_BYTES - fromByte;
-			}
-			continue;
+			if (!item.title || fromByte >= SESSION_TITLE_SLOT_BYTES) return undefined;
+			skip = SESSION_TITLE_SLOT_BYTES - fromByte;
+			return Buffer.from(serializeTitleSlot(item.title), "utf-8").subarray(fromByte);
 		}
 		if (skip >= item.byteLength) {
 			skip -= item.byteLength;
-			continue;
+			return undefined;
 		}
-		yield skip > 0 ? item.subarray(skip) : item;
+		const shown = skip > 0 ? item.subarray(skip) : item;
 		skip = 0;
+		return shown;
+	};
+}
+
+/** {@link SessionStorage.readChunks} of `titled`, the read without a view, and `stored`, the read with `"stored"`. */
+function chunkReads(
+	titled: (path: string, fromByte: number) => AsyncIterable<Uint8Array>,
+	stored: (path: string, fromByte: number) => AsyncIterable<SessionStorageChunk>,
+): NonNullable<SessionStorage["readChunks"]> {
+	function reads(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	function reads(path: string, fromByte: number, view: "stored"): AsyncIterable<SessionStorageChunk>;
+	function reads(path: string, fromByte = 0, view?: "stored"): AsyncIterable<SessionStorageChunk> {
+		return view === "stored" ? stored(path, fromByte) : titled(path, fromByte);
 	}
+	return reads;
 }
 
 export class IndexedSessionStorage implements SessionStorage {
@@ -501,9 +527,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * caller that finds it reads in bounded pieces; a caller that does not
 	 * reads the session whole once. The bytes are those {@link readText} reads
 	 * from there: the title slot the read's title makes stands for the first
-	 * {@link SESSION_TITLE_SLOT_BYTES} stored bytes.
+	 * {@link SESSION_TITLE_SLOT_BYTES} stored bytes. With the `"stored"` view,
+	 * the backend's own read: its start record with the title, then the stored
+	 * bytes ({@link SessionStorage.readChunks}).
 	 */
-	readonly readChunks?: (path: string, fromByte?: number) => AsyncIterable<Uint8Array>;
+	readonly readChunks?: SessionStorage["readChunks"];
 	readonly #backend: SessionStorageBackend;
 	/** The bodies of this store's full writes. */
 	readonly #bodies: FullBodies;
@@ -571,7 +599,12 @@ export class IndexedSessionStorage implements SessionStorage {
 		this.#backend = backend;
 		// A failed publish's read-back compares the stored bytes as they are, without the title.
 		this.#bodies = new FullBodies(backend, (path, maxBytes) => this.#storedChunks(path, maxBytes));
-		if (backend.readChunks) this.readChunks = (path, fromByte = 0) => this.#readChunks(path, fromByte);
+		if (backend.readChunks) {
+			this.readChunks = chunkReads(
+				(path, fromByte) => this.#readChunks(path, fromByte),
+				(path, fromByte) => this.#readStoredChunks(path, fromByte),
+			);
+		}
 	}
 
 	async initialize(): Promise<void> {
@@ -830,6 +863,20 @@ export class IndexedSessionStorage implements SessionStorage {
 		};
 	}
 
+	/** {@link SessionStorage.readStoredSize}: a fresh zero-byte window, or the stored whole read without a window API. */
+	async readStoredSize(path: string): Promise<number> {
+		if (!this.#backend.readFrom) return byteLength((await this.#readFull(path)).text);
+		if (this.#deferredOpen) await this.pendingOpen();
+		if (!this.#index.has(path)) throw enoent(path);
+		await this.#awaitPath(path);
+		const read = await this.#backend.readFrom(path, Number.MAX_SAFE_INTEGER, 0, {
+			start: Number.MAX_SAFE_INTEGER,
+			maxBytes: 0,
+		});
+		if (!read) throw enoent(path);
+		return read.size;
+	}
+
 	listFilesSync(dir: string, pattern: string): string[] {
 		const resolvedDir = path.resolve(dir);
 		const out: string[] = [];
@@ -886,14 +933,27 @@ export class IndexedSessionStorage implements SessionStorage {
 		return opening ? opening.then(() => this.existsSync(path)) : Promise.resolve(this.existsSync(path));
 	}
 
-	/** The text, with the title slot the read's own title makes laid over the stored head ({@link overlayTitleSlotContent}). */
-	async readText(path: string): Promise<string> {
+	/**
+	 * The display text, with the title slot laid over the stored head, or, with
+	 * view `"stored"`, the stored text and its title metadata from the same read.
+	 * Both views use this whole-read boundary so wrappers see session loads too.
+	 */
+	readText(path: string): Promise<string>;
+	readText(path: string, view: "stored"): Promise<string | SessionStorageFullRead>;
+	async readText(path: string, view?: "stored"): Promise<string | SessionStorageFullRead> {
+		const read = await this.#readFull(path);
+		if (view === "stored") return read;
+		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
+	}
+
+	/** The backend's whole read, the text as stored and its title metadata, shared by both whole-text views. */
+	async #readFull(path: string): Promise<SessionStorageFullRead> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		if (!this.#index.has(path)) throw enoent(path);
 		await this.#awaitPath(path);
 		const read = await this.#backend.readFull(path);
 		if (read === null) throw enoent(path);
-		return read.title ? overlayTitleSlotContent(read.text, read.title) : read.text;
+		return read;
 	}
 
 	/**
@@ -907,14 +967,41 @@ export class IndexedSessionStorage implements SessionStorage {
 		suffixBytes: number,
 		keepBom = false,
 	): Promise<[string, string]> {
+		const prefixLimit = normalizeByteLimit(prefixBytes);
+		const [prefix, suffix, title] = await this.#readSlices(
+			path,
+			prefixLimit,
+			normalizeByteLimit(suffixBytes),
+			keepBom,
+		);
+		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
+	}
+
+	/**
+	 * {@link SessionStorage.readStoredSlices}: the stored head, its leading
+	 * U+FEFF kept, and the stored suffix, with the title {@link readTextSlices}
+	 * lays over that head, all from the backend's one read.
+	 */
+	readStoredSlices(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+		return this.#readSlices(path, normalizeByteLimit(prefixBytes), normalizeByteLimit(suffixBytes), true);
+	}
+
+	/** The backend's read of the stored windows, in whole byte counts, and the title metadata it read with them. */
+	async #readSlices(
+		path: string,
+		prefixLimit: number,
+		suffixLimit: number,
+		keepBom: boolean,
+	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		if (!this.#index.has(path)) throw enoent(path);
-		const prefixLimit = normalizeByteLimit(prefixBytes);
-		const suffixLimit = normalizeByteLimit(suffixBytes);
-		if (prefixLimit === 0 && suffixLimit === 0) return ["", ""];
+		if (prefixLimit === 0 && suffixLimit === 0) return ["", "", undefined];
 		await this.#awaitPath(path);
-		const [prefix, suffix, title] = await this.#backend.readSlices(path, prefixLimit, suffixLimit, keepBom);
-		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
+		return this.#backend.readSlices(path, prefixLimit, suffixLimit, keepBom);
 	}
 
 	/**
@@ -970,11 +1057,22 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * slot the read's own title makes laid over a read that starts inside it.
 	 */
 	async *#readChunks(path: string, fromByte: number): AsyncGenerator<Uint8Array> {
+		await this.#prepareChunkRead(path);
+		const start = Math.max(0, fromByte);
+		yield* titledChunks(this.#backendChunks(path, start), start);
+	}
+
+	/** {@link readChunks} with the `"stored"` view: the backend's start record, then its stored bytes from `fromByte`. */
+	async *#readStoredChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+		await this.#prepareChunkRead(path);
+		yield* this.#backendChunks(path, Math.max(0, fromByte));
+	}
+
+	/** Finish a deferred open and queued writes before either view starts reading backend chunks. */
+	async #prepareChunkRead(path: string): Promise<void> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		if (!this.#index.has(path)) throw enoent(path);
 		await this.#awaitPath(path);
-		const start = Math.max(0, fromByte);
-		yield* titledChunks(this.#backendChunks(path, start), start);
 	}
 
 	/**

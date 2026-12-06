@@ -26,6 +26,7 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	RACED_READ_RETRIES,
+	readStoredSlices,
 	retryRacedRead,
 	SESSION_HEADER_PREFIX_BYTES,
 	SessionReadConflictError,
@@ -34,6 +35,7 @@ import {
 	storedSessionHeaderRecord,
 } from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
+import { type SessionTitleUpdate, slottedTitle } from "./session-title-slot";
 
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
@@ -118,7 +120,8 @@ const SESSION_LIST_MAX_WORKERS = 16;
  * opens ({@link resolveResumableSession}, the continuation searches such as
  * {@link findSessionContinuation}, {@link findMostRecentNonEmptySession})
  * takes no hit and leaves the cache as it is: it scans `fresh`, reading each
- * candidate's bytes again, and judges the header by the rule the id rows use
+ * candidate's stored bytes again, with no title laid over their head, and
+ * judges the header by the rule the id rows use
  * ({@link storedSessionHeaderRecord}), not by the listing's lenient read.
  */
 const SESSION_SCAN_CACHE_MAX = 4096;
@@ -465,24 +468,30 @@ function parseSessionListHeader(
 /**
  * The header a scan that decides which file opens judges `file` by: its
  * stored header, by the rule the id rows use ({@link storedSessionHeaderRecord}),
- * from `prefix`, the file's first bytes, or, when the header line does not
- * end within them and the file is longer, from a read of the header window
- * ({@link SESSION_HEADER_PREFIX_BYTES}). `undefined` when the file has none:
- * its header line is no session header, or does not end within the window.
+ * from `head`, the file's first bytes as stored, or, when the header line
+ * does not end within them and the file is longer, from a read of the header
+ * window ({@link SESSION_HEADER_PREFIX_BYTES}). `undefined` when the file has
+ * none: its header line is no session header, or does not end within the
+ * window. Its title is the one the storage lays over the head for display
+ * (`title`, from the read that gave the head), as the listing reads it, and
+ * otherwise the stored title slot's; the title decides no header.
  */
 async function storedListHeader(
 	file: string,
 	storage: SessionStorage,
-	prefix: string,
+	head: string,
+	title: SessionTitleUpdate | undefined,
 	size: number,
 ): Promise<SessionListHeader | undefined> {
-	let stored = storedSessionHeaderRecord(prefix);
+	let stored = storedSessionHeaderRecord(head);
 	if (stored === undefined && size > SESSION_LIST_PREFIX_BYTES) {
-		const [head] = await storage.readTextSlices(file, SESSION_HEADER_PREFIX_BYTES, 0, true);
-		stored = storedSessionHeaderRecord(head);
+		const [window, , windowTitle] = await readStoredSlices(storage, file, SESSION_HEADER_PREFIX_BYTES, 0);
+		stored = storedSessionHeaderRecord(window);
+		title = windowTitle;
 	}
 	if (!stored?.header) return undefined;
-	return sessionListHeaderFromRecord(stored.header, normalizeTitleOverride(stored.slot?.title));
+	const slot = title ? slottedTitle(title) : stored.slot;
+	return sessionListHeaderFromRecord(stored.header, normalizeTitleOverride(slot?.title));
 }
 
 function getSessionListWorkerCount(fileCount: number): number {
@@ -539,10 +548,10 @@ async function scanSessionFile(
  * One pass of {@link scanSessionFile}. A full rewrite that races its line
  * scan fails the pass with `SessionReadConflictError`, except on the
  * `lastPass`, which keeps the bounded windows' evidence instead. A `fresh`
- * pass, for a scan that decides which file opens, reads the file whatever
- * the cache holds for its stat, judges its header by the stored-header rule
- * ({@link storedListHeader}) instead of the listing's lenient read, and
- * caches nothing.
+ * pass, for a scan that decides which file opens, reads the file's stored
+ * bytes whatever the cache holds for its stat, judges its header by the
+ * stored-header rule ({@link storedListHeader}) instead of the listing's
+ * lenient read, and caches nothing.
  */
 async function scanSessionFileOnce(
 	file: string,
@@ -567,19 +576,22 @@ async function scanSessionFileOnce(
 		return cached.info ? { ...cached.info } : undefined;
 	}
 	try {
-		const [content, suffix] = await storage.readTextSlices(
-			file,
-			SESSION_LIST_PREFIX_BYTES,
-			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
-			options.fresh,
-		);
+		const suffixBytes = withStatus ? SESSION_LIST_SUFFIX_BYTES : 0;
+		let content: string;
+		let suffix: string;
+		let title: SessionTitleUpdate | undefined;
+		if (options.fresh) {
+			[content, suffix, title] = await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+		} else {
+			[content, suffix] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+		}
 		const { size, mtime } = stat;
 		const entries = parseJsonlLenient<Record<string, unknown>>(content);
 		// The prefix's own records, then the tail's, in file order: a tail that overlaps the prefix repeats some, which changes nothing.
 		const tailRecords = entryPatchRecordsIn(suffix);
 		applyEntryPatches<object>(tailRecords.length > 0 ? [...entries, ...tailRecords] : entries);
 		const header = options.fresh
-			? await storedListHeader(file, storage, content, size)
+			? await storedListHeader(file, storage, content, title, size)
 			: parseSessionListHeader(content, entries);
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable

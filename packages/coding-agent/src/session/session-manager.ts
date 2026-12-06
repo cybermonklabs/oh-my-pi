@@ -127,6 +127,7 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
+import { titledBytes } from "./indexed-session-storage";
 import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentNonEmptySession,
@@ -154,6 +155,7 @@ import {
 	type SessionFileVisit,
 	type SessionLoadResult,
 	sessionContentDigest,
+	storedTranscriptChunks,
 	transcriptByteChunks,
 	visitEntriesFromChunksSync,
 	visitEntriesFromFile,
@@ -1339,10 +1341,10 @@ async function chunksMatchBody(chunks: AsyncIterable<Uint8Array>, expected: Sess
 }
 
 /**
- * One read of the transcript stored at `filePath`, in the parts {@link transcriptByteChunks} yields, holding
- * one part at a time: its byte length and SHA-256, as {@link sessionBodyDigest} describes a body, and, with
- * `parseHeader`, the first entry the streamed parse finds in it, the header {@link parseSessionContent}
- * would find. A missing transcript throws ENOENT.
+ * One read of the transcript stored at `filePath`, in the parts {@link storedTranscriptChunks} yields, holding
+ * one part at a time: its stored byte length and the display bytes' SHA-256, so a title update changes the
+ * fingerprint too; with `parseHeader`, the stored header a load adopts, from that same read.
+ * A missing transcript throws ENOENT.
  */
 async function readStoredTranscriptPass(
 	filePath: string,
@@ -1351,11 +1353,9 @@ async function readStoredTranscriptPass(
 ): Promise<{ size: number; sha256: string; first: FileEntry | undefined }> {
 	const hasher = new Bun.CryptoHasher("sha256");
 	let size = 0;
-	const add = (chunk: Uint8Array): void => {
+	const count = (chunk: Uint8Array): void => {
 		size += chunk.byteLength;
-		hasher.update(chunk);
 	};
-	const chunks = transcriptByteChunks(filePath, storage);
 	let first: FileEntry | undefined;
 	if (parseHeader) {
 		// The parse goes on to the end, so every part is hashed; it keeps no entry but the first.
@@ -1364,10 +1364,22 @@ async function readStoredTranscriptPass(
 			entry => {
 				first ??= entry;
 			},
-			{ chunks, onChunk: add, throwIfMissing: true },
+			{
+				storage,
+				onStoredChunk: count,
+				onChunk: chunk => {
+					hasher.update(chunk);
+				},
+				throwIfMissing: true,
+			},
 		);
 	} else {
-		for await (const chunk of chunks) add(chunk);
+		const shown = titledBytes(0);
+		for await (const item of storedTranscriptChunks(filePath, storage)) {
+			if (item instanceof Uint8Array) count(item);
+			const chunk = shown(item);
+			if (chunk) hasher.update(chunk);
+		}
 	}
 	return { size, sha256: hasher.digest("hex"), first };
 }
@@ -2343,10 +2355,13 @@ export class SessionManager {
 	async #reloadIfWrittenElsewhere(): Promise<void> {
 		const sessionFile = this.#sessionFile;
 		const storage = this.#storage;
-		if (!sessionFile || !storage.readTextFrom) return;
+		if (!sessionFile) return;
 		let stored: number | null;
 		try {
-			stored = (await storage.readTextFrom(sessionFile, Number.MAX_SAFE_INTEGER, 0)).size;
+			if (storage.readStoredSize) stored = await storage.readStoredSize(sessionFile);
+			else if (storage.readTextFrom)
+				stored = (await storage.readTextFrom(sessionFile, Number.MAX_SAFE_INTEGER, 0)).size;
+			else return;
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 			stored = null;
@@ -2714,7 +2729,7 @@ export class SessionManager {
 	 */
 	#foreignEntryScan(): {
 		visit: (entry: FileEntry) => boolean;
-		options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onChunk">;
+		options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk">;
 		bytes: () => number;
 		found: () => ForeignEntries | undefined;
 	} {
@@ -2750,7 +2765,7 @@ export class SessionManager {
 				onMalformedRecord: () => {
 					malformedRecords++;
 				},
-				onChunk: chunk => {
+				onStoredChunk: chunk => {
 					bytes += chunk.byteLength;
 				},
 			},
@@ -4866,6 +4881,11 @@ export class SessionManager {
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
+	/** File storage resolves paths against cwd; indexed storage keeps the exact key the probe read. */
+	static #sessionKey(file: string, storage: SessionStorage): string {
+		return storage instanceof FileSessionStorage ? path.resolve(file) : file;
+	}
+
 	async #setSessionFileClaiming(
 		sessionFile: string,
 		claim: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
@@ -4875,35 +4895,35 @@ export class SessionManager {
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
 			return this.#setSessionFile(sessionFile, { switched });
 		}
-		const resolved = path.resolve(sessionFile);
+		const key = SessionManager.#sessionKey(sessionFile, storage);
 		// An append to this file still running (a stopped work pool's discards, `appendCustomEntriesToFile`) writes
 		// as the journal's writer: let it land before this switch takes the writer claim, or the two meet, and the
 		// append's session or this one moves to a sibling.
-		await SessionManager.#pendingAppends.get(resolved);
-		const sessionId = await readSessionHeaderId(resolved, storage);
-		if (!sessionId) return this.#setSessionFile(resolved, { switched });
+		await SessionManager.#pendingAppends.get(path.resolve(key));
+		const sessionId = await readSessionHeaderId(key, storage);
+		if (!sessionId) return this.#setSessionFile(key, { switched });
 		// A reload of the session this manager holds keeps its own claim through the load: a write in between (a work
 		// pool's record; a reload cancels no jobs) takes that claim, not the switch's handover slot, which is the only
 		// one left once the manager gives its own back and which a write's claim cannot share. The adoption then lets
 		// the switch's duplicate slot go.
-		const rereads = this.#rereadsItsOwnSession(sessionId, resolved);
+		const rereads = this.#rereadsItsOwnSession(sessionId, key);
 		let holder: SessionClaimHolder | undefined;
 		let release: (() => void) | null;
 		for (;;) {
 			holder = undefined;
-			release = await storage.acquireSessionClaim(sessionId, resolved, {
+			release = await storage.acquireSessionClaim(sessionId, key, {
 				waitMs: claim.waitMs,
 				onWait: found => {
 					holder = found;
 					claim.onWait?.(found);
 				},
 				writer: true,
-				handover: rereads || this.#reclaimsJournalHandedToClone(sessionId, resolved),
+				handover: rereads || this.#reclaimsJournalHandedToClone(sessionId, key),
 				onLost: () => this.#onSessionClaimLost(sessionId),
 			});
 			// An append that started while the claim was taken would meet it: give the claim back, let the append
 			// land, and take it again. A refused claim holds no writer slot and waits no more: the adoption moves off.
-			const pending = SessionManager.#pendingAppends.get(resolved);
+			const pending = SessionManager.#pendingAppends.get(path.resolve(key));
 			if (!pending || !release) break;
 			release();
 			await pending;
@@ -4913,7 +4933,7 @@ export class SessionManager {
 		// there, under an id of its own).
 		const claimed = { sessionId, release, holder, adopted: false };
 		try {
-			await this.#setSessionFile(resolved, { claimed, switched, keepClaim: rereads });
+			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads });
 		} finally {
 			if (!claimed.adopted) release?.();
 		}
@@ -5002,10 +5022,8 @@ export class SessionManager {
 			// tree. Bring one back to its own path before anything reads or appends
 			// to it: the writer appends raw JSONL, so a `.jsonl.gz` must never
 			// become this manager's session file.
-			const requestedFile = path.resolve(sessionFile);
-			resolvedSessionFile = isArchivedSessionPath(requestedFile)
-				? (await restoreArchivedSession(requestedFile)).sessionPath
-				: requestedFile;
+			const key = SessionManager.#sessionKey(sessionFile, this.#storage);
+			resolvedSessionFile = isArchivedSessionPath(key) ? (await restoreArchivedSession(key)).sessionPath : key;
 			loaded = await this.#loadTranscript(resolvedSessionFile, {
 				throwIfMissing: options?.throwIfMissing,
 				preloaded: options?.preloaded,
@@ -5059,7 +5077,7 @@ export class SessionManager {
 				const workspace = SessionManager.#openWorkspace(
 					recordedCwd,
 					headerCwdEnterable,
-					requestedFile,
+					key,
 					reprobed.sessionDir,
 					reprobed.initialCwd,
 					this.#storage,
@@ -5069,7 +5087,7 @@ export class SessionManager {
 			}
 			// `SessionManager.open` derived the session dir from the archive path.
 			// Follow the transcript home, or /new and /branch would write there.
-			if (resolvedSessionFile !== requestedFile && this.#sessionDir === path.dirname(requestedFile)) {
+			if (resolvedSessionFile !== key && this.#sessionDir === path.dirname(key)) {
 				this.#sessionDir = path.dirname(resolvedSessionFile);
 			}
 			this.#sessionFile = resolvedSessionFile;
@@ -7417,24 +7435,25 @@ export class SessionManager {
 		options?: { holding?: readonly string[] },
 	): Promise<CustomEntriesAppend> {
 		const resolvedPath = path.resolve(sessionPath);
+		const key = SessionManager.#sessionKey(sessionPath, storage);
 		const append = async (): Promise<CustomEntriesAppend> => {
 			// As {@link renameSessionTitle}: SQL storage answers a claim only once the database has.
 			const release = storage.acquireSessionClaim
-				? await storage.acquireSessionClaim(sessionId, resolvedPath)
+				? await storage.acquireSessionClaim(sessionId, key)
 				: storage.claimSession
-					? storage.claimSession(sessionId, resolvedPath)
+					? storage.claimSession(sessionId, key)
 					: () => {};
 			if (!release) return "refused";
 			let manager: SessionManager | undefined;
 			try {
 				manager = await SessionManager.#open(
-					resolvedPath,
+					key,
 					undefined,
 					storage,
 					{ suppressBreadcrumb: true, throwIfMissing: true },
 					{ awaitPendingAppends: false },
 				);
-				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== resolvedPath) return "refused";
+				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== key) return "refused";
 				const holding = options?.holding;
 				if (holding && !holding.some(entryId => manager?.getEntry(entryId) !== undefined)) return "no-records";
 				for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);

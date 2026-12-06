@@ -983,7 +983,7 @@ function writeReply(result: unknown): [status: number, size: number] {
  */
 export class RedisSessionStorage extends IndexedSessionStorage {
 	/** Always set: the Redis backend reads a session window by window. */
-	declare readonly readChunks: (path: string, fromByte?: number) => AsyncIterable<Uint8Array>;
+	declare readonly readChunks: NonNullable<IndexedSessionStorage["readChunks"]>;
 	/**
 	 * Warm the metadata index with every existing session key under the configured
 	 * prefix and return the ready-to-use storage. Must be awaited before passing

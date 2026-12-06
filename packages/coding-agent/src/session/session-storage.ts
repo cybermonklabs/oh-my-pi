@@ -19,7 +19,12 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
-import type { SessionStorageIndexEntry } from "./indexed-session-storage";
+import type {
+	SessionStorageChunk,
+	SessionStorageFullRead,
+	SessionStorageIndexEntry,
+	SessionStorageReadTitle,
+} from "./indexed-session-storage";
 import type { SessionTitleSlotEntry } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import {
@@ -499,6 +504,12 @@ export interface SessionStorage {
 	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
+	 * The stored byte length from a fresh backend read, before any display title overlay.
+	 * Indexed backends provide this so a writer compares its loaded size with the stored size, not the display size
+	 * {@link readTextFrom} reports.
+	 */
+	readStoredSize?(path: string): Promise<number>;
+	/**
 	 * Paths of the files directly inside `dir` (or, for a two-segment pattern
 	 * such as `"*\/*.jsonl"`, one directory below it) whose names match
 	 * `pattern`. A missing `dir` lists as empty; any other fault (EACCES, EIO,
@@ -557,6 +568,15 @@ export interface SessionStorage {
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
 	/**
+	 * With `view` `"stored"`, read the transcript for a session load through the
+	 * same whole-read boundary as the display view. A storage that lays a title
+	 * over its bytes returns the stored text with no overlay and the title
+	 * metadata from that same read. A storage with no separate title metadata
+	 * can ignore `view` and return its text as a string: those bytes are already
+	 * stored text. Wrappers must forward `view`, as for {@link readChunks}.
+	 */
+	readText(path: string, view: "stored"): Promise<string | SessionStorageFullRead>;
+	/**
 	 * Synchronous {@link readText}. Optional: `SessionManager` reads the file
 	 * back to keep another writer's entries when a synchronous rewrite meets
 	 * them, and reports the conflict instead on backends without it.
@@ -571,10 +591,27 @@ export interface SessionStorage {
 	readTextRangeSync?(path: string, start: number, end: number): string;
 	/**
 	 * Read the requested UTF-8 byte windows from the head and tail of the file.
-	 * `keepBom` keeps a leading U+FEFF in the head for callers that judge the
-	 * stored header; omitted, the backend keeps its display decoding.
+	 * `keepBom` keeps a leading U+FEFF in the head as stored text; omitted, the
+	 * backend keeps its display decoding. A storage that lays a title over the
+	 * head lays it either way: a caller that judges the stored header reads
+	 * {@link readStoredSlices} where the storage has it.
 	 */
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number, keepBom?: boolean): Promise<[string, string]>;
+	/**
+	 * The file's first `prefixBytes` and last `suffixBytes` as stored, for a
+	 * caller that judges the stored header by the id row rule
+	 * ({@link storedSessionHeaderRecord}): the head decoded with a leading
+	 * U+FEFF kept and no title laid over it, the bytes the id rows are read
+	 * from. With them, from the same read, the title {@link readTextSlices}
+	 * lays over that head as the session's title slot, `undefined` when it lays
+	 * none. Optional: a storage that lays no title over its stored bytes omits
+	 * it, and its {@link readTextSlices} with `keepBom` reads them as stored.
+	 */
+	readStoredSlices?(
+		path: string,
+		prefixBytes: number,
+		suffixBytes: number,
+	): Promise<[head: string, tail: string, title: SessionStorageReadTitle]>;
 	/**
 	 * The UTF-8 text from byte `offset` to the end, and the size in bytes the
 	 * read observed; an offset at or past the end reads as `""`. Optional:
@@ -589,6 +626,15 @@ export interface SessionStorage {
 	 * whole text.
 	 */
 	readChunks?(path: string, fromByte?: number): AsyncIterable<Uint8Array>;
+	/**
+	 * With `view` `"stored"`, for a reader that loads the transcript as a
+	 * session ({@link readText} with its `"stored"` view): a start record holding the title the
+	 * read without `view` lays over the head, then the bytes as stored, with no
+	 * title laid over them, all from one snapshot. A storage that lays no title
+	 * over its bytes gives the bytes of the read without `view`, with no start
+	 * record.
+	 */
+	readChunks?(path: string, fromByte: number, view: "stored"): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
@@ -713,6 +759,30 @@ export interface SessionStorage {
 	 * memory. Storage that never makes turns wait omits it.
 	 */
 	waitForAppendAdmission?(signal?: AbortSignal): Promise<void> | undefined;
+}
+
+/** The stored text and its display title from one read; a storage without title metadata reads its text as stored. */
+export async function readStoredText(storage: SessionStorage, file: string): Promise<SessionStorageFullRead> {
+	const read = await storage.readText(file, "stored");
+	return typeof read === "string" ? { text: read, title: undefined } : read;
+}
+
+/**
+ * `file`'s first `prefixBytes` and last `suffixBytes` as stored, and the
+ * title the storage lays over that head for display, from one read:
+ * {@link SessionStorage.readStoredSlices}, or, on a storage that lays no
+ * title over its bytes, its {@link SessionStorage.readTextSlices} with the
+ * leading U+FEFF kept.
+ */
+export async function readStoredSlices(
+	storage: SessionStorage,
+	file: string,
+	prefixBytes: number,
+	suffixBytes: number,
+): Promise<[head: string, tail: string, title: SessionStorageReadTitle]> {
+	if (storage.readStoredSlices) return storage.readStoredSlices(file, prefixBytes, suffixBytes);
+	const [head, tail] = await storage.readTextSlices(file, prefixBytes, suffixBytes, true);
+	return [head, tail, undefined];
 }
 
 // FinalizationRegistry to clean up leaked file descriptors
@@ -1930,7 +2000,8 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	async readText(path: string): Promise<string> {
+	/** Both views read the same text: file storage keeps its title in the transcript itself. */
+	async readText(path: string, _view?: "stored"): Promise<string> {
 		// A `gc --archive` copy is a single gzip member; nothing can read it end-first.
 		if (isArchivedSessionPath(path)) return utf8Decoder.decode(await inflateArchivedBytes(path));
 		return Bun.file(path).text();
@@ -2845,7 +2916,8 @@ export class MemorySessionStorage implements SessionStorage {
 		return Promise.resolve(this.existsSync(path));
 	}
 
-	readText(path: string): Promise<string> {
+	/** Both views read the same text: memory storage keeps its title in the transcript itself. */
+	readText(path: string, _view?: "stored"): Promise<string> {
 		const entry = this.#files.get(path);
 		if (!entry) return Promise.reject(memoryFileNotFound(path));
 		return Promise.resolve(materializeMemoryEntry(entry));

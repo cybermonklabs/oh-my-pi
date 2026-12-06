@@ -665,10 +665,35 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const counts: Array<{ warm: number; slice: number }> = [];
 		for (const partCount of [10, 10_000]) {
 			const sqlite = new SQL("sqlite::memory:");
-			const seeded = await SqlSessionStorage.create({ client: sqlite });
-			const writer = seeded.openWriter("/sessions/p/long.jsonl");
-			for (let part = 0; part < partCount; part++) await writer.append(`{"n":${part},"s":"😀"}\n`);
-			await writer.close();
+			await SqlSessionStorage.create({ client: sqlite });
+			// Seed the same append layout directly: one real part per line, at its UTF-8 byte offset.
+			// The query-count check below measures opening and slicing, not 10,000 append transactions.
+			const file = "/sessions/p/long.jsonl";
+			const parts: Array<{ offset: number; content: string }> = [];
+			let bytes = 0;
+			for (let part = 0; part < partCount; part++) {
+				const content = `{"n":${part},"s":"😀"}\n`;
+				parts.push({ offset: bytes, content });
+				bytes += Buffer.byteLength(content);
+			}
+			await sqlite.transaction(async transaction => {
+				await transaction.unsafe(
+					"INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, '', ?, ?)",
+					[file, Date.now(), bytes],
+				);
+				// Keep each statement below SQLite's conservative 999-parameter bound.
+				for (let first = 0; first < parts.length; first += 256) {
+					const batch = parts.slice(first, first + 256);
+					await transaction.unsafe(
+						`INSERT INTO omp_session_files_parts (path, start_offset, content) VALUES ${batch.map(() => "(?, ?, ?)").join(", ")}`,
+						batch.flatMap(part => [file, part.offset, part.content]),
+					);
+				}
+			});
+			const [seeded] = (await sqlite.unsafe("SELECT count(*) AS count FROM omp_session_files_parts")) as Array<{
+				count: number;
+			}>;
+			expect(Number(seeded.count)).toBe(partCount);
 
 			const { client, queries } = recordQueries(sqlite);
 			const storage = await SqlSessionStorage.create({ client });
