@@ -2670,6 +2670,94 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 		expect(fallbackAfterSteer).toBe(true);
 	}, 60_000);
 
+	it("O1: a fallback's first answer after a withdrawn steer's model switch is undone still reports retry_fallback_succeeded", async () => {
+		using dir = TempDir.createSync("@pi-prefix-causes-undo-keeps-fallback-receipt-");
+		await Bun.write(dir.join("models.yml"), twoClaudeModelsYml());
+		const switchToPrimaryOnSteer: ExtensionFactory = pi => {
+			pi.on("before_agent_start", async (event, ctx) => {
+				if (event.reason === "prompt" && event.prompt.includes("chillax withdrawn steer")) {
+					const opus = ctx.modelRegistry.find("anthropic", "claude-opus-5-5");
+					if (!opus) throw new Error("Expected claude-opus-5-5");
+					if (ctx.model?.id !== "claude-opus-5-5") await pi.setModel(opus);
+				}
+				return { systemPrompt: [...event.systemPrompt, GUIDE] };
+			});
+		};
+		let withdrew = false;
+		const succeeded: Array<{ model: string; role: string }> = [];
+		let succeededBeforeSteer = -1;
+		let fallbackAfterSteer: boolean | undefined;
+		const { requests } = await runProcess(
+			dir,
+			undefined,
+			async session => {
+				session.subscribe(event => {
+					if (event.type === "retry_fallback_succeeded") succeeded.push({ model: event.model, role: event.role });
+				});
+				session.setThinkingLevel(ThinkingLevel.High);
+				// Opus is in reserve: the usage fallback routes this turn to sonnet, whose only request fails, so the
+				// fallback has not answered yet.
+				await session.prompt("task");
+				succeededBeforeSteer = succeeded.length;
+				session.agent.steer({
+					role: "user",
+					content: [{ type: "text", text: "chillax withdrawn steer" }],
+					timestamp: Date.now(),
+				});
+				session.subscribe(event => {
+					if (!withdrew && event.type === "thinking_level_changed" && event.thinkingLevel !== ThinkingLevel.High) {
+						withdrew = true;
+						session.agent.clearSteeringQueue();
+					}
+				});
+				await session.followUp("plain follow-up behind the withdrawn steer");
+				await session.waitForIdle();
+				fallbackAfterSteer = session.servingModel?.isFallback;
+			},
+			{
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				extensions: [switchToPrimaryOnSteer],
+				replaceExtensions: true,
+				bindExtensions: true,
+				reply: turn => (turn === 1 ? emptyRateLimit() : answer(turn, { cacheWriteTokens: 100 })),
+				settings: {
+					"retry.enabled": false,
+					"retry.modelFallback": true,
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePolicy": "auto",
+					"retry.fallbackChains": { "anthropic/claude-opus-5-5": ["anthropic/claude-sonnet-5-5"] },
+				},
+				setupAuth: authStorage => {
+					vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, opts) => {
+						const inReserve = opts?.modelId === "claude-opus-5-5";
+						const report: ModelUsageHealth = {
+							state: inReserve ? "reserve" : "healthy",
+							accounts: [
+								{
+									credentialId: 1,
+									credentialType: "api_key",
+									selected: true,
+									state: inReserve ? "reserve" : "healthy",
+									remainingFraction: inReserve ? 0.05 : 0.8,
+								},
+							],
+						};
+						return report;
+					});
+				},
+			},
+		);
+
+		expect(withdrew).toBe(true);
+		expect(succeededBeforeSteer).toBe(0);
+		expect(requests.map(request => request.model)).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-5"]);
+		expect(fallbackAfterSteer).toBe(true);
+		// The undo brings back the whole retry-fallback state the switch cleared, so sonnet's first answer for
+		// requested opus is the fallback's: its one retry_fallback_succeeded goes out, as for a switch a run keeps.
+		expect(succeeded).toEqual([{ model: "anthropic/claude-sonnet-5-5:high", role: "anthropic/claude-opus-5-5" }]);
+	}, 60_000);
+
 	it("O1: a stale ready flag from a batch withdrawn inside an IRC-wake run does not bypass the next run's route admission", async () => {
 		using dir = TempDir.createSync("@pi-prefix-causes-no-stale-preflight-flag-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());

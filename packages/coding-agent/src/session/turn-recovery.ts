@@ -627,6 +627,12 @@ export interface TurnRecoveryOptions {
 /** Snapshot of active retry-fallback state for restoring after a withdrawn queued batch's model undo. */
 export interface RetryFallbackStateSnapshot {
 	fallbackRoutedFor: string | undefined;
+	/**
+	 * The fallback route the session served on and the run's kept fallback, as the same objects: a turn the fallback
+	 * served meanwhile stays served, so its one `retry_fallback_succeeded` does not go out again.
+	 */
+	routedFallback: { role: string; served: boolean } | undefined;
+	runFallback: { routed: { role: string; served: boolean }; sessionId: string } | undefined;
 	servingChange:
 		| { fromSelector: string; fromIdentity: string; reason: string | undefined; sessionId: string }
 		| undefined;
@@ -2769,13 +2775,21 @@ export class TurnRecovery {
 	snapshotRetryFallbackState(): RetryFallbackStateSnapshot {
 		return {
 			fallbackRoutedFor: this.#fallbackRoutedFor,
+			routedFallback: this.#routedFallback,
+			runFallback: this.#runFallback,
 			servingChange: this.#servingChange ? { ...this.#servingChange } : undefined,
 		};
 	}
 
-	/** Restores retry-fallback ownership captured by {@link snapshotRetryFallbackState}. */
+	/**
+	 * Restores retry-fallback ownership captured by {@link snapshotRetryFallbackState}. The undone model change no
+	 * longer clears the fallback the session served on, so that fallback's first answer still reports
+	 * `retry_fallback_succeeded`.
+	 */
 	restoreRetryFallbackState(snapshot: RetryFallbackStateSnapshot): void {
 		this.#fallbackRoutedFor = snapshot.fallbackRoutedFor;
+		this.#routedFallback = snapshot.routedFallback;
+		this.#runFallback = snapshot.runFallback;
 		this.#servingChange = snapshot.servingChange ? { ...snapshot.servingChange } : undefined;
 	}
 	/**
