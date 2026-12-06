@@ -528,7 +528,8 @@ effort rules as other session metadata.
 (`task.namedModelFallback: false`); cold revival keeps that hold.
 `skills` is present when the subagent's agent definition declares a `skills` allowlist: it names
 every skill the subagent was given, and `hiddenSkills` names those kept out of its `<skills>`
-listing. Cold revival restores exactly these skills by name instead of rediscovering every skill.
+listing. Cold revival restores exactly these skills by name instead of taking the live parent's
+skills.
 Anonymized exports replace both with placeholders.
 `mountedTools` names the entries of `tools` presented as tool commands rather than top-level
 tools; cold revival mounts them again, so the revived session sends the same tool list and tool
@@ -540,6 +541,26 @@ inventory. Files without it revive every name in `tools` top-level. Anonymized e
 (`workPoolYieldItems`, restored on revival). Older files store one joined string, which revives
 as a single block.
 `extractSessionInit()` and read-only `peekSessionInit()` expose this contract.
+
+`spawnSpec` holds what a task subagent's spawn decided, as plain data: its model, thinking level,
+settings overlay, tools, policy, identity, prompt inputs, wake limits, and the names of the live
+inputs its spawner passed. The spawn, the revive in memory and the revive from this file build the
+session from it with the same two steps. Each part is read on its own: a part that is missing or has
+the wrong shape takes the value a file without `spawnSpec` gets, and a `spawnSpec` whose `v` is not
+1 reads as none.
+
+A revive from the file takes credentials, the cost gate and the parent's inputs from the live
+process, and its wake limits are the tighter of the stored and the live ones; a file without
+`spawnSpec` gets the live `task.maxRuntimeMs`. A stored model that the registry no longer serves or
+whose provider has no credential is replaced by the live parent's model, with a warning that names
+the cause and both models. A per-call worker's stored model is replaced too where it cannot run at
+or below the live `task.maxEffort` (lowered on that model by `task.maxEffortByModel`); its fallback
+is held to the same ceiling and the current grants, and that revive is refused where the parent's
+model fails them. Only a per-call worker is held to an effort ceiling there. A
+`session_init` whose `retryFallback.exclusive` is true refuses the
+revive instead of falling back. An effort set on the live subagent since its spawn
+(`agent://<id>/effort`) is restored, but not a level a retry-fallback hop wrote; a per-call worker
+keeps its stored selector.
 
 ### `mode_change`
 
