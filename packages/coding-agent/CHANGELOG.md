@@ -4,7 +4,7 @@
 
 ### Breaking Changes
 
-- Extension discovery and session path outputs now use `{ path, scope }` entries, and `PreparedExtension.scope` is required; legacy string paths and scopeless prepared inputs remain accepted ([#<SCOPE_PR>](https://github.com/can1357/oh-my-pi/pull/<SCOPE_PR>) by [@sjawhar](https://github.com/sjawhar))
+- `discoverExtensionPaths()`, `discoverSessionExtensionPaths()` and `loadSessionExtensions().deferredPaths` return `{ path, scope }` entries instead of path strings, as do `AgentSession.extensionPaths`, `AgentSessionConfig.extensionPaths` and `ToolSession.extensionPaths`, and `PreparedExtension.scope` is required; string paths and prepared extensions without `scope` are still accepted as inputs and mean `explicit` ([#<SCOPE_PR>](https://github.com/can1357/oh-my-pi/pull/<SCOPE_PR>) by [@sjawhar](https://github.com/sjawhar))
 
 ### Added
 
