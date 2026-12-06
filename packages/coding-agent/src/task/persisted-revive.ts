@@ -570,14 +570,6 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			approve ? perCallModelAssertion(approve, () => taskEffortCeiling(settingsParent)) : undefined,
 		),
 	};
-	// A list the spawn recorded remains fixed; records without one keep the live parent's inputs.
-	if (init.skills) {
-		live.skills = await narrowedSkills(init.skills, init.hiddenSkills, {
-			cwd,
-			settings: settingsParent,
-			extensionRoots: live.extensionRoots?.(),
-		});
-	}
 	const model = await coldReviveModel(spec, init, { spec: spawnSpec, live, sessionManager: reopened });
 	const session = await reviveSubagentSession({
 		spec: spawnSpec,
