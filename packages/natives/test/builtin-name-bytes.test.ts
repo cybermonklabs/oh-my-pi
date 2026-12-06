@@ -199,6 +199,76 @@ describe("builtin grep: a pattern byte that is only part of a character in C.UTF
 	]);
 });
 
+describe("builtin grep: a pattern byte after a group, a repetition or a word assertion, in C.UTF-8", () => {
+	// GNU grep matches the byte 0x80 after `a` wherever the pattern puts `a`,
+	// in a group, repeated or optional, or with nothing known before it: on
+	// the line `a\200` the byte is no part of a character, so grep counts
+	// that line too.
+	cases([
+		["d36-v3-ungrouped", String.raw`printf 'a\200\nb\n' | grep -Ecx $'a\\>\200|b'`, "2\n", 0],
+		["d36-v3-group-before", String.raw`printf 'a\200\nb\n' | grep -Ecx $'(a)\\>\200|b'`, "2\n", 0],
+		["d36-v3-group-after", String.raw`printf 'a\200\nb\n' | grep -Ecx $'a(\\>\200)|b'`, "2\n", 0],
+		["d36-v3-plus", String.raw`printf 'a\200\nb\n' | grep -Ecx $'(a)+\\>\200|b'`, "2\n", 0],
+		["d36-v3-plus-ungrouped", String.raw`printf 'a\200\nb\n' | grep -Ecx $'a+\\>\200|b'`, "2\n", 0],
+		["d36-v3-byte-plus", String.raw`printf 'a\200\nb\n' | grep -Ecx $'a\\>\200+|b'`, "2\n", 0],
+		["d36-v3-bre-group", String.raw`printf 'a\200\nb\n' | grep -cx $'\\(a\\)\\>\200\\|b'`, "2\n", 0],
+		["d36-v3-empty-branch", String.raw`printf 'a\200\nb\n' | grep -Ecx $'(a|)\\>\200|b'`, "2\n", 0],
+		["d36-v3-start", String.raw`printf 'a\200\nb\n' | grep -Ec $'(\\>\200)'`, "1\n", 0],
+	]);
+});
+
+describe("builtin grep -i: a lead byte at the end of a pattern, in C.UTF-8", () => {
+	// GNU grep matches the lead byte alone, whether an ASCII byte, a byte
+	// that continues a character or the end of the line follows it: -o
+	// prints that byte, and -x selects only a line of it.
+	cases([
+		["d36-v3-aio-ascii", String.raw`printf '\303x\n' | grep -aio $'\303'`, "\xc3\n", 0],
+		["d36-v3-aix-ascii", String.raw`printf '\303x\n' | grep -aix $'\303'`, "", 1],
+		["d36-v3-aio-continuation", String.raw`printf '\303\251\n' | grep -aio $'\303'`, "\xc3\n", 0],
+		["d36-v3-aix-continuation", String.raw`printf '\303\251\n' | grep -aix $'\303'`, "", 1],
+		["d36-v3-aio-end", String.raw`printf '\303\n' | grep -aio $'\303'`, "\xc3\n", 0],
+		["d36-v3-aix-end", String.raw`printf '\303\n' | grep -aix $'\303'`, "\xc3\n", 0],
+		["d36-v3-aic-incomplete", String.raw`printf '\342\202x\n' | grep -aic $'\342'`, "1\n", 0],
+		["d36-v3-aio-euro", String.raw`printf '\342\202\254\n' | grep -aio $'\342'`, "\xe2\n", 0],
+		["d36-v3-aiow-space", String.raw`printf '\303 x\n' | grep -aiow $'\303'`, "\xc3\n", 0],
+	]);
+});
+
+describe("builtin grep -i: a lead byte after a long pattern or deep in groups, in C.UTF-8", () => {
+	// GNU grep matches the lead byte `\303` alone where the bytes after it
+	// begin no character, or begin one whose upper case begins with it: not
+	// the first byte of `ÿ`, whose upper case is `Ÿ`. So it counts no line,
+	// however long the pattern before the byte and however deep the groups
+	// around it. The release refused an ERE whose groups nest 250 deep, its
+	// parser's limit (GNU grep counts 0 there); the builtin refuses it too,
+	// exit 2, and no shallower one.
+	const ahead = (count: number) =>
+		String.raw`printf '${"a".repeat(count)}\303\277\n' | grep -aEic $'\\w{${count}}\303'`;
+	const nested = (depth: number) =>
+		String.raw`printf '\303\277\n' | grep -aEic $'${"(".repeat(depth)}\303${")".repeat(depth)}'`;
+	cases([
+		["d36-v4-word-repeat-256", ahead(256), "0\n", 1],
+		["d36-v4-word-repeat-512", ahead(512), "0\n", 1],
+		["d36-v4-word-repeat-1024", ahead(1024), "0\n", 1],
+		["d36-v4-nesting-246", nested(246), "0\n", 1],
+		["d36-v4-nesting-247", nested(247), "0\n", 1],
+		["d36-v4-nesting-248", nested(248), "0\n", 1],
+		["d36-v4-nesting-249", nested(249), "0\n", 1],
+		["d36-v4-nesting-250", nested(250), "", 2],
+	]);
+});
+
+describe("builtin sed --posix: a back-reference after `\\|`", () => {
+	// Under --posix GNU sed reads `\|` as no operator, so `\1` names the group
+	// closed before it, and `\(a\)\|\(b\)\1` does not match `bb`: sed prints
+	// the line as it is, in C.UTF-8 and in C, as the release did.
+	const posix = String.raw`printf 'bb\n' | sed --posix 's/\(a\)\|\(b\)\1/X/'`;
+	cases([
+		["s11p-posix-s-bb-C.UTF-8", posix, "bb\n", 0],
+		["s11p-posix-s-bb-C", `export LC_ALL=C; ${posix}`, "bb\n", 0],
+	]);
+});
+
 describe("builtin date, seq, stat, comm, find and env: a format, a delimiter or a variable that is not UTF-8", () => {
 	// The byte is written as it is, so grep counts the one line that holds it.
 	cases([
@@ -279,4 +349,64 @@ describe("builtin find: a start point that is not UTF-8", () => {
 			0,
 		],
 	]);
+});
+
+describe("builtin ls --color: a suffix in LS_COLORS that is not UTF-8", () => {
+	// A suffix that is not UTF-8 changes nothing for the others: the last
+	// suffix that matches a name wins, and a suffix matches a name in another
+	// ASCII case unless another case of it has another style, as in GNU ls;
+	// `*.\377` colours the name that ends in that byte.
+	const files = String.raw`touch f.tar f.TAR f.Tar $'g.\377'`;
+	cases([
+		[
+			"d36-v3-ls-upper-name",
+			String.raw`${files}; LS_COLORS=$'*.tar=31:*.\377=32' ls -1 --color=always f.TAR`,
+			"\x1b[0m\x1b[31mf.TAR\x1b[0m\n",
+			0,
+		],
+		[
+			"d36-v3-ls-same-style-cases",
+			String.raw`${files}; LS_COLORS=$'*.tar=31:*.TAR=31:*.\377=32' ls -1 --color=always f.tar f.TAR f.Tar`,
+			"\x1b[0m\x1b[31mf.TAR\x1b[0m\n\x1b[31mf.Tar\x1b[0m\n\x1b[31mf.tar\x1b[0m\n",
+			0,
+		],
+		[
+			"d36-v3-ls-case-conflict",
+			String.raw`${files}; LS_COLORS=$'*.tar=31:*.TAR=32:*.\377=33' ls -1 --color=always f.tar f.TAR`,
+			"\x1b[0m\x1b[32mf.TAR\x1b[0m\n\x1b[31mf.tar\x1b[0m\n",
+			0,
+		],
+		[
+			"d36-v3-ls-byte-name",
+			String.raw`${files}; LS_COLORS=$'*.tar=31:*.\377=32' ls -1 --color=always $'g.\377'`,
+			"\x1b[0m\x1b[32mg.\xff\x1b[0m\n",
+			0,
+		],
+	]);
+	// Where the last suffix that matches turns colour off, that suffix wins:
+	// the name's own bytes are written without the earlier suffix's colour
+	// code. GNU ls also writes the reset code 0 around the name
+	// (`\e[0m\e[0mf.tar\e[0m`), and the builtin writes the name alone, as for
+	// LS_COLORS that is all UTF-8; that difference is recorded outside this
+	// change, so these two rows leave out the reset codes when they compare.
+	it.each([
+		[
+			"d36-v3-ls-later-zero",
+			String.raw`${files}; LS_COLORS=$'*.tar=31:*.tar=0:*.\377=32' ls -1 --color=always f.tar`,
+			"f.tar",
+			"\x1b[31m",
+		],
+		[
+			"d36-v3-ls-byte-zero",
+			String.raw`${files}; LS_COLORS=$'*.\377=32:*.\377=0' ls -1 --color=always $'g.\377'`,
+			"g.\xff",
+			"\x1b[32m",
+		],
+	])("%s", async (id, command, name, earlierCode) => {
+		const { output, exitCode } = await run(id, command);
+		const text = output.toString("latin1");
+		expect(exitCode).toBe(0);
+		expect(text).not.toContain(earlierCode);
+		expect(text.replaceAll("\x1b[0m", "")).toBe(`${name}\n`);
+	});
 });
