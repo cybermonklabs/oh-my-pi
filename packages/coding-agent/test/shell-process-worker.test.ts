@@ -169,6 +169,32 @@ describe("shell process on pipes", () => {
 		},
 		60_000,
 	);
+
+	it.skipIf(process.platform === "win32")(
+		"ends and reaps a program its command's TERM trap started in the background before it exits 143",
+		async () => {
+			// The trap's job ignores TERM before it starts the program, so the program prints its pid before anything
+			// can end it. It then writes elsewhere, so the shell's output closes once the shell exits.
+			const program = `/bin/sh -c 'trap "" TERM; echo $$; exec /bin/sleep 60 >/dev/null 2>&1'`;
+			const { exitCode, printed } = await terminate(
+				`t() { trap '' TERM; ${program}; }; trap 't &' TERM; echo started; /bin/sleep 60`,
+				"SIGTERM",
+			);
+			const pid = Number(/^started\n(\d+)\n$/.exec(printed)?.[1]);
+			// Gone and reaped: an unreaped zombie still answers signal 0. One still there is killed, so a failed run
+			// leaves nothing behind.
+			let left = true;
+			try {
+				process.kill(pid, 0);
+				process.kill(pid, "SIGKILL");
+			} catch {
+				left = false;
+			}
+
+			expect({ exitCode, printed, left }).toEqual({ exitCode: 143, printed: `started\n${pid}\n`, left: false });
+		},
+		60_000,
+	);
 });
 
 describe.skipIf(process.platform === "win32")("shell process URL paths", () => {
