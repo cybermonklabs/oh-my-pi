@@ -729,6 +729,20 @@ function holdMissingKey(modelRegistry: ModelRegistry) {
 	return { reached: lookup.promise, fail: missing.resolve };
 }
 
+/** Holds abort after its task-cancellation passes, before it preserves parked advisor cards. */
+function holdAbortCleanup(session: AgentSession) {
+	const atCleanup = Promise.withResolvers<void>();
+	const finishCleanup = Promise.withResolvers<void>();
+	holds.push(finishCleanup.resolve);
+	const onTaskAborted = session.goalRuntime.onTaskAborted.bind(session.goalRuntime);
+	vi.spyOn(session.goalRuntime, "onTaskAborted").mockImplementationOnce(async options => {
+		await onTaskAborted(options);
+		atCleanup.resolve();
+		await finishCleanup.promise;
+	});
+	return { reached: atCleanup.promise, release: finishCleanup.resolve };
+}
+
 /** Lets one missing-key failure unwind while the other drains are still held at their lookups. */
 async function failKeyAndUnwind(fail: () => void, what: string): Promise<void> {
 	fail();
@@ -2345,6 +2359,251 @@ describe("AgentSession: interleavings at the branch window", () => {
 		expectNoClaimsInWindow(model);
 		expect(model.texts()).toEqual([["Retained", "Abandoned", AFTER]]);
 	}, 30_000);
+
+	it.each([
+		{ title: "a queued peer", queuedPeer: true, reuse: false },
+		{ title: "only the held occurrence", queuedPeer: false, reuse: false },
+		{ title: "a fresh reuse of the held object", queuedPeer: true, reuse: true },
+	])(
+		"filter put-back: abort removes a late held stop continuation with $title",
+		async ({ queuedPeer, reuse }) => {
+			const model = recordingModel(noWindow);
+			const { session, modelRegistry } = createTestSession({
+				agent: { convertToLlm },
+				settings: { "retry.modelFallback": false },
+				...model.options,
+			});
+			const cleanup = holdAbortCleanup(session);
+			const aborted = session.abort();
+			await reached(cleanup.reached, "abort to finish cancelling tasks before its final queue filters");
+
+			const continuation = {
+				role: "custom" as const,
+				customType: "session-stop-continuation",
+				content: "A held stop continuation removed by abort",
+				display: false,
+				attribution: "agent" as const,
+				timestamp: Date.now(),
+			};
+			const key = holdMissingKey(modelRegistry);
+			// A deferred arrival during abort's final cleanup starts after its task-cancellation snapshot.
+			session.queueDeferredMessage(continuation);
+			await reached(key.reached, "the late hidden drain to take the stop continuation");
+			const peerText = "A still-queued stop continuation removed by the same abort";
+			if (queuedPeer) {
+				expect(
+					await session.sendCustomMessage({ ...continuation, content: peerText }, { deliverAs: "nextTurn" }),
+				).toBe(false);
+			}
+			cleanup.release();
+			await reached(aborted, "abort's stop-continuation filter to finish while the lookup is held");
+
+			if (reuse) {
+				const freshKey = holdMissingKey(modelRegistry);
+				session.queueDeferredMessage(continuation);
+				await reached(freshKey.reached, "a later drain to take a fresh occurrence of the same object");
+				await failKeyAndUnwind(freshKey.fail, "the fresh occurrence to go back before the older failure");
+			}
+			key.fail();
+			await reached(session.waitForIdle(), "all held drains to fail after the abort filter");
+			expect(claims).toEqual([]);
+			await reached(session.prompt(AFTER), "the next prompt to consume the remaining queue");
+			await reached(session.waitForIdle(), "the next explicit turn to settle");
+			expect(model.requests).toHaveLength(1);
+			expect(model.texts()[0]?.filter(text => text === continuation.content)).toHaveLength(reuse ? 1 : 0);
+			expect(model.texts()[0]).not.toContain(peerText);
+			expect(model.texts()[0]).toContain(AFTER);
+		},
+		30_000,
+	);
+
+	it("filter put-back: an abort cancels an existing hidden take before filtering its queued peer", async () => {
+		const model = recordingModel(noWindow);
+		const { session, modelRegistry } = createTestSession({
+			agent: { convertToLlm },
+			settings: { "retry.modelFallback": false },
+			...model.options,
+		});
+		const key = holdMissingKey(modelRegistry);
+		session.queueDeferredMessage({
+			role: "custom",
+			customType: "session-stop-continuation",
+			content: "Stop continuation held before abort",
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		await reached(key.reached, "the existing hidden drain to take the stop continuation");
+		await session.sendCustomMessage(
+			{ customType: "session-stop-continuation", content: "Still queued before abort", display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		const aborted = session.abort();
+		key.fail();
+		await reached(aborted, "abort to cancel the held setup and filter the queued continuation");
+		await reached(session.prompt(AFTER), "the next explicit prompt after cancellation");
+		await reached(session.waitForIdle(), "the explicit turn to settle");
+		expect(model.texts()).toEqual([[AFTER]]);
+	}, 30_000);
+
+	it("filter put-back: a plain prompt that took a stop continuation never restores it after abort and setup failure", async () => {
+		const model = recordingModel(noWindow);
+		const { session } = createTestSession({ agent: { convertToLlm }, ...model.options });
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		const continuation = "Stop continuation taken by the plain prompt";
+		expect(
+			await session.sendCustomMessage(
+				{ customType: "session-stop-continuation", content: continuation, display: false, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			),
+		).toBe(false);
+		const atMaintenance = Promise.withResolvers<AgentMessage[]>();
+		const failMaintenance = Promise.withResolvers<void>();
+		holds.push(failMaintenance.resolve);
+		const failure = new Error("Plain prompt maintenance failed after abort filtered the queue");
+		vi.spyOn(SessionMaintenance.prototype, "runPrePromptCompactionIfNeeded").mockImplementationOnce(
+			async messages => {
+				atMaintenance.resolve([...messages]);
+				await failMaintenance.promise;
+				throw failure;
+			},
+		);
+		const prompted = rejection(session.prompt(LATE));
+		await reached(atMaintenance.promise, "the plain prompt to take the queue before maintenance");
+		expect(await atMaintenance.promise).toContainEqual(
+			expect.objectContaining({ customType: "session-stop-continuation", content: continuation }),
+		);
+		await session.sendCustomMessage(
+			{ customType: "session-stop-continuation", content: "Plain prompt's queued peer", display: false },
+			{ deliverAs: "nextTurn" },
+		);
+		await reached(session.abort(), "abort's filter to finish while plain maintenance still holds the take");
+		failMaintenance.resolve();
+		await reached(prompted, "the plain prompt to fail on the real maintenance path");
+		expect(await prompted).toBe(failure);
+		expect(claims).toEqual([]);
+		await reached(session.prompt(AFTER), "the next prompt to take an empty continuation queue");
+		await reached(session.waitForIdle(), "the next explicit turn to settle");
+		expect(model.texts()).toEqual([[AFTER]]);
+	}, 30_000);
+
+	it.each(["fails", "is dropped"] as const)(
+		"filter put-back: Vibe exit removes context while a hidden take %s after the filter",
+		async outcome => {
+			const { manager, abandoned } = await seededSessionFile();
+			const failure = new Error("Recorder drain failed before the session switch");
+			const window = holdDrainWindow(outcome === "fails" ? { stopAfterDrain: failure } : undefined);
+			const model = recordingModel(window);
+			const { session, modelRegistry } = createTestSession({
+				sessionManager: manager,
+				agent: { convertToLlm },
+				settings: { "retry.modelFallback": false },
+				...model.options,
+			});
+			const branched = rejection(session.branch(abandoned));
+			await reached(window.reached, "the branch to clear its queue and stop before moving");
+			session.setVibeModeState({ enabled: true });
+			const key = outcome === "fails" ? holdMissingKey(modelRegistry) : holdNextKeyLookup(modelRegistry);
+			session.queueDeferredMessage({
+				role: "custom",
+				customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+				content: "Vibe context removed while its drain still holds it",
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+			await reached(key.reached, "the hidden drain to take the Vibe context before the filter");
+			session.setVibeModeState(undefined);
+			if ("fail" in key) {
+				key.fail();
+				await reached(session.waitForIdle(), "the hidden drain to fail after Vibe exit");
+			}
+			expectNoRunInWindow(session, model);
+			window.release();
+			await reached(branched, "the branch to throw or replace the drain's transcript");
+			expect(await branched).toBe(outcome === "fails" ? failure : undefined);
+			if ("release" in key) {
+				key.release();
+				await reached(session.waitForIdle(), "the stale hidden drain to drop after the branch");
+			}
+			await reached(session.prompt(AFTER), "the next prompt to consume the filtered queue");
+			await reached(session.waitForIdle(), "the explicit turn to settle outside Vibe mode");
+			expectNoClaimsInWindow(model);
+			const transcript = outcome === "fails" ? ["Retained", "Abandoned"] : ["Retained"];
+			expect(model.texts()).toEqual([[...transcript, AFTER]]);
+		},
+		30_000,
+	);
+
+	it.each(["fails", "succeeds"] as const)(
+		"filter put-back: abort preserves a held advisor card exactly once when its late drain %s",
+		async outcome => {
+			const { manager } = await seededSessionFile();
+			const model = recordingModel(noWindow);
+			const { session, modelRegistry } = createTestSession({
+				sessionManager: manager,
+				agent: { convertToLlm },
+				settings: { "retry.modelFallback": false },
+				...model.options,
+			});
+			const advice = "Advice held by a late drain while abort preserves parked cards";
+			const displayed: AgentMessage[] = [];
+			session.subscribe(event => {
+				if (
+					event.type === "message_end" &&
+					event.message.role === "custom" &&
+					event.message.customType === "advisor" &&
+					event.message.content === advice
+				) {
+					displayed.push(event.message);
+				}
+			});
+			const cleanup = holdAbortCleanup(session);
+			const aborted = session.abort();
+			await reached(cleanup.reached, "abort to finish task cancellation before the advisor-card filter");
+			const key = outcome === "fails" ? holdMissingKey(modelRegistry) : holdNextKeyLookup(modelRegistry);
+			session.queueDeferredMessage({
+				role: "custom",
+				customType: "advisor",
+				content: advice,
+				display: true,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+			await reached(key.reached, "the late hidden drain to take the advisor card");
+			cleanup.release();
+			await reached(aborted, "abort to preserve parked advice while the drain holds its card");
+			if ("fail" in key) key.fail();
+			else key.release();
+			await reached(session.waitForIdle(), "the late drain and advice persistence to settle");
+			expect(claims).toEqual(outcome === "fails" ? [] : ["prompt"]);
+			expect(model.requests).toHaveLength(outcome === "fails" ? 0 : 1);
+			expect(displayed).toEqual([expect.objectContaining({ display: true, attribution: "agent" })]);
+			expect(session.queuedMessageCount).toBe(0);
+			await reached(manager.flush(), "the advisor card's transcript entry to reach disk");
+			const persisted = (await sessionFileText(session.sessionFile))
+				.split("\n")
+				.filter(line => line.includes(advice));
+			expect(persisted).toHaveLength(1);
+			if (outcome === "succeeds") expect(model.texts()[0]?.filter(text => text === advice)).toHaveLength(1);
+
+			await reached(session.prompt(AFTER), "the next explicit prompt to use the advice once");
+			await reached(session.waitForIdle(), "the next explicit turn and its transcript to settle");
+			expect(model.requests).toHaveLength(outcome === "fails" ? 1 : 2);
+			expect(
+				model
+					.texts()
+					.at(-1)
+					?.filter(text => text === advice),
+			).toHaveLength(1);
+			expect(displayed).toHaveLength(1);
+			await reached(manager.flush(), "the next turn's transcript to reach disk");
+			expect(
+				(await sessionFileText(session.sessionFile)).split("\n").filter(line => line.includes(advice)),
+			).toHaveLength(1);
+		},
+		30_000,
+	);
 
 	it("branch: two failed hidden batches are restored in reverse failure order when the branch throws", async () => {
 		const { manager, abandoned } = await seededSessionFile();
