@@ -1,14 +1,17 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
 import type {
 	ExtensionContext,
 	ExtensionFactory,
 	ModeChangedEvent,
 	SessionModeResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { getActiveSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -16,9 +19,14 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	notifyTranscriptPresentersChanged,
+	TranscriptPresentationState,
+} from "@oh-my-pi/pi-tui/chat/transcript-presentation";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { rejectionOf } from "./helpers/rejection";
 
 function refusal(result: SessionModeResult): string {
 	if (result.ok) throw new Error("Expected the transition to be refused");
@@ -33,16 +41,24 @@ function changed(result: SessionModeResult): boolean {
 /** What a helper's caller gets instead of its fixture when the case ended before startup finished. */
 const CASE_ENDED = "The case ended before its fixture finished starting";
 
+/** Why a case fails at its setup while an earlier case's teardown, which a setup gave up on, has not settled. */
+const EARLIER_CASE_UNSETTLED = "An earlier case's startup or cleanup has not settled, so this case cannot start";
+
 /** One case's startups and cleanups; `ending` is its teardown, set once the case ends. */
 interface CaseLifetime {
 	startups: Promise<unknown>[];
 	cleanups: Array<() => Promise<void> | void>;
 	ending?: Promise<void>;
+	restoreGlobals?: () => void;
 }
 
 describe("ctx.sessionModes in the interactive TUI", () => {
 	let registry: ModelRegistry;
 	let lifetime: CaseLifetime = { startups: [], cleanups: [] };
+	/** The case whose setup waits for the previous teardown. */
+	let waiting: CaseLifetime | undefined;
+	/** Set once Bun gave up on a setup that waited for an earlier teardown; cleared when that teardown settles. */
+	let stalled: Promise<void> | undefined;
 
 	beforeAll(() => {
 		initTheme();
@@ -51,17 +67,41 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	});
 	beforeEach(begin);
 	afterEach(teardown);
-	afterAll(() => registry.authStorage.close());
+	// A case whose startup or cleanup is still held releases what it holds when the file ends, before the next
+	// file runs: its TUI and session stop, then its globals are restored.
+	afterAll(async () => {
+		try {
+			await release(lifetime);
+		} finally {
+			registry.authStorage.close();
+		}
+	});
 
 	/**
 	 * Starts a case once the previous one is torn down. A startup cannot be cancelled, and one that outlives its
 	 * test and teardown hook still writes process-wide state (the agent registry, the settings singleton), so no
-	 * case may run beside it.
+	 * case may run beside it. Once Bun has given up on a setup that waited, later cases fail at once until that
+	 * teardown settles, instead of each waiting out its own setup and teardown hooks.
 	 */
 	async function begin(): Promise<void> {
+		if (stalled) throw new Error(EARLIER_CASE_UNSETTLED);
+		const owned: CaseLifetime = { startups: [], cleanups: [] };
+		waiting = owned;
 		await Promise.allSettled([lifetime.ending]);
-		lifetime = { startups: [], cleanups: [] };
+		// Bun gave up on this setup and has run its teardown already.
+		if (waiting !== owned) return;
+		waiting = undefined;
+		lifetime = owned;
 		resetSettingsForTest();
+		// Global restoration belongs to this case and runs once, no later than this file's afterAll.
+		owned.restoreGlobals = () => {
+			owned.restoreGlobals = undefined;
+			vi.restoreAllMocks();
+			resetSettingsForTest();
+			// A startup still held inside the SDK claimed the process-wide async job pointer, and only its
+			// session's dispose would clear it.
+			AsyncJobManager.resetForTests();
+		};
 		// init() starts a ProcessTerminal; keep it off the real terminal.
 		vi.spyOn(process.stdout, "write").mockReturnValue(true);
 		vi.spyOn(process.stdin, "resume").mockReturnValue(process.stdin);
@@ -73,29 +113,54 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	}
 
 	/**
-	 * Ends the current case: its startups settle before its cleanups run and global state is reset. A repeated
-	 * call, as after the next case's setup timed out, returns the same teardown.
+	 * Ends the current case: its startups settle before it is released. A repeated call returns the same
+	 * teardown. A case that never started holds nothing, so its teardown returns at once; when Bun gave up on
+	 * its setup, later cases fail at setup until the teardown that setup waited for settles.
 	 */
 	function teardown(): Promise<void> {
+		if (waiting) {
+			waiting = undefined;
+			stalled = Promise.allSettled([lifetime.ending]).then(() => {
+				stalled = undefined;
+			});
+			return Promise.resolve();
+		}
+		if (stalled) return Promise.resolve();
 		const owned = lifetime;
 		owned.ending ??= (async () => {
 			await Promise.allSettled(owned.startups);
-			for (const cleanup of owned.cleanups.splice(0).reverse()) await cleanup();
-			vi.restoreAllMocks();
-			// Settings.init() binds a global singleton to this case's (now deleted) temp cwd.
-			resetSettingsForTest();
+			await release(owned);
 		})();
 		return owned.ending;
+	}
+
+	/**
+	 * Runs each cleanup `owned` holds, newest first, then restores its globals once. Each cleanup is taken off the
+	 * list before it runs, so a second release (the file's afterAll while teardown is held) runs only the rest. All
+	 * cleanups run even when one throws; the failure is reported after the globals are restored.
+	 */
+	async function release(owned: CaseLifetime): Promise<void> {
+		const failures: unknown[] = [];
+		for (let cleanup = owned.cleanups.pop(); cleanup; cleanup = owned.cleanups.pop()) {
+			try {
+				await cleanup();
+			} catch (error) {
+				failures.push(error);
+			}
+		}
+		owned.restoreGlobals?.();
+		if (failures.length === 1) throw failures[0];
+		if (failures.length > 1) throw new AggregateError(failures, "Fixture cleanups failed");
 	}
 
 	/**
 	 * Runs a helper's startup in the current case. If the case ends first, the caller gets `CASE_ENDED` and
 	 * never the fixture, so a timed-out test cannot go on to use it.
 	 */
-	async function start<T>(run: (cleanups: CaseLifetime["cleanups"]) => Promise<T>): Promise<T> {
+	async function start<T>(run: (cleanups: CaseLifetime["cleanups"], ended: () => boolean) => Promise<T>): Promise<T> {
 		const owned = lifetime;
 		if (owned.ending) throw new Error(CASE_ENDED);
-		const startup = run(owned.cleanups);
+		const startup = run(owned.cleanups, () => owned.ending !== undefined);
 		owned.startups.push(startup);
 		try {
 			const fixture = await startup;
@@ -106,46 +171,61 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		throw new Error(CASE_ENDED);
 	}
 
-	function createSession(extension: ExtensionFactory, settings: Record<string, unknown> = {}) {
-		return start(async cleanups => {
-			const dir = TempDir.createSync("omp-session-modes-");
-			cleanups.push(() => dir.removeSync());
-			await Settings.init({ inMemory: true, cwd: dir.path() });
-			const { session } = await createAgentSession({
-				cwd: dir.path(),
-				agentDir: dir.path(),
-				modelRegistry: registry,
-				model: getBundledModel("openai", "gpt-4o-mini"),
-				sessionManager: SessionManager.create(dir.path(), dir.path()),
-				settings: Settings.isolated({
-					"plan.enabled": true,
-					"goal.enabled": true,
-					"goal.continuationModes": [],
-					"compaction.enabled": false,
-					...settings,
-				}),
-				disableExtensionDiscovery: true,
-				extensions: [extension],
-				skills: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				rules: [],
-				enableMCP: false,
-				enableLsp: false,
-				cacheWarming: false,
-				workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
-			});
-			cleanups.push(() => session.dispose());
-			const provider = createMockModel({ handler: () => ({ content: ["done"] }) });
-			session.agent.streamFn = provider.stream;
-			return { session, provider };
+	/**
+	 * A real SDK session over `extension`; `cleanups` receives what releases it, in creation order. The SDK's
+	 * startup writes process-wide state, so a startup whose case has `ended` while its settings loaded stops there,
+	 * and the session takes `Main` only while no other session holds it, so a startup that outlives its file cannot
+	 * replace the next file's `Main`.
+	 */
+	async function startSession(
+		cleanups: CaseLifetime["cleanups"],
+		extension: ExtensionFactory,
+		settings: Record<string, unknown> = {},
+		ended = () => false,
+	) {
+		const dir = TempDir.createSync("omp-session-modes-");
+		cleanups.push(() => dir.removeSync());
+		await Settings.init({ inMemory: true, cwd: dir.path() });
+		if (ended()) throw new Error(CASE_ENDED);
+		const { session } = await createAgentSession({
+			cwd: dir.path(),
+			agentDir: dir.path(),
+			modelRegistry: registry,
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			sessionManager: SessionManager.create(dir.path(), dir.path()),
+			settings: Settings.isolated({
+				"plan.enabled": true,
+				"goal.enabled": true,
+				"goal.continuationModes": [],
+				"compaction.enabled": false,
+				...settings,
+			}),
+			disableExtensionDiscovery: true,
+			extensions: [extension],
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			rules: [],
+			enableMCP: false,
+			enableLsp: false,
+			cacheWarming: false,
+			workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			expectedAgentRef: null,
 		});
+		cleanups.push(() => session.dispose());
+		const provider = createMockModel({ handler: () => ({ content: ["done"] }) });
+		session.agent.streamFn = provider.stream;
+		return { session, provider };
+	}
+
+	function createSession(extension: ExtensionFactory, settings: Record<string, unknown> = {}) {
+		return start((cleanups, ended) => startSession(cleanups, extension, settings, ended));
 	}
 
 	/** A real TUI over a loaded extension that records `mode_changed` and keeps a context. */
 	function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
-		return start(async cleanups => {
+		return start(async (cleanups, ended) => {
 			const events: ModeChangedEvent[] = [];
 			let ctx: ExtensionContext | undefined;
 			const { session, provider } = await createSession(pi => {
@@ -159,6 +239,14 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				});
 			}, settings);
 			const mode = new InteractiveMode(session, "test");
+			const initHooksAndCustomTools = mode.initHooksAndCustomTools.bind(mode);
+			// Keep the fence on this instance when the file's global mocks are restored.
+			mode.initHooksAndCustomTools = async () => {
+				await initHooksAndCustomTools();
+				// stop() may already have run at the file boundary. Do not let its pending init install
+				// new global listeners or presenter state after another TUI has taken over.
+				if (ended()) throw new Error(CASE_ENDED);
+			};
 			vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
 			cleanups.push(() => mode.stop());
 			await mode.init();
@@ -584,5 +672,246 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		// Nothing the ended case's startup did reaches the next case's agent registry or settings.
 		expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
 		expect(Settings.instance.getCwd()).toBe(session.sessionManager.getCwd());
+	});
+
+	it("fails each later case at its setup while an ended case's startup never settles, and runs cases again once it does", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const outcome = tui(pi => {
+			pi.on("session_start", async () => {
+				entered.resolve();
+				await gate.promise;
+			});
+		}).then(
+			() => "returned the fixture",
+			(error: Error) => error.message,
+		);
+		const pending: Promise<unknown>[] = [outcome];
+		// However this test ends, the held startup is released and its teardown settles, so it cannot stall later cases.
+		onTestFinished(async () => {
+			gate.resolve();
+			await Promise.allSettled(pending);
+		});
+		await entered.promise;
+
+		// The hooks in the order Bun runs them once this test and its teardown hook time out: the next case's setup
+		// waits for that teardown until Bun gives up on it and runs the case's own teardown, which returns at once.
+		const ending = teardown();
+		pending.push(ending);
+		const givenUp = begin();
+		pending.push(givenUp);
+		await teardown();
+		// Each later case then fails at its setup instead of waiting again, and holds nothing to tear down.
+		await expect(begin()).rejects.toThrow(EARLIER_CASE_UNSETTLED);
+		await teardown();
+
+		// Once the startup settles, the ended case finishes its teardown and cases start again.
+		gate.resolve();
+		await ending;
+		await givenUp;
+		expect(await outcome).toBe(CASE_ENDED);
+		await begin();
+		const { session } = await createSession(() => {});
+		expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
+	});
+
+	it.each(["session start", "cleanup", "settings load", "extension factory"] as const)(
+		"leaves the next fixture's real session and globals intact when late %s finishes after global restoration",
+		async boundary => {
+			const entered = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<void>();
+			const hold = async () => {
+				entered.resolve();
+				await gate.promise;
+			};
+			let outcome: Promise<string> | undefined;
+			if (boundary === "cleanup") {
+				await tui();
+				lifetime.cleanups.push(hold);
+			} else {
+				let startup: Promise<unknown>;
+				if (boundary === "session start") {
+					startup = tui(pi => {
+						pi.on("session_start", hold);
+					});
+				} else if (boundary === "extension factory") {
+					// Inside the SDK's startup, before it registers `Main`.
+					startup = createSession(hold);
+				} else {
+					// Inside Settings.init's project-settings discovery, before the SDK starts.
+					const loadCapability = discovery.loadCapability;
+					vi.spyOn(discovery, "loadCapability").mockImplementationOnce(async (id, options) => {
+						await hold();
+						return await loadCapability(id, options);
+					});
+					startup = createSession(() => {});
+				}
+				outcome = startup.then(
+					() => "returned the fixture",
+					(error: Error) => error.message,
+				);
+				await entered.promise;
+			}
+			const ended = lifetime;
+			const ending = teardown();
+			await entered.promise;
+			try {
+				// afterAll releases this file's case even if its teardown is still blocked. A different file
+				// owns an independent fixture, not a successor waiting on this file's teardown.
+				await release(ended);
+				lifetime = { startups: [], cleanups: [] };
+				await begin();
+				const next = await createSession(() => {});
+				const nextSettings = Settings.instance;
+				const nextWrite = process.stdout.write;
+
+				gate.resolve();
+				await ending;
+				if (outcome) expect(await outcome).toBe(CASE_ENDED);
+				expect(Settings.instance).toBe(nextSettings);
+				expect(process.stdout.write).toBe(nextWrite);
+				expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(next.session);
+				expect(next.session.isDisposed).toBe(false);
+				// skill:// reads the skills the live top-level session published, and the async job pointer names the
+				// first live root: a late startup takes neither from the next fixture's session.
+				expect(getActiveSkills()).toBe(next.session.skills);
+				expect(next.session.asyncJobManager).toBe(AsyncJobManager.instance());
+				await next.session.prompt("use the next fixture's model");
+				expect(next.provider.calls).toHaveLength(1);
+			} finally {
+				gate.resolve();
+				await Promise.allSettled([ending, outcome]);
+			}
+		},
+	);
+
+	it("keeps the next TUI's presenter when a stopped startup hook resumes", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const outcome = tui(pi => {
+			pi.on("session_start", async () => {
+				entered.resolve();
+				await gate.promise;
+			});
+		}).then(
+			() => "returned the fixture",
+			(error: Error) => error.message,
+		);
+		const pending: Promise<unknown>[] = [outcome];
+		onTestFinished(async () => {
+			gate.resolve();
+			await Promise.allSettled(pending);
+		});
+		await entered.promise;
+		const ended = lifetime;
+		const ending = teardown();
+		pending.push(ending);
+		await release(ended);
+
+		// The next file's TUI owns presentation before the old session_start hook returns.
+		lifetime = { startups: [], cleanups: [] };
+		await begin();
+		await tui(
+			pi => {
+				pi.registerTranscriptPresenter(block =>
+					block.type === "toolCall" ? { compact: { label: "next TUI" } } : undefined,
+				);
+			},
+			{ "extensionRenderers.transcriptPresenters": true },
+		);
+		const presentation = new TranscriptPresentationState(
+			() => ({
+				type: "toolCall",
+				id: "next-tool",
+				toolName: "bash",
+				args: { command: "echo next" },
+				isError: false,
+				isPartial: false,
+			}),
+			() => false,
+		);
+		expect(presentation.shown).toEqual({ mode: "compact", label: "next TUI", rows: [] });
+
+		gate.resolve();
+		await ending;
+		expect(await outcome).toBe(CASE_ENDED);
+		presentation.markStale();
+		expect(presentation.shown).toEqual({ mode: "compact", label: "next TUI", rows: [] });
+		// A later extension registration must not notify a leaked listener belonging to the stopped TUI.
+		notifyTranscriptPresentersChanged();
+		presentation.markStale();
+		expect(presentation.shown).toEqual({ mode: "compact", label: "next TUI", rows: [] });
+	});
+
+	it("keeps a setup Bun gave up on from changing the next file's consumer once the case it waited for settles", async () => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const outcome = tui(pi => {
+			pi.on("session_start", async () => {
+				entered.resolve();
+				await gate.promise;
+			});
+		}).then(
+			() => "returned the fixture",
+			(error: Error) => error.message,
+		);
+		const pending: Promise<unknown>[] = [outcome];
+		onTestFinished(async () => {
+			gate.resolve();
+			await Promise.allSettled(pending);
+		});
+		await entered.promise;
+
+		// Bun gives up on the next case's setup while this case's startup is held. The file then ends, and its
+		// afterAll releases the held case.
+		const ended = lifetime;
+		const ending = teardown();
+		pending.push(ending);
+		const givenUp = begin();
+		pending.push(givenUp);
+		await teardown();
+		await release(ended);
+
+		// The next file's own consumer, outside this fixture's lifetimes, owns the globals when the startup settles.
+		const consumer: CaseLifetime = {
+			startups: [],
+			cleanups: [],
+			restoreGlobals: () => {
+				vi.restoreAllMocks();
+				resetSettingsForTest();
+			},
+		};
+		try {
+			vi.spyOn(process.stdout, "write").mockReturnValue(true);
+			const consumerWrite = process.stdout.write;
+			const { session } = await startSession(consumer.cleanups, () => {});
+			const consumerSettings = Settings.instance;
+
+			gate.resolve();
+			await ending;
+			await givenUp;
+			expect(await outcome).toBe(CASE_ENDED);
+			expect(Settings.instance).toBe(consumerSettings);
+			expect(process.stdout.write).toBe(consumerWrite);
+			expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
+		} finally {
+			await release(consumer);
+		}
+	});
+
+	it("runs every remaining cleanup and restores globals when one cleanup throws", async () => {
+		const { session } = await tui();
+		const failure = new Error("cleanup failed");
+		// Pushed last, so it runs first.
+		lifetime.cleanups.push(() => {
+			throw failure;
+		});
+
+		expect(await rejectionOf(teardown())).toBe(failure);
+		expect(session.isDisposed).toBe(true);
+		expect(AgentRegistry.global().get(MAIN_AGENT_ID)).toBeUndefined();
+		expect(Settings.current).toBeNull();
+		// The next case starts once that teardown has settled, failure and all.
+		await begin();
 	});
 });

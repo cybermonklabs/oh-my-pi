@@ -786,7 +786,9 @@ export class Settings {
 	/**
 	 * Initialize the global singleton.
 	 * Call once at startup before accessing `settings`. Rejects (never throws) on an invalid
-	 * override or configuration.
+	 * override or configuration. A load that stopped being the global one while it ran (a test
+	 * reset, or a later global install) settles for its own callers only: it neither publishes
+	 * its instance nor clears the global state that replaced it.
 	 */
 	static init(options: SettingsOptions = {}): Promise<Settings> {
 		if (globalInstancePromise) return globalInstancePromise;
@@ -796,6 +798,7 @@ export class Settings {
 
 		return promise.then(
 			instance => {
+				if (globalInstancePromise !== promise) return instance;
 				globalInstance = instance;
 				clearBoundSettingsMethods();
 				globalInstancePromise = Promise.resolve(instance);
@@ -803,9 +806,11 @@ export class Settings {
 				return instance;
 			},
 			error => {
-				globalInstance = null;
-				globalInstancePromise = null;
-				clearBoundSettingsMethods();
+				if (globalInstancePromise === promise) {
+					globalInstance = null;
+					globalInstancePromise = null;
+					clearBoundSettingsMethods();
+				}
 				throw error;
 			},
 		);
@@ -4399,7 +4404,8 @@ export function findScopedSettings(cwd?: string, agentDir?: string): Settings | 
 }
 
 /**
- * Reset the global singleton for testing.
+ * Reset the global singleton for testing. A {@link Settings.init} load still running settles for its own
+ * callers only and never publishes over, or clears, a later global.
  * @internal
  */
 export function resetSettingsForTest(): void {
