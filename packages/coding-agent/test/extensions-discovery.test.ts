@@ -4,9 +4,8 @@ import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getCapability } from "@oh-my-pi/pi-coding-agent/capability";
-import { type Hook, hookCapability } from "@oh-my-pi/pi-coding-agent/capability/hook";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
+import { injectPluginDirRoots } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { withOmpExtensionRootScope } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import {
 	discoverAndLoadExtensions,
@@ -464,44 +463,31 @@ describe("extensions discovery", () => {
 			const ownHook = write(explicitRoot, "hooks/pre/own.ts", extensionCodeWithTool("own-hook"));
 			const configuredHook = write(configuredRoot, "hooks/pre/configured.ts");
 			write(agentDir, "config.yml", `extensions: ${JSON.stringify([configuredRoot])}\n`);
-			const foreignPath = write(
-				tempDir.path(),
-				"foreign/hooks/pre/foreign.ts",
-				extensionCodeWithTool("foreign-hook"),
-			);
-			const foreign: Hook = {
-				name: "foreign",
-				path: foreignPath,
-				type: "pre",
-				tool: "*",
-				level: "project",
-				_source: {
-					provider: "claude-plugins",
-					providerName: "Claude Code Marketplace",
-					path: foreignPath,
-					level: "project",
-					origin: "explicit",
-				},
-			};
-			const provider = getCapability<Hook>(hookCapability.id)?.providers.find(item => item.id === "claude-plugins");
-			if (!provider) throw new Error("claude-plugins hook provider is not registered");
-			vi.spyOn(provider, "load").mockResolvedValue({ items: [foreign] });
-			const entries = await withOmpExtensionRootScope([explicitRoot], "merge", () =>
-				discoverExtensionPaths([explicitRoot, configuredRoot], tempDir.path()),
-			);
-			expect(entries).toEqual(
-				expect.arrayContaining([
-					{ path: ownHook, scope: "explicit" },
-					{ path: configuredHook, scope: "explicit" },
-					{ path: foreignPath, scope: "project" },
-				]),
-			);
-			const loaded = await loadExtensions(
-				entries.filter(entry => entry.scope === "explicit"),
-				tempDir.path(),
-			);
-			expect(loaded.errors).toEqual([]);
-			expect(loaded.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["own-hook"]);
+			const home = os.homedir();
+			const foreignRoot = tempDir.join("foreign");
+			write(foreignRoot, ".claude-plugin/plugin.json", JSON.stringify({ name: "foreign" }));
+			const foreignPath = write(foreignRoot, "hooks/pre/foreign.ts", extensionCodeWithTool("foreign-hook"));
+			try {
+				await injectPluginDirRoots(home, [foreignRoot], tempDir.path());
+				const entries = await withOmpExtensionRootScope([explicitRoot], "merge", () =>
+					discoverExtensionPaths([explicitRoot, configuredRoot], tempDir.path()),
+				);
+				expect(entries).toEqual(
+					expect.arrayContaining([
+						{ path: ownHook, scope: "explicit" },
+						{ path: configuredHook, scope: "explicit" },
+						{ path: foreignPath, scope: "user" },
+					]),
+				);
+				const loaded = await loadExtensions(
+					entries.filter(entry => entry.scope === "explicit"),
+					tempDir.path(),
+				);
+				expect(loaded.errors).toEqual([]);
+				expect(loaded.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["own-hook"]);
+			} finally {
+				await injectPluginDirRoots(home, []);
+			}
 		});
 	});
 });
