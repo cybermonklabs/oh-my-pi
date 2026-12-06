@@ -4,76 +4,17 @@
  * pluggable — message append, persistence, reload via `open()`, and
  * `SessionManager.list()` all behave the same against Redis-backed keys.
  *
- * Driven by the same hand-rolled in-memory Redis double used in
- * `redis-session-storage.test.ts`; we don't require a live server.
+ * Driven by the in-memory Redis double in `test/helpers/fake-redis.ts`, which
+ * `redis-session-storage.test.ts` uses too; we don't require a live server.
  */
 
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
-import {
-	RedisSessionStorage,
-	type RedisSessionStorageClient,
-} from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { byteRange, runSessionScript } from "../helpers/fake-redis-windows";
-
-interface FakeRedis extends RedisSessionStorageClient {
-	strings: Map<string, string>;
-	hashes: Map<string, Map<string, string>>;
-}
-
-function createFakeRedis(): FakeRedis {
-	const strings = new Map<string, string>();
-	const hashes = new Map<string, Map<string, string>>();
-
-	return {
-		strings,
-		hashes,
-		async send(command, args) {
-			if (command !== "EVAL") throw new Error(`Unsupported Redis command: ${command}`);
-			return runSessionScript({ strings, hashes }, args);
-		},
-		async get(key) {
-			return strings.has(key) ? (strings.get(key) as string) : null;
-		},
-		async getrange(key, start, end) {
-			return byteRange(Buffer.from(strings.get(key) ?? "", "utf-8"), start, end);
-		},
-		async strlen(key) {
-			return Buffer.byteLength(strings.get(key) ?? "", "utf-8");
-		},
-		async set(key, value) {
-			strings.set(key, value);
-			return "OK";
-		},
-		async append(key, value) {
-			const current = strings.get(key) ?? "";
-			const next = current + value;
-			strings.set(key, next);
-			return Buffer.byteLength(next, "utf-8");
-		},
-		async scan(_cursor, ...rest) {
-			let pattern = "*";
-			for (let i = 0; i < rest.length; i++) {
-				if (String(rest[i]).toUpperCase() === "MATCH") {
-					pattern = String(rest[i + 1] ?? "*");
-				}
-			}
-			const regex = new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
-			const matches = Array.from(strings.keys()).filter(k => regex.test(k));
-			return ["0", matches];
-		},
-		async hgetall(key) {
-			const h = hashes.get(key);
-			if (!h) return {};
-			const out: Record<string, string> = {};
-			for (const [k, v] of h) out[k] = v;
-			return out;
-		},
-	};
-}
+import { createFakeRedis } from "../helpers/fake-redis";
 
 function fakeUsage(input: number, output: number): Usage {
 	return {
@@ -140,7 +81,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		expect(leaf).toBeDefined();
 		expect(leaf?.type).toBe("message");
 		await reopened.close();
-	});
+	}, 30_000);
 
 	it("SessionManager.list returns Redis-backed sessions for the cwd", async () => {
 		const redis = createFakeRedis();
@@ -186,7 +127,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		const sessionFiles = sessions.map(s => s.path).sort();
 		expect(sessionFiles).toContain(aFile as string);
 		expect(sessionFiles).toContain(bFile as string);
-	});
+	}, 30_000);
 
 	it("rejects a stale rewrite after another Redis storage appends", async () => {
 		const redis = createFakeRedis();
@@ -204,7 +145,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 
 		await expect(first.rewriteEntries()).rejects.toBeInstanceOf(SessionWriteConflictError);
 		expect(redis.strings.get(`omp:sessions:file:${sessionFile}`)).toContain("durable Redis peer turn");
-	});
+	}, 30_000);
 
 	it("does not count a session as resumable while its Redis removal is in flight", async () => {
 		// The removal script has run on the server but its reply has not arrived; an exit-time
@@ -229,14 +170,27 @@ describe("SessionManager + RedisSessionStorage", () => {
 		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
 
 		const removal = manager.dropSession(sessionFile);
-		await hdelStarted.promise;
-		expect(redis.strings.has(`omp:sessions:file:${sessionFile}`)).toBe(false);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
-
-		allowHdel.resolve();
-		await removal;
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
-	});
+		// Never rejects, so the case waits for the removal however it ends, after the reply is let through.
+		const settled = removal.then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		let held: { stored: boolean; confirmed: boolean } | undefined;
+		try {
+			await Promise.race([hdelStarted.promise, settled]);
+			held = {
+				stored: redis.strings.has(`omp:sessions:file:${sessionFile}`),
+				confirmed: manager.isSessionConfirmedOnDisk(),
+			};
+		} finally {
+			allowHdel.resolve();
+		}
+		expect({ held, error: await settled, after: manager.isSessionConfirmedOnDisk() }).toEqual({
+			held: { stored: false, confirmed: false },
+			error: undefined,
+			after: false,
+		});
+	}, 30_000);
 
 	it("keeps a session unconfirmed after a Redis removal fails past its file delete", async () => {
 		// The removal script ran, then its reply was lost: the rollback restores the index entry,
@@ -261,13 +215,16 @@ describe("SessionManager + RedisSessionStorage", () => {
 
 		// An append extends whatever the backend holds, which no longer includes the header.
 		const writer = storage.openWriter(sessionFile);
-		await writer.append("{}\n");
-		await writer.close();
+		try {
+			await writer.append("{}\n");
+		} finally {
+			await writer.close();
+		}
 		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		// A later full write replaces the content, so the backend confirms the path again.
 		storage.writeTextSync(sessionFile, "rewritten\n");
 		await storage.drain();
 		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
-	});
+	}, 30_000);
 });

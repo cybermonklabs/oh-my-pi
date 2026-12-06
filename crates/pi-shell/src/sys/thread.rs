@@ -27,7 +27,9 @@ const FAULTS: [libc::c_int; 6] =
 /// [`FAULTS`] blocked there.
 ///
 /// The mask is set in the calling thread around the spawn, which the new
-/// thread inherits, so no signal reaches it before it runs.
+/// thread inherits, so no signal reaches it before it runs. It goes back
+/// through `crate::sys::restore_mask`, which keeps a block of glibc's
+/// signals 32 and 33.
 ///
 /// # Errors
 ///
@@ -53,8 +55,7 @@ where
 			libc::pthread_sigmask(libc::SIG_BLOCK, &raw const blocked, &raw mut old);
 		}
 		let spawned = builder.spawn(f);
-		// SAFETY: restores the mask saved above.
-		unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut()) };
+		crate::sys::restore_mask(&old);
 		spawned
 	}
 	#[cfg(not(unix))]

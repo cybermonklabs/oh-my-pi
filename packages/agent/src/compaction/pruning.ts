@@ -2,7 +2,8 @@
  * Tool output pruning utilities for compaction.
  */
 
-import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
@@ -12,6 +13,7 @@ import {
 	getToolResultMessage,
 	isProtectedToolResult,
 	isSkillReadToolResult,
+	type PrefixToolCallCache,
 	type ProtectedToolMatcher,
 	resolveBoundaryIndex,
 	SentToolCalls,
@@ -20,6 +22,8 @@ import { isAlternateFormReadSelector, splitReadSelector } from "./utils";
 
 /** Bound warm-cache pruning by the provider's prompt-cache lookback window. */
 export interface CacheLookbackConfig {
+	/** Model reading this history. Append-only models never prune tool results. */
+	model?: Model;
 	/**
 	 * Prompt-cache lookback of the model the next request goes to, in block
 	 * positions (catalog `prompt-cache-lookback`; Anthropic: 20). When set,
@@ -63,6 +67,12 @@ export interface PruneConfig extends CacheLookbackConfig {
 	 * whole branch is sent).
 	 */
 	keepBoundaryId?: string;
+	/**
+	 * The session's cache of the tool calls before {@link keepBoundaryId}, kept
+	 * across passes (see {@link PrefixToolCallCache}). Undefined = each pass
+	 * indexes those calls itself on its first miss.
+	 */
+	prefixToolCalls?: PrefixToolCallCache;
 	/**
 	 * Prompt-cache guard. When set, a tool result whose all-message suffix
 	 * (tokens of every message after it) EXCEEDS this is part of the warm,
@@ -181,6 +191,8 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 * Undefined = no compaction (the whole branch is sent).
 	 */
 	keepBoundaryId?: string;
+	/** The session's cache of the tool calls before {@link keepBoundaryId} (same contract as {@link PruneConfig.prefixToolCalls}). */
+	prefixToolCalls?: PrefixToolCallCache;
 	/** Tool-result protection matchers (same contract as {@link PruneConfig.protectedTools}). */
 	protectedTools: ProtectedToolMatcher[];
 }
@@ -418,8 +430,10 @@ export function pruneSupersededToolResults(
 	tokenizer: Tokenizer,
 	config: SupersedePruneConfig,
 ): PruneResult {
+	if (isAppendOnlyModel(config.model)) return NOTHING_PRUNED;
+
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const candidates = config.supersedeKey
 		? collectSupersededResults(
 				entries,
@@ -506,6 +520,8 @@ export function pruneToolOutputs(
 	tokenizer: Tokenizer,
 	config: PruneConfig = DEFAULT_PRUNE_CONFIG,
 ): PruneResult {
+	if (isAppendOnlyModel(config.model)) return NOTHING_PRUNED;
+
 	let accumulatedTokens = 0;
 	let tokensSaved = 0;
 
@@ -513,7 +529,7 @@ export function pruneToolOutputs(
 	// Entries before the compaction boundary are summarized away (never sent)
 	// and are never prune candidates, so no pass below walks them.
 	const boundaryIndex = resolveBoundaryIndex(entries, config.keepBoundaryId);
-	const toolCalls = new SentToolCalls(entries, boundaryIndex);
+	const toolCalls = new SentToolCalls(entries, boundaryIndex, config.prefixToolCalls);
 	const supersededMessages = config.supersedeKey
 		? new Set(
 				collectSupersededResults(

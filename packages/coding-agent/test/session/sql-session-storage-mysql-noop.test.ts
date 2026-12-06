@@ -13,13 +13,15 @@
  * staging path must fit MySQL's `VARCHAR(512)` path columns.
  */
 
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { racingTitleUpdate } from "../helpers/sql-session-storage";
 
 interface FakeRow {
 	byteLen: number;
@@ -34,11 +36,14 @@ function mysqlResult(affectedRows: number, rows: unknown[] = []): SqlSessionStor
 /**
  * In-memory session rows and parts speaking just enough MySQL wire behavior for the test, `path`
  * columns of `VARCHAR(512)` included; `partPaths` lists the path of every part inserted, in order.
+ * `put` sets a session row as another client's committed write does, and `row` reads one.
  */
 function mysqlFake(): {
 	client: SqlSessionStorageClient;
 	stored(path: string): string | undefined;
 	partPaths: string[];
+	put(path: string, row: FakeRow): void;
+	row(path: string): FakeRow | undefined;
 } {
 	const rows = new Map<string, FakeRow>();
 	const parts = new Map<string, Map<number, string>>();
@@ -76,24 +81,33 @@ function mysqlFake(): {
 			if (sql.startsWith("SELECT 1 AS found FROM omp_session_files_parts")) {
 				return mysqlResult(0, orderedParts(values[0] as string).length > 0 ? [{ found: 1 }] : []);
 			}
+			// Whether a session row is at a path: a same-path move's look for its row.
+			if (sql === "SELECT path FROM omp_session_files WHERE path = ?") {
+				const path = values[0] as string;
+				return mysqlResult(0, rows.has(path) ? [{ path }] : []);
+			}
+			// A title update's look for its row, made when MySQL counted no changed row: the values the update sets.
+			if (sql === "SELECT title, title_source, title_updated_at, mtime_ms FROM omp_session_files WHERE path = ?") {
+				const row = rows.get(values[0] as string);
+				if (!row) return mysqlResult(0);
+				const [title, title_source, title_updated_at] = row.title;
+				return mysqlResult(0, [{ title, title_source, title_updated_at, mtime_ms: row.mtimeMs }]);
+			}
+			// The index load: each session's path, time and size.
 			if (sql.startsWith("SELECT path")) {
 				return mysqlResult(
 					0,
-					[...rows].map(([path, row]) => ({
-						path,
-						mtime_ms: row.mtimeMs,
-						byte_len: row.byteLen,
-						title: null,
-						title_source: null,
-						title_updated_at: null,
-					})),
+					[...rows].map(([path, row]) => ({ path, mtime_ms: row.mtimeMs, byte_len: row.byteLen })),
 				);
 			}
+			// A whole read: the session row, with its title columns, then its parts.
 			if (sql.startsWith("SELECT 0 AS kind")) {
 				const path = values[0] as string;
-				if (!rows.has(path)) return mysqlResult(0);
+				const row = rows.get(path);
+				if (!row) return mysqlResult(0);
+				const [title, title_source, title_updated_at] = row.title;
 				return mysqlResult(0, [
-					{ kind: 0, start_offset: 0, content: "" },
+					{ kind: 0, start_offset: 0, content: "", title, title_source, title_updated_at },
 					...orderedParts(path).map(([offset, content]) => ({ kind: 1, start_offset: offset, content })),
 				]);
 			}
@@ -163,6 +177,19 @@ function mysqlFake(): {
 			if (sql.startsWith("DELETE FROM omp_session_files ")) {
 				return mysqlResult(rows.delete(values[0] as string) ? 1 : 0);
 			}
+			// A title update: MySQL counts only a row the update changed, so 0 when no row matches and 0 when the
+			// matched row already holds every value the update sets.
+			if (
+				sql ===
+				"UPDATE omp_session_files SET title = ?, title_source = ?, title_updated_at = ?, mtime_ms = ? WHERE path = ?"
+			) {
+				const [title, source, updatedAt, mtimeMs, path] = values as [unknown, unknown, unknown, number, string];
+				const existing = rows.get(path);
+				if (!existing) return mysqlResult(0);
+				const next: FakeRow = { ...existing, mtimeMs, title: [title, source, updatedAt] };
+				rows.set(path, next);
+				return mysqlResult(JSON.stringify(existing) === JSON.stringify(next) ? 0 : 1);
+			}
 			// The blob and reference tables, which hold nothing here: start-up's privilege probes, which change
 			// no row, a full write's read of the references it replaces, and a delete's look for those it drops.
 			if (
@@ -187,6 +214,10 @@ function mysqlFake(): {
 						.map(([, content]) => content)
 						.join("")
 				: undefined,
+		put: (path, row) => {
+			rows.set(path, row);
+		},
+		row: path => rows.get(path),
 	};
 }
 
@@ -250,6 +281,86 @@ describe("SqlSessionStorage (MySQL no-op replace)", () => {
 		).rejects.toBeInstanceOf(SessionWriteConflictError);
 		expect(stored("/s/gone.jsonl")).toBeUndefined();
 	});
+});
+
+const TITLE: SessionTitleUpdate = { title: "Renamed", source: "user", updatedAt: "2026-01-01T00:00:00.000Z" };
+
+// MySQL counts 0 changed rows both for a title update that matched no row and for one that set what the row
+// already held, so on 0 the store must read the row before it reports the session gone: only a row holding every
+// value the update set counts as stored.
+describe("SqlSessionStorage (MySQL title update)", () => {
+	it("resolves a title update that MySQL counts as 0 changed rows when the row exists", async () => {
+		const { client, stored } = mysqlFake();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+		try {
+			const storage = await SqlSessionStorage.create({ client });
+			const peer = await SqlSessionStorage.create({ client });
+			await storage.writeText("/s/titled.jsonl", BODY);
+			await peer.refresh();
+
+			// A millisecond later each store, having seen only the write, stamps the clock's time, so the peer's
+			// title update leaves the row holding every value this store's then sets.
+			clock.mockReturnValue(1_700_000_000_001);
+			await peer.updateSessionTitle("/s/titled.jsonl", TITLE);
+
+			await expect(storage.updateSessionTitle("/s/titled.jsonl", TITLE)).resolves.toBeUndefined();
+			// Both updates stamped one time: the second changed nothing, which is what MySQL counted as 0.
+			expect(storage.statSync("/s/titled.jsonl").mtimeMs).toBe(peer.statSync("/s/titled.jsonl").mtimeMs);
+			expect(stored("/s/titled.jsonl")).toBe(BODY);
+		} finally {
+			clock.mockRestore();
+		}
+	}, 10_000);
+
+	it("rejects a title update with ENOENT when MySQL counts 0 changed rows and the row is gone", async () => {
+		const { client, stored } = mysqlFake();
+		const storage = await SqlSessionStorage.create({ client });
+		const peer = await SqlSessionStorage.create({ client });
+		await storage.writeText("/s/title-gone.jsonl", BODY);
+		await peer.refresh();
+		await peer.unlink("/s/title-gone.jsonl");
+
+		await expect(storage.updateSessionTitle("/s/title-gone.jsonl", TITLE)).rejects.toMatchObject({
+			code: "ENOENT",
+		});
+		expect(stored("/s/title-gone.jsonl")).toBeUndefined();
+	}, 10_000);
+
+	// If this regresses, a title update on MySQL that matched no row reports the title stored when another client
+	// created the session's row between the update and the store's look for it: the caller's title is never stored,
+	// and every reader shows the other client's.
+	const OTHER_ROWS: ReadonlyArray<{ differs: string; row: (update: FakeRow) => FakeRow }> = [
+		{ differs: "title", row: update => ({ ...update, title: ["Another title", update.title[1], update.title[2]] }) },
+		{ differs: "title source", row: update => ({ ...update, title: [update.title[0], "auto", update.title[2]] }) },
+		{
+			differs: "title time",
+			row: update => ({ ...update, title: [update.title[0], update.title[1], "2026-01-02T00:00:00.000Z"] }),
+		},
+		{ differs: "modification time", row: update => ({ ...update, mtimeMs: update.mtimeMs + 1 }) },
+	];
+	for (const { differs, row } of OTHER_ROWS) {
+		it(`rejects a title update with ENOENT, writing nothing, when MySQL counts 0 changed rows and another client created the row with another ${differs}`, async () => {
+			const { client, put, row: rowAt } = mysqlFake();
+			let created: FakeRow | undefined;
+			const storage = await SqlSessionStorage.create({
+				client: racingTitleUpdate(client, async (update, _query, values) => {
+					const result = await update();
+					const [title, source, updatedAt, mtimeMs, path] = values as [unknown, unknown, unknown, number, string];
+					// Another client creates the session's row after the update matched none, before the store looks.
+					created = row({ byteLen: 0, mtimeMs, title: [title, source, updatedAt] });
+					put(path, created);
+					return result;
+				}),
+			});
+			const peer = await SqlSessionStorage.create({ client });
+			await storage.writeText("/s/taken.jsonl", BODY);
+			await peer.refresh();
+			await peer.unlink("/s/taken.jsonl");
+
+			await expect(storage.updateSessionTitle("/s/taken.jsonl", TITLE)).rejects.toMatchObject({ code: "ENOENT" });
+			expect({ raced: created !== undefined, row: rowAt("/s/taken.jsonl") }).toEqual({ raced: true, row: created });
+		}, 10_000);
+	}
 });
 
 describe("SqlSessionStorage (MySQL streamed rewrites)", () => {

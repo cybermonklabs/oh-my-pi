@@ -194,22 +194,31 @@ function getSingleRoutingOnly(routing: unknown): string | undefined {
 	return typeof upstream === "string" && upstream ? upstream : undefined;
 }
 
-function getSingleUpstreamRoute(model: Model<Api>): string | undefined {
+/** The upstream routing block an aggregator request of `model` carries (OpenRouter's, Vercel AI Gateway's), if any. */
+function getUpstreamRouting(model: Model<Api>): unknown {
 	const compat = model.compat;
 	if (!compat || typeof compat !== "object") return undefined;
 	if (modelMatchesHost(model, "vercelAIGateway") && "vercelGatewayRouting" in compat) {
-		return getSingleRoutingOnly(compat.vercelGatewayRouting);
+		return compat.vercelGatewayRouting;
 	}
 	if (modelMatchesHost(model, "openrouter") && "openRouterRouting" in compat) {
-		return getSingleRoutingOnly(compat.openRouterRouting);
+		return compat.openRouterRouting;
 	}
 	return undefined;
 }
 
 export function formatModelStringWithRouting(model: Model<Api>): string {
 	const selector = formatModelString(model);
-	const upstream = getSingleUpstreamRoute(model);
+	const upstream = getSingleRoutingOnly(getUpstreamRouting(model));
 	return upstream ? `${selector}@${upstream}` : selector;
+}
+
+/**
+ * Whether `a` and `b` carry the same upstream routing. A route ({@link formatModelStringWithRouting}) names only a
+ * single-upstream `only`, so two models of one route may still restrict their requests to different upstreams.
+ */
+export function hasSameUpstreamRouting(a: Model<Api>, b: Model<Api>): boolean {
+	return Bun.deepEquals(getUpstreamRouting(a), getUpstreamRouting(b));
 }
 
 /** Registry surface {@link resolveSpawnModelIdentity} reads: every model, with credentials or without. */
@@ -1364,7 +1373,8 @@ export interface AgentModelPatternResolutionOptions {
 	settingsOverride?: string | string[];
 	agentModel?: string | string[];
 	settings?: Settings;
-	activeModelPattern?: string;
+	/** The parent's model a child inherits when nothing else names one: its requested model, then its candidates. */
+	activeModelPattern?: string | string[];
 	fallbackModelPattern?: string;
 }
 
@@ -1402,8 +1412,11 @@ function resolveEffectiveAgentModelSelection(
 		if (!agentInheritsSessionModel) return { source: agentModel, patterns: configuredAgentPatterns };
 	}
 
+	const inheritedPatterns = normalizeModelPatternList(activeModelPattern);
 	const fallback =
-		activeModelPattern?.trim() || fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
+		inheritedPatterns.length > 0
+			? inheritedPatterns
+			: fallbackModelPattern?.trim() || settings?.getModelRole("default")?.trim() || "";
 	return { patterns: resolveConfiguredModelPatterns(fallback, settings) };
 }
 
@@ -1810,6 +1823,12 @@ function parseSessionModelSelector(modelRegistry: ModelRegistry, selector: strin
 	});
 }
 
+/** A saved session model selector, resolved: the model and the effort its suffix names. */
+export interface RestoredSessionModel {
+	model: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+}
+
 /**
  * Resolve a saved session model selector (`provider/id`, optionally with a
  * thinking suffix) to a registered model whose provider is enabled and has
@@ -1822,11 +1841,26 @@ function parseSessionModelSelector(modelRegistry: ModelRegistry, selector: strin
 export function resolveSessionModelSelector(
 	modelRegistry: ModelRegistry,
 	selector: string,
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
+	options?: {
+		/**
+		 * False for a saved model whose list gave it candidates (`model-candidates`): a requested model without a
+		 * key is still the requested one, and the route hook serves the next candidate.
+		 */
+		requireAuth?: boolean;
+	},
+): RestoredSessionModel | undefined {
 	const parsed = parseSessionModelSelector(modelRegistry, selector);
 	if (!parsed) return undefined;
-	const model = modelRegistry.find(parsed.provider, parsed.id);
-	if (!model || !modelRegistry.hasConfiguredAuth(model)) return undefined;
+	let model = modelRegistry.find(parsed.provider, parsed.id);
+	if (!model) {
+		// A saved aggregator model keeps its `@upstream` route (`openrouter/z-ai/glm-4.7@cerebras`).
+		const routing = splitUpstreamRouting(`${parsed.provider}/${parsed.id}`);
+		const base = routing
+			? modelRegistry.find(parsed.provider, routing.base.slice(parsed.provider.length + 1))
+			: undefined;
+		if (routing && base && supportsUpstreamRouting(base)) model = applyUpstreamRouting(base, routing.upstream);
+	}
+	if (!model || (options?.requireAuth !== false && !modelRegistry.hasConfiguredAuth(model))) return undefined;
 	return { model, thinkingLevel: parsed.thinkingLevel };
 }
 

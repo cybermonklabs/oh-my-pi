@@ -935,6 +935,37 @@ mod tests {
 		probe.join().unwrap();
 	}
 
+	/// The connect deadline is cleared when the handshake returns: a read
+	/// after it stays blocked through a window of three times the deadline
+	/// (300 ms, the window this test's predecessor held), measured from the
+	/// moment the read is seen asleep. A limit that lingers and expires
+	/// inside the window ends the read.
+	#[test]
+	fn connect_deadline_is_gone_once_the_handshake_returned() {
+		let fs = pi_vfs::BlockingFs::native();
+		let args = [OsString::from("mod")];
+		let (mut conn, server) = local_pair(Arc::new(AtomicBool::new(false)));
+		let cfg = DaemonConfig {
+			connect_deadline: Some(Instant::now() + Duration::from_millis(100)),
+			..base_cfg(&args, &fs)
+		};
+		let (logger, ..) = test_logger();
+		let err = daemon_handshake(&mut conn, &cfg, &logger).unwrap_err();
+		assert_eq!(err.code, RERR_CONTIMEOUT);
+		let (tx, rx) = std::sync::mpsc::channel();
+		let probe = std::thread::spawn(move || {
+			tx.send(wait::Sleeper::current()).unwrap();
+			let mut buf = [0u8; 1];
+			let _ = conn.reader.read(&mut buf);
+		});
+		let reader = rx.recv().unwrap();
+		reader.wait_asleep("the read after the handshake to block", Duration::from_millis(300));
+		std::thread::sleep(Duration::from_millis(300));
+		assert!(!probe.is_finished(), "the read after the handshake ended: a limit outlived it");
+		drop(server);
+		probe.join().unwrap();
+	}
+
 	#[test]
 	fn io_timeout_during_handshake() {
 		let fs = pi_vfs::BlockingFs::native();

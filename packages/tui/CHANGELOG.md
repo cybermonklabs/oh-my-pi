@@ -29,6 +29,8 @@
 
 ### Fixed
 
+- Fixed the raw SSE debug capture keeping events it had already dropped in memory ([#20982](https://github.com/can1357/oh-my-pi/pull/20982) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the agent transcript viewer showing the original content of an entry that an `entry_patch` record in a later read window or collab host reply changed (an elide pass's placeholder, a recovered attempt's marker): `AgentTranscriptSource.parseEntries` now also returns the records, and the viewer applies them to the messages it rendered from earlier windows and renders those again
 - Fixed quitting a session with a long un-retired transcript (for example after a fullscreen overlay held the screen) rendering the whole history before exit: `TUI.stop({ maxRows })` writes only the newest whole blocks that fit, or the newest block whole when it alone is taller ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar))
 - Fixed finished messages moving into terminal scrollback immediately, instead of staying live until the screen fills, after returning from a suspend or an external editor ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed opening the external editor or suspending from a fullscreen view, such as `/annotate`, stalling for many seconds on a long session ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
@@ -45,6 +47,7 @@
 - Fixed long Markdown files and skills being slow to appear in read previews: a collapsed preview now renders only the start of the document, so its footer gives the rows it hides as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
 - The composer's own exit (Ctrl+C twice, Ctrl+D on an empty draft, before a host installs its handlers) and the debug socket's `quit` op run postmortem's cleanup before the process exits, still past the extension-load guard; they skipped it, or did not wait for it, before.
 - `computeNonMessageTokens()` and `computeNonMessageBreakdown()` count a tool taken off the roster that the source's agent still declares, so the status line and the compaction figures built on them no longer count too low on a model that keeps its tool declaration
+- Fixed the TUI keeping every finished subagent's yields and task results in memory for the whole session: a finished run's Agent Hub row keeps its progress without them, including the live nested task snapshot that a run stopped inside a nested `task` call keeps when its cleanup ran past the abort grace period, and without the second copy of its assignment that its task already holds
 
 ## [18.18.6] - 2026-11-09
 

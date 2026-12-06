@@ -1573,7 +1573,11 @@ fn start_locale_utility(
 	// SAFETY: both sets are filled in by the calls that take them. A block
 	// that did not happen must not be "restored": `held` would be the empty
 	// set, and putting that on would unblock everything the caller had
-	// blocked and deliver whatever was pending.
+	// blocked and deliver whatever was pending. `SIG_BLOCK`, not
+	// `SIG_SETMASK`: glibc leaves its own signals 32 and 33 out of the set
+	// it puts on, so setting the mask would unblock them where the caller
+	// had blocked them (with the system call); blocking leaves them as they
+	// are, and `held`, the kernel's answer, carries them.
 	let held = unsafe {
 		let mut every = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
 		let mut held = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
@@ -1583,7 +1587,7 @@ fn start_locale_utility(
 		// `pthread_sigmask` *returns* its error number and does not set
 		// `errno`, so reading `errno` here reported whatever the capability
 		// probe had left behind.
-		let blocked = libc::pthread_sigmask(libc::SIG_SETMASK, every.as_ptr(), held.as_mut_ptr());
+		let blocked = libc::pthread_sigmask(libc::SIG_BLOCK, every.as_ptr(), held.as_mut_ptr());
 		if blocked != 0 {
 			return Err(std::io::Error::from_raw_os_error(blocked));
 		}
@@ -1800,6 +1804,22 @@ fn start_locale_utility(
 			{
 				libc::_exit(CHILD_NO_DIRECTORY);
 			}
+			// The utility, a process the shell starts for a command, gets
+			// the OOM adjustment of tool processes, 1000, best effort, as the
+			// shell's spawn child gives its externals: a copy of this
+			// process, not a sharer of its memory, so the write changes the
+			// utility's value alone. After the `/dev/null` open closed its
+			// descriptor, so the open has the room that one had.
+			let score = libc::syscall(
+				libc::SYS_openat,
+				libc::AT_FDCWD,
+				c"/proc/self/oom_score_adj".as_ptr(),
+				libc::O_WRONLY | libc::O_CLOEXEC,
+			);
+			if score >= 0 {
+				libc::syscall(libc::SYS_write, score, b"1000".as_ptr(), 4_usize);
+				libc::syscall(libc::SYS_close, score);
+			}
 			libc::execve(program.as_ptr(), argv.as_ptr().cast(), envp.as_ptr().cast());
 			libc::_exit(CHILD_NO_PROGRAM);
 		}
@@ -1820,8 +1840,7 @@ fn start_locale_utility(
 			libc::pid_t::try_from(child).unwrap_or_default(),
 		)
 	});
-	// Read before the mask call below, which reports through its return
-	// value and leaves `errno` as it finds it.
+	// Read before the mask call below, which sets `errno` where it fails.
 	let spawned = match (child < 0, started.is_some()) {
 		(true, _) => Err(std::io::Error::last_os_error()),
 		// A child with no handle: not something either call with
@@ -1832,8 +1851,22 @@ fn start_locale_utility(
 		(false, false) => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
 		(false, true) => Ok(()),
 	};
-	// SAFETY: putting back the mask this thread had before the clone.
-	let restored = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const held, std::ptr::null_mut()) };
+	// SAFETY: putting back the mask this thread had before the clone,
+	// through the kernel's own call: `pthread_sigmask` would leave glibc's
+	// signals 32 and 33 out of it, and unblock them where the caller had
+	// blocked them.
+	let restored = match unsafe {
+		libc::syscall(
+			libc::SYS_rt_sigprocmask,
+			libc::SIG_SETMASK,
+			&raw const held,
+			std::ptr::null_mut::<libc::sigset_t>(),
+			KERNEL_SIGSET_BYTES,
+		)
+	} {
+		0 => 0,
+		_ => std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL),
+	};
 	// A restoration that failed leaves the caller with nearly every signal
 	// blocked, and that is reported on every way out of here. Returning
 	// the clone's own refusal first lost it: a denied clone and a denied

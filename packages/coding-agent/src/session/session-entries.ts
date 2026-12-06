@@ -40,6 +40,9 @@ export const EPHEMERAL_MODEL_CHANGE_ROLE = "fallback";
 /** A prewalk or plan-yolo handoff: restored on resume, passed over when looking up the assigned role. */
 export const PREWALK_MODEL_CHANGE_ROLE = "prewalk";
 
+/** `custom` type of the entry with the candidates a list gave the session's requested model (`ModelCandidates`). */
+export const MODEL_CANDIDATES_ENTRY_TYPE = "model-candidates";
+
 export interface SessionHeader {
 	type: "session";
 	version?: number; // v1 sessions don't have this
@@ -290,6 +293,17 @@ export interface HeldChangeBase {
 	settings: { id: string; value?: unknown }[];
 }
 
+/**
+ * A session's live build of its base prompt where the base keeps other bytes in place of it, with the digest of that
+ * base: where the live texts of the base's instruction sections are ({@link SessionInitEntry.livePromptBuild}).
+ */
+export interface LivePromptBuild {
+	/** Digest of the base prompt the build stands beside, as a `system-prompt-digest` record gives it. */
+	promptDigest: string;
+	/** The build's blocks. */
+	build: string[];
+}
+
 /** Session init entry - captures initial context for subagent sessions (debugging/replay). */
 export interface SessionInitEntry extends SessionEntryBase {
 	type: "session_init";
@@ -350,6 +364,14 @@ export interface SessionInitEntry extends SessionEntryBase {
 	 * parked), so its prompt lists the tools and agents its settings give. Absent otherwise.
 	 */
 	heldChangeBase?: HeldChangeBase;
+	/**
+	 * Written as the session parks or ends while its base prompt keeps other bytes in place of its live build (a kept
+	 * restored transcript prompt, one a release kept as the base, or a `/tan` clone's copy of its parent's): that build
+	 * and the base's digest. A cold revive gets it beside the prompt it sends, so while its base has that digest the
+	 * instruction-section notices tell the live texts that build gives, not the stored prompt's. Absent otherwise; a
+	 * build that predates the field ignores it.
+	 */
+	livePromptBuild?: LivePromptBuild;
 }
 
 /** Mode change entry - tracks agent mode transitions (e.g. plan mode). */
@@ -383,6 +405,8 @@ export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	attribution?: MessageAttribution;
 	/** Caller correlation id of the input this message came from (an extension's `sendUserInput` `tag`). */
 	tag?: string;
+	/** True when this custom message actually initiated a model turn (distinguishes it from a `triggerTurn: false` note). */
+	startedTurn?: boolean;
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
@@ -505,6 +529,19 @@ export function todoSnapshotPhases(entry: SessionEntry): unknown[] | undefined {
 		return Array.isArray(phases) ? phases : undefined;
 	}
 	return todoResultPhases(entry);
+}
+
+/**
+ * The entries of `branch` after its latest `/clear` boundary ({@link ResetBoundaryEntry}), or `branch`
+ * itself when it has none: the history after `/clear`. The prompt starts here unless a later compaction
+ * kept context from before this boundary. The prune and shake passes handle that case on the whole branch.
+ * A compaction or other entry before it shapes nothing in this tail.
+ */
+export function entriesAfterLatestReset(branch: SessionEntry[]): SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[];
+export function entriesAfterLatestReset(branch: readonly SessionEntry[]): readonly SessionEntry[] {
+	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+	return start === 0 ? branch : branch.slice(start);
 }
 
 /** Raw logical file entry after loaders strip any fixed-width title slot. */

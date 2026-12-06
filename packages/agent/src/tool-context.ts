@@ -13,10 +13,13 @@ export interface ToolExecution {
 	readonly toolCallId: string;
 	/** True once this run returned; work that outlives it belongs to nobody still running. */
 	readonly finished: boolean;
+	/** Input this particular response accepted live, valid only while its run has not aborted. */
+	readonly acceptedSteering?: { messages: readonly AgentMessage[]; signal?: AbortSignal };
 }
 
 interface MutableToolExecution extends ToolExecution {
 	finished: boolean;
+	acceptedSteering?: ToolExecution["acceptedSteering"];
 	/** Whether this run was ever entered: an unstarted one can only be abandoned. */
 	started?: boolean;
 	/** The execution this one runs inside, when a tool invoked another. */
@@ -62,8 +65,19 @@ export async function runInToolCall<T>(
  * ahead of the execution hands this to it, so anything the context keeps is bound to this run and
  * not to whichever run of the same call happens to be executing when it is next used.
  */
-export function createToolExecution(owner: object | undefined, toolCallId: string): ToolExecution {
-	return { owner, toolCallId, finished: false, parent: undefined, onFinish: new Set() } as MutableToolExecution;
+export function createToolExecution(
+	owner: object | undefined,
+	toolCallId: string,
+	acceptedSteering?: ToolExecution["acceptedSteering"],
+): ToolExecution {
+	return {
+		owner,
+		toolCallId,
+		finished: false,
+		parent: undefined,
+		onFinish: new Set(),
+		acceptedSteering,
+	} as MutableToolExecution;
 }
 
 /**
@@ -109,6 +123,16 @@ export function abandonToolExecution(execution: ToolExecution): void {
 }
 
 /**
+ * Retire a run whose executor stopped waiting for it: its deadline passed while its body still
+ * runs. The run is over for every holder now, so work it raised (a dialog) answers for no live
+ * call; the body's own entry stays counted in {@link isExecutingToolCall} until it returns, since
+ * it does run.
+ */
+export function expireToolExecution(execution: ToolExecution): void {
+	retireToolExecution(execution as MutableToolExecution);
+}
+
+/**
  * Mark a run over and tell its holders, whatever they do with the news. The state lands before
  * any listener runs and no listener can stop another — nor can reporting one: a failure while
  * describing an error must not cost the holders behind it, and this never throws at all, because
@@ -117,6 +141,7 @@ export function abandonToolExecution(execution: ToolExecution): void {
 function retireToolExecution(scope: MutableToolExecution): void {
 	if (scope.finished) return;
 	scope.finished = true;
+	scope.acceptedSteering = undefined;
 	const listeners = [...scope.onFinish];
 	scope.onFinish.clear();
 	for (const listener of listeners) {

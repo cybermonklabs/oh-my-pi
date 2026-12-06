@@ -315,3 +315,68 @@ fn exit_with_a_stopped_job_warns_once() -> io::Result<()> {
 	}
 	Ok(())
 }
+
+/// Keys typed while the terminal changes hands are read once the shell has
+/// it back, not discarded: right after `^Z` (before the job's notice), right
+/// after `bg`'s line, and right after the `^C` that ends the job `fg`
+/// resumed. The other cases type each command once the line editor waits
+/// ([`line`]), so they cannot tell. Only that each typed line ran is
+/// checked: where the terminal echoes the keys is the terminal's business.
+#[test]
+fn keys_typed_while_the_terminal_changes_hands_are_read() -> io::Result<()> {
+	for real in [false, true] {
+		if real && !have_real_zsh() {
+			continue;
+		}
+		let who = if real { "zsh" } else { "obash" };
+		let named = |e: io::Error| io::Error::new(e.kind(), format!("{who}: {e}"));
+		let mut pty = shell(real)?;
+		line(&mut pty, "sleep 100")?;
+		pty.wait_job_running(&["sleep"], TIMEOUT)?;
+		pty.write("\x1a")?;
+		pty.write("echo AFTER''STOP\r")?;
+		pty.read_until("AFTERSTOP", TIMEOUT).map_err(named)?;
+		line(&mut pty, "bg")?;
+		pty.read_until("continued  sleep 100", TIMEOUT)
+			.map_err(named)?;
+		pty.write("echo AFTER''BG\r")?;
+		pty.read_until("AFTERBG", TIMEOUT).map_err(named)?;
+		line(&mut pty, "fg")?;
+		pty.read_until("running    sleep 100", TIMEOUT)
+			.map_err(named)?;
+		if pty.wait_job_running(&["sleep"], TIMEOUT)? {
+			pty.write("\x03echo st=$?\r")?;
+			pty.read_until("st=130", TIMEOUT).map_err(named)?;
+		}
+		end(&mut pty).map_err(named)?;
+	}
+	Ok(())
+}
+
+/// `fg` hands the terminal to the job as it resumes it (zsh `bin_fg`:
+/// `attachtty` right after the `running` line), so a `^C` typed within
+/// 600 ms of that line reaches the job. [`bg_then_fg_then_ctrl_c`] waits up
+/// to [`TIMEOUT`] for the handover, so a late one passes there. Where the
+/// terminal's foreground group cannot be read (gVisor) nothing is compared.
+#[test]
+fn fg_hands_the_terminal_to_the_job_at_once() -> io::Result<()> {
+	for real in [false, true] {
+		if real && !have_real_zsh() {
+			continue;
+		}
+		let who = if real { "zsh" } else { "obash" };
+		let mut pty = shell(real)?;
+		line(&mut pty, "sleep 100 &")?;
+		pty.read_until("[1] ", TIMEOUT)?;
+		line(&mut pty, "fg")?;
+		pty.read_until("running    sleep 100", TIMEOUT)?;
+		match pty.wait_job_running(&["sleep"], std::time::Duration::from_millis(600)) {
+			Ok(true) => {},
+			Ok(false) => zsh_oracle::uncompared("the terminal's foreground group cannot be read here"),
+			Err(e) => return Err(io::Error::new(e.kind(), format!("{who}: {e}"))),
+		}
+		pty.write("\x03")?;
+		end(&mut pty)?;
+	}
+	Ok(())
+}

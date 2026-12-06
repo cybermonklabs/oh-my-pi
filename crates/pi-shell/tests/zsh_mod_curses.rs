@@ -37,6 +37,27 @@ const DRAWN: &str = "\x1b]9999;drawn\x07";
 /// The script line that prints [`DRAWN`].
 const PRINT_DRAWN: &str = "print -rn -- $'\\e]9999;drawn\\a'";
 
+/// What a script prints once `zcurses input` has taken its key: the screen
+/// then has everything `input` drew before it read the key, which [`DRAWN`]
+/// comes too early to show.
+const DONE: &str = "\x1b]9999;done\x07";
+
+/// The script line that prints [`DONE`].
+const PRINT_DONE: &str = "print -rn -- $'\\e]9999;done\\a'";
+
+/// The base's quiet window: wait until the terminal has been quiet for
+/// `quiet`, within [`TIMEOUT`]. A draw `zcurses input` makes later in its
+/// wait is then on the screen before the key is typed.
+fn settle(pty: &mut Pty, quiet: std::time::Duration) -> io::Result<()> {
+	let deadline = std::time::Instant::now() + TIMEOUT;
+	while pty.read_some(quiet).is_ok() {
+		if std::time::Instant::now() >= deadline {
+			return Err(io::Error::new(io::ErrorKind::TimedOut, "the screen never went quiet"));
+		}
+	}
+	Ok(())
+}
+
 /// Windows, a border, attributes, colors and wide characters, shown while
 /// `zcurses input` waits.
 #[test]
@@ -56,9 +77,16 @@ zcurses addwin s 2 10 5 6 w
 zcurses string s sub
 zcurses refresh w s
 {PRINT_DRAWN}
-zcurses input w key"
+zcurses input w key
+{PRINT_DONE}"
 	);
-	let Some((obash, zsh)) = both(&script, |pty| pty.read_until(DRAWN, TIMEOUT).map(drop))? else {
+	let Some((obash, zsh)) = both(&script, |pty| {
+		pty.read_until(DRAWN, TIMEOUT)?;
+		settle(pty, std::time::Duration::from_millis(300))?;
+		pty.write("q")?;
+		pty.read_until(DONE, TIMEOUT).map(drop)
+	})?
+	else {
 		return Ok(());
 	};
 	assert_eq!(obash, zsh);
@@ -87,12 +115,16 @@ zcurses refresh
 zcurses touch w
 zcurses refresh w
 {PRINT_DRAWN}
-zcurses input w"
+zcurses input w
+{PRINT_DONE}"
 	);
 	let Some((obash, zsh)) = both(&script, |pty| {
 		pty.wait_screen_contains("colors=", TIMEOUT)?;
 		pty.write("\r")?;
-		pty.read_until(DRAWN, TIMEOUT).map(drop)
+		pty.read_until(DRAWN, TIMEOUT)?;
+		settle(pty, std::time::Duration::from_millis(300))?;
+		pty.write("q")?;
+		pty.read_until(DONE, TIMEOUT).map(drop)
 	})?
 	else {
 		return Ok(());
@@ -180,10 +212,20 @@ zcurses string v dots
 zcurses move v 0 2
 zcurses clear v eol
 zcurses refresh w v
+zcurses timeout w 0
+zcurses input w
+zcurses timeout w -1
 {PRINT_DRAWN}
-zcurses input w"
+zcurses input w
+{PRINT_DONE}"
 	);
-	let Some((obash, zsh)) = both(&script, |pty| pty.read_until(DRAWN, TIMEOUT).map(drop))? else {
+	let Some((obash, zsh)) = both(&script, |pty| {
+		pty.read_until(DRAWN, TIMEOUT)?;
+		settle(pty, std::time::Duration::from_millis(300))?;
+		pty.write("q")?;
+		pty.read_until(DONE, TIMEOUT).map(drop)
+	})?
+	else {
 		return Ok(());
 	};
 	assert_eq!(obash, zsh);
@@ -222,5 +264,60 @@ zcurses addwin stdscr 1 1 0 0; print not reached";
 	};
 	assert_eq!(obash, zsh);
 	assert!(zsh.contains("window already defined: stdscr"), "{zsh}");
+	Ok(())
+}
+
+/// `input` takes each key that reaches it while it waits in its read: the
+/// keys of the two tests above, each typed once the shell has read the one
+/// before and blocks again. The two tests above type their keys as soon as
+/// the terminal is raw, so `input` may find them already buffered.
+#[test]
+fn zsh_mod_curses_reads_keys_that_come_while_it_waits() -> io::Result<()> {
+	let cases: [(&str, &[&[u8]], &str); 2] = [
+		(
+			"zmodload zsh/curses
+zcurses init
+zcurses input stdscr c
+zcurses input stdscr c2 k2
+zcurses input stdscr c3 k3
+zcurses end
+print -r -- \"[$c][$c2|$k2][$c3|$k3]\"",
+			&[&b"x"[..], &b"\x1bOA"[..], "é".as_bytes()],
+			"[x][|UP][é|]",
+		),
+		(
+			"zmodload zsh/curses
+zcurses init
+for i in 1 2 3 4 5 6 7 8; do zcurses input stdscr c k; r+=(\"$?|${(q)c}|$k\"); done
+zcurses end
+print -rl -- $r",
+			&[
+				&b"\x1b[1;5A"[..],
+				&b"\x1b[1;2B"[..],
+				&b"\x1b[3;5~"[..],
+				&b"\x1b[1;7H"[..],
+				&b"\x1b[1;5C"[..],
+				&b"\x1b[1;3P"[..],
+				&b"\x1b[15;2~"[..],
+				&b"\x1b[Z"[..],
+			],
+			"BTAB",
+		),
+	];
+	for (script, keys, sees) in cases {
+		let Some((obash, zsh)) = both(script, |pty| {
+			pty.wait_raw(TIMEOUT)?;
+			for key in keys {
+				pty.wait_keys_taken(TIMEOUT)?;
+				pty.write(key)?;
+			}
+			pty.wait(TIMEOUT).map(drop)
+		})?
+		else {
+			return Ok(());
+		};
+		assert_eq!(obash, zsh);
+		assert!(zsh.contains(sees), "{zsh}");
+	}
 	Ok(())
 }

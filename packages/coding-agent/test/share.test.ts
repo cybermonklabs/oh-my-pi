@@ -168,6 +168,37 @@ describe("sealToFit", () => {
 		]);
 		expect(nestingOf(source.details)).toEqual({ levels: DEEP_LEVELS, bottom: { leaf: "bottom" } });
 	}, 20_000);
+
+	// A tool result's `details` can be an object that writes itself through `toJSON` (a class instance a tool
+	// returned); the depth check reads no `toJSON`, so the seal must still write what one returns past
+	// `JSON.stringify`'s 40,000 levels.
+	test("seals a tool result whose details write a value nested 50,000 levels through toJSON", async () => {
+		const key = await makeKey();
+		const entry = {
+			type: "message",
+			id: "r1",
+			parentId: null,
+			timestamp: "2026-06-12T00:00:00.000Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "inspect",
+				content: [{ type: "text", text: "ok" }],
+				details: { toJSON: () => nestedChain({ leaf: "bottom" }) },
+				isError: false,
+				timestamp: 1,
+			},
+		} as unknown as SessionEntry;
+
+		const { sealed, truncated } = await sealToFit(key, sessionData([entry], "r1"), SERVER_MAX_SEALED_BYTES);
+
+		expect(truncated).toBe(false);
+		const opened = (await open(key, sealed)).entries[0] as Extract<SessionEntry, { type: "message" }>;
+		expect(nestingOf((opened.message as ToolResultMessage).details)).toEqual({
+			levels: DEEP_LEVELS,
+			bottom: { leaf: "bottom" },
+		});
+	}, 30_000);
 });
 
 describe("buildShareSnapshot", () => {
@@ -271,6 +302,36 @@ describe("buildShareSnapshot", () => {
 		expect(flat).not.toContain(planMarker);
 		expect(snapshot.entries[0]).not.toHaveProperty("spawnSpec");
 		expect(snapshot).toEqual(shared(init));
+	});
+
+	test("redacts the live build a subagent parked with as it redacts its system prompt", () => {
+		const secret = "livebuildleak-QWERTY";
+		const init: SessionInitEntry = {
+			type: "session_init",
+			id: "si",
+			parentId: null,
+			timestamp: "2026-12-01T00:00:00.000Z",
+			systemPrompt: [`stored prompt ${secret}`],
+			task: "work",
+			tools: ["read"],
+			livePromptBuild: { promptDigest: "5d2a9c0e41b7f3a8", build: [`live build ${secret}`] },
+		};
+		const sm = {
+			getHeader: () => sessionData([], "x").header,
+			getEntries: () => [init],
+			getLeafId: () => "si",
+		} as unknown as SessionManager;
+		const obfuscator = new SecretObfuscator([{ type: "plain", content: secret }]);
+
+		const snapshot = JSON.parse(JSON.stringify(buildShareSnapshot(sm, { obfuscator }))) as SessionData;
+		const shared = snapshot.entries[0] as SessionInitEntry;
+
+		expect(JSON.stringify(snapshot)).not.toContain(secret);
+		// Each block keeps what the system prompt's keeps, and the digest is no prompt text.
+		expect(shared.livePromptBuild?.build[0]?.startsWith("live build ")).toBe(true);
+		expect(shared.systemPrompt[0]?.startsWith("stored prompt ")).toBe(true);
+		expect(shared.livePromptBuild?.promptDigest).toBe("5d2a9c0e41b7f3a8");
+		expect(JSON.stringify(init)).toContain(secret);
 	});
 
 	test("redacts header cwd, bookmark labels, and file-mention paths", () => {

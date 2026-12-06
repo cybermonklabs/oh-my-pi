@@ -194,7 +194,11 @@ describe("a cold revive after a held change is set back", () => {
 
 		setClock(7 * MINUTE_MS);
 		const owner = {
-			sessionManager: { getCwd: () => cwd, getArtifactManager: () => undefined },
+			sessionManager: {
+				getCwd: () => cwd,
+				getArtifactManager: () => undefined,
+				getSessionId: () => "root-session",
+			},
 			effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		} as unknown as AgentSession;
 		const ref = AgentRegistry.global().get(AGENT_ID);

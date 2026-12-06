@@ -2,7 +2,6 @@
 
 use std::{
 	collections::{HashMap, HashSet},
-	io,
 	time::Duration,
 };
 
@@ -27,7 +26,7 @@ mod platform {
 
 	use pi_builtins::proc_sys as sys;
 
-	use super::{ProcessStatus, Walk, unread};
+	use super::ProcessStatus;
 
 	/// Stable Linux process reference: a pidfd, or where the system provides
 	/// none, the process's start time, rechecked before each use.
@@ -48,8 +47,8 @@ mod platform {
 
 		/// Listing the threads of the paired pid on this thread fails with
 		/// the paired `errno` while the process is still there: gVisor's
-		/// `ENOENT` once the process's leader thread has exited, or a list
-		/// the system refuses (`EACCES`), which Linux gives neither of.
+		/// `ENOENT` once the process's leader thread has exited, which Linux
+		/// does not give.
 		pub(crate) static FAIL_THREAD_LISTS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
 
@@ -58,21 +57,6 @@ mod platform {
 		/// thread list and the read.
 		pub(crate) static FAIL_CHILDREN_READS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
-
-		/// Each `children` file read on this thread lists every thread of
-		/// each child too, all by id, as gVisor's does on any kernel.
-		pub(crate) static LIST_CHILD_THREADS: std::cell::Cell<bool> =
-			const { std::cell::Cell::new(false) };
-
-		/// Reading the status of the paired task id on this thread fails
-		/// with the paired `errno`, which then takes the path a real
-		/// failed read takes.
-		pub(crate) static FAIL_STATUS_READS: std::cell::RefCell<Vec<(i32, i32)>> =
-			const { std::cell::RefCell::new(Vec::new()) };
-
-		/// A nonzero id each `children` file read on this thread lists
-		/// too, as a task that ended since the kernel wrote the list.
-		pub(crate) static LIST_ALSO: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
 	}
 
 	/// `Err` with the `errno` a test hook pairs with `id` in `fails`.
@@ -98,91 +82,7 @@ mod platform {
 	fn read_children(pid: i32, tid: &str) -> io::Result<String> {
 		#[cfg(test)]
 		failed(&FAIL_CHILDREN_READS, tid.parse().unwrap_or(0))?;
-		let children = fs::read_to_string(format!("/proc/{pid}/task/{tid}/children"))?;
-		#[cfg(test)]
-		let children = if LIST_CHILD_THREADS.get() {
-			with_their_threads(&children)
-		} else {
-			children
-		};
-		#[cfg(test)]
-		let children = match LIST_ALSO.get() {
-			0 => children,
-			also => format!("{children} {also}"),
-		};
-		Ok(children)
-	}
-
-	/// `children`, a `children` file's list, with every other thread of each
-	/// child added and the whole list sorted by id ([`LIST_CHILD_THREADS`]).
-	#[cfg(test)]
-	fn with_their_threads(children: &str) -> String {
-		let mut listed: Vec<i32> = Vec::new();
-		for child in children.split_whitespace() {
-			listed.push(child.parse().expect("a children file lists ids"));
-			let tasks = fs::read_dir(format!("/proc/{child}/task"));
-			for task in tasks.into_iter().flatten().flatten() {
-				let tid = task.file_name().to_string_lossy().into_owned();
-				if tid != child {
-					listed.push(tid.parse().expect("a task directory is named by its id"));
-				}
-			}
-		}
-		listed.sort_unstable();
-		listed
-			.iter()
-			.map(i32::to_string)
-			.collect::<Vec<_>>()
-			.join(" ")
-	}
-
-	/// The process the task `id` is a thread of (`Tgid` in
-	/// `/proc/<id>/status`): `id` itself for a process (its leading thread),
-	/// another id for any other of its threads; `Ok(None)` when no signal
-	/// of ours reaches `id` any more ([`crate::sys::proc::read`]'s rule).
-	///
-	/// Linux and gVisor both make a thread a child process starts a child
-	/// task of the child's parent (`CLONE_THREAD` takes the creator's
-	/// parent), but Linux links only a thread group's leader into its
-	/// parent's children, while gVisor links every task
-	/// (`kernel/task_start.go`). So gVisor's
-	/// `/proc/<pid>/task/<tid>/children` lists every thread of a child
-	/// process, sorted by id among the other children
-	/// (`fsimpl/proc/task_files.go`), where Linux lists the child alone.
-	///
-	/// The status is read as bytes: its first line is the task's name,
-	/// which can hold any bytes (`prctl(PR_SET_NAME)`, or a name cut at 15
-	/// bytes inside a character). gVisor writes that name as it is, a
-	/// newline included, where Linux escapes it (`fsimpl/proc/task_files.go`,
-	/// `fs/proc/array.c`), so a name can add a `Tgid:` line of its own before
-	/// the real one; the last `Tgid:` line is the kernel's.
-	///
-	/// Where `pidfd_open` is unavailable (`ENOSYS`, `EPERM`) a listed thread
-	/// pins by its start time and never reaches this: it is taken for a
-	/// child, and a kill of the tree signals its process once for each such
-	/// thread.
-	fn thread_group(id: i32) -> io::Result<Option<i32>> {
-		#[cfg(test)]
-		let hooked = failed(&FAIL_STATUS_READS, id);
-		#[cfg(not(test))]
-		let hooked: io::Result<()> = Ok(());
-		match hooked.and_then(|()| fs::read(format!("/proc/{id}/status"))) {
-			Ok(status) => status
-				.split(|&byte| byte == b'\n')
-				// From the end: the first `Tgid:` line found is the kernel's.
-				.rev()
-				.find_map(|line| {
-					std::str::from_utf8(line.strip_prefix(b"Tgid:")?)
-						.ok()?
-						.trim()
-						.parse()
-						.ok()
-				})
-				.map(Some)
-				.ok_or_else(|| io::ErrorKind::InvalidData.into()),
-			Err(error) if crate::sys::proc::out_of_reach(id, &error) => Ok(None),
-			Err(error) => Err(error),
-		}
+		fs::read_to_string(format!("/proc/{pid}/task/{tid}/children"))
 	}
 
 	/// `pidfd_open(pid)`, sorted ([`crate::sys::proc::pidfd_open`]).
@@ -191,7 +91,7 @@ mod platform {
 		if NO_PIDFD.get() {
 			return Ok(sys::Pidfd::Unavailable);
 		}
-		crate::sys::proc::pidfd_open(pid, None)
+		crate::sys::proc::pidfd_open(pid)
 	}
 
 	/// How a process stands toward a stop sent to it
@@ -213,33 +113,18 @@ mod platform {
 
 	impl Process {
 		pub fn from_pid(pid: i32) -> Option<Self> {
-			Self::open(pid).ok().flatten()
-		}
-
-		/// The process `pid`, pinned: `Ok(None)` when it is gone, or no
-		/// signal of ours reaches it; `Err` when it could not be read for a
-		/// reason that proves nothing (no descriptor left). Where the system
-		/// provides no pidfd it is pinned by its start time instead.
-		pub fn open(pid: i32) -> io::Result<Option<Self>> {
-			Ok(Self::pin(pid)?.map(|(process, _)| process))
-		}
-
-		/// [`Process::open`], with the parent the kernel records for it.
-		fn pin(pid: i32) -> io::Result<Option<(Self, i32)>> {
 			if pid <= 0 {
-				return Ok(None);
+				return None;
 			}
-			let pidfd = match pidfd_open(pid)? {
+			let pidfd = match pidfd_open(pid).ok()? {
 				sys::Pidfd::Open(fd) => Some(Arc::new(fd)),
-				sys::Pidfd::Gone => return Ok(None),
+				sys::Pidfd::Gone => return None,
 				sys::Pidfd::Unavailable => None,
 			};
-			let Some(info) = crate::sys::proc::read(pid)? else {
-				return Ok(None);
-			};
+			let start_time = sys::start_time(pid)?;
 			// A zombie is pinned, as `pidfd_open` pins one: it reads as exited
 			// ([`Process::status`]) and takes no signal.
-			Ok(Some((Self { pid, pidfd, start_time: info.start }, info.ppid)))
+			Some(Self { pid, pidfd, start_time })
 		}
 
 		/// Whether the process `pid` names is still this one, by its start
@@ -268,15 +153,9 @@ mod platform {
 			self.start_time
 		}
 
-		/// The live children, and whether every candidate was read: `Err`
-		/// names what could not be, while this process still runs (a child it
-		/// had is now another's).
-		pub fn children(&self) -> Walk<Self> {
-			let mut walk = Walk::default();
-			// The pidfd pins the process: while it runs, its pid is its own,
-			// and no read is needed to know it.
-			if self.status() != ProcessStatus::Running {
-				return walk;
+		pub fn children(&self) -> Vec<Self> {
+			if !self.live_identity() {
+				return Vec::new();
 			}
 
 			// `/proc/{pid}/task/{tid}/children` is per-task: a child fork()ed from
@@ -284,9 +163,10 @@ mod platform {
 			// Walk every task subdir and union the lists, then re-validate
 			// parentage.
 			let mut seen: HashSet<i32> = HashSet::new();
+			let mut out = Vec::new();
 			let mut children_file_available = false;
 			// The thread list was gone while `/proc` still showed this process
-			// ([`Self::thread_list_gone`]), or a thread left between the list
+			// ([`Self::gone_while_running`]), or a thread left between the list
 			// and the read of its children, which the kernel then gave to
 			// another thread, maybe one already read: the children are found
 			// by their parent instead.
@@ -296,14 +176,11 @@ mod platform {
 					for entry in entries {
 						let entry = match entry {
 							Ok(entry) => entry,
-							Err(error) if self.thread_list_gone(&error) => {
+							Err(error) if self.gone_while_running(&error) => {
 								by_parent = true;
 								break;
 							},
-							Err(error) => {
-								self.note(&mut walk, &error, "list the threads of");
-								continue;
-							},
+							Err(_) => continue,
 						};
 						let name = entry.file_name();
 						let Some(tid) = name.to_str().filter(|tid| tid.parse::<i32>().is_ok()) else {
@@ -316,22 +193,20 @@ mod platform {
 								children_file_available = true;
 								for part in content.split_whitespace() {
 									if let Ok(child_pid) = part.parse::<i32>() {
-										self.push_validated_child(child_pid, &mut seen, &mut walk);
+										self.push_validated_child(child_pid, &mut seen, &mut out);
 									}
 								}
 							},
 							// The thread exited since the listing.
-							Err(error)
-								if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) =>
-							{
+							Err(error) if !by_parent && self.gone_while_running(&error) => {
 								by_parent = true;
 							},
-							Err(error) => self.note(&mut walk, &error, "read the children of"),
+							Err(_) => {},
 						}
 					}
 				},
-				Err(error) if self.thread_list_gone(&error) => by_parent = true,
-				Err(error) => self.note(&mut walk, &error, "list the threads of"),
+				Err(error) if self.gone_while_running(&error) => by_parent = true,
+				Err(_) => return out,
 			}
 
 			// Some Kata / microVM guest kernels are built without
@@ -343,116 +218,41 @@ mod platform {
 			// when no `children` file was readable, or a thread list or file
 			// was gone, so kernels that support it keep the cheap per-task
 			// fast path.
-			if (!children_file_available || by_parent)
-				&& walk.complete.is_ok()
-				&& self.status() == ProcessStatus::Running
-			{
-				match fs::read_dir("/proc") {
-					Ok(entries) => {
-						for entry in entries {
-							let entry = match entry {
-								Ok(entry) => entry,
-								Err(error) => {
-									self.note(
-										&mut walk,
-										&error,
-										"scan the process table for the children of",
-									);
-									continue;
-								},
-							};
-							if let Some(child_pid) =
-								entry.file_name().to_str().and_then(|n| n.parse().ok())
-							{
-								self.push_validated_child(child_pid, &mut seen, &mut walk);
-							}
-						}
-					},
-					Err(error) => {
-						self.note(&mut walk, &error, "scan the process table for the children of");
-					},
+			if !children_file_available || by_parent {
+				for child_pid in sys::pids() {
+					self.push_validated_child(child_pid, &mut seen, &mut out);
 				}
 			}
-			walk
+			out
 		}
 
-		/// Whether `error`, a failure to list this process's threads, says
-		/// only that the list is gone while `/proc` still shows this process,
-		/// read by its start time. gVisor answers `ENOENT` from the moment the
-		/// leader thread (the one whose id is the pid) exits, while the
-		/// process runs on until its last thread exits, and its pidfd reads
-		/// as running until then (`fsimpl/proc/subtasks.go`,
-		/// `kernel/pidfd.go`); Linux, only once the process is reaped, when
-		/// the pidfd reads as exited. A process `/proc` does not show (no
-		/// `/proc`, another pid namespace's, one `hidepid` hides) was not
-		/// read, which proves nothing.
-		fn thread_list_gone(&self, error: &io::Error) -> bool {
-			matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
-				&& matches!(
-					crate::sys::proc::read(self.pid),
-					Ok(Some(info)) if info.start == self.start_time
-				)
-		}
-
-		/// Records `error`, a failure to read what this process's children
-		/// are, unless this process has exited meanwhile.
-		fn note(&self, walk: &mut Walk<Self>, error: &io::Error, what: &str) {
-			if self.status() == ProcessStatus::Running {
-				walk.fail(unread(error, format_args!("cannot {what} process {}", self.pid)));
-			}
+		/// Whether `error`, a failure to list this process's threads or read a
+		/// thread's `children` file, says only that the file or list is gone
+		/// while this process still runs with its pinned start time. gVisor
+		/// answers `ENOENT` for `/proc/<pid>/task` from the moment the leader
+		/// thread exits while the process runs on (`fsimpl/proc/subtasks.go`,
+		/// `kernel/pidfd.go`); Linux answers `ENOENT` only once the process is
+		/// reaped (when `live_identity` is false), or when a thread exits
+		/// between the listing and its `children` read.
+		fn gone_while_running(&self, error: &io::Error) -> bool {
+			matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) && self.live_identity()
 		}
 
 		/// Validate a candidate child pid — dedup, still running, and currently
-		/// parented to `self` — then push it onto `walk`. Shared by the
+		/// parented to `self` — then push it onto `out`. Shared by the
 		/// `/proc/<pid>/task/<tid>/children` fast path and the `/proc`-scan
 		/// fallback (kernels without `CONFIG_PROC_CHILDREN`, or a thread list
-		/// gone from `/proc`). A candidate that cannot be pinned or read makes
-		/// the walk incomplete, unless it is a thread of another process:
-		/// gVisor's `children` file lists every thread of a child process
-		/// ([`thread_group`]), and `pidfd_open` refuses a thread that leads
-		/// no thread group. Such a thread stands for its process, which is
-		/// validated instead. Where `pidfd_open` is unavailable (`ENOSYS`,
-		/// `EPERM`) the thread pins by its start time instead, its parent is
-		/// `self`, and it is taken for a child: a kill of the tree then
-		/// signals its process once for each such thread.
-		fn push_validated_child(
-			&self,
-			child_pid: i32,
-			seen: &mut HashSet<i32>,
-			walk: &mut Walk<Self>,
-		) {
+		/// gone from `/proc`).
+		fn push_validated_child(&self, child_pid: i32, seen: &mut HashSet<i32>, out: &mut Vec<Self>) {
 			if child_pid == self.pid || !seen.insert(child_pid) {
 				return;
 			}
-			match Self::pin(child_pid) {
-				Ok(Some((child, parent))) => {
-					if parent == self.pid && child.status() == ProcessStatus::Running {
-						walk.processes.push(child);
-					}
-				},
-				Ok(None) => {},
-				Err(error) => match thread_group(child_pid) {
-					Ok(Some(process)) if process != child_pid => {
-						self.push_validated_child(process, seen, walk);
-					},
-					// Gone since it was listed.
-					Ok(None) => {},
-					Ok(Some(_)) => walk.fail(unread(
-						&error,
-						format_args!(
-							"cannot read process {child_pid}, a possible child of process {}",
-							self.pid
-						),
-					)),
-					Err(status) => walk.fail(unread(
-						&status,
-						format_args!(
-							"cannot read the status of process {child_pid}, a possible child of process \
-							 {}",
-							self.pid
-						),
-					)),
-				},
+			let Some(child) = Self::from_pid(child_pid) else {
+				return;
+			};
+			if child.status() == ProcessStatus::Running && sys::parent_pid(child.pid) == Some(self.pid)
+			{
+				out.push(child);
 			}
 		}
 
@@ -714,25 +514,20 @@ mod platform {
 		}
 
 		/// Walk the descendant tree in post-order (leaves first), de-duplicating
-		/// by PID so concurrent reparenting cannot trap us in a cycle. The walk
-		/// goes on past a process it cannot read, and reports the first.
-		pub fn descendants(&self) -> Walk<Self> {
-			let mut walk = Walk::default();
+		/// by PID so concurrent reparenting cannot trap us in a cycle.
+		pub fn descendants(&self) -> Vec<Self> {
+			let mut out = Vec::new();
 			let mut visited = HashSet::new();
 			visited.insert(self.pid);
-			self.descendants_into(&mut walk, &mut visited);
-			walk
+			self.descendants_into(&mut out, &mut visited);
+			out
 		}
 
-		fn descendants_into(&self, walk: &mut Walk<Self>, visited: &mut HashSet<i32>) {
-			let children = self.children();
-			if let Err(error) = children.complete {
-				walk.fail(error);
-			}
-			for child in children.processes {
+		fn descendants_into(&self, out: &mut Vec<Self>, visited: &mut HashSet<i32>) {
+			for child in self.children() {
 				if visited.insert(child.pid) {
-					child.descendants_into(walk, visited);
-					walk.processes.push(child);
+					child.descendants_into(out, visited);
+					out.push(child);
 				}
 			}
 		}
@@ -839,12 +634,12 @@ mod platform {
 mod platform {
 	use std::{
 		collections::{HashMap, HashSet},
-		io, ptr,
+		ptr,
 	};
 
 	use pi_builtins::proc_sys as sys;
 
-	use super::{ProcessStatus, Walk, unread};
+	use super::ProcessStatus;
 
 	/// macOS does not expose pidfds; identity is pinned via the kernel-reported
 	/// process start time so a recycled PID does not silently impersonate the
@@ -858,25 +653,14 @@ mod platform {
 
 	impl Process {
 		pub fn from_pid(pid: i32) -> Option<Self> {
-			Self::open(pid).ok().flatten()
-		}
-
-		/// The process `pid`, pinned by its start time: `Ok(None)` when it is
-		/// gone, or no signal of ours reaches it; `Err` when it could not be
-		/// read for a reason that proves nothing.
-		pub fn open(pid: i32) -> io::Result<Option<Self>> {
 			if pid <= 0 {
-				return Ok(None);
+				return None;
 			}
-			let Some(info) = crate::sys::proc::read(pid)? else {
-				return Ok(None);
-			};
-			// `ProcInfo::start` is µs since the epoch, `tvsec * 1e6 + tvusec`.
-			Ok(Some(Self {
-				pid,
-				start_tvsec: info.start / 1_000_000,
-				start_tvusec: info.start % 1_000_000,
-			}))
+			let info = sys::bsdinfo(pid)?;
+			if i32::try_from(info.pbi_pid).ok()? != pid {
+				return None;
+			}
+			Some(Self { pid, start_tvsec: info.pbi_start_tvsec, start_tvusec: info.pbi_start_tvusec })
 		}
 
 		pub const fn pid(&self) -> i32 {
@@ -893,10 +677,9 @@ mod platform {
 				.saturating_add(self.start_tvusec)
 		}
 
-		/// The live children, and whether every candidate was read.
-		pub fn children(&self) -> Walk<Self> {
+		pub fn children(&self) -> Vec<Self> {
 			if self.live_bsdinfo().is_none() {
-				return Walk::default();
+				return Vec::new();
 			}
 			// `proc_listchildpids` (the obvious choice) is broken on recent macOS
 			// kernels when queried for the *calling* process — it returns one byte
@@ -908,10 +691,8 @@ mod platform {
 			// `proc_listallpids` and filter on `pbi_ppid` instead; this is the
 			// same approach we already use for `find_by_path` and that the
 			// Windows implementation uses via Toolhelp snapshots.
-			let (tree, complete) = build_process_tree();
-			let mut walk = Walk { processes: Vec::new(), complete };
-			Self::children_from_tree(self.pid, &tree, &mut walk);
-			walk
+			let tree = build_process_tree();
+			Self::children_from_tree(self.pid, &tree)
 		}
 
 		pub fn parent_pid(&self) -> Option<i32> {
@@ -946,46 +727,36 @@ mod platform {
 		}
 
 		/// Walk the descendant tree in post-order (leaves first), de-duplicating
-		/// by PID so concurrent reparenting cannot trap us in a cycle. The walk
-		/// goes on past a process it cannot read, and reports the first.
-		pub fn descendants(&self) -> Walk<Self> {
+		/// by PID so concurrent reparenting cannot trap us in a cycle.
+		pub fn descendants(&self) -> Vec<Self> {
 			// One process-table snapshot per walk — building it inside the
 			// recursion would re-scan every pid for every visited node,
 			// producing an `O(N · D)` kernel call pattern. Mirrors the Windows
 			// implementation.
-			let (tree, complete) = build_process_tree();
-			let mut walk = Walk { processes: Vec::new(), complete };
+			let tree = build_process_tree();
+			let mut out = Vec::new();
 			let mut visited = HashSet::new();
 			visited.insert(self.pid);
-			Self::collect_descendants_from_tree(self.pid, &tree, &mut visited, &mut walk);
-			walk
+			Self::collect_descendants_from_tree(self.pid, &tree, &mut visited, &mut out);
+			out
 		}
 
-		/// The pinned process `child_pid`, or a failure to pin it recorded in
-		/// `walk`.
-		fn pin_child(child_pid: i32, walk: &mut Walk<Self>) -> Option<Self> {
-			match Self::open(child_pid) {
-				Ok(child) => child,
-				Err(error) => {
-					walk.fail(unread(&error, format_args!("cannot read process {child_pid}")));
-					None
-				},
-			}
-		}
-
-		fn children_from_tree(parent: i32, tree: &HashMap<i32, Vec<i32>>, walk: &mut Walk<Self>) {
-			for &child_pid in tree.get(&parent).into_iter().flatten() {
-				if let Some(child) = Self::pin_child(child_pid, walk) {
-					walk.processes.push(child);
-				}
-			}
+		fn children_from_tree(parent: i32, tree: &HashMap<i32, Vec<i32>>) -> Vec<Self> {
+			let Some(child_pids) = tree.get(&parent) else {
+				return Vec::new();
+			};
+			child_pids
+				.iter()
+				.copied()
+				.filter_map(Self::from_pid)
+				.collect()
 		}
 
 		fn collect_descendants_from_tree(
 			parent: i32,
 			tree: &HashMap<i32, Vec<i32>>,
 			visited: &mut HashSet<i32>,
-			walk: &mut Walk<Self>,
+			out: &mut Vec<Self>,
 		) {
 			let Some(child_pids) = tree.get(&parent) else {
 				return;
@@ -994,13 +765,13 @@ mod platform {
 				if !visited.insert(child_pid) {
 					continue;
 				}
-				let Some(child) = Self::pin_child(child_pid, walk) else {
+				let Some(child) = Self::from_pid(child_pid) else {
 					continue;
 				};
 				// Post-order: grandchildren first, so leaf processes get signalled
 				// before their parents during tree termination.
-				Self::collect_descendants_from_tree(child_pid, tree, visited, walk);
-				walk.processes.push(child);
+				Self::collect_descendants_from_tree(child_pid, tree, visited, out);
+				out.push(child);
 			}
 		}
 
@@ -1069,21 +840,26 @@ mod platform {
 		}
 	}
 
-	/// Build a `ppid -> [pids]` map from a one-shot scan of the process table
-	/// ([`crate::sys::proc::scan`]), and whether the scan read every process
-	/// that may be one of ours.
+	/// Build a `ppid -> [pids]` map from a one-shot scan of `proc_listallpids`.
 	///
 	/// Used as the foundation of `Process::children` and `Process::descendants`
 	/// on macOS where `proc_listchildpids` returns no children for self-queries.
-	pub(super) fn build_process_tree() -> (HashMap<i32, Vec<i32>>, io::Result<()>) {
-		let (table, complete) = crate::sys::proc::scan();
-		let mut tree: HashMap<i32, Vec<i32>> = HashMap::with_capacity(table.len() / 2);
-		for info in table {
-			if info.ppid > 0 {
-				tree.entry(info.ppid).or_default().push(info.pid);
+	pub(super) fn build_process_tree() -> HashMap<i32, Vec<i32>> {
+		let pids = sys::pids();
+		let mut tree: HashMap<i32, Vec<i32>> = HashMap::with_capacity(pids.len() / 2);
+		for pid in pids {
+			let Some(info) = sys::bsdinfo(pid) else {
+				continue;
+			};
+			let Ok(ppid) = i32::try_from(info.pbi_ppid) else {
+				continue;
+			};
+			if ppid <= 0 {
+				continue;
 			}
+			tree.entry(ppid).or_default().push(pid);
 		}
-		(tree, complete)
+		tree
 	}
 
 	/// Find processes whose libproc-reported executable path equals `target`.
@@ -1130,12 +906,10 @@ mod platform {
 	use pi_builtins::proc_sys as sys;
 	use smallvec::SmallVec;
 
-	use super::{ProcessStatus, Walk, unread};
+	use super::ProcessStatus;
 
 	const PROCESS_REFERENCE_ACCESS: u32 =
 		sys::PROCESS_TERMINATE | sys::PROCESS_QUERY_LIMITED_INFORMATION | sys::SYNCHRONIZE;
-	/// `GetLastError` of an `OpenProcess` refused the access asked for.
-	const ERROR_ACCESS_DENIED: i32 = 5;
 
 	#[derive(Clone)]
 	/// Stable Windows process reference backed by an owned process handle plus
@@ -1149,32 +923,13 @@ mod platform {
 
 	impl Process {
 		pub fn from_pid(pid: i32) -> Option<Self> {
-			Self::open(pid).ok().flatten()
-		}
-
-		/// The process `pid`, pinned by a handle and its creation time:
-		/// `Ok(None)` when no process holds `pid` (`OpenProcess` gives
-		/// `ERROR_INVALID_PARAMETER`), or when the open is refused the access
-		/// a kill needs (`ERROR_ACCESS_DENIED`: no `TerminateProcess` of ours
-		/// reaches it, as `EPERM` on Unix); `Err` for any other failure (no
-		/// memory or handle left), which proves nothing.
-		pub fn open(pid: i32) -> std::io::Result<Option<Self>> {
-			let Ok(id) = u32::try_from(pid) else {
-				return Ok(None);
-			};
-			if id == 0 {
-				return Ok(None);
+			if pid <= 0 {
+				return None;
 			}
-			let handle = match sys::try_open_process(id, PROCESS_REFERENCE_ACCESS) {
-				Ok(Some(handle)) => handle,
-				Ok(None) => return Ok(None),
-				Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => return Ok(None),
-				Err(error) => return Err(error),
-			};
-			let creation_time = sys::process_times(&handle)
-				.ok_or_else(std::io::Error::last_os_error)?
-				.0;
-			Ok(Some(Self { pid, handle: Arc::new(handle), creation_time }))
+			let handle =
+				Arc::new(sys::open_process(u32::try_from(pid).ok()?, PROCESS_REFERENCE_ACCESS)?);
+			let creation_time = sys::process_times(&handle)?.0;
+			Some(Self { pid, handle, creation_time })
 		}
 
 		pub const fn pid(&self) -> i32 {
@@ -1199,14 +954,9 @@ mod platform {
 				.map_or_default(|command_line| sys::split_command_line(&command_line))
 		}
 
-		/// The children in one Toolhelp snapshot; the walk is incomplete when
-		/// the snapshot could not be taken or read whole, or a child could not
-		/// be opened ([`Process::open`]).
-		pub fn children(&self) -> Walk<Self> {
-			let (tree, complete) = build_process_tree();
-			let mut walk = Walk { processes: Vec::new(), complete };
-			walk.processes = self.children_from_tree(&tree, &mut walk);
-			walk
+		pub fn children(&self) -> Vec<Self> {
+			let tree = build_process_tree();
+			self.children_from_tree(&tree)
 		}
 
 		/// Walk the entire descendant tree using a single Toolhelp snapshot.
@@ -1214,38 +964,25 @@ mod platform {
 		/// `children()` recursing per-node would re-snapshot the whole process
 		/// table for every visited descendant, making tree termination
 		/// `O(N · D)` snapshots. One snapshot per termination wave is enough.
-		pub fn descendants(&self) -> Walk<Self> {
-			let (tree, complete) = build_process_tree();
-			let mut walk = Walk { processes: Vec::new(), complete };
+		pub fn descendants(&self) -> Vec<Self> {
+			let tree = build_process_tree();
 			let Ok(root) = u32::try_from(self.pid) else {
-				return walk;
+				return Vec::new();
 			};
 			let mut visited: HashSet<u32> = HashSet::new();
 			visited.insert(root);
-			self.collect_descendants_from_tree(&tree, &mut visited, &mut walk);
-			walk
+			let mut out = Vec::new();
+			self.collect_descendants_from_tree(&tree, &mut visited, &mut out);
+			out
 		}
 
 		/// The running process `child_pid`, when it really is a child of
 		/// `self`. Windows never rewrites the parent id recorded for a process
 		/// whose parent exited, so such an orphan is listed as a child of
 		/// whichever process reuses that pid. A real child cannot have been
-		/// created before its parent; an orphan older than `self` can. A
-		/// candidate that cannot be opened makes `walk` incomplete.
-		fn child(&self, child_pid: u32, walk: &mut Walk<Self>) -> Option<Self> {
-			let child = match Self::open(i32::try_from(child_pid).ok()?) {
-				Ok(child) => child?,
-				Err(error) => {
-					walk.fail(unread(
-						&error,
-						format_args!(
-							"cannot open process {child_pid}, a possible child of process {}",
-							self.pid
-						),
-					));
-					return None;
-				},
-			};
+		/// created before its parent; an orphan older than `self` can.
+		fn child(&self, child_pid: u32) -> Option<Self> {
+			let child = Self::from_pid(i32::try_from(child_pid).ok()?)?;
 			(child.creation_time >= self.creation_time && child.status() == ProcessStatus::Running)
 				.then_some(child)
 		}
@@ -1253,7 +990,6 @@ mod platform {
 		pub(super) fn children_from_tree(
 			&self,
 			tree: &HashMap<u32, SmallVec<[u32; 4]>>,
-			walk: &mut Walk<Self>,
 		) -> Vec<Self> {
 			let Ok(pid_u32) = u32::try_from(self.pid) else {
 				return Vec::new();
@@ -1262,7 +998,7 @@ mod platform {
 				.get(&pid_u32)
 				.into_iter()
 				.flatten()
-				.filter_map(|&child_pid| self.child(child_pid, walk))
+				.filter_map(|&child_pid| self.child(child_pid))
 				.collect()
 		}
 
@@ -1270,7 +1006,7 @@ mod platform {
 			&self,
 			tree: &HashMap<u32, SmallVec<[u32; 4]>>,
 			visited: &mut HashSet<u32>,
-			walk: &mut Walk<Self>,
+			out: &mut Vec<Self>,
 		) {
 			let Some(children) = u32::try_from(self.pid).ok().and_then(|pid| tree.get(&pid)) else {
 				return;
@@ -1279,13 +1015,13 @@ mod platform {
 				if !visited.insert(child_pid) {
 					continue;
 				}
-				let Some(child) = self.child(child_pid, walk) else {
+				let Some(child) = self.child(child_pid) else {
 					continue;
 				};
 				// Post-order: collect grandchildren first so leaves are signalled
 				// before their parents during tree termination.
-				child.collect_descendants_from_tree(tree, visited, walk);
-				walk.processes.push(child);
+				child.collect_descendants_from_tree(tree, visited, out);
+				out.push(child);
 			}
 		}
 
@@ -1314,20 +1050,13 @@ mod platform {
 		}
 	}
 
-	/// Build a map of `parent_pid` -> [`child_pids`] for all processes, and
-	/// whether the snapshot was taken and read whole.
-	pub(super) fn build_process_tree() -> (HashMap<u32, SmallVec<[u32; 4]>>, std::io::Result<()>) {
+	/// Build a map of `parent_pid` -> [`child_pids`] for all processes.
+	fn build_process_tree() -> HashMap<u32, SmallVec<[u32; 4]>> {
 		let mut tree: HashMap<u32, SmallVec<[u32; 4]>> = HashMap::new();
-		let table = match sys::process_table() {
-			Ok(table) => table,
-			Err(error) => {
-				return (tree, Err(unread(&error, format_args!("cannot list the processes"))));
-			},
-		};
-		for entry in table {
+		for entry in sys::processes() {
 			tree.entry(entry.ppid).or_default().push(entry.pid);
 		}
-		(tree, Ok(()))
+		tree
 	}
 
 	/// Find processes whose `QueryFullProcessImageNameW` result equals `target`.
@@ -1369,23 +1098,9 @@ pub struct Process {
 }
 
 impl Process {
-	/// Open a stable process reference from a PID: `None` when the process is
-	/// gone, or cannot be pinned ([`Process::open`] tells the two apart).
+	/// Open a stable process reference from a PID.
 	pub fn from_pid(pid: i32) -> Option<Self> {
 		platform::Process::from_pid(pid).map(Self::from_inner)
-	}
-
-	/// Open a stable process reference from a PID: `Ok(None)` when the
-	/// process is gone, or no signal of ours reaches it.
-	///
-	/// # Errors
-	///
-	/// When the process could not be read for a reason that proves nothing
-	/// (no descriptor left; on Windows, an `OpenProcess` failure other than
-	/// no such process or access denied). Where Linux provides no pidfd, the
-	/// process is pinned by its start time instead.
-	pub fn open(pid: i32) -> io::Result<Option<Self>> {
-		Ok(platform::Process::open(pid)?.map(Self::from_inner))
 	}
 
 	/// Open stable process references whose executable path matches exactly.
@@ -1442,21 +1157,14 @@ impl Process {
 		self.inner.kill(signal)
 	}
 
-	/// Send `signal` to this process and its descendants, children first, and
-	/// to its process group when it leads one; returns how many processes it
-	/// signalled.
+	/// Send `signal` to this process and its descendants, children first.
 	///
 	/// On Linux and macOS the signal is forwarded as-is. On Windows there is no
 	/// signal abstraction, so the `signal` argument is ignored and the entire
 	/// tree is hard-killed via `TerminateProcess`. Defaults to the POSIX
 	/// hard-kill signal.
-	///
-	/// # Errors
-	///
-	/// When the walk could not read every process of the tree: everything it
-	/// read is signalled first (and the group, which needs no read), but a
-	/// descendant it could not read, outside the group, may not have been.
-	pub fn kill_tree(&self, signal: Option<i32>) -> io::Result<u32> {
+	#[must_use]
+	pub fn kill_tree(&self, signal: Option<i32>) -> u32 {
 		self.signal_tree(signal.unwrap_or(KILL_SIGNAL))
 	}
 
@@ -1474,15 +1182,13 @@ impl Process {
 	}
 
 	/// Direct children of this process as stable process references.
-	///
-	/// # Errors
-	///
-	/// When a candidate could not be read for a reason that proves nothing:
-	/// a child may be missing from what was found.
-	pub fn children(&self) -> io::Result<Vec<Self>> {
-		let walk = self.inner.children();
-		walk.complete?;
-		Ok(walk.processes.into_iter().map(Self::from_inner).collect())
+	pub fn children(&self) -> Vec<Self> {
+		self
+			.inner
+			.children()
+			.into_iter()
+			.map(Self::from_inner)
+			.collect()
 	}
 
 	/// Current status of this process reference.
@@ -1531,7 +1237,7 @@ impl Process {
 	/// `ct` has fired, the walk waits for no process and steps none: each is
 	/// read as it runs, and the wave's signal is still sent. The walk holds a
 	/// pidfd for each process it reads; a child whose pidfd cannot be opened
-	/// (out of descriptors) leaves the walk incomplete, as below.
+	/// (out of descriptors) is not read.
 	///
 	/// A tree in the caller's own process group is not stopped, so it keeps
 	/// the plain walk and its race: a child forked while the walk reads can
@@ -1544,14 +1250,6 @@ impl Process {
 	/// still runs, and the tree under each, besides the tree it reads again,
 	/// so a child that outlived its parent's TERM (one that ignores TERM, or
 	/// was stopped) is ended, and so are the children it forked since.
-	///
-	/// A wave whose walk could not read the whole tree also signals the
-	/// process group the root led when the call began, if any (it needs no
-	/// read), and the call fails once the hard wave is sent, since a
-	/// descendant it could not read may still run. The hard wave counts as
-	/// incomplete when the polite one was: a process the polite walk could
-	/// not read may have left the tree since (its parent ended), where no
-	/// walk reaches it.
 	///
 	/// Without a grace period (`graceful_ms < 0`) the polite wave steps no
 	/// process: the signal has no time to act before the KILL.
@@ -1595,22 +1293,17 @@ impl Process {
 	/// Walk the live descendant tree from scratch. Cheap and idempotent — call
 	/// it again before each signal wave so grandchildren spawned during a grace
 	/// period are not missed.
-	fn live_descendants(&self) -> Walk<Self> {
-		let walk = self.inner.descendants();
-		Walk {
-			processes: walk.processes.into_iter().map(Self::from_inner).collect(),
-			complete:  walk.complete,
-		}
+	fn live_descendants(&self) -> Vec<Self> {
+		self
+			.inner
+			.descendants()
+			.into_iter()
+			.map(Self::from_inner)
+			.collect()
 	}
 
-	fn signal_tree(&self, signal: i32) -> io::Result<u32> {
+	fn signal_tree(&self, signal: i32) -> u32 {
 		self.signal_tree_excluding(signal, &host_protected_pids())
-	}
-
-	/// The process group this process leads, which a signal reaches without
-	/// reading the process table.
-	fn own_group(&self) -> Option<i32> {
-		self.group_id().filter(|&pgid| pgid == self.inner.pid())
 	}
 
 	/// Signal this process and its live descendants (children first), skipping
@@ -1623,17 +1316,18 @@ impl Process {
 	/// pid matches the harness's stale parent pid makes the harness enumerate
 	/// as a false descendant; `TerminateProcess`-ing it drops the whole session
 	/// with no cleanup and no `session_exit` record (#7452, related #4605).
-	fn signal_tree_excluding(&self, signal: i32, protected: &HashSet<i32>) -> io::Result<u32> {
+	fn signal_tree_excluding(&self, signal: i32, protected: &HashSet<i32>) -> u32 {
 		let descendants = self.signalable_descendants(protected);
 		let mut signaled = 0u32;
 		// If self leads its own process group, also signal the group — this
 		// catches grandchildren reparented to init when their immediate parent
-		// died inside the descendant walk, and those the walk could not read.
-		let group = self.own_group();
-		if let Some(pgid) = group {
+		// died inside the descendant walk.
+		if let Some(pgid) = self.group_id()
+			&& pgid == self.inner.pid()
+		{
 			let _ = kill_process_group(pgid, signal);
 		}
-		for child in &descendants.processes {
+		for child in &descendants {
 			if child.inner.kill(signal) {
 				signaled += 1;
 			}
@@ -1641,10 +1335,7 @@ impl Process {
 		if !protected.contains(&self.pid()) && self.inner.kill(signal) {
 			signaled += 1;
 		}
-		descendants
-			.complete
-			.map(|()| signaled)
-			.map_err(|error| partly_signalled(&error, signaled, group))
+		signaled
 	}
 
 	/// Live descendants with every protected subtree pruned, not just the exact
@@ -1656,17 +1347,16 @@ impl Process {
 	/// exact protected pid would still terminate those unrelated worker/tool
 	/// subprocesses, so drop every node whose recorded parent chain — within the
 	/// enumerated set — passes through a protected pid (#7452 review).
-	fn signalable_descendants(&self, protected: &HashSet<i32>) -> Walk<Self> {
-		let mut walk = self.live_descendants();
-		let parents: HashMap<i32, i32> = walk
-			.processes
+	fn signalable_descendants(&self, protected: &HashSet<i32>) -> Vec<Self> {
+		let descendants = self.live_descendants();
+		let parents: HashMap<i32, i32> = descendants
 			.iter()
 			.filter_map(|descendant| descendant.ppid().map(|parent| (descendant.pid(), parent)))
 			.collect();
-		walk
-			.processes
-			.retain(|descendant| !pid_in_protected_subtree(descendant.pid(), protected, &parents));
-		walk
+		descendants
+			.into_iter()
+			.filter(|descendant| !pid_in_protected_subtree(descendant.pid(), protected, &parents))
+			.collect()
 	}
 
 	/// The tree under this process, read for one termination wave that sends
@@ -1711,9 +1401,7 @@ impl Process {
 	/// [`RUNNABLE_WAIT_LIMIT`], as it acts on the stop the next time it runs;
 	/// one asleep in the kernel, or traced, up to [`STOP_WAIT_LIMIT`]. One
 	/// that has not stopped by then is read as it runs. A protected process is
-	/// neither stopped nor walked into, so its subtree is spared. A child list
-	/// that cannot be read leaves the walk incomplete, as
-	/// [`Self::signalable_descendants`] does.
+	/// neither stopped nor walked into, so its subtree is spared.
 	///
 	/// `ct` ends the waits and the steps, not the walk: once it has fired,
 	/// each process is read as it runs, and the wave still signals what the
@@ -1730,7 +1418,7 @@ impl Process {
 		wave_hook::run_before(self.pid(), signal);
 		// SAFETY: getpgrp takes no arguments and cannot fail.
 		let own_group = unsafe { libc::getpgrp() };
-		let mut frozen = Frozen { walk: Walk::default(), stopped: Vec::new() };
+		let mut frozen = Frozen { descendants: Vec::new(), stopped: Vec::new() };
 		let mut visited = HashSet::from([self.pid()]);
 		let mut level = vec![self.clone()];
 		while !level.is_empty() {
@@ -1761,21 +1449,17 @@ impl Process {
 			}
 			let mut next = Vec::new();
 			for process in &level {
-				let children = process.inner.children();
-				if let Err(error) = children.complete {
-					frozen.walk.fail(error);
-				}
-				for child in children.processes.into_iter().map(Self::from_inner) {
+				for child in process.children() {
 					if !protected.contains(&child.pid()) && visited.insert(child.pid()) {
 						next.push(child.clone());
-						frozen.walk.processes.push(child);
+						frozen.descendants.push(child);
 					}
 				}
 			}
 			level = next;
 		}
 		// Level by level, reversed: every child before its parent.
-		frozen.walk.processes.reverse();
+		frozen.descendants.reverse();
 		frozen
 	}
 
@@ -1865,10 +1549,10 @@ impl Process {
 	/// wait until it has stopped ([`Self::wait_stopped`]).
 	#[cfg(target_os = "linux")]
 	async fn step(&self, signal: i32, budget: &mut StepBudget, ct: &CancelToken) {
-		let children = self.inner.children().processes.len();
+		let children = self.inner.children().len();
 		budget.resume();
 		let _ = self.inner.kill(libc::SIGCONT);
-		while self.inner.children().processes.len() == children
+		while self.inner.children().len() == children
 			&& self.inner.blocks(signal) == Some(true)
 			&& !budget.charge(&self.inner)
 			&& !ct.aborted()
@@ -1889,44 +1573,7 @@ impl Process {
 		_steps: bool,
 		_ct: &CancelToken,
 	) -> std::future::Ready<Frozen> {
-		std::future::ready(Frozen { walk: self.signalable_descendants(protected) })
-	}
-
-	/// One signal wave on the tree `frozen` read: the group (`group`, or
-	/// `own_group`, the one the root led when the call began, when the walk
-	/// is incomplete), every live descendant, then the root. Returns the walk,
-	/// for the wait. The processes the walk stopped resume once it is dropped,
-	/// here, and act on the signal then. `own_group` is read before the root
-	/// is signalled: a root that has ended leads no group any more.
-	fn signal_wave(
-		&self,
-		mut frozen: Frozen,
-		signal: i32,
-		group: Option<i32>,
-		own_group: Option<i32>,
-		protected: &HashSet<i32>,
-	) -> Walk<Self> {
-		#[cfg(all(test, target_os = "linux"))]
-		wave_hook::run(self.pid());
-		if let Some(pgid) = group {
-			let _ = kill_process_group(pgid, signal);
-		}
-		let descendants = std::mem::take(&mut frozen.walk);
-		for child in &descendants.processes {
-			let _ = child.inner.kill(signal);
-		}
-		if !protected.contains(&self.pid()) {
-			let _ = self.inner.kill(signal);
-		}
-		if descendants.complete.is_err()
-			&& group.is_none()
-			&& let Some(pgid) = own_group
-		{
-			let _ = kill_process_group(pgid, signal);
-		}
-		#[cfg(all(test, target_os = "linux"))]
-		wave_hook::run_after(self.pid(), signal);
-		descendants
+		std::future::ready(Frozen { descendants: self.signalable_descendants(protected) })
 	}
 
 	async fn terminate_tree_impl(
@@ -1941,37 +1588,36 @@ impl Process {
 		}
 
 		let process_group = if group { self.group_id() } else { None };
-		let own_group = self.own_group();
 		let protected = host_protected_pids();
+		let timeout = Duration::from_millis(u64::from(timeout_ms));
 
 		// Polite wave: SIGTERM the group, every live descendant, then the root.
 		// It is sent even when `ct` has already fired: cancellation ends the
 		// waits, the walk's too, not the signal.
-		let frozen = self
+		let polite = self
 			.freeze(TERM_SIGNAL, &protected, graceful_ms >= 0, &ct)
-			.await;
-		let polite = self.signal_wave(frozen, TERM_SIGNAL, process_group, own_group, &protected);
+			.await
+			.signal(self, TERM_SIGNAL, process_group, &protected);
 
 		// Optional grace wait. A negative `graceful_ms` skips the wait entirely
 		// (we still emit the polite signal so cleanup handlers can run before
-		// KILL). An incomplete walk proves no exit: the hard wave follows. A
-		// cancellation ends the grace wait, not the termination: the hard wave
-		// goes out at once, so a process that ignores TERM does not outlive a
-		// cancelled call, and the call then reports the cancellation without
-		// waiting for the exits.
+		// KILL). A cancellation ends the grace wait, not the termination: the
+		// hard wave goes out at once, so a process that ignores TERM does not
+		// outlive a cancelled call, and the call then reports the
+		// cancellation without waiting for the exits.
 		let mut cancelled = None;
 		if graceful_ms >= 0 {
 			match wait_for_exit(
 				self,
-				&polite.processes,
+				&polite,
 				process_group.map(|pgid| GroupWait { pgid, resend: None }),
 				Some(Duration::from_millis(graceful_ms as u64)),
 				ct.clone(),
 			)
 			.await
 			{
-				Ok(true) if polite.complete.is_ok() => return Ok(true),
-				Ok(_) => {},
+				Ok(true) => return Ok(true),
+				Ok(false) => {},
 				Err(error) => cancelled = Some(error),
 			}
 		}
@@ -1982,46 +1628,20 @@ impl Process {
 		// and the tree under each: one whose parent died has left the tree,
 		// and no walk from the root reaches it or what it forked since.
 		let mut frozen = self.freeze(KILL_SIGNAL, &protected, true, &ct).await;
-		// A process the polite walk could not read may have left the tree
-		// since: no walk reaches it now, so this wave is incomplete too.
-		if let Err(error) = polite.complete {
-			frozen.walk.fail(error);
-		}
-		for survivor in frozen.survivors(polite.processes) {
+		for survivor in frozen.survivors(polite) {
 			if frozen.holds(survivor.pid()) {
 				continue;
 			}
 			let subtree = survivor.freeze(KILL_SIGNAL, &protected, true, &ct).await;
 			frozen.absorb(subtree, survivor);
 		}
-		let hard = self.signal_wave(frozen, KILL_SIGNAL, process_group, own_group, &protected);
+		let descendants = frozen.signal(self, KILL_SIGNAL, process_group, &protected);
 		if let Some(error) = cancelled {
 			return Err(error);
 		}
 
 		let group = process_group.map(|pgid| GroupWait { pgid, resend: Some(KILL_SIGNAL) });
-		let exited = wait_for_exit(
-			self,
-			&hard.processes,
-			group,
-			Some(Duration::from_millis(u64::from(timeout_ms))),
-			ct,
-		)
-		.await?;
-		match hard.complete {
-			Ok(()) => Ok(exited),
-			Err(error) => {
-				let group = process_group.or(own_group);
-				Err(
-					partly_signalled(
-						&error,
-						u32::try_from(hard.processes.len()).unwrap_or(u32::MAX),
-						group,
-					)
-					.into(),
-				)
-			},
-		}
+		wait_for_exit(self, &descendants, group, Some(timeout), ct).await
 	}
 }
 
@@ -2129,10 +1749,10 @@ impl StepBudget {
 /// cancelled one included, leaves a process stopped.
 struct Frozen {
 	/// Children before parents, the order the wave signals them in.
-	walk:    Walk<Process>,
+	descendants: Vec<Process>,
 	/// Top-down, in the order they were stopped.
 	#[cfg(target_os = "linux")]
-	stopped: Vec<Process>,
+	stopped:     Vec<Process>,
 }
 
 impl Frozen {
@@ -2147,34 +1767,49 @@ impl Frozen {
 
 	/// Whether this walk holds `pid` among the processes it signals.
 	fn holds(&self, pid: i32) -> bool {
-		self
-			.walk
-			.processes
-			.iter()
-			.any(|process| process.pid() == pid)
+		self.descendants.iter().any(|process| process.pid() == pid)
 	}
 
 	/// Put `subtree` (the walk of `root`) and `root` ahead of the descendants,
 	/// each process once, and take over the processes `subtree` stopped, so
-	/// they resume once this wave is signalled. A subtree walk that could not
-	/// read its whole tree leaves this walk incomplete too.
+	/// they resume once this wave is signalled.
 	fn absorb(&mut self, mut subtree: Self, root: Process) {
-		let walk = std::mem::take(&mut subtree.walk);
-		if let Err(error) = walk.complete {
-			self.walk.fail(error);
-		}
-		let mut held: HashSet<i32> = self.walk.processes.iter().map(Process::pid).collect();
-		let mut added: Vec<Process> = walk
-			.processes
+		let mut held: HashSet<i32> = self.descendants.iter().map(Process::pid).collect();
+		let mut added: Vec<Process> = std::mem::take(&mut subtree.descendants)
 			.into_iter()
 			.filter(|process| held.insert(process.pid()))
 			.collect();
 		if held.insert(root.pid()) {
 			added.push(root);
 		}
-		self.walk.processes.splice(0..0, added);
+		self.descendants.splice(0..0, added);
 		#[cfg(target_os = "linux")]
 		self.stopped.append(&mut subtree.stopped);
+	}
+
+	/// Send `signal` to the group, the descendants, then `root`, and return the
+	/// descendants. The stopped processes resume after it, and act on it then.
+	fn signal(
+		mut self,
+		root: &Process,
+		signal: i32,
+		process_group: Option<i32>,
+		protected: &HashSet<i32>,
+	) -> Vec<Process> {
+		#[cfg(all(test, target_os = "linux"))]
+		wave_hook::run(root.pid());
+		if let Some(pgid) = process_group {
+			let _ = kill_process_group(pgid, signal);
+		}
+		for child in &self.descendants {
+			let _ = child.inner.kill(signal);
+		}
+		if !protected.contains(&root.pid()) {
+			let _ = root.inner.kill(signal);
+		}
+		#[cfg(all(test, target_os = "linux"))]
+		wave_hook::run_after(root.pid(), signal);
+		std::mem::take(&mut self.descendants)
 	}
 }
 
@@ -2399,47 +2034,6 @@ mod proc_read_fault {
 	pub fn stat_fails(pid: i32) -> bool {
 		STAT.lock().expect("faults").contains(&pid)
 	}
-}
-
-/// A walk of a process tree: the processes found, and the first process it
-/// could not read for a reason that proves nothing, after which a process of
-/// the tree may be missing from what was found.
-struct Walk<P> {
-	processes: Vec<P>,
-	complete:  io::Result<()>,
-}
-
-impl<P> Default for Walk<P> {
-	fn default() -> Self {
-		Self { processes: Vec::new(), complete: Ok(()) }
-	}
-}
-
-impl<P> Walk<P> {
-	/// Records `error` unless an earlier one was.
-	fn fail(&mut self, error: io::Error) {
-		if self.complete.is_ok() {
-			self.complete = Err(error);
-		}
-	}
-}
-
-/// `error`, a failed read, as `WHAT: strerror`.
-fn unread(error: &io::Error, what: std::fmt::Arguments<'_>) -> io::Error {
-	io::Error::new(error.kind(), format!("{what}: {}", crate::bash::diag::strerror(error)))
-}
-
-/// `error`, which left a walk incomplete, once `signalled` processes of the
-/// tree (and the process group `group`, if any) were signalled.
-fn partly_signalled(error: &io::Error, signalled: u32, group: Option<i32>) -> io::Error {
-	let group = group.map_or_else(String::new, |pgid| format!(" and process group {pgid}"));
-	io::Error::new(
-		error.kind(),
-		format!(
-			"{error}: signalled {signalled} processes of the tree{group}, but one the walk could not \
-			 read may not have been"
-		),
-	)
 }
 
 /// The harness pid — the one process a run-cancellation sweep must never
@@ -2703,32 +2297,16 @@ impl TerminationTargets {
 		self.pgids.is_empty() && self.processes.is_empty()
 	}
 
-	/// Whether a process group is among the targets: one signal reaches all
-	/// of it, with no read of the process table.
-	#[must_use]
-	pub const fn has_process_group(&self) -> bool {
-		!self.pgids.is_empty()
-	}
-
-	/// Send `signal` to every recorded target. A target that already exited
-	/// is no failure: targets routinely exit between collection and
-	/// signalling, and the caller's policy is "best effort".
-	///
-	/// # Errors
-	///
-	/// The first tree whose walk could not read every process, once every
-	/// target was signalled ([`Process::kill_tree`]).
-	pub fn signal(&self, signal: i32) -> io::Result<()> {
+	/// Send `signal` to every recorded target. Failures are swallowed:
+	/// targets routinely exit between collection and signalling, and
+	/// the caller's policy is "best effort".
+	pub fn signal(&self, signal: i32) {
 		for &pgid in &self.pgids {
 			let _ = kill_process_group(pgid, signal);
 		}
-		let mut complete = Ok(());
 		for process in &self.processes {
-			if let Err(error) = process.signal_tree(signal) {
-				complete = complete.and(Err(error));
-			}
+			let _ = process.signal_tree(signal);
 		}
-		complete
 	}
 }
 
@@ -2862,9 +2440,7 @@ mod tests {
 		// Treat the child's pid as protected (standing in for the harness/an
 		// ancestor). The sweep must refuse to signal it.
 		let protected: HashSet<i32> = HashSet::from([child_pid]);
-		let signaled = root
-			.signal_tree_excluding(KILL_SIGNAL, &protected)
-			.expect("a whole walk");
+		let signaled = root.signal_tree_excluding(KILL_SIGNAL, &protected);
 		assert_eq!(signaled, 0, "a protected root must never be signalled");
 
 		// The protected process is still alive once it has acted on what the
@@ -2878,9 +2454,7 @@ mod tests {
 
 		// With no protection the same sweep reaps it — proves the skip is what
 		// spared it, not a dead target.
-		let reaped = root
-			.signal_tree_excluding(KILL_SIGNAL, &HashSet::new())
-			.expect("a whole walk");
+		let reaped = root.signal_tree_excluding(KILL_SIGNAL, &HashSet::new());
 		assert!(reaped >= 1, "an unprotected root must be signalled");
 		let _ = child.wait();
 		let _ = leader.kill();
@@ -2945,15 +2519,13 @@ mod tests {
 		// parent, as it would after its own parent exited and the pid was reused.
 		let tree = HashMap::from([(newer_pid, smallvec::SmallVec::from_slice(&[older_pid]))]);
 		assert!(
-			pin(newer_pid)
-				.children_from_tree(&tree, &mut Walk::default())
-				.is_empty(),
+			pin(newer_pid).children_from_tree(&tree).is_empty(),
 			"an older process is not a child"
 		);
 
 		// The same entry is accepted when the listed child is newer.
 		let tree = HashMap::from([(older_pid, smallvec::SmallVec::from_slice(&[newer_pid]))]);
-		let children = pin(older_pid).children_from_tree(&tree, &mut Walk::default());
+		let children = pin(older_pid).children_from_tree(&tree);
 		assert_eq!(
 			children
 				.iter()
@@ -2966,106 +2538,6 @@ mod tests {
 		let _ = newer.kill();
 		let _ = older.wait();
 		let _ = newer.wait();
-	}
-
-	/// `open` tells a pid no process holds (`OpenProcess` gives
-	/// `ERROR_INVALID_PARAMETER`) from a live process, and an exited process
-	/// from a running one; and a walk over a snapshot read whole is complete.
-	///
-	/// Windows does not free a killed child's process object at the moment
-	/// the last handle to it closes: for a short while after, with no other
-	/// process holding a handle, its pid still opens. Such an open gives the
-	/// process with its status exited, which is all a walk relies on
-	/// ([`Process::child`] keeps only a running child). Here a second handle
-	/// of the test's own keeps the object for certain; once that closes, the
-	/// pid is gone, not yet freed (the child, exited), or reused (another
-	/// creation time), and never the child running.
-	#[cfg(windows)]
-	#[test]
-	fn open_tells_a_process_that_is_gone_from_a_live_one() {
-		let mut child = std::process::Command::new("ping")
-			.args(["-n", "30", "127.0.0.1"])
-			.stdout(std::process::Stdio::null())
-			.spawn()
-			.expect("spawn sleeper");
-		let pid = i32::try_from(child.id()).unwrap();
-		let held = platform::Process::open(pid)
-			.expect("open a live child")
-			.expect("the live child opens");
-		assert_eq!(held.pid(), pid);
-		assert_eq!(held.status(), ProcessStatus::Running);
-		let started = held.start_ticks();
-		let me = platform::Process::open(i32::try_from(std::process::id()).unwrap())
-			.unwrap()
-			.unwrap();
-		let walk = me.children();
-		assert!(walk.complete.is_ok(), "{:?}", walk.complete);
-		assert!(walk.processes.iter().any(|process| process.pid() == pid), "the child is not listed");
-		drop(walk);
-		let _ = child.kill();
-		let _ = child.wait();
-		drop(child);
-		// `held` keeps the object: the pid opens as the child, exited, and no
-		// walk lists it.
-		let exited = platform::Process::open(pid)
-			.expect("open the exited child")
-			.expect("the held child opens");
-		assert_eq!(exited.start_ticks(), started, "the held pid is the child's");
-		assert_eq!(exited.status(), ProcessStatus::Exited, "the killed child reads as exited");
-		let walk = me.children();
-		assert!(walk.complete.is_ok(), "{:?}", walk.complete);
-		assert!(
-			!walk.processes.iter().any(|process| process.pid() == pid),
-			"the exited child is listed"
-		);
-		drop((held, exited, walk));
-		match platform::Process::open(pid) {
-			Ok(None) => {},
-			Ok(Some(process)) => assert!(
-				process.start_ticks() != started || process.status() == ProcessStatus::Exited,
-				"the killed child reads as running"
-			),
-			Err(error) => panic!("open the killed child's pid: {error}"),
-		}
-		// A pid far beyond those Windows gives: no process holds it.
-		assert!(matches!(platform::Process::open(0x7fff_fffc), Ok(None)), "a pid no process holds");
-	}
-
-	/// A kernel before 6.16 answers `pidfd_open` with `EINVAL` for a pid whose
-	/// process was reaped after the call found it. Injected here: `open`
-	/// reports the reaped child gone, and a live process the same `EINVAL`
-	/// cannot pin is an error, not a process gone.
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn open_counts_a_pidfd_einval_as_gone_only_for_a_reaped_process() {
-		let spawn = || {
-			std::process::Command::new("sleep")
-				.arg("30")
-				.spawn()
-				.expect("spawn sleeper")
-		};
-		let mut reaped = spawn();
-		let gone = i32::try_from(reaped.id()).unwrap();
-		let _ = reaped.kill();
-		let _ = reaped.wait();
-		let mut live = spawn();
-		let running = i32::try_from(live.id()).unwrap();
-		let fails =
-			crate::sys::proc::fail_pidfds(vec![(gone, libc::EINVAL), (running, libc::EINVAL)]);
-		let reaped_open = platform::Process::open(gone);
-		let live_open = platform::Process::open(running);
-		drop(fails);
-		let _ = live.kill();
-		let _ = live.wait();
-		assert!(
-			matches!(reaped_open, Ok(None)),
-			"the reaped child is not gone: {:?}",
-			reaped_open.map(|p| p.map(|p| p.pid()))
-		);
-		let error = live_open
-			.map(|p| p.map(|p| p.pid()))
-			.expect_err("an EINVAL for a running process counted as gone");
-		assert_eq!(error.raw_os_error(), Some(libc::EINVAL), "{error}");
 	}
 
 	/// `kill_process_group` is the last line of defense: even if a future
@@ -3114,10 +2586,8 @@ mod tests {
 		// within milliseconds in practice; 1s is a comfortable upper bound.
 		let mut found = false;
 		for _ in 0..40 {
-			let walk = harness.live_descendants();
-			assert!(walk.complete.is_ok(), "{:?}", walk.complete);
-			if walk
-				.processes
+			if harness
+				.live_descendants()
 				.iter()
 				.any(|descendant| descendant.pid() == child_pid)
 			{
@@ -3334,71 +2804,6 @@ mod tests {
 		assert_eq!(pinned.start_mark(), None, "a mark without the boot id");
 	}
 
-	/// A tree the walk cannot read (in a child test process with no
-	/// descriptor left, [`crate::sys::proc::short_of_descriptors`]) is not
-	/// passed over in silence: `kill_tree` kills what needs no read (the root,
-	/// through its pidfd, and the process group the root leads) and fails
-	/// with what it could not read. Here the root is `sh`, with a `sleep` in
-	/// its own group, which dies with it; and then with both in the test's
-	/// group, which the root does not lead: the sleep is then reported, not
-	/// found. Without a pidfd only the group needs no read: a root that leads
-	/// none cannot be signalled by a walk that cannot recheck its start
-	/// time, so that case is skipped there, and says so.
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn kill_tree_kills_the_group_and_reports_a_walk_it_could_not_finish() {
-		use std::{io::BufRead as _, os::unix::process::CommandExt as _};
-
-		use crate::sys::proc::short_of_descriptors;
-		let pidfd = short_of_descriptors::pidfd_available();
-		for own_group in [true, false] {
-			if !own_group && !pidfd {
-				eprintln!(
-					"skipped: without pidfd_open a root that leads no group cannot be signalled by a \
-					 walk that cannot read its start time"
-				);
-				continue;
-			}
-			let mut command = std::process::Command::new("/bin/sh");
-			command
-				.args(["-c", "sleep 600 & echo $!; wait"])
-				.stdout(std::process::Stdio::piped());
-			if own_group {
-				command.process_group(0);
-			}
-			let mut root = command.spawn().unwrap();
-			let mut line = String::new();
-			std::io::BufReader::new(root.stdout.take().unwrap())
-				.read_line(&mut line)
-				.unwrap();
-			let sleep = Process::from_pid(line.trim().parse().unwrap()).expect("pin the sleep");
-			let test = "proctree::tests::kill_tree_with_no_descriptor_left";
-			let probed = short_of_descriptors::run(test, root.id());
-			// The root is the parent test's child: its status says who killed
-			// it. Waited for with no bound (the test runner's is the bound).
-			let killed = loop {
-				if let Some(status) = root.try_wait().unwrap() {
-					break status;
-				}
-				std::thread::sleep(Duration::from_millis(10));
-			};
-			while own_group && sleep.status() == ProcessStatus::Running {
-				std::thread::sleep(Duration::from_millis(10));
-			}
-			let sleep_ran_on = sleep.status() == ProcessStatus::Running;
-			let _ = sleep.signal(KILL_SIGNAL);
-			probed.unwrap_or_else(|error| panic!("own group {own_group}: {error}"));
-			let killed_by = std::os::unix::process::ExitStatusExt::signal(&killed);
-			assert_eq!(killed_by, Some(KILL_SIGNAL), "own group {own_group}: the root was not killed");
-			if own_group {
-				assert!(
-					!sleep_ran_on,
-					"the sleep in the root's group survived the walk it could not read"
-				);
-			}
-		}
-	}
-
 	/// Where the system provides no pidfd (`pidfd_open` gives `ENOSYS`
 	/// before Linux 5.3, or `EPERM` under a seccomp filter), a process is
 	/// pinned by its start time instead of being reported unpinnable: it
@@ -3426,23 +2831,19 @@ mod tests {
 			.read_line(&mut line)
 			.unwrap();
 		let sleep_pid: i32 = line.trim().parse().unwrap();
-		let pinned = Process::open(i32::try_from(root.id()).unwrap())
-			.expect("a missing pidfd is no error")
-			.expect("the root runs");
-		let sleep = Process::open(sleep_pid)
-			.expect("no error")
-			.expect("the sleep runs");
+		let pinned = Process::from_pid(i32::try_from(root.id()).unwrap()).expect("the root runs");
+		let sleep = Process::from_pid(sleep_pid).expect("the sleep runs");
 		let killed = pinned.kill_tree(Some(KILL_SIGNAL));
 		let status = root.wait().unwrap();
 		while sleep.status() == ProcessStatus::Running {
 			std::thread::sleep(Duration::from_millis(10));
 		}
 		platform::NO_PIDFD.set(false);
-		assert!(killed.as_ref().is_ok_and(|&n| n >= 2), "{killed:?}");
+		assert!(killed >= 2, "{killed}");
 		let signal = std::os::unix::process::ExitStatusExt::signal(&status);
 		assert_eq!(signal, Some(KILL_SIGNAL), "the root was killed");
 		assert_eq!(pinned.status(), ProcessStatus::Exited, "the reaped root reads as exited");
-		assert!(crate::sys::proc::ended(sleep_pid), "the sleep was killed");
+		assert_eq!(sleep.status(), ProcessStatus::Exited, "the sleep was killed");
 	}
 
 	/// Starts `sh`, which runs a `sleep 600` and waits for it, then `exec`s
@@ -3473,11 +2874,9 @@ mod tests {
 	/// gVisor answers a listing of `/proc/<pid>/task` with `ENOENT` from the
 	/// moment the process's leader thread exits, while the process, and so
 	/// its pidfd, runs on until its last thread exits
-	/// (`fsimpl/proc/subtasks.go`, `kernel/pidfd.go`). A kill that met a
-	/// multi-threaded daemon in that state refused: `cannot list the threads
-	/// of process N: No such file or directory`. Here the root's thread list
-	/// gives that answer while the root runs: the walk finds the root's
-	/// child by its parent, so `kill_tree` kills both and succeeds.
+	/// (`fsimpl/proc/subtasks.go`, `kernel/pidfd.go`). Here the root's thread
+	/// list gives that answer while the root runs: the walk finds the root's
+	/// child by its parent, so `kill_tree` kills both.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_thread_list_gone_from_proc_finds_the_children_by_their_parent() {
@@ -3488,54 +2887,15 @@ mod tests {
 		platform::FAIL_THREAD_LISTS.set(vec![(root_pid, libc::ENOENT)]);
 		let killed = pinned.kill_tree(Some(KILL_SIGNAL));
 		platform::FAIL_THREAD_LISTS.take();
-		if !matches!(killed, Ok(2)) {
+		if killed != 2 {
 			let _ = sleep.signal(KILL_SIGNAL);
 		}
 		let status = root.wait().unwrap();
-		assert!(matches!(killed, Ok(2)), "the root and its sleep: {killed:?}");
+		assert_eq!(killed, 2, "the root and its sleep");
 		let signal = std::os::unix::process::ExitStatusExt::signal(&status);
 		assert_eq!(signal, Some(KILL_SIGNAL), "the root was killed");
 		while sleep.status() == ProcessStatus::Running {
 			std::thread::sleep(Duration::from_millis(10));
-		}
-	}
-
-	/// A thread list the walk cannot read while the process is still there
-	/// proves nothing, so `kill_tree` still fails, naming it, once it has
-	/// killed the root and the group the root leads: a list the system
-	/// refuses (`EACCES`), and an `ENOENT` for a process `/proc` does not
-	/// show either (no `/proc`, another pid namespace's, or one `hidepid`
-	/// hides: here its `stat` read fails too).
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn a_thread_list_the_walk_cannot_read_fails_the_kill() {
-		for (errno, stat_hidden, said) in [
-			(libc::EACCES, false, "Permission denied"),
-			(libc::ENOENT, true, "No such file or directory"),
-		] {
-			let (mut root, sleep_pid) = sh_with_a_sleep(true);
-			let root_pid = i32::try_from(root.id()).unwrap();
-			let pinned = Process::from_pid(root_pid).expect("pin the root");
-			let sleep = Process::from_pid(sleep_pid).expect("pin the sleep");
-			platform::FAIL_THREAD_LISTS.set(vec![(root_pid, errno)]);
-			let hidden =
-				stat_hidden.then(|| crate::sys::proc::fail_reads(vec![(Some(root_pid), libc::ENOENT)]));
-			let killed = pinned.kill_tree(Some(KILL_SIGNAL));
-			drop(hidden);
-			platform::FAIL_THREAD_LISTS.take();
-			let status = root.wait().unwrap();
-			// The sleep is in the root's group, which needs no read.
-			while sleep.status() == ProcessStatus::Running {
-				std::thread::sleep(Duration::from_millis(10));
-			}
-			let text = killed
-				.expect_err("kill_tree reported a whole tree it could not read")
-				.to_string();
-			let unread = format!("cannot list the threads of process {root_pid}: {said}");
-			assert!(text.starts_with(&unread), "{text}");
-			assert!(text.contains(&format!("and process group {root_pid}")), "{text}");
-			let signal = std::os::unix::process::ExitStatusExt::signal(&status);
-			assert_eq!(signal, Some(KILL_SIGNAL), "{said}: the root was killed");
 		}
 	}
 
@@ -3586,11 +2946,11 @@ mod tests {
 		platform::FAIL_CHILDREN_READS.set(vec![(tid, libc::ENOENT)]);
 		let killed = pinned.kill_tree(Some(KILL_SIGNAL));
 		platform::FAIL_CHILDREN_READS.take();
-		if !matches!(killed, Ok(2)) {
+		if killed != 2 {
 			let _ = sleep.signal(KILL_SIGNAL);
 		}
 		let status = root.wait().unwrap();
-		assert!(matches!(killed, Ok(2)), "the root and its sleep: {killed:?}");
+		assert_eq!(killed, 2, "the root and its sleep");
 		let signal = std::os::unix::process::ExitStatusExt::signal(&status);
 		assert_eq!(signal, Some(KILL_SIGNAL), "the root was killed");
 		while sleep.status() == ProcessStatus::Running {
@@ -3627,234 +2987,6 @@ mod tests {
 		loop {
 			std::thread::park();
 		}
-	}
-
-	/// The variable that lets [`a_second_thread_until_stdin_closes`] run.
-	#[cfg(target_os = "linux")]
-	const SECOND_THREAD: &str = "PI_SHELL_TEST_SECOND_THREAD";
-
-	/// gVisor's `children` file lists every thread of a child process, by id
-	/// among the other children, and `pidfd_open` refuses such a thread with
-	/// `ENOENT` (it leads no thread group). The walk took each for a child
-	/// it could not read, so under gVisor the walk of a process with a
-	/// two-thread child was never complete, and a kill of its tree failed;
-	/// in the whole test binary, another test's child test process made
-	/// [`descendants_includes_freshly_spawned_child`] fail. Here the root is
-	/// `sh`, whose one child is a test process with a second thread whose
-	/// name is not UTF-8 and, under gVisor, adds a `Tgid:` line naming the
-	/// thread itself ahead of the kernel's: the walk is complete and finds that
-	/// child once, by its pid, with the `children` files as the kernel writes
-	/// them, and with every thread of each child listed too, as gVisor writes
-	/// them. Where `pidfd_open` is unavailable a listed thread pins by its start
-	/// time and is taken for a child, a limit this keeps. A child that
-	/// cannot be read for a reason that proves nothing still fails the
-	/// walk, and so does a thread whose status cannot be read, with the
-	/// status read's error; a candidate gone by the time its status is read
-	/// is skipped.
-	#[cfg(target_os = "linux")]
-	#[test]
-	fn threads_of_a_child_are_not_children() {
-		use std::io::BufRead as _;
-
-		let mut root = crate::testkit::child::dies_with_this_process(
-			std::process::Command::new("/bin/sh")
-				// Not the last command: `sh` forks it rather than `exec`.
-				.args(["-c", "\"$0\" \"$@\"; exit $?"])
-				.arg(std::env::current_exe().unwrap())
-				.args([
-					"--exact",
-					"proctree::tests::a_second_thread_until_stdin_closes",
-					"--ignored",
-					"--nocapture",
-					"--test-threads=1",
-				])
-				.env(SECOND_THREAD, "1")
-				.stdin(std::process::Stdio::piped())
-				.stdout(std::process::Stdio::piped()),
-		)
-		.spawn()
-		.unwrap();
-		let mut lines = std::io::BufReader::new(root.stdout.take().unwrap()).lines();
-		// The harness writes `test <name> ... ` before the test runs, so the
-		// helper's words follow it on the same line.
-		let (child, thread) = lines
-			.by_ref()
-			.map(Result::unwrap)
-			.find_map(|line| {
-				let (pid, tid) = line.split_once("SECOND ")?.1.split_once(' ')?;
-				Some((pid.parse::<i32>().unwrap(), tid.parse::<i32>().unwrap()))
-			})
-			.expect("the child started its second thread");
-		let name = std::fs::read(format!("/proc/{child}/task/{thread}/comm"));
-		// Every task of the child (the harness's thread runs the helper, so
-		// there are more than two), by id, as a listing that takes each
-		// thread for a child has them.
-		let mut tasks: Vec<i32> = std::fs::read_dir(format!("/proc/{child}/task"))
-			.unwrap()
-			.map(|task| task.unwrap().file_name().to_str().unwrap().parse().unwrap())
-			.collect();
-		tasks.sort_unstable();
-		let pidfds = crate::sys::proc::short_of_descriptors::pidfd_available();
-		// gVisor's own `children` file lists the thread already.
-		let kernel_lists_threads =
-			std::fs::read_to_string(format!("/proc/{0}/task/{0}/children", root.id()))
-				.is_ok_and(|listed| listed.split_whitespace().any(|id| id == thread.to_string()));
-		let root_pid = i32::try_from(root.id()).unwrap();
-		let pinned = platform::Process::from_pid(root_pid).expect("pin the root");
-		let walk = |as_gvisor: bool, no_pidfd: bool| {
-			platform::LIST_CHILD_THREADS.set(as_gvisor);
-			platform::NO_PIDFD.set(no_pidfd);
-			let walk = pinned.children();
-			platform::LIST_CHILD_THREADS.set(false);
-			platform::NO_PIDFD.set(false);
-			let pids: Vec<i32> = walk.processes.iter().map(|process| process.pid()).collect();
-			(walk.complete.map_err(|error| error.to_string()), pids)
-		};
-		let as_kernel = walk(false, false);
-		let as_gvisor = walk(true, false);
-		let as_gvisor_without_pidfds = walk(true, true);
-		// A child that cannot be read for a reason that proves nothing (no
-		// descriptor left for its pidfd) still leaves the walk incomplete.
-		let refused = {
-			let fails = crate::sys::proc::fail_pidfds(vec![(child, libc::EMFILE)]);
-			let walk = pinned.children();
-			drop(fails);
-			walk.complete.map_err(|error| error.to_string())
-		};
-		// So does a listed thread whose status cannot be read.
-		let status_refused = {
-			platform::FAIL_STATUS_READS.set(vec![(thread, libc::EMFILE)]);
-			let walk = walk(true, false);
-			platform::FAIL_STATUS_READS.set(Vec::new());
-			walk.0
-		};
-		// A listed candidate that cannot be pinned (no descriptor left) and is
-		// gone when its status is read is skipped. A test hook lists it as the
-		// kernel would have a task that ended a moment ago, by an id no process
-		// can have (Linux allocates pids below 2^22): a pid this test reaped
-		// itself could be given to a new process before the walk reads it, and
-		// that process, unpinnable through the hook, failed the walk.
-		let gone = i32::MAX;
-		let gone_since_listed = {
-			platform::LIST_ALSO.set(gone);
-			let fails = crate::sys::proc::fail_pidfds(vec![(gone, libc::EMFILE)]);
-			let walk = walk(false, false);
-			drop(fails);
-			platform::LIST_ALSO.set(0);
-			walk
-		};
-		drop(root.stdin.take());
-		let said: Vec<String> = lines.map(Result::unwrap).collect();
-		let status = root.wait().unwrap();
-		assert!(
-			status.success() && said.iter().any(|line| line.contains("1 passed")),
-			"the child test did not pass: {said:?}"
-		);
-		assert_ne!(child, thread, "the second thread is the child's own");
-		let name = name.expect("read the second thread's name");
-		assert!(
-			std::str::from_utf8(&name).is_err(),
-			"the second thread's name is not UTF-8: {name:?}"
-		);
-		let unread = format!("cannot read process {child}, a possible child of process {root_pid}");
-		assert!(
-			refused
-				.as_ref()
-				.is_err_and(|error| error.starts_with(&unread)),
-			"{refused:?}"
-		);
-		// A thread pinned by its start time is taken for a child.
-		let kernel = if pidfds || !kernel_lists_threads {
-			vec![child]
-		} else {
-			tasks.clone()
-		};
-		assert_eq!(
-			as_kernel,
-			(Ok(()), kernel.clone()),
-			"the children files as the kernel writes them, pidfds {pidfds}"
-		);
-		assert_eq!(
-			gone_since_listed,
-			(Ok(()), kernel),
-			"a candidate gone since it was listed, {gone}"
-		);
-		let taken = if pidfds { vec![child] } else { tasks.clone() };
-		assert_eq!(
-			as_gvisor,
-			(Ok(()), taken),
-			"every thread listed, pidfds {pidfds}; thread {thread}"
-		);
-		assert_eq!(as_gvisor_without_pidfds, (Ok(()), tasks), "every thread listed, no pidfds");
-		if pidfds {
-			let unread = format!(
-				"cannot read the status of process {thread}, a possible child of process {root_pid}: \
-				 {}",
-				crate::bash::diag::strerror(&io::Error::from_raw_os_error(libc::EMFILE))
-			);
-			assert!(
-				status_refused.as_ref().is_err_and(|error| *error == unread),
-				"{status_refused:?}"
-			);
-		}
-	}
-
-	/// Run by [`threads_of_a_child_are_not_children`] in a child process: a
-	/// second thread, named with bytes that are not UTF-8 and a `Tgid:` line
-	/// of its own, waits for this process's standard input to close, once
-	/// the line `SECOND <pid> <its thread id>` says it runs.
-	#[cfg(target_os = "linux")]
-	#[test]
-	#[ignore = "run in a child process by threads_of_a_child_are_not_children"]
-	fn a_second_thread_until_stdin_closes() {
-		if std::env::var_os(SECOND_THREAD).is_none() {
-			return;
-		}
-		let (started, running) = std::sync::mpsc::channel();
-		let second = std::thread::spawn(move || {
-			// SAFETY: gettid takes no arguments.
-			let tid = unsafe { libc::gettid() };
-			// The first byte of a character with none after it, then a
-			// `Tgid:` line naming this thread itself: at most 15 bytes, which
-			// gVisor puts in the status as they are.
-			let mut name = vec![0xe8];
-			name.extend_from_slice(format!("\nTgid:\t{tid}").as_bytes());
-			let name = std::ffi::CString::new(name).unwrap();
-			// SAFETY: `name` is NUL-terminated and outlives the call, which
-			// names only this thread.
-			assert_eq!(unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) }, 0);
-			started.send(tid).unwrap();
-			let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
-		});
-		println!("SECOND {} {}", std::process::id(), running.recv().unwrap());
-		second.join().unwrap();
-	}
-
-	/// Run by [`kill_tree_kills_the_group_and_reports_a_walk_it_could_not_finish`]
-	/// in a child process: with no descriptor left, `kill_tree` of the root
-	/// it names fails, saying what it could not read and whether it reached
-	/// the root's group.
-	#[cfg(target_os = "linux")]
-	#[test]
-	#[ignore = "run in a child process by \
-	            kill_tree_kills_the_group_and_reports_a_walk_it_could_not_finish"]
-	fn kill_tree_with_no_descriptor_left() {
-		use crate::sys::proc::short_of_descriptors;
-		let Some(pid) = short_of_descriptors::pid() else {
-			return;
-		};
-		let root = Process::from_pid(pid).expect("pin the root");
-		// SAFETY: plain syscall without pointer arguments.
-		let leads_group = unsafe { libc::getpgid(pid) } == pid;
-		short_of_descriptors::leave_none();
-		let error = root
-			.kill_tree(Some(KILL_SIGNAL))
-			.expect_err("kill_tree reported a whole tree it could not read");
-		let text = error.to_string();
-		let unread = format!("cannot list the threads of process {pid}: Too many open files");
-		assert!(text.starts_with(&unread), "{text}");
-		assert_eq!(text.contains(&format!("and process group {pid}")), leads_group, "{text}");
-		// No status check here: `poll` itself fails with no descriptor left.
 	}
 
 	/// The state letter of `pid`'s main thread: `T` once it has stopped.
@@ -4143,7 +3275,7 @@ mod tests {
 		let root_pid = i32::try_from(root.id()).expect("root pid fits in i32");
 		let _guard = GroupGuard(root_pid);
 		let process = Process::from_pid(root_pid).expect("pin the root");
-		wait_until("the root runs its loop", || !process.children().unwrap_or_default().is_empty());
+		wait_until("the root runs its loop", || !process.children().is_empty());
 		let written = root.stdout.as_ref().expect("root stdout").as_raw_fd();
 		wave_hook::set_before(
 			root_pid,
@@ -4256,7 +3388,7 @@ mod tests {
 					// The root either forks, as it still runs, or reads stopped.
 					let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
 					while std::time::Instant::now() < deadline {
-						if let Some(child) = watched.children().unwrap_or_default().into_iter().next() {
+						if let Some(child) = watched.children().into_iter().next() {
 							*forked.lock().expect("forked child") = Some(child);
 							return;
 						}
@@ -4306,9 +3438,7 @@ mod tests {
 		let root_pid = i32::try_from(root.id()).expect("root pid fits in i32");
 		let _guard = GroupGuard(root_pid);
 		let process = Process::from_pid(root_pid).expect("pin the root");
-		wait_until("the root forked its sleep", || {
-			!process.children().unwrap_or_default().is_empty()
-		});
+		wait_until("the root forked its sleep", || !process.children().is_empty());
 
 		// The grace period only bounds a failure: the trap ends the root at once.
 		let exited = process
@@ -4397,10 +3527,8 @@ mod tests {
 			.expect("spawn the root");
 		let root_pid = i32::try_from(root.id()).expect("root pid fits in i32");
 		let process = Process::from_pid(root_pid).expect("pin the root");
-		wait_until("the root forked its sleep", || {
-			!process.children().unwrap_or_default().is_empty()
-		});
-		let child = process.children().unwrap_or_default().remove(0);
+		wait_until("the root forked its sleep", || !process.children().is_empty());
+		let child = process.children().remove(0);
 		let _guard = KillOnDrop(vec![process.clone(), child.clone()]);
 		let child_pid = child.pid();
 		let states = Arc::new(Mutex::new(Vec::new()));
@@ -4515,10 +3643,8 @@ mod tests {
 		let root_pid = i32::try_from(root.id()).expect("root pid fits in i32");
 		let _guard = GroupGuard(root_pid);
 		let process = Process::from_pid(root_pid).expect("pin the root");
-		wait_until("the root forked its sleep", || {
-			!process.children().unwrap_or_default().is_empty()
-		});
-		let child = process.children().unwrap_or_default().remove(0);
+		wait_until("the root forked its sleep", || !process.children().is_empty());
+		let child = process.children().remove(0);
 
 		let cancelled = CancelToken::with_timeout(Some(Duration::ZERO));
 		let result = process.terminate_tree(false, 1000, 5000, cancelled).await;
@@ -4548,18 +3674,14 @@ mod tests {
 		let _guard = GroupGuard(root_pid);
 		let process = Process::from_pid(root_pid).expect("pin the root");
 		wait_until("the root forked its TERM-ignoring sleep", || {
-			process
-				.children()
-				.unwrap_or_default()
-				.first()
-				.is_some_and(|child| {
-					child
-						.args()
-						.first()
-						.is_some_and(|arg| arg.ends_with("sleep"))
-				})
+			process.children().first().is_some_and(|child| {
+				child
+					.args()
+					.first()
+					.is_some_and(|arg| arg.ends_with("sleep"))
+			})
 		});
-		let child = process.children().unwrap_or_default().remove(0);
+		let child = process.children().remove(0);
 		let _child_guard = KillOnDrop(vec![child.clone()]);
 
 		let mut token = CancelToken::default();
@@ -4764,11 +3886,10 @@ mod tests {
 		wait_until("the child runs sleep", || {
 			process
 				.children()
-				.unwrap_or_default()
 				.first()
 				.is_some_and(|child| comm(child.pid()) == "sleep")
 		});
-		let child = process.children().unwrap_or_default().remove(0);
+		let child = process.children().remove(0);
 
 		let exited = process
 			.terminate_tree(false, 200, 5000, CancelToken::default())
@@ -4801,11 +3922,10 @@ mod tests {
 		wait_until("the child stopped itself", || {
 			process
 				.children()
-				.unwrap_or_default()
 				.first()
 				.is_some_and(|child| thread_state(child.pid()) == Some('T'))
 		});
-		let child = process.children().unwrap_or_default().remove(0);
+		let child = process.children().remove(0);
 
 		let exited = process
 			.terminate_tree(false, 200, 5000, CancelToken::default())
@@ -4861,7 +3981,7 @@ mod tests {
 				.filter(|(pid, _)| *pid != root_pid)
 				.collect();
 			if comm(root_pid) == "sleep"
-				&& process.children().unwrap_or_default().is_empty()
+				&& process.children().is_empty()
 				&& let [(pid, name)] = &others[..]
 				&& name == "sleep"
 			{
@@ -5026,8 +4146,8 @@ mod tests {
 			let root_pid = i32::try_from(root.id()).expect("root pid fits in i32");
 			let _guard = GroupGuard(root_pid);
 			let process = Process::from_pid(root_pid).expect("pin the root");
-			wait_until("the loop forked", || process.children().unwrap_or_default().len() >= 3);
-			forking |= process.children().unwrap_or_default().len() < FORKS;
+			wait_until("the loop forked", || process.children().len() >= 3);
+			forking |= process.children().len() < FORKS;
 			let exited = process
 				.terminate_tree(true, 1000, 5000, CancelToken::default())
 				.await
@@ -5092,7 +4212,7 @@ mod tests {
 				.filter(|(pid, _)| *pid != root_pid)
 				.collect();
 			if comm(root_pid) == "sleep"
-				&& process.children().unwrap_or_default().is_empty()
+				&& process.children().is_empty()
 				&& let [(pid, name)] = &others[..]
 				&& name == "sleep"
 			{
@@ -5166,9 +4286,8 @@ mod tests {
 		wait_until("the subshell forked", || {
 			process
 				.children()
-				.unwrap_or_default()
 				.first()
-				.is_some_and(|subshell| subshell.children().unwrap_or_default().len() >= 2)
+				.is_some_and(|subshell| subshell.children().len() >= 2)
 		});
 
 		let exited = process
@@ -5409,7 +4528,7 @@ mod tests {
 				.filter(|(pid, _)| *pid != root_pid)
 				.collect();
 			if comm(root_pid) == "sleep"
-				&& process.children().unwrap_or_default().is_empty()
+				&& process.children().is_empty()
 				&& let [(pid, name)] = &others[..]
 				&& name == "sleep"
 			{
@@ -5432,145 +4551,6 @@ mod tests {
 			"the member outlived the termination: a group whose member could not be read was read as \
 			 empty"
 		);
-	}
-
-	/// Waits up to 2 s for `process` to end; whether it did.
-	#[cfg(target_os = "linux")]
-	fn ends(process: &Process) -> bool {
-		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-		while process.status() == ProcessStatus::Running {
-			if std::time::Instant::now() >= deadline {
-				return false;
-			}
-			std::thread::sleep(std::time::Duration::from_millis(5));
-		}
-		true
-	}
-
-	/// Spawns `script` under `/bin/sh -c` as a root that leads a process group
-	/// of its own, pins it, and waits until its one child runs `sleep`.
-	/// Returns the root, its pid, its pin and the child's pin.
-	#[cfg(target_os = "linux")]
-	fn root_with_a_sleeping_child(script: &str) -> (std::process::Child, i32, Process, Process) {
-		use std::{os::unix::process::CommandExt, process::Command};
-
-		let root = Command::new("/bin/sh")
-			.args(["-c", script])
-			.process_group(0)
-			.spawn()
-			.expect("spawn the root");
-		let root_pid = i32::try_from(root.id()).expect("root pid fits in i32");
-		let process = Process::from_pid(root_pid).expect("pin the root");
-		wait_until("the child runs sleep", || {
-			process
-				.children()
-				.unwrap_or_default()
-				.first()
-				.is_some_and(|child| comm(child.pid()) == "sleep")
-		});
-		let child = process.children().unwrap_or_default().remove(0);
-		(root, root_pid, process, child)
-	}
-
-	/// The polite walk cannot read the root's child, which ignores TERM; the
-	/// root ends at TERM, so the grace wait sees every process it knows of
-	/// gone. The hard wave still counts as incomplete, kills the process group
-	/// the root led (the child is in it), and the call fails. The faults are
-	/// this thread's, and the call runs on it.
-	#[cfg(target_os = "linux")]
-	#[tokio::test]
-	async fn terminate_kills_the_roots_group_after_an_incomplete_polite_walk() {
-		let (mut root, root_pid, process, child) =
-			root_with_a_sleeping_child("(trap '' TERM; exec sleep 1000) & wait");
-		let _guard = GroupGuard(root_pid);
-
-		let fails = crate::sys::proc::fail_pidfds(vec![(child.pid(), libc::EMFILE)]);
-		let result = process
-			.terminate_tree(false, 200, 2000, CancelToken::default())
-			.await;
-		drop(fails);
-		let _ = reap(&mut root);
-		assert!(ends(&child), "the child the polite walk could not read outlived the termination");
-		assert!(result.is_err(), "a call whose polite walk was incomplete reported {result:?}");
-	}
-
-	/// The hard walk cannot read the root's child (the fault starts once the
-	/// polite wave was sent, which read it): the call fails once the hard
-	/// wave is sent, and the child, a survivor of the polite wave, is ended.
-	#[cfg(target_os = "linux")]
-	#[tokio::test]
-	async fn terminate_fails_after_an_incomplete_hard_walk() {
-		let (mut root, root_pid, process, child) =
-			root_with_a_sleeping_child("trap '' TERM; (exec sleep 1000) & wait");
-		let _guard = GroupGuard(root_pid);
-		let child_pid = child.pid();
-		wave_hook::set_after(
-			root_pid,
-			TERM_SIGNAL,
-			Box::new(move || {
-				std::mem::forget(crate::sys::proc::fail_pidfds(vec![(child_pid, libc::EMFILE)]));
-			}),
-		);
-
-		let result = process
-			.terminate_tree(false, 200, 2000, CancelToken::default())
-			.await;
-		drop(crate::sys::proc::fail_pidfds(Vec::new()));
-		let _ = reap(&mut root);
-		assert!(ends(&child), "the child outlived the termination");
-		assert!(result.is_err(), "a call whose hard walk was incomplete reported {result:?}");
-	}
-
-	/// The hard wave's walk of a survivor's tree cannot read the survivor's
-	/// child: a subshell that ignores TERM outlives its parent, and the fault
-	/// on its `sleep` starts once the polite wave, which read both, was sent.
-	/// That walk being incomplete makes the call fail, though the root's own
-	/// walk (of an ended root) is complete.
-	#[cfg(target_os = "linux")]
-	#[tokio::test]
-	async fn terminate_fails_after_an_incomplete_walk_of_a_survivor() {
-		use std::{os::unix::process::CommandExt, process::Command};
-
-		let mut root = Command::new("/bin/sh")
-			.args(["-c", "(trap '' TERM; sleep 1000 & wait) & wait"])
-			.process_group(0)
-			.spawn()
-			.expect("spawn the root");
-		let root_pid = i32::try_from(root.id()).expect("root pid fits in i32");
-		let _guard = GroupGuard(root_pid);
-		let process = Process::from_pid(root_pid).expect("pin the root");
-		wait_until("the subshell forked its sleep", || {
-			process
-				.children()
-				.unwrap_or_default()
-				.first()
-				.is_some_and(|subshell| {
-					subshell
-						.children()
-						.unwrap_or_default()
-						.first()
-						.is_some_and(|sleep| comm(sleep.pid()) == "sleep")
-				})
-		});
-		let subshell = process.children().unwrap_or_default().remove(0);
-		let sleep = subshell.children().unwrap_or_default().remove(0);
-		let sleep_pid = sleep.pid();
-		wave_hook::set_after(
-			root_pid,
-			TERM_SIGNAL,
-			Box::new(move || {
-				std::mem::forget(crate::sys::proc::fail_pidfds(vec![(sleep_pid, libc::EMFILE)]));
-			}),
-		);
-
-		let result = process
-			.terminate_tree(false, 200, 2000, CancelToken::default())
-			.await;
-		drop(crate::sys::proc::fail_pidfds(Vec::new()));
-		let _ = reap(&mut root);
-		assert!(ends(&subshell), "the subshell outlived the termination");
-		assert!(ends(&sleep), "the subshell's sleep outlived the termination");
-		assert!(result.is_err(), "a call whose survivor walk was incomplete reported {result:?}");
 	}
 
 	/// A name that is not UTF-8, as a name the kernel cut inside a multibyte

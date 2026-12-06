@@ -690,8 +690,8 @@ describe("ModelRegistry discovery slicing", () => {
 	});
 
 	test("a refresh awaited by createAgentSession takes its turns without waiting for a pending timer", async () => {
-		// With a default role configured, creation awaits refresh("online-if-uncached")
-		// before it rejects, whatever credentials the environment holds.
+		// With a default role configured, creation awaits refresh("online-if-uncached"),
+		// whatever credentials the environment holds.
 		const registry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { fetch: offlineFetch });
 		const refresh = registry.refresh.bind(registry);
 		let refreshMs = Number.NaN;
@@ -703,14 +703,12 @@ describe("ModelRegistry discovery slicing", () => {
 				refreshMs = performance.now() - startedAt;
 			}
 		};
-		const agents = new AgentRegistry();
-		agents.register({
-			id: "owned-worker",
-			displayName: "B",
-			kind: "sub",
-			parentId: "Main",
-			session: null,
-			status: "idle",
+		// Creation's first step after the refresh resolves the default role again from the
+		// available models: failing that read once the refresh has returned ends creation there.
+		const getAvailable = registry.getAvailable.bind(registry);
+		const availableAfterRefresh = vi.spyOn(registry, "getAvailable").mockImplementation(kind => {
+			if (!Number.isNaN(refreshMs)) throw new Error("creation stopped after the refresh");
+			return getAvailable(kind);
 		});
 		fs.mkdirSync(tempDir.join("project"));
 		// A turn that waited for the next timer would take up to this period each time.
@@ -729,17 +727,18 @@ describe("ModelRegistry discovery slicing", () => {
 					slashCommands: [],
 					enableMCP: false,
 					enableLsp: false,
-					agentRegistry: agents,
-					agentId: "owned-worker",
+					agentRegistry: new AgentRegistry(),
+					agentId: "fresh-worker",
 					agentDisplayName: "A",
-					parentTaskPrefix: "owned-worker",
+					parentTaskPrefix: "fresh-worker",
 					parentAgentId: "Main",
 					taskDepth: 1,
 					expectedAgentRef: null,
 				}),
-			).rejects.toThrow("already owned by another session generation");
+			).rejects.toThrow("creation stopped after the refresh");
 		} finally {
 			clearInterval(pendingTimer);
+			availableAfterRefresh.mockRestore();
 		}
 		expect(Number.isNaN(refreshMs)).toBe(false);
 		// Far below one 20 s timer period, and far above what a loaded machine adds to a refresh.

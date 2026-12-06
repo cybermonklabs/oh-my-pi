@@ -1143,6 +1143,8 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 
 function spawnJsProcess(): JsEvalWorkerHandle {
 	const spawned = createWorkerSubprocess<WorkerOutbound>({
+		// A tool process, as the Python kernel is: its entry (`cli.ts`) sets its OOM adjustment first,
+		// and every process its cells start inherits it.
 		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG),
 		env: workerEnvFromParent(),
 		exitLabel: "JS eval worker",

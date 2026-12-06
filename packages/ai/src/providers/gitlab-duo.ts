@@ -5,7 +5,12 @@ import * as AIError from "../error";
 import { ANTHROPIC_THINKING, mapAnthropicToolChoice } from "../stream";
 import type { Api, Context, FetchImpl, Model, ModelSpec, SimpleStreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { fetchAuthorizedAtWire, type WireAuthorization, withoutDispatchHold } from "../utils/transport-fetch";
+import {
+	fetchAuthorizedAtWire,
+	type WireAuthorization,
+	withoutDispatchHold,
+	withoutDispatchReport,
+} from "../utils/transport-fetch";
 import { createProviderErrorMessage } from "./error-message";
 import type { OpenAICompletionsOptions } from "./openai-completions";
 import type { OpenAIResponsesOptions } from "./openai-responses";
@@ -173,7 +178,12 @@ export function streamGitLabDuo(
 				throw new AIError.ConfigurationError(`Missing GitLab Duo API route for model: ${model.id}`);
 			}
 
-			const directAccess = await getDirectAccessToken(apiKey, options.fetch);
+			// The token request waits on the caller's dispatch hold like the request it authorizes, but it carries no
+			// conversation: only the Messages request reports a model dispatch.
+			const directAccess = await getDirectAccessToken(
+				apiKey,
+				options.fetch ? withoutDispatchReport(options.fetch) : undefined,
+			);
 			const headers = {
 				...directAccess.headers,
 				...options.headers,
@@ -224,6 +234,7 @@ export function streamGitLabDuo(
 								: undefined,
 							reasoning: anthropicReasoningEffort,
 							toolChoice: mapAnthropicToolChoice(options.toolChoice),
+							toolFreeTurn: options.toolFreeTurn,
 							waitForTerminalDrain: options.waitForTerminalDrain,
 						})
 					: upstreamModel.api === "openai-responses"

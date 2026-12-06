@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Writes the rows of cp-gnu-matrix.txt.zst: runs one GNU coreutils build's cp across the probe matrix of
-# `cp_does_what_gnu_does_across_the_probe_matrix` (cp.rs) and prints one tab-separated row per case: id, setup,
+# `cp_does_what_gnu_does_across_the_probe_matrix_1` to `_4` (cp.rs) and prints one tab-separated row per case: id, setup,
 # arguments, standard input, exit status, standard error, standard output (each newline written as \n), and
 # the entries after the run (find | sort, subdirectories included):
 #   a symbolic link     name=link:target

@@ -2,8 +2,10 @@
 //! 5.9 itself ([`zsh_oracle`]): every file of a corpus compiled by both
 //! gives the same dump (padding aside: zsh writes heap garbage after each
 //! program's strings) or the same failure, messages included. The corpus
-//! is the real zsh's own function files ([`corpus`]). Without zsh 5.9, or
-//! when the corpus is empty, a test compares nothing and says so
+//! is the real zsh's own function files, and the third-party trees a
+//! developer's machine has ([`corpus`]); every `[[ ]]` test is compiled on
+//! its own too ([`zcompile_every_condition_matches_zsh`]). Without zsh 5.9,
+//! or when the corpus is empty, a test compares nothing and says so
 //! (`UNCOMPARED:`).
 
 #![cfg(unix)]
@@ -86,34 +88,62 @@ fn masked(mut b: Vec<u8>) -> Vec<u8> {
 	b
 }
 
-/// The real zsh's own function files, sorted: every file (but a `.zwc`
-/// digest) of the `$fpath` directories of `zsh -f` that lie in the
-/// directory zsh installed its functions in
-/// ([`zsh_oracle::own_function_dirs`]). Empty (the calling test reported
+/// The corpus, sorted: the real zsh's own function files (every file but a
+/// `.zwc` digest of the `$fpath` directories of `zsh -f` that lie in the
+/// directory zsh installed its functions in,
+/// [`zsh_oracle::own_function_dirs`]), and, where they exist, zsh's
+/// `Functions` and `Completion` source trees (`$PI_ZSH_SRC`, default
+/// `/work/.ref/zsh-5.9`) and the `*.zsh`/`*.zsh-theme` files of
+/// `~/powerlevel10k` and `~/.oh-my-zsh`, which use constructs no installed
+/// function does (`[[ -L … ]]`, for one). Empty (the calling test reported
 /// uncompared) when there is no such file.
 fn corpus() -> Vec<String> {
-	let Some((root, dirs)) = zsh_oracle::own_function_dirs() else {
-		return Vec::new();
-	};
-	let mut files = Vec::new();
-	for dir in &dirs {
+	fn walk(dir: &Path, keep: &dyn Fn(&Path) -> bool, out: &mut Vec<String>) {
 		let Ok(entries) = fs::read_dir(dir) else {
-			continue;
+			return;
 		};
-		files.extend(
-			entries
-				.flatten()
-				.map(|e| e.path())
-				.filter(|p| p.is_file() && p.extension().is_none_or(|e| e != "zwc"))
-				.map(|p| p.to_string_lossy().into_owned()),
-		);
+		for p in entries.flatten().map(|e| e.path()) {
+			if p.is_dir() {
+				walk(&p, keep, out);
+			} else if p.is_file() && keep(&p) {
+				out.push(p.to_string_lossy().into_owned());
+			}
+		}
+	}
+	let mut files = Vec::new();
+	if let Some((_, dirs)) = zsh_oracle::own_function_dirs() {
+		for dir in &dirs {
+			let Ok(entries) = fs::read_dir(dir) else {
+				continue;
+			};
+			files.extend(
+				entries
+					.flatten()
+					.map(|e| e.path())
+					.filter(|p| p.is_file() && p.extension().is_none_or(|e| e != "zwc"))
+					.map(|p| p.to_string_lossy().into_owned()),
+			);
+		}
+	}
+	let src = std::env::var_os("PI_ZSH_SRC").unwrap_or_else(|| "/work/.ref/zsh-5.9".into());
+	for sub in ["Functions", "Completion"] {
+		walk(&Path::new(&src).join(sub), &|_| true, &mut files);
+	}
+	if let Some(home) = std::env::var_os("HOME") {
+		let shell_file = |p: &Path| {
+			p.extension()
+				.is_some_and(|e| e == "zsh" || e == "zsh-theme")
+		};
+		for sub in ["powerlevel10k", ".oh-my-zsh"] {
+			walk(&Path::new(&home).join(sub), &shell_file, &mut files);
+		}
 	}
 	files.sort();
 	if files.is_empty() {
 		zsh_oracle::uncompared(&format!(
-			"no corpus files found under the function directory of {}'s $fpath ({})",
-			zsh_oracle::path().display(),
-			root.display()
+			"no corpus files: none in the function directory of {}'s $fpath, in \
+			 $PI_ZSH_SRC/{{Functions,Completion}}, or in ~/powerlevel10k or ~/.oh-my-zsh",
+			zsh_oracle::path().display()
 		));
 	}
 	files
@@ -329,4 +359,45 @@ fn zcompile_source_prefers_text_and_refuses_word_code_alone() {
 	assert_eq!(real.0, "sourced\nsourced\nst=0\n");
 	assert_eq!(out, "sourced\nst=1\n");
 	assert!(err.contains("x.zwc") && err.contains("not supported by this engine yet"), "{err}");
+}
+
+/// Every `[[ ]]` test, binary and unary, compiled by both shells, whatever
+/// the corpus holds: `-ot`, for one, is in no installed function of zsh
+/// 5.9, and `-L` only in third-party trees.
+#[test]
+fn zcompile_every_condition_matches_zsh() {
+	if !have_zsh() {
+		return;
+	}
+	let dir = scratch("conds");
+	let binary = [
+		"-nt", "-ot", "-ef", "-eq", "-ne", "-lt", "-gt", "-le", "-ge", "=", "==", "!=", "<", ">",
+		"=~",
+	];
+	let unary = [
+		"-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-n", "-o", "-p", "-r", "-s", "-t",
+		"-u", "-v", "-w", "-x", "-z", "-L", "-O", "-G", "-S", "-N",
+	];
+	let mut files = Vec::new();
+	for (i, op) in binary.iter().enumerate() {
+		let f = dir.join(format!("b{i}"));
+		fs::write(
+			&f,
+			format!(
+				"[[ a {op} b ]] && print yes\n! [[ $x {op} $y ]] || print no\nf() {{ [[ $1 {op} $2 ]] \
+				 }}\n"
+			),
+		)
+		.unwrap();
+		files.push(f.display().to_string());
+	}
+	for (i, op) in unary.iter().enumerate() {
+		let f = dir.join(format!("u{i}"));
+		fs::write(&f, format!("[[ {op} a ]] && print yes\n[[ ! {op} $x && {op} b ]] || print no\n"))
+			.unwrap();
+		files.push(f.display().to_string());
+	}
+	let diffs = differences("conds", "-R", &files);
+	let _ = fs::remove_dir_all(&dir);
+	assert_none(&diffs);
 }

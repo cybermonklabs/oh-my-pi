@@ -30,8 +30,15 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
-import { buildResponsesInput, resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { convertResponsesAdditionalTools } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import {
+	buildResponsesInput,
+	filterAppendOnlyMessages,
+	isAppendOnlyModel,
+	resolveOpenAICompatPolicy,
+} from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
+import { isAnthropicMessagesModel, isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	stripOpenAIResponsesCreatedByForReplay,
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
@@ -278,15 +285,20 @@ export function calculateContextTokens(usage: Usage): number {
 	return Math.max(0, raw - orchestrationTotal);
 }
 
+/**
+ * Whether {@link calculatePromptTokens} reads `usage`'s prompt buckets
+ * (`input`, `cacheRead`, `cacheWrite`), which leave out the turn's own output:
+ * it does unless the provider reported a context occupancy (`contextTokens`)
+ * or the buckets are empty, when it falls back to the turn's total.
+ */
+export function promptTokensOmitOutput(usage: Usage): boolean {
+	return usage.contextTokens === undefined && usage.input + usage.cacheRead + usage.cacheWrite > 0;
+}
+
 export function calculatePromptTokens(usage: Usage): number {
-	if (usage.contextTokens !== undefined) {
-		return Math.max(0, usage.contextTokens);
-	}
-	const promptTokens = usage.input + usage.cacheRead + usage.cacheWrite;
-	if (promptTokens > 0) {
-		return promptTokens;
-	}
-	return calculateContextTokens(usage);
+	return promptTokensOmitOutput(usage)
+		? usage.input + usage.cacheRead + usage.cacheWrite
+		: calculateContextTokens(usage);
 }
 
 export function hasContextTokenUsage(usage: Usage): boolean {
@@ -962,6 +974,8 @@ export async function generateSummary(
 
 	let carriedSummary = previousSummary;
 	while (pending.length > 0) {
+		// Cancellation ends the fold: no window starts on an aborted signal.
+		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		const window = pending[0];
 		const text = window.text ?? serializeConversationForSummary(window.messages, dialect, dropThinking);
 		// A budget probe, not a raw count: a window whose bytes already fit needs
@@ -1096,6 +1110,11 @@ async function summarizeConversationWindow(
 		},
 	);
 
+	// Providers report cancellation as a resolved message with partial output.
+	// It is no summary, and the next window would start on the same aborted signal.
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Summarization aborted", { cause: signal?.reason });
+	}
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Summarization failed", response);
 	}
@@ -1118,7 +1137,7 @@ async function summarizeConversationWindow(
 export interface HandoffOptions {
 	/** Live agent system prompt — passed verbatim so providers hit the cached prefix. */
 	systemPrompt: string[];
-	/** Live agent tool list — same purpose. Forced to `toolChoice: "none"`. */
+	/** Live agent tool list — same purpose. No tool runs: see {@link generateHandoffFromContext}. */
 	tools?: Tool[];
 	customInstructions?: string;
 	convertToLlm?: ConvertToLlm;
@@ -1132,8 +1151,8 @@ export interface HandoffOptions {
 	/**
 	 * Active session thinking level. Threaded from `agent-session.ts` so
 	 * handoff generation honors the user's `/model` thinking selection
-	 * instead of silently overriding it with `Effort.High`. See
-	 * `resolveCompactionEffort` for the conversion contract.
+	 * instead of silently overriding it with `Effort.High`. With no live turn
+	 * to mirror, the request sends it as `resolveCompactionEffort` converts it.
 	 */
 	thinkingLevel?: ThinkingLevel;
 }
@@ -1148,12 +1167,14 @@ export function renderHandoffPrompt(customInstructions?: string): string {
 export interface HandoffFromContextOptions {
 	/**
 	 * Stream options mirrored from the live agent turn: `apiKey`, `signal`, the
-	 * `sessionId`/`promptCacheKey` cache-routing pair, `serviceTier`, and the
-	 * session's payload/response hooks. Sending the same routing + payload shape
-	 * the main loop uses is what lets the handoff oneshot READ the provider
+	 * `sessionId`/`promptCacheKey` cache-routing pair, `serviceTier`, the
+	 * thinking settings (`reasoning`, `disableReasoning`, `thinkingBudgets`), and
+	 * the session's payload/response hooks. Sending the same routing + payload
+	 * shape the main loop uses is what lets the handoff oneshot READ the provider
 	 * prompt cache the live turn populated instead of cold-missing the whole
-	 * prefix. `reasoning` and `toolChoice` are set internally and override
-	 * anything provided here.
+	 * prefix: providers key the cached conversation on the thinking settings too
+	 * (Anthropic's thinking parameters, OpenAI's `reasoning.effort`). `toolChoice`
+	 * and `toolFreeTurn` are set internally and override anything provided here.
 	 */
 	streamOptions: SimpleStreamOptions;
 	/** Optional completion transport override for host-level request wrappers. */
@@ -1164,8 +1185,6 @@ export interface HandoffFromContextOptions {
 	) => Promise<AssistantMessage>;
 	/** See {@link HandoffOptions.telemetry}. */
 	telemetry?: AgentTelemetry;
-	/** See {@link HandoffOptions.thinkingLevel}. */
-	thinkingLevel?: ThinkingLevel;
 }
 
 /**
@@ -1177,19 +1196,28 @@ export interface HandoffFromContextOptions {
  * `streamOptions` that mirror the live turn's cache routing. That keeps the
  * cache-preserving context construction in the host (which owns the transform
  * pipeline) while this function centralizes the handoff request contract:
- * cache-first `toolChoice: "none"`, clamped reasoning effort, one retry for
- * auto-only `tool_choice` providers, oneshot telemetry, text-only extraction,
- * and provider-error mapping.
+ * cache-first tool choice, one retry for auto-only `tool_choice` providers, one
+ * retry with `tool_choice: none` for a reply that ends on a tool call (only
+ * on an Anthropic Messages model, and not after the auto-only retry; if that
+ * retry gets the auto-only 400, the earlier reply's text is kept), oneshot
+ * telemetry, text-only extraction (which drops the reply's tool calls), and
+ * provider-error mapping.
  */
 export async function generateHandoffFromContext(
 	context: Context,
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
+	// Anthropic Messages keys its messages cache on `tool_choice`, and a live turn sends none, so a `none` there
+	// would write the whole conversation to the cache again: the request goes out as `none` with `toolFreeTurn`, and
+	// the adapter sends no `tool_choice` (the live tools stay only for the cache) unless the request as sent, after
+	// the payload hook, declares a tool the provider runs itself, which only `none` keeps from running. Elsewhere
+	// `none` keeps the model from calling them.
+	const toolFreeTurn = isAnthropicMessagesModel(model);
 	const requestOptions = {
 		...options.streamOptions,
-		reasoning: resolveCompactionEffort(model, options.thinkingLevel),
 		toolChoice: "none" as const,
+		toolFreeTurn,
 	};
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
@@ -1197,13 +1225,42 @@ export async function generateHandoffFromContext(
 		completeImpl: options.completeImpl,
 		retry: {},
 	});
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
+	// An endpoint that accepts only `auto` refuses `none` with a 400: ask again with `auto` and take that reply's
+	// text, dropping any tool call it makes, since a further `none` request would be refused the same way.
+	const refusedNone = response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response);
+	if (refusedNone) {
 		response = await instrumentedCompleteSimple(
 			model,
 			context,
 			{ ...requestOptions, toolChoice: "auto" },
 			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
 		);
+	}
+	// On an Anthropic Messages model (`toolFreeTurn`), when no auto-only retry ran: a reply that ends on a tool call
+	// holds no finished document, whether it stopped for the call (`tool_use`) or ended its turn there (`end_turn`, as
+	// Claude does), so ask once more with a hard `tool_choice: none` and the tools as they were. `none` forbids every
+	// call; taking the tools off instead would change the cached prefix from its first block, and a request whose
+	// history holds tool calls and results but declares no tools can be refused. That request writes the conversation
+	// to the cache again, but the handoff is not lost: if an endpoint that accepts only `auto` refuses this `none` with
+	// the same 400, keep the earlier reply's text. That endpoint accepted the earlier request, so it went out with no
+	// `tool_choice` (`auto`).
+	if (
+		toolFreeTurn &&
+		!refusedNone &&
+		(response.stopReason === "toolUse" || response.stopReason === "stop") &&
+		response.content.at(-1)?.type === "toolCall"
+	) {
+		const toolCallReply = response;
+		const retryResponse = await instrumentedCompleteSimple(
+			model,
+			context,
+			{ ...requestOptions, toolFreeTurn: false },
+			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
+		);
+		response =
+			retryResponse.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(retryResponse)
+				? toolCallReply
+				: retryResponse;
 	}
 
 	if (response.stopReason === "error") {
@@ -1246,9 +1303,9 @@ export async function generateHandoff(
 				signal,
 				initiatorOverride: options.initiatorOverride,
 				metadata: options.metadata,
+				reasoning: resolveCompactionEffort(model, options.thinkingLevel),
 			},
 			telemetry: options.telemetry,
-			thinkingLevel: options.thinkingLevel,
 		},
 	);
 }
@@ -1544,8 +1601,10 @@ export function prepareCompaction(
 
 	let prevCompactionIndex = findReadableCompactionIndex(pathEntries, settings, activeModel);
 
-	// A newer reset clears the previous summary. An older reset bounds both
-	// the local retained tail and the native snapshot-to-commit interval.
+	// A newer reset clears the previous summary. An older reset bounds the
+	// remote snapshot-to-commit interval. It does not bound a local or Anthropic
+	// compaction's retained tail: the context sends that tail from where the
+	// compaction kept it, before the reset too (`buildSessionContext`).
 	let resetBoundaryIndex = -1;
 	for (let i = pathEntries.length - 1; i >= 0; i--) {
 		if (pathEntries[i].type === "reset_boundary") {
@@ -1575,22 +1634,12 @@ export function prepareCompaction(
 			}
 		}
 	} else if (previousCompaction) {
-		// Local and Anthropic summaries exclude the retained tail, whose
-		// original entries precede the compaction record.
-		for (let i = resetBoundaryIndex + 1; i < prevCompactionIndex; i++) {
-			if (pathEntries[i].id === previousCompaction.firstKeptEntryId) {
-				boundaryStart = i;
-				break;
-			}
-		}
-		if (previousCompaction.firstKeptEntryId === "" && previousCompaction.providerReplayThroughEntryId) {
-			// An empty snapshot tail can still have turns appended during
-			// background compaction; those start after the summarized snapshot.
-			const snapshotIdx = pathEntries.findIndex(
-				entry => entry.id === previousCompaction.providerReplayThroughEntryId,
-			);
-			if (snapshotIdx >= 0 && snapshotIdx < prevCompactionIndex) boundaryStart = snapshotIdx + 1;
-		}
+		// Local and Anthropic summaries exclude the retained tail, whose original
+		// entries precede the compaction record. An empty snapshot tail can still
+		// have turns appended during background compaction; those start after the
+		// summarized snapshot.
+		const keptStart = compactionKeptStart(pathEntries, previousCompaction, prevCompactionIndex);
+		if (keptStart < prevCompactionIndex) boundaryStart = keptStart;
 	}
 
 	// Keep original IDs beside the converted messages so estimation, cutting,
@@ -1722,6 +1771,10 @@ function buildOpenAiResponsesCompactionInput(
 		context: { messages },
 		strictResponsesPairing: model.compat.strictResponsesPairing,
 		supportsImageDetailOriginal: openAiCompatSupportsImageDetailOriginal(model),
+		developerPromptChanges: isAppendOnlyModel(model),
+		convertAdditionalTools: isAppendOnlyModel(model)
+			? tools => convertResponsesAdditionalTools(tools, model)
+			: undefined,
 		nativeHistory: { replay: true, filterReasoning: false },
 		includeThinkingSignatures: true,
 		repairOrphanOutputs: true,
@@ -1809,6 +1862,7 @@ export async function compact(
 	signal?: AbortSignal,
 	options?: SummaryOptions,
 ): Promise<CompactionResult> {
+	model = withOpenAIVendorBaseUrl(model);
 	const {
 		firstKeptEntryId,
 		messagesToSummarize,
@@ -1825,6 +1879,7 @@ export async function compact(
 	} = preparation;
 
 	const reserveTokens = settings.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
+	const convert = options?.convertToLlm ?? defaultConvertToLlm;
 
 	const summaryOptions: SummaryOptions = {
 		promptOverride: options?.promptOverride,
@@ -1833,7 +1888,7 @@ export async function compact(
 		remoteSystemPrompt: options?.remoteSystemPrompt,
 		initiatorOverride: options?.initiatorOverride,
 		metadata: options?.metadata,
-		convertToLlm: options?.convertToLlm,
+		convertToLlm: messages => filterAppendOnlyMessages(convert(messages), model),
 		buildProviderContext: options?.buildProviderContext,
 		isUserAuthored: options?.isUserAuthored,
 		telemetry: options?.telemetry,
@@ -2330,6 +2385,7 @@ export async function compact(
 					),
 					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
 					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+					disableReasoning: summaryOptions.thinkingLevel === ThinkingLevel.Off,
 				},
 				signal,
 				{

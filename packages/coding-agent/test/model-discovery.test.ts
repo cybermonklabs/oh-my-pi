@@ -35,6 +35,9 @@ import { resetSettingsForTest } from "@oh-my-pi/pi-coding-agent/config/settings"
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { EVENT_LOOP_SLICE_MS } from "@oh-my-pi/pi-utils/event-loop-slice";
+import { withOfficialVendorEndpoints } from "./helpers/anthropic-endpoint";
+
+withOfficialVendorEndpoints();
 
 /**
  * Clock reads per row of one sliced step, under a mock clock that moves 1 ms per read: the step

@@ -7,7 +7,7 @@
  * advisor budget at zero.
  */
 import { SQL } from "bun";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
@@ -129,6 +129,40 @@ describe("loadAdvisorTranscriptCosts", () => {
 			"": 0.75,
 		});
 		await parent.close();
+	});
+
+	it("lists the transcripts from the SQL store's index as it stands with refresh off, and refreshes it by default", async () => {
+		using tmp = TempDir.createSync("@omp-advisor-costs-refresh-");
+		const url = `sqlite://${tmp.join("sessions.db")}`;
+		const [readerClient, writerClient] = [new SQL(url), new SQL(url)];
+		clients.push(readerClient, writerClient);
+		const reader = await SqlSessionStorage.create({ client: readerClient });
+		const writer = await SqlSessionStorage.create({ client: writerClient });
+		const sessionFile = tmp.join("sess.jsonl");
+		const record = async (storage: SessionStorage, slug: string, cost: number): Promise<void> => {
+			const recorder = new AdvisorTranscriptRecorder(
+				() => sessionFile,
+				() => tmp.path(),
+				advisorTranscriptFilename(slug),
+				undefined,
+				storage,
+			);
+			recorder.record(assistantMessage(cost));
+			await recorder.close();
+			await storage.drain();
+		};
+		// One transcript is in the reader's index; another client writes the other after it loaded.
+		await record(reader, "", 0.25);
+		await record(writer, "security", 0.75);
+		const refresh = spyOn(reader, "refresh");
+
+		const asItStands = await loadAdvisorTranscriptCosts(sessionFile, { storage: reader, refresh: false });
+		expect(Object.fromEntries(asItStands)).toEqual({ "": 0.25 });
+		expect(refresh).not.toHaveBeenCalled();
+
+		const refreshed = await loadAdvisorTranscriptCosts(sessionFile, { storage: reader });
+		expect(Object.fromEntries(refreshed)).toEqual({ "": 0.25, security: 0.75 });
+		expect(refresh).toHaveBeenCalledTimes(1);
 	});
 
 	for (const { adapter, url } of LEASE_BACKENDS) {

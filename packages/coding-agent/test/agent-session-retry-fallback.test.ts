@@ -2,8 +2,10 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { createCompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction";
+import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	type AnthropicFallbackCreditHandle,
 	type Api,
@@ -16,6 +18,7 @@ import {
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { heldModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -27,14 +30,17 @@ import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-model
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
-import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { formatModelString, parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { sendSessionUserInput } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-user-input-handler";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	installRetryFallbackRole,
 	type ServingModel,
@@ -42,16 +48,23 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { MODEL_FALLBACK_NOTICE_TYPE } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import { gatewaySessionOptions } from "./helpers/anthropic-gateway";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { servedByCredential } from "./helpers/served-by-credential";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
-import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgPersonality,
+	cfgRetryEnabled,
+	cfgRetryUsageReservePolicy,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 
 type AutoRetryStartEvent = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
 type AutoRetryEndEvent = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
@@ -520,6 +533,95 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe(primaryModel.provider);
 	});
 
+	it.each([
+		{ label: "uses the configured fallback", hold: "recoverability" },
+		{ label: "reports a pool refusal", hold: "refusal" },
+	])("tagged opening credential preflight $label", async ({ hold }) => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
+		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+		const refusal =
+			hold === "refusal" ? new AIError.AccountPoolUnavailableError(primaryModel.provider, undefined) : undefined;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.modelFallback": refusal === undefined,
+			"retry.usageAwareFallback": false,
+			"retry.fallbackChains": { "anthropic/*": [fallbackSelector] },
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, sessionId, options) => {
+			if (model.provider !== primaryModel.provider) return getApiKey(model, sessionId, options);
+			if (hold !== "recoverability") {
+				started.resolve();
+				await release.promise;
+			}
+			if (refusal) throw refusal;
+			return undefined;
+		});
+		vi.spyOn(modelRegistry, "missingKeyMayRecover").mockImplementation(async () => {
+			if (hold === "recoverability") {
+				started.resolve();
+				await release.promise;
+			}
+			return false;
+		});
+		const health = vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+		const requestedModels: string[] = [];
+		const current = new AgentSession({
+			agent: createFallbackAgent(primaryModel, requestedModels),
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		session = current;
+		const manager = current.sessionManager;
+		const entries = manager.getEntries().filter(entry => entry.type === "model_change");
+		const tag = "bridge-msg-1";
+		const sending = sendSessionUserInput(current, "Work while the primary is logged out", { tag });
+		try {
+			await withTimeout(started.promise, 2_000, "the tagged input did not reach the credential check");
+			expect(current.withdrawQueued([tag], { forInterrupt: true })).toEqual({ withdrawn: [], taken: [tag] });
+			release.resolve();
+			if (refusal) {
+				await expect(sending).rejects.toBe(refusal);
+			} else {
+				expect(await sending).toEqual({ handled: "prompt" });
+			}
+
+			const fallbackProbes = health.mock.calls.filter(([, options]) => options.modelId === fallbackModel.id);
+			const finalEntries = manager.getEntries().filter(entry => entry.type === "model_change");
+			if (refusal) {
+				expect(fallbackProbes).toEqual([]);
+				expect(requestedModels).toEqual([]);
+				expect(current.model?.id).toBe(primaryModel.id);
+				expect(finalEntries).toEqual(entries);
+			} else {
+				// The router serves the run on the configured fallback (R3). It reads no usage, since usage-aware fallback
+				// is off; the session still requests the keyless primary, and a route is no model_change.
+				expect({
+					probes: fallbackProbes.length,
+					requested: requestedModels,
+					model: current.model?.id,
+					requestedModel: current.requestedModel?.id,
+					entries: finalEntries.length,
+				}).toEqual({
+					probes: 0,
+					requested: [fallbackSelector],
+					model: fallbackModel.id,
+					requestedModel: primaryModel.id,
+					entries: entries.length,
+				});
+			}
+		} finally {
+			release.resolve();
+			await sending.catch(() => {});
+		}
+	});
+
 	/** Contexts sent to the model, one per request, plus the `Fallback:` notices each one carries. */
 	function recordRequests(
 		requestContexts: string[],
@@ -527,7 +629,7 @@ describe("AgentSession retry fallback", () => {
 		primaryModel: Model,
 		settings: Settings,
 		tools: AgentTool<any, any>[] = [],
-	): void {
+	): AgentSession {
 		const mock = createMockModel();
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
@@ -541,6 +643,7 @@ describe("AgentSession retry fallback", () => {
 			},
 		});
 		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		return session;
 	}
 
 	const fallbackNotices = (context: string): string[] => context.match(/Fallback: [^"\\]*/g) ?? [];
@@ -829,6 +932,116 @@ describe("AgentSession retry fallback", () => {
 		expect(fallbackNotices(requestContexts[2])).toEqual([`Fallback: ${primarySelector} → ${fallbackSelector}`]);
 	});
 
+	it.each(["steer", "followUp", "aside"] as const)(
+		"keeps the fallback notice pending when its sole %s is withdrawn before the request (retry.fallbackNotice)",
+		async kind => {
+			const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+			if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
+			const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
+			const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+			const notice = `Fallback: ${primarySelector} → ${fallbackSelector}`;
+			const requestContexts: string[] = [];
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackNotice": true,
+				"retry.fallbackChains": { default: [fallbackSelector] },
+			});
+			settings.setModelRole("default", primarySelector);
+			const current = recordRequests(
+				requestContexts,
+				model =>
+					model.provider === primaryModel.provider
+						? { throw: "overloaded_error: provider returned error 503" }
+						: { content: ["served by the fallback"] },
+				primaryModel,
+				settings,
+			);
+			const fallbackReady = Promise.withResolvers<void>();
+			const releaseFallback = Promise.withResolvers<void>();
+			const carrierReady = Promise.withResolvers<string>();
+			const releaseCarrier = Promise.withResolvers<void>();
+			const tag = "bridge-msg-1";
+			const carrierText = "question withdrawn before the request";
+			let holdFallback = true;
+			const removeGate = current.agent.addBeforeModelCall(async context => {
+				const request = JSON.stringify(context.messages);
+				if (request.includes(carrierText)) {
+					carrierReady.resolve(request);
+					await releaseCarrier.promise;
+				} else if (holdFallback && current.model?.id === fallbackModel.id) {
+					holdFallback = false;
+					fallbackReady.resolve();
+					await releaseFallback.promise;
+				}
+			});
+			const notices = () =>
+				current.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "custom_message" && entry.customType === MODEL_FALLBACK_NOTICE_TYPE);
+			const running = current.prompt("Work on the first task");
+			try {
+				await withTimeout(fallbackReady.promise, 2_000, "fallback request did not reach the gate");
+				expect(await sendSessionUserInput(current, carrierText, { deliverAs: kind, tag })).toEqual({
+					handled: "prompt",
+				});
+				releaseFallback.resolve();
+				const prepared = await withTimeout(carrierReady.promise, 2_000, "queued input did not reach the request");
+				expect(fallbackNotices(prepared)).toEqual([notice]);
+				expect(requestContexts).toHaveLength(2);
+				expect(requestContexts.every(request => fallbackNotices(request).length === 0)).toBe(true);
+				expect(notices()).toEqual([]);
+				const before = current.sessionManager
+					.getBranch()
+					.filter(entry => entry.type === "message" && entry.message.role === "assistant");
+				const result = current.withdrawQueued([tag], { forInterrupt: true });
+				const aborting = current.abort({ reason: USER_INTERRUPT_LABEL });
+				releaseCarrier.resolve();
+				await aborting;
+				await running;
+				await current.waitForIdle();
+				expect(result).toEqual({
+					withdrawn: [
+						expect.objectContaining({
+							tag,
+							queue: kind === "steer" ? "steering" : kind,
+							state: kind === "aside" ? "drained" : "dequeued",
+						}),
+					],
+					taken: [],
+				});
+				expect(requestContexts).toHaveLength(2);
+				expect(
+					current.sessionManager
+						.getBranch()
+						.filter(entry => entry.type === "message" && entry.message.role === "assistant"),
+				).toEqual(before);
+				expect(notices()).toEqual([]);
+				expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(carrierText);
+
+				await current.prompt("Work on an independent task");
+				await current.waitForIdle();
+				expect(requestContexts).toHaveLength(3);
+				expect(requestContexts[2]).toContain("Work on an independent task");
+				expect(requestContexts[2]).not.toContain(carrierText);
+				expect(fallbackNotices(requestContexts[2])).toEqual([notice]);
+				expect(notices()).toHaveLength(1);
+				await current.prompt("Continue the independent task");
+				await current.waitForIdle();
+				expect(requestContexts).toHaveLength(4);
+				expect(fallbackNotices(requestContexts[3])).toEqual([notice]);
+				expect(notices()).toHaveLength(1);
+			} finally {
+				releaseFallback.resolve();
+				releaseCarrier.resolve();
+				removeGate();
+				if (current.isStreaming) await current.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		},
+	);
+
 	it("adds no notice for a fallback move no turn was served on once the model is switched by hand (retry.fallbackNotice)", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
@@ -841,6 +1054,8 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 1,
+			// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+			"retry.maxDelayMs": 1_000,
 			"retry.fallbackNotice": true,
 			"retry.fallbackChains": { default: [fallbackSelector] },
 		});
@@ -878,6 +1093,8 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 1,
+			// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+			"retry.maxDelayMs": 1_000,
 			"retry.fallbackNotice": true,
 			"retry.fallbackChains": { default: [fallbackSelector] },
 		});
@@ -896,6 +1113,8 @@ describe("AgentSession retry fallback", () => {
 		// The move to the fallback is made, but no turn is served on it before the transcript changes.
 		await session?.prompt("First turn: every model of the chain refuses");
 		await session?.waitForIdle();
+		// Both models' cooldowns end before the new session's first turn.
+		modelRegistry.clearSuppressedSelectors();
 		await session?.newSession();
 		refuse = false;
 		await session?.prompt("First turn of the new session");
@@ -903,8 +1122,8 @@ describe("AgentSession retry fallback", () => {
 		await session?.prompt("Second turn: which model are you?");
 		await session?.waitForIdle();
 
-		// The new session runs on the model the old one moved to; its context never named the one it left.
-		expect(`${session?.model?.provider}/${session?.model?.id}`).toBe(fallbackSelector);
+		// The new session runs on its requested model; its context never named the fallback the old one moved to.
+		expect(`${session?.model?.provider}/${session?.model?.id}`).toBe(primarySelector);
 		expect(requestContexts.slice(-2).flatMap(fallbackNotices)).toEqual([]);
 	});
 
@@ -984,7 +1203,8 @@ describe("AgentSession retry fallback", () => {
 	it("keeps the rendered system prompt across a retry-fallback hop that leaves the edit mode alone", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!primaryModel || !fallbackModel) {
+		const otherModel = getBundledModel("openai", "gpt-4o");
+		if (!primaryModel || !fallbackModel || !otherModel) {
 			throw new Error("Expected bundled test models to exist");
 		}
 
@@ -1035,11 +1255,14 @@ describe("AgentSession retry fallback", () => {
 		const primaryPrompt = [`model:${primaryModel.provider}/${primaryModel.id}`];
 		expect(sentPrompts).toEqual([primaryPrompt, primaryPrompt]);
 
-		// A deliberate switch after the hop compares against the model the prompt describes, so it
-		// still renders the fallback's policy.
+		// A deliberate switch to the model the hop already sends to leaves the requests' model as it is, so it keeps
+		// the prompt the hop kept; a switch that moves the requests to another model renders that model's policy.
 		await session.setModel(fallbackModel);
+		expect(rebuilds).toBe(0);
+		expect(session.agent.state.systemPrompt).toEqual(primaryPrompt);
+		await session.setModel(otherModel);
 		expect(rebuilds).toBe(1);
-		expect(session.agent.state.systemPrompt).toEqual([`model:${fallbackModel.provider}/${fallbackModel.id}`]);
+		expect(session.agent.state.systemPrompt).toEqual([`model:${otherModel.provider}/${otherModel.id}`]);
 	});
 
 	// The hop kept the primary's prompt, but a rebuild while on the fallback (memory recall, a tool
@@ -1070,7 +1293,6 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
 
@@ -1690,9 +1912,18 @@ describe("AgentSession retry fallback", () => {
 		cfgRetryUsageReservePolicy.override(settings, "fail-closed");
 		expect(cfgRetryUsageReservePolicy.get(settings)).toBe("fail-closed");
 
-		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
+		// The run's route hook ends the run with the usage check's refusal, before it reads the usage again.
+		await session.prompt("Do not spend reserve");
+		await session.waitForIdle();
+		expect(session.lastRouteStop).toMatchObject({
+			code: "no_route",
+			retryable: false,
+			route: `${primaryModel.provider}/${primaryModel.id}`,
+		});
+		expect(session.lastRouteStop?.reason).toContain("reserve policy is fail-closed");
 		expect(confirmFallback).toHaveBeenCalledTimes(1);
-		expect(usageHealth).toHaveBeenCalledTimes(3);
+		// The first prompt's run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(4);
 	});
 	it("reselects a healthy same-provider account before considering a model fallback", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -2207,7 +2438,7 @@ describe("AgentSession retry fallback", () => {
 		expect(requestedModels).toEqual([`${fallbackModel.provider}/${fallbackModel.id}`]);
 	});
 
-	it("defers usage fallback for a queued steer until the active stream finishes", async () => {
+	it("keeps a steer queued during an active stream on the running run's route, though the primary turned to its reserve", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled queued fallback models");
@@ -2280,18 +2511,846 @@ describe("AgentSession retry fallback", () => {
 		useReserve = true;
 		await session.sendUserMessage("Queue this steer", { deliverAs: "steer" });
 
-		expect(usageHealth).toHaveBeenCalledTimes(1);
+		// The run's route hook reads the usage once more before the pre-call check.
+		expect(usageHealth).toHaveBeenCalledTimes(2);
 		expect(session.model?.id).toBe(primaryModel.id);
 
 		firstResponse.resolve({ content: ["primary stream completed"] });
 		await firstPrompt;
 		await session.waitForIdle();
 
+		// The route is fixed for the run (SrcV6 ruling 42): the steer goes on in that run, on the primary.
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
-			`${fallbackModel.provider}/${fallbackModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
 	});
+
+	it.each([
+		"steer",
+		"followUp",
+		"idle drain",
+		"coalesced independent continuation",
+		"surviving steer",
+		"newer selection",
+		"later dequeue hook",
+		"claimed preparation",
+		"held settings",
+		"accepted held settings",
+	] as const)(
+		"withdraws a queued input whose usage preflight found the primary spent, with no switch to roll back (%s)",
+		async scenario => {
+			const heldSettings = scenario === "held settings" || scenario === "accepted held settings";
+			const primary = getBundledModel("anthropic", heldSettings ? "claude-opus-5-5" : "claude-sonnet-4-5");
+			const fallback = getBundledModel("anthropic", "claude-sonnet-4-6");
+			if (!primary || !fallback) throw new Error("Expected bundled test models");
+			const fallbackSelector = formatModelString(fallback);
+			const primarySelector = formatModelString(primary);
+			const independent = scenario === "coalesced independent continuation";
+			const independentText = "Answer the independent request";
+			const tag = "bridge-msg-withdrawn";
+			const text = "Withdraw me before the queue claim";
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				includeModelInPrompt: false,
+				inlineToolDescriptors: "off",
+				"providers.cacheRetention": "long",
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "auto",
+				"retry.fallbackChains": { default: [`${fallbackSelector}:low`] },
+				"edit.modelVariants": { [fallback.id]: "replace" },
+			});
+			settings.setModelRole("default", primarySelector);
+			let depleted = false;
+			// The queued input's usage preflight reads the spent primary first; that read waits until released.
+			const spentRead = Promise.withResolvers<void>();
+			const releaseSpentRead = Promise.withResolvers<void>();
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+				if (!depleted || options.modelId !== primary.id) return { state: "healthy", accounts: [] };
+				if (agent.hasQueuedMessages()) {
+					spentRead.resolve();
+					await releaseSpentRead.promise;
+				}
+				return { state: "depleted", accounts: [] };
+			});
+			const streamStarted = Promise.withResolvers<void>();
+			const firstResponse = Promise.withResolvers<MockResponse>();
+			const requestedModels: string[] = [];
+			const mock = createMockModel({
+				responses: [
+					() => {
+						streamStarted.resolve();
+						return firstResponse.promise;
+					},
+					{ content: ["surviving input answered"] },
+				],
+			});
+			const edit: AgentTool = {
+				name: "edit",
+				label: "Edit",
+				description: "Edit a file",
+				parameters: type({}),
+				execute: async () => {
+					throw new Error("Unexpected tool call");
+				},
+			};
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [edit], messages: [] },
+				streamFn: (model, context, options) => {
+					// As in `streamSimple`, the process's model-call guards hold a request to a cooling route.
+					const held = heldModelCall(model);
+					if (held) return held;
+					requestedModels.push(formatModelString(model));
+					return mock.stream(model, context, options);
+				},
+			});
+			const rebuilding = Promise.withResolvers<void>();
+			const releaseRebuild = Promise.withResolvers<void>();
+			const laterHookStarted = Promise.withResolvers<void>();
+			const releaseLaterHook = Promise.withResolvers<void>();
+			const fallbackEvents: AgentSessionEvent[] = [];
+			let fallbackRenders = 0;
+			const current: AgentSession = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+				operatorPromptDigest: heldSettings ? "test-operator" : undefined,
+				toolRegistry: new Map([[edit.name, edit]]),
+				thinkingLevel: Effort.High,
+				rebuildSystemPrompt: async () => {
+					const active = current.model;
+					const variant = active && editVariantForModel(settings, formatModelString(active));
+					const personality = cfgPersonality.get(current.toolCallSettings ?? settings);
+					const extra = heldSettings ? [`personality:${personality}`] : [];
+					const settingsRead = new Map([[cfgPersonality, personality]]);
+					if (variant === "replace") {
+						const render = ++fallbackRenders;
+						rebuilding.resolve();
+						await releaseRebuild.promise;
+						return { systemPrompt: [`edit:replace:${render}`, ...extra], settingsRead };
+					}
+					return { systemPrompt: [`edit:${variant ?? "hashline"}`, ...extra], settingsRead };
+				},
+			});
+			session = current;
+			current.subscribe(event => {
+				if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+			});
+			await current.refreshBaseSystemPrompt();
+			if (scenario === "later dequeue hook" || heldSettings) {
+				agent.addBeforeQueuedMessageDequeueHook(async () => {
+					laterHookStarted.resolve();
+					await releaseLaterHook.promise;
+				});
+			} else if (scenario === "claimed preparation") {
+				const prepare = agent.prepareQueuedMessages!;
+				agent.prepareQueuedMessages = async (messages, signal, queue) => {
+					const preparation = await prepare(messages, signal, queue);
+					laterHookStarted.resolve();
+					await releaseLaterHook.promise;
+					return preparation;
+				};
+			}
+			const setSystemPrompt = vi.spyOn(agent, "setSystemPrompt");
+			const selectionEntries = () =>
+				current.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+			const before = selectionEntries();
+			const running = current.prompt("Start on the primary");
+			let selecting: Promise<{ switched: boolean }> | undefined;
+			try {
+				await withTimeout(streamStarted.promise, 2_000, "primary stream did not start");
+				if (heldSettings) {
+					const previous = cfgPersonality.get(settings);
+					cfgPersonality.set(settings, "friendly");
+					await current.holdToolDeclarationChange([{ setting: cfgPersonality, previous }]);
+					expect(current.sessionManager.getEntries()).toContainEqual(
+						expect.objectContaining({ type: "custom", customType: "system-prompt-hold" }),
+					);
+					expect(current.withheldPromptBuild).toContain("personality:friendly");
+					// The original model's cache remains warm. An accepted switch to a
+					// different model still makes its held settings due.
+					const touchedAt = Date.now();
+					vi.spyOn(current, "observedPromptCacheEntry").mockImplementation(() =>
+						current.model?.id === primary.id
+							? {
+									model: primary,
+									tier: "long",
+									touchedAt,
+									promptTokens: 1_000,
+									refreshMissed: false,
+									inferred: true,
+								}
+							: undefined,
+					);
+					expect(agent.state.systemPrompt).toEqual(["edit:hashline", `personality:${previous}`]);
+				}
+				depleted = true;
+				if (scenario === "idle drain" || independent) {
+					firstResponse.resolve({ content: ["primary done"] });
+					await running;
+					await current.waitForIdle();
+					await current.runModeExitTeardown(async () => {
+						agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now(), tag });
+					});
+				} else {
+					expect(
+						await sendSessionUserInput(current, text, {
+							deliverAs: scenario === "followUp" ? "followUp" : "steer",
+							tag,
+						}),
+					).toEqual({ handled: "prompt" });
+					if (scenario === "surviving steer") await current.steer("Keep this queued input");
+					firstResponse.resolve({ content: ["primary done"], usage: { input: 1_000, cacheWrite: 1_000 } });
+				}
+				await withTimeout(
+					spentRead.promise,
+					2_000,
+					"the queued input's usage preflight did not read the spent primary",
+				);
+				// R3: the preflight switches nothing. The session requests and serves the primary, on the primary's prompt.
+				expect(current.model?.id).toBe(primary.id);
+				expect(current.requestedModel?.id).toBe(primary.id);
+				expect(agent.state.systemPrompt).toEqual(
+					heldSettings ? ["edit:hashline", "personality:default"] : ["edit:hashline"],
+				);
+				if (scenario === "newer selection") {
+					// Deliberately choose the same candidate. A selection during a run writes the requested model; the run
+					// keeps its route, and the withdrawn input owns nothing of the selection.
+					selecting = current.setModel(fallback);
+					await withTimeout(selecting, 2_000, "the newer selection did not settle");
+					expect(current.requestedModel?.id).toBe(fallback.id);
+					expect(current.model?.id).toBe(primary.id);
+				}
+				if (scenario === "surviving steer") current.setThinkingLevel(Effort.Medium);
+				const laterGate = scenario === "later dequeue hook" || scenario === "claimed preparation" || heldSettings;
+				if (laterGate) {
+					// The usage preflight ends before the later gate: it cooled the spent primary and switched nothing.
+					releaseSpentRead.resolve();
+					await withTimeout(laterHookStarted.promise, 2_000, "the queue preparation gate did not start");
+					expect(agent.state.systemPrompt).toEqual(
+						heldSettings ? ["edit:hashline", "personality:default"] : ["edit:hashline"],
+					);
+					expect(modelRegistry.selectorSuppression(primarySelector)).toBeDefined();
+					if (scenario === "later dequeue hook") expect(selectionEntries()).toEqual(before);
+				}
+				if (scenario === "accepted held settings") {
+					// The input is delivered. Its request to the cooling primary is held, and the turn goes on in a new run
+					// whose route hook serves the fallback; the session still requests the primary.
+					releaseRebuild.resolve();
+					releaseLaterHook.resolve();
+					await running;
+					await current.waitForIdle();
+					expect(requestedModels).toEqual([primarySelector, fallbackSelector]);
+					expect(current.requestedModel?.id).toBe(primary.id);
+					// The route's switch renders the fallback's prompt more than once (its install, then the held settings due).
+					expect(mock.calls[1]?.context.systemPrompt?.[0]).toMatch(/^edit:replace:\d+$/);
+					expect(agent.state.systemPrompt).toContain("personality:friendly");
+					expect(fallbackEvents).toHaveLength(1);
+					return;
+				}
+				if (independent) {
+					agent.replaceMessages([
+						...agent.state.messages,
+						{ role: "user", content: independentText, timestamp: Date.now() },
+					]);
+					current.resumeAfterAskReanswer();
+				}
+
+				const result = current.withdrawQueued([tag]);
+				expect(result.withdrawn).toEqual([
+					expect.objectContaining({
+						tag,
+						state: "queued",
+						queue: scenario === "followUp" ? "followUp" : "steering",
+					}),
+				]);
+				expect(result.taken).toEqual([]);
+				releaseSpentRead.resolve();
+				releaseRebuild.resolve();
+				releaseLaterHook.resolve();
+				await selecting;
+				await running;
+				await withTimeout(current.waitForIdle(), 2_000, "session did not settle after withdrawal");
+
+				const kept = scenario === "surviving steer" || independent;
+				const explicit = scenario === "newer selection";
+				// Nothing to roll back: the requested model is the one a person chose, and the route is the router's. The
+				// surviving input goes on in a new run on the fallback while the primary cools; otherwise no run follows,
+				// and the session serves the primary until the next run's route hook chooses.
+				expect(current.requestedModel?.id).toBe(explicit ? fallback.id : primary.id);
+				expect(current.model?.id).toBe(kept ? fallback.id : primary.id);
+				expect(agent.state.systemPrompt).toEqual([
+					kept ? "edit:replace:1" : "edit:hashline",
+					...(heldSettings ? ["personality:default"] : []),
+				]);
+				expect(requestedModels).toEqual(kept ? [primarySelector, fallbackSelector] : [primarySelector]);
+				expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(text);
+				expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(text);
+				if (kept) {
+					// The route runs at its chain entry's effort; the session keeps its own level.
+					expect(current.thinkingLevel).toBe(independent ? Effort.High : Effort.Medium);
+					expect(mock.calls[1]?.options?.reasoning).toBe(Effort.Low);
+					expect(JSON.stringify(mock.calls[1].context.messages)).toContain(
+						independent ? independentText : "Keep this queued input",
+					);
+					// The route is no selection: no model_change entry, and the move is announced once.
+					expect(selectionEntries().filter(entry => entry.type === "model_change")).toEqual(
+						before.filter(entry => entry.type === "model_change"),
+					);
+					expect(fallbackEvents).toHaveLength(1);
+				} else {
+					expect(fallbackRenders).toBe(0);
+					expect(setSystemPrompt.mock.calls).not.toContainEqual([["edit:replace:1"]]);
+					const fallbackEntries = selectionEntries().filter(
+						entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE,
+					);
+					expect(fallbackEntries).toEqual([]);
+					expect(fallbackEvents).toEqual([]);
+					if (!explicit) {
+						expect(current.thinkingLevel).toBe(Effort.High);
+						expect(selectionEntries()).toEqual(before);
+					}
+					// A withdrawal during the usage read cancels the preflight, which records nothing; past that read the
+					// spent primary cools, and no input ends the cooldown.
+					expect(modelRegistry.selectorSuppression(primarySelector) !== undefined).toBe(laterGate);
+				}
+				if (heldSettings) {
+					// The first run after the primary's cooldown ends goes back to it, on its held prompt.
+					modelRegistry.clearSuppressedSelectors();
+					depleted = false;
+					await current.prompt("Check the actual prompt on the restored model");
+					expect(requestedModels).toEqual([primarySelector, primarySelector]);
+					expect(mock.calls[1]?.context.systemPrompt).toContain("personality:default");
+					expect(mock.calls[1]?.context.systemPrompt).not.toContain("personality:friendly");
+					expect(mock.calls[1]?.context.systemPrompt).toContain("edit:hashline");
+				}
+			} finally {
+				firstResponse.resolve({ content: ["primary done"] });
+				releaseSpentRead.resolve();
+				releaseRebuild.resolve();
+				releaseLaterHook.resolve();
+				await selecting?.catch(() => {});
+				await running.catch(() => {});
+			}
+		},
+	);
+
+	it.each(["withdrawn", "delivered", "newer effort", "native abort", "superseded"] as const)(
+		"a queued input's usage preflight cools the spent primary and the next run serves the fallback; a withdrawal leaves nothing to roll back (%s)",
+		async scenario => {
+			const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = getBundledModel("anthropic", "claude-sonnet-5-5");
+			if (!primary || !fallback) throw new Error("Expected bundled test models");
+			const primarySelector = formatModelString(primary);
+			const fallbackSelector = formatModelString(fallback);
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "auto",
+				"retry.fallbackChains": { default: [`${fallbackSelector}:high`] },
+			});
+			settings.setModelRole("default", primarySelector);
+			let depleted = false;
+			// For "withdrawn": the queued input's usage preflight reads the spent primary first; that read waits.
+			const spentRead = Promise.withResolvers<void>();
+			const releaseSpentRead = Promise.withResolvers<void>();
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+				if (!depleted || options.modelId !== primary.id) return { state: "healthy", accounts: [] };
+				if (scenario === "withdrawn" && agent.hasQueuedMessages()) {
+					spentRead.resolve();
+					await releaseSpentRead.promise;
+				}
+				return { state: "depleted", accounts: [] };
+			});
+			const firstStarted = Promise.withResolvers<void>();
+			const releaseFirst = Promise.withResolvers<void>();
+			const resolvingCredential = Promise.withResolvers<AbortSignal | undefined>();
+			const releaseCredential = Promise.withResolvers<string>();
+			const mock = createMockModel({
+				responses: [
+					async () => {
+						firstStarted.resolve();
+						await releaseFirst.promise;
+						return { content: ["primary answered"] };
+					},
+					{ content: ["fallback answered"] },
+				],
+			});
+			const agent = new Agent({
+				initialState: { model: primary, systemPrompt: ["Test"], tools: [], messages: [] },
+				getApiKey: model =>
+					model.id === fallback.id
+						? ({ signal }) => {
+								resolvingCredential.resolve(signal);
+								return releaseCredential.promise;
+							}
+						: "test-key",
+				// As in `streamSimple`, the process's model-call guards hold a request to a cooling route.
+				streamFn: (model, context, options) => heldModelCall(model) ?? mock.stream(model, context, options),
+			});
+			const current = new AgentSession({
+				agent,
+				settings,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(),
+				thinkingLevel: Effort.Low,
+			});
+			session = current;
+			const fallbackEvents: AgentSessionEvent[] = [];
+			current.subscribe(event => {
+				if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+			});
+			const fallbackEntries = () =>
+				current.sessionManager
+					.getEntries()
+					.filter(entry => entry.type === "model_change" && entry.role === EPHEMERAL_MODEL_CHANGE_ROLE);
+			const tag = "bridge-msg-credential";
+			const text = "chillax before answering the queued question";
+			const firstQueueClaim = Promise.withResolvers<void>();
+			const releaseFirstClaim = Promise.withResolvers<void>();
+			const detachments: (() => void)[] = [];
+			if (scenario === "superseded") {
+				const onQueueChange = agent.onQueueChange.bind(agent);
+				vi.spyOn(agent, "onQueueChange").mockImplementation(listener => {
+					const detach = vi.fn(onQueueChange(listener));
+					detachments.push(detach);
+					return detach;
+				});
+				agent.addBeforeQueuedMessageDequeueHook(async () => {
+					firstQueueClaim.resolve();
+					await releaseFirstClaim.promise;
+				});
+			}
+			const running = current.prompt("Start on the primary");
+			try {
+				await withTimeout(firstStarted.promise, 2_000, "the primary request did not start");
+				depleted = true;
+				if (scenario !== "superseded") {
+					expect(await sendSessionUserInput(current, text, { tag, deliverAs: "followUp" })).toEqual({
+						handled: "prompt",
+					});
+				}
+				releaseFirst.resolve();
+				if (scenario === "withdrawn") {
+					// Withdrawn while its preflight reads the spent primary: the cancelled preflight cools nothing and
+					// switches nothing, so no fallback is served and there is nothing to roll back.
+					await withTimeout(
+						spentRead.promise,
+						2_000,
+						"the queued input's usage preflight did not read the primary",
+					);
+					expect(current.withdrawQueued([tag]).withdrawn).toEqual([
+						expect.objectContaining({ tag, state: "queued", queue: "followUp" }),
+					]);
+					releaseSpentRead.resolve();
+					await running;
+					await current.waitForIdle();
+					expect({
+						model: current.model?.id,
+						requested: current.requestedModel?.id,
+						events: fallbackEvents.length,
+						entries: fallbackEntries().length,
+						calls: mock.calls.length,
+						cooling: modelRegistry.selectorSuppression(primarySelector) !== undefined,
+					}).toEqual({
+						model: primary.id,
+						requested: primary.id,
+						events: 0,
+						entries: 0,
+						calls: 1,
+						cooling: false,
+					});
+					expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(tag);
+					return;
+				}
+				if (scenario === "superseded") {
+					await running;
+					await current.waitForIdle();
+					await current.runModeExitTeardown(async () => {
+						agent.followUp({ role: "user", content: text, timestamp: Date.now(), tag });
+					});
+					await withTimeout(firstQueueClaim.promise, 2_000, "the drained input did not reach dequeue");
+					// The drain's usage preflight ended before the claim: it cooled the primary, switched nothing, and
+					// its queue listener ended with it.
+					expect(detachments).toHaveLength(1);
+					expect(detachments[0]).toHaveBeenCalledTimes(1);
+					await current.setModel(primary);
+					expect(
+						await sendSessionUserInput(current, "Steering after the explicit model selection", {
+							tag: "bridge-msg-after-selection",
+							deliverAs: "steer",
+						}),
+					).toEqual({ handled: "prompt" });
+					releaseFirstClaim.resolve();
+				}
+				const credentialSignal = await withTimeout(
+					resolvingCredential.promise,
+					2_000,
+					"the fallback request did not reach credentials",
+				);
+				// The request to the cooling primary is held, and the turn goes on in a new run whose route hook installs
+				// the fallback and announces it before the request. The session still requests the primary.
+				expect({
+					model: current.model?.id,
+					requested: current.requestedModel?.id,
+					events: fallbackEvents.length,
+					entries: fallbackEntries().length,
+					calls: mock.calls.length,
+				}).toEqual({ model: fallback.id, requested: primary.id, events: 1, entries: 0, calls: 1 });
+				if (scenario === "newer effort") current.setThinkingLevel(Effort.Medium);
+
+				if (scenario === "native abort") {
+					const aborting = current.abort({ reason: USER_INTERRUPT_LABEL });
+					depleted = false;
+					releaseCredential.resolve("test-key");
+					await aborting;
+					expect(credentialSignal?.aborted).toBe(true);
+				} else {
+					releaseCredential.resolve("test-key");
+				}
+				await running;
+				await current.waitForIdle();
+
+				const delivered = scenario !== "native abort";
+				// Nothing to roll back: the route the router installed serves until the next run chooses, and the session
+				// still requests the primary. A route is no selection, so no model_change entry is written.
+				expect({
+					model: current.model?.id,
+					requested: current.requestedModel?.id,
+					events: fallbackEvents.length,
+					entries: fallbackEntries().length,
+					calls: mock.calls.length,
+					sent: JSON.stringify(mock.calls[1]?.context.messages ?? []).includes(text),
+				}).toEqual({
+					model: fallback.id,
+					requested: primary.id,
+					events: 1,
+					entries: 0,
+					calls: delivered ? 2 : 1,
+					sent: delivered,
+				});
+				if (scenario === "delivered" || scenario === "newer effort") {
+					// The fallback route runs at its chain entry's effort; the session's own level is the requested model's.
+					expect({
+						reasoning: mock.calls[1]?.options?.reasoning,
+						thinkingLevel: current.thinkingLevel,
+					}).toEqual({
+						reasoning: Effort.High,
+						thinkingLevel: scenario === "newer effort" ? Effort.Medium : Effort.Low,
+					});
+				}
+				// Each queued preflight's queue listener ends with it, once.
+				for (const detach of detachments) expect(detach).toHaveBeenCalledTimes(1);
+			} finally {
+				releaseFirst.resolve();
+				releaseFirstClaim.resolve();
+				releaseSpentRead.resolve();
+				releaseCredential.resolve("test-key");
+				if (current.isStreaming) await current.abort({ reason: USER_INTERRUPT_LABEL });
+				await running;
+			}
+		},
+	);
+
+	it("leaves the requested model and its view alone when a queued input is withdrawn during its usage preflight, then serves the SDK-fitted fallback", async () => {
+		const catalogSettings = Settings.isolated({ extendedContext: false });
+		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings: catalogSettings });
+		const primary = modelRegistry.find("openai", "gpt-4o-mini");
+		const fallback = modelRegistry.find("openai", "gpt-5.6-terra");
+		if (!primary || !fallback) throw new Error("Expected bundled test models");
+		expect(fallback.contextWindow).toBe(272_000);
+		const settings = Settings.isolated({
+			extendedContext: true,
+			"compaction.enabled": false,
+			"retry.usageAwareFallback": true,
+			"retry.usageReservePolicy": "auto",
+			"retry.fallbackChains": { default: [`${formatModelString(fallback)}:high`] },
+		});
+		settings.setModelRole("default", formatModelString(primary));
+		let depleted = false;
+		// The queued input's usage preflight reads the spent primary first; that read waits until released.
+		const spentRead = Promise.withResolvers<void>();
+		const releaseSpentRead = Promise.withResolvers<void>();
+		vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) => {
+			if (!depleted || options.modelId !== primary.id) return { state: "healthy", accounts: [] };
+			if (current.agent.hasQueuedMessages()) {
+				spentRead.resolve();
+				await releaseSpentRead.promise;
+			}
+			return { state: "depleted", accounts: [] };
+		});
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<MockResponse>();
+		const resolvingCredential = Promise.withResolvers<AbortSignal | undefined>();
+		const releaseCredential = Promise.withResolvers<string>();
+		const mock = createMockModel({
+			responses: [
+				() => {
+					firstStarted.resolve();
+					return releaseFirst.promise;
+				},
+				{ content: ["next question answered"] },
+			],
+		});
+		const { session: current } = await createAgentSession({
+			...gatewaySessionOptions(tempDir),
+			modelRegistry,
+			settings,
+			model: primary,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			contextFiles: [],
+			skills: [],
+			toolNames: ["read"],
+			getApiKey: model =>
+				model.id === fallback.id
+					? ({ signal }) => {
+							resolvingCredential.resolve(signal);
+							return releaseCredential.promise;
+						}
+					: "test-key",
+		});
+		session = current;
+		const priorModel = current.model;
+		if (!priorModel) throw new Error("Expected an initial model");
+		const requests: Model[] = [];
+		current.agent.streamFn = (model, context, options) => {
+			// As in `streamSimple`, the process's model-call guards hold a request to a cooling route.
+			const held = heldModelCall(model);
+			if (held) return held;
+			requests.push(model);
+			return mock.stream(model, context, options);
+		};
+		const fallbackEvents: AgentSessionEvent[] = [];
+		current.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+		const selectionEntries = () =>
+			current.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change");
+		const before = selectionEntries();
+		const tag = "bridge-msg-fitted-fallback";
+		const text = "Answer the queued question";
+		const running = current.prompt("Start on the primary");
+		try {
+			await withTimeout(firstStarted.promise, 2_000, "the primary request did not start");
+			depleted = true;
+			expect(await sendSessionUserInput(current, text, { tag, deliverAs: "followUp" })).toEqual({
+				handled: "prompt",
+			});
+			releaseFirst.resolve({ content: ["primary answered"] });
+			await withTimeout(spentRead.promise, 2_000, "the queued input's usage preflight did not read the primary");
+			expect(current.withdrawQueued([tag]).withdrawn).toEqual([
+				expect.objectContaining({ tag, state: "queued", queue: "followUp" }),
+			]);
+			releaseSpentRead.resolve();
+			await running;
+			await current.waitForIdle();
+
+			// R3: the cancelled preflight switched nothing, so nothing is left to roll back: the very model object stays.
+			expect(current.model).toBe(priorModel);
+			expect(current.requestedModel?.id).toBe(primary.id);
+			expect(selectionEntries()).toEqual(before);
+			expect(fallbackEvents).toEqual([]);
+			expect(JSON.stringify(current.sessionManager.getBranch())).not.toContain(tag);
+			expect(requests).toEqual([priorModel]);
+
+			// The next run's route hook passes over the spent primary and serves the SDK-fitted fallback, whose
+			// request waits for its credential; the session still requests the primary and records no selection.
+			const next = current.prompt("Answer a new question on the fallback");
+			await withTimeout(resolvingCredential.promise, 2_000, "the fitted fallback request did not reach credentials");
+			expect(current.model).toMatchObject({ id: fallback.id, contextWindow: 1_050_000 });
+			expect(current.requestedModel?.id).toBe(primary.id);
+			expect(selectionEntries()).toEqual(before);
+			expect(fallbackEvents).toHaveLength(1);
+			releaseCredential.resolve("test-key");
+			await next;
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).toMatchObject({ id: fallback.id, contextWindow: 1_050_000 });
+			expect(JSON.stringify(mock.calls[1]?.context.messages)).not.toContain(text);
+		} finally {
+			releaseFirst.resolve({ content: ["primary answered"] });
+			releaseSpentRead.resolve();
+			releaseCredential.resolve("test-key");
+			if (current.isStreaming) await current.abort({ reason: USER_INTERRUPT_LABEL });
+			await running;
+		}
+	});
+
+	it.each(["compaction-queued-message", "auto-continue-queued-message", "frame-rescue-queued-message"] as const)(
+		"withdraws the only input of a %s continuation during its usage preflight, which switches nothing",
+		async source => {
+			const primary = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallback = getBundledModel("anthropic", "claude-sonnet-4-6");
+			if (!primary || !fallback) throw new Error("Expected bundled test models");
+			const settings = Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.autoContinue": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.thresholdTokens": 150_000,
+				"retry.usageAwareFallback": true,
+				"retry.usageReservePolicy": "auto",
+				"retry.fallbackChains": { default: [`${formatModelString(fallback)}:low`] },
+				"edit.modelVariants": { [fallback.id]: "replace" },
+			});
+			settings.setModelRole("default", formatModelString(primary));
+			// The continuation's usage preflight reads the spent primary; that read waits until released.
+			const spentRead = Promise.withResolvers<void>();
+			const releaseSpentRead = Promise.withResolvers<void>();
+			vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+				if (options.modelId !== primary.id) return { state: "healthy", accounts: [] };
+				if (agent.hasQueuedMessages()) {
+					spentRead.resolve();
+					await releaseSpentRead.promise;
+				}
+				return { state: "depleted", accounts: [] };
+			});
+			const manager = SessionManager.inMemory(tempDir.path());
+			const reply: AssistantMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "A completed answer" }],
+				provider: primary.provider,
+				api: primary.api,
+				model: primary.id,
+				stopReason: "stop",
+				usage: { ...emptyUsage(), input: 190_000, output: 200, totalTokens: 190_200 },
+				timestamp: Date.now(),
+			};
+			const earlier: Message[] = [
+				{ role: "user", content: "Initial request", timestamp: reply.timestamp - 4 },
+				{ ...reply, usage: emptyUsage(), timestamp: reply.timestamp - 3 },
+				{ role: "user", content: "Please summarize this work", timestamp: reply.timestamp - 2 },
+			];
+			for (const message of earlier) manager.appendMessage(message);
+			const mock = createMockModel({ responses: [{ content: ["Unexpected continuation"] }] });
+			const edit: AgentTool = {
+				name: "edit",
+				label: "Edit",
+				description: "Edit a file",
+				parameters: type({}),
+				execute: async () => {
+					throw new Error("Unexpected tool call");
+				},
+			};
+			const agent = new Agent({
+				initialState: {
+					model: primary,
+					systemPrompt: ["edit:hashline"],
+					tools: [edit],
+					messages: [...earlier, reply],
+				},
+				getApiKey: () => "test-key",
+				streamFn: mock.stream,
+			});
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("session_before_compact", async ({ preparation }) => ({
+						compaction: {
+							summary: "Compacted earlier messages",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+							details: {},
+						},
+					}));
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+				"compaction-short-circuit",
+			);
+			const rebuilding = Promise.withResolvers<void>();
+			const releaseRebuild = Promise.withResolvers<void>();
+			const current: AgentSession = new AgentSession({
+				agent,
+				settings,
+				modelRegistry,
+				sessionManager: manager,
+				extensionRunner: new ExtensionRunner([extension], runtime, tempDir.path(), manager, modelRegistry),
+				toolRegistry: new Map([[edit.name, edit]]),
+				rebuildSystemPrompt: async () => {
+					if (current.model?.id !== fallback.id) return { systemPrompt: ["edit:hashline"] };
+					rebuilding.resolve();
+					await releaseRebuild.promise;
+					return { systemPrompt: ["edit:replace"] };
+				},
+			});
+			session = current;
+			await current.refreshBaseSystemPrompt();
+			vi.spyOn(current, "getContextUsage").mockReturnValue({ tokens: 1_000, contextWindow: 200_000, percent: 0.5 });
+			if (source === "frame-rescue-queued-message")
+				vi.spyOn(compaction, "prepareCompaction").mockReturnValue(undefined);
+			if (source === "auto-continue-queued-message") {
+				current.setGoalModeState({
+					enabled: true,
+					mode: "active",
+					goal: {
+						id: "finish-compaction",
+						objective: "Continue the work after compaction",
+						status: "active",
+						tokensUsed: 0,
+						timeUsedSeconds: 0,
+						createdAt: reply.timestamp,
+						updatedAt: reply.timestamp,
+					},
+				});
+			}
+			const tag = "bridge-msg-compaction";
+			const text = "Withdraw the input that would start the next turn";
+			const fallbackEvents: AgentSessionEvent[] = [];
+			const queueInput = () => agent.steer({ role: "user", content: text, tag, timestamp: Date.now() });
+			const detach = current.subscribe(event => {
+				if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+				if (event.type !== "auto_compaction_end" || event.aborted) return;
+				if (source === "auto-continue-queued-message") {
+					// The compaction tail sees an empty queue. The scheduled auto-continue
+					// then sees the input on its own next-microtask poll.
+					const peek = agent.peekFollowUpQueue.bind(agent);
+					vi.spyOn(agent, "peekFollowUpQueue").mockImplementationOnce(() => {
+						queueMicrotask(queueInput);
+						return peek();
+					});
+				} else queueInput();
+			});
+			try {
+				const didSchedule = Promise.withResolvers<void>();
+				vi.spyOn(logger, "debug").mockImplementation((message, fields) => {
+					if (message === "agent.continue scheduled" && fields?.source === source) didSchedule.resolve();
+				});
+				agent.emitExternalEvent({ type: "message_end", message: reply });
+				agent.emitExternalEvent({ type: "agent_end", messages: [reply] });
+				await withTimeout(didSchedule.promise, 2_000, `${source} was not scheduled after compaction`);
+				await withTimeout(spentRead.promise, 2_000, `${source} did not read the spent primary before its run`);
+				// R3: the preflight switches nothing, so withdrawing its only input leaves no fallback to cancel.
+				expect(current.model?.id).toBe(primary.id);
+				expect(current.withdrawQueued([tag]).withdrawn).toEqual([
+					expect.objectContaining({ tag, state: "queued" }),
+				]);
+				releaseSpentRead.resolve();
+				releaseRebuild.resolve();
+				await current.waitForIdle();
+				expect(current.model?.id).toBe(primary.id);
+				expect(current.requestedModel?.id).toBe(primary.id);
+				expect(fallbackEvents).toEqual([]);
+				expect(manager.getEntries()).not.toContainEqual(
+					expect.objectContaining({ type: "model_change", role: EPHEMERAL_MODEL_CHANGE_ROLE }),
+				);
+				expect(JSON.stringify(manager.getBranch())).not.toContain(text);
+				expect(mock.calls).toEqual([]);
+				// The cancelled preflight recorded nothing: the primary does not cool.
+				expect(modelRegistry.selectorSuppression(formatModelString(primary))).toBeUndefined();
+			} finally {
+				releaseSpentRead.resolve();
+				releaseRebuild.resolve();
+				detach();
+			}
+		},
+	);
 
 	it("answers queued steering after its usage preflight is interrupted", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -2471,7 +3530,14 @@ describe("AgentSession retry fallback", () => {
 			modelRegistry,
 		});
 
-		await expect(session.prompt("Do not spend reserve")).rejects.toThrow("reserve policy is fail-closed");
+		await session.prompt("Do not spend reserve");
+		await session.waitForIdle();
+		expect(session.lastRouteStop).toMatchObject({
+			code: "no_route",
+			retryable: false,
+			route: `${primaryModel.provider}/${primaryModel.id}`,
+		});
+		expect(session.lastRouteStop?.reason).toContain("reserve policy is fail-closed");
 	});
 
 	it("does not degrade Fireworks Fast or retry a chain after queued fail-closed preflight", async () => {
@@ -2548,7 +3614,8 @@ describe("AgentSession retry fallback", () => {
 		await firstPrompt;
 		await session.waitForIdle();
 
-		expect(usageHealth).toHaveBeenCalledTimes(2);
+		// The run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(3);
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 		expect(session.model?.id).toBe(primaryModel.id);
 		expect(agent.hasQueuedMessages()).toBe(true);
@@ -2617,7 +3684,8 @@ describe("AgentSession retry fallback", () => {
 		await session.prompt("Retry this empty response");
 		await session.waitForIdle();
 
-		expect(usageHealth).toHaveBeenCalledTimes(2);
+		// The run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(3);
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 	});
 
@@ -2692,10 +3760,11 @@ describe("AgentSession retry fallback", () => {
 		await session.prompt("Use the tool");
 		await session.waitForIdle();
 
-		expect(usageHealth).toHaveBeenCalledTimes(2);
+		// The run's route hook reads the usage once more before the pre-call checks.
+		expect(usageHealth).toHaveBeenCalledTimes(3);
 		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
 	});
-	it("rechecks fail-closed usage health when prompt setup changes the model", async () => {
+	it("checks fail-closed usage health on the model prompt setup switches to", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const setupTarget = getBundledModel("anthropic", "claude-sonnet-4-6");
 		if (!primaryModel || !setupTarget) throw new Error("Expected bundled setup-handoff models");
@@ -2752,8 +3821,11 @@ describe("AgentSession retry fallback", () => {
 
 		await session.prompt("Change models during setup");
 
-		expect(usageHealth).toHaveBeenCalledTimes(2);
-		expect(usageChecks).toEqual([primaryModel.id, setupTarget.id]);
+		// The only check is the run's route hook's, on the model setup switched to: the fail-closed reserve passes over
+		// the only candidate, so the run ends with the route stop `no_route` before any pre-call check or request.
+		expect(usageHealth).toHaveBeenCalledTimes(1);
+		expect(usageChecks).toEqual([setupTarget.id]);
+		expect(session.lastRouteStop?.code).toBe("no_route");
 		expect(requestedModels).toEqual([]);
 	});
 
@@ -2812,7 +3884,12 @@ describe("AgentSession retry fallback", () => {
 		await healthStarted.promise;
 		await session.setModelTemporary(selectedModel, undefined, { ephemeral: true });
 		releaseHealth.resolve();
-		await expect(prompting).rejects.toThrow(`reserve reached for ${selectedModel.provider}/${selectedModel.id}`);
+		await prompting;
+		await session.waitForIdle();
+		expect(session.lastRouteStop?.code).toBe("no_route");
+		expect(session.lastRouteStop?.reason).toContain(
+			`reserve reached for ${selectedModel.provider}/${selectedModel.id}`,
+		);
 
 		expect(usageHealth).toHaveBeenCalledTimes(2);
 		expect(usageChecks).toEqual([primaryModel.id, selectedModel.id]);
@@ -2840,118 +3917,6 @@ describe("AgentSession retry fallback", () => {
 		await expect(session.prompt("No model configured")).rejects.toThrow("No model selected");
 		expect(dropped).toEqual(["No model configured"]);
 		expect(agent.state.isStreaming).toBe(false);
-	});
-
-	it("continues a startup-owned role fallback chain from the active fallback", async () => {
-		const firstFallback = getBundledModel("openai", "gpt-4o-mini");
-		const secondFallback = getBundledModel("openai", "gpt-4o");
-		if (!firstFallback || !secondFallback) {
-			throw new Error("Expected bundled fallback models to exist");
-		}
-
-		const requestedModels: string[] = [];
-		const fallbackAppliedEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
-		const mock = createMockModel();
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: {
-				model: firstFallback,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: [],
-			},
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				if (model.provider === firstFallback.provider && model.id === firstFallback.id) {
-					mock.push({ throw: "overloaded_error: provider returned error 503" });
-				} else if (model.provider === secondFallback.provider && model.id === secondFallback.id) {
-					mock.push({ content: ["Recovered on the remaining fallback"] });
-				} else {
-					throw new Error(
-						`Unexpected model requested during startup fallback test: ${model.provider}/${model.id}`,
-					);
-				}
-				return mock.stream(model, context, options);
-			},
-		});
-
-		const primarySelector = "missing-provider/missing-model";
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.baseDelayMs": 5,
-			"retry.fallbackChains": {
-				slow: [`${firstFallback.provider}/${firstFallback.id}`, `${secondFallback.provider}/${secondFallback.id}`],
-			},
-		});
-		settings.setModelRole("slow", primarySelector);
-
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			initialRetryFallback: {
-				role: "slow",
-				originalSelector: primarySelector,
-				originalThinkingLevel: undefined,
-			},
-		});
-		// Startup-owned: selected before the session ran, so it owns every turn
-		// from the first request — there is no earlier model's work to misattribute.
-		expect(session.servingModel).toEqual({
-			selector: `${firstFallback.provider}/${firstFallback.id}`,
-			modelIdentity: `${firstFallback.provider}/${firstFallback.id}`,
-			thinkingLevel: undefined,
-			isFallback: true,
-			contextWindow: firstFallback.contextWindow,
-		});
-
-		const swapProbe: Array<ServingModel | undefined> = [];
-		const observed = session;
-		observed.subscribe(event => {
-			if (event.type === "retry_fallback_applied") {
-				fallbackAppliedEvents.push(event);
-				swapProbe.push(observed.servingModel);
-			}
-		});
-
-		await session.prompt("Continue the startup fallback chain");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual([
-			`${firstFallback.provider}/${firstFallback.id}`,
-			`${secondFallback.provider}/${secondFallback.id}`,
-		]);
-		expect(session.model?.provider).toBe(secondFallback.provider);
-		expect(session.model?.id).toBe(secondFallback.id);
-		expect(fallbackAppliedEvents).toEqual([
-			{
-				type: "retry_fallback_applied",
-				from: `${firstFallback.provider}/${firstFallback.id}`,
-				to: `${secondFallback.provider}/${secondFallback.id}`,
-				role: "slow",
-				reason: expect.stringContaining("overloaded_error: provider returned error 503"),
-			},
-		]);
-		// Nothing had served when the chain advanced, so there was no earlier work
-		// to miscredit and the candidate being attempted is the only answer — but
-		// it is still reported as fallback-routed.
-		expect(swapProbe).toEqual([
-			{
-				selector: `${secondFallback.provider}/${secondFallback.id}`,
-				modelIdentity: `${secondFallback.provider}/${secondFallback.id}`,
-				thinkingLevel: undefined,
-				isFallback: true,
-				contextWindow: secondFallback.contextWindow,
-			},
-		]);
-		expect(session.servingModel).toEqual({
-			selector: `${secondFallback.provider}/${secondFallback.id}`,
-			modelIdentity: `${secondFallback.provider}/${secondFallback.id}`,
-			thinkingLevel: undefined,
-			isFallback: true,
-			contextWindow: secondFallback.contextWindow,
-		});
 	});
 
 	it("keeps advisor fallback recovery on its role chain when another role shares its model", async () => {
@@ -3236,12 +4201,16 @@ describe("AgentSession retry fallback", () => {
 			await session.prompt("review after primary cooldown expires");
 			await session.waitForIdle();
 
-			expect(requestedModels).toEqual([
-				primarySelector,
-				fallbackSelector,
-				compatible ? primarySelector : fallbackSelector,
-			]);
-			expect(advisor.state.model.id).toBe(compatible ? primary.id : fallback.id);
+			// The first batch after the requested model's cooldown goes back to it (R3), a foreign one too: it gets a
+			// context it reads, without the native history it cannot replay; a compatible one replays that history.
+			expect(requestedModels).toEqual([primarySelector, fallbackSelector, primarySelector]);
+			expect(advisor.state.model.id).toBe(primary.id);
+			if (!compatible) {
+				const sent = JSON.stringify(advisorMock.calls.at(-1)!.context.messages);
+				expect(sent).not.toContain("native-advisor-transition-state");
+				expect(sent).toContain("review after primary cooldown expires");
+				return;
+			}
 			const wire = JSON.stringify(
 				buildParams(
 					advisor.state.model as Model<"openai-responses">,
@@ -5681,7 +6650,7 @@ describe("AgentSession retry fallback", () => {
 		]);
 	});
 
-	it("falls back on structured classifier refusals and pins the fallback", async () => {
+	it("falls back on structured classifier refusals, and returns to the primary once the refusal's cooldown ends", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) {
@@ -5734,7 +6703,6 @@ describe("AgentSession retry fallback", () => {
 			"retry.fallbackChains": {
 				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
 			},
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
 
@@ -5783,14 +6751,18 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.provider).toBe(fallbackModel.provider);
 		expect(session.model?.id).toBe(fallbackModel.id);
 
+		// The refusal's cooldown ends: the next turn returns to the requested model, which refuses again, and the walk
+		// moves that turn to the fallback once more.
 		now += 10 * 60 * 1000;
-		await session.prompt("Next turn stays pinned on fallback");
+		await session.prompt("Next turn returns to the primary");
 		await session.waitForIdle();
 
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 	});
@@ -5894,7 +6866,6 @@ describe("AgentSession retry fallback", () => {
 						`${fallbackModel.provider}/${fallbackModel.id}`,
 					],
 				},
-				"retry.fallbackRevertPolicy": "cooldown-expiry",
 			});
 			settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
 
@@ -6139,7 +7110,13 @@ describe("AgentSession retry fallback", () => {
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
 				if (model.provider === primaryModel.provider && model.id === primaryModel.id) {
-					mock.push({ throw: "overloaded_error: provider returned error 503" });
+					// The 503 cools the primary (45 to 75 s); once that cooldown ends, the walk goes back to it, and it answers.
+					const primaryRequests = requestedModels.filter(entry => entry === requestedModels[0]).length;
+					mock.push(
+						primaryRequests === 1
+							? { throw: "overloaded_error: provider returned error 503" }
+							: { content: ["primary answered once its cooldown ended"] },
+					);
 				} else if (model.provider === firstFallback.provider && model.id === firstFallback.id) {
 					mock.push({
 						stopReason: "error",
@@ -6151,6 +7128,8 @@ describe("AgentSession retry fallback", () => {
 						errorMessage: refusalMessage,
 					});
 				} else if (model.provider === secondFallback.provider && model.id === secondFallback.id) {
+					// The primary's cooldown ends while the second fallback answers.
+					now += 2 * 60 * 1000;
 					mock.push({
 						stopReason: "error",
 						stopDetails: {
@@ -6195,37 +7174,35 @@ describe("AgentSession retry fallback", () => {
 			}
 		});
 
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 		await session.prompt("Walk the chain once the budget is spent");
 		await session.waitForIdle();
 
 		// The budget bounds same-model retries against a failing provider; it does not stop a
 		// refusal from reaching the rest of the chain, which is one request per model and often
-		// answers. The walk is bounded by the chain instead: every model is tried exactly once.
+		// answers. The walk is bounded by the chain instead: every fallback is tried exactly once,
+		// and the walk after the last refusal goes back to the requested model, whose cooldown has ended.
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${firstFallback.provider}/${firstFallback.id}`,
 			`${secondFallback.provider}/${secondFallback.id}`,
+			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
 		expect(fallbackAppliedEvents.map(event => `${event.from} -> ${event.to}`)).toEqual([
 			`${primaryModel.provider}/${primaryModel.id} -> ${firstFallback.provider}/${firstFallback.id}`,
 			`${firstFallback.provider}/${firstFallback.id} -> ${secondFallback.provider}/${secondFallback.id}`,
 		]);
 		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({
-			type: "auto_retry_end",
-			success: false,
-			attempt: 1,
-			finalError: refusalMessage,
-		});
-		// Both superseded attempts — the provider error and the first refusal — are aggregated
-		// onto the one terminal event, so the transcript renders a single error rather than a row
-		// per model the walk tried.
-		expect(retryEndEvents[0]?.retryErrors).toHaveLength(2);
+		expect(retryEndEvents[0]).toMatchObject({ type: "auto_retry_end", success: true });
+		// The provider error and both refusals are aggregated onto the one terminal event, so the
+		// transcript renders them as recovered rather than a row per model the walk tried.
+		expect(retryEndEvents[0]?.retryErrors).toHaveLength(3);
 		for (const retryError of retryEndEvents[0]?.retryErrors ?? []) {
 			expect(retryError.retryRecovery).toMatchObject({
 				kind: "auto-retry",
 				recovery: "model",
-				status: "superseded",
+				status: "recovered",
 			});
 		}
 	});
@@ -6340,6 +7317,9 @@ describe("AgentSession retry fallback", () => {
 			settings,
 			modelRegistry,
 		});
+		// A classifier refusal cools the model that refused for five minutes; each later turn here starts after them.
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 
 		await session.prompt("Both chains point at each other");
 		await session.waitForIdle();
@@ -6352,16 +7332,18 @@ describe("AgentSession retry fallback", () => {
 			return message?.role === "assistant" ? message.content : undefined;
 		};
 
-		// The walk belongs to that turn. A turn that ended on the walk's last refusal must not carry
-		// its record into the next prompt: there the model the session is on declines again, and the
-		// other model, which would now answer, has to be asked rather than skipped as already tried.
+		// The walk belongs to that turn. Once the refusals' cooldowns end, the next turn starts on the requested model
+		// again, which declines, and the other model, which would now answer, has to be asked rather than skipped as
+		// already tried.
+		now += 10 * 60 * 1000;
 		await session.prompt("Ask again");
 		await session.waitForIdle();
-		expect(requestedModels.slice(2)).toEqual([selectorB, selectorA]);
+		expect(requestedModels.slice(2)).toEqual([selectorA, selectorB]);
 		expect(lastReply(session)).toEqual([{ type: "text", text: "answered request 4" }]);
 
 		// The same holds for a turn an extension starts, which does not go through prompt()'s
 		// per-prompt reset, after a turn whose walk ended in an answer rather than a refusal.
+		now += 10 * 60 * 1000;
 		await session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
 			{ triggerTurn: true },
@@ -6524,8 +7506,12 @@ describe("AgentSession retry fallback", () => {
 		expect(getLastAssistantMessage(session).content).toEqual([
 			{ type: "text", text: "Answered on the next chain entry" },
 		]);
-		const modelChanges = sessionManager.getEntries().filter(entry => entry.type === "model_change");
-		expect(modelChanges.at(-1)).toMatchObject({ model: nextSelector, role: "fallback" });
+		// The transcript records only the requested model; each reply records the route that answered it.
+		const modelChanges = sessionManager
+			.getEntries()
+			.flatMap(entry => (entry.type === "model_change" ? [entry.model] : []));
+		expect(modelChanges).not.toContain(fallbackSelector);
+		expect(modelChanges).not.toContain(nextSelector);
 	});
 
 	it("starts a fresh refusal walk on the next turn after an abort cut the previous one short", async () => {
@@ -6543,7 +7529,8 @@ describe("AgentSession retry fallback", () => {
 		const requestedModels: string[] = [];
 		// What each request does, in order: the first prompt is declined on A and on A's two
 		// same-model retries, and its fallback's request is still waiting when the user aborts; the
-		// next prompt is declined on B and B's two retries, and then answered on A.
+		// next turn, after A's refusal cooldown ends, starts on the requested model A again, is
+		// declined there and on A's two retries, and is then answered on B.
 		const script = ["decline", "decline", "decline", "wait", "decline", "decline", "decline", "answer"];
 		const fallbackRequestStarted = Promise.withResolvers<void>();
 		const mock = createMockModel();
@@ -6586,6 +7573,8 @@ describe("AgentSession retry fallback", () => {
 			settings,
 			modelRegistry,
 		});
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
 
 		const firstPrompt = session.prompt("Refused, then aborted on the fallback");
 		await fallbackRequestStarted.promise;
@@ -6593,13 +7582,14 @@ describe("AgentSession retry fallback", () => {
 		await firstPrompt;
 		expect(requestedModels).toEqual([selectorA, selectorA, selectorA, selectorB]);
 
+		now += 10 * 60 * 1000;
 		await session.sendCustomMessage(
 			{ customType: "test-nudge", content: "Carry on", display: false },
 			{ triggerTurn: true },
 		);
 		await session.waitForIdle();
 
-		expect(requestedModels.slice(4)).toEqual([selectorB, selectorB, selectorB, selectorA]);
+		expect(requestedModels.slice(4)).toEqual([selectorA, selectorA, selectorA, selectorB]);
 		const reply = session.agent.state.messages.at(-1);
 		expect(reply?.role === "assistant" ? reply.content : undefined).toEqual([
 			{ type: "text", text: "answered after the abort" },
@@ -7557,7 +8547,6 @@ describe("AgentSession retry fallback", () => {
 			"retry.fallbackChains": {
 				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
 			},
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
 
@@ -7642,7 +8631,6 @@ describe("AgentSession retry fallback", () => {
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 2,
 			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
 
@@ -7802,7 +8790,7 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
-	it("re-checks context before a cooldown-expiry revert onto a smaller-window model in the auto-continue path", async () => {
+	it("sends no over-window request when a run returns to a smaller-window requested model in the auto-continue path", async () => {
 		// Regression for #7952: a cooldown-expiry revert reverts the model at a
 		// turn boundary. The user-prompt path re-checks context after the revert
 		// (runPrePromptCompactionIfNeeded), but the automatic agent.continue()
@@ -7840,6 +8828,8 @@ describe("AgentSession retry fallback", () => {
 		// compaction and only overflows once the window shrinks on revert.
 		const bigText = "lorem ipsum ".repeat(5000);
 		const requestedModels: string[] = [];
+		// The serialized context of each request, by model.
+		const requestContexts: Array<{ model: string; size: number }> = [];
 		const mock = createMockModel();
 		let primaryAttempts = 0;
 		let fallbackTurns = 0;
@@ -7853,6 +8843,10 @@ describe("AgentSession retry fallback", () => {
 			},
 			streamFn: (model, context, options) => {
 				requestedModels.push(`${model.provider}/${model.id}`);
+				requestContexts.push({
+					model: `${model.provider}/${model.id}`,
+					size: JSON.stringify(context.messages).length,
+				});
 				if (model.id === primaryModel.id && primaryAttempts === 0) {
 					primaryAttempts += 1;
 					mock.push({ throw: "rate limit exceeded retry-after-ms=200" });
@@ -7871,12 +8865,12 @@ describe("AgentSession retry fallback", () => {
 			"compaction.methodOrder": ["soft"],
 			"compaction.thresholdPercent": 80,
 			"compaction.thresholdTokens": -1,
+			"compaction.keepRecentTokens": 1,
 			"contextPromotion.enabled": true,
 			"retry.baseDelayMs": 5,
 			"retry.fallbackChains": {
 				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
 			},
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
 
@@ -7886,8 +8880,16 @@ describe("AgentSession retry fallback", () => {
 			settings,
 			modelRegistry,
 		});
-		let now = Date.now();
-		vi.spyOn(Date, "now").mockImplementation(() => now);
+		// The compaction the chain's smallest window triggers answers with a short summary, sent nowhere.
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "Summary of the earlier conversation.",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		// The clock runs (a cooldown of 200 ms can end) and jumps ahead below.
+		const realNow = Date.now.bind(Date);
+		let offsetMs = 0;
+		vi.spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
 
 		// Primary rate-limits, falls back to the large-window model, and that turn
 		// returns a large payload that grows context past the primary's window.
@@ -7899,21 +8901,18 @@ describe("AgentSession retry fallback", () => {
 		]);
 		expect(session.model?.id).toBe(fallbackModel.id);
 
-		// Cooldown expires; a queued follow-up drains through the auto-continue
-		// (agent.continue) path, which reverts to the primary. The post-revert
-		// context check now runs there too: the accumulated context no longer fits
-		// the primary's 4000 window, so it promotes to the larger-window model
-		// instead of issuing the oversized request. Before the fix the session
-		// stayed on the reverted primary and received the over-window request.
-		now += 60_000;
+		// Cooldown expires; a queued follow-up drains through the auto-continue (agent.continue) path, whose run
+		// returns to the requested 4000-window model. Its context is compacted to fit that window before the run's
+		// first request, or the run sends that model nothing (SrcV6 ruling 43): no request to it carries the
+		// oversized payload.
+		offsetMs += 60_000;
 		await session.followUp("Please continue on the reverted primary");
 		await session.waitForIdle();
 
-		expect(session.model?.id).toBe(fallbackModel.id);
-		expect(requestedModels.at(-1)).toBe(`${fallbackModel.provider}/${fallbackModel.id}`);
-		// The 4000-window primary is only ever hit by the initial rate-limited
-		// request — never by an over-window continuation after the revert.
-		expect(requestedModels.filter(id => id === `${primaryModel.provider}/${primaryModel.id}`)).toHaveLength(1);
+		const primaryRequests = requestContexts.filter(
+			request => request.model === `${primaryModel.provider}/${primaryModel.id}`,
+		);
+		for (const request of primaryRequests.slice(1)) expect(request.size).toBeLessThan(bigText.length);
 	});
 
 	it.each([
@@ -8044,11 +9043,10 @@ describe("AgentSession retry fallback", () => {
 			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
-		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
-			options.modelId === primaryModel.id
-				? { state: "depleted", accounts: [{ credentialId: 1, credentialType: "oauth", state: "depleted" }] }
-				: { state: "healthy", accounts: [] },
-		);
+		vi.spyOn(modelRegistry.authStorage.health, "model").mockImplementation(async (_provider, options) => {
+			if (options.modelId !== primaryModel.id) return { state: "healthy", accounts: [] };
+			return { state: "depleted", accounts: [{ credentialId: 1, credentialType: "oauth", state: "depleted" }] };
+		});
 		session = new AgentSession({
 			agent,
 			sessionManager: SessionManager.inMemory(),
@@ -8057,7 +9055,9 @@ describe("AgentSession retry fallback", () => {
 			disableModelFallback,
 		});
 
-		await session.prompt("Run on the depleted model");
+		expect(await sendSessionUserInput(session, "Run on the depleted model", { tag: "opening-usage-check" })).toEqual({
+			handled: "prompt",
+		});
 		await session.waitForIdle();
 
 		const selected = disableModelFallback ? primaryModel : fallbackModel;
@@ -8383,7 +9383,6 @@ describe("AgentSession retry fallback", () => {
 			"retry.fallbackChains": {
 				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
 			},
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("default", "openrouter/z-ai/glm-4.7@cerebras");
 
@@ -8417,7 +9416,10 @@ describe("AgentSession retry fallback", () => {
 			(session.model?.compat as { openRouterRouting?: { only?: string[] } } | undefined)?.openRouterRouting?.only,
 		).toEqual(["cerebras"]);
 	});
-	it("preserves thinking on bare fallback selectors and does not overwrite user thinking on restore", async () => {
+	// The session's effort is the requested model's: a route's effort applies to its run only. A bare fallback selector
+	// runs at the requested effort fitted to its model (none on a model without reasoning), and the return to the
+	// primary runs at the effort the user chose meanwhile.
+	it("runs a bare fallback selector at the requested effort fitted to it, and returns at the user's later effort", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel || !fallbackModel) {
@@ -8426,6 +9428,12 @@ describe("AgentSession retry fallback", () => {
 
 		const requestedModels: string[] = [];
 		const agent = createFallbackAgent(primaryModel, requestedModels, { retryAfterMs: 200 });
+		const reasoning: Array<Effort | undefined> = [];
+		const fallbackStream = agent.streamFn;
+		agent.streamFn = (model, context, options) => {
+			reasoning.push(options?.reasoning);
+			return fallbackStream(model, context, options);
+		};
 
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -8433,7 +9441,6 @@ describe("AgentSession retry fallback", () => {
 			"retry.fallbackChains": {
 				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
 			},
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}:high`);
 
@@ -8453,48 +9460,52 @@ describe("AgentSession retry fallback", () => {
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
+		expect(reasoning).toEqual([Effort.High, undefined]);
 		expect(session.model?.provider).toBe(fallbackModel.provider);
 		expect(session.model?.id).toBe(fallbackModel.id);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect(session.thinkingLevel).toBe(Effort.High);
 
 		session.setThinkingLevel(Effort.Low);
 		now += 240;
-		await session.prompt("Second prompt should restore model but preserve user thinking change");
+		await session.prompt("Second prompt returns to the primary at the user's effort");
 		await session.waitForIdle();
 		expect(requestedModels).toEqual([
 			`${primaryModel.provider}/${primaryModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 			`${primaryModel.provider}/${primaryModel.id}`,
 		]);
+		expect(reasoning).toEqual([Effort.High, undefined, Effort.Low]);
 		expect(session.model?.provider).toBe(primaryModel.provider);
 		expect(session.model?.id).toBe(primaryModel.id);
-		expect(session.thinkingLevel).toBeUndefined();
+		expect(session.thinkingLevel).toBe(Effort.Low);
 	});
 
-	for (const { name, primaryThinking, suffix, expectedThinking } of [
+	// The session's configured effort is the requested model's; an explicit fallback effort applies to that route's
+	// run only (`routeReasoning`, the effort its request carries).
+	for (const { name, primaryThinking, suffix, routeReasoning } of [
 		{
-			name: "switches fixed effort to auto for an explicit :auto fallback",
+			name: "keeps the session's fixed effort when an explicit :auto fallback serves",
 			primaryThinking: Effort.High,
 			suffix: ":auto",
-			expectedThinking: "auto",
+			routeReasoning: undefined,
 		},
 		{
 			name: "preserves auto thinking for a bare fallback",
 			primaryThinking: "auto",
 			suffix: "",
-			expectedThinking: "auto",
+			routeReasoning: undefined,
 		},
 		{
-			name: "applies an explicit concrete fallback effort instead of auto",
+			name: "runs an explicit concrete fallback effort on its route and keeps the session's auto thinking",
 			primaryThinking: "auto",
 			suffix: ":low",
-			expectedThinking: Effort.Low,
+			routeReasoning: Effort.Low,
 		},
 	] satisfies Array<{
 		name: string;
 		primaryThinking: ConfiguredThinkingLevel;
 		suffix: string;
-		expectedThinking: ConfiguredThinkingLevel;
+		routeReasoning: Effort | undefined;
 	}>) {
 		it(name, async () => {
 			const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -8505,6 +9516,12 @@ describe("AgentSession retry fallback", () => {
 
 			const requestedModels: string[] = [];
 			const agent = createFallbackAgent(primaryModel, requestedModels);
+			const reasoning: Array<Effort | undefined> = [];
+			const fallbackStream = agent.streamFn;
+			agent.streamFn = (model, context, options) => {
+				reasoning.push(options?.reasoning);
+				return fallbackStream(model, context, options);
+			};
 			const settings = Settings.isolated({
 				"compaction.enabled": false,
 				"retry.baseDelayMs": 5,
@@ -8529,8 +9546,9 @@ describe("AgentSession retry fallback", () => {
 				`${fallbackModel.provider}/${fallbackModel.id}`,
 			]);
 			expect(session.model?.id).toBe(fallbackModel.id);
-			expect(session.isAutoThinking).toBe(expectedThinking === "auto");
-			expect(session.configuredThinkingLevel()).toBe(expectedThinking);
+			expect(session.isAutoThinking).toBe(primaryThinking === "auto");
+			expect(session.configuredThinkingLevel()).toBe(primaryThinking);
+			if (routeReasoning !== undefined) expect(reasoning.at(-1)).toBe(routeReasoning);
 		});
 	}
 
@@ -8621,56 +9639,11 @@ describe("AgentSession retry fallback", () => {
 		await session.prompt("Use an effort-compatible fallback");
 		await session.waitForIdle();
 
-		expect(usageChecks).toEqual([primaryModel.id, compatibleFallback.id]);
+		// The incompatible fallback is never read. The compatible one is read by the run's route hook and by the
+		// check before its call.
+		expect(usageChecks).toEqual([primaryModel.id, compatibleFallback.id, compatibleFallback.id]);
 		expect(requestedModels).toEqual([`${compatibleFallback.provider}/${compatibleFallback.id}`]);
 		expect(session.model?.id).toBe(compatibleFallback.id);
-	});
-
-	it("keeps a startup fallback instead of restoring a primary that cannot honor the session effort ceiling", async () => {
-		const primaryModel = getBundledModel("openrouter", "deepseek/deepseek-v4-pro");
-		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!primaryModel || !fallbackModel) {
-			throw new Error("Expected bundled effort-ceiling test models");
-		}
-		const primarySelector = `${primaryModel.provider}/${primaryModel.id}`;
-		const requestedModels: string[] = [];
-		const mock = createMockModel();
-		const agent = new Agent({
-			getApiKey: model => `${model.provider}-test-key`,
-			initialState: { model: fallbackModel, systemPrompt: ["Test"], tools: [], messages: [] },
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				mock.push({ content: ["Answered"] });
-				return mock.stream(model, context, options);
-			},
-		});
-		const settings = Settings.isolated({
-			"compaction.enabled": false,
-			"retry.fallbackRevertPolicy": "cooldown-expiry",
-			"retry.fallbackChains": { [primarySelector]: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-		});
-		// Startup chose the chain entry because the primary could not serve (a
-		// task spawn whose model had no credentials); the primary, which now has
-		// credentials, has no effort at or below the spawn's ceiling.
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
-			settings,
-			modelRegistry,
-			thinkingLevel: Effort.Low,
-			thinkingLevelCeiling: Effort.Low,
-			initialRetryFallback: {
-				role: primarySelector,
-				originalSelector: primarySelector,
-				originalThinkingLevel: undefined,
-			},
-		});
-
-		await session.prompt("Follow-up after the primary's credentials return");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual([`${fallbackModel.provider}/${fallbackModel.id}`]);
-		expect(session.model?.id).toBe(fallbackModel.id);
 	});
 
 	it("accepts cached Ollama Cloud fallback selectors during startup validation", () => {
@@ -9203,7 +10176,7 @@ describe("AgentSession retry fallback", () => {
 		expect(warningEvents).toBe(1);
 	});
 
-	it("normalizes suppression by base selector and clears it on model refresh", async () => {
+	it("normalizes suppression by base selector, and a model refresh keeps it until its deadline", async () => {
 		const future = Date.now() + 60_000;
 		modelRegistry.suppressSelector("openai/gpt-4o:high", future);
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
@@ -9219,8 +10192,9 @@ describe("AgentSession retry fallback", () => {
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o:xhigh")).toBe(true);
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o:max")).toBe(true);
 
+		// A cooldown ends at its deadline only: a catalog refresh leaves it.
 		await modelRegistry.refresh("offline");
-		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(false);
+		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
 	});
 
 	it("auto-retries Gemini MALFORMED_FUNCTION_CALL after an unexecuted tool call", async () => {
@@ -9681,6 +10655,8 @@ describe("AgentSession retry fallback", () => {
 				).toBe(true);
 			}
 
+			// A walk that ended the saga cooled the model it left; that cooldown has ended by the delivery.
+			modelRegistry.clearSuppressedSelectors();
 			const callsBeforeDelivery = mock.calls.length;
 			await session.sendCustomMessage(
 				{ customType: "test-delivery", content: delivery, display: true, attribution: "agent" },
@@ -9819,6 +10795,8 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 1,
+			// The primary still cools (45 to 75 s) when its fallback fails: past this bound the turn ends rather than wait.
+			"retry.maxDelayMs": 1_000,
 			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
 		});
 		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
@@ -9993,6 +10971,9 @@ describe("AgentSession retry fallback", () => {
 			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.maxRetries": 1,
+			// Every route the second turn tries fails and cools for 5 minutes: past this bound the turn ends on the
+			// cooldown stop instead of waiting for the soonest one.
+			"retry.maxDelayMs": 1_000,
 			"retry.fallbackChains": {
 				default: [
 					`${firstFallback.provider}/${firstFallback.id}`,
@@ -10328,5 +11309,517 @@ describe("AgentSession retry fallback", () => {
 
 		expect(requestedModels).toContain("openrouter/z-ai/glm-4.7@chutes");
 		expect(getLastAssistantMessage(session).stopReason).not.toBe("error");
+	});
+
+	describe("a continued run that the usage check refuses under fail-closed", () => {
+		const SONNET = "anthropic/claude-sonnet-4-5";
+		const MINI = "openai/gpt-4o-mini";
+		const FAIL_CLOSED = { "retry.usageAwareFallback": true, "retry.usageReservePolicy": "fail-closed" };
+		const HARD_ERROR: MockResponse = { throw: "unrecoverable model quirk" };
+		const DENIAL = "OAuth authentication is currently not allowed for this organization.";
+		const ACCOUNT_POLICY_DENIAL: MockResponse = { stopReason: "error", errorMessage: DENIAL };
+		const NO_ROUTE = `No model this turn can use may serve it: ${SONNET} and the models of its chain are passed over by the turn (spent usage, a usage reserve the policy keeps, a model the turn holds back), and none is cooling, so the turn ends without a request.`;
+		const HARD_FAILURE = String(HARD_ERROR.throw);
+		type Summary = [role: string, stopReason: string | null, errorMessage: string | null];
+		const summary = (message: AgentMessage): Summary => [
+			message.role,
+			"stopReason" in message ? (message.stopReason ?? null) : null,
+			"errorMessage" in message ? (message.errorMessage ?? null) : null,
+		];
+
+		function usageHealthReport(reserve: boolean): ModelUsageHealth {
+			const state = reserve ? "reserve" : "healthy";
+			return {
+				state,
+				accounts: [{ credentialId: 1, credentialType: "oauth", state, remainingFraction: reserve ? 0.05 : 0.8 }],
+			};
+		}
+
+		/**
+		 * Usage health that reports reserve for `reserveModelId` from its second read on. Its first read is the route
+		 * choice after the primary's failure, which under `fail-closed` passes over a fallback at its reserve (sami
+		 * 50581373): the account reaches the reserve after the walk chose the fallback, before the retry's own check.
+		 */
+		function spyReserveForModel(reserveModelId: string): void {
+			let reads = 0;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) =>
+				usageHealthReport(options?.modelId === reserveModelId && reads++ > 0),
+			);
+		}
+
+		/**
+		 * A session on {@link SONNET}, its default role, with compaction off and a 5ms retry delay. Its agent answers each
+		 * request through `respond`: per `provider/id`, one reply for every call or a list for successive calls, then
+		 * `ok:<provider/id>`; a function answers every call.
+		 */
+		function fallback(
+			setup: {
+				chains?: string[];
+				settings?: Record<string, unknown>;
+				respond?: Record<string, MockResponse | MockResponse[]> | (() => MockResponse);
+				session?: { sessionManager?: SessionManager; extensionRunner?: ExtensionRunner };
+			} = {},
+		) {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error(`Expected bundled ${SONNET}`);
+			const requested: string[] = [];
+			const mock = createMockModel();
+			const agent = new Agent({
+				getApiKey: target => `${target.provider}-test-key`,
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (target, context, options) => {
+					const selector = `${target.provider}/${target.id}`;
+					const attempt = requested.filter(entry => entry === selector).length;
+					requested.push(selector);
+					const respond = setup.respond;
+					const entry = typeof respond === "function" ? respond() : respond?.[selector];
+					mock.push((Array.isArray(entry) ? entry[attempt] : entry) ?? { content: [`ok:${selector}`] });
+					return mock.stream(target, context, options);
+				},
+			});
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				...(setup.chains ? { "retry.fallbackChains": { default: setup.chains } } : {}),
+				...setup.settings,
+			});
+			settings.setModelRole("default", SONNET);
+			const sessionManager = setup.session?.sessionManager ?? SessionManager.inMemory();
+			const created = new AgentSession({
+				agent,
+				sessionManager,
+				settings,
+				modelRegistry,
+				extensionRunner: setup.session?.extensionRunner,
+			});
+			session = created;
+			const recorded: AgentSessionEvent[] = [];
+			created.subscribe(event => {
+				recorded.push(event);
+			});
+			const events = <T extends AgentSessionEvent["type"]>(type: T) =>
+				recorded.filter((event): event is Extract<AgentSessionEvent, { type: T }> => event.type === type);
+			return { session: created, agent, settings, sessionManager, requested, events };
+		}
+
+		async function turn(target: AgentSession, text: string): Promise<void> {
+			await target.prompt(text);
+			await target.waitForIdle();
+		}
+
+		function untilEvent(target: AgentSession, match: (event: AgentSessionEvent) => boolean): Promise<void> {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			target.subscribe(event => {
+				if (match(event)) resolve();
+			});
+			return promise;
+		}
+
+		/** What the session leaves from here on: its run and retry events, the state's messages, the file's message entries. */
+		function observe(target: AgentSession, sessionManager: SessionManager) {
+			const trace: string[] = [];
+			target.subscribe(event => {
+				if (event.type === "agent_start" || event.type === "auto_retry_start" || event.type === "auto_retry_end") {
+					trace.push(event.type);
+				}
+			});
+			return {
+				trace,
+				state: () => target.messages.map(summary),
+				entries: () =>
+					sessionManager.getEntries().flatMap(entry => (entry.type === "message" ? [summary(entry.message)] : [])),
+			};
+		}
+
+		/** An extension whose `before_agent_start` handler appends a block, keeps the model and records each reason. */
+		async function guideExtension(sessionManager: SessionManager, reasons: string[]): Promise<ExtensionRunner> {
+			const runtime = new ExtensionRuntime();
+			const extension = await loadExtensionFromFactory(
+				pi => {
+					pi.on("before_agent_start", event => {
+						reasons.push(event.reason);
+						return { systemPrompt: [...event.systemPrompt, "Guide."] };
+					});
+				},
+				tempDir.path(),
+				new EventBus(),
+				runtime,
+				"guide",
+			);
+			return new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+		}
+
+		/** A user follow-up, as the queue holds it. */
+		const userFollowUp = (): AgentMessage => ({
+			role: "user",
+			content: [{ type: "text", text: "A user follow-up" }],
+			timestamp: Date.now(),
+		});
+
+		/** Queues a user follow-up as the agent's next run ends, after the loop's last read of the queue. */
+		function queueUserFollowUpAtRunEnd(agent: Agent): void {
+			const unsubscribe = agent.subscribe(event => {
+				if (event.type !== "agent_end") return;
+				unsubscribe();
+				agent.followUp(userFollowUp());
+			});
+		}
+
+		it.each([{ handler: "no before_agent_start handler" }, { handler: "a before_agent_start handler" }])(
+			"refuses an automatic retry at its route boundary before any request, leaving no reply, with $handler",
+			async ({ handler }) => {
+				spyReserveForModel("gpt-4o-mini");
+				const sessionManager = SessionManager.inMemory();
+				const reasons: string[] = [];
+				const extensionRunner =
+					handler === "a before_agent_start handler" ? await guideExtension(sessionManager, reasons) : undefined;
+				// The walk takes the chain's only fallback while its account is healthy; it reaches the reserve before the
+				// retry's run chooses its route (see spyReserveForModel).
+				const { session, requested, events } = fallback({
+					chains: [MINI],
+					settings: FAIL_CLOSED,
+					respond: { [SONNET]: ACCOUNT_POLICY_DENIAL },
+					session: { sessionManager, extensionRunner },
+				});
+				const seen = observe(session, sessionManager);
+
+				await turn(session, "Fail on the primary");
+
+				expect(requested).toEqual([SONNET]);
+				// sami 50581373 and 7aa98165: the retry's run chooses its route once, at its boundary, through the router,
+				// which under fail-closed admits no route at its reserve. The run starts and stops with the router's
+				// `no_route` stop before any request; no route is installed, so no `retry_fallback_applied` is announced.
+				expect(events("retry_fallback_applied").map(event => event.to)).toEqual([]);
+				expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+				expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+				expect(session.lastRouteStop).toEqual({
+					code: "no_route",
+					reason: NO_ROUTE,
+					route: SONNET,
+					retryable: false,
+				});
+				expect(seen.state()).toEqual([["user", null, null]]);
+				expect(seen.entries()).toEqual([
+					["user", null, null],
+					["assistant", "error", DENIAL],
+				]);
+				expect(reasons).toEqual(extensionRunner ? ["prompt"] : []);
+			},
+		);
+
+		it("refuses an automatic retry at its route boundary and records a waiting user follow-up with the stop, with a before_agent_start handler", async () => {
+			spyReserveForModel("gpt-4o-mini");
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, requested, events, agent } = fallback({
+				chains: [MINI],
+				settings: FAIL_CLOSED,
+				respond: { [SONNET]: ACCOUNT_POLICY_DENIAL },
+				session: { sessionManager, extensionRunner },
+			});
+			const seen = observe(session, sessionManager);
+			// sami 7aa98165 makes the old queued-follow-up assertion moot: a route stop records every waiting input
+			// with the stopped run instead of leaving it to another run the same stop would end.
+			queueUserFollowUpAtRunEnd(agent);
+
+			await turn(session, "Fail on the primary");
+
+			expect(requested).toEqual([SONNET]);
+			expect(events("retry_fallback_applied").map(event => event.to)).toEqual([]);
+			expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+			expect(session.lastRouteStop).toEqual({ code: "no_route", reason: NO_ROUTE, route: SONNET, retryable: false });
+			expect(seen.state()).toEqual([
+				["user", null, null],
+				["user", null, null],
+			]);
+			expect(seen.entries()).toEqual([
+				["user", null, null],
+				["assistant", "error", DENIAL],
+				["user", null, null],
+			]);
+			expect(reasons).toEqual(["prompt", "prompt"]);
+			expect(agent.peekFollowUpQueue()).toHaveLength(0);
+		});
+
+		it("refuses an automatic retry after its turn's preparation ended at its route boundary, leaving no reply, with no before_agent_start handler", async () => {
+			spyReserveForModel("gpt-4o-mini");
+			const { session, sessionManager, settings, requested, events } = fallback({
+				chains: [MINI],
+				settings: { ...FAIL_CLOSED, "retry.enabled": false },
+				respond: { [SONNET]: [HARD_ERROR, ACCOUNT_POLICY_DENIAL] },
+			});
+			await turn(session, "Fail without a retry");
+			cfgRetryEnabled.override(settings, true);
+			const seen = observe(session, sessionManager);
+
+			// The manual retry ends its preparation before the automatic retry starts. sami 7aa98165 chooses the
+			// route before that retry prepares a wake, and 50581373 refuses the newly reserved fallback there.
+			const retryEnded = untilEvent(session, event => event.type === "auto_retry_end");
+			expect(await session.retry()).toBe(true);
+			await withTimeout(retryEnded, 4_000, "The retry did not end");
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(events("retry_fallback_applied").map(event => event.to)).toEqual([]);
+			expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+			expect(session.lastRouteStop).toEqual({ code: "no_route", reason: NO_ROUTE, route: SONNET, retryable: false });
+			expect(seen.state()).toEqual([["user", null, null]]);
+			expect(seen.entries()).toEqual([
+				["user", null, null],
+				["assistant", "error", HARD_FAILURE],
+				["assistant", "error", DENIAL],
+			]);
+		});
+
+		it("refuses an automatic retry after its turn's preparation ended at its route boundary before its wake, with a before_agent_start handler", async () => {
+			spyReserveForModel("gpt-4o-mini");
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, settings, requested, events } = fallback({
+				chains: [MINI],
+				settings: { ...FAIL_CLOSED, "retry.enabled": false },
+				respond: { [SONNET]: [HARD_ERROR, ACCOUNT_POLICY_DENIAL] },
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Fail without a retry");
+			cfgRetryEnabled.override(settings, true);
+			const seen = observe(session, sessionManager);
+
+			const retryEnded = untilEvent(session, event => event.type === "auto_retry_end");
+			expect(await session.retry()).toBe(true);
+			await withTimeout(retryEnded, 4_000, "The retry did not end");
+			await session.waitForIdle();
+
+			// The old after-wake refusal is moot under sami 7aa98165/50581373: this route choice precedes the wake
+			// and finds no admissible route, so it ends without preparing or sending another request.
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(reasons).toEqual(["prompt", "wake"]);
+			expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+			expect(session.lastRouteStop).toEqual({ code: "no_route", reason: NO_ROUTE, route: SONNET, retryable: false });
+			expect(seen.state()).toEqual([["user", null, null]]);
+			expect(seen.entries()).toEqual([
+				["user", null, null],
+				["assistant", "error", HARD_FAILURE],
+				["assistant", "error", DENIAL],
+			]);
+		});
+
+		it("stops an automatic retry at its route boundary and records a waiting user follow-up with that stop", async () => {
+			spyReserveForModel("gpt-4o-mini");
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, settings, requested, agent, events } = fallback({
+				chains: [MINI],
+				settings: { ...FAIL_CLOSED, "retry.enabled": false },
+				respond: { [SONNET]: [HARD_ERROR, ACCOUNT_POLICY_DENIAL] },
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Fail without a retry");
+			cfgRetryEnabled.override(settings, true);
+			const seen = observe(session, sessionManager);
+			// Queued while the automatic retry the manual retry's failure schedules waits out its backoff, when no
+			// drain can start.
+			const unsubscribe = session.subscribe(event => {
+				if (event.type !== "auto_retry_start") return;
+				unsubscribe();
+				agent.followUp(userFollowUp());
+			});
+
+			const retryEnded = untilEvent(session, event => event.type === "auto_retry_end");
+			expect(await session.retry()).toBe(true);
+			await withTimeout(retryEnded, 4_000, "The retry did not end");
+			await session.waitForIdle();
+
+			// sami 7aa98165 makes the old after-wake refusal/queued-follow-up assertions moot: the stopped run records
+			// waiting input, without a request or another error reply. 50581373 passes over the reserved fallback.
+			expect(requested).toEqual([SONNET, SONNET]);
+			expect(reasons).toEqual(["prompt", "wake", "prompt"]);
+			expect(seen.trace).toEqual(["agent_start", "auto_retry_start", "agent_start", "auto_retry_end"]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: false, finalError: NO_ROUTE }]);
+			expect(session.lastRouteStop).toEqual({ code: "no_route", reason: NO_ROUTE, route: SONNET, retryable: false });
+			expect(seen.state()).toEqual([
+				["user", null, null],
+				["user", null, null],
+			]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toEqual([
+				["assistant", "error", HARD_FAILURE],
+				["assistant", "error", DENIAL],
+			]);
+			expect(seen.entries().at(-1)).toEqual(["user", null, null]);
+			expect(agent.peekFollowUpQueue()).toHaveLength(0);
+		});
+
+		it("stops the drain after refusing a drain of agent-only follow-ups at the model call, after its wake, leaving the next follow-up queued", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, requested, agent } = fallback({
+				settings: FAIL_CLOSED,
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			useReserve = true;
+
+			// Two agent notes, one batch each. The first batch's wake could switch the model, so step 4 refuses its run;
+			// the refusal holds the queue, so no drain delivers the second note and no second error turn appears.
+			agent.followUp({
+				role: "developer",
+				content: [{ type: "text", text: "A first agent note" }],
+				attribution: "agent",
+				timestamp: Date.now(),
+				synthetic: true,
+			});
+			await session.followUp("A second agent note", undefined, { synthetic: true });
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET]);
+			expect(reasons).toEqual(["prompt", "wake"]);
+			expect(seen.trace).toEqual(["agent_start"]);
+			// sami c91f4bff accepts a dequeued batch only at provider start. Step 4 refuses before that boundary:
+			// the first note is restored, not recorded, while the second remains queued.
+			expect(seen.state().map(([role]) => role)).toEqual(["user", "assistant", "assistant"]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([
+				["assistant", "error", expect.stringContaining("Usage preflight blocked: ")],
+			]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toHaveLength(1);
+			expect(agent.peekFollowUpQueue()).toHaveLength(2);
+		});
+
+		it("refuses a continuation that an empty reply schedules inside the prompt's turn before it dispatches, leaving no turn", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const { session, sessionManager, requested } = fallback({
+				settings: FAIL_CLOSED,
+				respond: () => {
+					// An empty reply schedules a continuation once it lands.
+					useReserve = true;
+					return { content: [], stopReason: "stop" };
+				},
+			});
+			const seen = observe(session, sessionManager);
+
+			await turn(session, "Retry the empty reply");
+
+			expect(requested).toEqual([SONNET]);
+			expect(seen.trace).toEqual(["agent_start"]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+		});
+
+		it("refuses a continuation that an empty reply schedules inside the prompt's turn before it dispatches, leaving no turn and a user follow-up queued, with a before_agent_start handler", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, requested, agent } = fallback({
+				settings: FAIL_CLOSED,
+				respond: () => {
+					// An empty reply schedules a continuation once it lands.
+					useReserve = true;
+					return { content: [], stopReason: "stop" };
+				},
+				session: { sessionManager, extensionRunner },
+			});
+			const seen = observe(session, sessionManager);
+			// The continuation runs from its nudge, so its first request takes no follow-up: the open turn's
+			// preparation governs it, and nothing can switch its model.
+			queueUserFollowUpAtRunEnd(agent);
+
+			await turn(session, "Retry the empty reply");
+
+			expect(requested).toEqual([SONNET]);
+			expect(reasons).toEqual(["prompt"]);
+			expect(seen.trace).toEqual(["agent_start"]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+			expect(agent.peekFollowUpQueue()).toHaveLength(1);
+		});
+
+		it("refuses a drain of agent-only follow-ups before it dispatches, leaving no turn, with no before_agent_start handler", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const { session, sessionManager, requested } = fallback({ settings: FAIL_CLOSED });
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			useReserve = true;
+
+			// The drain delivers the agent's own note alone: no preparation of its can change the model.
+			await session.followUp("An agent note", undefined, { synthetic: true });
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET]);
+			expect(seen.trace).toEqual([]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([]);
+		});
+
+		it("refuses a drain of a user follow-up before it dispatches, leaving no turn and the follow-up queued, when nothing can switch the model", async () => {
+			let useReserve = false;
+			vi.spyOn(authStorage.health, "model").mockImplementation(async () => usageHealthReport(useReserve));
+			const { session, sessionManager, requested, agent } = fallback({ settings: FAIL_CLOSED });
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			useReserve = true;
+
+			// No before_agent_start handler and no prewalk move: the follow-up's preparation cannot change the model.
+			await session.followUp("A user follow-up");
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET]);
+			expect(seen.trace).toEqual([]);
+			expect(seen.state().map(([role]) => role)).toEqual(["user", "assistant"]);
+			expect(seen.entries().map(([role]) => role)).toEqual(["user", "assistant"]);
+			expect(agent.peekFollowUpQueue()).toHaveLength(1);
+		});
+
+		it("refuses a drain of a user follow-up at step 4 after a first check that only holds, and keeps the queue blocked, when a before_agent_start handler that keeps the model could switch it", async () => {
+			// Once armed: reserve for the drain's first check, healthy for the run's route choice, reserve at the model call.
+			let armed = false;
+			const reads: string[] = [];
+			vi.spyOn(authStorage.health, "model").mockImplementation(async (_provider, options) => {
+				if (!armed) return usageHealthReport(false);
+				reads.push(String(options?.modelId));
+				return usageHealthReport(reads.length !== 2);
+			});
+			const sessionManager = SessionManager.inMemory();
+			const reasons: string[] = [];
+			const extensionRunner = await guideExtension(sessionManager, reasons);
+			const { session, requested, agent } = fallback({
+				settings: FAIL_CLOSED,
+				session: { sessionManager, extensionRunner },
+			});
+			await turn(session, "Answer once");
+			const seen = observe(session, sessionManager);
+			armed = true;
+
+			// The handler could switch the model, so the drain's first check only holds before the dequeue: its reserve
+			// answer neither refuses the run nor marks the route checked. The run's route hook admits the route, and step 4
+			// checks it afresh after the first follow-up's preparation and refuses it: the run ends in one error turn,
+			// "Usage preflight blocked: reserve reached for …". No request goes out, and the refusal blocks the queue as
+			// 54e755b0's check does: no drain takes the second follow-up.
+			await session.followUp("A first user follow-up");
+			await session.followUp("A second user follow-up");
+			await session.waitForIdle();
+
+			expect(requested).toEqual([SONNET]);
+			expect(reads).toEqual(["claude-sonnet-4-5", "claude-sonnet-4-5", "claude-sonnet-4-5"]);
+			expect(reasons).toEqual(["prompt", "prompt"]);
+			expect(seen.trace).toEqual(["agent_start"]);
+			expect(seen.state().filter(([, stopReason]) => stopReason === "error")).toEqual([
+				["assistant", "error", expect.stringContaining(`Usage preflight blocked: reserve reached for ${SONNET}`)],
+			]);
+			expect(seen.entries().filter(([, stopReason]) => stopReason === "error")).toHaveLength(1);
+			expect(agent.peekFollowUpQueue()).toHaveLength(1);
+		});
 	});
 });

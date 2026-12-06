@@ -78,6 +78,11 @@ fn until(what: &str, mut cond: impl FnMut() -> bool) {
 	}
 }
 
+/// Exited (a zombie counts) or gone.
+fn gone(pid: i32) -> bool {
+	proc::info(pid).is_none_or(|i| i.state == ProcState::Zombie)
+}
+
 /// Live (non-zombie) members of session `sid`.
 fn live_session(sid: i32) -> Vec<ProcInfo> {
 	let mut m = proc::session_members(sid).unwrap();
@@ -325,7 +330,7 @@ fn cancel_term_sweeps_a_grandchild_that_outlives_its_leader() {
 	// leader, so KILL did not go to the session (its leader had exited),
 	// and the sweep's identity-pinned KILL reached the grandchild.
 	let after = assert_escalation(&case.escalation(), sid, &grandchild, false, Some(&grandchild));
-	assert!(proc::ended(sid), "the leader is gone");
+	assert!(gone(sid), "the leader is gone");
 	case.assert_clean(sid);
 	eprintln!(
 		"detach, orphaned grandchild: cancel→Done {done:?}, KILL step {after:?} after the drop"
@@ -360,14 +365,14 @@ fn inherit_cancel_reaches_only_the_external_itself() {
 	let e = case.escalation();
 	assert!(e.running, "the external ran when the cancel dropped it: {e:?}");
 	let after = assert_escalation(&e, pid, alive, true, Some(&[]));
-	until("the external killed", || proc::ended(pid));
+	until("the external killed", || gone(pid));
 	until("no leftovers", || case.cleanup.spawner.leftovers().unwrap().is_empty());
 	for child in &children {
-		assert!(proc::running(child.pid), "the external's children are outside the cancel's reach");
+		assert!(!gone(child.pid), "the external's children are outside the cancel's reach");
 	}
 	for child in &children {
 		assert!(proc::signal_pinned(child, Signal::Kill).unwrap());
 	}
-	until("the children gone", || children.iter().all(|c| proc::ended(c.pid)));
+	until("the children gone", || children.iter().all(|c| gone(c.pid)));
 	eprintln!("inherit: cancel→Done {done:?}, KILL step {after:?} after the drop");
 }

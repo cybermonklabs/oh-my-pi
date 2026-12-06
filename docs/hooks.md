@@ -171,8 +171,10 @@ In the normal extension-runner path, model-issued `tool_call` runs during
 argument preparation, before scheduling, `tool_execution_start`, and approval.
 Replacement input is revalidated and becomes the displayed/persisted/executed
 call. The extension wrapper emits the event for nested or direct dispatches
-the loop did not handle, and approval evaluates the revised input. This differs
-from the standalone `HookToolWrapper` described below.
+the loop did not handle, and approval evaluates the revised input. A
+`deadlineMs` return bounds the call's execution there (see
+[Extensions](./extensions.md#bounding-a-tool-calls-execution-time)). This differs
+from the standalone `HookToolWrapper` described below, which ignores `deadlineMs`.
 
 Eval prelude invocations such as `browser.open(...)`, direct `BrowserTab`
 helpers, `tab.run(...)`, direct `computer` helpers, and

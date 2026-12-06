@@ -412,6 +412,31 @@ describe("Factory Droid native thinking-history boundary", () => {
 		if (stripped) expect(body.output_config).toEqual({ effort: "high" });
 	});
 
+	it("omits both budget thinking and its interleaved beta after a whitespace-only assistant error", async () => {
+		const id = "claude-sonnet-4-5-20250929";
+		const error = assistant([{ type: "text", text: " \t\n" }], { provider: "factory-droid", model: id });
+		const captured: CapturedRequest[] = [];
+		await streamFactoryDroid(
+			factoryModel(id),
+			{
+				messages: [
+					{ role: "user", content: "one", timestamp: 1 },
+					{ ...error, stopReason: "error", timestamp: 2 },
+					{ role: "user", content: "two", timestamp: 3 },
+				],
+				tools: readTool,
+			},
+			{ apiKey: WORKOS_TOKEN, reasoning: Effort.High, fetch: captureFetch(captured, anthropicChunks("OK")) },
+		).result();
+		const { body, headers } = captured[0];
+		expect({
+			thinking: body.thinking,
+			interleaved: (headers["anthropic-beta"] ?? "")
+				.split(",")
+				.some(beta => beta.trim() === "interleaved-thinking-2025-05-14"),
+		}).toEqual({ thinking: undefined, interleaved: false });
+	});
+
 	it("leaves direct Anthropic budget thinking and its history untouched", async () => {
 		const model = buildModel({
 			id: "claude-opus-4-5",

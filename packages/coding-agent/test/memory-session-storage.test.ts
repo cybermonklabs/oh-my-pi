@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { MemorySessionStorage, readSessionTextFrom } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 describe("MemorySessionStorage indexed mirror", () => {
@@ -89,6 +89,24 @@ describe("MemorySessionStorage indexed mirror", () => {
 		expect(storage.readTextRangeSync(path, 4, 12)).toBe("a\né\ncha");
 		expect(storage.readTextRangeSync(path, 9, 100)).toBe("charlie\n");
 		expect(storage.readTextRangeSync(path, 17, 100)).toBe("");
+	});
+
+	test("keeps a U+FEFF that a read from an offset starts at", async () => {
+		const storage = new MemorySessionStorage();
+		const path = "/virtual/bom.jsonl";
+		const header = JSON.stringify({ type: "session", id: "s", timestamp: "t", cwd: "/repo" });
+		const record = JSON.stringify({ type: "custom", customType: "pad", id: "pad", parentId: null, data: "\uFEFFp" });
+		const body = `${header}\n${record}\n`;
+		const rest = body.slice(body.indexOf("\uFEFF"));
+		const offset = Buffer.byteLength(body) - Buffer.byteLength(rest);
+		// One chunk, so each read below starts inside it.
+		storage.writeTextSync(path, body);
+
+		expect({
+			from: await readSessionTextFrom(storage, path, offset),
+			range: storage.readTextRangeSync(path, offset, Buffer.byteLength(body)),
+			tail: (await storage.readTextSlices(path, 0, Buffer.byteLength(rest)))[1],
+		}).toEqual({ from: { text: rest, size: Buffer.byteLength(body) }, range: rest, tail: rest });
 	});
 
 	test("subsequent append after readText appends after materialized content", async () => {

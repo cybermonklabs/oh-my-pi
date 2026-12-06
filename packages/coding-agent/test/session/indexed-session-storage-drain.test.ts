@@ -11,6 +11,7 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
+	type SessionStorageFullRead,
 	type SessionStorageIndexEntry,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -37,12 +38,13 @@ class PathFailingBackend implements SessionStorageBackend {
 		return Promise.resolve([]);
 	}
 
-	readFull(path: string): Promise<string | null> {
-		return Promise.resolve(this.files.get(path) ?? null);
+	readFull(path: string): Promise<SessionStorageFullRead | null> {
+		const text = this.files.get(path);
+		return Promise.resolve(text === undefined ? null : { text, title: undefined });
 	}
 
-	readSlices(): Promise<[string, string]> {
-		return Promise.resolve(["", ""]);
+	readSlices(): Promise<[string, string, undefined]> {
+		return Promise.resolve(["", "", undefined]);
 	}
 
 	async writeFull(path: string, content: string): Promise<void> {

@@ -14,7 +14,7 @@ import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
-import { followMCPTools } from "../../task/executor";
+import { followMCPTools, recordMCPToolGrants } from "../../task/executor";
 import { createSubagentSettings } from "../../task/subagent-settings";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../session/session-entries";
 import type { InteractiveModeContext } from "../types";
@@ -84,7 +84,8 @@ export class TanCommandController {
 
 		const session = this.ctx.session;
 
-		const model = session.model;
+		// The clone asks for the model this session asked for; its own runs choose the route that serves them.
+		const model = session.requestedModel ?? session.model;
 		if (!model) {
 			this.ctx.showError("No active model available for /tan.");
 			return false;
@@ -113,6 +114,10 @@ export class TanCommandController {
 		// change, as its fixed prompt. Otherwise the clone sends the parent's prompt as it stands.
 		const withheldPromptBuild = session.withheldPromptBuild;
 		const systemPrompt = withheldPromptBuild ?? [...session.systemPrompt];
+		// That prompt is a copy of what the parent sends. Where the parent's base keeps other bytes in place of its live
+		// build (a kept restored transcript prompt, or one a release kept), the clone reads its instruction sections'
+		// live texts from that build, given beside it.
+		const livePromptBuild = session.livePromptBuild;
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
 		// The clone's tools: the parent's, or while the parent withholds a change the ones it has once that change goes
@@ -162,6 +167,8 @@ export class TanCommandController {
 		const sessionDir = parentFile.slice(0, -6);
 		const settings = createSubagentSettings(this.ctx.settings);
 		const enableLsp = cfgTaskEnableLsp.get(this.ctx.settings) !== false;
+		// Keep the clone's existing spawn policy explicit so a cold revive doesn't take the old-record fallback.
+		const spawns = "*";
 		const agentRegistry = AgentRegistry.global();
 		const cloneId = `Tan-${Snowflake.next()}`;
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
@@ -201,8 +208,13 @@ export class TanCommandController {
 					// Mint proxies at clone time (not dispatch time) and subscribe first,
 					// so the clone follows MCP reloads for its whole run. A fork of the owner
 					// starts from the owner's view, so it renders the owner's exact tools.
+					// The clone's dispose closes its view and keeps the view's grants on the
+					// clone's record, where a revive of the parked clone reads them back.
 					const mcpFollower = mcpManager
-						? followMCPTools(mcpManager, { scope: cloneManager.getSessionId() })
+						? followMCPTools(mcpManager, {
+								scope: cloneManager.getSessionId(),
+								onClose: recordMCPToolGrants(cloneId),
+							})
 						: undefined;
 					try {
 						try {
@@ -217,6 +229,7 @@ export class TanCommandController {
 								thinkingLevel,
 								systemPrompt,
 								tanParent: restoresParentPrompt ? session : undefined,
+								livePromptBuild,
 								toolNames,
 								mountedToolNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
@@ -225,6 +238,7 @@ export class TanCommandController {
 								taskPromptCacheKey,
 								modelRegistry,
 								authStorage: modelRegistry.authStorage,
+								spawns,
 								settings,
 								hasUI: false,
 								enableMCP: false,
@@ -236,6 +250,8 @@ export class TanCommandController {
 								parentTaskPrefix: cloneId,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
+								// The clone's own spawns join the owner's subagent tree, as their transcripts nest in it.
+								rootSessionId: parentLocalSessionId,
 								agentRegistry,
 								disableExtensionDiscovery: true,
 								// `[]` is truthy and would make the child pick bindPreparedExtensions([])
@@ -260,6 +276,7 @@ export class TanCommandController {
 							task: trimmedWork,
 							tools: clone.getEnabledToolNames(),
 							mountedTools: clone.getMountedXdevToolNames(),
+							spawns,
 						});
 						const abortClone = () => {
 							void clone?.abort();

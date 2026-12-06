@@ -165,29 +165,35 @@ describe("a side request after a turn forced to call a tool, in a session withou
 
 	it.each([
 		{
+			// The forced turn answers without the tool, so it is the second prompt's only request.
 			row: "is judged against the default-choice request before it on a model that keeps the forced choice",
 			model: { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
 			forced: true,
-			toolChoices: [undefined, { type: "tool", name: "write" }, { type: "none" }],
+			callsWrite: false,
+			toolChoices: [undefined, { type: "tool", name: "write" }],
 			usesCache: true,
 		},
 		{
-			row: "is judged against that turn on a model that sends the forced choice as auto (claude-opus-5-5)",
+			// The forced turn calls `write`; the turn after it takes no tool call and holds that reply, so it goes out
+			// with no `tool_choice` too.
+			row: "is judged against that turn on a model that sends the forced choice as no tool_choice (claude-opus-5-5)",
 			model: undefined,
 			forced: true,
-			toolChoices: [undefined, { type: "auto" }, { type: "none" }],
+			callsWrite: true,
+			toolChoices: [undefined, undefined, undefined],
 			usesCache: false,
 		},
 		{
 			row: "is judged against a turn on the default choice",
 			model: { id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
 			forced: false,
+			callsWrite: false,
 			toolChoices: [undefined, undefined],
 			usesCache: false,
 		},
 	])(
 		"$row",
-		async ({ model, forced, toolChoices, usesCache }) => {
+		async ({ model, forced, callsWrite, toolChoices, usesCache }) => {
 			using tempDir = TempDir.createSync("@pi-fallback-side-request-");
 			let expiresAt: number | undefined;
 			const requests = await runGatewaySession(
@@ -195,9 +201,8 @@ describe("a side request after a turn forced to call a tool, in a session withou
 				{
 					model,
 					cacheWarming: false,
-					// The forced turn calls `write`; the turn after it may call no tool.
 					reply: turn =>
-						forced && turn === 2
+						callsWrite && turn === 2
 							? toolCallAnswer(
 									turn,
 									"write",

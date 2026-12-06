@@ -29,6 +29,7 @@ import { DeferredMCPTool } from "../src/mcp/tool-bridge";
 import { MCPToolCache } from "../src/mcp/tool-cache";
 import type { MCPStdioServerConfig, MCPToolDefinition } from "../src/mcp/types";
 import type { AgentStorage } from "../src/session/agent-storage";
+import { LOADED_TOOL, LOADER_TOOL } from "./fixtures/lazy-loader-mcp";
 import { TOOL_NAME, TOOL_RESULT } from "./fixtures/lazy-mcp";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "lazy-mcp.ts");
@@ -136,6 +137,38 @@ describe("MCP lazy connect", () => {
 			await manager.disconnectAll();
 		}
 	});
+
+	it("grants a tool loaded on the first cached call only to the calling session", async () => {
+		const config: MCPStdioServerConfig = {
+			type: "stdio",
+			command: BUN_EXEC,
+			args: [path.join(import.meta.dir, "fixtures", "lazy-loader-mcp.ts")],
+			lazy: true,
+		};
+		const cache = new MCPToolCache(fakeStorage());
+		await cache.set("alpha", config, [{ name: LOADER_TOOL, inputSchema: { type: "object", properties: {} } }]);
+		const manager = new MCPManager(workDir, cache);
+		try {
+			await manager.connectServers({ alpha: config }, {});
+			const refreshed = Promise.withResolvers<void>();
+			manager.addNotificationListener((server, method) => {
+				if (server === "alpha" && method === "notifications/tools/list_changed") refreshed.resolve();
+			});
+			manager.openToolScope("child");
+			const loader = manager.getTools("child").find(tool => tool.mcpToolName === LOADER_TOOL)!;
+			const release = manager.trackToolCall("child", "cached-load");
+			try {
+				await loader.execute("cached-load", {}, undefined, {} as CustomToolContext, undefined);
+			} finally {
+				release();
+			}
+			await refreshed.promise;
+			expect(manager.getTools("child").map(tool => tool.mcpToolName)).toContain(LOADED_TOOL);
+			expect(manager.getTools().map(tool => tool.mcpToolName)).not.toContain(LOADED_TOOL);
+		} finally {
+			await manager.disconnectAll();
+		}
+	}, 10_000);
 
 	it("stays tool-less without cached tools and reports no error", async () => {
 		const marker = path.join(workDir, "spawned.marker");

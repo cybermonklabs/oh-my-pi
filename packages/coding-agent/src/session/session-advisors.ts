@@ -3,6 +3,8 @@ import {
 	Agent,
 	agentPauseGate,
 	type AgentMessage,
+	type AgentRouteChoice,
+	type AgentRouteRequest,
 	type AgentTool,
 	type AgentToolContext,
 	AppendOnlyContextManager,
@@ -108,12 +110,17 @@ import { isAdvisorCard, isTerminalTextAssistantAnswer } from "./queued-messages"
 import {
 	calculateRetryBackoffDelayMs,
 	formatRetryFallbackSelector,
-	getRetryFallbackRevertPolicy,
-	parseRetryFallbackSelector,
 	type RetryFallbackSelector,
 	retryFallbackAdmits,
 } from "./retry-fallback-chains";
 import type { CyberPolicyClosureApi } from "./cyber-policy-closure";
+import {
+	keylessServing,
+	type ModelRouter,
+	type RouteCandidate,
+	type RouteFailure,
+	type RouteRequest,
+} from "./model-router";
 import { getOpenAiRemoteCompactionPayload } from "./session-context";
 import { formatSessionDumpText } from "./session-dump-format";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
@@ -307,17 +314,6 @@ export interface PerAdvisorStat {
 	sessionId?: string;
 }
 
-interface AdvisorRetryFallbackState {
-	role: string;
-	originalSelector: string;
-	originalThinkingLevel: ThinkingLevel;
-	lastAppliedThinkingLevel: ThinkingLevel;
-	/** Whether the active fallback selector explicitly follows the primary's effort. */
-	autoThinking: boolean;
-	/** Set by a classifier refusal: no cooldown restore until a compaction or new conversation replaces the context. */
-	pinned: boolean;
-}
-
 interface ActiveAdvisor {
 	name: string;
 	slug: string;
@@ -350,8 +346,38 @@ interface ActiveAdvisor {
 	 *  runs from it covers work up to this turn. Notes stamped with it so merged
 	 *  deliveries can show how many turns old each review was. */
 	pendingCoveredTurn: number;
-	retryFallback?: AdvisorRetryFallbackState;
-	retryFallbackPendingSuccess: boolean;
+	/**
+	 * The model and effort the advisor's configuration asks for. The route serving a batch is
+	 * {@link model} (the advisor agent's model), which only the advisor's route hook writes
+	 * (`#chooseAdvisorRoute`, the session's router).
+	 */
+	requested: { model: Model; thinkingLevel: ThinkingLevel; autoThinking: boolean };
+	/**
+	 * Routes that made a classifier refusal on the content the advisor holds: its route hook passes
+	 * over them until a compaction, a handoff or a new conversation replaces that content.
+	 */
+	refusedRoutes: Set<string>;
+	/**
+	 * Routes the advisor's record site walked away from in the batch being retried: its route hook passes
+	 * over them until the batch ends (served or failed), so a batch whose routes keep failing ends.
+	 */
+	heldRoutes: Set<string>;
+	/** Why the hook passed over the routes before the one it chose: the route change's reason. */
+	routePassReason: string | undefined;
+	/** The effort the route a hook switched away from ran at: the route change names it (`from`). */
+	routeFromLevel: ThinkingLevel | undefined;
+	/**
+	 * The tokens of the batch the advisor's next run sends, as its context maintenance counted it before the run
+	 * ({@link #maintainAdvisorContext}): the run's route hook judges with it whether the history fits a route.
+	 */
+	batchTokens: number | undefined;
+	/**
+	 * Whether the chain entry that named the route serving now is `:auto`: off its requested route, the advisor
+	 * then follows the primary's effort at each turn boundary, like an `auto` advisor on its requested route.
+	 */
+	routeAutoThinking: boolean;
+	/** Set while a route other than the requested one serves; `served` gates `retry_fallback_succeeded`. */
+	routedFallback: { role: string; served: boolean } | undefined;
 	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
@@ -528,8 +554,8 @@ export interface SessionAdvisorsHost {
 		currentSelector: string,
 		currentModel?: Model | null,
 	): RetryFallbackSelector[];
-	isRetryFallbackEntrySuppressed(selector: RetryFallbackSelector, model: Model): boolean;
-	noteRetryFallbackCooldown(currentSelector: string, retryAfterMs: number | undefined, errorMessage: string): void;
+	/** The session's model router: the advisor's route hook asks it, and its error handler records failures in it. */
+	modelRouter(): ModelRouter;
 	/** Records a `cyber_policy` refusal in the session tree's closure (`cyber-policy-closure.ts`). */
 	recordCyberPolicyRefusal(failure: unknown): void;
 	/** The session tree's cyber-policy closure: an advisor sends no batch to a route it closes. */
@@ -932,11 +958,6 @@ export class SessionAdvisors {
 	 */
 	refreshProviderIdentity(): void {
 		for (const advisor of this.#advisors) this.#refreshAdvisorProviderIdentity(advisor);
-	}
-
-	/** Sends the batches advisors held for a closed route once a person's prompt ends the closure. */
-	resumeAfterClosedRoute(): void {
-		for (const advisor of this.#advisors) advisor.runtime.resumeAfterClosedRoute();
 	}
 
 	/**
@@ -1597,6 +1618,9 @@ export class SessionAdvisors {
 					advisorAgent.state.error = undefined;
 				},
 				state: advisorAgent.state,
+				get lastRunStop() {
+					return advisorAgent.lastRunStop;
+				},
 			};
 
 			// Persist this advisor's turns to `<session>/__advisor[.<slug>].jsonl`
@@ -1635,8 +1659,7 @@ export class SessionAdvisors {
 						advisorRef.pendingCoveredTurn,
 					);
 				},
-				ensureOpenRoute: signal => this.#ensureAdvisorOpenRoute(advisorRef, signal),
-				isRouteClosed: () => this.#host.cyberPolicyClosure().isClosed(advisorRef.agent.state.model),
+				// The batch's held routes stay until it is served or dropped (`#resetRecoveryBudgets`).
 				onTurnError: (error, failedMessages, signal) =>
 					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
 				onTurnSuccess: async () => {
@@ -1646,9 +1669,9 @@ export class SessionAdvisors {
 					// A completed turn ended the provider-block episode — start the next
 					// block's bounded wait budget fresh.
 					this.#resetRecoveryBudgets(advisorRef);
-					const fallback = advisorRef.retryFallback;
-					if (!advisorRef.retryFallbackPendingSuccess || !fallback) return;
-					advisorRef.retryFallbackPendingSuccess = false;
+					const fallback = advisorRef.routedFallback;
+					if (!fallback || fallback.served) return;
+					fallback.served = true;
 					await this.#host.emitSessionEvent({
 						type: "retry_fallback_succeeded",
 						model: formatRetryFallbackSelector(advisorRef.agent.state.model, advisorRef.thinkingLevel),
@@ -1707,11 +1730,23 @@ export class SessionAdvisors {
 				syncBacklog: descriptor.syncBacklog,
 				eligibleUpdates: carried?.get(slug)?.eligibleUpdates ?? 0,
 				pendingCoveredTurn: 0,
-				retryFallbackPendingSuccess: false,
+				requested: { model: advisorModel, thinkingLevel: advisorThinkingLevel, autoThinking: advisorAutoThinking },
+				refusedRoutes: new Set(),
+				heldRoutes: new Set(),
+				routePassReason: undefined,
+				routeFromLevel: undefined,
+				batchTokens: undefined,
+				routeAutoThinking: false,
+				routedFallback: undefined,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
 				signature,
 			};
+			// One choice of the route for each batch, by the session's router, at the advisor's run boundary.
+			advisorAgent.setRouteHook(
+				request => this.#chooseAdvisorRoute(advisorRef, request),
+				change => this.#installAdvisorRoute(advisorRef, change),
+			);
 			this.#refreshAdvisorProviderIdentity(advisorRef);
 			this.#attachAdvisorRecorderFeed(advisorRef);
 			const held = carried?.get(slug)?.held;
@@ -1984,23 +2019,6 @@ export class SessionAdvisors {
 		});
 	}
 
-	/** Switch one advisor model while preserving its context and effort invariants. */
-	#setAdvisorModel(
-		advisor: ActiveAdvisor,
-		model: Model,
-		requestedThinkingLevel: ThinkingLevel | undefined,
-	): ThinkingLevel {
-		const resolvedThinkingLevel = resolveThinkingLevelForModel(model, requestedThinkingLevel);
-		const nextThinkingLevel = resolvedThinkingLevel ?? ThinkingLevel.Inherit;
-		advisor.agent.setModel(model);
-		advisor.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
-		advisor.agent.setDisableReasoning(shouldDisableReasoning(nextThinkingLevel));
-		advisor.agent.appendOnlyContext?.invalidateForModelChange();
-		advisor.model = model;
-		advisor.thinkingLevel = nextThinkingLevel;
-		return nextThinkingLevel;
-	}
-
 	/**
 	 * The level an `auto` advisor runs at: the effort the primary agent is
 	 * running at — the classifier's pick under `auto`, the pinned level
@@ -2018,16 +2036,19 @@ export class SessionAdvisors {
 	 * Re-point every `auto` advisor at {@link #autoAdvisorThinkingLevel} — the
 	 * primary turn's level, or the build-time default while the primary is off.
 	 *
-	 * Deliberately not {@link #setAdvisorModel}: the model is unchanged, and that
-	 * path invalidates the append-only context, which would throw away the
+	 * Deliberately not a route install ({@link #installAdvisorRoute}): the model is unchanged, and a
+	 * route install invalidates the append-only context, which would throw away the
 	 * advisor's cached prefix on every turn. Only the effort moves here.
 	 */
 	#retuneAutoThinkingAdvisors(): void {
 		const requested = this.#autoAdvisorThinkingLevel();
 		for (const advisor of this.#advisors) {
-			// Concrete and bare fallback selectors keep their applied effort.
-			const autoThinking = advisor.retryFallback?.autoThinking ?? advisor.autoThinking;
-			if (!autoThinking || advisor.runtime.disposed) continue;
+			// An `auto` advisor on its requested route, and an advisor on a route its chain named `:auto`, follow the
+			// primary's effort; a fallback route a concrete or bare entry named keeps the effort that entry gave it.
+			const onRequestedRoute =
+				formatModelStringWithRouting(advisor.model) === formatModelStringWithRouting(advisor.requested.model);
+			const followsPrimary = onRequestedRoute ? advisor.requested.autoThinking : advisor.routeAutoThinking;
+			if (!followsPrimary || advisor.runtime.disposed) continue;
 			const next =
 				resolveThinkingLevelForModel(advisor.model, automaticThinkingLevel(advisor.model, requested)) ??
 				ThinkingLevel.Inherit;
@@ -2035,7 +2056,6 @@ export class SessionAdvisors {
 			advisor.agent.setThinkingLevel(toReasoningEffort(next));
 			advisor.agent.setDisableReasoning(shouldDisableReasoning(next));
 			advisor.thinkingLevel = next;
-			if (advisor.retryFallback) advisor.retryFallback.lastAppliedThinkingLevel = next;
 		}
 	}
 
@@ -2049,68 +2069,284 @@ export class SessionAdvisors {
 
 	/** Release refusal pins so the next review may retry the configured primary. */
 	#releaseRefusalPin(advisor: ActiveAdvisor): void {
-		if (advisor.retryFallback) advisor.retryFallback.pinned = false;
+		advisor.refusedRoutes.clear();
+		advisor.heldRoutes.clear();
 	}
 
-	/** Restore an advisor's configured primary once its fallback cooldown expires. */
-	async #maybeRestoreAdvisorRetryFallbackPrimary(advisor: ActiveAdvisor, signal: AbortSignal): Promise<void> {
-		const fallback = advisor.retryFallback;
-		if (!fallback || fallback.pinned || getRetryFallbackRevertPolicy(this.#host.settings) !== "cooldown-expiry") {
-			return;
-		}
-
-		const originalSelector = parseRetryFallbackSelector(fallback.originalSelector, this.#host.modelRegistry);
-		if (!originalSelector) {
-			advisor.retryFallback = undefined;
-			advisor.retryFallbackPendingSuccess = false;
-			return;
-		}
-		const currentSelector = formatRetryFallbackSelector(advisor.agent.state.model, advisor.thinkingLevel);
-		if (currentSelector === originalSelector.raw) {
-			if (!this.#host.isRetryFallbackEntrySuppressed(originalSelector, advisor.agent.state.model)) {
-				advisor.retryFallback = undefined;
-				advisor.retryFallbackPendingSuccess = false;
+	/**
+	 * The routes an advisor's batch may go to, in order: its requested model at its requested effort (the
+	 * primary's live effort for an `auto` advisor), then the models of its chain (`advisor` role hint, the
+	 * chain of the model and the chain that owns it), each at the effort its entry names, once per route.
+	 * With retries or model fallback off, the requested model alone. While a fallback serves the advisor, its
+	 * requested model is a return (`returning`): a walk-only cooldown holds it.
+	 */
+	#advisorRouteCandidates(advisor: ActiveAdvisor): RouteCandidate[] {
+		const { model: requested, autoThinking } = advisor.requested;
+		const requestedLevel = autoThinking
+			? automaticThinkingLevel(requested, this.#autoAdvisorThinkingLevel())
+			: advisor.requested.thinkingLevel;
+		const selector = formatRetryFallbackSelector(requested, requestedLevel);
+		const first: RouteCandidate = {
+			model: requested,
+			spelling: selector,
+			thinkingLevel: requestedLevel,
+			requested: true,
+		};
+		if (advisor.routedFallback) first.returning = true;
+		const candidates: RouteCandidate[] = [first];
+		const retrySettings = cfgRetry.get(this.#host.settings);
+		if (!retrySettings.enabled || !retrySettings.modelFallback) return candidates;
+		const routes = new Set([formatModelStringWithRouting(requested)]);
+		const registry = this.#host.modelRegistry;
+		// The advisor role's chain, then each named model's own chain, as for the session's candidates.
+		const walked: Array<{ selector: string; model: Model }> = [{ selector, model: requested }];
+		for (let index = 0; index < walked.length; index++) {
+			const { selector: from, model: fromModel } = walked[index];
+			for (const role of this.#host.retryFallbackChainKeys(from, fromModel, { roleHint: "advisor" })) {
+				for (const entry of this.#host.findRetryFallbackCandidates(role, from, fromModel)) {
+					const model =
+						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
+						registry.find(entry.provider, entry.id);
+					if (!model) continue;
+					const route = formatModelStringWithRouting(model);
+					if (routes.has(route)) continue;
+					routes.add(route);
+					// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor; on a
+					// model whose thinking is unverified that is no effort.
+					const auto = entry.thinkingLevel === AUTO_THINKING;
+					const thinkingLevel =
+						entry.thinkingLevel === AUTO_THINKING
+							? automaticThinkingLevel(model, this.#autoAdvisorThinkingLevel())
+							: entry.thinkingLevel;
+					candidates.push({ model, spelling: entry.raw, thinkingLevel, autoThinking: auto });
+					walked.push({ selector: entry.raw, model });
+				}
 			}
+		}
+		return candidates;
+	}
+
+	/**
+	 * Whether `advisor` passes over `model` whatever else is open: it refused the advisor's content, or is a route
+	 * the batch walked away from. A route that cannot replay the advisor's provider-native compaction is only
+	 * passed over while another open route keeps the history ({@link #advisorRouteRequest}); when it serves, the
+	 * batch's maintenance gives it a history it reads ({@link #maintainAdvisorContext}).
+	 */
+	#advisorExcludes(advisor: ActiveAdvisor, model: Model): boolean {
+		const route = formatModelStringWithRouting(model);
+		return advisor.refusedRoutes.has(route) || advisor.heldRoutes.has(route);
+	}
+
+	/**
+	 * The compaction method the advisor's history compacts with, `remote` when the configured order names it, else
+	 * `soft`; undefined when the order names no method. Automatic compaction (`compaction.enabled`) is read apart.
+	 */
+	#advisorCompactionMethod(): "remote" | "soft" | undefined {
+		const methods = resolveCompactionMethodOrder(cfgCompaction.get(this.#host.settings).methodOrder);
+		if (methods.length === 0) return undefined;
+		return methods.includes("remote") ? "remote" : "soft";
+	}
+
+	/**
+	 * Whether the advisor's history, with a batch of `batchTokens`, fits a route without compaction: its count is
+	 * under that route's compaction threshold (a route with no known window fits). The history is counted once;
+	 * each route is judged on the tool definitions it is sent and its own window and threshold, whether or not
+	 * automatic compaction is on, as a session's context is (`SessionMaintenance.contextFitsModel`): an oversized
+	 * request overflows either way.
+	 */
+	#advisorContextFit(advisor: ActiveAdvisor, batchTokens: number): (model: Model) => boolean {
+		const agent = advisor.agent;
+		// Provider usage (including cache reads and generated output) is the
+		// trustworthy anchor for accumulated context. Add only the trailing incoming
+		// delta to that arm. Floor it by a full local estimate — fixed advisor system
+		// prompt, the tool definitions the request declares (a tool taken off the
+		// roster that a kept declaration still sends included, counted again only
+		// when its sent definition changes), stored messages, and incoming delta —
+		// so provider under-reporting or payload transforms cannot suppress
+		// maintenance. Schema overhead depends on the model, so each route is
+		// judged against its own schema policy.
+		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + batchTokens;
+		const localTokens =
+			agent.tokenizer.countTokens(agent.state.systemPrompt) +
+			agent.tokenizer.countMessages(agent.state.messages, { excludeEncryptedReasoning: true }) +
+			batchTokens;
+		const fitting = new Map<string, boolean>();
+		return model => {
+			const route = formatModelStringWithRouting(model);
+			let fit = fitting.get(route);
+			if (fit === undefined) {
+				const tokens = compactionContextTokens(
+					providerContextTokens,
+					localTokens +
+						estimateContextToolSchemaTokens(agent, agent.tokenizer, model, {
+							sourceRevision: this.#host.settings.revision,
+						}),
+				);
+				// The threshold, which no compaction method moves, judged with automatic compaction on or off.
+				const settings = resolveMethodSettings(resolveModelCompactionSettings(this.#host.settings, model), "soft");
+				fit = !shouldCompact(tokens, model.contextWindow ?? 0, { ...settings, enabled: true });
+				fitting.set(route, fit);
+			}
+			return fit;
+		};
+	}
+
+	/**
+	 * What the advisor's router is asked for a batch: {@link #advisorRouteCandidates}, passing over a route
+	 * {@link #advisorExcludes} names and a route other than the requested model that does not keep the advisor's
+	 * history as it is while another candidate that is not cooling keeps it. A route keeps the history when it
+	 * replays the history's provider-native compaction and, as the session's own runs judge a route
+	 * (`TurnRecovery.routeRequest`), when the history fits its window (`fits`, once the batch was counted). A route
+	 * that does not keep it still serves when no other open route does, on the history its maintenance brings it to
+	 * (compacted, or a fresh context the route reads). The requested model is asked whatever it keeps, so the first
+	 * batch after its cooldown goes back to it.
+	 */
+	#advisorRouteRequest(
+		advisor: ActiveAdvisor,
+		fits: ((model: Model) => boolean) | undefined,
+	): Omit<RouteRequest<RouteCandidate>, "signal"> {
+		const candidates = this.#advisorRouteCandidates(advisor);
+		const excluded = (model: Model): boolean => this.#advisorExcludes(advisor, model);
+		const keeps = (model: Model): boolean => this.#canReplayAdvisorHistory(advisor, model) && (fits?.(model) ?? true);
+		const router = this.#host.modelRouter();
+		let anotherKeeps: boolean | undefined;
+		const passedOver = (model: Model): boolean => {
+			if (keeps(model)) return false;
+			anotherKeeps ??= candidates.some(
+				candidate =>
+					!excluded(candidate.model) && router.cooldownOf(candidate) === undefined && keeps(candidate.model),
+			);
+			return anotherKeeps;
+		};
+		return {
+			candidates,
+			excludes: candidate =>
+				excluded(candidate.model) || (candidate.requested !== true && passedOver(candidate.model)),
+		};
+	}
+
+	/**
+	 * The route the advisor's next batch will most likely take: the router's answer at once
+	 * ({@link ModelRouter.chooseNow}, no key read) to {@link #advisorRouteRequest}; with no open route, the requested
+	 * model. The batch's hook makes the full choice over the same request.
+	 */
+	#advisorRouteNow(advisor: ActiveAdvisor, fits: (model: Model) => boolean): Model {
+		const answer = this.#host.modelRouter().chooseNow(this.#advisorRouteRequest(advisor, fits));
+		return answer.kind === "model" ? answer.candidate.model : advisor.requested.model;
+	}
+
+	/**
+	 * The advisor agent's route hook (`Agent.setRouteHook`): the route that serves the batch about to run,
+	 * from the session's router over {@link #advisorRouteRequest}, its key read for the advisor's provider
+	 * session: a route the batch's history does not fit, as its maintenance counted the batch
+	 * ({@link ActiveAdvisor.batchTokens}), serves only when no other open route does. The batch runs at the effort
+	 * of the candidate's spelling, else the requested effort, on the requested route too, so an advisor back on its
+	 * primary runs at its configured effort again. A cooldown past `retry.maxDelayMs` ends the run with the router's
+	 * stop, which ends the batch's walk, and the runtime keeps the batch to go with the next update
+	 * ({@link AdvisorRuntime}): nothing goes to a cooling route, no retry resends the batch once the cooldown ends and
+	 * no failure is recorded. With no route that can serve and none cooling, the candidate {@link keylessServing}
+	 * gives serves (the requested model when the router passed it over for its key alone, else the first candidate it
+	 * passed over so), and its own key resolution fails the batch; when there is none, every candidate is passed over
+	 * by the advisor's own tests (a route that refused this content, one the batch walked away from), and the run ends
+	 * with the stop `no_route`, which the runtime ends the batch with as it does a cooldown's, sending nothing.
+	 */
+	async #chooseAdvisorRoute(advisor: ActiveAdvisor, request: AgentRouteRequest): Promise<AgentRouteChoice> {
+		const router = this.#host.modelRouter();
+		const fits =
+			advisor.batchTokens !== undefined ? this.#advisorContextFit(advisor, advisor.batchTokens) : undefined;
+		const answer = await router.choose({
+			...this.#advisorRouteRequest(advisor, fits),
+			keySessionId: advisor.providerSessionId,
+			signal: request.signal,
+		});
+		const serve = (candidate: RouteCandidate): AgentRouteChoice => {
+			const { model } = candidate;
+			advisor.routeAutoThinking = candidate.autoThinking === true;
+			// An `:auto` entry's level stands even when it is none (unverified thinking).
+			const named = candidate.autoThinking
+				? candidate.thinkingLevel
+				: (candidate.thinkingLevel ?? advisor.requested.thinkingLevel);
+			const level = resolveThinkingLevelForModel(model, named) ?? ThinkingLevel.Inherit;
+			if (formatModelStringWithRouting(model) !== formatModelStringWithRouting(request.model)) {
+				advisor.routeFromLevel = advisor.thinkingLevel;
+				advisor.thinkingLevel = level;
+				return { model, thinkingLevel: toReasoningEffort(level) };
+			}
+			if (level !== advisor.thinkingLevel) {
+				advisor.agent.setThinkingLevel(toReasoningEffort(level));
+				advisor.agent.setDisableReasoning(shouldDisableReasoning(level));
+				advisor.thinkingLevel = level;
+			}
+			// No move: no reason waits for a later one.
+			advisor.routePassReason = undefined;
+			return { model: request.model };
+		};
+		switch (answer.kind) {
+			case "model":
+				// The failure the record site walked away from names the move; else why earlier routes were passed over.
+				advisor.routePassReason ??= answer.passedOver;
+				return serve(answer.candidate);
+			case "wait":
+				return { wait: Math.max(0, answer.cooling.untilMs - Date.now()) };
+			case "blocked":
+				// The kept batch chooses from the requested model again, the routes it walked away from included.
+				this.#resetRecoveryBudgets(advisor);
+				return { blocked: router.stopFor(answer.cooling) };
+			case "none": {
+				const keyless = keylessServing(answer.keyless, [advisor.requested.model]);
+				if (keyless) return serve(keyless);
+				this.#resetRecoveryBudgets(advisor);
+				const route = formatModelStringWithRouting(advisor.requested.model);
+				return {
+					blocked: {
+						code: "no_route",
+						reason: `No model the advisor may use can serve this review: ${route} and the models of its chain are passed over by the advisor (a model that refused this content, or one the review walked away from), and none is cooling, so the review ends without a request.`,
+						retryable: false,
+						route,
+					},
+				};
+			}
+			case "aborted":
+				return { model: request.model };
+		}
+	}
+
+	/**
+	 * Follows a route the advisor's hook installed (the agent holds `to` and its effort): the reasoning
+	 * switch and the append-only context follow the model, and a route other than the requested one is a
+	 * fallback, announced as `retry_fallback_applied`; a run back on the requested route ends it.
+	 */
+	async #installAdvisorRoute(advisor: ActiveAdvisor, change: { from: Model; to: Model }): Promise<void> {
+		advisor.agent.setDisableReasoning(shouldDisableReasoning(advisor.thinkingLevel));
+		advisor.agent.appendOnlyContext?.invalidateForModelChange();
+		advisor.model = change.to;
+		const toRoute = formatModelStringWithRouting(change.to);
+		this.#host.settings.getStorage()?.recordModelUsage(toRoute);
+		if (toRoute === formatModelStringWithRouting(advisor.requested.model)) {
+			advisor.routedFallback = undefined;
 			return;
 		}
-
-		const resolvedPrimary = resolveModelOverride(
-			[originalSelector.raw],
-			this.#host.modelRegistry,
-			this.#host.settings,
-		);
-		const primaryModel =
-			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (!primaryModel) return;
-		if (this.#host.isRetryFallbackEntrySuppressed(originalSelector, primaryModel)) return;
-		if (!this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
-		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
-		if (!apiKey) return;
-		signal.throwIfAborted();
-
-		// Rejoin the primary's live level for an auto advisor, or restore the
-		// fixed effort it had before falling back.
-		const thinkingToApply = advisor.autoThinking
-			? this.#autoAdvisorThinkingLevel()
-			: advisor.thinkingLevel === fallback.lastAppliedThinkingLevel
-				? fallback.originalThinkingLevel
-				: advisor.thinkingLevel;
-		this.#setAdvisorModel(advisor, primaryModel, thinkingToApply);
-		this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(primaryModel));
-		advisor.retryFallback = undefined;
-		advisor.retryFallbackPendingSuccess = false;
+		const from = formatRetryFallbackSelector(change.from, advisor.routeFromLevel ?? advisor.thinkingLevel);
+		advisor.routeFromLevel = undefined;
+		const role = this.#host.resolveRetryFallbackRole(from, change.from, "advisor") ?? "advisor";
+		advisor.routedFallback = { role, served: false };
+		const reason = advisor.routePassReason;
+		advisor.routePassReason = undefined;
+		await this.#host.emitSessionEvent({ type: "retry_fallback_applied", from, to: toRoute, role, reason });
 	}
 
 	/**
 	 * Apply the advisor's configured provider-failure fallback chain after
-	 * same-provider credential rotation has no usable sibling.
+	 * same-provider credential rotation has no usable sibling. `error` is a provider's failure of a request
+	 * the batch's run sent, on the route its hook installed for the run (the agent's model): a batch the hook
+	 * stopped before any request never comes here ({@link AdvisorRuntime} ends it with its stop).
 	 */
 	async #recoverAdvisorTurn(
 		advisor: ActiveAdvisor,
 		error: unknown,
 		failedMessages: readonly AgentMessage[],
 		signal: AbortSignal,
-	): Promise<boolean> {
+	): Promise<boolean | "switched"> {
 		if (error instanceof AdvisorOutputQuarantinedError) return false;
 
 		const failedMessage = failedMessages.findLast(
@@ -2223,115 +2459,49 @@ export class SessionAdvisors {
 				: Promise.resolve(false);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return waitOrDecline();
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit)) return waitOrDecline();
-		// Same two-key walk the main loop uses: the chain that owns this advisor's
-		// active fallback, then the chain the current model owns. Without the
-		// second key an advisor that lands on the last entry of one chain never
-		// reaches that entry's own chain and re-hits the dead model instead.
-		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
-			pinnedRole: advisor.retryFallback?.role,
-			roleHint: "advisor",
+		// The one record site of the advisor: when another route of its chain serves now, or cools within
+		// the bound, the failed route is recorded and the runtime retries the batch, whose run's route hook
+		// chooses that route (or waits for it). The requested model the batch's last walk left is held back only
+		// until this walk: the route that walk chose has taken the batch, and this one may go back to it once its
+		// cooldown ends (or wait for it), as the session's walk does (`TurnRecovery.#routeAfterFailure`).
+		const currentRoute = formatModelStringWithRouting(currentModel);
+		advisor.heldRoutes.delete(formatModelStringWithRouting(advisor.requested.model));
+		const router = this.#host.modelRouter();
+		const next = await router.choose({
+			candidates: this.#advisorRouteCandidates(advisor),
+			excludes: candidate =>
+				formatModelStringWithRouting(candidate.model) === currentRoute ||
+				this.#advisorExcludes(advisor, candidate.model),
+			keySessionId: advisor.providerSessionId,
+			signal,
 		});
-		if (
-			!chainKeys.some(role => this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel).length > 0)
-		) {
+		if (next.kind === "aborted") return waitOrDecline();
+		// A classifier refusal cools the refused route like any failure that walks, for the fixed time (`cause:
+		// "refusal"`), whatever the walk finds, and the advisor passes over the route besides until a compaction or new
+		// conversation replaces the content. A cyber-policy refusal also cooled every OpenAI route (the tree's closure).
+		const refusal = assistantFailure !== undefined && isClassifierRefusal(assistantFailure);
+		const errorMessage = `Advisor request failed: ${message}`;
+		const failure: RouteFailure = refusal
+			? { cause: "refusal", errorMessage }
+			: { cause: usageLimit ? "usage" : "error", retryAfterMs, errorMessage };
+		if (refusal && !AIError.isCyberPolicyRefusal(assistantFailure)) advisor.refusedRoutes.add(currentRoute);
+		if (next.kind === "none") {
+			// No other route can serve and none is cooling. A provider block is waited out, and any other failure is
+			// retried on the same route by the runtime (sami's same-model retry), which a cooldown would hold back. A
+			// refusal, which the runtime resends to the refusing route no more, ends the batch, and cools that route
+			// as every walk that finds nothing does.
+			if (refusal) router.recordFailure(currentModel, failure);
 			return waitOrDecline();
 		}
-
-		// A refusal by the advisor's primary judges this context, not the model's health:
-		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
-		// A cyber-policy refusal is not pinned: the closure keeps OpenAI's routes out of the walk
-		// and the restore exactly as long as it does for the main agent.
-		const primaryRefused =
-			assistantFailure !== undefined &&
-			isClassifierRefusal(assistantFailure) &&
-			!AIError.isCyberPolicyRefusal(assistantFailure) &&
-			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
-		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
-		if (
-			await this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
-				pinned: primaryRefused,
-				reason: `Advisor request failed: ${message}`,
-			})
-		) {
-			return true;
+		router.recordFailure(currentModel, failure);
+		if (next.kind === "model" || next.kind === "wait") {
+			// The batch does not go back to a fallback it walked away from, even once its cooldown ends, so a batch whose
+			// fallbacks keep failing ends; the requested model is held until the next walk (above).
+			advisor.heldRoutes.add(currentRoute);
+			advisor.routePassReason = errorMessage;
+			return "switched";
 		}
 		return waitOrDecline();
-	}
-
-	/** Switches the advisor to the first usable, open candidate of `chainKeys`; false when none. */
-	async #switchAdvisorToFallback(
-		advisor: ActiveAdvisor,
-		chainKeys: readonly string[],
-		currentSelector: string,
-		currentModel: Model,
-		signal: AbortSignal,
-		options: { pinned: boolean; reason: string },
-	): Promise<boolean> {
-		for (const role of chainKeys) {
-			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
-				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
-				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
-				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
-				if (this.#host.isRetryFallbackEntrySuppressed(selector, candidate)) continue;
-				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
-				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
-				if (!apiKey) continue;
-				signal.throwIfAborted();
-
-				const originalThinkingLevel = advisor.thinkingLevel;
-				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
-				const requestedThinkingLevel =
-					selector.thinkingLevel === AUTO_THINKING
-						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
-						: (selector.thinkingLevel ?? originalThinkingLevel);
-				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
-				if (advisor.retryFallback) {
-					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
-					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
-					advisor.retryFallback.pinned ||= options.pinned;
-				} else {
-					advisor.retryFallback = {
-						role,
-						originalSelector: currentSelector,
-						originalThinkingLevel,
-						lastAppliedThinkingLevel: nextThinkingLevel,
-						autoThinking: selector.thinkingLevel === AUTO_THINKING,
-						pinned: options.pinned,
-					};
-				}
-				advisor.retryFallbackPendingSuccess = true;
-				this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
-				await this.#host.emitSessionEvent({
-					type: "retry_fallback_applied",
-					from: currentSelector,
-					to: selector.raw,
-					role,
-					reason: options.reason,
-				});
-				return true;
-			}
-		}
-		return false;
-	}
-
-	/**
-	 * Before a batch is sent: an advisor on a route a cyber-policy refusal closed walks to an open
-	 * fallback, or returns false so the runtime holds the batch until a person's next prompt.
-	 */
-	async #ensureAdvisorOpenRoute(advisor: ActiveAdvisor, signal: AbortSignal): Promise<boolean> {
-		const currentModel = advisor.agent.state.model;
-		if (!this.#host.cyberPolicyClosure().isClosed(currentModel)) return true;
-		const retrySettings = cfgRetry.get(this.#host.settings);
-		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
-		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
-		const chainKeys = this.#host.retryFallbackChainKeys(currentSelector, currentModel, {
-			pinnedRole: advisor.retryFallback?.role,
-			roleHint: "advisor",
-		});
-		return this.#switchAdvisorToFallback(advisor, chainKeys, currentSelector, currentModel, signal, {
-			pinned: false,
-			reason: "OpenAI refused this turn's content (cyber_policy)",
-		});
 	}
 
 	/**
@@ -2352,6 +2522,7 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.heldRoutes.clear();
 	}
 
 	/**
@@ -2411,38 +2582,31 @@ export class SessionAdvisors {
 		return true;
 	}
 
+	/**
+	 * Promotes the advisor's model to its larger-context target, and returns that target. A promotion is a
+	 * choice of the advisor's model, as prewalk's is of the session's: it writes the requested model only,
+	 * keeping the requested effort (a configured `model:...:high` keeps its suffix), and the next batch's
+	 * route hook chooses the route that serves it ({@link #chooseAdvisorRoute}): the target, or a route of its
+	 * chain while the target cools.
+	 */
 	async #promoteAdvisorContextModel(
 		advisor: ActiveAdvisor,
 		currentModel: Model,
 		signal: AbortSignal,
-	): Promise<boolean> {
-		if (!cfgContextPromotionEnabled.get(this.#host.settings)) return false;
+	): Promise<Model | undefined> {
+		if (!cfgContextPromotionEnabled.get(this.#host.settings)) return undefined;
 		const contextWindow = currentModel.contextWindow ?? 0;
-		if (contextWindow <= 0) return false;
+		if (contextWindow <= 0) return undefined;
 		const targetModel = await this.#host.resolveContextPromotionTarget(currentModel, contextWindow, signal);
-		if (!targetModel || !this.#canReplayAdvisorHistory(advisor, targetModel)) return false;
+		if (!targetModel || !this.#canReplayAdvisorHistory(advisor, targetModel)) return undefined;
 		signal.throwIfAborted();
-
-		// Preserve this advisor's own thinking level (a configured `model:...:high`
-		// keeps its suffix across a promotion); only the model changes.
-		const advisorThinkingLevel = advisor.thinkingLevel;
-		try {
-			this.#setAdvisorModel(advisor, targetModel, advisorThinkingLevel);
-			logger.debug("Advisor context promotion switched model on overflow", {
-				advisor: advisor.name,
-				from: `${currentModel.provider}/${currentModel.id}`,
-				to: `${targetModel.provider}/${targetModel.id}`,
-			});
-			return true;
-		} catch (error) {
-			logger.warn("Advisor context promotion failed", {
-				advisor: advisor.name,
-				from: `${currentModel.provider}/${currentModel.id}`,
-				to: `${targetModel.provider}/${targetModel.id}`,
-				error: String(error),
-			});
-			return false;
-		}
+		advisor.requested = { ...advisor.requested, model: targetModel };
+		logger.debug("Advisor context promotion requested a larger model on overflow", {
+			advisor: advisor.name,
+			from: `${currentModel.provider}/${currentModel.id}`,
+			to: `${targetModel.provider}/${targetModel.id}`,
+		});
+		return targetModel;
 	}
 
 	async #maintainAdvisorContext(
@@ -2450,7 +2614,6 @@ export class SessionAdvisors {
 		incoming: AgentMessage,
 		signal: AbortSignal,
 	): Promise<boolean> {
-		await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisor, signal);
 		const agent = advisor.agent;
 		// Prior reviews' `read`/`grep`/`glob` output is re-sent on every later
 		// request; the deltas the advisor reviews and the notes it wrote (carried
@@ -2474,73 +2637,45 @@ export class SessionAdvisors {
 			}
 		}
 		const incomingTokens = agent.tokenizer.countMessage(incoming);
-
-		const configuredCompaction = cfgCompaction.get(this.#host.settings);
-		const methods = resolveCompactionMethodOrder(configuredCompaction.methodOrder);
-		if (!configuredCompaction.enabled || methods.length === 0) {
-			return false;
+		advisor.batchTokens = incomingTokens;
+		const fits = this.#advisorContextFit(advisor, incomingTokens);
+		// The history is brought to a form that the route the batch's hook will take (the router's answer now) reads
+		// and fits, before the batch's first request, whether or not automatic compaction is on and whether that route
+		// is a new one or the one the history grew on: a request its route cannot hold only overflows. A route the
+		// agent already holds is judged as it was installed (its window fitted). The advisor keeps no history behind a
+		// provider-native compaction: a route that cannot replay one gets the batch on a fresh context at the current
+		// primary cursor (the runtime's re-prime), which every route reads.
+		const routeNow = this.#advisorRouteNow(advisor, fits);
+		let advisorModel =
+			formatModelStringWithRouting(routeNow) === formatModelStringWithRouting(agent.state.model)
+				? agent.state.model
+				: routeNow;
+		if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) return true;
+		if (fits(advisorModel)) return false;
+		const compactionMethod = this.#advisorCompactionMethod();
+		// With no method configured to compact it, the batch goes on a fresh context.
+		if (!compactionMethod) return true;
+		// 1. Try promotion first, under automatic compaction. A promotion writes the requested model only, so the
+		// history is fitted to the route the batch's hook will take for it, not to the target alone: while the target
+		// cools a route of its chain serves, and only a window the history fits takes the batch while another such
+		// route is open.
+		if (
+			cfgCompaction.get(this.#host.settings).enabled &&
+			(await this.#promoteAdvisorContextModel(advisor, advisorModel, signal))
+		) {
+			advisorModel = this.#advisorRouteNow(advisor, fits);
+			if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) return true;
+			if (fits(advisorModel)) return false;
 		}
-		const compactionMethod = methods.includes("remote") ? "remote" : "soft";
-		let advisorModel = agent.state.model;
-		let compactionSettings = resolveMethodSettings(
+		const compactionSettings = resolveMethodSettings(
 			resolveModelCompactionSettings(this.#host.settings, advisorModel),
 			compactionMethod,
 		);
-		const contextWindow = advisorModel.contextWindow ?? 0;
-		if (contextWindow <= 0) return false;
-
 		const messages = agent.state.messages;
-		const storedConversationTokens = agent.tokenizer.countMessages(messages, { excludeEncryptedReasoning: true });
-		// Provider usage (including cache reads and generated output) is the
-		// trustworthy anchor for accumulated context. Add only the trailing incoming
-		// delta to that arm. Floor it by a full local estimate — fixed advisor system
-		// prompt, the tool definitions the request declares (a tool taken off the
-		// roster that a kept declaration still sends included, counted again only
-		// when its sent definition changes), stored messages, and incoming delta —
-		// so provider under-reporting or payload transforms cannot suppress
-		// maintenance.
-		// Schema overhead depends on the model, so promotion re-evaluates the
-		// local arm against the promoted model's schema policy.
-		const providerContextTokens = this.#estimateAdvisorContextTokens(advisor) + incomingTokens;
-		const fixedPromptTokens = agent.tokenizer.countTokens(agent.state.systemPrompt);
-		const contextTokensFor = (model: Model): number =>
-			compactionContextTokens(
-				providerContextTokens,
-				fixedPromptTokens +
-					estimateContextToolSchemaTokens(agent, agent.tokenizer, model, {
-						sourceRevision: this.#host.settings.revision,
-					}) +
-					storedConversationTokens +
-					incomingTokens,
-			);
-		const contextTokens = contextTokensFor(advisorModel);
-
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
-			return false;
-		}
-
-		// 1. Try promotion first
-		if (await this.#promoteAdvisorContextModel(advisor, advisorModel, signal)) {
-			// Promotion succeeded, check if new model has enough space under its own compaction point
-			const newModel = agent.state.model;
-			compactionSettings = resolveMethodSettings(
-				resolveModelCompactionSettings(this.#host.settings, newModel),
-				compactionMethod,
-			);
-			const newWindow = newModel.contextWindow ?? 0;
-			if (newWindow > 0) {
-				const stillNeedsCompaction = shouldCompact(contextTokensFor(newModel), newWindow, compactionSettings);
-				if (!stillNeedsCompaction) return false;
-			}
-		}
-		advisorModel = agent.state.model;
 		const previousSummary = messages.findLast(
 			(message): message is AdvisorCompactionSummaryMessage => message.role === "compactionSummary",
 		);
 		const hasNativeHistory = previousSummary?.providerPayload?.type === "openaiResponsesHistory";
-		if (!this.#canReplayAdvisorHistory(advisor, advisorModel)) {
-			throw new NativeCompactionError(new Error("Advisor model cannot replay its native compaction history"));
-		}
 
 		// 2. Run compaction on advisor messages
 		const pathEntries: SessionEntry[] = messages.map((message, i) => {

@@ -32,6 +32,16 @@ event says that the runner was stopped from outside, not by a bound per test, an
 could never be failed at its bound: the runner then refuses to run, naming the test, before the
 binary starts.
 
+A target may also give the whole run a budget: LIBTEST_BOUND_RUN_BUDGET, a whole number of seconds,
+which a Bazel target sets in its BUILD.bazel `env`. The per-test bound above sees only a silence, so
+a binary whose tests all run slower, each still reporting, is never stopped by it; Bazel's timeout
+classes (300, 900, 3,600 s) cannot hold a target to a value between them. When the binary has run
+for the budget, the runner stops it and ends the record as for a stall, each `failed` event and a
+line on stderr naming the budget and the target (TEST_TARGET), and the exit code is 101. A budget
+that is not a whole number above 0, or not below TEST_TIMEOUT (Bazel would stop the binary first),
+is refused before the binary starts. A command the runner runs as it is (below) runs without the
+budget, and says so on stderr. With the variable unset, nothing changes.
+
 The binary runs in a process group apart from its caller's: the group of a guard process, which
 the runner forks and places in a group of its own before the binary starts. The runner stays in its
 caller's group and session, so the binary's group is not orphaned while the runner lives. To stop
@@ -66,6 +76,17 @@ EVENT_START = re.compile(r'\{ ?"type": ?"(test|suite|bench)"')
 NOTE = "libtest-bound:"
 GRACE = 2.0
 LOGFILE_WARNING = b"warning: `--logfile` is deprecated"
+BUDGET = "LIBTEST_BOUND_RUN_BUDGET"
+
+
+def run_budget():
+    """The whole run's budget in seconds (BUDGET, a whole number above 0), or None when it is unset."""
+    value = os.environ.get(BUDGET, "")
+    if value == "":
+        return None
+    if not re.fullmatch(r"[0-9]+", value) or int(value) <= 0:
+        raise SystemExit(f"{NOTE} {BUDGET} is {value!r}, not a whole number of seconds above 0; nothing ran.")
+    return int(value)
 
 
 def split_args(args):
@@ -497,11 +518,17 @@ def main(argv):
     default, per_test = bounds_from(conf["--nextest-config"], conf["--package"])
     binary, args = cmd[0], cmd[1:]
     opts, filters = split_args(args)
+    budget = run_budget()
     if not asks_json(opts):
+        if budget is not None:
+            sys.stderr.write(f"{NOTE} {binary} runs without its run budget ({BUDGET}): the command does not ask "
+                             f"for libtest's JSON.\n")
+            sys.stderr.flush()
         os.execvp(binary, cmd)
     names = listed(binary, opts, filters)
     if names is None:
-        sys.stderr.write(f"{NOTE} {binary} runs without a bound per test: its --list failed.\n")
+        without = f" or its run budget ({BUDGET})" if budget is not None else ""
+        sys.stderr.write(f"{NOTE} {binary} runs without a bound per test{without}: its --list failed.\n")
         sys.stderr.flush()
         os.execvp(binary, cmd)
     outer = os.environ.get("TEST_TIMEOUT", "")
@@ -519,6 +546,10 @@ def main(argv):
                              f"longest {over[-1][1]} ({over[-1][0]} s): Bazel would stop the binary before the "
                              f"runner could fail them at their bound. Give the target a timeout of at least its "
                              f"longest correct run plus that bound.")
+        if budget is not None and budget >= int(outer):
+            raise SystemExit(f"{NOTE} Bazel's timeout for this target is {outer} s (TEST_TIMEOUT), and its run budget "
+                             f"is {budget} s ({BUDGET}): Bazel would stop the binary before the runner could fail it "
+                             f"at its budget. Give the target a budget below its timeout.")
     # SIGTERM (Bazel's timeout, coreutils timeout, a cancel) is taken in the loop below: the binary is
     # stopped, and the record names the tests it was running.
     term = []
@@ -542,7 +573,7 @@ def main(argv):
         cmd = [*cmd, "--logfile", logfile]
     run = Binary(cmd, logfile, drop_warning=tmp is not None, group=group)
     t0 = time.monotonic()
-    stalled = outside = None
+    stalled = outside = spent = None
     try:
         while True:
             r, _, _ = select.select([] if run.eof else [run.fd], [], [], 1.0)
@@ -553,6 +584,10 @@ def main(argv):
                 break
             if term:
                 outside = True
+                stop(run.pgid, run.proc.pid)
+                break
+            if budget is not None and time.monotonic() - t0 >= budget:
+                spent = time.monotonic() - t0
                 stop(run.pgid, run.proc.pid)
                 break
             waiting = run.unreported()
@@ -569,12 +604,17 @@ def main(argv):
             for f in os.listdir(tmp):
                 os.unlink(os.path.join(tmp, f))
             os.rmdir(tmp)
-    if stalled is None and outside is None:
+    failed_by_runner = stalled is not None or spent is not None
+    if spent is not None:
+        sys.stderr.write(f"{NOTE} {os.environ.get('TEST_TARGET') or binary} ran {spent:.0f} s, past its run budget of "
+                         f"{budget} s ({BUDGET}): the runner stopped the binary and failed the run.\n")
+        sys.stderr.flush()
+    if not failed_by_runner and outside is None:
         return code if code >= 0 else 128 - code
     if run.suite_ended:
-        # libtest ended its record before the stop (SIGTERM came as the binary was exiting): the
-        # record holds every result, and a second suite end would count them twice.
-        return 101 if stalled is not None else 128 + signal.SIGTERM
+        # libtest ended its record before the stop (SIGTERM, or the budget, came as the binary was
+        # exiting): the record holds every result, and a second suite end would count them twice.
+        return 101 if failed_by_runner else 128 + signal.SIGTERM
     now = time.monotonic()
     if run.last_byte != b"\n":
         sys.stdout.write("\n")
@@ -582,7 +622,11 @@ def main(argv):
     waiting = run.unreported()
     for name in sorted(waiting):
         ran, bound = now - waiting[name], per_test.get(name, default)
-        if stalled is None:
+        if spent is not None:
+            why = (f"{NOTE} the binary had run {spent:.0f} s, past its run budget of {budget} s ({BUDGET}, "
+                   f"{os.environ.get('TEST_TARGET') or binary}): libtest had started {name} {ran:.0f} s before "
+                   f"and not reported it.\n")
+        elif stalled is None:
             why = (f"{NOTE} SIGTERM stopped the runner (its caller's bound for the whole run, such as Bazel's "
                    f"test timeout, or a cancel), not a bound per test: libtest had started {name} {ran:.0f} s "
                    f"before and not reported it (its bound is {bound} s, .config/nextest.toml).\n")
@@ -600,7 +644,7 @@ def main(argv):
           "ignored": counts["ignored"], "measured": 0,
           "filtered_out": max(0, len(total) - len(names)) if total is not None else 0,
           "exec_time": round(now - t0, 3), "not_run": len(names) - len(run.reported) - len(waiting)})
-    return 101 if stalled is not None else 128 + signal.SIGTERM
+    return 101 if failed_by_runner else 128 + signal.SIGTERM
 
 
 if __name__ == "__main__":

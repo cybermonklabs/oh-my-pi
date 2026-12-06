@@ -42,6 +42,8 @@ import {
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { type EditMode, getEditInputPaths } from "@oh-my-pi/pi-tui/tools/edit";
 import {
+	disabledProviderIds,
+	enabledProviderModels,
 	formatModelStringWithRouting,
 	formatUnauthenticatedNamedModelsError,
 	resolveAgentAdvisorRolePattern,
@@ -72,13 +74,24 @@ import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
-import type { MCPManagerApi, MCPToolScope } from "../mcp/manager";
+import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import taskBudgetNoticeTemplate from "../prompts/tools/task-budget-notice.md" with { type: "text" };
-import { type AdoptedReviver, AgentLifecycleManager, type AgentReviveState } from "../registry/agent-lifecycle";
-import { AgentRegistry, OUTPUT_FILE_EXTENSION, SESSION_FILE_EXTENSION } from "../registry/agent-registry";
+import {
+	type AdoptedReviver,
+	AgentIdOwnedError,
+	AgentLifecycleManager,
+	type AgentReviveState,
+	freeAgentIdForSpawn,
+} from "../registry/agent-lifecycle";
+import {
+	AgentRegistry,
+	type AgentRegistryApi,
+	OUTPUT_FILE_EXTENSION,
+	SESSION_FILE_EXTENSION,
+} from "../registry/agent-registry";
 import { type CreateAgentSessionOptions, discoverAuthStorage } from "../sdk";
 import { type SessionStoreMask, settingsStoreMask, storeMaskingOf } from "../secrets/session-store-mask";
 import {
@@ -149,7 +162,6 @@ import {
 	spawnSpecFromSpawn,
 } from "./spawn-spec";
 import { reviveWarmSubagent, type WarmReviveCache, type WarmReviveState, warmReviveState } from "./subagent-revive";
-import { startupModelFallbacks } from "./subagent-run-state";
 import {
 	buildSubagentSession,
 	perCallDispatchAssertion,
@@ -440,6 +452,12 @@ export interface ExecutorOptions {
 	description?: string;
 	index: number;
 	id: string;
+	/**
+	 * Token of the launch reservation of {@link id} the caller holds (the isolation runner's; see
+	 * {@link AgentRegistryApi.reserveLaunch}). The run confirms it instead of reserving the id, and leaves its release
+	 * to the caller.
+	 */
+	launchReservation?: string;
 	parentToolCallId?: string;
 	/**
 	 * The parent's top-level tool call this spawn was requested under: the `task` call, or the
@@ -550,7 +568,7 @@ export interface ExecutorOptions {
 	subagentEventBus?: EventBus;
 	contextFiles?: ContextFileEntry[];
 	noContextFiles?: boolean;
-	skills?: Skill[];
+	skills?: readonly Skill[];
 	promptTemplates?: PromptTemplate[];
 	workspaceTree?: WorkspaceTree;
 	/** Parent-discovered rules, forwarded to skip rule discovery in the subagent. */
@@ -648,6 +666,13 @@ export interface ExecutorOptions {
 	 * passes its own `getAgentId()`).
 	 */
 	parentAgentId?: string;
+	/**
+	 * Id of the main session whose subagent tree this spawn joins: the spawning session's own when it is the main
+	 * one, else the root it was spawned under. Recorded on the agent's registry record (`history.rootSessionId`), where
+	 * the status line's subagent cost finds it, and handed to its session for its own spawns. Absent: nothing is
+	 * recorded, and the agent's transcript places it.
+	 */
+	rootSessionId?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/**
@@ -1067,8 +1092,18 @@ function getUsageTokens(usage: unknown): number {
  * always honored. The source transport owns the configured MCP deadline,
  * including timeout=0; a second Task deadline would silently cap longer calls.
  * The proxy only races caller cancellation around source execution.
+ *
+ * `rebinding` returns the session's MCP tool rebind still to land, if any (see
+ * {@link followMCPTools}): a call can grant its session tools, and its result
+ * can name them (a lazy loader's), so a proxy returns only once its session's
+ * tool set holds them and the model's next request offers them. The wait ends
+ * early, with the call's result, when the call aborts or the session is disposed.
  */
-export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolScope): CustomTool[] {
+export function createMCPProxyTools(
+	mcpManager: MCPManagerApi,
+	scope: MCPToolScope,
+	rebinding?: () => Promise<void> | undefined,
+): CustomTool[] {
 	return mcpManager.getTools(scope).map(tool => {
 		const serverName = tool.mcpServerName ?? "";
 		const mcpToolName = tool.mcpToolName ?? "";
@@ -1103,7 +1138,12 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 				const invocationId = `${toolCallId}:${crypto.randomUUID()}`;
 				const release = mcpManager.trackToolCall(scope, invocationId);
 				try {
-					return await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
+					const result = await untilAborted(signal, source.execute(invocationId, params, onUpdate, ctx, signal));
+					// The call's grant notified the follower before the call returned, so its rebind is already pending.
+					// An abort ends only this wait: the call finished, so its result stands.
+					const rebind = rebinding?.();
+					if (rebind) await untilAborted(signal, rebind).catch(() => {});
+					return result;
 				} catch (error) {
 					if (error instanceof ToolAbortError) {
 						throw error;
@@ -1137,9 +1177,16 @@ export interface MCPToolFollower {
 	readonly scope: MCPToolScope;
 	/** Mint the child's proxy tools from its own view of the manager. */
 	proxyTools(): CustomTool[];
-	/** Attach the created session; replays any change seen since subscribing, then follows later ones. */
+	/**
+	 * Attach the created session; replays any change seen since subscribing, then follows later ones.
+	 * The session's dispose ends pending rebind waits and, when this follower opened the view, closes it and hands
+	 * its grants to {@link MCPToolView.onClose}.
+	 */
 	bind(session: MCPToolFollowerSession): void;
-	/** Drop the subscription when the session was never created. */
+	/**
+	 * Drop the subscription, release rebind waiters, and, when this follower opened the view, close it unbound
+	 * without handing over grants.
+	 */
 	dispose(): void;
 }
 
@@ -1149,6 +1196,25 @@ export interface MCPToolView {
 	scope: MCPToolScope;
 	/** View a newly opened one starts from: the spawning session's (default: the owner's). */
 	seed?: MCPToolScope;
+	/**
+	 * The view's grants when its session last closed, from the agent's registry record: a revive opens
+	 * the view with no seed and grants exactly these back, since they hold what the seed gave it too.
+	 * Absent, the view opens from {@link seed}.
+	 */
+	grants?: readonly MCPToolGrant[];
+	/** Receives the view's grants when the bound session is disposed and the view closes. */
+	onClose?: (grants: readonly MCPToolGrant[]) => void;
+}
+
+/**
+ * {@link MCPToolView.onClose} of a session with a registry record: keeps the closed view's grants on
+ * record `id` as `history.mcpToolGrants`, where its revive reads them back. Built at module scope, so
+ * the hook holds nothing but `id`.
+ */
+export function recordMCPToolGrants(id: string): (grants: readonly MCPToolGrant[]) => void {
+	return grants => {
+		AgentRegistry.global().setHistory(id, { mcpToolGrants: grants });
+	};
 }
 
 /**
@@ -1169,47 +1235,80 @@ export interface MCPToolView {
  * kernel-defined `mcp__…` tools): `createAgentSession` drops same-named proxies
  * so those tools win, and every rebind must keep dropping them, or the first
  * reload would replace the child's own tool with the MCP capability.
+ *
+ * The view lives as long as the session: its dispose closes it, so the manager
+ * keeps nothing of a parked subagent, and its grants go to the record its revive reads.
+ * Only the follower that opened the view closes it: a second holder of the scope
+ * (a launch refused for the id whose session that is) leaves the view of the
+ * session using it.
  */
 export function followMCPTools(
 	mcpManager: MCPManagerApi,
 	view: MCPToolView,
 	reservedNames?: ReadonlySet<string>,
 ): MCPToolFollower {
-	const { scope } = view;
-	mcpManager.openToolScope(scope, view.seed);
+	const { scope, grants, onClose } = view;
+	let opened: boolean;
+	if (grants) {
+		opened = mcpManager.openToolScope(scope, null);
+		mcpManager.grantToolScope(scope, grants);
+	} else {
+		opened = mcpManager.openToolScope(scope, view.seed);
+	}
 	let session: MCPToolFollowerSession | undefined;
 	let pending = false;
 	let scheduled = false;
-	const flush = (): void => {
+	const stopped = new AbortController();
+	/** The latest rebind scheduled; settles once the session's tool set holds the proxies it minted, or at the stop. */
+	let rebind: Promise<void> | undefined;
+	const rebinding = (): Promise<void> | undefined => rebind;
+	const flush = async (): Promise<void> => {
 		scheduled = false;
 		if (!session || !pending) return;
 		pending = false;
-		const proxies = createMCPProxyTools(mcpManager, scope);
+		const proxies = createMCPProxyTools(mcpManager, scope, rebinding);
 		const tools = reservedNames?.size ? proxies.filter(tool => !reservedNames.has(tool.name)) : proxies;
-		session.refreshMCPTools(tools).catch(error => {
-			logger.warn("Subagent MCP tool refresh failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		});
+		await session.refreshMCPTools(tools);
 	};
 	const schedule = (): void => {
 		if (scheduled) return;
 		scheduled = true;
-		queueMicrotask(flush);
+		// Refreshes run in order. Use a removable abort listener so disposal can wake pending calls
+		// without retaining every refresh that already finished.
+		rebind = untilAborted(stopped.signal, Promise.resolve().then(flush)).catch(error => {
+			if (!stopped.signal.aborted) {
+				logger.warn("Subagent MCP tool refresh failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		});
 	};
 	const unsubscribe = mcpManager.addToolsChangedListener(() => {
 		pending = true;
 		if (session) schedule();
 	});
+	const stop = (): void => {
+		unsubscribe();
+		session = undefined;
+		stopped.abort();
+	};
 	return {
 		scope,
-		proxyTools: () => createMCPProxyTools(mcpManager, scope),
+		proxyTools: () => createMCPProxyTools(mcpManager, scope, rebinding),
 		bind(next) {
 			session = next;
-			next.addDisposer(unsubscribe);
+			next.addDisposer(() => {
+				stop();
+				if (!opened) return;
+				const closed = mcpManager.closeToolScope(scope);
+				onClose?.(closed);
+			});
 			if (pending) schedule();
 		},
-		dispose: unsubscribe,
+		dispose() {
+			stop();
+			if (opened) mcpManager.closeToolScope(scope);
+		},
 	};
 }
 
@@ -1723,14 +1822,16 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// a UI label (e.g. the eval bridge's `label`), compress the assignment into a
 	// tiny-model one-sentence label off the spawn's critical path. Best-effort —
 	// a late label still lands via the finalize-time reads of `progress.description`;
-	// failures just leave the label unset.
+	// failures just leave the label unset. A label that resolves before the session
+	// is live (its agent registered) sends no frame of its own: the run's next frame
+	// carries it.
 	const labelSource = assignment?.trim();
 	if (!args.description && args.modelRegistry && args.settings && labelSource) {
 		generateTaskLabel(labelSource, args.modelRegistry, args.settings, id, abortSignal)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
 				progress.description = label;
-				if (!resolved) scheduleProgress();
+				if (!resolved && activeSession) scheduleProgress();
 			})
 			.catch(err => {
 				logger.debug("Subagent label generation failed", {
@@ -2253,7 +2354,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	const attach = (session: AgentSession): (() => void) => {
-		const startupFallback = startupModelFallbacks.get(session);
 		// The session owns attribution: it knows which model produced its output
 		// and withholds an armed-but-unproven fallback. Re-deriving that here from
 		// the event stream got it wrong twice over — the stream also carries
@@ -2262,25 +2362,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const publishServingModel = (): void => {
 			const serving = session.servingModel;
 			if (!serving) return;
-			// The startup replacement stays a fallback for the requested model
-			// whenever it serves, including after a runtime hop away and back has
-			// cleared the session's own retry-fallback state. Only its own reason
-			// is reported; a runtime hop's target serves with none.
-			const onStartupFallback = startupFallback !== undefined && serving.modelIdentity === startupFallback.model;
-			const isFallback = serving.isFallback || onStartupFallback;
 			// A model swap moves the window the usage gauge divides by. Without
 			// this the Agent Hub kept the startup model's window while labelling
 			// the row with the fallback that replaced it. Models with no declared
 			// window keep the last known one rather than blanking the gauge.
 			const contextWindow =
 				serving.contextWindow && serving.contextWindow > 0 ? serving.contextWindow : progress.contextWindow;
-			const fallbackReason = onStartupFallback ? startupFallback.reason : undefined;
 			if (
 				serving.selector === progress.resolvedModel &&
 				serving.modelIdentity === progress.resolvedModelIdentity &&
 				serving.thinkingLevel === progress.resolvedThinkingLevel &&
-				(progress.resolvedModelIsFallback ?? false) === isFallback &&
-				fallbackReason === progress.resolvedModelFallbackReason &&
+				(progress.resolvedModelIsFallback ?? false) === serving.isFallback &&
 				contextWindow === progress.contextWindow
 			) {
 				return;
@@ -2288,8 +2380,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.resolvedModel = serving.selector;
 			progress.resolvedModelIdentity = serving.modelIdentity;
 			progress.resolvedThinkingLevel = serving.thinkingLevel;
-			progress.resolvedModelIsFallback = isFallback;
-			progress.resolvedModelFallbackReason = fallbackReason;
+			progress.resolvedModelIsFallback = serving.isFallback;
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
@@ -2609,6 +2700,9 @@ async function driveSessionToResult(
 		}
 	};
 
+	// A run whose route hook let no request go out leaves its stop here; one recorded before this drive is not its.
+	const routeStopAtStart = session.lastRouteStop;
+
 	try {
 		try {
 			// An IRC wake may own the session when this turn dispatches. Its prompt
@@ -2835,6 +2929,14 @@ async function driveSessionToResult(
 			error ??= refusal.message;
 		}
 
+		// No route could serve the run (every route cooling past the wait bound, or none that holds the context):
+		// the stop names the route, its cause and its deadline, which is why the run produced no result.
+		const routeStop = session.lastRouteStop;
+		if (!delivered && routeStop !== undefined && routeStop !== routeStopAtStart && !aborted) {
+			exitCode = 1;
+			error ??= routeStop.reason;
+		}
+
 		// A recorded yield that async-result deliveries superseded and the
 		// model never refreshed is stale: fail the run instead of letting the
 		// parent act on a payload that predates the background job outcomes
@@ -2897,7 +2999,18 @@ function truncateResultOutput(
 
 interface FinalizeRunArgs {
 	monitor: SubagentRunMonitor;
-	done: { exitCode: number; error?: string; aborted?: boolean; abortReason?: string; durationMs: number };
+	/**
+	 * The run's outcome. `refused`: the session refused the id because another agent holds it, so this launch never
+	 * held the id and changes nothing keyed by it.
+	 */
+	done: {
+		exitCode: number;
+		error?: string;
+		aborted?: boolean;
+		abortReason?: string;
+		durationMs: number;
+		refused?: boolean;
+	};
 	index: number;
 	id: string;
 	agent: AgentDefinition;
@@ -3022,7 +3135,8 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		!signal?.aborted &&
 		!monitor.runtimeLimitExceeded() &&
 		rawOutput.trim().length > 0;
-	if (args.artifactsDir && (!args.followUpTurn || hasYield || hasMessageResult)) {
+	// A launch that never held its id writes no `<id>.md` or `<id>.json`: they are the owner's.
+	if (args.artifactsDir && !done.refused && (!args.followUpTurn || hasYield || hasMessageResult)) {
 		const candidatePath = path.join(args.artifactsDir, `${id}${OUTPUT_FILE_EXTENSION}`);
 		// `agent://<id>` serves these files: they hold markers, the returned result keeps the values. A
 		// mask that cannot be built fails this write, and so the sidecar's, and nothing else.
@@ -3113,21 +3227,25 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 						: monitor.resolveAbortReasonText()
 		: undefined;
 	progress.status = wasAborted ? "aborted" : exitCode === 0 ? "completed" : "failed";
-	monitor.scheduleProgress(true);
+	// A launch that never held its id sends no frame under it: the observers' row for the id is the owner's. The
+	// refused call's caller gets the refusal through the result.
+	if (!done.refused) monitor.scheduleProgress(true);
 
-	// Emit lifecycle end event after finalization so yield status is reflected
-	const settledPayload = {
-		id,
-		agent: agent.name,
-		parentToolCallId: args.parentToolCallId,
-		detached: args.detached,
-		agentSource: agent.source,
-		description: progress.description,
-		status: progress.status as "completed" | "failed" | "aborted",
-		sessionFile: args.sessionFile,
-		index,
-	};
-	emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+	if (!done.refused) {
+		// Emit lifecycle end event after finalization so yield status is reflected
+		const settledPayload = {
+			id,
+			agent: agent.name,
+			parentToolCallId: args.parentToolCallId,
+			detached: args.detached,
+			agentSource: agent.source,
+			description: progress.description,
+			status: progress.status as "completed" | "failed" | "aborted",
+			sessionFile: args.sessionFile,
+			index,
+		};
+		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
+	}
 
 	// A run that crossed its soft request budget — the wrap-up notice was
 	// delivered, or the run was force-stopped into a forced final yield — may
@@ -3162,7 +3280,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		resolvedModelIdentity: progress.resolvedModelIdentity,
 		resolvedThinkingLevel: progress.resolvedThinkingLevel,
 		resolvedModelIsFallback: progress.resolvedModelIsFallback,
-		resolvedModelFallbackReason: progress.resolvedModelFallbackReason,
 		resolvedModelRoute: progress.resolvedModelRoute,
 		advisor: progress.advisor,
 		error: exitCode !== 0 && stderr ? stderr : undefined,
@@ -4161,10 +4278,11 @@ function spawnSpecCustomTools(id: string, options: ExecutorOptions): EvalToolDes
 }
 
 /**
- * Runs `before_agent_start` once on a revived subagent's rebuilt extensions. Its wake turns are
- * agent-initiated and skip the hook, so a tool an extension registers from it, as it did at the
- * parked session's first prompt, would never come back. The result is dropped: the transcript
- * already holds what the parked session's turns added.
+ * Runs `before_agent_start` once on a revived subagent's rebuilt extensions, as soon as the revive binds them. Its wake
+ * turns fire the hook too (`reason: "wake"`), but only as each turn starts, so a revive that starts no turn (one that
+ * only focuses the subagent) would leave a tool an extension registers from it, as it did at the parked session's first
+ * prompt, missing until a turn does. The result is dropped: the transcript already holds what the parked session's
+ * turns added.
  */
 export async function replayRevivedAgentStart(session: AgentSession): Promise<void> {
 	await session.extensionRunner?.emitBeforeAgentStart("", undefined, session.baseSystemPrompt, "revive");
@@ -4464,19 +4582,23 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		storeMaskCwd,
 	};
 
-	const runSubagent = async (): Promise<{
-		exitCode: number;
-		error?: string;
-		aborted?: boolean;
-		abortReason?: string;
-		durationMs: number;
-	}> => {
+	/**
+	 * The launch reservation of `id` this run took, and the registry holding it (a caller's, `options.launchReservation`,
+	 * stays the caller's to release). The run holds it until nothing of the run can still write or delete anything
+	 * under the id: until its late cleanups settle, else to its end.
+	 */
+	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
+	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
+	let lateCleanupsSettled: Promise<void> | undefined;
+
+	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
 		const abortSignal = monitor.abortSignal;
 		let exitCode = 0;
 		let error: string | undefined;
 		let aborted = false;
 		let abortReasonText: string | undefined;
+		let refused = false;
 		const checkAbort = () => {
 			if (abortSignal.aborted) {
 				throw new ToolAbortError();
@@ -4510,6 +4632,21 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 
 		try {
 			checkAbort();
+			// This launch is a fresh spawn (it passes `expectedAgentRef: null`). Its first step, before the transcript
+			// opens or forks (opening a missing one writes it and claims a lease for a new session), reserves the id in
+			// main's registry, or confirms the caller's reservation, and asks whether the id is free while it holds
+			// that, so no second launch of the id passes in between. Session creation checks again.
+			const registry = AgentRegistry.global();
+			const reservation = registry.reserveLaunch(id, options.launchReservation);
+			if (reservation === undefined) {
+				refused = true;
+				throw new AgentIdOwnedError(id);
+			}
+			if (options.launchReservation === undefined) heldReservation = { registry, token: reservation };
+			if (!(await freeAgentIdForSpawn(registry, id))) {
+				refused = true;
+				throw new AgentIdOwnedError(id);
+			}
 			// Pin authStorage to modelRegistry.authStorage — mirrors the createAgentSession invariant.
 			const registryFromParent = options.modelRegistry !== undefined;
 			const modelRegistry =
@@ -4587,13 +4724,37 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// spawn) and marks whatever replaces it as a fallback. That holds whether
 			// or not the parent's model could stand in for it.
 			const { primaryAuthFailed, warning: modelResolutionWarning } = resolution;
-			const model = primaryAuthFailed ? undefined : resolution.model;
-			const resolvedThinkingLevel = primaryAuthFailed ? undefined : resolution.thinkingLevel;
-			const explicitThinkingLevel = !primaryAuthFailed && resolution.explicitThinkingLevel;
+			// A list makes its first model the requested one, with or without a key: a later entry (or the
+			// parent's model) the preflight found working is a candidate of that request, which session creation
+			// installs, not the request itself. The first entry names the model it resolves to among the models with
+			// configured auth, else among every enabled model, as session creation resolves a list: a model with no
+			// credential configured at all is still the requested one.
+			const firstListed =
+				modelPatterns.length > 1 && !options.perCallModelGrants
+					? (resolveModelOverride([modelPatterns[0]], modelRegistry, settings).model ??
+						(typeof modelRegistry.getAll === "function"
+							? resolveModelOverride(
+									[modelPatterns[0]],
+									{
+										getAvailable: () =>
+											enabledProviderModels(modelRegistry.getAll(), disabledProviderIds(settings)),
+									},
+									settings,
+								).model
+							: undefined))
+					: undefined;
+			const servedByLaterEntry =
+				firstListed !== undefined &&
+				resolution.model !== undefined &&
+				formatModelStringWithRouting(resolution.model) !== formatModelStringWithRouting(firstListed);
+			const deferToList = primaryAuthFailed || servedByLaterEntry;
+			const model = deferToList ? undefined : resolution.model;
+			const resolvedThinkingLevel = deferToList ? undefined : resolution.thinkingLevel;
+			const explicitThinkingLevel = !deferToList && resolution.explicitThinkingLevel;
 			// Session creation resolves what dispatch could not: an explicit request
-			// it found no model for, a named model held to its own list, or any
-			// requested model without credentials.
-			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || primaryAuthFailed);
+			// it found no model for, a named model held to its own list, any
+			// requested model without credentials, or a list.
+			const deferModelPatterns = !model && (modelOverride !== undefined || namedModelsOnly || deferToList);
 			if (options.perCallModelGrants && !model) {
 				throw new PerCallModelError(
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
@@ -4770,6 +4931,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				subagentEventBus: options.subagentEventBus,
 				mcpManager: options.mcpManager,
 				customTools: options.customTools,
+				// The main session whose subagent tree the spawn joins, recorded on its registry record below.
+				rootSessionId: options.rootSessionId,
 				settingsParent: settings,
 				eventBus: options.eventBus,
 				storeMaskCwd,
@@ -4935,7 +5098,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					sessionCreatedAt = performance.now();
 					monitor.setActiveSession(created);
 					if (preparedSession) untrackedSession = undefined;
-					const registry = AgentRegistry.global();
+					if (options.rootSessionId !== undefined) {
+						registry.setHistory(id, { rootSessionId: options.rootSessionId });
+					}
 					const runRef = registry.get(id);
 					if (runRef) {
 						// Agent Hub kills bypass this run's caller signal: lifecycle.release()
@@ -4988,16 +5153,14 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 							? (created.configuredThinkingLevel() ?? null)
 							: undefined;
 					const perCallThinkingLevel = perCallModelGrants ? startedThinkingLevel : undefined;
-					const startupFallback = startupModelFallbacks.get(created);
-					// The spec as the session started: its exact model and the startup fallback that chose it, the
-					// level of a per-call worker or of a spawn whose effort session creation mapped, the overlay a
-					// deferred model resolution installed its retry-fallback role into, and the devices it mounted.
+					// The spec as the session started: its exact requested model (the route serving it is each run's
+					// choice), the level of a per-call worker or of a spawn whose effort session creation mapped, the
+					// overlay a deferred model resolution installed its retry-fallback role into, and the devices it
+					// mounted.
+					const requestedModel = created.requestedModel ?? created.model;
 					const spawnSpec: SubagentSpawnSpec = {
 						...spec,
-						model: created.model ? formatModelStringWithRouting(created.model) : null,
-						...(startupFallback
-							? { startupFallback: { model: startupFallback.model, reason: startupFallback.reason } }
-							: {}),
+						model: requestedModel ? formatModelStringWithRouting(requestedModel) : null,
 						thinkingLevel: startedThinkingLevel === undefined ? spec.thinkingLevel : startedThinkingLevel,
 						// Without the value of a credential setting: the transcript file stores what it is given.
 						settings: storedSpawnSettings(subagentSettings),
@@ -5178,6 +5341,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
 		} catch (err) {
+			// Another agent holds the id: the reservation or session creation refused it before this launch wrote
+			// anything keyed by it.
+			if (err instanceof AgentIdOwnedError) refused = true;
 			exitCode = 1;
 			if (!abortSignal.aborted) {
 				error = err instanceof Error ? err.stack || err.message : String(err);
@@ -5241,7 +5407,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				}
 				unsubscribe = null;
 			}
-			const jobManager = options.asyncJobManager;
+			// The jobs owned by the id are its holder's when the launch was refused: a refused launch started none, so
+			// it reaps none.
+			const jobManager = refused ? undefined : options.asyncJobManager;
 			if (jobManager) {
 				const reap = await jobManager.cancelAndReapOwnerJobs(id, cleanupDeadlineAt, monitor.ownedJobsAbortReason());
 				if (!reap.settled) {
@@ -5359,6 +5527,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			}
 			if (lateCleanups.length > 0) {
 				const completion = Promise.allSettled(lateCleanups).then(() => {});
+				lateCleanupsSettled = completion;
 				trackLateCleanup(completion, { id, resource: "subagent" });
 				options.onCleanupDeferred?.(completion);
 			}
@@ -5400,6 +5569,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			aborted,
 			abortReason: aborted ? abortReasonText : undefined,
 			durationMs: Date.now() - startTime,
+			refused,
 		};
 	};
 
@@ -5432,12 +5602,20 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			storeMaskSettings: settings,
 			storeMaskCwd,
 		});
-		AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+		// A launch that never held its id records nothing on the agent that holds it.
+		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
 		return result;
 	} finally {
 		// The result is published: messages held during the run get their own
 		// turns, unless the caller still has work to finish first.
 		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
 		else releaseIrcWakes?.();
+		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
+		const held = heldReservation;
+		if (held) {
+			const release = () => held.registry.releaseLaunch(id, held.token);
+			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
+			else release();
+		}
 	}
 }

@@ -395,7 +395,9 @@ describe("a spawn's own limit of 3000 ms through runStructuredSubagent, the sett
 			parentToolCallId: "call-own-limit",
 			keepAlive: true,
 		});
-		if (execution.result.exitCode !== 0) throw new Error(`Spawn of ${id} failed: ${execution.result.error}`);
+		if (execution.result.exitCode !== 0) {
+			throw new Error(`Spawn of ${id} failed: ${execution.result.error ?? execution.result.abortReason}`);
+		}
 		await env.park(id);
 		env.dropWarmReviver(id);
 	}, 60_000);
@@ -451,7 +453,13 @@ describe("a retryable failure after either revive", () => {
 		for (const id of ["RetryWarm", "RetryCold"]) {
 			await spawnAndPark(env, taskSpawn(env, opened.root.toolSession, id, { modelOverride: ROLE_ALIAS }));
 		}
-		warmModels = await wakeModelsAfterRefusal(env, await env.revive("RetryWarm"), "RetryWarm");
+		const warm = await env.revive("RetryWarm");
+		warmModels = await wakeModelsAfterRefusal(env, warm, "RetryWarm");
+		// The warm wake's failure cools the spawn's model for the whole process. The turn goes on after its first
+		// request, and its failure is recorded then: once it settles, the cooldown is cleared, so the cold revive
+		// starts from the state the warm one did.
+		await warm.session.waitForIdle();
+		env.modelRegistry.clearSuppressedSelectors();
 		coldModels = await wakeModelsAfterRefusal(env, await reviveCold(env, "RetryCold"), "RetryCold");
 	}, 60_000);
 
@@ -815,6 +823,13 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 	const id = "WorkerHomed";
 	const marker = `omp-test-worker-homed-${Bun.randomUUIDv7("hex")}`;
 	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
+	/**
+	 * The spawn's runtime limit, which its spec stores and the wake turn after the cold revive ends at. The spawn's own
+	 * run, which builds the session in a fresh worker before its one request, runs under it too: about 1.0-1.6 s on an
+	 * idle machine and over 2 s with the test held to three quarters of one CPU, so 2 s failed under load. It stays
+	 * under the 10 s that {@link expectEndedAtLimit} allows the wake turn.
+	 */
+	const spawnLimitMs = 5_000;
 	const agent: AgentDefinition = {
 		name: "task",
 		description: "worker-homed fixture agent",
@@ -902,7 +917,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		const settings = Settings.isolated({
 			"task.agentIdleTtlMs": 0,
 			"task.completionProbe": false,
-			"task.maxRuntimeMs": 2_000,
+			"task.maxRuntimeMs": spawnLimitMs,
 			"compaction.enabled": false,
 			"retry.enabled": false,
 			"todo.enabled": false,
@@ -943,7 +958,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 			enableMCP: false,
 			taskDepth: 0,
 		});
-		if (result.exitCode !== 0) throw new Error(`Spawn of ${id} failed: ${result.error}`);
+		if (result.exitCode !== 0) throw new Error(`Spawn of ${id} failed: ${result.error ?? result.abortReason}`);
 		const mirror = AgentRegistry.global().get(id)?.session;
 		if (!(mirror instanceof RemoteAgentSession)) throw new Error(`${id} is not homed in a worker`);
 		const homeThread = mirror.home;
@@ -1019,7 +1034,7 @@ describe("a worker-homed subagent revived cold in a worker after its worker exit
 		expect(turn.started.agentSource).toBe("bundled");
 		expect(turn.started.description).toBe("worker-homed row");
 		expect(turn.started.parentToolCallId).toBe("call-worker-homed");
-		expectEndedAtLimit(turn, 2_000);
+		expectEndedAtLimit(turn, spawnLimitMs);
 	}, 30_000);
 });
 

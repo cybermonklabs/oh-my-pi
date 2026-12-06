@@ -29,6 +29,8 @@ import {
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
+/** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
+const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /** A listing of a directory that does not exist (or is a file): empty, not a fault. */
 function isMissingDirectory(err: unknown): boolean {
@@ -673,13 +675,14 @@ export interface SessionStorage {
 	 */
 	drain(path?: string): Promise<void>;
 	/**
-	 * Resolve once this process may queue more transcript appends: at once while the transcript appends it has
-	 * queued and not yet settled are at or under the point where its turns start to wait (not a bound on what it
-	 * queues), otherwise once enough of them settle; at once when `signal` fires. An agent session awaits it before
-	 * each model request and before each tool result it appends, so a backend that falls behind slows the turns
-	 * instead of holding their lines in memory. Storage that never makes turns wait omits it.
+	 * Wait until this storage may queue more transcript appends. Returns `undefined` at once, with nothing to
+	 * await, while the appends it has queued and not yet settled are at or under the point where its turns start
+	 * to wait (not a bound on what it queues), or once `signal` has fired; otherwise a promise that resolves once
+	 * enough of them settle or `signal` fires. An agent session waits before each model request and before each
+	 * tool result it appends, so a backend that falls behind slows the turns instead of holding their lines in
+	 * memory. Storage that never makes turns wait omits it.
 	 */
-	waitForAppendAdmission?(signal?: AbortSignal): Promise<void>;
+	waitForAppendAdmission?(signal?: AbortSignal): Promise<void> | undefined;
 }
 
 // FinalizationRegistry to clean up leaked file descriptors
@@ -1164,29 +1167,13 @@ function sessionLeasePath(sessionId: string, createDir: boolean): string {
 }
 
 /**
- * Take a session's ownership lease without waiting for its holder, or `null`
- * while a process, this one included, holds it. On Linux it probes the lease
- * first (`isFileLockHeld`) and answers `null` when the probe finds a holder,
- * claiming only a lease the probe finds free; elsewhere the claim alone
- * answers. Either answers at once. `omp gc` takes it to delete a session no
- * running process owns; a lease released just after it is probed reads as
- * held, which leaves that session for gc's next run. Throws when the lock
- * cannot be probed or taken.
+ * Take a session's ownership lease without waiting, or `null` while another
+ * process holds it. A process writing the session holds it (see
+ * `FileSessionStorage.claimSession`) until it exits; `omp gc` takes it to
+ * delete a session no running process owns. Throws when the lock cannot be
+ * probed.
  */
 export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null {
-	const lockPath = sessionLeasePath(sessionId, true);
-	if (process.platform === "linux" && isFileLockHeld(lockPath)) return null;
-	return tryAcquireFileLock(lockPath);
-}
-
-/**
- * Claim a session's ownership lease to write the session, or `null` while a
- * process, this one included, holds it. A process writing the session holds
- * it (see `FileSessionStorage.claimSession`) until it exits. It claims without
- * probing first; a concurrent probe takes nothing, so it never makes this
- * claim refuse a free lease. Throws when the lock cannot be taken.
- */
-export function claimSessionLease(sessionId: string): FileLockHandle | null {
 	return tryAcquireFileLock(sessionLeasePath(sessionId, true));
 }
 
@@ -1250,6 +1237,46 @@ export function writeLinesToDescriptorSync(fd: number, lines: Iterable<string>):
 	}
 	if (chunk.length > 0) flush();
 	return bytes;
+}
+
+/**
+ * {@link writeLinesToDescriptorSync} through asynchronous writes, from offset 0
+ * of a new file, so the event loop runs while each chunk is written.
+ */
+export async function writeLinesToDescriptor(fd: number, lines: Iterable<string>): Promise<number> {
+	let bytes = 0;
+	let chunk = "";
+	const flush = async (): Promise<void> => {
+		const encoded = Buffer.from(chunk, "utf8");
+		chunk = "";
+		for (let offset = 0; offset < encoded.byteLength;) {
+			const written = await writeAt(fd, encoded.subarray(offset), bytes + offset);
+			if (written === 0) throw new Error(`A write to descriptor ${fd} stored no bytes at byte ${bytes + offset}`);
+			offset += written;
+		}
+		bytes += encoded.byteLength;
+	};
+	for (const line of lines) {
+		if (line.length >= LINE_STREAM_CHUNK) {
+			if (chunk.length > 0) await flush();
+			chunk = line;
+			await flush();
+			continue;
+		}
+		chunk += line;
+		if (chunk.length >= LINE_STREAM_CHUNK) await flush();
+	}
+	if (chunk.length > 0) await flush();
+	return bytes;
+}
+
+function writeAt(fd: number, buffer: Uint8Array, position: number): Promise<number> {
+	const { promise, resolve, reject } = Promise.withResolvers<number>();
+	fs.write(fd, buffer, 0, buffer.byteLength, position, (err, written) => {
+		if (err) reject(err);
+		else resolve(written);
+	});
+	return promise;
 }
 
 /** Write `lines` to a new file at `target` in bounded chunks, never holding their full concatenation. */
@@ -1721,11 +1748,12 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
+	/** Cut by {@link byteWindow}; a negative offset reads nothing, as Bun's file slice from one always has here. */
 	async readTextFrom(path: string, offset: number, maxBytes?: number): Promise<{ text: string; size: number }> {
 		const { size } = await fsp.stat(path);
-		if (offset >= size) return { text: "", size };
-		const end = maxBytes === undefined ? undefined : offset + Math.max(0, maxBytes);
-		return { text: await Bun.file(path).slice(offset, end).text(), size };
+		const { start, end } = byteWindow(offset, maxBytes, size, "empty");
+		if (start >= end) return { text: "", size };
+		return { text: utf8DecoderKeepingBom.decode(await Bun.file(path).slice(start, end).bytes()), size };
 	}
 
 	readChunks(path: string, fromByte?: number): AsyncIterable<Uint8Array> {
@@ -1742,12 +1770,14 @@ export class FileSessionStorage implements SessionStorage {
 			const bytes = await inflateArchivedBytes(path);
 			const head = utf8Decoder.decode(bytes.subarray(0, prefixBytes));
 			const tail =
-				suffixBytes > 0 ? utf8Decoder.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes))) : "";
+				suffixBytes > 0
+					? utf8DecoderKeepingBom.decode(bytes.subarray(Math.max(0, bytes.length - suffixBytes)))
+					: "";
 			return [head, tail];
 		}
 		return peekFileEnds(path, prefixBytes, suffixBytes, (head, tail) => [
 			utf8Decoder.decode(head),
-			utf8Decoder.decode(tail),
+			utf8DecoderKeepingBom.decode(tail),
 		]);
 	}
 
@@ -1997,7 +2027,7 @@ export class FileSessionStorage implements SessionStorage {
 		} else {
 			let lease: FileLockHandle | null;
 			try {
-				lease = claimSessionLease(sessionId);
+				lease = tryAcquireSessionLease(sessionId);
 			} catch (err) {
 				logger.debug("Session ownership lease unavailable", { sessionId, error: toError(err).message });
 				return () => {};
@@ -2147,6 +2177,65 @@ export function sessionTreeStorage(session: {
 }
 
 /**
+ * The bytes a window from an offset of at most `maxBytes` covers, by one rule
+ * for every count, on every backend: a count that is NaN or not above 0
+ * covers none, and any other count covers its whole part (`Math.trunc`,
+ * toward zero), so `1.5` covers one byte. An offset follows the same rule
+ * through {@link byteOffset}. Every `readTextFrom` and `readSessionTextFrom`
+ * (through {@link byteWindow}, and the SQL and Redis backends' `readFrom`,
+ * which get the whole numbers these give) cuts its window from these whole
+ * numbers, never from a count or an offset as given; a window holds at most
+ * the text's size besides. Every caller passes whole numbers, which these
+ * leave as they are.
+ */
+export function byteLimit(maxBytes: number): number {
+	return maxBytes > 0 ? Math.trunc(maxBytes) : 0;
+}
+
+/** The whole byte an offset names, by {@link byteLimit}'s rule: its whole part (`Math.trunc`, toward zero), 0 for NaN. */
+export function byteOffset(offset: number): number {
+	return Math.trunc(offset) || 0;
+}
+
+/** Where a {@link byteWindow} places a negative offset: each read keeps the rule its answers have always had. */
+export type NegativeByteOffset =
+	/** From the end of the text, as `Uint8Array.subarray` counts it: a read of the whole text (memory storage, a full read). */
+	| "from-end"
+	/** At byte 0, a window that ends at or before byte 0 holding nothing: a titled session's read from a stored position, on SQL storage and on Redis storage. */
+	| "from-start"
+	/** As a window that holds nothing: file storage, whose file slice reads nothing from a negative start. */
+	| "empty";
+
+/**
+ * The bytes `[start, end)` of a `size`-byte text that a read from byte
+ * `offset` of at most `maxBytes` bytes (to the end without them) covers: the
+ * offset and the limit made whole by {@link byteLimit}'s rule first, then the
+ * window clamped to the text, and a negative offset placed by `negative`.
+ * With `"from-end"` and whole numbers it is the window
+ * `Uint8Array.subarray(offset, offset + maxBytes)` takes, whose end counts
+ * from the end too when negative. Every `readTextFrom` and
+ * `readSessionTextFrom` cuts its window here.
+ */
+export function byteWindow(
+	offset: number,
+	maxBytes: number | undefined,
+	size: number,
+	negative: NegativeByteOffset = "from-end",
+): { start: number; end: number } {
+	const from = byteOffset(offset);
+	const limit = maxBytes === undefined ? Number.POSITIVE_INFINITY : byteLimit(maxBytes);
+	if (from >= 0) return { start: Math.min(from, size), end: Math.min(from + limit, size) };
+	if (negative === "empty") return { start: 0, end: 0 };
+	if (negative === "from-start") {
+		return { start: 0, end: maxBytes === undefined || from + limit > 0 ? Math.min(limit, size) : 0 };
+	}
+	const start = Math.max(0, size + from);
+	if (maxBytes === undefined) return { start, end: size };
+	const end = from + limit;
+	return { start, end: Math.max(start, end < 0 ? size + end : Math.min(end, size)) };
+}
+
+/**
  * The UTF-8 text of `filePath` in `storage` from byte `offset` to the end, or
  * at most `maxBytes` of it, with the full size the read observed:
  * {@link SessionStorage.readTextFrom} where the backend has it, else a whole
@@ -2164,9 +2253,8 @@ export async function readSessionTextFrom(
 ): Promise<{ text: string; size: number }> {
 	if (storage.readTextFrom) return storage.readTextFrom(filePath, offset, maxBytes);
 	const bytes = Buffer.from(await storage.readText(filePath), "utf8");
-	if (offset >= bytes.length) return { text: "", size: bytes.length };
-	const end = maxBytes === undefined ? undefined : offset + Math.max(0, maxBytes);
-	return { text: bytes.subarray(offset, end).toString("utf8"), size: bytes.length };
+	const { start, end } = byteWindow(offset, maxBytes, bytes.length);
+	return { text: bytes.toString("utf8", start, end), size: bytes.length };
 }
 
 /**
@@ -2404,7 +2492,8 @@ function decodeChunkByteRange(chunk: string, startByte: number, endByte: number,
 	if (startByte === 0 && endByte === chunkSize) return chunk;
 	if (chunk.length === chunkSize) return chunk.slice(startByte, endByte);
 	const bytes = Buffer.from(chunk, "utf-8");
-	return utf8Decoder.decode(bytes.subarray(startByte, endByte));
+	// The chunk is stored text: a U+FEFF anywhere in it is a character, as readText returns it.
+	return utf8DecoderKeepingBom.decode(bytes.subarray(startByte, endByte));
 }
 
 function materializeMemoryEntry(entry: MemoryFileEntry): string {

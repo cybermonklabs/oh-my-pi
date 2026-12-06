@@ -19,7 +19,7 @@ use crate::bash::{
 	vm::{
 		exec::push_script,
 		expand::Stop,
-		jobctl, killed,
+		killed,
 		proc::{Job, JobLookup, JobProc, JobState, LastBg, ProcState, ScriptKind, Vproc},
 		quote, state,
 	},
@@ -194,7 +194,8 @@ fn print_job(ctx: &mut Ctx<'_, '_>, number: u32, form: Form, show: &Show<'_>) {
 /// processes): `[n]+  `, how it is ([`status_text`], from how the job and
 /// its processes ended, never from its status alone) padded to bash's
 /// column, then its command. Also the line of bash's notice of a job that
-/// stopped or ended in the background ([`jobctl::notice_line`]). `None`
+/// stopped or ended in the background
+/// ([`jobctl::notice_line`](crate::bash::vm::jobctl::notice_line)). `None`
 /// when there is no such job.
 pub fn job_line(vp: &Vproc, number: u32, long: bool, show: &Show<'_>) -> Option<Vec<u8>> {
 	let job = vp.jobs.get(number)?;
@@ -559,7 +560,13 @@ fn wd_note(ctx: &mut Ctx<'_, '_>, job_wd: &[u8], sep: &[u8]) -> Result<Vec<u8>, 
 }
 
 /// `fg`: bash `start_job (job, 1)`, then wait for the job like a
-/// foreground command (a stop ends the wait).
+/// foreground command (a stop ends the wait). bash writes the job's line
+/// (`printf` to its line-buffered stdout) before it gives the job the
+/// terminal ([`jobctl::give_terminal`](crate::bash::vm::jobctl::give_terminal))
+/// and continues it, so both wait behind the line in the output
+/// ([`Wait::fg`]). Done here, the job could run before the line was out,
+/// and a `^Z` typed then put its echo, and the stop notice, ahead of the
+/// line.
 fn foreground(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> R {
 	let number = match movable(ctx, word) {
 		Ok(n) => n,
@@ -572,10 +579,7 @@ fn foreground(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> R {
 	line.extend_from_slice(&wd_note(ctx, &wd, b"\t")?);
 	line.push(b'\n');
 	ctx.out(&line);
-	jobctl::give_terminal(ctx.k, ctx.cx, vpid);
-	if let Some(id) = set_running(ctx, number) {
-		ControlHandle(ctx.k.ctl.clone()).signal(SigTarget::Job(id), Signal::Cont);
-	}
+	let cont = set_running(ctx, number);
 	if let Some(job) = ctx.vp.jobs.get_mut(number) {
 		job.notified = true;
 	}
@@ -585,6 +589,7 @@ fn foreground(ctx: &mut Ctx<'_, '_>, word: Option<&BString>) -> R {
 		any:      false,
 		into:     None,
 		force:    false,
+		fg:       Some((vpid, cont)),
 	};
 	Ok(Outcome { status: 0, control: Control::Wait(wait) })
 }
@@ -820,8 +825,14 @@ mod tests {
 		(k, host, store, vp, peer)
 	}
 
-	/// Runs bash `bg %1` in `vp`: the builtin's output.
-	fn bg(k: &mut Kernel, cx: &mut crate::bash::vm::Cx<'_>, vp: &mut Vproc) -> Vec<Chunk> {
+	/// Runs bash `NAME %1` (`bg` or `fg`) in `vp`: the builtin's outcome and
+	/// its output.
+	fn on_job_1(
+		k: &mut Kernel,
+		cx: &mut crate::bash::vm::Cx<'_>,
+		vp: &mut Vproc,
+		name: &'static str,
+	) -> (Outcome, Vec<Chunk>) {
 		let mut ctx = Ctx {
 			k,
 			cx,
@@ -830,7 +841,7 @@ mod tests {
 			probe_at: std::cell::Cell::new(0),
 			chunks: Vec::new(),
 			line: 0,
-			name: "bg",
+			name,
 			compound: Vec::new(),
 			usage_error: false,
 			log: Vec::new(),
@@ -840,8 +851,15 @@ mod tests {
 			arith_at: None,
 			discard: false,
 		};
-		assert_eq!(background(&mut ctx, Some(&BString::from("%1"))), 0);
-		std::mem::take(&mut ctx.chunks)
+		let job = BString::from("%1");
+		let outcome = match name {
+			"fg" => foreground(&mut ctx, Some(&job)),
+			_ => done(background(&mut ctx, Some(&job))),
+		};
+		let Ok(outcome) = outcome else {
+			panic!("{name} %1 did not complete");
+		};
+		(outcome, std::mem::take(&mut ctx.chunks))
 	}
 
 	/// bash `bg` prints the job, then continues it: the builtin requests no
@@ -856,9 +874,31 @@ mod tests {
 				let (mut k, mut host, mut store, mut vp, _peer) = shell_with_a_stopped_job();
 				let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
 				let _held = crate::sys::hold_writers();
-				let _ = bg(&mut k, &mut cx, &mut vp);
+				let _ = on_job_1(&mut k, &mut cx, &mut vp, "bg");
 				assert_eq!(k.ctl.word(), 0, "bg continued the job before its line was written");
 			},
+		);
+	}
+
+	/// bash `fg` prints the job, then gives it the terminal and continues
+	/// it: the builtin continues nothing itself, and its wait carries the
+	/// job to hand the terminal to and continue once its line is out
+	/// ([`Wait::fg`]). Continued inside the builtin, the job ran while the
+	/// line could still be in the writer thread, and a `^Z` typed then
+	/// stopped it and its stop notice went out before the line.
+	#[test]
+	fn bash_fg_continues_nothing_before_its_job_line_is_out() {
+		let (mut k, mut host, mut store, mut vp, _peer) = shell_with_a_stopped_job();
+		let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
+		let (outcome, chunks) = on_job_1(&mut k, &mut cx, &mut vp, "fg");
+		assert_eq!(k.ctl.word(), 0, "fg continued the job before its line was out");
+		let Control::Wait(wait) = outcome.control else {
+			panic!("fg does not wait for its job");
+		};
+		assert_eq!(wait.fg, Some((Vpid(2), Some(JobId(7)))), "fg hands over no job behind its line");
+		assert!(
+			matches!(&chunks[..], [Chunk::Out(1, line)] if line.as_slice() == b"sleep 100\n"),
+			"fg's output is not its job's line alone"
 		);
 	}
 
@@ -879,7 +919,7 @@ mod tests {
 				let (mut k, mut host, mut store, mut vp, mut peer) = shell_with_a_stopped_job();
 				let mut cx = crate::bash::vm::Cx { host: &mut host, store: &mut store };
 				let held = crate::sys::hold_writers();
-				for chunk in bg(&mut k, &mut cx, &mut vp) {
+				for chunk in on_job_1(&mut k, &mut cx, &mut vp, "bg").1 {
 					match chunk {
 						Chunk::Out(fd, bytes) => vp.out.push_back(PendingWrite::new(fd, bytes.into())),
 						Chunk::Cont(id) => vp.out.push_back(PendingWrite::then_continue(id)),

@@ -545,6 +545,40 @@ describe("anthropic head caching (general API-key path)", () => {
 		expect(cached).not.toContain(27);
 	});
 
+	it("sends a stale-tool-result note when an empty error separates a pending call from an orphan result", async () => {
+		const resultA = {
+			role: "toolResult",
+			toolCallId: "toolu_a",
+			toolName: "lookup",
+			isError: false,
+			content: [{ type: "text", text: "Result from A" }],
+			timestamp: 5,
+		} satisfies Message;
+		const body = await captureWireBody("none", {
+			...CONTEXT,
+			messages: [
+				{ role: "user", content: "Look up A", timestamp: 1 },
+				{
+					...assistantMessage("", 2),
+					content: [{ type: "toolCall", id: "toolu_a", name: "lookup", arguments: {} }],
+					stopReason: "toolUse",
+				},
+				{ ...assistantMessage("", 3), content: [], stopReason: "error" },
+				{ ...resultA, toolCallId: "toolu_b", content: [{ type: "text", text: "Real text from B" }], timestamp: 4 },
+				resultA,
+				{ role: "user", content: "Continue", timestamp: 6 },
+			],
+		});
+		const userText = body.messages.flatMap(message => {
+			if (message.role !== "user") return [];
+			if (typeof message.content === "string") return [message.content];
+			return message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
+		});
+		expect(userText).toContain(
+			'<stale-tool-result tool="lookup" id="toolu_b">\nReal text from B\n</stale-tool-result>',
+		);
+	});
+
 	it("does not count agent-authored user messages as conversational turns", async () => {
 		// Compaction and branch summaries are emitted as `role: "user"` with
 		// `attribution: "agent"`, and auto-continue injections carry `synthetic: true`.

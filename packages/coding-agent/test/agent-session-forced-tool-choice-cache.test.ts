@@ -3,9 +3,11 @@
  * `write` for one turn. Anthropic keys the cached messages on `tool_choice`, so on a model that takes a forced choice
  * that turn writes messages the next request, back on the default choice, does not read, and refreshes none of the
  * entry the turn before it left: the entry the session tracks (its status, what the warmer keeps warm) must stay that
- * one. A model that takes no forced choice gets the turn with `auto`, which reads and extends the entry as any turn does.
+ * one, on a request that thinks too, where the forced choice also turns thinking off. A model that takes no forced
+ * choice gets the turn with no `tool_choice`, which reads and extends the entry as any turn does.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -31,20 +33,32 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 
 	it.each([
 		{
-			row: "keeps the entry of the turn before it on a model that takes a forced choice",
+			row: "keeps the entry of the turn before it on a model that takes a forced choice, with thinking off",
 			id: "claude-sonnet-4-5",
 			name: "Claude Sonnet 4.5",
+			thinkingLevel: "off" as const,
+			takesForced: true,
 			forced: true,
 		},
 		{
-			row: "is tracked as any turn on a model that sends it with auto (claude-opus-5-5)",
+			row: "keeps the entry of the turn before it on a model that takes a forced choice, while it thinks",
+			id: "claude-sonnet-4-5",
+			name: "Claude Sonnet 4.5",
+			thinkingLevel: Effort.High,
+			takesForced: true,
+			forced: true,
+		},
+		{
+			row: "is tracked as any turn on a model that takes no forced choice (claude-opus-5-5)",
 			id: "claude-opus-5-5",
 			name: "Claude Opus 5.5",
+			thinkingLevel: Effort.High,
+			takesForced: false,
 			forced: false,
 		},
 	])(
 		"$row",
-		async ({ id, name, forced }) => {
+		async ({ id, name, thinkingLevel, takesForced, forced }) => {
 			using tempDir = TempDir.createSync("@pi-forced-tool-choice-cache-");
 			// The gateway's `models.yml` with `id` on its card.
 			await Bun.write(
@@ -73,8 +87,8 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 				const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 				const model = modelRegistry.find("anthropic", id);
 				if (!model) throw new Error(`Expected the gateway's ${id}`);
-				// Precondition: the model takes a forced choice, or the provider sends it as auto.
-				expect(model.compat).toMatchObject({ supportsForcedToolChoice: forced });
+				// Precondition: whether the model takes a forced choice.
+				expect(model.compat).toMatchObject({ supportsForcedToolChoice: takesForced });
 				({ session } = await createAgentSession({
 					...gatewaySessionOptions(tempDir),
 					sessionManager: SessionManager.create(tempDir.path(), tempDir.join("sessions")),
@@ -82,6 +96,7 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 					modelRegistry,
 					settings: Settings.isolated({ "providers.cacheRetention": "long" }),
 					model,
+					thinkingLevel,
 					toolNames: ["read", "write"],
 					contextFiles: [],
 					skills: [],
@@ -100,9 +115,9 @@ describe("a turn the agent loop forces to resolve a staged preview", () => {
 
 			const [first, second, third] = requests as unknown as Record<string, unknown>[];
 			if (!first || !second || !third) throw new Error("Expected three requests");
-			// Preconditions: only the second request carries a tool choice, forced or sent as auto.
+			// Preconditions: only the second request may carry a tool choice, the forced one.
 			expect(first.tool_choice).toBeUndefined();
-			expect(second.tool_choice).toEqual(forced ? { type: "tool", name: "write" } : { type: "auto" });
+			expect(second.tool_choice).toEqual(forced ? { type: "tool", name: "write" } : undefined);
 			expect(third.tool_choice).toBeUndefined();
 
 			// The third request reads the entry the first one left, or the one the second one refreshed.

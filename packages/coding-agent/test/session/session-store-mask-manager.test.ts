@@ -1409,6 +1409,7 @@ const SESSION_INIT_ENTRY: StoredRecord = {
 	spawns: "keep-spawns",
 	advisor: "keep-advisor",
 	workPoolYieldItems: [{ id: HELD, index: 0 }],
+	livePromptBuild: { promptDigest: "5d2a9c0e41b7f3a8", build: [HELD] },
 };
 const USER_MESSAGE: StoredRecord = messageEntry({
 	role: "user",
@@ -2099,7 +2100,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 			"spawns",
 			"advisor",
 		],
-		masked: ["systemPrompt.0", "task", "workPoolYieldItems.0.id"],
+		masked: ["systemPrompt.0", "task", "workPoolYieldItems.0.id", "livePromptBuild.build.0"],
 	},
 	{
 		rule: "KR3",

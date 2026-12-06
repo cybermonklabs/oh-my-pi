@@ -712,6 +712,9 @@ fn is_zombie(pid: u32) -> bool {
 /// it must fire. That the timer fires is the claim, not its length: a write
 /// that waits in the kernel there holds the capture's reader too, so the run
 /// never returns and the bound fails the test, whatever the timer's length.
+/// A 2 s timer started once the run has returned must fire too: nothing the
+/// run leaves behind may hold the worker in the 2 s after it, however long
+/// the run took.
 #[cfg(unix)]
 #[test]
 fn a_run_that_overfills_its_capture_lets_a_timer_beside_it_fire() {
@@ -734,11 +737,14 @@ fn a_run_that_overfills_its_capture_lets_a_timer_beside_it_fire() {
 			)
 			.await;
 			timer.await.expect("the timer task");
+			tokio::spawn(tokio::time::sleep(Duration::from_secs(2)))
+				.await
+				.expect("the timer after the run");
 			run
 		}));
 	});
 	let (result, output) = rx.recv_timeout(BOUND).unwrap_or_else(|_| {
-		panic!("DEADLINE fired: the run or the timer beside it did not settle within {BOUND:?}")
+		panic!("DEADLINE fired: the run or a timer did not settle within {BOUND:?}")
 	});
 	assert_eq!(result.exit_code, Some(0), "{result:?}");
 	assert_eq!(output.len(), 300_002, "every byte of the run reached the capture");
@@ -2803,7 +2809,8 @@ async fn a_long_cancel_grace_is_one_shells_own() {
 	short_abort.abort(AbortReason::Signal);
 	let short = short.await.expect("run task").expect("shell result");
 	// Only KILL ends the `sleep`; waits as long as that takes.
-	while !crate::sys::proc::ended(pid) {
+	while crate::sys::proc::info(pid).is_some_and(|p| p.state != crate::sys::proc::ProcState::Zombie)
+	{
 		time::sleep(Duration::from_millis(20)).await;
 	}
 	gate.open();
@@ -3179,7 +3186,9 @@ async fn wait_accepts_last_background_process_id() {
 /// bash 5.3 then answers with the slow job too.) A `wait -n` that waited for
 /// both would wait for itself: after 30 s, far above the milliseconds a
 /// correct run takes, the test makes the file, and the slow job's status
-/// fails the script.
+/// fails the script. The slow job also ends, with 97, once its parent, this
+/// test process, is gone: it leads a session of its own, and after a killed
+/// test nothing would make the file.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn wait_n_p_records_completed_process_id() {
@@ -3190,9 +3199,10 @@ async fn wait_n_p_records_completed_process_id() {
 		let _ = std::fs::write(released, b"");
 	});
 	let options = ShellExecuteOptions {
-		command: "sh -c 'until [ -e released ]; do sleep 0.01; done; exit 42' & slow=$!; sh -c \
-		          'exit 13' & fast=$!; wait -n -p hit \"$slow\" \"$fast\"; status=$?; : > released; \
-		          wait \"$slow\"; [ \"$status\" -eq 13 ] && [ \"$hit\" = \"$fast\" ]"
+		command: "sh -c 'until [ -e released ]; do kill -0 \"$PPID\" 2>/dev/null || exit 97; sleep \
+		          0.01; done; exit 42' & slow=$!; sh -c 'exit 13' & fast=$!; wait -n -p hit \
+		          \"$slow\" \"$fast\"; status=$?; : > released; wait \"$slow\"; [ \"$status\" -eq \
+		          13 ] && [ \"$hit\" = \"$fast\" ]"
 			.to_string(),
 		cwd: Some(dir.path().to_string_lossy().into_owned()),
 		..Default::default()

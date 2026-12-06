@@ -29,11 +29,13 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { armPreResponseTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	applyCodexResidencyHeader,
@@ -295,6 +297,7 @@ export function requestCompactionV2Streaming(
 		beforeDispatch?: DispatchHold;
 	},
 ): Promise<CompactionV2Response> {
+	model = withOpenAIVendorBaseUrl(model);
 	return guardModelRequest(model, () => sendCompactionV2Streaming(model, apiKey, request, signal, options));
 }
 
@@ -307,7 +310,7 @@ async function sendCompactionV2Streaming(
 ): Promise<CompactionV2Response> {
 	// The model the guards judge: the caller's, before a Bedrock route swaps in its own.
 	const guardedModel = model;
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, isRedirectedOpenAIModel(model), globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		// Bedrock's fetch signs the request on its way to the wire, so an
 		// attempt's send is not one synchronous call: the hold rides into the
@@ -399,6 +402,12 @@ async function sendCompactionV2Streaming(
 	throw lastError ?? new Error("V2 compaction failed after max retries");
 }
 
+/** Remote compaction does not accept the effort updates that normal turns replay. */
+export function withoutConfigurationUpdates<T>(input: T[]): T[] {
+	const isUpdate = (item: T) => isRecord(item) && item.type === "configuration_update";
+	return input.some(isUpdate) ? input.filter(item => !isUpdate(item)) : input;
+}
+
 async function attemptCompactionV2Streaming(
 	endpoint: string,
 	apiKey: string,
@@ -421,7 +430,7 @@ async function attemptCompactionV2Streaming(
 	// compaction must never persist a server-side response object.
 	const body: OpenAICodexCompactionBody = {
 		...request.body,
-		input: [...request.input, COMPACTION_TRIGGER_ITEM],
+		input: [...withoutConfigurationUpdates(request.input), COMPACTION_TRIGGER_ITEM],
 		store: false,
 		stream: true,
 	};

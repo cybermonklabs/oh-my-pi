@@ -112,8 +112,17 @@ export interface WarmReviveCache {
 export interface WarmReviveState {
 	/** Store the transcript lives in; the revive reopens it there. */
 	readonly storage: SessionStorage;
-	/** The spawner's live inputs, without a per-call worker's approval, which each revive builds from {@link perCallGrants}. */
-	readonly live: Omit<SubagentLiveInputs, "assertDispatchModel" | "seance">;
+	/**
+	 * The spawner's live inputs a revive takes as they are, one frozen object that every parked child of one parent
+	 * taking the same inputs shares ({@link sharedLiveInputsOf}). It holds no per-call worker's approval, which each
+	 * revive builds from {@link perCallGrants}, no account pools, which a revive reads from the live settings, and none
+	 * of the inputs made for this subagent alone ({@link liveOwn}).
+	 */
+	readonly live: Readonly<
+		Omit<SubagentLiveInputs, "assertDispatchModel" | "seance" | "oauthAccountPools" | "telemetry">
+	>;
+	/** The live inputs made for this subagent alone: its telemetry, which names it. Absent where it has none. */
+	readonly liveOwn?: Pick<SubagentLiveInputs, "telemetry">;
 	/** A per-call worker's grants. */
 	readonly perCallGrants?: PerCallModelGrants;
 	readonly cache: WarmReviveCache;
@@ -133,10 +142,70 @@ function spawnSpecDigest(spec: unknown): number {
 	return Number(BigInt.asUintN(52, Bun.hash.wyhash(JSON.stringify(spec) ?? "", SPEC_DIGEST_SEED)));
 }
 
+/** The one empty object every shared live-input object holds where a spawn passed an empty plain one (`policy: {}`). */
+const EMPTY_LIVE_INPUT = Object.freeze({});
+
+/**
+ * The shared live-input object last made under each parent's settings, held through a `WeakRef` only: the parked
+ * children that hold it keep it alive, this table never does. A `WeakMap` whose value is the object itself would keep
+ * it for as long as the parent's settings live.
+ */
+const sharedLiveInputs = new WeakMap<Settings, WeakRef<WarmReviveState["live"]>>();
+
+/** Whether `value` is a plain object with no own key, such as a spawn's `policy: {}`. */
+function isEmptyPlainObject(value: unknown): boolean {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const prototype = Object.getPrototypeOf(value);
+	return (prototype === Object.prototype || prototype === null) && Reflect.ownKeys(value).length === 0;
+}
+
+/** Whether `a` and `b` hold the same elements in the same order. */
+function sameElements(a: readonly unknown[], b: readonly unknown[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index++) if (a[index] !== b[index]) return false;
+	return true;
+}
+
+/**
+ * What a shared live-input object holds for a spawn's `value`, where the one it would share holds `held`: `held` when
+ * it is `value` or an array of the same elements, the one empty object for an empty plain object, else `value`.
+ */
+function sharedLiveValue(value: unknown, held: unknown): unknown {
+	if (value === held) return held;
+	if (Array.isArray(value)) return Array.isArray(held) && sameElements(value, held) ? held : value;
+	return isEmptyPlainObject(value) ? EMPTY_LIVE_INPUT : value;
+}
+
+/**
+ * The frozen object of `live`'s defined fields that every parked child of one parent taking the same live inputs
+ * shares: the one last made under the same parent settings when it holds the same value for each field (by
+ * {@link sharedLiveValue}) and no other field, else a new one, which the later spawns share. A new one still takes
+ * each array of the same elements from the last one.
+ */
+function sharedLiveInputsOf(live: WarmReviveState["live"]): WarmReviveState["live"] {
+	const last = sharedLiveInputs.get(live.settingsParent)?.deref();
+	const kept: Partial<WarmReviveState["live"]> = {};
+	let fields = 0;
+	let same = last !== undefined;
+	for (const key of Object.keys(live) as (keyof WarmReviveState["live"])[]) {
+		const value = live[key];
+		if (value === undefined) continue;
+		const held = last?.[key];
+		const shared = sharedLiveValue(value, held);
+		Object.assign(kept, { [key]: shared });
+		fields++;
+		same &&= shared === held;
+	}
+	if (last && same && fields === Object.keys(last).length) return last;
+	const made = Object.freeze(kept as WarmReviveState["live"]);
+	sharedLiveInputs.set(live.settingsParent, new WeakRef(made));
+	return made;
+}
+
 /**
  * The {@link WarmReviveState} of a kept-alive subagent whose spawn has just written `spec` to the transcript
  * `sessionManager` holds: its digest is taken of the spec as the store holds it, which masks it as other free
- * content when `secrets.maskSessionStore` is on. Its live inputs keep no `undefined` field.
+ * content when `secrets.maskSessionStore` is on. Its shared live inputs keep no `undefined` field.
  */
 export function warmReviveState(
 	spec: SubagentSpawnSpec,
@@ -146,16 +215,18 @@ export function warmReviveState(
 	perCallGrants: PerCallModelGrants | undefined,
 	cache: WarmReviveCache,
 ): WarmReviveState {
-	const { assertDispatchModel: _perBuild, seance: _notWarm, ...shared } = live;
-	const kept: Partial<WarmReviveState["live"]> = {};
-	for (const key of Object.keys(shared) as (keyof typeof shared)[]) {
-		const value = shared[key];
-		if (value === undefined) continue;
-		Object.assign(kept, { [key]: value });
-	}
+	const {
+		assertDispatchModel: _perBuild,
+		seance: _notWarm,
+		// A revive reads the account pools from the live settings (`subagentBaseOptions`).
+		oauthAccountPools: _readLive,
+		telemetry,
+		...shared
+	} = live;
 	return {
 		storage,
-		live: kept as WarmReviveState["live"],
+		live: sharedLiveInputsOf(shared),
+		...(telemetry ? { liveOwn: { telemetry } } : {}),
 		...(perCallGrants ? { perCallGrants } : {}),
 		cache,
 		specDigest: spawnSpecDigest(maskStoredData(spec, sessionManager.storeMask())),
@@ -379,7 +450,7 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 	if (sessionFile === null) {
 		throw new Error(`Cannot revive subagent "${id}": its registry record names no session file.`);
 	}
-	const { storage, live, perCallGrants, cache } = state;
+	const { storage, live, liveOwn, perCallGrants, cache } = state;
 	const reopened = await reopenParkedSubagent(id, sessionFile, storage);
 	const heldInit = extractSessionInit(reopened.getEntries());
 	const spec = heldInit?.spawnSpec;
@@ -399,12 +470,16 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 	if (cache.pendingCacheCandidate !== undefined) {
 		reopened.setTaskSiblingCandidate(cache.pendingCacheCandidate);
 	}
+	// The revived agent's spawns join the main session's tree its record names.
+	const rootSessionId = expectedAgentRef.history?.rootSessionId;
 	const buildLive: SubagentLiveInputs = perCallGrants
 		? {
 				...live,
+				...liveOwn,
 				assertDispatchModel: perCallDispatchAssertion(perCallGrants, live.modelRegistry, spec.thinkingLevelCeiling),
+				rootSessionId,
 			}
-		: live;
+		: { ...live, ...liveOwn, rootSessionId };
 	const held: ExplicitBuildModel = { kind: "model", model, thinkingLevel: spec.thinkingLevel ?? undefined };
 	let buildModel: ExplicitBuildModel;
 	try {

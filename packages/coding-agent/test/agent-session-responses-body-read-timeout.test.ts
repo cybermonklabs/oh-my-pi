@@ -13,13 +13,14 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	type SessionStorage,
 	type SessionStorageWriter,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 const NATIVE_REPLAY_BULK = "NATIVE_REPLAY_BULK_SENTINEL ".repeat(1000);
 const BODY_READ_TIMEOUT = "Timed out reading request body. Try again, or use a smaller request size.";
@@ -457,6 +458,39 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		}
 	});
 
+	// A terminal timeout leaves the stored error turn out of the live context, and no retry records that. The session
+	// records the drop once, so a rebuild after a later prompt does not put the turn back before that prompt.
+	it("records a terminal timeout the live context dropped, once, so a rebuild leaves it out", async () => {
+		const harness = await createSessionHarness({ compactionEnabled: false });
+		try {
+			await runPrompt(harness);
+			expect(harness.requests).toHaveLength(1);
+			assertTerminalErrorState(harness);
+			await harness.session.prompt("next prompt after the timeout");
+			await harness.session.waitForIdle();
+			expect(harness.requests).toHaveLength(2);
+			expect(harness.session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+			const reloaded = await SessionManager.open(harness.sessionManager.getSessionFile()!, harness.tempDir.path());
+			try {
+				const history = convertToLlm(reloaded.buildSessionContext().messages);
+				expect(history.some(message => message.role === "assistant" && message.stopReason === "error")).toBe(false);
+			} finally {
+				await reloaded.close();
+			}
+			const branch = harness.sessionManager.getBranch();
+			const failed = branch.find(
+				entry =>
+					entry.type === "message" && entry.message.role === "assistant" && entry.message.stopReason === "error",
+			);
+			const marks = branch.flatMap(entry =>
+				entry.type === "custom" && entry.customType === "retry-replaced-turn" ? [entry.data] : [],
+			);
+			expect(marks).toEqual([{ entryId: failed?.id, dropped: true }]);
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
 	it("does not retry when the actual artifact placeholder misses minimum savings", async () => {
 		const harness = await createSessionHarness({ messages: [] });
 		const artifactsDir = harness.sessionManager.getArtifactsDir();
@@ -768,7 +802,8 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		});
 		try {
 			const firstPrompt = harness.session.prompt("continue");
-			await recordStarted.promise;
+			// Below the test's timeout, so a write that never starts fails here and names itself.
+			await withTimeout(recordStarted.promise, 10_000, "the elision's record write never started");
 			const abort = harness.session.abort({ reason: "negative-test-abort-during-rewrite" });
 			releaseRecord.resolve();
 			await abort;
@@ -807,8 +842,10 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 				content: [{ type: "text", text: "Recovered" }],
 			});
 		} finally {
+			// A failure before the release above must not leave the write blocked through teardown.
+			releaseRecord.resolve();
 			patchEntries.mockRestore();
 			await harness.cleanup();
 		}
-	});
+	}, 30_000);
 });

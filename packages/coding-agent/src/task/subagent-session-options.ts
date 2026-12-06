@@ -38,6 +38,7 @@ import {
 	followMCPTools,
 	type IrcWakeTurnMonitorOptions,
 	type MCPToolFollower,
+	recordMCPToolGrants,
 	replayRevivedAgentStart,
 	type SubagentRunOptions,
 } from "./executor";
@@ -47,7 +48,6 @@ import { seanceIsolationOptions } from "./seance-policy";
 import { cfgTaskAgentAccountPools, cfgTaskMaxEffort } from "./settings";
 import type { SubagentSpawnSpec } from "./spawn-spec";
 import { type SubagentReviveInputs, trackWarmReviveCache, type WarmReviveCache } from "./subagent-revive";
-import { startupModelFallbacks } from "./subagent-run-state";
 import {
 	restoreSubagentSettings,
 	storedSpawnSettings,
@@ -241,7 +241,8 @@ type SubagentLiveOptionKeys =
 	| "localProtocolOptions"
 	| "telemetry"
 	| "customTools"
-	| "secretsProjectDirs";
+	| "secretsProjectDirs"
+	| "rootSessionId";
 
 /**
  * The live inputs of a subagent build: the spawner's objects at the spawn and at a warm revive, the
@@ -427,12 +428,20 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 		const options = subagentBaseOptions(input);
 		const customTools = options.customTools ?? [];
 		// Subscribe before the builder mints proxies so a manager change during session startup is replayed
-		// on bind instead of lost. A revived session reopens its own view, keeping the tools its earlier
-		// requests rendered. The explicitly supplied tools win over same-named MCP proxies on every rebind.
+		// on bind instead of lost. A revived session reopens its own view from the grants its record kept, so
+		// it renders the tools its earlier requests rendered; a record restored from its transcript has none,
+		// so that view opens from the owner's, as in a new process. The session's dispose closes the view and
+		// keeps its grants on the record. The explicitly supplied tools win over same-named MCP proxies on
+		// every rebind.
 		mcpFollower = options.mcpManager
 			? followMCPTools(
 					options.mcpManager,
-					{ scope: sessionManager.getSessionId(), seed: launch?.mcpToolScope },
+					{
+						scope: sessionManager.getSessionId(),
+						seed: launch?.mcpToolScope,
+						grants: revive?.expectedAgentRef.history?.mcpToolGrants,
+						onClose: recordMCPToolGrants(id),
+					},
 					new Set(customTools.map(tool => tool.name)),
 				)
 			: undefined;
@@ -453,14 +462,11 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 			awaitingAssignment: launch !== undefined,
 			systemPrompt: subagentSystemPrompt(inputs, sessionManager, held, launch?.workPoolYieldItems, live.seance),
+			// The live build the session parked with beside the prompt it replays (`session_init.livePromptBuild`): the
+			// live texts of the instruction sections that prompt's notices tell, as a `/tan` clone reads its parent's.
+			livePromptBuild: revive?.heldInit?.livePromptBuild,
 		});
-		let startupModelFallback: CreateAgentSessionResult["startupModelFallback"];
-		({ session, startupModelFallback } = await settle(creation));
-		// A revive starts on the model its session started on, as an explicit model, so session creation reports
-		// no startup fallback for it: the one the spawn stored is recorded again for the revived session, and its
-		// runs report that model as the fallback, with the same reason, whenever it serves.
-		const startupFallback = startupModelFallback ?? (revive ? spec.startupFallback : undefined);
-		if (startupFallback) startupModelFallbacks.set(session, startupFallback);
+		({ session } = await settle(creation));
 	} catch (error) {
 		mcpFollower?.dispose();
 		if (creation) launch?.abandon(creation);
@@ -792,6 +798,7 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 		parentTaskPrefix: identity.parentTaskPrefix,
 		asyncJobManager: live.asyncJobManager,
 		parentAgentId: identity.parentAgentId,
+		rootSessionId: live.rootSessionId,
 		agentId: identity.agentId,
 		agentDisplayName: identity.agentDisplayName,
 		agentName: identity.agentName,

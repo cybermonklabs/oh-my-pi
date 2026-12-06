@@ -33,7 +33,8 @@ export function declareAnthropicTools(
 	for (const tool of inactiveTools ?? []) {
 		if (!definitions.has(tool.name)) definitions.set(tool.name, tool);
 	}
-	// A declared name without a definition cannot be re-sent: accepted cache miss (e.g. after a resume).
+	// A declared name without a definition cannot be re-sent: accepted cache miss (e.g. a resumed transcript that
+	// stores no definition of it).
 	const declared = latest ? latest.declared.filter(name => definitions.has(name)) : tools.map(tool => tool.name);
 	const declaredSet = new Set(declared);
 	const deferred = new Set<string>();

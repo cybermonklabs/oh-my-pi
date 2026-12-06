@@ -139,82 +139,32 @@ pub mod sys {
 		/// A pidfd of whichever process holds the pid now; callers pin
 		/// identity by re-checking [`start_time`] after the open.
 		Open(OwnedFd),
-		/// No process of this identity is left: the pid names none, or
-		/// another one.
+		/// No process has the pid (`ESRCH`).
 		Gone,
 		/// This system gives no pidfd: `ENOSYS` (kernels before 5.3) or
 		/// `EPERM` (a seccomp or LSM filter).
 		Unavailable,
 	}
 
-	/// `pidfd_open(pid, 0)`: a pidfd of the process `pid` names, the process
-	/// `start` pins (its start time, field 22 of `/proc/<pid>/stat`; `None`:
-	/// whichever holds the pid), or what kept it from one
-	/// ([`sort_pidfd_open`]).
+	/// `pidfd_open(pid, 0)`: a pidfd of whichever process holds `pid` now, or
+	/// what kept it from one ([`Pidfd::Gone`] on `ESRCH`,
+	/// [`Pidfd::Unavailable`] on `ENOSYS` or `EPERM`).
 	///
 	/// # Errors
 	///
-	/// A failure that does not show the process gone or pidfds unavailable
-	/// ([`sort_pidfd_open`]).
-	pub fn pidfd_open(pid: i32, start: Option<u64>) -> io::Result<Pidfd> {
+	/// Any other `pidfd_open` failure.
+	pub fn pidfd_open(pid: i32) -> io::Result<Pidfd> {
 		// SAFETY: pidfd_open takes scalar arguments and returns a new owned fd.
 		let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-		let opened = if fd < 0 {
-			Err(io::Error::last_os_error())
-		} else {
+		if fd >= 0 {
 			// SAFETY: a successful pidfd_open returned a uniquely owned descriptor.
-			Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
-		};
-		sort_pidfd_open(pid, start, opened)
-	}
-
-	/// What the result `opened` of `pidfd_open(pid, 0)` says, for the process
-	/// `start` pins (`None`: whichever holds the pid).
-	///
-	/// - `ESRCH`: no process has the pid: [`Pidfd::Gone`].
-	/// - `EINVAL` or `ENOENT`: gone only when `/proc/<pid>` is (`ENOENT`,
-	///   `ESRCH`), or names a process of another start time than `start`.
-	///   Kernels before 6.16 return `EINVAL` for a pid whose process was
-	///   reaped after `pidfd_open` found the pid (`pidfd_prepare`: `if (!pid ||
-	///   !pid_has_task(pid, PIDTYPE_TGID)) return -EINVAL;`); 6.16 returns
-	///   `ESRCH` there ("Task has already been reaped") and `ENOENT` for a
-	///   pid that is no thread-group leader. `EINVAL` also means bad flags (0
-	///   here) or `pid <= 0` (the syscall's own checks), and before 6.16 a pid
-	///   that is no thread-group leader: those leave `/proc/<pid>` as it
-	///   was, so they stay errors.
-	/// - `ENOSYS`, `EPERM`: [`Pidfd::Unavailable`].
-	///
-	/// # Errors
-	///
-	/// Any other failure (`EMFILE`: no descriptor left), and an `EINVAL` or
-	/// `ENOENT` while `/proc/<pid>` shows the process.
-	pub fn sort_pidfd_open(
-		pid: i32,
-		start: Option<u64>,
-		opened: io::Result<OwnedFd>,
-	) -> io::Result<Pidfd> {
-		let error = match opened {
-			Ok(fd) => return Ok(Pidfd::Open(fd)),
-			Err(error) => error,
-		};
+			return Ok(Pidfd::Open(unsafe { OwnedFd::from_raw_fd(fd as i32) }));
+		}
+		let error = io::Error::last_os_error();
 		match error.raw_os_error() {
 			Some(libc::ESRCH) => Ok(Pidfd::Gone),
 			Some(libc::ENOSYS | libc::EPERM) => Ok(Pidfd::Unavailable),
-			Some(libc::EINVAL | libc::ENOENT) if pid > 0 && gone(pid, start) => Ok(Pidfd::Gone),
 			_ => Err(error),
-		}
-	}
-
-	/// Whether `/proc/<pid>` shows no process of start time `start`: none
-	/// at all, or (when `start` is given) one of another start time.
-	fn gone(pid: i32, start: Option<u64>) -> bool {
-		match fs::read(format!("/proc/{pid}/stat")) {
-			Err(error) => matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
-			Ok(line) => start.is_some_and(|start| {
-				stat_fields(&String::from_utf8_lossy(&line))
-					.and_then(|mut fields| fields.nth(19)?.parse::<u64>().ok())
-					!= Some(start)
-			}),
 		}
 	}
 
@@ -451,8 +401,7 @@ mod proc_snapshot {
 			if signal == 0 {
 				return alive();
 			}
-			let Ok(sys::Pidfd::Open(pidfd)) = sys::pidfd_open(self.pid, Some(self.stat.start_time))
-			else {
+			let Ok(sys::Pidfd::Open(pidfd)) = sys::pidfd_open(self.pid) else {
 				return false;
 			};
 			if !alive() {
@@ -1257,7 +1206,6 @@ mod proc_snapshot {
 pub mod sys {
 	use std::{
 		ffi::c_void,
-		io,
 		os::windows::io::{AsRawHandle, HandleOrInvalid, HandleOrNull, OwnedHandle, RawHandle},
 		sync::Arc,
 	};
@@ -1432,45 +1380,6 @@ pub mod sys {
 				return None;
 			}
 			Some(self.entry)
-		}
-	}
-
-	/// `GetLastError` of a `Process32NextW` past the snapshot's last entry.
-	const ERROR_NO_MORE_FILES: i32 = 18;
-	/// `GetLastError` of an `OpenProcess` for a pid no process holds.
-	const ERROR_INVALID_PARAMETER: i32 = 87;
-
-	/// Every process, from one Toolhelp snapshot taken now, for a walk that
-	/// must not miss one: an error when the snapshot could not be taken, or
-	/// not read to its end (`processes` ends silently on either).
-	pub fn process_table() -> io::Result<Vec<ProcessEntry>> {
-		let snapshot = toolhelp_snapshot(TH32CS_SNAPPROCESS).ok_or_else(io::Error::last_os_error)?;
-		// SAFETY: the all-zero record is valid; its ABI size is set below.
-		let mut entry = unsafe { std::mem::zeroed::<ProcessEntry>() };
-		entry.size = size_of::<ProcessEntry>() as u32;
-		let mut table = Vec::new();
-		// SAFETY: the snapshot is open and the entry carries its ABI size.
-		let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) };
-		while found != 0 {
-			table.push(entry);
-			// SAFETY: as above.
-			found = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) };
-		}
-		let error = io::Error::last_os_error();
-		if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) { Ok(table) } else { Err(error) }
-	}
-
-	/// Opens `pid` with `access`, as [`open_process`] does: `Ok(None)` when
-	/// no process holds `pid` (`ERROR_INVALID_PARAMETER`), `Err` when it could
-	/// not be opened for another reason (`ERROR_ACCESS_DENIED`, no memory or
-	/// handle left).
-	pub fn try_open_process(pid: u32, access: u32) -> io::Result<Option<OwnedHandle>> {
-		match open_process(pid, access) {
-			Some(handle) => Ok(Some(handle)),
-			None => {
-				let error = io::Error::last_os_error();
-				if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) { Ok(None) } else { Err(error) }
-			},
 		}
 	}
 

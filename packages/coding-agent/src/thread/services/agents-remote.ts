@@ -8,6 +8,11 @@
  * notifications. Change listeners share one main-side forwarding
  * subscription per proxy, which is dropped once the last local listener
  * unsubscribes; events arrive asynchronously after the main-side change.
+ *
+ * A subagent this thread parks keeps its revive state here, in this thread's
+ * one revive table, keyed by adoption token: main's adoption of it names its
+ * entry as plain data, and main revives it and drops the entry through two
+ * module-level functions (see `RemoteAgentLifecycle.adopt`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -18,11 +23,12 @@ import {
 	type AgentLifecycleApi,
 	type AgentLifecycleDisposeOptions,
 	type AgentReleaseOptions,
-	type AgentReviver,
+	type AgentReviveState,
 	type ColdReviveOptions,
 	type LiveAgentTarget,
 	type PersistedSubagentReviverFactory,
 	runReviver,
+	WarmReviveInputsMissingError,
 } from "../../registry/agent-lifecycle";
 import type {
 	AgentHistorySummary,
@@ -131,6 +137,14 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		return this.#remote.callSync("reopen", id, expected);
 	}
 
+	reserveLaunch(id: string, token?: string): string | undefined {
+		return this.#remote.callSync("reserveLaunch", id, token);
+	}
+
+	releaseLaunch(id: string, token: string): void {
+		this.#remote.callSync("releaseLaunch", id, token);
+	}
+
 	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean {
 		return this.#remote.callSync("setHistory", id, history, expectedSessionFile);
 	}
@@ -208,14 +222,48 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 	}
 }
 
+/** Plain data naming one entry of this thread's revive table: the parked agent, and which adoption of it. */
+export interface ParkedReviveEntry {
+	readonly agentId: string;
+	/** The adoption's key in the table: each adopt of an agent id takes a new one. */
+	readonly token: number;
+}
+
+/** A table entry: the agent an adopt handed this thread the revive state of, and that revive state. */
+interface ParkedRevive {
+	readonly agentId: string;
+	readonly revive: AdoptedReviver;
+}
+
 /**
- * `revive` as a function main can call across the link: a plain-data reviver's state holds this
- * thread's live objects, which cannot be copied, so the worker keeps it behind a function. Built
- * here, handed nothing else: JSC keeps an enclosing function's `arguments` reachable from its arrow
- * closures, so one built inside `adopt` would pin all of that call's arguments.
+ * This thread's revive table, by adoption token: an entry stays until main drops that adoption's token, so main
+ * refusing a later adopt of the same agent id leaves the entry of the adoption it holds.
  */
-function crossThreadReviver(revive: AdoptedReviver): AgentReviver {
-	return typeof revive === "function" ? revive : expected => runReviver(revive, expected);
+const parkedRevives = new Map<number, ParkedRevive>();
+let nextParkedToken = 0;
+
+/** How many entries this thread's revive table holds for the agent `id`; test seam. */
+export function reviveTableEntriesForTests(id: string): number {
+	let entries = 0;
+	for (const parked of parkedRevives.values()) if (parked.agentId === id) entries++;
+	return entries;
+}
+
+/**
+ * Revive `expected` from the table entry `entry` names. Main calls it for every adoption of this thread's agents.
+ * An entry that is gone leaves nothing to revive warm: main's lifecycle then revives cold.
+ */
+async function reviveParked(expected: AgentRef, entry: ParkedReviveEntry): Promise<AgentSessionHandle> {
+	const parked = parkedRevives.get(entry.token);
+	if (parked?.agentId !== entry.agentId) {
+		throw new WarmReviveInputsMissingError(`This worker keeps no revive state of ${entry.agentId}'s adoption`);
+	}
+	return runReviver(parked.revive, expected);
+}
+
+/** Drop the table entry `entry` names, once main's adoption let go of it; every other adoption's entry stays. */
+function dropParked(entry: ParkedReviveEntry): void {
+	if (parkedRevives.get(entry.token)?.agentId === entry.agentId) parkedRevives.delete(entry.token);
 }
 
 /** Worker proxy of main's {@link AgentLifecycleApi}; the reviver factory and the process exit's teardown are main-only. */
@@ -230,10 +278,23 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 		throw new Error("The persisted subagent reviver factory is owned by the main thread");
 	}
 
-	/** A reviver stays on this thread with the session it rebuilds; main holds a proxy of it. */
+	/**
+	 * A reviver stays on this thread with the session it rebuilds, in the revive table; main's adoption names its
+	 * entry, as plain data revived by {@link reviveParked} and dropped by {@link dropParked}.
+	 */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
-		const revive = opts.revive && crossThreadReviver(opts.revive);
-		this.#remote.notify("adopt", id, revive === opts.revive ? opts : { ...opts, revive }, expected);
+		if (!opts.revive) {
+			this.#remote.notify("adopt", id, opts, expected);
+			return;
+		}
+		const token = nextParkedToken++;
+		parkedRevives.set(token, { agentId: id, revive: opts.revive });
+		const revive: AgentReviveState<ParkedReviveEntry> = {
+			reviver: reviveParked,
+			dropped: dropParked,
+			state: { agentId: id, token },
+		};
+		this.#remote.notify("adopt", id, { ...opts, revive }, expected);
 	}
 
 	has(id: string, expected?: AgentRefExpectation): boolean {

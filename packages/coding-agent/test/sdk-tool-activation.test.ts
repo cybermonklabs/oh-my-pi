@@ -1601,6 +1601,90 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 	});
 
+	// A tool a `before_agent_start` handler registers belongs to the session, so an abort of the turn stops waiting for
+	// the handler but not the tool's activation; the handler's own budget still bounds that activation. A fake clock arms
+	// the budget's timer, so the abort lands first however long it takes, and the budget runs out only when the clock is
+	// advanced.
+	it("still cancels a handler's tool activation when the handler's budget runs out after an abort", async () => {
+		const tempDir = makeTempDir();
+		const budgetMs = 400;
+		const toolName = "turn_start_tool";
+		const registersOnFirstTurn: ExtensionFactory = pi => {
+			let registered = false;
+			pi.on("before_agent_start", () => {
+				if (registered) return;
+				registered = true;
+				pi.registerTool({
+					name: toolName,
+					label: toolName,
+					description: `${toolName} tool.`,
+					parameters: type({}),
+					async execute() {
+						return { content: [{ type: "text", text: toolName }] };
+					},
+				});
+			});
+		};
+		const { session } = await createAgentSession({
+			...baseOptions(tempDir),
+			extensions: [registersOnFirstTurn],
+		});
+		const releaseActivation = Promise.withResolvers<void>();
+
+		try {
+			vi.spyOn(session.agent, "streamFn").mockImplementation(
+				createMockModel({ handler: { content: [{ type: "text", text: "done" }] } }).stream,
+			);
+			// Holds the presentation apply that activates the tool; `activationEntered` gives the signal it runs under.
+			const activationEntered = Promise.withResolvers<AbortSignal | undefined>();
+			const originalSetPresentation = session.setActiveToolPresentation.bind(session);
+			vi.spyOn(session, "setActiveToolPresentation").mockImplementation(async (...args) => {
+				if (args[0].includes(toolName)) {
+					activationEntered.resolve(args[3]);
+					await releaseActivation.promise;
+				}
+				return originalSetPresentation(...args);
+			});
+			const runner = session.extensionRunner;
+			if (!runner) throw new Error("expected extension runner");
+			const errors: string[] = [];
+			const unsubscribe = runner.onError(error => void errors.push(error.error));
+			testSetExtensionHandlerTimeoutMs(budgetMs);
+			vi.useFakeTimers();
+			let cancelledByAbort: boolean | undefined;
+			let budgetRanOut: boolean | undefined;
+			try {
+				await withProviderAuth(["openai"], async () => {
+					const prompted = session.prompt("hi");
+					const signal = await activationEntered.promise;
+					if (!signal) throw new Error("Expected the activation to run under a signal");
+					await session.abort();
+					await prompted;
+					cancelledByAbort = signal.aborted;
+					vi.advanceTimersByTime(budgetMs);
+					budgetRanOut = signal.aborted;
+					vi.useRealTimers();
+					releaseActivation.resolve();
+					await session.runToolRegistryMutation(async () => {});
+				});
+			} finally {
+				vi.useRealTimers();
+				unsubscribe();
+			}
+
+			// No timeout is reported: the abort won the race, and the budget ran out only after it.
+			expect({ cancelledByAbort, budgetRanOut, errors }).toEqual({
+				cancelledByAbort: false,
+				budgetRanOut: true,
+				errors: [],
+			});
+			expect(session.getToolByName(toolName)).toBeUndefined();
+		} finally {
+			releaseActivation.resolve();
+			await session.dispose();
+		}
+	});
+
 	it("forwards built-in and external xd:// devices to Cursor provider contexts", async () => {
 		const tempDir = makeTempDir();
 		const cursorModel = getBundledModel("cursor", "composer-1.5");

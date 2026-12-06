@@ -1,6 +1,7 @@
 # The doctests of a crate, read from its source with no build (rust-test.sh,
 # the Linux job, where the doctests run only in Bazel's rust_doc_test
-# targets, whose runner shows no passing doctest's output). Run with
+# targets: beside their run's output, the source shows a print or a skip on
+# a line the run does not reach). Run with
 # LC_ALL=C, -v words='<the skip scan's marker words, an ERE alternation>',
 # and the crate's .rs files as arguments. It prints, tab-separated:
 #   test <file> <line>            each code block rustdoc lists as a doctest

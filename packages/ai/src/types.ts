@@ -2,7 +2,9 @@ export * from "@oh-my-pi/pi-catalog/effort";
 export * from "@oh-my-pi/pi-catalog/types";
 
 import type { Type } from "@oh-my-pi/omptype";
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
+import type { OpenAIResponsesPrefixStore } from "./providers/openai-responses-prefix";
 import type {
 	DeleteArgs,
 	DeleteResult,
@@ -540,6 +542,21 @@ export interface DispatchHold {
 	 * A probe that throws fails the attempt with nothing sent.
 	 */
 	isClosed?: () => boolean;
+	/**
+	 * Told that a request this hold held goes out. The transport calls it in the same synchronous step as the wire
+	 * operation, after every hold, probe and guard that step reads, and so only for a request that passed them all
+	 * and was not cancelled by then: never for one a hold, a model-call guard or an abort stopped, or one still being
+	 * built. A caller that must know whether the provider can have seen a request, not only that its payload was
+	 * built (`onPayload` runs before the dispatch hold, which a human may hold for minutes), reads it here. It is
+	 * called once for each request put on the wire, so again for each attempt a provider's retry loop sends.
+	 *
+	 * Each site that sends a request through {@link beforeDispatch} reports it: the transport fetch for each POST,
+	 * as it hands the request to the fetch (a fetch answers asynchronously, so what it runs before it returns is the
+	 * provider's time, after the send), and right after the frame or stream goes out on the Responses and Codex
+	 * websockets, Cursor's HTTP/2 stream and the GitLab Duo workflow socket, whose sends can throw. A throw from it
+	 * is logged and does not fail the request.
+	 */
+	onDispatch?: () => void;
 }
 
 /**
@@ -894,6 +911,13 @@ export interface StreamOptions {
 	 * observes limit headers, and decides capacity waits.
 	 */
 	anthropicSlowMode?: AnthropicSlowModeHooks;
+	/**
+	 * With a `none` tool choice: the caller declines any tool call the reply makes itself, so the Anthropic Messages
+	 * adapter sends no `tool_choice` (the one the cached messages are keyed on) unless the request as sent, after
+	 * `onPayload`, declares a tool the provider runs itself, which only `tool_choice: none` stops. Other adapters send
+	 * `none` as given.
+	 */
+	toolFreeTurn?: boolean;
 }
 
 /**
@@ -913,6 +937,8 @@ export interface LiveSteering {
  */
 export interface LiveSteerClaim {
 	readonly messages: readonly UserMessage[];
+	/** Optional notification of a successful socket send, before observers or an acknowledgment. */
+	markSent?(): void;
 	/** The server owns the input: the caller records it right after the current response. */
 	accept(): void;
 	/** Not delivered: the caller sends the input with its next request. */
@@ -930,6 +956,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 */
 	apiKey?: ApiKey;
 	reasoning?: Effort;
+	/** Session record for the main request on an append-only Responses model. */
+	openAIResponsesPrefix?: OpenAIResponsesPrefixStore;
 	/**
 	 * Force-disable reasoning for the request even when the model supports it.
 	 * Takes precedence over `reasoning`. Useful for fast utility calls
@@ -1137,6 +1165,18 @@ export interface ImageContent {
 	url?: string;
 }
 
+/**
+ * Whether `value` is shaped as an image block: the `image` discriminant and a
+ * string `data`. For content the type system cannot vouch for (persisted
+ * entries, app message fields read as data); it checks neither `mimeType` nor
+ * what `data` holds, so a persisted blob reference passes, and the narrowed
+ * type promises only the two fields it checks.
+ * `isEmbeddedImageContent` (`images/shared`) validates an embedded image in full.
+ */
+export function isImageBlock(value: unknown): value is { type: "image"; data: string } {
+	return isRecord(value) && value.type === "image" && typeof value.data === "string";
+}
+
 export type ComputerAction =
 	| {
 			type: "click";
@@ -1238,12 +1278,16 @@ export interface AnthropicMessagePayload {
  * Controls an Anthropic request declared, recorded on its response so later
  * requests over the same transcript replay a byte-identical prefix.
  * Written by the Anthropic provider; read by it and by the Agent's inactive-tool lookup.
+ * A failed turn's controls are replayed too: a session rebuild that leaves the
+ * turn out of its context hands it on with the message before it, and the
+ * conversion puts it back where a later turn follows (`getLeftOutTurns` in
+ * `utils/block-symbols`).
  */
 export interface AnthropicRequestControls {
 	/**
-	 * `context.messages.length` of the request that produced this response, i.e. the
-	 * response's own index. A record found at another index belongs to a history that was
-	 * rewritten before it (compaction, dropped messages) and is not replayed as controls.
+	 * The response's index, counted over the request's messages other than empty
+	 * error turns. Replay treats a record at a different counted index as rewritten
+	 * history and does not replay its control changes.
 	 */
 	messageIndex: number;
 	/** Present when the request kept a stable tool declaration (`supportsMidConversationToolChanges`). Source tool names, not wire names. */
@@ -1379,6 +1423,10 @@ export interface UserMessage {
 export interface DeveloperMessage {
 	role: "developer";
 	content: string | (TextContent | ImageContent)[];
+	/** Send this prompt update as developer input on prefix-bound OpenAI Responses models that use the developer system role. */
+	promptChange?: true;
+	/** Declare these tools at this message's position in OpenAI Responses input, not in the request's top-level tools. */
+	additionalTools?: Tool[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */
@@ -1435,6 +1483,14 @@ export interface ContextSnapshot {
 	 * and must not override the rebased estimate.
 	 */
 	compactionEpoch?: number;
+	/**
+	 * Text the request carried in place of each image block (the image policy
+	 * pi-agent-core's `Tokenizer.imagePlaceholder` counts), or `null` when it
+	 * carried the images; absent on snapshots recorded before the field.
+	 * `promptTokens` charged every image as that request sent it, so a count
+	 * under another image policy cannot anchor on it.
+	 */
+	imagePlaceholder?: string | null;
 	lastMessageTimestamp?: number;
 }
 

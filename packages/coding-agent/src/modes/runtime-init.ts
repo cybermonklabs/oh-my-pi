@@ -28,6 +28,7 @@ import {
 } from "../registry/agent-registry";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentSession } from "../session/agent-session";
+import { ModelCooldownError } from "../session/model-router";
 import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 
@@ -366,15 +367,15 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	const shutdown = onShutdown ?? (() => {});
 
 	// resources_discover and session_start handlers share this action context, so
-	// a handler calling sendMessage/sendUserMessage starts an async session send
-	// that the action itself does not expose a promise for (callers only see
-	// trackAgentInvokingMessage/markAgentInvokingMessage side effects). Every
-	// such send dispatches through the runner, which holds it until startup
-	// discovery below has rebuilt the prompt and tracks it for draining.
+	// a handler calling sendMessage/sendUserMessage starts an async session send.
+	// Every such send dispatches through the runner, which holds it until startup
+	// discovery below has rebuilt the prompt and tracks it for draining; a held
+	// sendMessage resolves for its handler once accepted (`ExtensionSendQueue.holding`).
 	runner.initialize(
 		// ExtensionActions
 		{
 			sendMessage: (message, sendOptions) => {
+				const held = runner.sends.holding;
 				const sendTask = runner.sends.dispatch(() => session.sendCustomMessage(message, sendOptions));
 				trackExtensionSend?.(sendTask);
 				if (sendOptions?.triggerTurn || sendOptions?.deliverAs === "aside") {
@@ -382,9 +383,16 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					// (streaming queue, idle plan-mode fold, deferred ACP turn) — only a `true`
 					// result should mark this send as agent-invoking, so downstream trackers (RPC's
 					// hasAgentMessageTask) don't wait on agent events that will never arrive.
-					const invokingTask = sendTask.then(started => {
-						if (!started) throw new Error("send did not invoke the agent");
-					});
+					// A turn no route could serve did invoke the agent: its `agent_end` carries the stop (RPC's result
+					// reports it as retryable); the rejection itself reaches `reportSendError` below.
+					const invokingTask = sendTask.then(
+						started => {
+							if (!started) throw new Error("send did not invoke the agent");
+						},
+						error => {
+							if (!(error instanceof ModelCooldownError)) throw error;
+						},
+					);
 					// A send that starts no turn (idle steer superseded by a concurrent turn,
 					// plan-mode fold, deferred ACP turn) is a normal outcome, not a process error.
 					// `trackAgentInvokingMessage` only attaches a handler while a prompt scope is
@@ -404,6 +412,9 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					reportSendError("extension_send", toError(e));
 				});
 				runner.sends.track(trackedSend);
+				// The extension's own result: the delivery, or the failure (a route stop's `ModelCooldownError`). A send
+				// held until the startup handlers return resolves once accepted (`ExtensionSendQueue.holding`).
+				return held ? Promise.resolve() : sendTask.then(() => {});
 			},
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = runner.sends.dispatch(() => session.sendUserMessage(content, sendOptions));
@@ -476,6 +487,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			getContextUsage: () => session.getContextUsage(),
 			getSystemPrompt: () => session.systemPrompt,
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
+			withdrawQueued: (tags, options) => session.withdrawQueued(tags, options),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
 		},
 		// ExtensionCommandContextActions — commands invokable via prompt("/command")

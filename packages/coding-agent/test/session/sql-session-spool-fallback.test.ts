@@ -9,9 +9,11 @@
  * that streamed write fails too, the rewrite fails where its caller sees it,
  * logs an error naming the session, the path and the cause, and leaves the
  * stored copy whole; the next rewrite tries again. A store whose backend has
- * no streamed write fails such a rewrite rather than join it, and reads
- * nothing back to check it. A throw from the lines themselves is no spool
- * failure, and fails the rewrite as it is.
+ * no streamed write takes the joined lines through its whole write and never
+ * uses the spool. A throw from the lines themselves is no spool
+ * failure, and fails the rewrite as it is. Lines that a second read does not
+ * give again as the spool read them fail the rewrite, which keeps the stored
+ * copy.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -179,6 +181,105 @@ describe("SQL session storage full rewrites when the spool cannot be used", () =
 		});
 	});
 
+	// If this regresses, a rewrite handed an iterable that returns the same generator on every call
+	// replaces the stored transcript with an empty body when the spool write fails after reading a
+	// line: the fallback reads the spent generator again, finds no lines, and its size and hash checks
+	// pass on zero bytes.
+	it("stores every line of an iterable that hands out one generator when the spool write fails after its first line", async () => {
+		using tmp = TempDir.createSync("@omp-spool-fallback-tmp-");
+		process.env.TMPDIR = tmp.path();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const disk = fillDiskUnder(tmp.path());
+		// A first line as long as the spool's write chunk: the spool writes it alone, and that write fails.
+		const header = { type: "session", version: CURRENT_SESSION_VERSION, id: ID, timestamp: TIMESTAMP };
+		const lines = [
+			`${JSON.stringify({ ...header, cwd: `/${"p".repeat(LINE_STREAM_CHUNK)}` })}\n`,
+			...sessionLines("handed out once").slice(1),
+		];
+		function handedOutOnce(): Iterable<string> {
+			const generator = (function* () {
+				yield* lines;
+			})();
+			return { [Symbol.iterator]: () => generator };
+		}
+
+		await withSqliteStorage(async storage => {
+			const before = sessionLines("before", 1).join("");
+			await storage.writeText(SYNC_FILE, before);
+			await storage.writeText(ATOMIC_FILE, before);
+
+			storage.writeLinesSync(SYNC_FILE, handedOutOnce());
+			await storage.drain();
+			await storage.writeLinesAtomic(ATOMIC_FILE, handedOutOnce());
+
+			expect({
+				refused: disk.refused(),
+				stored: [await storage.readText(SYNC_FILE), await storage.readText(ATOMIC_FILE)],
+			}).toEqual({ refused: 2, stored: [lines.join(""), lines.join("")] });
+		});
+	});
+
+	// If this regresses, a rewrite handed an iterable that hands out a new iterator over one shared
+	// generator on every call, passing `return` through (as `generator.map(f)` gives), replaces the
+	// stored transcript with an empty body when the spool write fails, and reports success: closing
+	// the spool's iterator closed the generator, so the fallback's second read finds no lines, and its
+	// size and hash checks pass on zero bytes.
+	it("fails a rewrite of an iterable that hands out new iterators over one generator when the spool write fails, and keeps the stored copy", async () => {
+		using tmp = TempDir.createSync("@omp-spool-fallback-tmp-");
+		process.env.TMPDIR = tmp.path();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const error = vi.spyOn(logger, "error").mockImplementation(() => {});
+		const disk = fillDiskUnder(tmp.path());
+		const lines = sessionLines("mapped once");
+		function overOneGenerator(): Iterable<string> {
+			const generator = (function* () {
+				yield* lines;
+			})();
+			return {
+				[Symbol.iterator]: (): Iterator<string> => ({
+					next: () => generator.next(),
+					return: () => generator.return(),
+				}),
+			};
+		}
+		const outcome = async (write: () => unknown) => {
+			try {
+				await write();
+				return "stored";
+			} catch (err) {
+				return err instanceof Error && err.message.includes("could not be read again") ? "refused" : String(err);
+			}
+		};
+
+		await withSqliteStorage(async storage => {
+			const before = sessionLines("before", 1).join("");
+			await storage.writeText(SYNC_FILE, before);
+			await storage.writeText(ATOMIC_FILE, before);
+
+			const sync = await outcome(() => {
+				storage.writeLinesSync(SYNC_FILE, overOneGenerator());
+				return storage.drain();
+			});
+			const atomic = await outcome(() => storage.writeLinesAtomic(ATOMIC_FILE, overOneGenerator()));
+			expect({
+				sync,
+				atomic,
+				refused: disk.refused(),
+				errors: error.mock.calls.filter(([message]) => String(message).includes("cannot be read again")).length,
+				storedBytes: [
+					Buffer.byteLength(await storage.readText(SYNC_FILE)),
+					Buffer.byteLength(await storage.readText(ATOMIC_FILE)),
+				],
+			}).toEqual({
+				sync: "refused",
+				atomic: "refused",
+				refused: 2,
+				errors: 2,
+				storedBytes: [Buffer.byteLength(before), Buffer.byteLength(before)],
+			});
+		});
+	});
+
 	// If this regresses, full rewrites spool the transcript into a directory other accounts can enter,
 	// or one another account made first and controls, instead of keeping it out of their reach.
 	it.skipIf(process.getuid === undefined)(
@@ -292,13 +393,13 @@ describe("SQL session storage full rewrites when the spool cannot be used", () =
 		});
 	});
 
-	// If this regresses, a store whose backend has no streamed write joins the whole transcript into
-	// one string at every full rewrite while its spool cannot be used, and a long session's memory
-	// grows with its age until the process is killed.
-	it("fails a rewrite on a backend without a streamed write instead of joining it, and keeps the stored copy", async () => {
+	// If this regresses, a store whose backend has no streamed write (an SDK backend) fails every full
+	// rewrite while its spool cannot be used, or spools a body it then reads back whole anyway: such a
+	// backend takes one string through `writeFull`, whatever the spool holds.
+	it("stores a rewrite on a backend without a streamed write as its joined lines, without the spool", async () => {
 		using tmp = TempDir.createSync("@omp-spool-fallback-tmp-");
 		process.env.TMPDIR = pathUnderRegularFile(tmp);
-		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const error = vi.spyOn(logger, "error").mockImplementation(() => {});
 		const backend = new MemoryBackend();
 		const storage = new IndexedSessionStorage(backend);
@@ -308,59 +409,27 @@ describe("SQL session storage full rewrites when the spool cannot be used", () =
 		await storage.writeText(ATOMIC_FILE, before);
 		const expectedSize = Buffer.byteLength(before);
 		backend.writeFullBytes.length = 0;
+		const syncLines = sessionLines("written by writeLinesSync");
+		const atomicLines = sessionLines("written by writeLinesAtomic");
+		// A generator yields its lines once: the join reads them once.
+		function* yieldOnce(): Generator<string> {
+			yield* atomicLines;
+		}
 
-		storage.writeLinesSync(SYNC_FILE, sessionLines("written by writeLinesSync"), { expectedSize });
-		const syncFailure = await rejectionOf(storage.drain());
-		const atomicFailure = await rejectionOf(
-			storage.writeLinesAtomic(ATOMIC_FILE, sessionLines("written by writeLinesAtomic"), { expectedSize }),
-		);
+		storage.writeLinesSync(SYNC_FILE, syncLines, { expectedSize });
+		await storage.drain();
+		await storage.writeLinesAtomic(ATOMIC_FILE, yieldOnce(), { expectedSize });
 
 		expect({
-			failures: [String(syncFailure), String(atomicFailure)],
 			writeFullBytes: backend.writeFullBytes,
 			stored: [await storage.readText(SYNC_FILE), await storage.readText(ATOMIC_FILE)],
+			spoolWarnings: spoolWarnings(warn.mock.calls).length,
+			errors: error.mock.calls.length,
 		}).toEqual({
-			failures: [
-				expect.stringContaining("no streamed full write"),
-				expect.stringContaining("no streamed full write"),
-			],
-			writeFullBytes: [],
-			stored: [before, before],
-		});
-		expect(error.mock.calls.map(([, context]) => context)).toEqual([
-			expect.objectContaining({ session: ID, path: SYNC_FILE }),
-			expect.objectContaining({ session: ID, path: ATOMIC_FILE }),
-		]);
-	});
-
-	// If this regresses, every atomic rewrite on a backend without a streamed write reads the whole
-	// stored transcript back into memory while the spool cannot be used, to check a write that never
-	// ran, and one over a stored copy with the same bytes reports itself stored without being written.
-	it("fails an atomic rewrite on a backend without a streamed write without reading the stored copy back", async () => {
-		using tmp = TempDir.createSync("@omp-spool-fallback-tmp-");
-		process.env.TMPDIR = pathUnderRegularFile(tmp);
-		vi.spyOn(logger, "warn").mockImplementation(() => {});
-		vi.spyOn(logger, "error").mockImplementation(() => {});
-		const backend = new MemoryBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		const lines = sessionLines("already stored");
-		const stored = lines.join("");
-		await storage.writeText(ATOMIC_FILE, stored);
-		backend.readFullPaths.length = 0;
-
-		const failure = await rejectionOf(
-			storage.writeLinesAtomic(ATOMIC_FILE, lines, { expectedSize: Buffer.byteLength(stored) }),
-		);
-
-		expect({
-			failure: String(failure),
-			readFullPaths: backend.readFullPaths,
-			stored: backend.sessions.get(ATOMIC_FILE),
-		}).toEqual({
-			failure: expect.stringContaining("no streamed full write"),
-			readFullPaths: [],
-			stored,
+			writeFullBytes: [Buffer.byteLength(syncLines.join("")), Buffer.byteLength(atomicLines.join(""))],
+			stored: [syncLines.join(""), atomicLines.join("")],
+			spoolWarnings: 0,
+			errors: 0,
 		});
 	});
 

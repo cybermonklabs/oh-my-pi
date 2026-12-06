@@ -116,6 +116,9 @@ const OPTION_COMPARES = {
 	taskDepth: "data",
 	parentTaskPrefix: "data",
 	parentAgentId: "data",
+	// Stored in the agent's registry record, which both revives read; a cold revive of a record that names none takes
+	// the live root's session id.
+	rootSessionId: "data",
 	agentId: "data",
 	agentDisplayName: "data",
 	agentName: "data",
@@ -179,6 +182,9 @@ const OPTION_COMPARES = {
 	systemPromptTemplate: "data",
 	// Set only by `/tan` for its clone.
 	tanParent: "data",
+	// Held: the live build the session parked with (`session_init.livePromptBuild`), read at a revive from the newest
+	// parking record; `/tan` passes its parent's to a clone.
+	livePromptBuild: "data",
 	taskPromptCacheKey: "data",
 	titleSystemPrompt: "data",
 	tuiTranscript: "data",

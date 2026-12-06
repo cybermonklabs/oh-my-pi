@@ -88,28 +88,35 @@ const thinking = { mode: "effort", efforts: [Effort.Medium, Effort.High] } as co
  * `settings` go over the restoring process's settings.
  */
 async function restoreInterruptedChild(
-	options: { transcript?: "handoff" | "fallback"; settings?: Readonly<Record<string, unknown>> } = {},
+	options: {
+		transcript?: "handoff" | "fallback";
+		directory?: "launch" | "no-opt-in" | "independent";
+		settings?: Readonly<Record<string, unknown>>;
+	} = {},
 ) {
 	const cwd = path.join(root, "home", "work");
+	const launchCwd = path.join(root, "home", "launch");
+	const childCwd = options.directory === "independent" ? path.join(root, "home", "child") : cwd;
 	await fs.mkdir(cwd, { recursive: true });
-	const notes = path.join(cwd, "notes.txt");
-	await Bun.write(notes, "the answer is 42\n");
+	await Bun.write(
+		path.join(childCwd, "notes.txt"),
+		options.directory === "independent" ? "the independent child directory\n" : "the answer is 42\n",
+	);
+	if (options.directory) await Bun.write(path.join(launchCwd, "notes.txt"), "the launch directory\n");
 
 	const main = SessionManager.create(cwd, path.join(root, "sessions"));
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
+	await main.ensureOnDisk();
 	await main.close();
-	const child = await SessionManager.open(
-		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
-		undefined,
-		undefined,
-		{
-			initialCwd: cwd,
-			parentSession: mainFile,
-			suppressBreadcrumb: true,
-		},
-	);
+	const childFile = path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`);
+	const child = await SessionManager.open(childFile, undefined, undefined, {
+		initialCwd: childCwd,
+		parentSession: mainFile,
+		suppressBreadcrumb: true,
+	});
+	const childId = child.getSessionId();
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
@@ -117,6 +124,7 @@ async function restoreInterruptedChild(
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
 	});
+	child.appendMessage({ role: "user", content: "Keep this earlier project note.", timestamp: Date.now() });
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
 	if (options.transcript) {
 		child.appendModelChange(`mock/${HANDOFF_MODEL}`, "prewalk");
@@ -126,7 +134,7 @@ async function restoreInterruptedChild(
 	const servingModel = options.transcript === "handoff" ? HANDOFF_MODEL : SPAWN_MODEL;
 	child.appendMessage({
 		role: "assistant",
-		content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: notes } }],
+		content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: "notes.txt" } }],
 		api: "mock",
 		provider: "mock",
 		model: servingModel,
@@ -148,6 +156,7 @@ async function restoreInterruptedChild(
 	const modelRegistry = new ModelRegistry(authStorage);
 	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
+	let historySeen = false;
 	const mocks = [SPAWN_MODEL, HANDOFF_MODEL].map(id =>
 		Object.assign(
 			createMockModel({
@@ -157,6 +166,11 @@ async function restoreInterruptedChild(
 					const last = context.messages.at(-1);
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					readResults[id]!.push(JSON.stringify(last.content));
+					historySeen = context.messages.some(
+						message =>
+							message.role === "user" &&
+							JSON.stringify(message.content).includes("Keep this earlier project note."),
+					);
 					readEfforts[id]!.push(streamOptions?.reasoning);
 					return { content: [`restored: 42 (${id})`] };
 				},
@@ -177,22 +191,29 @@ async function restoreInterruptedChild(
 		defaultThinkingLevel: Effort.Medium,
 		...options.settings,
 	});
+	const reopenedMain = await SessionManager.open(mainFile, undefined, undefined, {
+		suppressBreadcrumb: true,
+		throwIfMissing: true,
+	});
+	if (options.directory) reopenedMain.setCwdWithoutRelocation(launchCwd);
 	const session = {
-		sessionManager: {
-			getSessionFile: () => mainFile,
-			getEntries: () => [],
-			getLeafId: () => null,
-			getCwd: () => cwd,
-			getArtifactManager: () => undefined,
-		},
+		sessionManager: reopenedMain,
 		asyncJobManager: manager,
 		settings,
 		effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
 		preparedExtensions: undefined,
 		restoreInterruptedTurn: async () => false,
 	} as unknown as AgentSession;
+	const context = {
+		session,
+		authStorage,
+		modelRegistry,
+		settings,
+		enableLsp: false,
+		resumeInCwd: options.directory === "launch" || options.directory === "independent",
+	};
 	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
+		createPersistedSubagentReviverFactory(context),
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
@@ -203,8 +224,13 @@ async function restoreInterruptedChild(
 	try {
 		const outcome = await restoreSession(session);
 		expect(outcome.subagents).toEqual([AGENT_ID]);
-		return { delivered: await delivered.promise, readResults, readEfforts };
+		const text = await delivered.promise;
+		const revivedManager = AgentRegistry.global().get(AGENT_ID)?.session?.sessionManager;
+		expect(revivedManager?.getSessionFile()).toBe(childFile);
+		expect(revivedManager?.getSessionId()).toBe(childId);
+		return { delivered: text, readResults, readEfforts, historySeen };
 	} finally {
+		await reopenedMain.close();
 		authStorage.close();
 	}
 }
@@ -216,6 +242,21 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
 }, 20_000);
+
+it.each([
+	{ directory: "launch", expected: "the launch directory" },
+	{ directory: "no-opt-in", expected: "the answer is 42" },
+	{ directory: "independent", expected: "the independent child directory" },
+] as const)(
+	"replays a child's relative read in the $directory case",
+	async ({ directory, expected }) => {
+		const { readResults, historySeen } = await restoreInterruptedChild({ directory });
+		expect(readResults[SPAWN_MODEL]).toHaveLength(1);
+		expect(readResults[SPAWN_MODEL]![0]).toContain(expected);
+		expect(historySeen).toBe(true);
+	},
+	20_000,
+);
 
 it("revives a subagent on the model and effort a prewalk handoff switched it to, not its spawn model", async () => {
 	const { delivered, readResults, readEfforts } = await restoreInterruptedChild({ transcript: "handoff" });

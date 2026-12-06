@@ -954,6 +954,48 @@ def clippy_diagnostics(path):
     return out, unread
 
 
+def clippy_dropped(path, manifest, crate_dir, own):
+    """The compiler messages of the crate whose findings OWN holds ({(file, code, message): {(line,
+    column)}}, its findings under CRATE_DIR) that give no finding OWN reads, each as `place: code:
+    message`. A message is the crate's when cargo names MANIFEST as its `manifest_path` (a message
+    that names no manifest is the crate's when a span of it is under CRATE_DIR); a warning or an
+    error gives no finding when none of its spans is a place OWN holds under its key: it has no
+    code, no primary span, or its place is outside CRATE_DIR (a file the crate includes from
+    elsewhere, or one a build script wrote). A summary rustc writes with no code and no span
+    (`aborting due to N previous errors`) is no message here. Every lint is a warning (clippy.sh:
+    --cap-lints warn), so clippy's exit no longer says that it found something: under -D warnings
+    any lint of the crate made it exit 101, and exit 101 with no finding of its own read UNKNOWN.
+    This is that cross-check, message by message."""
+    got = cargo_messages(path)
+    if got is None:
+        return []
+    pre = crate_dir.rstrip("/") + "/"
+    out = []
+    for ev in got[0]:
+        if ev.get("reason") != "compiler-message":
+            continue
+        m = ev.get("message") or {}
+        spans = m.get("spans") or []
+        if "manifest_path" in ev:
+            if ev["manifest_path"] != manifest:
+                continue
+        elif not any(str(s.get("file_name", "")).startswith(pre) for s in spans):
+            continue
+        if m.get("level") not in ("warning", "error"):
+            continue
+        given = (m.get("code") or {}).get("code")
+        if not given and not spans:
+            continue
+        code = given or (UNCODED_ERROR if m.get("level") == "error" else None)
+        text = m.get("message", "")
+        if any((s.get("line_start"), s.get("column_start")) in own.get((s.get("file_name"), code, text), ()) for s in spans):
+            continue
+        at = next((s for s in spans if s.get("is_primary")), spans[0] if spans else {})
+        place = f"{at['file_name']}:{at.get('line_start')}" if at.get("file_name") else "no span"
+        out.append(f"{place}: {code or 'no code'}: {text[:120]}")
+    return out
+
+
 def read_clippy_baseline(path):
     """{(crate, file, code, message): count} from the baseline file: `crate<TAB>file<TAB>code<TAB>
     count<TAB>message` a line, `#` comments. A missing or malformed file stops sc.py: the crate then
@@ -1133,8 +1175,9 @@ def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, meta
     never a failure. KNOWN and PASS also need the control run to read the unused import clippy.sh
     planted in the crate's library root, a finding the baseline lacks. Anything else is UNKNOWN: no
     log, a log line that looks like a cargo message but does not parse (its finding is unread), an
-    exit other than 0 or 101 (clippy did not finish), exit 101 with no finding of its own. Every
-    lint is a warning (clippy.sh: --cap-lints warn), so a finding comes with exit 0 as with 101."""
+    exit other than 0 or 101 (clippy did not finish), exit 101 with no finding of its own, a
+    compiler message of the crate that gives no finding it reads (clippy_dropped). Every lint is a
+    warning (clippy.sh: --cap-lints warn), so a finding comes with exit 0 as with 101."""
     base = {(f, code, msg): n for (c, f, code, msg), n in read_clippy_baseline(baseline_path).items()
             if c == crate and code != UNCODED_ERROR}
     unlinted = []
@@ -1187,6 +1230,10 @@ def parse_clippy(log, exit_code, secs, crate, crate_dir, ctl_log, ctl_file, meta
     if unread:
         return r("UNKNOWN", beyond, f"log line(s) {', '.join(map(str, unread[:12]))} look like cargo messages and do not parse, "
                                     "so their findings are unread", fell)
+    dropped = clippy_dropped(log, clippy_units(metadata, crate)[0], crate_dir, own)
+    if dropped:
+        return r("UNKNOWN", beyond, f"{len(dropped)} compiler message(s) of {crate} give no finding the reader can place, "
+                                    f"so a finding may be unread: {dropped[0]}", fell)
     ctl = clippy_diagnostics(ctl_log)
     caught = ctl is not None and any(f == ctl_file and lint == "unused_imports" and CLIPPY_CONTROL in msg for f, lint, msg in ctl[0])
     said = "the planted control read as a finding beyond the baseline" if caught else (
@@ -3115,6 +3162,30 @@ def selftest():
           (buf.getvalue().splitlines()[0], read_clippy_baseline(write("regen-partial.txt", buf.getvalue()))),
           ('# pi-vfs: not linted whole (3 unit(s) were not linted: bin "vb" test, test "ta", test "tb"), so its lines are the baseline\'s, unchanged',
            {k: v for k, v in read_clippy_baseline(bl_t).items() if k[0] == "pi-vfs"}))
+    # Every lint is a warning (clippy.sh: --cap-lints warn), so clippy's exit no longer says that it
+    # found something. Under -D warnings any lint of the crate made it exit 101, and exit 101 with no
+    # finding of its own read UNKNOWN; clippy_dropped is that cross-check, message by message (coverage
+    # audit, INFRA-5336, F-cut18-11). A real log gives each message its unit's manifest_path; a message
+    # with none (the forms above) is the crate's by its span, and another crate's manifest is not.
+    def wmsg(spans, code="clippy::needless_raw_string_hashes", text=hashes, manifest=vfs_manifest):
+        return json.dumps({"reason": "compiler-message", "manifest_path": manifest, "target": {"kind": ["lib"], "name": "pi_vfs"},
+                           "message": {"message": text, "level": "warning", "code": {"code": code} if code else None,
+                                       "spans": spans}}) + "\n"
+
+    def span(f, line, primary=True):
+        return [{"file_name": f, "line_start": line, "column_start": 5, "is_primary": primary}]
+
+    for what, text in (("no primary span", wmsg(span("crates/pi-vfs/src/a.rs", 3, primary=False))),
+                       ("no code", wmsg(span("crates/pi-vfs/src/a.rs", 7), code=None, text="a lint whose code the log does not give")),
+                       ("its place outside the crate's directory", wmsg(span("/t/target/debug/build/pi-vfs-0/out/gen.rs", 7))),
+                       ("a code and no span", wmsg([], code="clippy::multiple_crate_versions", text="multiple versions for dependency `x`: 0.1.0, 0.2.0")),
+                       ("no code, in a message that names no manifest", warned)):
+        r = cl(text, 0)
+        check(f"clippy: a warning of the crate that gives no finding ({what}), at exit 0, reads UNKNOWN",
+              (r["status"], "give no finding the reader can place" in r["note"]), ("UNKNOWN", True))
+    r = cl(wmsg(span("crates/pi-shell/src/b.rs", 1), code="unused_variables", text="unused variable: `x`",
+                manifest="/t/crates/pi-shell/Cargo.toml"), 0)
+    check("clippy: another crate's warning, by its manifest, is not the crate's: PASS with its control caught", r["status"], "PASS")
 
     # The platform rows: the platform checks' own report, read per platform.
     commit = "c" * 40
