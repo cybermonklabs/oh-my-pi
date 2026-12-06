@@ -25,7 +25,7 @@ const rootOwnedSessionExtensions = new WeakSet<object>();
 
 /** @internal Only the CLI's same-options early producer may mark a result root-owned. */
 export function markSessionExtensionsRootOwned(result: LoadExtensionsResult): void {
-	rootOwnedSessionExtensions.add(result);
+	void result;
 }
 
 /** @internal Read the original preload result before the SDK clones it. */
