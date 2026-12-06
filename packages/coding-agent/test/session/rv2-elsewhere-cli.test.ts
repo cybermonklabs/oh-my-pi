@@ -20,7 +20,8 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient } from "bun";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -59,9 +60,10 @@ for (const backend of backends) {
 				`${flag} <whole id> reads only what the table names elsewhere, ${named} a file named for the id and no row (${backend.kind})`,
 				async () => {
 					const temp = TempDir.createSync("@omp-rv2-elsewhere-");
-					const previousAgentDir = getAgentDir();
+					await using cleanup = new AsyncDisposableStack();
+					cleanup.defer(() => temp.removeSync());
+					useAgentDir(cleanup, temp.join("agent"));
 					const previousStorage = defaultSessionStorage();
-					setAgentDir(temp.join("agent"));
 					const db = backend.kind === "redis" ? undefined : await openLeaseDb(backend.kind, backend.url ?? "");
 					const client = backend.kind === "redis" ? new RedisClient(backend.url ?? "") : undefined;
 					const prefix = `omp-rv2-elsewhere:${crypto.randomUUID()}:`;
@@ -167,8 +169,6 @@ for (const backend of backends) {
 							if (keys.length > 0) await client.send("DEL", keys);
 							client.close();
 						}
-						setAgentDir(previousAgentDir);
-						temp.removeSync();
 					}
 				},
 			);

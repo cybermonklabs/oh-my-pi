@@ -1,39 +1,16 @@
-/**
- * Review of the scoped index: the write gate. A session created in a directory the store has not loaded
- * writes nothing until that directory's load lands. What happens when that load fails: the entries, flush(),
- * close(), isSessionOnDisk(), and whether a SessionIndexScopeError leaks. On SQLite, a wrapped client fails every
- * directory load while `failing` is set, with an outage error (the store is down) or a plain error.
- *
- * Changed, two things: the write gate now loads the session file by its key (`... WHERE path IN (...)`), not its
- * directory, so `isDirectoryLoad` counts that key load too (without it no load of the gate failed, and the four cases
- * that expect a failed first flush failed for that alone); and "directory loads that fail through close" with a plain
- * error now expects close to reject and nothing to be held (see the case). Nothing else differs from the reviewer's
- * file but the formatter's line breaks.
- */
+/** A failed keyed scope load blocks writes, retries only on demand, and preserves outage-held transcripts. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage-errors";
+import { recordScopeErrors } from "../helpers/session-scope";
 import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
-
-const SYNC_METHODS = [
-	"existsSync",
-	"existsConfirmedSync",
-	"statSync",
-	"listFilesSync",
-	"listDirsSync",
-	"listAllSync",
-	"writeTextSync",
-	"writeLinesSync",
-	"openWriter",
-];
 
 function assistant(text: string) {
 	return {
@@ -69,43 +46,24 @@ async function settle(run: () => Promise<unknown>): Promise<string | null> {
 	}
 }
 
-/**
- * A load of the store's session rows other than a load of every row: by a range or prefix of `path`, or by key, as
- * the write gate loads the session file (changed from "not by key", see the header).
- */
-function isDirectoryLoad(query: string): boolean {
+/** A scoped index read: by directory, prefix or path key. */
+function isScopedIndexLoad(query: string): boolean {
 	return query.startsWith("SELECT path, mtime_ms, byte_len FROM ") && query.includes(" WHERE ");
 }
 
-function recordScopeErrors(storage: SessionStorage, errors: string[]): void {
-	const target = storage as unknown as Record<string, unknown>;
-	for (const name of SYNC_METHODS) {
-		const original = target[name];
-		if (typeof original !== "function") continue;
-		target[name] = function (this: unknown, ...args: unknown[]) {
-			try {
-				return (original as (...callArgs: unknown[]) => unknown).apply(this, args);
-			} catch (error) {
-				if (error instanceof SessionIndexScopeError) errors.push(`${name} ${String(args[0])}`);
-				throw error;
-			}
-		};
-	}
-}
-
-describe("the write gate when the directory load fails", () => {
-	const originalAgentDir = getAgentDir();
+describe("the write gate when a scoped index load fails", () => {
+	let cleanup: AsyncDisposableStack;
 	let home: TempDir;
 	let db: LeaseDb;
 	beforeEach(async () => {
+		cleanup = new AsyncDisposableStack();
 		home = TempDir.createSync("@omp-rv2-gate-");
-		setAgentDir(home.join("agent"));
-		db = await openLeaseDb("sqlite", "sqlite");
+		cleanup.defer(() => home.removeSync());
+		useAgentDir(cleanup, home.join("agent"));
+		db = cleanup.use(await openLeaseDb("sqlite", "sqlite"));
 	});
 	afterEach(async () => {
-		await db[Symbol.asyncDispose]();
-		setAgentDir(originalAgentDir);
-		home.removeSync();
+		await cleanup.disposeAsync();
 	});
 
 	async function world(kind: "outage" | "plain", reach: "directory loads" | "every statement" = "directory loads") {
@@ -119,7 +77,7 @@ describe("the write gate when the directory load fails", () => {
 		const wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 			const executor = (connection: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 				async unsafe(query, values) {
-					if (state.failing && (reach === "every statement" || isDirectoryLoad(query))) {
+					if (state.failing && (reach === "every statement" || isScopedIndexLoad(query))) {
 						state.failedLoads++;
 						throw fail();
 					}
@@ -167,8 +125,6 @@ describe("the write gate when the directory load fails", () => {
 			turn(other, "other");
 			const otherFlush = await settle(() => other.flush());
 			await settle(() => other.close());
-			// A real wait: a held transcript is sent by a later write on the store, with no signal a test can await.
-			await Bun.sleep(1500);
 			const later = await storedText(file);
 			const report = {
 				flush1,
@@ -181,6 +137,10 @@ describe("the write gate when the directory load fails", () => {
 			};
 			console.log("GATE_DOWN", kind, JSON.stringify(report));
 			expect(flush1).not.toBeNull();
+			expect(closed).not.toBeNull();
+			expect(otherFlush).toBeNull();
+			expect(w.scopeErrors).toEqual([]);
+			expect(report.storedLater).toBe(kind === "outage" ? true : null);
 		});
 
 		it(`a load that fails, then succeeds (${kind})`, async () => {
@@ -220,6 +180,9 @@ describe("the write gate when the directory load fails", () => {
 			console.log("GATE_RECOVERS", kind, JSON.stringify(report));
 			expect(flush1).not.toBeNull();
 			expect(onDisk1).toBe(false);
+			expect(failedAfterIdle).toBe(failedAfterFlush1);
+			expect(onDisk2).toBe(true);
+			expect(report.afterClose).toEqual([true, true]);
 			expect(flush2).toBeNull();
 			expect(report.afterFlush2).toEqual([true, true]);
 			expect(closed).toBeNull();
@@ -243,8 +206,6 @@ describe("the write gate when the directory load fails", () => {
 			turn(other, "other");
 			const otherFlush = await settle(() => other.flush());
 			await settle(() => other.close());
-			// A real wait: a held transcript is sent by a later write on the store, with no signal a test can await.
-			await Bun.sleep(1500);
 			const later = await storedText(file);
 			const report = {
 				flush1,
@@ -257,11 +218,10 @@ describe("the write gate when the directory load fails", () => {
 			};
 			console.log("GATE_FAILS", kind, JSON.stringify(report));
 			expect(flush1).not.toBeNull();
-			// Changed: with the gate's key load counted, every load of the session rows fails through
-			// close, close's own keyed reads included, so close lands nothing and rejects. A transcript is held for a
-			// later send only when the store is down (an outage); a plain failure is reported and not held, as the
-			// reviewer's GATE_DOWN case recorded for it. Was `toBe(true)` for both kinds: before that change, close's
-			// keyed reads did not fail, and close stored the transcript itself.
+			expect(closed).not.toBeNull();
+			expect(otherFlush).toBeNull();
+			expect(w.scopeErrors).toEqual([]);
+			// Only an outage retains the refused transcript for a later successful store write.
 			if (kind === "outage") {
 				expect(report.storedLater).toBe(true);
 			} else {

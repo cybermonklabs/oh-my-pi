@@ -1,6 +1,4 @@
-// A reviewer's two cases of a local id-prefix resume (from `test/session/round2-sol.test.ts`), unchanged except
-// formatting: a canonical prefix reads the id table, not unrelated sessions (LOCAL_PREFIX), and the CLI never opens a
-// file whose stored header names another id (LOCAL_REPLACED_CLI); its `world` helper keeps only what the two use.
+// A canonical local prefix reads the id table and never opens a mismatching stored header.
 import { describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -11,7 +9,8 @@ import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-ses
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient } from "bun";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -36,10 +35,12 @@ const kinds = [
 	...(process.env.OMP_TEST_REDIS_URL ? ["redis"] : []),
 ];
 async function world(kind: string) {
+	await using setup = new AsyncDisposableStack();
 	const tmp = TempDir.createSync("@round2-sol-");
-	const previousDir = getAgentDir();
+	setup.defer(() => tmp.removeSync());
+	useAgentDir(setup, tmp.join("agent"));
 	const previousStore = defaultSessionStorage();
-	setAgentDir(tmp.join("agent"));
+	setup.defer(() => setDefaultSessionStorage(previousStore));
 	const cwd = tmp.join("role");
 	const elsewhere = tmp.join("other");
 	fs.mkdirSync(cwd, { recursive: true });
@@ -55,8 +56,18 @@ async function world(kind: string) {
 							? process.env.OMP_TEST_SQL_MYSQL_URL!
 							: "sqlite",
 				);
+	if (db) setup.use(db);
 	const redis = kind === "redis" ? new RedisClient(process.env.OMP_TEST_REDIS_URL!) : undefined;
 	const prefix = `round2-sol:${crypto.randomUUID()}:`;
+	if (redis)
+		setup.defer(async () => {
+			try {
+				const keys = (await redis.send("KEYS", [`${prefix}*`])) as string[];
+				if (keys.length) await redis.send("DEL", keys);
+			} finally {
+				redis.close();
+			}
+		});
 	const open = async () =>
 		db ? await db.open({ claims: false, load: false }) : await RedisSessionStorage.create({ client: redis!, prefix });
 	const writer = await open();
@@ -67,6 +78,10 @@ async function world(kind: string) {
 	const dir = SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 	const other = SessionManager.getDefaultSessionDir(elsewhere, undefined, storage);
 	const managers: SessionManager[] = [];
+	setup.defer(async () => {
+		for (const manager of managers) await manager.close().catch(() => {});
+	});
+	const cleanup = setup.move();
 	return {
 		tmp,
 		cwd,
@@ -83,16 +98,7 @@ async function world(kind: string) {
 			return file;
 		},
 		async close() {
-			for (const m of managers) await m.close().catch(() => {});
-			setDefaultSessionStorage(previousStore);
-			setAgentDir(previousDir);
-			if (db) await db[Symbol.asyncDispose]();
-			if (redis) {
-				const keys = (await redis.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length) await redis.send("DEL", keys);
-				redis.close();
-			}
-			tmp.removeSync();
+			await cleanup.disposeAsync();
 		},
 	};
 }

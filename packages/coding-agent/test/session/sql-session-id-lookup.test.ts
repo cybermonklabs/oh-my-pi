@@ -1,11 +1,9 @@
 /**
  * The whole-id lookup of `--session-id <id>` and `--resume <id>` on SQL session
  * storage with an id table, and the callers that load only their own scope.
- * The lookup reads the role's own directory first (the file named for the id
- * that the id table names, then the files with no id in their names, then the
- * files named for the id that the table does not name), then the files the
- * table names in other project directories (named first, then unnamed), and
- * counts a file only once its header names the id. A file of another
+ * The lookup reads the role's own directory first: every file named for the id, then unnamed files and other
+ * id-table candidates. It next reads the table's candidates in other project directories, named files first.
+ * Only a stored header that names the id matches.
  * project's directory that the table does not name is not read, and a
  * replaced file there is not followed. PostgreSQL, when
  * `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database (collated
@@ -27,7 +25,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { AgentOutputManager } from "@oh-my-pi/pi-coding-agent/task/output-manager";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -130,14 +129,15 @@ async function filesRead<T>(storage: SqlSessionStorage, run: () => Promise<T>): 
 }
 
 describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreSQL", () => {
-	const originalAgentDir = getAgentDir();
+	let cleanup: AsyncDisposableStack;
 	let home: TempDir;
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
 		home = TempDir.createSync("@omp-id-lookup-");
-		setAgentDir(home.join("agent"));
+		useAgentDir(cleanup, home.join("agent"));
 	});
-	afterEach(() => {
-		setAgentDir(originalAgentDir);
+	afterEach(async () => {
+		await cleanup.disposeAsync();
 		home.removeSync();
 	});
 
@@ -334,8 +334,7 @@ describe.skipIf(!POSTGRES_URL)("the whole-id lookup by the id table, on PostgreS
 		try {
 			const costs = await loadAdvisorTranscriptCosts(sessionFile, { storage: w.storage });
 			expect([...costs]).toEqual([["", 0.25]]);
-			// Changed: the restore refreshes only the advisor transcripts' key prefix, not the
-			// whole subdirectory with its subagent transcripts.
+			// Advisor restore refreshes only advisor keys, not neighboring subagent transcripts.
 			expect(refresh.mock.calls).toEqual([[{ prefixes: [path.join(stem, "__advisor")] }]]);
 			refresh.mockClear();
 			const outputs = new AgentOutputManager(() => stem, { storage: w.storage });

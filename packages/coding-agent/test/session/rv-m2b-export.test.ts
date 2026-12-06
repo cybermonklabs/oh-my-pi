@@ -1,8 +1,4 @@
-/**
- * Review check of the scoped index: `omp --export <session.jsonl>` on SQL storage, as main.ts runs it:
- * the configured store installed as the default with nothing else loaded, then `exportFromFile`. SQLite file,
- * no server; runs at the base and at the head.
- */
+/** Export through a freshly installed SQL store includes both the parent and its subagent transcript. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -41,7 +37,7 @@ function sessionText(id: string, cwd: string, marker: string): string {
 	return `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
 }
 
-describe("scoped index review: omp --export on SQL storage", () => {
+describe("scoped index: omp --export on SQL storage", () => {
 	let dir: TempDir;
 	let previous: SessionStorage;
 	const clients: SQL[] = [];
@@ -87,6 +83,11 @@ describe("scoped index review: omp --export on SQL storage", () => {
 		);
 		expect(error).toBeUndefined();
 		expect(result).toBe(out);
-		expect(fs.statSync(out).size).toBeGreaterThan(0);
+		const html = await Bun.file(out).text();
+		const encoded = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/)?.[1];
+		const data = JSON.parse(Buffer.from(encoded ?? "", "base64").toString("utf8")) as {
+			subSessions: { Worker: unknown };
+		};
+		expect(JSON.stringify(data.subSessions.Worker)).toContain("childmarker reply");
 	});
 });

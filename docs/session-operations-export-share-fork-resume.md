@@ -512,8 +512,7 @@ claims the id's ownership lease for this process (on SQL storage, the claim the
 database confirms), and asks again whether a stored session holds the id. The
 first lookup reads the session directory as the launch loaded it; this second
 one is a real lookup again: it reads that directory once more and, on a store
-with an id table, the table once more (so a new id reads the table twice in
-all), so it finds a session another launch stored in between. If one
+with an id table, the table once more (two reads for a new id on a claiming store), so it finds a session another launch stored in between. A claimless store also checks for another session after publishing its header and can make a third id-table lookup. If one
 does now, the launch resumes the session that lookup found. On file storage,
 without `--session-dir`, an archived session counts as stored, so a launch never
 starts a new session under an id that an archive holds. Otherwise the session's header is written at once, rather than

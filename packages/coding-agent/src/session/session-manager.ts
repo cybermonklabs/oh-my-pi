@@ -4426,6 +4426,7 @@ export class SessionManager {
 			this.#sessionFile =
 				forcedSessionFile ??
 				path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
+			this.#holdPath(this.#sessionFile);
 			this.#rememberBreadcrumb(this.#cwd, this.#sessionFile, true);
 		} else {
 			this.#sessionFile = undefined;
@@ -5054,10 +5055,7 @@ export class SessionManager {
 			// since that load opens as stored, never as missing. Its directory is not loaded; a call on another path
 			// loads that path, or the directory it lists.
 			await this.#storage.refresh?.({ paths: [resolvedSessionFile] });
-			if (this.#storage.holdPath && !this.#heldPaths.has(resolvedSessionFile)) {
-				this.#storage.holdPath(resolvedSessionFile);
-				this.#heldPaths.add(resolvedSessionFile);
-			}
+			this.#holdPath(resolvedSessionFile);
 			loaded = await this.#loadTranscript(resolvedSessionFile, {
 				throwIfMissing: options?.throwIfMissing,
 				preloaded: options?.preloaded,
@@ -5732,6 +5730,7 @@ export class SessionManager {
 	 * ({@link #scopeLoad}), or the store has not loaded `file` (`isLoaded`), and one starts.
 	 */
 	#waitsForScope(file: string): boolean {
+		this.#holdPath(file);
 		if (this.#scopeLoad) return true;
 		if (this.#storage.isLoaded?.(file) !== false) {
 			// Another call loaded it meanwhile: a load of it that failed before is over.
@@ -6604,6 +6603,13 @@ export class SessionManager {
 		if (claim) claim.release = undefined;
 	}
 
+	/** Hold a file at most once for this manager, including a newly created session. */
+	#holdPath(file: string): void {
+		if (!this.#storage.holdPath || this.#heldPaths.has(file)) return;
+		this.#storage.holdPath(file);
+		this.#heldPaths.add(file);
+	}
+
 	/** Give back every hold on a file's key scope this manager took (see {@link #heldPaths}). */
 	#releaseHeldPaths(): void {
 		for (const file of this.#heldPaths) this.#storage.releasePath?.(file);
@@ -6747,6 +6753,7 @@ export class SessionManager {
 		this.#heldBasis = undefined;
 		this.#leaveStoreQueue();
 		if (held) this.#releaseSessionClaim();
+		if (held) this.#releaseHeldPaths();
 		// The held transcript was the store's last reader on this closed manager, unless its owner keeps the entries.
 		if (held && !this.#keepsEntries) this.#releaseColdStore();
 		if (this.#released && !this.#keepsEntries && !this.#entriesReleased) this.releaseRetainedEntries();
@@ -6987,6 +6994,7 @@ export class SessionManager {
 		this.#entriesReleased = true;
 		// With its entries gone there is nothing left to send.
 		this.#unhold();
+		this.#releaseHeldPaths();
 	}
 
 	getCwd(): string {
@@ -8963,13 +8971,18 @@ export class SessionManager {
 			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, filePath, probed.loaded))
 				? undefined
 				: probed.loaded;
-		await manager.#setSessionFile(filePath, {
-			throwIfMissing: options?.throwIfMissing,
-			newSession: { parentSession: options?.parentSession },
-			preloaded,
-			appendsAwaited: true,
-			opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
-		});
+		try {
+			await manager.#setSessionFile(filePath, {
+				throwIfMissing: options?.throwIfMissing,
+				newSession: { parentSession: options?.parentSession },
+				preloaded,
+				appendsAwaited: true,
+				opened: { probedCwd, sessionDir, initialCwd: options?.initialCwd },
+			});
+		} catch (error) {
+			manager.#releaseHeldPaths();
+			throw error;
+		}
 		return manager;
 	}
 

@@ -22,10 +22,9 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
-import { type LeaseDb, openLeaseDb, reserveWrapped, transcript } from "./sql-session-lease-fixture";
+import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, reserveWrapped, transcript } from "./sql-session-lease-fixture";
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
-const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
 const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
 
 const ROOT = "/sessions";
@@ -127,14 +126,8 @@ async function sqlBackend(adapter: SqlSessionStorageAdapter, url: string): Promi
 	};
 }
 
-const SQL_BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
-	{ adapter: "sqlite", url: "sqlite" },
-	{ adapter: "postgres", url: POSTGRES_URL },
-	{ adapter: "mysql", url: MYSQL_URL },
-];
-
 describe("scoped loads of SQL session storage", () => {
-	for (const { adapter, url } of SQL_BACKENDS) {
+	for (const { adapter, url } of LEASE_BACKENDS) {
 		it.skipIf(!url)(
 			`loads no row at open, a directory with everything under it in one read, and a path by its key, on ${adapter}`,
 			async () => {
@@ -197,11 +190,14 @@ describe("scoped loads of SQL session storage", () => {
 			// The read the store sent goes by the index, with sequential scans off so a small table cannot hide it.
 			const explain = new SQL({ url: POSTGRES_URL!, max: 1 });
 			try {
-				await explain.unsafe("SET enable_seqscan = off");
-				const plan = (await explain.unsafe(`EXPLAIN ${backend.loads[0].sql}`, backend.loads[0].values)) as Array<
-					Record<string, string>
-				>;
-				expect(plan.map(row => Object.values(row)[0]).join("\n")).toContain(`${backend.db.table}_cpath`);
+				await explain.transaction(async transaction => {
+					await transaction.unsafe("SET LOCAL enable_seqscan = off");
+					const plan = (await transaction.unsafe(
+						`EXPLAIN ${backend.loads[0].sql}`,
+						backend.loads[0].values,
+					)) as Array<Record<string, string>>;
+					expect(plan.map(row => Object.values(row)[0]).join("\n")).toContain(`${backend.db.table}_cpath`);
+				});
 			} finally {
 				await explain.end();
 			}
@@ -241,6 +237,45 @@ describe("scoped loads of SQL session storage", () => {
 			}
 		},
 	);
+
+	for (const variant of ["posix", "pattern"] as const) {
+		it.skipIf(!POSTGRES_URL)(`a ${variant} path index cannot hide the whole-load fallback warning`, async () => {
+			const backend = await sqlBackend("postgres", POSTGRES_URL!);
+			await using _db = backend.db;
+			const writer = await backend.open();
+			await seed(writer, [...UNDER, ...BESIDE]);
+			backend.loads.length = 0;
+			await writer.refresh({ dirs: [DIR] });
+			const range = backend.loads[0];
+			await backend.db.sql(`DROP INDEX ${backend.db.table}_cpath`);
+			const key = variant === "posix" ? 'path COLLATE "POSIX"' : 'path COLLATE "C" text_pattern_ops';
+			await backend.db.sql(`CREATE INDEX ${backend.db.table}_wrong ON ${backend.db.table} (${key})`);
+			const warn = spyOn(logger, "warn");
+			try {
+				const reader = await backend.open({ createTable: false });
+				expect(
+					warn.mock.calls.filter(([message]) => String(message).includes('no index on path COLLATE "C"')),
+				).toHaveLength(1);
+				backend.loads.length = 0;
+				await reader.load({ dirs: [DIR] });
+				expect(backend.loads.map(load => load.paths)).toEqual([[...UNDER, ...BESIDE].sort()]);
+				const explain = new SQL(POSTGRES_URL!);
+				try {
+					await explain.transaction(async transaction => {
+						await transaction.unsafe("SET LOCAL enable_seqscan = off");
+						const plan = (await transaction.unsafe(`EXPLAIN ${range.sql}`, range.values)) as Array<
+							Record<string, string>
+						>;
+						expect(plan.map(row => Object.values(row)[0]).join("\n")).not.toContain("Index Cond");
+					});
+				} finally {
+					await explain.end();
+				}
+			} finally {
+				warn.mockRestore();
+			}
+		});
+	}
 
 	it.skipIf(!REDIS_URL)(
 		"loads no key at open, a directory by its file keys and a path by its key, on Redis",

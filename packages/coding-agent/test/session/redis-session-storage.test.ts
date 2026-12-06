@@ -1140,7 +1140,7 @@ describe("RedisSessionStorage", () => {
 		expect(redis.calls.some(call => call.method === "send" && call.args[0] === "EVAL")).toBe(true);
 	}, 30_000);
 
-	it("create() warms the metadata index with STRLEN and never reads full content", async () => {
+	it("refresh() loads metadata with STRLEN and never reads full content", async () => {
 		redis.strings.set("omp:sessions:file:/sessions/p/huge.jsonl", "0123456789");
 		redis.hashes.set("omp:sessions:meta", new Map([["/sessions/p/huge.jsonl", String(Date.now())]]));
 

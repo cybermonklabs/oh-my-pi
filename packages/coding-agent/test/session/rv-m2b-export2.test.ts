@@ -1,9 +1,4 @@
-/**
- * Review check of the scoped index: the step of `omp --export <session.jsonl>` that collects the subagent
- * transcripts (`exportFromFile` opens the session, then `collectSubSessions`), on a SQL store as main.ts's
- * --export branch installs it: nothing loaded but what the open loads. SQLite file, no server; runs at the base
- * and at the head (the export viewer asset is not built in a source tree, so the HTML write itself is not run).
- */
+/** Subagent discovery for export loads the artifact subtree of a session opened by its path on fresh SQL storage. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -38,7 +33,7 @@ function sessionText(id: string, cwd: string, marker: string): string {
 	return `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
 }
 
-describe("scoped index review: the subagent step of omp --export on SQL storage", () => {
+describe("scoped index: the subagent step of omp --export on SQL storage", () => {
 	let dir: TempDir;
 	const clients: SQL[] = [];
 	beforeEach(() => {

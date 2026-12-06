@@ -1,8 +1,4 @@
-/**
- * Review checks of the scoped index, what a session sees when it writes a new file in a directory the
- * SQL store has not loaded: the persistence error the agent and the user hear, flush() and close(), and the
- * bytes stored after each. SQLite files, no server; runs at the base and at the head.
- */
+/** Persistence errors, flush/close results and stored bytes for new files outside the launch directory's scope. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -58,7 +54,7 @@ async function settle(run: () => Promise<unknown>): Promise<string | null> {
 	}
 }
 
-describe("scoped index review: a new file in a directory the store has not loaded", () => {
+describe("scoped index: a new file in a directory the store has not loaded", () => {
 	let dir: TempDir;
 	let db: string;
 	const clients: SQL[] = [];
@@ -94,7 +90,7 @@ describe("scoped index review: a new file in a directory the store has not loade
 		await writer.drain();
 
 		const storage = await open();
-		await storage.refresh({ dirs: [roleDir] } as never);
+		await storage.refresh({ dirs: [roleDir] });
 		const manager = await SessionManager.open(file, undefined, storage);
 		const errors: string[] = [];
 		manager.onPersistenceError(error => errors.push(String(error).slice(0, 120)));
@@ -129,13 +125,17 @@ describe("scoped index review: a new file in a directory the store has not loade
 		expect(report.errors).toEqual([]);
 		expect(report.flush1).toBeNull();
 		expect(report.afterFlush1).toBe(true);
+		expect(report.flush2).toBeNull();
+		expect(report.closed).toBeNull();
+		expect(report.afterFlush2).toBe(true);
+		expect(report.afterClose).toBe(true);
 	});
 
 	it("a new session in a directory the launch did not load", async () => {
 		const cwd = dir.join("repo");
 		fs.mkdirSync(cwd, { recursive: true });
 		const storage = await open();
-		await storage.refresh({ dirs: [roleDir] } as never);
+		await storage.refresh({ dirs: [roleDir] });
 		const manager = SessionManager.create(cwd, path.resolve("/security/project-key/sessions"), storage);
 		const errors: string[] = [];
 		manager.onPersistenceError(error => errors.push(String(error).slice(0, 120)));
@@ -164,5 +164,9 @@ describe("scoped index review: a new file in a directory the store has not loade
 		expect(report.errors).toEqual([]);
 		expect(report.flush1).toBeNull();
 		expect(report.afterFlush1).toBe(true);
+		expect(report.flush2).toBeNull();
+		expect(report.closed).toBeNull();
+		expect(report.afterFlush2).toBe(true);
+		expect(report.afterClose).toBe(true);
 	});
 });

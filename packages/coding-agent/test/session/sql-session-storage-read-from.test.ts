@@ -55,7 +55,13 @@ class Db implements AsyncDisposable {
 		this.#cleanup.defer(() => client.end());
 		// Registered after the first client and before any other, so the tables go after every other client ends and
 		// before the first does; SQLite's in-memory database goes with it.
-		for (const name of [this.table, `${this.table}_refs`, `${this.table}_blobs`, `${this.table}_parts`]) {
+		for (const name of [
+			this.table,
+			`${this.table}_ids`,
+			`${this.table}_refs`,
+			`${this.table}_blobs`,
+			`${this.table}_parts`,
+		]) {
 			this.#cleanup.defer(async () => {
 				await client.unsafe(`DROP TABLE IF EXISTS ${name}`);
 			});

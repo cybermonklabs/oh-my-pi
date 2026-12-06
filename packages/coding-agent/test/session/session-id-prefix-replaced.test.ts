@@ -1,16 +1,4 @@
-/**
- * `--resume <prefix of a canonical id>`, where the file named for that id in another project's directory was replaced
- * (it now holds another session) and a sibling copy continues the session it was named for. The answers differ:
- *
- * - At 71ad0dcb4153 the lookup loads every session, finds the replaced file by its name, and opens the copy that
- *   continues it.
- * - At the head the lookup reads the id table by a range of its index for the prefix and loads no list of every
- *   session. The table names no file of that directory for the prefix: the replaced file's row names the session it
- *   holds, and the copy's names its own id. So nothing opens.
- *
- * The test runs unchanged at both and prints its answer as `REPLACED_PREFIX`; the expectations pin the head's.
- * SQLite file, no server.
- */
+/** An id-prefix resume never follows a replaced cross-project filename to its continuation or makes a whole load. */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -18,7 +6,8 @@ import { resolveResumeTarget } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
 
 /** The id the replaced file is named for, and the key's prefix. */
@@ -51,22 +40,23 @@ function sessionText(id: string, cwd: string, continuationOf?: string): string {
 }
 
 describe("--resume by an id prefix, with a replaced file in another project's directory", () => {
-	const originalAgentDir = getAgentDir();
-	const previousStorage = defaultSessionStorage();
+	let cleanup: AsyncDisposableStack;
 	const clients: SQL[] = [];
 	let home: TempDir;
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
+		const previousStorage = defaultSessionStorage();
+		cleanup.defer(() => setDefaultSessionStorage(previousStorage));
 		home = TempDir.createSync("@omp-id-prefix-replaced-");
-		setAgentDir(home.join("agent"));
+		useAgentDir(cleanup, home.join("agent"));
 	});
 	afterEach(async () => {
-		setDefaultSessionStorage(previousStorage);
-		setAgentDir(originalAgentDir);
+		await cleanup.disposeAsync();
 		for (const client of clients.splice(0)) await client.end().catch(() => undefined);
 		home.removeSync();
 	});
 
-	it("opens nothing, where the base opened the copy that continues the replaced file", async () => {
+	it("does not follow a replaced cross-project file to its continuation", async () => {
 		const db = home.join("sessions.db");
 		const open = async (): Promise<SqlSessionStorage> => {
 			const client = new SQL(`sqlite://${db}`);
@@ -88,7 +78,7 @@ describe("--resume by an id prefix, with a replaced file in another project's di
 
 		// As the CLI opens it: the launch loads the role's own session directory.
 		const storage = await open();
-		await storage.refresh({ dirs: [roleDir] } as never);
+		await storage.refresh({ dirs: [roleDir] });
 		setDefaultSessionStorage(storage);
 		const refresh = spyOn(storage, "refresh");
 		const target = await resolveResumeTarget(X.slice(0, 8), roleCwd);

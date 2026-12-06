@@ -89,13 +89,12 @@ for (const backend of backends) {
 			const client = adapter === "redis" ? new RedisClient(backend.url ?? "") : undefined;
 			const prefix = `omp-advisor-prefix:${crypto.randomUUID()}:`;
 			const hits: string[] = [];
-			let recordHits = false;
 			const open = async (wrap: boolean): Promise<SessionStorage> =>
 				db
 					? await db.open({
 							claims: false,
 							load: false,
-							wrap: wrap ? sql => recording(sql, recordHits ? hits : []) : undefined,
+							wrap: wrap ? sql => recording(sql, hits) : undefined,
 						})
 					: await RedisSessionStorage.create({ client: client!, prefix });
 			try {
@@ -116,7 +115,7 @@ for (const backend of backends) {
 
 				const storage = await open(true);
 				await storage.load?.({ dirs: ["/sessions/--launch-project--"] });
-				recordHits = true;
+				hits.length = 0;
 				const reads: string[] = [];
 				const store = storage as unknown as Record<string, unknown>;
 				for (const method of ["readTextSlices", "readText", "readTextFrom", "readChunks"]) {

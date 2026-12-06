@@ -20,7 +20,7 @@ import { isRecord, toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { findArchivedSessionFiles } from "./session-archive";
 import { WHOLE_SESSION_ID_RE } from "./session-id-format";
-import { visitEntriesFromFile } from "./session-loader";
+import { readSessionHeaderId, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import {
 	defaultSessionStorage,
@@ -1425,6 +1425,10 @@ async function findUnlistedContinuation(
 			const key = path.resolve(file);
 			if (followed.has(key)) continue;
 			followed.add(key);
+			if (scope === "global" && byId !== undefined) {
+				const id = await readSessionHeaderId(file, storage);
+				if (!id?.toLowerCase().startsWith(prefix)) continue;
+			}
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
 			if (continuation) return continuation;
 		}
@@ -1860,6 +1864,22 @@ async function idTableSessionFiles(
 	return files && inProjectDirs(files, sessionsRoot);
 }
 
+/** Validate id-table hints with the strict stored-header reader, never the lenient listing parser. */
+async function storedHeaderFiles(
+	files: readonly string[],
+	key: string,
+	storage: SessionStorage,
+	exact: boolean,
+): Promise<string[]> {
+	const matching: string[] = [];
+	const normalized = key.toLowerCase();
+	for (const file of files) {
+		const id = (await readSessionHeaderId(file, storage))?.toLowerCase();
+		if (id !== undefined && (exact ? id === normalized : id.startsWith(normalized))) matching.push(file);
+	}
+	return matching;
+}
+
 /**
  * Session files under every project directory whose session id starts with
  * `idPrefix`. Prefixes outside `[A-Za-z0-9_-]` match nothing, so the prefix
@@ -1877,7 +1897,7 @@ export async function findSessionFiles(
 ): Promise<string[]> {
 	if (!/^[\w-]+$/.test(idPrefix)) return [];
 	const byHeader = await idTableSessionFiles(idPrefix, sessionsRoot, storage);
-	if (byHeader) return byHeader;
+	if (byHeader) return storedHeaderFiles(byHeader, idPrefix, storage, false);
 	await storage.refresh?.();
 	// Key-indexed storages match only `*`, `*.ext` and exact names, so they
 	// list every session and leave the id match to the filter below.
@@ -1996,7 +2016,8 @@ async function sessionHoldingId(
 	for (const files of groups) {
 		if (files.length === 0) continue;
 		// Judged by the head stored now, never a cached entry another store's equal-size rewrite would leave stale.
-		const sessions = await collectSessionsFromFiles([...files], storage, true, true);
+		const matching = await storedHeaderFiles(files, sessionArg, storage, true);
+		const sessions = await collectSessionsFromFiles(matching, storage, true, true);
 		const match = findResumeMatch(sessions, sessionArg, true);
 		if (match) return match;
 	}
@@ -2127,8 +2148,11 @@ async function sessionWithIdPrefix(
 ): Promise<SessionInfo | undefined> {
 	if (files.length === 0) return undefined;
 	// Judged by the head stored now, never a cached entry another store's equal-size rewrite would leave stale.
-	const sessions = await collectSessionsFromFiles([...files], storage, true, true);
-	return sessions.find(session => session.id.toLowerCase().startsWith(prefix));
+	const matching = await storedHeaderFiles(files, prefix, storage, false);
+	const sessions = await collectSessionsFromFiles(matching, storage, true, true);
+	return (
+		findResumeMatch(sessions, prefix, true) ?? sessions.find(session => session.id.toLowerCase().startsWith(prefix))
+	);
 }
 
 /**

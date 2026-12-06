@@ -27,12 +27,12 @@ import { countHeapStringsMatching, takeV8HeapSnapshot } from "../helpers/heap-sn
 /** A shared backend whose index read can be held open, as a slow database query would be. */
 class SharedBackend implements SessionStorageBackend {
 	readonly files = new Map<string, { content: string; mtimeMs: number }>();
-	#heldIndex: { snapshot: SessionStorageIndexEntry[]; release: PromiseWithResolvers<void> } | undefined;
+	#heldIndex: { release: PromiseWithResolvers<void> } | undefined;
 
 	/** The next index read snapshots now and returns only once released. */
 	holdNextIndexRead(): () => void {
 		const release = Promise.withResolvers<void>();
-		this.#heldIndex = { snapshot: [], release };
+		this.#heldIndex = { release };
 		return () => release.resolve();
 	}
 

@@ -38,8 +38,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { LEASE_BACKENDS, type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
+import { LEASE_BACKENDS, openLeaseDb } from "./sql-session-lease-fixture";
 
 type Backend = { name: "file"; url: string } | { name: SqlSessionStorageAdapter; url: string | undefined };
 
@@ -116,65 +117,53 @@ async function writeSession(storage: SessionStorage, cwd: string, text: typeof A
 	return written;
 }
 
-/** Points the agent dir, and with it history.db, at `dir` until the returned restore runs. */
-function useAgentDir(dir: string): () => void {
-	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-	setAgentDir(dir);
-	HistoryStorage.close();
-	closeSessionIndex();
-	return () => {
+/** Point history readers at `dir` until the fixture's cleanup restores the complete directory state. */
+function useHistoryDir(cleanup: AsyncDisposableStack, dir: string): void {
+	useAgentDir(cleanup, dir);
+	cleanup.defer(() => {
 		HistoryStorage.close();
 		closeSessionIndex();
-		if (previousAgentDir) setAgentDir(previousAgentDir);
-		else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
-	};
+	});
+	HistoryStorage.close();
+	closeSessionIndex();
 }
 
 async function seed(backend: Backend): Promise<Seeded> {
+	await using setup = new AsyncDisposableStack();
 	const previousStorage = defaultSessionStorage();
 	const dir = TempDir.createSync(`@omp-archive-${backend.name}-`);
-	const restoreAgentDir = useAgentDir(dir.join("agent"));
+	setup.defer(() => dir.removeSync());
+	useHistoryDir(setup, dir.join("agent"));
 	const app = dir.join("app");
 	const lib = dir.join("lib");
 	fs.mkdirSync(app, { recursive: true });
 	fs.mkdirSync(lib, { recursive: true });
-	let db: LeaseDb | undefined;
 	let writer: SessionStorage;
 	let reader: () => Promise<SessionStorage>;
 	if (backend.name === "file") {
 		writer = new FileSessionStorage();
 		reader = async () => new FileSessionStorage();
 	} else {
-		const opened = await openLeaseDb(backend.name, backend.url ?? "");
-		db = opened;
+		const opened = setup.use(await openLeaseDb(backend.name, backend.url ?? ""));
 		writer = await opened.open();
-		// The store loads no row when it opens; the session managers below write synchronously in their directories.
-		await writer.refresh?.();
 		reader = () => opened.open();
 	}
 	// What main.ts installs for the configured storage.
+	setup.defer(() => setDefaultSessionStorage(previousStorage));
 	setDefaultSessionStorage(writer);
 	const a = await writeSession(writer, app, A);
 	const b = await writeSession(writer, lib, B);
 	await writer.drain();
 	// A later omp process reads the archive through its own client of the store.
 	setDefaultSessionStorage(await reader());
+	const cleanup = setup.move();
 	return {
 		app,
 		lib,
 		a,
 		b,
 		async dispose() {
-			setDefaultSessionStorage(previousStorage);
-			try {
-				await db?.[Symbol.asyncDispose]();
-			} finally {
-				restoreAgentDir();
-				dir.removeSync();
-			}
+			await cleanup.disposeAsync();
 		},
 	};
 }
@@ -415,14 +404,15 @@ for (const backend of BACKENDS) {
 
 describe("the idle recap journal", () => {
 	let dir: TempDir;
-	let restoreAgentDir: () => void;
+	let cleanup: AsyncDisposableStack;
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
 		dir = TempDir.createSync("@omp-recap-journal-");
-		restoreAgentDir = useAgentDir(dir.join("agent"));
+		cleanup.defer(() => dir.removeSync());
+		useHistoryDir(cleanup, dir.join("agent"));
 	});
-	afterEach(() => {
-		restoreAgentDir();
-		dir.removeSync();
+	afterEach(async () => {
+		await cleanup.disposeAsync();
 	});
 
 	const journaled = (manager: SessionManager) =>

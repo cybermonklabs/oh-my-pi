@@ -4,20 +4,11 @@
  * unrelated session. `--resume X` and `--resume <first 8 characters of X>`, each with `OMP_SESSION_EXCLUSIVE` unset and
  * `1`, answer not found and write nothing. Each reads the id table once, by its index: an equality on `session_id` for
  * the whole id, a range for the prefix. The predicate is read in the statements the store sends and, on PostgreSQL, in
- * the server's `pg_stat_statements` (the server must preload it; the test makes the extension in its database): of the
- * statements on an id table in the test's database, their `calls` read before and after the resume, exactly one ran
- * in between, once. On PostgreSQL 18 two statements that differ only in a table read under an alias share one entry,
- * which keeps the first one's text, so the store's id read in a case can count under an entry that names an earlier
- * case's id table: the check counts the statements on every id table, not only those naming this case's. No header or
- * slice of a file outside the role's own directory is read: the table names none of them for the key. SQLite always,
- * PostgreSQL where `OMP_TEST_SQL_POSTGRES_URL` names a server.
- *
- * Changed: the PostgreSQL check read the server's statement log (`OMP_TEST_PG_SERVER_LOG`), which a server that logs
- * no statement leaves empty, so the check never ran. It reads `pg_stat_statements` now, on every PostgreSQL case, and
- * runs before the check of the statements the store sends, so on PostgreSQL a lookup that reads the id table another
- * way fails at it. When `dealloc` in `pg_stat_statements_info` moves between the two reads, the server evicted entries
- * to make room and the id read's entry may be one of them: the case logs that its server-side count is not measured
- * and skips only that check; the check of the statements the store sends still runs.
+ * the server's `pg_stat_statements`. Each PostgreSQL reader uses a fresh login role, so only its own statements
+ * count even when another client uses the same database. If the server evicts statistics while the lookup runs,
+ * only the server-side count is unavailable; the client recorder still asserts the predicate and count.
+ * No header or slice outside the role's own directory is read: the table names none for the requested key.
+ * SQLite always; PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -31,7 +22,8 @@ import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
 const X = "0a1b2c3d-6666-7000-8000-0000000000a1";
@@ -50,10 +42,12 @@ interface ServerStatement {
 }
 
 /** The statements on an id table in `db`'s database (PostgreSQL), by `queryid`, from `pg_stat_statements`. */
-async function idTableStatements(db: LeaseDb): Promise<Map<string, ServerStatement>> {
+async function idTableStatements(db: LeaseDb, role: string): Promise<Map<string, ServerStatement>> {
 	const rows = await db.sql(
 		"SELECT queryid::text AS id, query, calls FROM pg_stat_statements " +
-			"WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())",
+			"WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) " +
+			"AND userid = (SELECT oid FROM pg_roles WHERE rolname = @1)",
+		[role],
 	);
 	const statements = new Map<string, ServerStatement>();
 	for (const row of rows) {
@@ -108,19 +102,22 @@ const backends = [
 
 for (const backend of backends) {
 	describe.skipIf(!backend.url)(`--resume of a replaced file in another project's directory (${backend.kind})`, () => {
-		const previousAgentDir = getAgentDir();
-		const previousStorage = defaultSessionStorage();
-		const previousExclusive = process.env.OMP_SESSION_EXCLUSIVE;
+		let cleanup: AsyncDisposableStack;
 		let temp: TempDir;
 		beforeEach(() => {
+			cleanup = new AsyncDisposableStack();
+			const previousStorage = defaultSessionStorage();
+			const previousExclusive = process.env.OMP_SESSION_EXCLUSIVE;
+			cleanup.defer(() => {
+				setDefaultSessionStorage(previousStorage);
+				if (previousExclusive === undefined) delete process.env.OMP_SESSION_EXCLUSIVE;
+				else process.env.OMP_SESSION_EXCLUSIVE = previousExclusive;
+			});
 			temp = TempDir.createSync("@omp-resume-elsewhere-");
-			setAgentDir(temp.join("agent"));
+			useAgentDir(cleanup, temp.join("agent"));
 		});
-		afterEach(() => {
-			setDefaultSessionStorage(previousStorage);
-			setAgentDir(previousAgentDir);
-			if (previousExclusive === undefined) delete process.env.OMP_SESSION_EXCLUSIVE;
-			else process.env.OMP_SESSION_EXCLUSIVE = previousExclusive;
+		afterEach(async () => {
+			await cleanup.disposeAsync();
 			temp.removeSync();
 		});
 
@@ -128,11 +125,25 @@ for (const backend of backends) {
 			for (const exclusive of [undefined, "1"] as const) {
 				it(`answers not found for the ${key} id with OMP_SESSION_EXCLUSIVE=${exclusive ?? "unset"}`, async () => {
 					const db = await openLeaseDb(backend.kind, backend.url ?? "");
+					const role = `m2b_statement_${crypto.randomUUID().replaceAll("-", "")}`;
+					let madeRole = false;
 					try {
 						if (db.adapter === "postgres") await db.sql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements");
 						const writer = await db.open({ claims: false });
+						let readerDsn: string | undefined;
+						if (db.adapter === "postgres") {
+							const secret = crypto.randomUUID();
+							await db.sql(`CREATE ROLE ${role} LOGIN PASSWORD '${secret}'`);
+							madeRole = true;
+							await db.sql(`GRANT ALL ON ALL TABLES IN SCHEMA public TO ${role}`);
+							const readerUrl = new URL(db.dsn);
+							readerUrl.username = role;
+							readerUrl.password = secret;
+							readerDsn = readerUrl.toString();
+						}
 						const statements: string[] = [];
 						const storage = await db.open({
+							dsn: readerDsn,
 							claims: false,
 							load: false,
 							wrap: client => recording(client, statements),
@@ -170,7 +181,7 @@ for (const backend of backends) {
 						// `dealloc` is read before the first read of the statements and after the second, so it counts
 						// every eviction between them.
 						const deallocBefore = db.adapter === "postgres" ? await deallocations(db) : undefined;
-						const serverBefore = db.adapter === "postgres" ? await idTableStatements(db) : undefined;
+						const serverBefore = db.adapter === "postgres" ? await idTableStatements(db, role) : undefined;
 						if (exclusive) process.env.OMP_SESSION_EXCLUSIVE = exclusive;
 						else delete process.env.OMP_SESSION_EXCLUSIVE;
 						const arg = key === "whole" ? X : X.slice(0, 8);
@@ -183,7 +194,7 @@ for (const backend of backends) {
 							(error: unknown) => String(error),
 						);
 						const idStatements = statements.filter(query => query.includes(`${db.table}_ids`));
-						const serverAfter = serverBefore === undefined ? undefined : await idTableStatements(db);
+						const serverAfter = serverBefore === undefined ? undefined : await idTableStatements(db, role);
 						const deallocAfter = serverBefore === undefined ? undefined : await deallocations(db);
 						const evicted = deallocAfter !== deallocBefore;
 						// What ran on the server between the two reads of `pg_stat_statements`, when no eviction came
@@ -233,6 +244,11 @@ for (const backend of backends) {
 						expect((await db.paths()).sort()).toEqual(stored.map(([file]) => file).sort());
 					} finally {
 						await db[Symbol.asyncDispose]();
+						if (madeRole) {
+							await using admin = await openLeaseDb("postgres", backend.url ?? "");
+							await admin.sql(`DROP OWNED BY ${role}`);
+							await admin.sql(`DROP ROLE ${role}`);
+						}
 					}
 				});
 			}

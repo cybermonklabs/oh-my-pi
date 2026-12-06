@@ -16,7 +16,8 @@ import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-ses
 import { findSessionContinuation, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient } from "bun";
 import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -60,16 +61,16 @@ function transcript(id: string, cwd: string): string {
 }
 
 let tempDir: TempDir | undefined;
-let previousAgentDir = "";
+let cleanup: AsyncDisposableStack;
 
 beforeEach(() => {
-	previousAgentDir = getAgentDir();
+	cleanup = new AsyncDisposableStack();
 	tempDir = TempDir.createSync("@omp-session-id-by-table-");
-	setAgentDir(tempDir.join("agent"));
+	useAgentDir(cleanup, tempDir.join("agent"));
 });
 
-afterEach(() => {
-	setAgentDir(previousAgentDir);
+afterEach(async () => {
+	await cleanup.disposeAsync();
 	tempDir?.removeSync();
 	tempDir = undefined;
 });
@@ -78,10 +79,7 @@ afterEach(() => {
  * A store of `kind` that keeps an id table, a store to open beside it on the same tables or keys, a way to set a stored
  * file's mtime directly, and their disposal.
  *
- * Changed: `setMtime`. On the merged code a write first reads its own path by its key (R2's load
- * path), and that read raises the store's next mtime above the stored one, so a store that read a row at mtime m
- * writes above m. The two rewrite cases set the rewritten row's mtime back to the first write's by a direct command
- * on the fixture, so the rewrite still lands with the same size and mtime; every assertion is as the test was written.
+ * `setMtime` restores the first write's time after a rewrite, so the stale-cache cases keep both size and mtime.
  */
 async function openStore(store: (typeof STORES)[number]): Promise<{
 	storage: SessionStorage;

@@ -1,9 +1,4 @@
-/**
- * Review checks of the scoped index, run at the base and at the head on SQLite files, no server.
- * Each store is opened the way the CLI opens it at that tree: at the head it loads no row when it opens and
- * the launch loads the role's own session directory (`createSessionManager`); at the base `refresh(scope)`
- * ignores its argument and loads every row, as the base store does.
- */
+/** Scoped SQL operations after the CLI has loaded the launch directory, with no initial whole load. */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -73,7 +68,7 @@ function assistant(text: string) {
 	};
 }
 
-describe("scoped index review: SQL store paths outside the loaded directory", () => {
+describe("scoped index: SQL store paths outside the loaded directory", () => {
 	let dir: TempDir;
 	let db: string;
 	const clients: SQL[] = [];
@@ -90,7 +85,7 @@ describe("scoped index review: SQL store paths outside the loaded directory", ()
 	/** A store as the CLI holds it after `createSessionManager` loaded the role's own session directory. */
 	async function launchStore(): Promise<SqlSessionStorage> {
 		const storage = await open();
-		await storage.refresh({ dirs: [roleDir] } as never);
+		await storage.refresh({ dirs: [roleDir] });
 		return storage;
 	}
 
@@ -180,7 +175,7 @@ describe("scoped index review: SQL store paths outside the loaded directory", ()
 		const current = path.join(roleDir, "current.jsonl");
 		await storeFile(named, sessionText(X, roleCwd, "nm"));
 		await storeFile(current, sessionText(X, roleCwd, "cu"));
-		// The named file was written by a build that kept no id rows (the table may not exist at the base).
+		// The named file was written by a build that kept no id rows.
 		const raw = new SQL(`sqlite://${db}`);
 		clients.push(raw);
 		await raw.unsafe("DELETE FROM omp_session_files_ids WHERE path = ?", [named]).catch(() => undefined);

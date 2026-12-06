@@ -2,18 +2,15 @@ import { describe, expect, test, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { RedisClient } from "bun";
-import { getAgentDir, setAgentDir, getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import {
-	defaultSessionStorage,
-	setDefaultSessionStorage,
-	type SessionStorage,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
 const X = "01a1f800-1111-7000-8000-0000000000a1";
@@ -47,10 +44,12 @@ const backends = [
 	...(process.env.OMP_TEST_REDIS_URL ? ["redis"] : []),
 ];
 async function world(kind: string) {
+	await using setup = new AsyncDisposableStack();
 	const tmp = TempDir.createSync("@review-m2b-sol-");
-	const oldAgent = getAgentDir();
+	setup.defer(() => tmp.removeSync());
+	useAgentDir(setup, tmp.join("agent"));
 	const oldStore = defaultSessionStorage();
-	setAgentDir(tmp.join("agent"));
+	setup.defer(() => setDefaultSessionStorage(oldStore));
 	const cwd = tmp.join("role");
 	const otherCwd = tmp.join("other");
 	fs.mkdirSync(cwd, { recursive: true });
@@ -66,8 +65,18 @@ async function world(kind: string) {
 							? process.env.OMP_TEST_SQL_MYSQL_URL!
 							: "sqlite",
 				);
+	if (db) setup.use(db);
 	const redis = kind === "redis" ? new RedisClient(process.env.OMP_TEST_REDIS_URL!) : undefined;
 	const prefix = `review-m2b-sol:${crypto.randomUUID()}:`;
+	if (redis)
+		setup.defer(async () => {
+			try {
+				const keys = (await redis.send("KEYS", [`${prefix}*`])) as string[];
+				if (keys.length) await redis.send("DEL", keys);
+			} finally {
+				redis.close();
+			}
+		});
 	const open = async () =>
 		db ? await db.open({ claims: false, load: false }) : await RedisSessionStorage.create({ client: redis!, prefix });
 	const writer = await open();
@@ -78,6 +87,10 @@ async function world(kind: string) {
 	const dir = SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 	const other = SessionManager.getDefaultSessionDir(otherCwd, undefined, storage);
 	const managers: SessionManager[] = [];
+	setup.defer(async () => {
+		for (const manager of managers) await manager.close().catch(() => {});
+	});
+	const cleanup = setup.move();
 	return {
 		tmp,
 		cwd,
@@ -102,16 +115,7 @@ async function world(kind: string) {
 			}
 		},
 		async close() {
-			for (const manager of managers) await manager.close().catch(() => {});
-			setDefaultSessionStorage(oldStore);
-			if (db) await db[Symbol.asyncDispose]();
-			if (redis) {
-				const keys = (await redis.send("KEYS", [`${prefix}*`])) as string[];
-				if (keys.length) await redis.send("DEL", keys);
-				redis.close();
-			}
-			setAgentDir(oldAgent);
-			tmp.removeSync();
+			await cleanup.disposeAsync();
 		},
 	};
 }
@@ -136,11 +140,7 @@ for (const kind of backends)
 				await w.put(path.join(w.other, named(X)), body(X, w.otherCwd));
 				const unrelated = await w.put(path.join(w.other, named(Y)), body(Y, w.otherCwd));
 				const refresh = spyOn(w.storage, "refresh");
-				// Changed from `otherRead === false`: R4 says "A continuation search
-				// reads the heads of the later files of the directory", and the unrelated file is a later file of X's
-				// directory by its name's time, which the base reads too. So it may be read only by that search's head
-				// read (a slice from offset 0 within the listing's head window, no tail), never in full and never by
-				// another path.
+				// Continuation search may read later files' heads, but never their full transcripts.
 				const HEAD_WINDOW_BYTES = 4096; // SESSION_LIST_PREFIX_BYTES in session-listing.ts
 				const unrelatedReads: Array<{ method: string; args: unknown[]; continuation: boolean }> = [];
 				const store = w.storage as unknown as Record<string, unknown>;

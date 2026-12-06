@@ -1,16 +1,12 @@
-/**
- * Review check of the scoped index: `--resume <prefix of a canonical session id>` of a session stored in
- * another project's directory. R1: "A lookup by a prefix of a canonical session id reads the table by a range of
- * its index"; docs/session.md at the head names only "an interactive `--resume` whose key is no id prefix" among
- * the callers that load every row. SQLite file, no server; runs at the head.
- */
+/** A canonical id-prefix lookup finds another project's session through the id table, without a whole load. */
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
 
 const X = "01a1f800-0000-7000-8000-0000000000a1";
@@ -31,16 +27,17 @@ function sessionText(id: string, cwd: string): string {
 	return `${lines.map(line => JSON.stringify(line)).join("\n")}\n`;
 }
 
-describe("scoped index review: --resume by an id prefix", () => {
-	const originalAgentDir = getAgentDir();
+describe("scoped index: --resume by an id prefix", () => {
+	let cleanup: AsyncDisposableStack;
 	let home: TempDir;
 	const clients: SQL[] = [];
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
 		home = TempDir.createSync("@omp-rv-m2b-prefix-");
-		setAgentDir(home.join("agent"));
+		useAgentDir(cleanup, home.join("agent"));
 	});
 	afterEach(async () => {
-		setAgentDir(originalAgentDir);
+		await cleanup.disposeAsync();
 		for (const client of clients.splice(0)) await client.end().catch(() => {});
 		home.removeSync();
 	});

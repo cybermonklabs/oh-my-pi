@@ -12,7 +12,8 @@ import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-ses
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
 import { RedisClient } from "bun";
 import { openLeaseDb } from "./sql-session-lease-fixture";
 
@@ -40,8 +41,9 @@ const backends = [
 for (const backend of backends) {
 	it.skipIf(!backend.url)(`reads no unnamed file of another project's directory (${backend.kind})`, async () => {
 		const temp = TempDir.createSync("@omp-id-lookup-elsewhere-");
-		const previousAgentDir = getAgentDir();
-		setAgentDir(temp.join("agent"));
+		await using cleanup = new AsyncDisposableStack();
+		cleanup.defer(() => temp.removeSync());
+		useAgentDir(cleanup, temp.join("agent"));
 		const db = backend.kind === "redis" ? undefined : await openLeaseDb(backend.kind, backend.url ?? "");
 		const client = backend.kind === "redis" ? new RedisClient(backend.url ?? "") : undefined;
 		const prefix = `omp-id-lookup-elsewhere:${crypto.randomUUID()}:`;
@@ -93,8 +95,6 @@ for (const backend of backends) {
 				if (keys.length > 0) await client.send("DEL", keys);
 				client.close();
 			}
-			setAgentDir(previousAgentDir);
-			temp.removeSync();
 		}
 	});
 }
