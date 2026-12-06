@@ -3375,6 +3375,7 @@ fn split_back_references<'t, P: AsRef<str>>(
 	letters: Option<bool>,
 	stand_ins: Option<&StandIns>,
 	cli: &GrepArgs,
+	word: bool,
 	ignore_case: bool,
 	unicode: bool,
 ) -> Result<(Vec<P>, Vec<&'t str>, Option<Backrefs>), String> {
@@ -3400,7 +3401,7 @@ fn split_back_references<'t, P: AsRef<str>>(
 		None
 	} else {
 		let fold = ignore_case && stand_ins.is_none();
-		Some(Backrefs::new(&written, cli.word, cli.line_regexp, ignore_case, fold, unicode)?)
+		Some(Backrefs::new(&written, word, cli.line_regexp, ignore_case, fold, unicode)?)
 	};
 	Ok((plain, plain_texts, backrefs))
 }
@@ -3587,7 +3588,7 @@ fn build_matcher(
 			.build_many(&escaped)
 			.map_err(|error| error.to_string())
 			.and_then(|matcher| {
-				rust_matcher(Some(matcher), &escaped, None, cli, fold, unicode, prints_matches, edges.as_ref(), utf8)
+				rust_matcher(Some(matcher), &escaped, None, cli, cli.word, fold, unicode, prints_matches, edges.as_ref(), utf8)
 			});
 	}
 
@@ -3607,9 +3608,10 @@ fn build_matcher(
 	// interval without a least count read as text after the anchor, in the
 	// lines it selects with the anchor repeated; in C.UTF-8, where a pattern
 	// holds a byte that is not UTF-8, it selects a line only where both
-	// readings match it. The builtin finds the matches so (see
-	// `EscapeInterval::Both`); where no line holds one it exits 1, and GNU 0
-	// if it selected one.
+	// readings match it. The builtin uses this reading for printed matches
+	// and line selection (see `EscapeInterval::Both`): on
+	// printf 'xy\n' | grep -E -o 'x\`{,2}y'
+	// it exits 1 with no output, where GNU grep 3.11 exits 0.
 	let escape_interval =
 		match bre::grep_escape_interval(&texts, utf8, cli.word && !cli.line_regexp) {
 			bre::EscapeInterval::Repeated
@@ -3673,6 +3675,7 @@ fn build_matcher(
 				letters.then_some(glibc_letters),
 				stand_ins.as_ref(),
 				cli,
+				cli.word,
 				ignore_case,
 				unicode,
 			)?
@@ -3681,7 +3684,7 @@ fn build_matcher(
 		};
 		let patterns = &plain[..];
 		if translated.is_empty() && backrefs.is_some() {
-			return rust_matcher(None, &translated, backrefs, cli, fold, unicode, prints_matches, None, utf8);
+			return rust_matcher(None, &translated, backrefs, cli, cli.word, fold, unicode, prints_matches, None, utf8);
 		}
 		if letters {
 			let bounded = utf8_alpha_builder(&builder);
@@ -3702,7 +3705,7 @@ fn build_matcher(
 					TooBig::Refused,
 				) {
 					let compiled = sanitized.as_deref().unwrap_or(&with_letters);
-					return rust_matcher(Some(matcher), compiled, backrefs, cli, fold, unicode, prints_matches, None, utf8);
+					return rust_matcher(Some(matcher), compiled, backrefs, cli, cli.word, fold, unicode, prints_matches, None, utf8);
 				}
 			}
 		}
@@ -3717,7 +3720,7 @@ fn build_matcher(
 			TooBig::Literal,
 		)?;
 		let compiled = sanitized.as_deref().unwrap_or(&translated);
-		return rust_matcher(Some(matcher), compiled, backrefs, cli, fold, unicode, prints_matches, edges.as_ref(), utf8);
+		return rust_matcher(Some(matcher), compiled, backrefs, cli, cli.word, fold, unicode, prints_matches, edges.as_ref(), utf8);
 	}
 
 	// The `regex` crate reads an ERE's repetition otherwise than GNU grep: it
@@ -3749,12 +3752,11 @@ fn build_matcher(
 	}
 	// Under `-o` GNU grep selects a line by the reading as nothing, and prints
 	// in it the matches of glibc's: `grep -E -o '{1}'` selects every line and
-	// prints `1}` where a line holds it, and `-o 'a({1}b)'` selects `ab`, where
-	// it prints nothing, and not `a1}b`. Where the two readings differ, a
-	// matcher of the first selects the lines ([`Selected`]). Under `-w` in a
-	// UTF-8 locale GNU selects them by glibc's reading.
+	// prints `1}` where a line holds it. Under `-w` in UTF-8 it requires both
+	// glibc's reading as a word and the reading as nothing without `-w`:
+	// `a({1}b)` selects `a1}b xab`, not `a1}b` ([`Selected`]).
+	let both = cli.word && utf8;
 	let selecting = if start_interval == bre::StartInterval::Text
-		&& !(cli.word && utf8)
 		&& patterns.iter().any(|pattern| pattern.contains('{'))
 	{
 		let selecting = patterns
@@ -3771,10 +3773,12 @@ fn build_matcher(
 	// where `prints_matches`.
 	let build = |patterns: Vec<std::borrow::Cow<'_, str>>,
 	             mut stand_ins: Option<StandIns>,
-	             prints_matches: bool|
+	             prints_matches: bool,
+	             builder: &RegexMatcherBuilder,
+	             word: bool|
 	 -> Result<(Compiled, Option<meta::Regex>), String> {
 		if let Some(stand_ins) = &mut stand_ins {
-			stand_ins.read_by_characters(&patterns, word);
+			stand_ins.read_by_characters(&patterns, word && !cli.line_regexp);
 		}
 		// The `regex` crate cannot run a back-reference: `Backrefs` searches the
 		// patterns that hold one, and the `regex` crate the others. Where `-w`
@@ -3787,6 +3791,7 @@ fn build_matcher(
 				letters.then_some(glibc_letters),
 				stand_ins.as_ref(),
 				cli,
+				word,
 				ignore_case,
 				unicode,
 			)?
@@ -3794,10 +3799,10 @@ fn build_matcher(
 			(patterns, Vec::new(), None)
 		};
 		if patterns.is_empty() && backrefs.is_some() {
-			return rust_matcher(None, &patterns, backrefs, cli, fold, unicode, prints_matches, None, utf8);
+			return rust_matcher(None, &patterns, backrefs, cli, word, fold, unicode, prints_matches, None, utf8);
 		}
 		if letters {
-			let bounded = utf8_alpha_builder(&builder);
+			let bounded = utf8_alpha_builder(builder);
 			for &glibc in letter_readings(glibc_letters, &patterns) {
 				let with_letters: Vec<_> = patterns
 					.iter()
@@ -3810,7 +3815,7 @@ fn build_matcher(
 				}
 				match bounded.build_many(&with_letters) {
 					Ok(matcher) => {
-						return rust_matcher(Some(matcher), &with_letters, backrefs, cli, fold, unicode, prints_matches, None, utf8);
+						return rust_matcher(Some(matcher), &with_letters, backrefs, cli, word, fold, unicode, prints_matches, None, utf8);
 					},
 					// Only the bound's refusal sends the patterns to the next reading.
 					Err(error) if exceeds_size_limit(&error) => {},
@@ -3830,17 +3835,23 @@ fn build_matcher(
 			.build_many(&patterns)
 			.map_err(|error| error.to_string())
 			.and_then(|matcher| {
-				rust_matcher(Some(matcher), &patterns, backrefs, cli, fold, unicode, prints_matches, edges.as_ref(), utf8)
+				rust_matcher(Some(matcher), &patterns, backrefs, cli, word, fold, unicode, prints_matches, edges.as_ref(), utf8)
 			})
 	};
-	let (matcher, longest) = build(translated, stand_ins, prints_matches)?;
+	let (matcher, longest) = build(translated, stand_ins, prints_matches, &builder, cli.word)?;
 	let Some(selecting) = selecting else {
 		return Ok((matcher, longest));
 	};
 	// The selecting matcher reads stand-ins of its own translations.
 	let stand_ins = if utf8 { StandIns::new(raw, ignore_case, fold_ranges) } else { None };
-	let (select, _) = build(selecting, stand_ins, false)?;
-	Ok((matcher.selected_by(select), longest))
+	let (select, _) = if both {
+		let mut anywhere = builder.clone();
+		anywhere.word(false);
+		build(selecting, stand_ins, false, &anywhere, false)?
+	} else {
+		build(selecting, stand_ins, false, &builder, cli.word)?
+	};
+	Ok((matcher.selected_by(select, both, if cli.null_data { b'\0' } else { b'\n' }), longest))
 }
 
 /// What a search runs: the `regex` crate's matcher, that with [`ByteEdges`],
@@ -3855,12 +3866,12 @@ enum Compiled {
 }
 
 impl Compiled {
-	/// This matcher, finding the matches `-o` prints in the lines `select`
-	/// selects.
-	fn selected_by(self, select: Self) -> Self {
+	/// This matcher prints the matches in the lines `select` selects. Where
+	/// `both`, both readings must match the same line, ended by `terminator`.
+	fn selected_by(self, select: Self, both: bool, terminator: u8) -> Self {
 		match (self, select) {
-			(Self::Rust(print), Self::Rust(select)) => Self::SelectedRust(Selected { select, print }),
-			(Self::Edges(print), Self::Edges(select)) => Self::SelectedEdges(Selected { select, print }),
+			(Self::Rust(print), Self::Rust(select)) => Self::SelectedRust(Selected { select, print, both, terminator }),
+			(Self::Edges(print), Self::Edges(select)) => Self::SelectedEdges(Selected { select, print, both, terminator }),
 			_ => unreachable!(
 				"the readings of an interval differ in no back-reference and no word edge, which choose the matcher"
 			),
@@ -3868,14 +3879,16 @@ impl Compiled {
 	}
 }
 
-/// Under `-o`, where GNU grep selects a line by one reading of the patterns
-/// and prints in it the matches of another ([`bre::StartInterval`]): the
-/// searcher asks `select` which lines it selects, and `-o` prints the matches
-/// `print` finds in them.
+/// Two readings of an interval ([`bre::StartInterval`]): under `-o` the
+/// searcher asks `select` which lines it selects and prints the matches
+/// `print` finds in them. Under `-w` in UTF-8 (`both`) `print` must match the
+/// line as a word and `select`, built without `-w`, anywhere in that line.
 #[derive(Clone)]
 struct Selected<M> {
-	select: M,
-	print:  M,
+	select:     M,
+	print:      M,
+	both:       bool,
+	terminator: u8,
 }
 
 impl<M: Matcher> Matcher for Selected<M> {
@@ -3898,11 +3911,41 @@ impl<M: Matcher> Matcher for Selected<M> {
 	}
 
 	fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, M::Error> {
-		self.select.shortest_match_at(haystack, at)
+		let selected = self.select.shortest_match_at(haystack, at)?;
+		if self.both && selected.is_some() {
+			self.print.shortest_match_at(haystack, at)
+		} else {
+			Ok(selected)
+		}
 	}
 
 	fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, M::Error> {
-		self.select.find_candidate_line(haystack)
+		if !self.both {
+			return self.select.find_candidate_line(haystack);
+		}
+		// A match of either reading alone cannot confirm a line. Read each
+		// candidate line on its own so the two matches cannot be in different
+		// lines of the searcher's buffer.
+		let mut read = 0;
+		while read < haystack.len() {
+			let Some(LineMatchKind::Candidate(at) | LineMatchKind::Confirmed(at)) =
+				self.select.find_candidate_line(&haystack[read..])?
+			else {
+				return Ok(None);
+			};
+			let start = line_start(haystack, read + at, self.terminator);
+			if start == haystack.len() {
+				return Ok(None);
+			}
+			let end = line_end(haystack, read + at, self.terminator);
+			let line = &haystack[start..end];
+			let line = line.strip_suffix(&[self.terminator]).unwrap_or(line);
+			if self.shortest_match(line)?.is_some() {
+				return Ok(Some(LineMatchKind::Confirmed(start)));
+			}
+			read = end;
+		}
+		Ok(None)
 	}
 
 	fn non_matching_bytes(&self) -> Option<&ByteSet> {
@@ -3928,6 +3971,7 @@ fn rust_matcher<P: AsRef<str>>(
 	patterns: &[P],
 	backrefs: Option<Backrefs>,
 	cli: &GrepArgs,
+	word: bool,
 	fold: bool,
 	unicode: bool,
 	prints_matches: bool,
@@ -3941,7 +3985,7 @@ fn rust_matcher<P: AsRef<str>>(
 		},
 		(regex, _, backrefs) => {
 			let longest = build_longest(prints_matches, patterns, cli, fold, unicode);
-			let words = if utf8 { ByteWords::new(patterns, cli.word, cli.line_regexp)? } else { None };
+			let words = if utf8 { ByteWords::new(patterns, word, cli.line_regexp)? } else { None };
 			let terminator = if cli.null_data { b'\0' } else { b'\n' };
 			let matcher = RustMatcher { regex, words, backrefs, longest: None, terminator };
 			Ok((Compiled::Rust(matcher), longest))
