@@ -912,8 +912,8 @@ export class DefaultPackageManager {
 			}
 		}
 
-		const extensions = extensionPaths.map(extensionPath => {
-			const resolvedPath = path.resolve(extensionPath);
+		const extensions = extensionPaths.map(entry => {
+			const resolvedPath = path.resolve(entry.path);
 			const plugin = pluginByExtensionPath.get(resolvedPath);
 			const agentDirRelative = path.relative(path.resolve(this.#agentDir), resolvedPath);
 			const metadata: PathMetadata = plugin

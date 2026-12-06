@@ -69,7 +69,14 @@ export interface IntegrationsProbe {
 	/** Read local-protocol getters synchronously, twice with an awaited gap the test fills. */
 	localRoot(options: LocalProtocolOptions): Promise<string>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
-	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
+	bindExtensions(
+		prepared: PreparedExtension[],
+		cwd: string,
+	): Promise<{
+		commands: string[];
+		errors: string[];
+		preparedExtensions: PreparedExtension[];
+	}>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: IntegrationsProbe): void } {
@@ -241,6 +248,7 @@ function buildProbe(): IntegrationsProbe {
 			return {
 				commands: result.extensions.flatMap(extension => [...extension.commands.keys()]),
 				errors: result.errors.map(entry => entry.error),
+				preparedExtensions: result.preparedExtensions ?? [],
 			};
 		},
 	};

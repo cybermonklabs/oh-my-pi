@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Extension discovery and session path outputs now use `{ path, scope }` entries, and `PreparedExtension.scope` is required; legacy string paths and scopeless prepared inputs remain accepted ([#<SCOPE_PR>](https://github.com/can1357/oh-my-pi/pull/<SCOPE_PR>) by [@sjawhar](https://github.com/sjawhar))
+
 ### Added
 
 - Added a `skills` allowlist to agent definitions: subagents receive only the parent skills whose names match its entries (exact names or globs); `skills: []` passes none ([#21665](https://github.com/can1357/oh-my-pi/pull/21665) by [@alphastorm](https://github.com/alphastorm))

@@ -19,7 +19,7 @@ import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import {
-	type ExecutorOptions,
+	type SubagentRunOptions,
 	type FollowUpTurnOptions,
 	type SubagentRunRequest,
 	subagentRunRequest,
@@ -126,8 +126,8 @@ async function callOnWorker(
  */
 export async function runSubprocessPlaced(
 	pool: SubagentWorkerPool,
-	options: ExecutorOptions,
-	runHere: (options: ExecutorOptions) => Promise<SingleResult>,
+	options: SubagentRunOptions,
+	runHere: (options: SubagentRunOptions) => Promise<SingleResult>,
 ): Promise<SingleResult> {
 	const placed = pool.place();
 	let request: SubagentRunRequest | undefined;

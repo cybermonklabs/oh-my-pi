@@ -83,6 +83,7 @@ import { formatExtensionLoadNotifications } from "./extensibility/extensions/loa
 import {
 	loadSessionExtensions,
 	loadTrustedSessionExtensions,
+	markSessionExtensionsRootOwned,
 	resolveTrustedExtensionPaths,
 } from "./extensibility/extensions/session-discovery";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
@@ -2304,6 +2305,7 @@ export async function runRootCommand(
 			: await loadSessionExtensions(sessionOptions, cwd, settingsInstance, eventBus, {
 					deferStartupSafe: deferStartupSafeExtensions,
 				});
+		markSessionExtensionsRootOwned(extensionsResult);
 		const extensionFlagSink: ExtensionFlagSink = {
 			getFlags: () => aggregateExtensionFlags(extensionsResult.extensions),
 			setFlagValue: (name, value) => {
