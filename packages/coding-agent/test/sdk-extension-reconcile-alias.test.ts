@@ -69,38 +69,41 @@ describe("live extension reconcile with a second spelling of a discovered file",
 		}
 	});
 
-	for (const spelling of ["canonical path", "dot-segment", "symlink"] as const) {
-		it(`binds a project extension once when the caller named it through a ${spelling}`, async () => {
-			const file = kit.dir.join(".omp", "extensions", "alias.ts");
-			await Bun.write(file, ALIAS_TOOL);
-			let callerPath = file;
-			if (spelling === "dot-segment") {
-				callerPath = path.join(kit.dir.path(), ".omp", "extensions") + `${path.sep}.${path.sep}alias.ts`;
-			} else if (spelling === "symlink") {
-				const link = kit.dir.join("linked-extensions");
-				await fs.symlink(path.dirname(file), link, "dir");
-				callerPath = path.join(link, "alias.ts");
-			}
-			const real = await fs.realpath(file);
-			const session = await kit.start({
-				settings: Settings.isolated({}),
-				disableExtensionDiscovery: false,
-				additionalExtensionPaths: [callerPath],
-				toolNames: ["read"],
+	// `additionalExtensionPaths` goes through startup discovery; `preloadedExtensionPaths` skips it and loads the path as given.
+	for (const input of ["additionalExtensionPaths", "preloadedExtensionPaths"] as const) {
+		for (const spelling of ["canonical path", "dot-segment", "symlink"] as const) {
+			it(`binds a project extension once when the caller passed it in ${input} through a ${spelling}`, async () => {
+				const file = kit.dir.join(".omp", "extensions", "alias.ts");
+				await Bun.write(file, ALIAS_TOOL);
+				let callerPath = file;
+				if (spelling === "dot-segment") {
+					callerPath = path.join(kit.dir.path(), ".omp", "extensions") + `${path.sep}.${path.sep}alias.ts`;
+				} else if (spelling === "symlink") {
+					const link = kit.dir.join("linked-extensions");
+					await fs.symlink(path.dirname(file), link, "dir");
+					callerPath = path.join(link, "alias.ts");
+				}
+				const real = await fs.realpath(file);
+				const session = await kit.start({
+					settings: Settings.isolated({}),
+					disableExtensionDiscovery: false,
+					[input]: [callerPath],
+					toolNames: ["read"],
+				});
+				expect(await bindingsOf(session, real)).toBe(1);
+
+				await session.refreshProjectScope();
+
+				expect(await bindingsOf(session, real)).toBe(1);
+				// `extensionPaths` holds bare paths on upstream `main` and `{ path, scope }` entries once scope is forwarded.
+				const forwarded = await Promise.all(
+					(session.extensionPaths ?? []).map(entry => {
+						const forwardedPath = typeof entry === "string" ? entry : entry.path;
+						return fs.realpath(forwardedPath).catch(() => forwardedPath);
+					}),
+				);
+				expect(forwarded.filter(candidate => candidate === real)).toHaveLength(1);
 			});
-			expect(await bindingsOf(session, real)).toBe(1);
-
-			await session.refreshProjectScope();
-
-			expect(await bindingsOf(session, real)).toBe(1);
-			// `extensionPaths` holds bare paths on upstream `main` and `{ path, scope }` entries once scope is forwarded.
-			const forwarded = await Promise.all(
-				(session.extensionPaths ?? []).map(entry => {
-					const forwardedPath = typeof entry === "string" ? entry : entry.path;
-					return fs.realpath(forwardedPath).catch(() => forwardedPath);
-				}),
-			);
-			expect(forwarded.filter(candidate => candidate === real)).toHaveLength(1);
-		});
+		}
 	}
 });
