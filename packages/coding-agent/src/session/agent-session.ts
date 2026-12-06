@@ -1676,7 +1676,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * transcript being replaced (see `#branchClaimGate`). Each branch opens only its own.
 	 */
 	readonly #branchCommits = new Set<Promise<void>>();
-	/** Counts barrier closures, including barriers that open again before a prompt finishes preparing. */
+	/**
+	 * Counts barrier closures, including barriers that open again before a prompt finishes preparing. The hidden drain
+	 * ({@link #promptQueuedHiddenNextTurnMessages}) also reads it, beside {@link #sessionGeneration}, as a count of
+	 * clears of the whole pending next-turn queue, so each caller of {@link #closeBranchCommit} must clear that queue
+	 * in the same synchronous step as the close.
+	 */
 	#branchCommitsClosed = 0;
 	/** Ends each wait at {@link #branchCommits}; `abort()` and disposal end them all. */
 	readonly #branchCommitWaiters = new Set<() => void>();
