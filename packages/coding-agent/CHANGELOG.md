@@ -23,6 +23,9 @@
 - Fixed `omp worktree clear` failing for unprivileged users on retained overlayfs workspaces whose mount was already gone ([#21749](https://github.com/can1357/oh-my-pi/issues/21749))
 - Fixed the Nix package keeping an unused second copy of the native addon (146 MiB on x86_64-linux) in its runtime closure ([#22000](https://github.com/can1357/oh-my-pi/pull/22000) by [@shgew](https://github.com/shgew))
 - Fixed auto-compaction in a session that used `eval` rewriting the whole session file to correct the compaction's token count, which froze the UI for seconds on large sessions; the divider's after-count, `/compact` included, now counts the eval state note from the start ([#21926](https://github.com/can1357/oh-my-pi/pull/21926) by [@will-bogusz](https://github.com/will-bogusz))
+- A subagent revived from its stored session after a restart now starts on the model, thinking level, settings, tools, prompt and wake limits of its spawn, as one revived in memory does ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+- A revived subagent whose stored model is gone or has no credential now resumes on the live parent's model with a warning that names the cause and both models; a per-call worker does too when its model cannot run under its effort ceiling (`task.maxEffort`, lowered per model by `task.maxEffortByModel`), when its grants and the parent's model's ceiling allow it ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
+- An effort set on a live subagent with `agent://<id>/effort` now survives its revive ([#20764](https://github.com/can1357/oh-my-pi/pull/20764) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.6] - 2026-12-06
 
