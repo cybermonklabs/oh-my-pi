@@ -62,15 +62,26 @@ Each start reports:
   request, however soon, is the turn's. `phases` in the JSON then holds, for `upToTurn` and `duringTurn`:
   round trips, rows by area, in-memory counts, and the sequential scans the phase's statements planned. `turn`
   says when the turn began. A count of the turn with no mark reads "not measured".
+
+  **The limit of the split:** the process copies its in-memory counters when it makes the request; the proxy
+  and the log split when the mock receives it, a few milliseconds later. A statement the process sends in that
+  gap is counted before the turn, though it came after the process's own mark. A check that allows more during
+  the turn than before it (reads of the opened session's subdirectory) can only see such a read as worse, never
+  better. In the other direction, a statement the process issued before the request but that reaches the proxy
+  after the mock's receipt is counted during the turn, as the wire orders it.
+
 - **Planned sequential scans** (`phases.<phase>.plannedSeqScans`, `seq-scans.ts`): each distinct statement on
   a store table is prepared with the parameter types of its client's Parse message and planned by `EXPLAIN
 EXECUTE` with the values of its first run, or by its generic plan when a value was binary or that fails; the
   scans of that plan times its runs in the phase, a parallel scan counted once in the leader and once per
   planned worker, as the server counts it. A plan made once can disagree with what the server ran (a run
   whose values give another plan, a scan repeated inside a loop or a subplan), so per table the planned scans
-  of both phases are compared with the server's `seq_scan` delta over the start (`scans`). A table keeps its
-  per-phase numbers only when every statement naming it was planned and the sum equals the delta; any other
-  table reads "not measured" in each phase. `seqScanPlans.check` holds, per table, the planned sum (or
+  of both phases are compared with the server's `seq_scan` delta over the start (`scans`). Even a sum that
+  matches does not prove the split, since errors in the two phases can cancel (planned 0 / 4 where the server
+  ran 3 / 1). So a phase shows a number only for a table the server did not scan: every statement naming it
+  was planned, the planned sum equals the delta, and the delta is 0, so each phase shows 0. Each phase reads
+  "not measured" if the delta is positive, the planned sum does not match, the server gave no row, or a
+  statement failed to plan or had unplanned runs. `seqScanPlans.check` holds, per table, the planned sum (or
   `"unknown"` when a statement naming the table had no plan or runs were left unplanned), the server's delta,
   whether they match, and on a mismatch the statements naming the table with their runs by phase and the
   scans their plan makes per run. The server's delta in `scans` is the number a check uses for the whole
@@ -207,8 +218,11 @@ line written before the split (no `phases`) reads "not measured" in those rows, 
 before the scan check (no `seqScanPlans.check`), whose planned scans were never compared with the server's;
 earlier outputs still make a report.
 
+The report applies the planned-scan rule itself, including to older results. Both phase cells read "not
+measured" for a positive server delta, a planned sum mismatch, no server row, or failed or unplanned runs.
+
 Fields whose values changed with the scan check and the in-process turn mark: `phases.<phase>.plannedSeqScans`
-holds every table the check compared, and a table reads "not measured" when it did not match;
+holds every table the check compared; a phase shows 0 only for a complete, matching zero server delta.
 `phases.<phase>.memory` and the preload's `beforeTurn` split as the first chat request leaves the process, no
 longer when the process handled a signal from the driver. `seqScanPlans.check` is new; every other field keeps
 its meaning.
@@ -266,5 +280,5 @@ Run databases (`omp_harness_run_*`, `omp_harness_append_*`) are dropped after ea
 | `append-rt.ts`             | Round trips of one append, counted in process.                                |
 
 The tests are `test/session-store-harness-*.test.ts`: the areas (`classify`), the scan check (`scans`; its
-case on a server runs when `OMP_TEST_SQL_POSTGRES_ADMIN_URL` names a local PostgreSQL with a login that may
+cases on a server run when `OMP_TEST_SQL_POSTGRES_ADMIN_URL` names a local PostgreSQL with a login that may
 create databases) and the in-memory turn mark (`turn-mark`).

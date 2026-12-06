@@ -239,8 +239,9 @@ export interface PhaseCounts {
 	 * `EXPLAIN` of each distinct statement after the start times its executions
 	 * in the phase, a parallel scan counted once per planned process (leader and
 	 * workers) as the server counts it. A table reads "not measured" unless every
-	 * statement naming it was planned and the planned sum of both phases equals
-	 * its `seq_scan` delta in `scans` (see `seqScanPlans.check`).
+	 * statement naming it was planned, the planned sum of both phases equals its
+	 * `seq_scan` delta in `scans`, and that delta is 0: a positive delta is not
+	 * split between the phases (see `seqScanPlans.check`).
 	 */
 	plannedSeqScans: Record<string, Measured>;
 	memory: MemorySummary | NotMeasured;

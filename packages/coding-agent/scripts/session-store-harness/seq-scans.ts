@@ -8,11 +8,13 @@
  * disagree with what the server ran: a run whose values give another plan, a
  * scan repeated inside a loop or a subplan. So {@link compareSeqScans} adds
  * the planned scans of both phases per table and compares the sum with the
- * server's `seq_scan` delta over the start (`pg_stat_user_tables`). A table
- * keeps its per-phase numbers only when every statement naming it was planned
- * and the sum equals the server's delta; any other table reads "not measured"
- * in each phase, and the comparison keeps the planned sum, the server's delta
- * and the statements planned.
+ * server's `seq_scan` delta over the start (`pg_stat_user_tables`), the number
+ * a check uses. Even a matching sum does not prove the split: errors in the two
+ * phases can cancel (planned 0 / 4 where the server ran 3 / 1). So a phase
+ * shows a number only for a table the server did not scan (delta 0) whose
+ * statements were all planned and whose planned sum is 0; every other table
+ * reads "not measured" in each phase, and the comparison keeps the planned
+ * sum, the server's delta and, on a mismatch, the statements planned.
  */
 import { connect, type Measured, NOT_MEASURED } from "./common";
 import type { StatementRecord } from "./proxy";
@@ -68,7 +70,7 @@ export interface TableScanCheck {
 	planned: number | "unknown";
 	/** The server's `seq_scan` delta over the start; "not measured" when it gave no row for the table. */
 	server: Measured;
-	/** The two are the same number: only then does the table keep its per-phase numbers. */
+	/** The two are the same number. With a delta of 0, only then does each phase show its 0. */
 	match: boolean;
 	/** For an unknown sum: the statements naming the table that had no plan, and the runs no plan covers. */
 	unknownBecause?: { explainFailed: number; executionsNotExplained: number };
@@ -248,9 +250,9 @@ export class ScanPlanner {
 /**
  * The planned scans of each phase by table, checked against `server` (the
  * `seq_scan` delta of each table over the start): a table whose statements
- * were all planned and whose planned sum over both phases equals its delta
- * keeps its numbers; every other table reads "not measured" in each phase, and
- * `check` keeps why.
+ * were all planned, whose planned sum over both phases equals its delta, and
+ * whose delta is 0 shows 0 in each phase; every other table reads "not
+ * measured" in each phase, and `check` keeps the whole-start comparison.
  */
 export function compareSeqScans(
 	planned: PlannedScans,
@@ -306,8 +308,10 @@ export function compareSeqScans(
 		const unknown = explainFailed > 0 || executionsNotExplained > 0;
 		const serverCount: Measured = table in server ? server[table] : NOT_MEASURED;
 		const match = !unknown && serverCount !== NOT_MEASURED && sums[0] + sums[1] === serverCount;
-		perPhase[0][table] = match ? sums[0] : NOT_MEASURED;
-		perPhase[1][table] = match ? sums[1] : NOT_MEASURED;
+		// A positive delta cannot be split between the phases from plans made once: errors can cancel across them.
+		const shown = match && serverCount === 0;
+		perPhase[0][table] = shown ? sums[0] : NOT_MEASURED;
+		perPhase[1][table] = shown ? sums[1] : NOT_MEASURED;
 		const check: TableScanCheck = { planned: unknown ? "unknown" : sums[0] + sums[1], server: serverCount, match };
 		if (unknown) check.unknownBecause = { explainFailed, executionsNotExplained };
 		if (!match) check.statements = concerned.slice(0, MAX_CHECK_STATEMENTS);

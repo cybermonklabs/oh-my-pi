@@ -69,14 +69,16 @@ function statementPhase(result: StartResult, phase: PhaseName): StatementPhase |
 const SCAN_TABLES = ["omp_session_files", "omp_session_files_parts", "omp_session_files_ids", "omp_session_leases"];
 
 /**
- * A table's planned sequential scans in `phase`, as checked against the
- * server's delta ("not measured" when they did not add up to it). A line
- * written before the check existed reads "not measured": its numbers were
- * never compared with the server's.
+ * A table's planned sequential scans in `phase`: a number only where the
+ * planned scans of both phases matched the server's delta and that delta is 0
+ * (a positive delta is never split between the phases); "not measured"
+ * otherwise. The rule is applied here too, so a line written by an earlier
+ * harness, whose phases kept numbers on a match alone, reads the same way.
  */
 function plannedScans(result: StartResult, phase: PhaseName, table: string): Cell {
 	const counts = phaseOf(result, phase);
-	if (!counts || !result.seqScanPlans?.check) return NOT_MEASURED;
+	const check = result.seqScanPlans?.check?.[table];
+	if (!counts || !check?.match || check.server !== 0) return NOT_MEASURED;
 	return counts.plannedSeqScans[table] ?? NOT_MEASURED;
 }
 
@@ -155,7 +157,7 @@ function phaseMetrics(phase: PhaseName): PhaseMetric[] {
 		},
 		{
 			short: "seq scans of omp_session_files (planned)",
-			label: "sequential scans of omp_session_files planned (EXPLAIN of each statement × its runs; only when both phases add up to the server's delta)",
+			label: "sequential scans of omp_session_files planned (EXPLAIN of each statement × its runs; only where the server's delta is 0 and both phases add up to it)",
 			value: result => plannedScans(result, phase, "omp_session_files"),
 		},
 		{ short: "whole loads", label: "whole-table loads of omp_session_files", value: classes("sessionWholeLoad") },
@@ -406,7 +408,7 @@ export function report(baseFile: string, headFile: string): string {
 		"## Up to the turn and during it",
 		"",
 		"The turn begins at the first model request. The opened session's subdirectory is its file's path without `.jsonl`.",
-		'The planned sequential scans of a phase read "not measured" unless both phases add up to the server\'s `seq_scan` delta over the whole start, shown beside them; that delta is the number a check uses.',
+		"A phase's planned sequential scans read \"not measured\" unless the server's `seq_scan` delta over the whole start, shown beside them, is 0 and the planned scans of both phases add up to it: a positive delta is never split between the phases. That delta is the number a check uses.",
 		"",
 		`| Case | Phase | ${byPhase.map(metric => `${metric.short} (base / head)`).join(" | ")} |`,
 		`| --- | --- | ${byPhase.map(() => "---").join(" | ")} |`,
