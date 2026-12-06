@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
@@ -10,7 +11,7 @@ import {
 	loadExtensions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { discoverSessionExtensionPaths } from "@oh-my-pi/pi-coding-agent/sdk";
-import { getProjectAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getPluginsDir, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { filterUserScoped } from "./utils/filter-user-extensions";
 
 describe("extensions discovery", () => {
@@ -205,6 +206,46 @@ describe("extensions discovery", () => {
 		fs.symlinkSync(tempDir.join("gone"), path.join(extensionsDir, "broken"), "dir");
 		await expectDiscovered(["linked.ts"]);
 		await expectDiscovered(["linked.ts"], [realFile]);
+	});
+
+	it("keeps an explicitly selected user plugin explicit without moving its discovered path", async () => {
+		// An SDK caller that forwards only explicit entries, and rediscovers ambient ones for another directory, drops a
+		// module the user named when its entry reads `user`. Promotion keeps the plugin's entry in place and spelled as
+		// the plugin listed it: moving it would reorder loading.
+		const restoreDirs = __saveDirsForTests();
+		const home = tempDir.join("home");
+		const homedir = vi.spyOn(os, "homedir").mockReturnValue(home);
+		try {
+			// Rebuild the directory resolver, which reads the home directory, so the user plugin root is under `home`.
+			// An agent dir outside that home keeps the user's own extensions and the XDG data roots out of view.
+			setAgentDir(tempDir.join("agent"));
+			const pluginsDir = getPluginsDir();
+			if (!pluginsDir.startsWith(home + path.sep)) {
+				throw new Error(`Plugin fixture escaped its temporary home: ${pluginsDir}`);
+			}
+			const pluginDir = path.join(pluginsDir, "node_modules", "user-plugin");
+			write(pluginsDir, "package.json", JSON.stringify({ dependencies: { "user-plugin": "1.0.0" } }));
+			write(
+				pluginDir,
+				"package.json",
+				JSON.stringify({ name: "user-plugin", version: "1.0.0", omp: { extensions: ["./user-plugin.ts"] } }),
+			);
+			const installed = write(pluginDir, "user-plugin.ts");
+			// The user also names the plugin's file, through a link, after naming another file.
+			const other = write(tempDir.path(), "other.ts");
+			const selected = tempDir.join("selected.ts");
+			fs.symlinkSync(installed, selected, "file");
+
+			const entries = await discoverExtensionPaths([other, selected], tempDir.path(), undefined, { ambient: true });
+
+			expect(entries).toEqual([
+				{ path: installed, scope: "explicit" },
+				{ path: other, scope: "explicit" },
+			]);
+		} finally {
+			homedir.mockRestore();
+			restoreDirs();
+		}
 	});
 
 	it("does not fall back to index.ts when a configured manifest only declares missing entries", async () => {
