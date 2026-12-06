@@ -122,17 +122,18 @@ pub(crate) struct Open {
 	#[arg(short = 'u', long = "url", value_name = "URL", action = ArgAction::Append)]
 	urls: Vec<String>,
 
-	/// Launch the application with standard input connected to PATH.
+	/// Launch the application with standard input connected to PATH (its
+	/// bytes).
 	#[arg(short = 'i', long = "stdin", value_name = "PATH")]
-	stdin: Option<String>,
+	stdin: Option<OsString>,
 
 	/// Launch the application with standard output connected to PATH.
 	#[arg(short = 'o', long = "stdout", value_name = "PATH")]
-	stdout: Option<String>,
+	stdout: Option<OsString>,
 
 	/// Launch the application with standard error connected to PATH.
 	#[arg(short = 'E', long = "stderr", value_name = "PATH")]
-	stderr: Option<String>,
+	stderr: Option<OsString>,
 
 	/// Add NAME=VALUE (or NAME) to the application's environment.
 	#[arg(long = "env", value_name = "VAR", action = ArgAction::Append)]
@@ -149,16 +150,16 @@ pub(crate) struct Open {
 		action = ArgAction::Append,
 		allow_hyphen_values = true
 	)]
-	args: Vec<String>,
+	args: Vec<OsString>,
 
 	/// Print help.
 	#[allow(dead_code, reason = "clap consumes help before options are inspected")]
 	#[arg(long = "help", action = ArgAction::Help)]
 	help: Option<bool>,
 
-	/// Files, directories and URLs to open.
+	/// Files, directories and URLs to open, as their bytes.
 	#[arg(value_name = "file")]
-	operands: Vec<String>,
+	operands: Vec<OsString>,
 }
 
 /// One thing to open.
@@ -237,8 +238,8 @@ pub(crate) struct Request {
 	background:   bool,
 	hide:         bool,
 	fresh:        bool,
-	/// `--args`: the application's own arguments.
-	args:         Vec<String>,
+	/// `--args`: the application's own arguments, as their bytes.
+	args:         Vec<OsString>,
 	/// `--env`: additions to the application's environment.
 	env:          Vec<(String, String)>,
 	/// `--stdin`, `--stdout`, `--stderr`: host files for the application's
@@ -315,20 +316,25 @@ impl Open {
 		};
 		for (slot, path) in [self.stdin, self.stdout, self.stderr].into_iter().enumerate() {
 			let Some(path) = path else { continue };
-			match host_file(host.fs(), &path, host.resolve(&path)) {
+			match host_file(host.fs(), &path.to_string_lossy(), host.resolve(&path)) {
 				Ok(file) => request.stdio[slot] = Some(file),
 				Err(message) => return Err(fail(host, message, 1)),
 			}
 		}
 		if self.header || self.header_all {
 			request.header =
-				Some(HeaderSearch { all: self.header_all, sdk: self.sdk, names: self.operands });
+				Some(HeaderSearch {
+					all:   self.header_all,
+					sdk:   self.sdk,
+					names: self.operands.iter().map(|name| name.to_string_lossy().into_owned()).collect(),
+				});
 			return Ok(request);
 		}
 		request.targets.reserve(self.urls.len() + self.operands.len() + 1);
 		request.targets.extend(self.urls.into_iter().map(Target::Url));
 		for operand in &self.operands {
-			match target(host.fs(), operand, host.resolve(operand)) {
+			// The operand names a file by its bytes; read as a URL it is text.
+			match target(host.fs(), &operand.to_string_lossy(), host.resolve(operand)) {
 				Ok(target) => request.targets.push(target),
 				Err(Unopenable::Missing(path)) => {
 					let message = format!("The file {} does not exist.", path.display());

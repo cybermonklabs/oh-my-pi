@@ -38,7 +38,7 @@
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
 
 use std::{
-	ffi::OsStr,
+	ffi::{OsStr, OsString},
 	future::Future,
 	io,
 	path::PathBuf,
@@ -179,7 +179,11 @@ impl Extra {
 			invocation.cancel = Some(cancel.clone());
 			invocation.source_snapshot = call.source_snapshot;
 			let lookup = Lookup {
-				path:   invocation.env.get("PATH").cloned(),
+				path:   invocation
+					.env_bytes
+					.get("PATH")
+					.cloned()
+					.or_else(|| invocation.env.get("PATH").map(OsString::from)),
 				cwd:    invocation.cwd.clone(),
 				config: turn.config.clone(),
 			};
@@ -379,18 +383,19 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 				source.extend_from_slice(b" 2>/dev/null; ");
 			},
 			EnvChange::Set(name, value) if plain && is_name(name) => {
-				sets.push((BString::from(name.as_bytes()), BString::from(value.as_bytes())));
+				sets.push((BString::from(name.as_bytes()), os_bytes(value)));
 			},
 			EnvChange::Set(name, value) if is_name(name) => {
 				source.extend_from_slice(b"export ");
 				source.extend_from_slice(name.as_bytes());
 				source.push(b'=');
-				quote(&mut source, value.as_bytes());
+				quote(&mut source, &os_bytes(value));
 				source.extend_from_slice(b"; ");
 			},
 			EnvChange::Remove(name) => foreign_env.push((Some(BString::from(name.as_bytes())), None)),
-			EnvChange::Set(name, value) => foreign_env
-				.push((Some(BString::from(name.as_bytes())), Some(BString::from(value.as_bytes())))),
+			EnvChange::Set(name, value) => {
+				foreign_env.push((Some(BString::from(name.as_bytes())), Some(os_bytes(value))));
+			},
 		}
 	}
 	let mut args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
@@ -546,8 +551,8 @@ fn cancelled() -> io::Error {
 
 /// What a command name runs, as of the utility's start.
 struct Lookup {
-	/// The utility's `PATH`.
-	path:   Option<String>,
+	/// The utility's `PATH`, as its bytes.
+	path:   Option<OsString>,
 	/// The utility's working directory.
 	cwd:    PathBuf,
 	config: ToolConfig,
@@ -589,10 +594,10 @@ impl Lookup {
 			.fold(self.path.as_deref(), |path, change| match change {
 				EnvChange::Clear => None,
 				EnvChange::Remove(var) if var == "PATH" => None,
-				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_str()),
+				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_os_str()),
 				_ => path,
 			})
-			.unwrap_or(DEFAULT_PATH);
+			.unwrap_or_else(|| OsStr::new(DEFAULT_PATH));
 		if builtin == Some(Builtin::Shell) {
 			// A builtin of the shell stands in for a program of its name, and
 			// runs unless `PATH` holds only files that cannot be executed under
@@ -605,7 +610,7 @@ impl Lookup {
 			};
 		}
 		let mut denied = false;
-		for dir in std::env::split_paths(OsStr::new(path)) {
+		for dir in std::env::split_paths(path) {
 			match executable(cwd.join(dir).join(name), cwd) {
 				Some(Candidate::Runs(file)) => return Ok(Program::Path(file)),
 				Some(Candidate::Denied) => denied = true,
@@ -703,9 +708,9 @@ fn runs(meta: &std::fs::Metadata) -> bool {
 /// where one entry has an executable file, or none has the name, and on
 /// systems without execute bits.
 #[cfg(unix)]
-fn only_unexecutable(path: &str, cwd: &std::path::Path, name: &OsStr) -> bool {
+fn only_unexecutable(path: &OsStr, cwd: &std::path::Path, name: &OsStr) -> bool {
 	let mut denied = false;
-	for dir in std::env::split_paths(OsStr::new(path)) {
+	for dir in std::env::split_paths(path) {
 		match std::fs::metadata(cwd.join(dir).join(name)) {
 			Ok(meta) if runs(&meta) => return false,
 			Ok(_) => denied = true,
@@ -717,7 +722,7 @@ fn only_unexecutable(path: &str, cwd: &std::path::Path, name: &OsStr) -> bool {
 }
 
 #[cfg(not(unix))]
-const fn only_unexecutable(_path: &str, _cwd: &std::path::Path, _name: &OsStr) -> bool {
+const fn only_unexecutable(_path: &OsStr, _cwd: &std::path::Path, _name: &OsStr) -> bool {
 	false
 }
 
@@ -851,7 +856,7 @@ mod tests {
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 		}
 		let lookup = Lookup {
-			path:   Some(root.display().to_string()),
+			path:   Some(root.as_os_str().to_os_string()),
 			cwd:    root.to_path_buf(),
 			config: ToolConfig::default(),
 		};
@@ -897,7 +902,7 @@ mod tests {
 	fn an_empty_command_name_is_not_found() {
 		let dir = tempfile::tempdir().unwrap();
 		let lookup = Lookup {
-			path:   Some(dir.path().display().to_string()),
+			path:   Some(dir.path().display().to_string().into()),
 			cwd:    dir.path().to_path_buf(),
 			config: ToolConfig::default(),
 		};
@@ -928,7 +933,7 @@ mod tests {
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 		}
 		let lookup = Lookup {
-			path:   Some(root.display().to_string()),
+			path:   Some(root.display().to_string().into()),
 			cwd:    root.to_path_buf(),
 			config: ToolConfig::default(),
 		};
@@ -961,7 +966,7 @@ mod tests {
 		std::fs::write(root.join("echo"), "#!/bin/sh\n").unwrap();
 		std::fs::set_permissions(root.join("echo"), std::fs::Permissions::from_mode(0o755)).unwrap();
 		let lookup = Lookup {
-			path:   Some(root.display().to_string()),
+			path:   Some(root.display().to_string().into()),
 			cwd:    root.to_path_buf(),
 			config: config_with_a_session_command(),
 		};
@@ -1008,7 +1013,7 @@ mod tests {
 			(blocked.as_os_str(), "./blocked/x", Err(ErrorKind::PermissionDenied)),
 		] {
 			let lookup = Lookup {
-				path:   Some(path.to_str().unwrap().to_owned()),
+				path:   Some(path.to_str().unwrap().to_owned().into()),
 				cwd:    root.to_path_buf(),
 				config: ToolConfig::default(),
 			};

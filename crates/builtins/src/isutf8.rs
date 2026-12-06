@@ -18,6 +18,7 @@
 //! checked).
 
 use std::{
+	borrow::Cow,
 	ffi::{OsStr, OsString},
 	io::{self, Read, Write},
 	sync::{
@@ -29,7 +30,7 @@ use std::{
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser};
 use xutf::{DecodeError, UnitSet, Utf8};
 
-use crate::host::{Host, Utility, format_usage, matches_parser};
+use crate::host::{Host, Utility, format_usage, matches_parser, os_bytes_lossy};
 
 const OPT_QUIET: &str = "quiet";
 const OPT_LIST: &str = "list";
@@ -77,7 +78,7 @@ impl Utility for Isutf8 {
 				Ok(verdict) => {
 					any_failed = report_verdict(
 						host,
-						STDIN_NAME,
+						STDIN_NAME.as_bytes(),
 						verdict,
 						quiet,
 						list,
@@ -108,7 +109,8 @@ impl Utility for Isutf8 {
 					Ok(Verdict::Cancelled) => return 130,
 					Ok(verdict) => verdict,
 				};
-				any_failed |= report_verdict(host, &display, verdict, quiet, list, invert);
+				let shown = if name == "-" { Cow::Borrowed(STDIN_NAME.as_bytes()) } else { os_bytes_lossy(name) };
+				any_failed |= report_verdict(host, &shown, verdict, quiet, list, invert);
 			}
 		}
 
@@ -116,9 +118,10 @@ impl Utility for Isutf8 {
 	}
 }
 
+/// Reports `verdict` for the input `name`, written as its bytes.
 fn report_verdict(
 	host: &mut Host,
-	display: &str,
+	name: &[u8],
 	verdict: Verdict,
 	quiet: bool,
 	list: bool,
@@ -128,10 +131,9 @@ fn report_verdict(
 		Verdict::Valid => true,
 		Verdict::Invalid { line, character, byte } => {
 			if !quiet && !list {
-				let _ = writeln!(
-					host.stdout,
-					"{display}: line {line}, char {character}, byte {byte}: invalid UTF-8 code"
-				);
+				let mut report = name.to_vec();
+				report.extend_from_slice(format!(": line {line}, char {character}, byte {byte}: invalid UTF-8 code\n").as_bytes());
+				let _ = host.stdout.write_all(&report);
 			}
 			false
 		},
@@ -140,7 +142,9 @@ fn report_verdict(
 	// An input fails when its validity matches the inversion flag.
 	let failed = valid == invert;
 	if failed && list && !quiet {
-		let _ = writeln!(host.stdout, "{display}");
+		let mut line = name.to_vec();
+		line.push(b'\n');
+		let _ = host.stdout.write_all(&line);
 	}
 	failed
 }

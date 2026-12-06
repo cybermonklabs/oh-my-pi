@@ -3,7 +3,7 @@
 //! Ported from uutils coreutils 0.8.0.
 
 use crate::{
-	host::{Host, Utility, format_usage, matches_parser},
+	host::{Host, StandIns, Utility, format_usage, matches_parser, os_bytes_lossy},
 	locale::shell_locale,
 	time_zone::shell_time_zone,
 };
@@ -850,7 +850,8 @@ enum Format {
 	Rfc5322,
 	Rfc3339(Rfc3339Format),
 	Resolution,
-	Custom(String),
+	/// `+FORMAT`, read with its [`StandIns`].
+	Custom(String, StandIns),
 	Default,
 }
 
@@ -1408,20 +1409,22 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 
 	// Positional operands: at most one `+FORMAT`, plus (in the BSD `-j -f`
 	// form) the date value to parse.
-	let mut operands: Vec<&String> = matches
-		.get_many::<String>(OPT_FORMAT)
-		.map_or_default(Iterator::collect);
+	// Each operand's text, beside its bytes: a `+FORMAT` writes them.
+	let operand_bytes: Vec<&OsString> = matches.get_many::<OsString>(OPT_FORMAT).map_or_default(Iterator::collect);
+	let operand_texts: Vec<(String, &OsString)> =
+		operand_bytes.iter().map(|operand| (operand.to_string_lossy().into_owned(), *operand)).collect();
+	let mut operands: Vec<&(String, &OsString)> = operand_texts.iter().collect();
 
 	// BSD: with `-j`, `-f` is the strptime(3) input format for the date
 	// operand rather than GNU's `--file=DATEFILE`.
 	let strptime_format = if bsd_parse_only {
-		matches.get_one::<String>(OPT_FILE)
+		matches.get_one::<OsString>(OPT_FILE).map(|format| format.to_string_lossy().into_owned())
 	} else {
 		None
 	};
 	let strptime_value = if strptime_format.is_some() {
-		if operands.first().is_some_and(|operand| !operand.starts_with('+')) {
-			Some(operands.remove(0))
+		if operands.first().is_some_and(|operand| !operand.0.starts_with('+')) {
+			Some(&operands.remove(0).0)
 		} else {
 			return Err(DateError::new(1, "'-j -f FORMAT' requires a date operand to parse"));
 		}
@@ -1430,7 +1433,7 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 	};
 
 	let date_source = if let (Some(format), Some(value)) = (strptime_format, strptime_value) {
-		DateSource::Strptime { format: format.clone(), value: value.clone() }
+		DateSource::Strptime { format, value: value.clone() }
 	} else if let Some(date_os) = matches.get_one::<OsString>(OPT_DATE) {
 		// Convert OsString to String, handling invalid UTF-8 with GNU-compatible error
 		let date = date_os.to_str().ok_or_else(|| {
@@ -1439,22 +1442,26 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 			DateError::new(1, format!("invalid date '{escaped_str}'"))
 		})?;
 		DateSource::Human(date.into())
-	} else if let Some(file) = matches.get_one::<String>(OPT_FILE) {
-		match file.as_ref() {
-			"-" => DateSource::Stdin,
+	} else if let Some(file) = matches.get_one::<OsString>(OPT_FILE) {
+		// The name's bytes: `date -f $'\xff'` reads the file of that name.
+		match file.to_str() {
+			Some("-") => DateSource::Stdin,
 			_ => DateSource::File(file.into()),
 		}
-	} else if let Some(reference) = matches.get_one::<String>(OPT_REFERENCE) {
+	} else if let Some(reference) = matches.get_one::<OsString>(OPT_REFERENCE) {
 		// `-r` doubles as GNU `--reference=FILE` and BSD `-r SECONDS`.
 		// Precedence: an existing file always wins (GNU semantics are
 		// primary); a purely numeric operand naming no existing file is
 		// seconds since the epoch (BSD), i.e. GNU `-d @SECONDS`.
-		let digits = reference.strip_prefix('-').unwrap_or(reference);
-		let numeric = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
-		if numeric && !host.fs().exists(&host.resolve(Path::new(reference))) {
-			DateSource::Human(format!("@{reference}"))
-		} else {
-			DateSource::FileMtime(reference.into())
+		let seconds = reference.to_str().filter(|reference| {
+			let digits = reference.strip_prefix('-').unwrap_or(reference);
+			!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+		});
+		match seconds {
+			Some(seconds) if !host.fs().exists(&host.resolve(Path::new(reference))) => {
+				DateSource::Human(format!("@{seconds}"))
+			},
+			_ => DateSource::FileMtime(reference.into()),
 		}
 	} else if matches.get_flag(OPT_RESOLUTION) {
 		DateSource::Resolution
@@ -1464,10 +1471,10 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 
 	// Check for extra operands (multiple positional arguments)
 	if operands.len() > 1 {
-		return Err(DateError::new(1, format!("extra operand '{}'", operands[1])));
+		return Err(DateError::new(1, format!("extra operand '{}'", operands[1].0)));
 	}
 
-	let format = if let Some(form) = operands.first() {
+	let format = if let Some((form, form_bytes)) = operands.first().copied() {
 		if !form.starts_with('+') {
 			// if an optional Format String was found but the user has not provided an input
 			// date GNU prints an invalid date Error
@@ -1484,7 +1491,11 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 				),
 			));
 		}
-		Format::Custom(form[1..].to_string())
+		// Each byte of the format that is not UTF-8 stands as a character of its
+		// own, which the output writes back as that byte: `date +$'\xff'`.
+		let bytes = os_bytes_lossy(form_bytes);
+		let stand_ins = StandIns::avoiding([&bytes[1..]]);
+		Format::Custom(stand_ins.text(&bytes[1..]).into_owned(), stand_ins)
 	} else if let Some(fmt) = matches
 		.get_many::<String>(OPT_ISO_8601)
 		.map(|mut iter| iter.next().unwrap_or(&DATE.to_string()).as_str().into())
@@ -1725,6 +1736,7 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 	};
 
 	let format_string = make_format_string(&settings);
+	let stood_in = stood_in_format(&settings);
 
 	// Format all the dates
 	let config = Config::new().custom(PosixCustom::new()).lenient(true);
@@ -1753,8 +1765,14 @@ fn date_main(host: &mut Host, matches: &ArgMatches) -> Result<(), DateError> {
 					date
 				};
 				match format_date(&date, format_string, &config) {
-					Ok(s) => writeln!(stdout, "{s}")
-						.map_err(|e| DateError::new(1, format!("write error: {e}")))?,
+					Ok(s) => {
+						let mut line = match stood_in {
+							Some(stand_ins) => stand_ins.restore(s.as_bytes()),
+							None => s.into_bytes(),
+						};
+						line.push(b'\n');
+						stdout.write_all(&line).map_err(|e| DateError::new(1, format!("write error: {e}")))?;
+					},
 					Err(e) => {
 						let _ = stdout.flush();
 						return Err(DateError::new(
@@ -1814,6 +1832,7 @@ fn uu_app() -> Command {
 				.value_name("DATEFILE")
 				.value_hint(clap::ValueHint::FilePath)
 				.conflicts_with(OPT_DATE)
+				.value_parser(clap::value_parser!(OsString))
 				.help(
 					"like --date; once for each line of DATEFILE\n(BSD: with -j, the strptime(3) \
 					 input format for the date operand)",
@@ -1882,6 +1901,7 @@ fn uu_app() -> Command {
 				.value_hint(clap::ValueHint::AnyPath)
 				.allow_hyphen_values(true)
 				.conflicts_with_all([OPT_DATE, OPT_FILE, OPT_RESOLUTION])
+				.value_parser(clap::value_parser!(OsString))
 				.help(
 					"display the last modification time of FILE\n(BSD: when FILE is numeric and \
 					 no such file exists,\ndisplay the date at that many seconds since the epoch)",
@@ -1925,7 +1945,7 @@ fn uu_app() -> Command {
 					 may be given multiple times, applied in order",
 				),
 		)
-		.arg(Arg::new(OPT_FORMAT).num_args(0..))
+		.arg(Arg::new(OPT_FORMAT).num_args(0..).value_parser(clap::value_parser!(OsString)))
 }
 
 // blob, rendered as plain text for clap's after_help.
@@ -2016,6 +2036,15 @@ fn format_date(
 		.map_err(|e| e.to_string())
 }
 
+/// The stand-ins of a `+FORMAT` that held bytes that are not UTF-8, which are
+/// written back as those bytes.
+fn stood_in_format(settings: &Settings) -> Option<StandIns> {
+	match &settings.format {
+		Format::Custom(format, stand_ins) if stand_ins.held_by(format) => Some(*stand_ins),
+		_ => None,
+	}
+}
+
 /// Return the appropriate format string for the given settings.
 fn make_format_string(settings: &Settings) -> &str {
 	match &settings.format {
@@ -2033,7 +2062,7 @@ fn make_format_string(settings: &Settings) -> &str {
 			Rfc3339Format::Ns => "%F %T.%N%:z",
 		},
 		Format::Resolution => "%s.%N",
-		Format::Custom(fmt) => fmt,
+		Format::Custom(fmt, _) => fmt,
 		Format::Default => &settings.default_format,
 	}
 }

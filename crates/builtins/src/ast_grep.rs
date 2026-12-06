@@ -114,7 +114,9 @@ fn unsupported_feature<'a>(args: impl IntoIterator<Item = Option<&'a str>>) -> O
 /// `None` when the first other argument is not a subcommand.
 fn command_index(argv: &[OsString]) -> Option<usize> {
 	let mut index = 1;
-	while let Some(arg) = argv.get(index).and_then(|arg| arg.to_str()) {
+	// Each word by its lossy copy: `--config=$'c\xff'` is still an option.
+	while let Some(arg) = argv.get(index).map(|arg| arg.to_string_lossy()) {
+		let arg = &*arg;
 		if arg == "-c" || arg == "--config" || arg == "--custom-languages" {
 			index += 2;
 		} else if arg.starts_with("--config=")
@@ -141,7 +143,7 @@ pub(crate) struct AstGrep {
 
 	/// Path to ast-grep root config, default is sgconfig.yml.
 	#[arg(short, long, global = true, value_name = "CONFIG_FILE")]
-	config: Option<String>,
+	config: Option<PathBuf>,
 
 	/// Control how sgconfig.yml handles native custom language libraries (default: ignore).
 	#[arg(long = "custom-languages", global = true, value_enum, value_name = "CUSTOM_LANGUAGES")]
@@ -274,9 +276,9 @@ struct Run {
 /// Where a command reads code from (ast-grep's `InputArgs`).
 #[derive(Args, Debug)]
 struct Input {
-	/// The paths to search.
+	/// The paths to search, as their bytes.
 	#[arg(default_value = ".")]
-	paths: Vec<String>,
+	paths: Vec<PathBuf>,
 
 	/// Follow symbolic links.
 	#[arg(long)]
@@ -855,8 +857,8 @@ struct FileOutput<'a> {
 }
 
 /// ast-grep's display spelling of a file found below operand `root`.
-fn display_path(root: &str, root_is_dir: bool, candidate: &Candidate) -> String {
-	let joined = if root_is_dir { Path::new(root).join(&candidate.display) } else { Path::new(root).to_path_buf() };
+fn display_path(root: &Path, root_is_dir: bool, candidate: &Candidate) -> String {
+	let joined = if root_is_dir { root.join(&candidate.display) } else { root.to_path_buf() };
 	let shown = joined.strip_prefix("./").unwrap_or(&joined);
 	shown.to_string_lossy().into_owned()
 }
@@ -925,7 +927,7 @@ impl Input {
 				),
 				Err(SearchError::Stopped) => return Err(1),
 				Err(SearchError::Root { error, .. }) => {
-					let _ = writeln!(host.stderr, "ERROR: {operand}: {error}");
+					let _ = writeln!(host.stderr, "ERROR: {}: {error}", operand.display());
 				},
 				Err(error) => {
 					let _ = writeln!(host.stderr, "ERROR: {error}");
@@ -1267,7 +1269,7 @@ impl Run {
 		let _ = writeln!(host.stderr, "{text}");
 	}
 
-	async fn execute(&self, host: &mut Host, config: Option<&str>) -> Result<bool, i32> {
+	async fn execute(&self, host: &mut Host, config: Option<&Path>) -> Result<bool, i32> {
 		let inspect = self.inspect.unwrap_or_default();
 		// ast-grep resolves the project before a run, so a bad `-c` fails
 		// here; the trace only reports what was found.
@@ -1443,7 +1445,7 @@ enum ReportStyle {
 struct Scan {
 	/// Scan the codebase with the single rule located at the path RULE_FILE.
 	#[arg(short, long, value_name = "RULE_FILE")]
-	rule: Option<String>,
+	rule: Option<PathBuf>,
 
 	/// Scan the codebase with rules defined by RULE_TEXT (separate rules with `---`).
 	#[arg(long, conflicts_with = "rule", value_name = "RULE_TEXT")]
@@ -1553,7 +1555,7 @@ struct ProjectSetup {
 /// nearest `sgconfig.yml` at or above the working directory) without loading
 /// its rules: `Ok(None)` when none is configured and none is found; a config
 /// that cannot be read or parsed is reported.
-async fn load_project_setup(host: &mut Host, config: Option<&str>) -> Result<Option<ProjectSetup>, i32> {
+async fn load_project_setup(host: &mut Host, config: Option<&Path>) -> Result<Option<ProjectSetup>, i32> {
 	let cwd = host.resolve(".");
 	let vfs = host.vfs();
 	let config_path = match config {
@@ -1599,7 +1601,7 @@ async fn load_project_setup(host: &mut Host, config: Option<&str>) -> Result<Opt
 /// Loads the project of `config` (by default the nearest `sgconfig.yml` at
 /// or above the working directory): its configuration, utility rules and the
 /// rules of its `ruleDirs`.
-async fn load_project(host: &mut Host, config: Option<&str>) -> Result<Project, i32> {
+async fn load_project(host: &mut Host, config: Option<&Path>) -> Result<Project, i32> {
 	let Some(setup) = load_project_setup(host, config).await? else {
 		return Err(fail(
 			host,
@@ -1778,18 +1780,19 @@ impl Scan {
 
 	/// The rules to run and the directory their `files`/`ignores` globs are
 	/// relative to: `--rule`, `--inline-rules`, or the project's `ruleDirs`.
-	async fn load_rules(&self, host: &mut Host, config: Option<&str>) -> Result<(Vec<RuleConfig<SupportLang>>, PathBuf), i32> {
+	async fn load_rules(&self, host: &mut Host, config: Option<&Path>) -> Result<(Vec<RuleConfig<SupportLang>>, PathBuf), i32> {
 		let cwd = host.resolve(".");
 		if let Some(rule) = &self.rule {
 			let path = host.resolve(rule);
+			let shown = rule.to_string_lossy();
 			let text = read_text(
 				host,
 				&path,
-				&format!("Cannot read rule {rule}"),
+				&format!("Cannot read rule {shown}"),
 				"The rule file either does not exist or cannot be opened.",
 			)
 			.await?;
-			let rules = parse_rules(host, &text, rule, &GlobalRules::default())?;
+			let rules = parse_rules(host, &text, &shown, &GlobalRules::default())?;
 			return Ok((rules, path.parent().map_or(cwd, Path::to_path_buf)));
 		}
 		if let Some(text) = &self.inline_rules {
@@ -1965,7 +1968,7 @@ impl Scan {
 		}
 	}
 
-	async fn execute(&self, host: &mut Host, config: Option<&str>) -> Result<bool, i32> {
+	async fn execute(&self, host: &mut Host, config: Option<&Path>) -> Result<bool, i32> {
 		let inspect = self.inspect.unwrap_or_default();
 		let setup = load_project_setup(host, config).await?;
 		inspect_project(host, inspect, setup.as_ref());

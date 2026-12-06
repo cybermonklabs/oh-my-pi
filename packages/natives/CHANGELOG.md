@@ -5,6 +5,10 @@
 ### Fixed
 
 - The built-in `awk` now reads a string that is not valid UTF-8 as GNU awk does in the current locale: in a UTF-8 locale each byte that is not part of a character is one character, and in the C locale each byte is one. Valid text is read as before ([#21024](https://github.com/can1357/oh-my-pi/pull/21024) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the bash tool's built-in commands reading a file or command name that is not UTF-8 as U+FFFD: they now take its bytes, as GNU's tools do, so `cat $'\xff'` and `rm $'\xff'` act on the file of that name. `ls --color` also compares suffixes by their bytes.
+- Fixed the built-in `column -s` reading a separator its locale cannot decode as U+FFFD and splitting on that: a byte above 0x7f in the C locale, or a byte sequence that is not UTF-8 in a UTF-8 locale. It now exits 1 with `failed to parse input separator: Invalid or incomplete multibyte or wide character` before reading any input, as util-linux's `column` does.
+- Fixed the built-in `lsof FILE` taking a plain file for a mount point when the file's device number differs from its directory's, as it does on overlay file systems, and so listing every open file on that device instead of the file's holders. A name now selects its whole file system only when the mount table lists it.
+- In a UTF-8 locale, the built-in `sed` now refuses a bracket expression that contains a script byte that is not UTF-8 instead of reading that byte as U+FFFD. The C locale and bytes outside bracket expressions are unchanged.
 
 ## [19.4.5] - 2026-12-05
 

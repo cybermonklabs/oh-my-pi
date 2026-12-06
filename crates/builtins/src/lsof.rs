@@ -42,7 +42,7 @@ use std::{
 	borrow::Cow,
 	cell::OnceCell,
 	collections::{HashMap, HashSet},
-	ffi::OsString,
+	ffi::{OsStr, OsString},
 	fmt::Write as _,
 	io::{self, Write as _},
 	net::{IpAddr, ToSocketAddrs},
@@ -50,6 +50,7 @@ use std::{
 };
 
 use clap::Parser;
+use omp_vfs::Metadata;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -93,9 +94,12 @@ impl Process for LsofCommand {
 	fn run(&self, context: &ProcContext) -> impl Future<Output = io::Result<i32>> + Send {
 		async move {
 			let argv = self.argv.clone();
+			// The operands' bytes: clap hands every argument through, so they
+			// line up with the arguments given.
+			let given = (context.args().len() == argv.len()).then(|| context.args().to_vec());
 			let paths = context.paths().clone();
 			let cancel = context.cancel_token();
-			let outcome = tokio::task::spawn_blocking(move || execute(&argv, &paths, cancel.as_ref()))
+			let outcome = tokio::task::spawn_blocking(move || execute(&argv, given.as_deref(), &paths, cancel.as_ref()))
 				.await
 				.map_err(io::Error::other)?;
 			context.stdout().write_all(outcome.stdout.as_bytes())?;
@@ -186,9 +190,11 @@ fn help_hint() -> &'static str {
 }
 
 /// Parses `argv`, scans the processes and renders the listing.
-fn execute(argv: &[String], paths: &ShellPaths, cancel: Option<&CancellationToken>) -> Outcome {
+/// Runs lsof on `argv`; `given` holds the same arguments' bytes, which name
+/// the files and directories operands select.
+fn execute(argv: &[String], given: Option<&[OsString]>, paths: &ShellPaths, cancel: Option<&CancellationToken>) -> Outcome {
 	let names = NameCache::default();
-	let options = match parse(argv, paths, cancel, &names) {
+	let options = match parse(argv, given, paths, cancel, &names) {
 		Ok(Parsed::Run(options)) => options,
 		Ok(Parsed::Help) => {
 			return Outcome {
@@ -489,6 +495,7 @@ fn looks_like_states(value: &str) -> bool {
 
 fn parse(
 	argv: &[String],
+	given: Option<&[OsString]>,
 	paths: &ShellPaths,
 	cancel: Option<&CancellationToken>,
 	names: &NameCache,
@@ -502,12 +509,12 @@ fn parse(
 		let arg = &argv[next];
 		next += 1;
 		if arg == "--" {
-			operands.extend(argv[next..].iter().cloned());
+			operands.extend((next..argv.len()).map(|at| (argv[at].clone(), Some(at))));
 			break;
 		}
 		let plus = arg.starts_with('+');
 		if !(arg.starts_with('-') || plus) || arg.len() < 2 {
-			operands.push(arg.clone());
+			operands.push((arg.clone(), Some(next - 1)));
 			continue;
 		}
 		let body = &arg[1..];
@@ -543,18 +550,20 @@ fn parse(
 					options.select.add_command(&value)?;
 				},
 				'd' => {
+					let separate = rest.is_empty();
 					let value = required_value(rest, argv, &mut next)
 						.ok_or_else(|| format!("missing {}d option value", if plus { '+' } else { '-' }))?;
 					if plus {
-						directories.push((value, false));
+						directories.push((value, separate.then(|| next - 1), false));
 					} else {
 						options.select.add_fds(&value)?;
 					}
 				},
 				'D' if plus => {
+					let separate = rest.is_empty();
 					let value = required_value(rest, argv, &mut next)
 						.ok_or_else(|| "missing +D option value".to_owned())?;
-					directories.push((value, true));
+					directories.push((value, separate.then(|| next - 1), true));
 				},
 				'f' => {
 					file_systems = Some(plus);
@@ -652,12 +661,17 @@ fn parse(
 		}
 	}
 	options.select.check_pids()?;
-	for operand in operands {
-		let target = resolve_operand(&operand, paths, file_systems)?;
+	// A name given as a whole argument is named by its bytes: `lsof $'\xff'`.
+	let path = |text: &str, at: Option<usize>| match (given, at) {
+		(Some(given), Some(at)) => given[at].clone(),
+		_ => OsString::from(text),
+	};
+	for (operand, at) in operands {
+		let target = resolve_operand(&operand, &path(&operand, at), paths, file_systems)?;
 		options.select.names.push(NameItem { text: operand, target });
 	}
-	for (directory, recursive) in directories {
-		let target = resolve_directory(&directory, recursive, paths, cancel)?;
+	for (directory, at, recursive) in directories {
+		let target = resolve_directory(&directory, &path(&directory, at), recursive, paths, cancel)?;
 		options.select.names.push(NameItem { text: directory, target });
 	}
 	Ok(Parsed::Run(Box::new(options)))
@@ -672,10 +686,11 @@ fn device_key(dev: u64) -> u64 {
 /// a mount point, a block device, or under `+f`.
 fn resolve_operand(
 	operand: &str,
+	path: &OsStr,
 	paths: &ShellPaths,
 	file_systems: Option<bool>,
 ) -> Result<NameTarget, ParseError> {
-	let resolved = paths.resolve(operand);
+	let resolved = paths.resolve(path);
 	let metadata = paths
 		.fs()
 		.metadata(&resolved)
@@ -687,14 +702,43 @@ fn resolve_operand(
 	if metadata.file_type().is_block_device() {
 		return Ok(metadata.rdev().map_or(NameTarget::Unknown, |rdev| NameTarget::FileSystem(device_key(rdev))));
 	}
-	let whole = file_systems.unwrap_or_else(|| is_mount_point(paths, &resolved, dev));
+	let whole = file_systems.unwrap_or_else(|| is_mount_point(paths, &resolved, &metadata));
 	Ok(if whole { NameTarget::FileSystem(dev) } else { NameTarget::File(dev, ino) })
 }
 
-fn is_mount_point(paths: &ShellPaths, path: &Path, dev: u64) -> bool {
+/// Whether `path`, whose status is `metadata`, is a mount point: the root, or
+/// a file the mount table lists. A device number cannot tell: on a union file
+/// system a regular file reports another device than the directory holding it.
+#[cfg(unix)]
+fn is_mount_point(paths: &ShellPaths, path: &Path, metadata: &Metadata) -> bool {
 	let Ok(canonical) = paths.fs().canonicalize(path) else {
 		return false;
 	};
+	if canonical.parent().is_none() {
+		return true;
+	}
+	let Some(id) = metadata.file_id() else {
+		return false;
+	};
+	uucore::fsext::read_fs_list().is_ok_and(|mounts| {
+		mounts.iter().any(|mount| {
+			paths
+				.fs()
+				.metadata(&mount.mount_dir)
+				.ok()
+				.and_then(|mounted| mounted.file_id())
+				== Some(id)
+		})
+	})
+}
+
+/// Whether `path`, whose status is `metadata`, is the root of its volume.
+#[cfg(not(unix))]
+fn is_mount_point(paths: &ShellPaths, path: &Path, metadata: &Metadata) -> bool {
+	let Ok(canonical) = paths.fs().canonicalize(path) else {
+		return false;
+	};
+	let dev = metadata.dev().map(device_key);
 	match canonical.parent() {
 		None => true,
 		Some(parent) => paths
@@ -702,7 +746,7 @@ fn is_mount_point(paths: &ShellPaths, path: &Path, dev: u64) -> bool {
 			.metadata(parent)
 			.ok()
 			.and_then(|metadata| metadata.dev())
-			.is_some_and(|parent_dev| device_key(parent_dev) != dev),
+			.is_some_and(|parent_dev| Some(device_key(parent_dev)) != dev),
 	}
 }
 
@@ -710,11 +754,12 @@ fn is_mount_point(paths: &ShellPaths, path: &Path, dev: u64) -> bool {
 /// subdirectories on other file systems are not entered.
 fn resolve_directory(
 	directory: &str,
+	path: &OsStr,
 	recursive: bool,
 	paths: &ShellPaths,
 	cancel: Option<&CancellationToken>,
 ) -> Result<NameTarget, ParseError> {
-	let root = paths.resolve(directory);
+	let root = paths.resolve(path);
 	let metadata = paths
 		.fs()
 		.metadata(&root)

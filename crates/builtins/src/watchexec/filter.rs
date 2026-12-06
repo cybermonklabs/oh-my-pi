@@ -107,12 +107,12 @@ pub(super) struct Discovery {
 
 /// Where the user's configuration lives.
 pub(super) struct Homes {
-	/// `$HOME`, or `%USERPROFILE%`.
-	pub home:       Option<String>,
-	/// `$XDG_CONFIG_HOME`.
-	pub xdg_config: Option<String>,
+	/// `$HOME`, or `%USERPROFILE%`, by its bytes.
+	pub home:       Option<PathBuf>,
+	/// `$XDG_CONFIG_HOME`, by its bytes.
+	pub xdg_config: Option<PathBuf>,
 	/// `%APPDATA%`.
-	pub appdata:    Option<String>,
+	pub appdata:    Option<PathBuf>,
 }
 
 /// The project origin of `paths`: the directory every watched path and every

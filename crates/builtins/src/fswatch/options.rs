@@ -3,6 +3,8 @@
 
 use std::ffi::OsString;
 
+use crate::host::{StandIns, os_bytes_lossy, os_string};
+
 use omp_xfs::watch::Backend;
 
 /// The fswatch release this command line follows; `--version` reports it.
@@ -18,7 +20,10 @@ pub(super) const EXIT_FORMAT: i32 = 9;
 
 /// A path filter as given: `-e`, `-i`, or a line of a `--filter-from` file.
 pub(super) struct FilterSpec {
+	/// The expression, each byte that is not UTF-8 as a character of
+	/// `stand_ins`, which [`super::output::compile`] matches as that byte.
 	pub text:           String,
+	pub stand_ins:      StandIns,
 	pub include:        bool,
 	pub extended:       bool,
 	pub case_sensitive: bool,
@@ -41,21 +46,25 @@ pub(super) struct Options {
 	pub access:         bool,
 	pub allow_overflow: bool,
 	/// `--batch-marker[=marker]`: the line ending every batch.
-	pub batch_marker:   Option<String>,
+	pub batch_marker:   Option<Vec<u8>>,
 	pub bubble:         bool,
 	pub directories:    bool,
 	/// `-e` and `-i`, in order.
 	pub filters:        Vec<FilterSpec>,
-	pub prune:          Vec<String>,
+	/// `--prune` expressions, read as a [`FilterSpec`]'s text is.
+	pub prune:          Vec<(String, StandIns)>,
 	pub extended:       bool,
 	pub insensitive:    bool,
 	pub filter_files:   Vec<OsString>,
 	pub filter_mode:    FilterMode,
 	/// `--event`: the accepted flags, as `fsw_event_flag` values (`NoOp` is 0).
 	pub events:         Vec<u32>,
-	/// `--format`.
-	pub format:         Option<String>,
+	/// `--format`, as its bytes.
+	pub format:         Option<Vec<u8>>,
+	/// `--format-time`, each byte that is not UTF-8 as a character of
+	/// `time_stand_ins`, which the stamp writes back as that byte.
 	pub time_format:    String,
+	pub time_stand_ins: StandIns,
 	pub idle_events:    bool,
 	pub follow_links:   bool,
 	pub latency:        f64,
@@ -69,7 +78,7 @@ pub(super) struct Options {
 	pub timestamp:      bool,
 	pub utc:            bool,
 	pub event_flags:    bool,
-	pub flag_separator: String,
+	pub flag_separator: Vec<u8>,
 	pub paths:          Vec<OsString>,
 }
 
@@ -92,6 +101,7 @@ impl Default for Options {
 			events:         Vec::new(),
 			format:         None,
 			time_format:    "%c".to_owned(),
+			time_stand_ins: StandIns::avoiding([]),
 			idle_events:    false,
 			follow_links:   false,
 			latency:        1.0,
@@ -104,7 +114,7 @@ impl Default for Options {
 			timestamp:      false,
 			utc:            false,
 			event_flags:    false,
-			flag_separator: " ".to_owned(),
+			flag_separator: b" ".to_vec(),
 			paths:          Vec::new(),
 		}
 	}
@@ -438,16 +448,59 @@ fn event_filter(text: &str, accepted: &mut Vec<u32>) -> Result<(), Exit> {
 }
 
 impl Options {
-	fn apply(&mut self, opt: Opt, value: Option<String>) -> Result<(), Exit> {
+	/// `value` is the option's value as given: `--filter-from` names its file
+	/// by the bytes, and the batch marker, the event flag separator and the
+	/// two formats are written as their bytes; every other option reads the
+	/// text.
+	fn apply(&mut self, opt: Opt, value: Option<OsString>) -> Result<(), Exit> {
+		if opt == Opt::FilterFrom {
+			self.filter_files.push(value.unwrap_or_default());
+			return Ok(());
+		}
 		if opt == Opt::BatchMarker {
 			// Without a value, an earlier marker stays.
 			match value {
-				Some(marker) => self.batch_marker = Some(marker),
-				None if self.batch_marker.is_none() => self.batch_marker = Some("NoOp".to_owned()),
+				Some(marker) => self.batch_marker = Some(marker.into_encoded_bytes()),
+				None if self.batch_marker.is_none() => self.batch_marker = Some(b"NoOp".to_vec()),
 				None => {},
 			}
 			return Ok(());
 		}
+		if opt == Opt::EventFlagSeparator {
+			self.flag_separator = value.unwrap_or_default().into_encoded_bytes();
+			return Ok(());
+		}
+		if opt == Opt::Format {
+			self.format = Some(value.unwrap_or_default().into_encoded_bytes());
+			return Ok(());
+		}
+		if opt == Opt::FormatTime {
+			let value = value.unwrap_or_default();
+			let bytes = os_bytes_lossy(&value);
+			self.time_stand_ins = StandIns::avoiding([bytes.as_ref()]);
+			self.time_format = self.time_stand_ins.text(&bytes).into_owned();
+			return Ok(());
+		}
+		if matches!(opt, Opt::Exclude | Opt::Include | Opt::Prune) {
+			// An expression keeps each byte that is not UTF-8 as its stand-in,
+			// which `output::compile` matches as that byte.
+			let value = value.unwrap_or_default();
+			let bytes = os_bytes_lossy(&value);
+			let stand_ins = StandIns::avoiding([bytes.as_ref()]);
+			let text = stand_ins.text(&bytes).into_owned();
+			match opt {
+				Opt::Prune => self.prune.push((text, stand_ins)),
+				_ => self.filters.push(FilterSpec {
+					text,
+					stand_ins,
+					include: opt == Opt::Include,
+					extended: false,
+					case_sensitive: true,
+				}),
+			}
+			return Ok(());
+		}
+		let value = value.map(|value| value.to_string_lossy().into_owned());
 		let value = value.unwrap_or_default();
 		match opt {
 			Opt::Print0 => self.print0 = true,
@@ -456,14 +509,7 @@ impl Options {
 			Opt::AllowOverflow => self.allow_overflow = true,
 			Opt::Bubble => self.bubble = true,
 			Opt::Directories => self.directories = true,
-			Opt::Exclude | Opt::Include => self.filters.push(FilterSpec {
-				text:           value,
-				include:        opt == Opt::Include,
-				extended:       false,
-				case_sensitive: true,
-			}),
 			Opt::Extended => self.extended = true,
-			Opt::FormatTime => self.time_format = value,
 			Opt::Help => return Err(Exit::out(usage())),
 			Opt::Insensitive => self.insensitive = true,
 			Opt::Latency => {
@@ -488,17 +534,23 @@ impl Options {
 			Opt::Timestamp => self.timestamp = true,
 			Opt::Utc => self.utc = true,
 			// Verbose output is libfswatch's trace of its own internals.
-			Opt::Verbose | Opt::Version | Opt::BatchMarker => {},
+			Opt::Verbose
+			| Opt::Version
+			| Opt::BatchMarker
+			| Opt::EventFlagSeparator
+			| Opt::Format
+			| Opt::FormatTime
+			| Opt::Exclude
+			| Opt::Include
+			| Opt::Prune => {},
 			Opt::EventFlags => self.event_flags = true,
-			Opt::Format => self.format = Some(value),
-			Opt::EventFlagSeparator => self.flag_separator = value,
 			Opt::Event => event_filter(&value, &mut self.events)?,
 			Opt::MonitorProperty => match value.split_once('=') {
 				Some((name, value)) => self.properties.push((name.to_owned(), value.to_owned())),
 				None => return Err(Exit::error(EXIT_OPTION, "Invalid property format.")),
 			},
 			Opt::FireIdle => self.idle_events = true,
-			Opt::FilterFrom => self.filter_files.push(value.into()),
+			Opt::FilterFrom => unreachable!("--filter-from takes the bytes above"),
 			Opt::FilterMode => {
 				self.filter_mode = match value.as_str() {
 					"legacy" => FilterMode::Legacy,
@@ -506,7 +558,6 @@ impl Options {
 					_ => return Err(Exit::error(EXIT_OPTION, format!("Invalid filter mode: {value}"))),
 				};
 			},
-			Opt::Prune => self.prune.push(value),
 			Opt::NoDefer => self.no_defer = true,
 		}
 		Ok(())
@@ -514,8 +565,8 @@ impl Options {
 }
 
 /// Whether `format` holds only directives fswatch knows.
-fn format_is_valid(format: &str) -> bool {
-	let mut bytes = format.bytes();
+fn format_is_valid(format: &[u8]) -> bool {
+	let mut bytes = format.iter().copied();
 	while let Some(byte) = bytes.next() {
 		if byte == b'%'
 			&& !matches!(bytes.next(), Some(b'%' | b'0' | b'c' | b'n' | b'f' | b'K' | b'p' | b'P' | b't'))
@@ -537,11 +588,16 @@ pub(super) fn parse(args: &[OsString]) -> Result<Options, Exit> {
 	let mut version = false;
 	let mut args = args.iter();
 	while let Some(arg) = args.next() {
-		let Some(text) = arg.to_str().filter(|text| text.len() > 1 && text.starts_with('-')) else {
+		// A word is an option by its lossy copy, so a value that is not UTF-8
+		// (`--filter-from=$'f\xff'`) stays one; values keep their bytes.
+		let lossy = arg.to_string_lossy();
+		let text = lossy.as_ref();
+		if !(text.len() > 1 && text.starts_with('-')) {
 			// A path, `-` included.
 			options.paths.push(arg.clone());
 			continue;
-		};
+		}
+		let bytes = os_bytes_lossy(arg);
 		if text == "--" {
 			options.paths.extend(args.by_ref().cloned());
 			break;
@@ -557,9 +613,13 @@ pub(super) fn parse(args: &[OsString]) -> Result<Options, Exit> {
 					return Err(misuse(format_args!("option {} doesn't allow an argument", quoted(name))));
 				},
 				(Arg::None, None) | (Arg::Optional, None) => None,
-				(Arg::Required | Arg::Optional, Some(value)) => Some(value.to_owned()),
+				// The bytes after the first `=`: the name before it is ASCII or no option.
+				(Arg::Required | Arg::Optional, Some(_)) => bytes
+					.iter()
+					.position(|&byte| byte == b'=')
+					.map(|eq| os_string(&bytes[eq + 1..])),
 				(Arg::Required, None) => match args.next() {
-					Some(value) => Some(value.to_string_lossy().into_owned()),
+					Some(value) => Some(value.clone()),
 					None => {
 						return Err(misuse(format_args!("option {} requires an argument", quoted(name))));
 					},
@@ -578,10 +638,11 @@ pub(super) fn parse(args: &[OsString]) -> Result<Options, Exit> {
 				options.apply(opt, None)?;
 				continue;
 			}
-			let rest = &cluster[at + 1..];
+			// The letters before the value are ASCII, so its bytes start after them.
+			let rest = &bytes[1 + at + 1..];
 			let value = if rest.is_empty() {
 				match args.next() {
-					Some(value) => value.to_string_lossy().into_owned(),
+					Some(value) => value.clone(),
 					None => {
 						return Err(misuse(format_args!(
 							"option requires an argument -- {}",
@@ -590,7 +651,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<Options, Exit> {
 					},
 				}
 			} else {
-				rest.to_owned()
+				os_string(rest)
 			};
 			options.apply(opt, Some(value))?;
 			break;

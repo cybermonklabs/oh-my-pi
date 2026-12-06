@@ -3,6 +3,7 @@
 //! Ported from omp-shell's in-process `which` implementation.
 
 use std::{
+	ffi::{OsStr, OsString},
 	io::Write,
 	path::{Path, PathBuf},
 };
@@ -10,7 +11,7 @@ use std::{
 use clap::Parser;
 use omp_vfs::BlockingFs;
 
-use crate::host::{Host, Utility};
+use crate::host::{Host, Utility, os_bytes_lossy};
 
 /// Parsed `which` invocation.
 #[derive(Parser, Debug)]
@@ -26,7 +27,7 @@ pub(crate) struct WhichCli {
 
 	/// Command names to locate.
 	#[arg(value_name = "name")]
-	names: Vec<String>,
+	names: Vec<OsString>,
 }
 
 impl Utility for WhichCli {
@@ -39,14 +40,18 @@ impl Utility for WhichCli {
 			let _ = writeln!(host.stderr, "usage: which [-as] program ...");
 			return 1;
 		}
-		let search_path = host.var("PATH").unwrap_or_default().to_owned();
+		// The names, the `PATH` and the paths printed are bytes: a directory or
+		// command whose name is not UTF-8 is found and printed as it is.
+		let search_path = host.var_os("PATH").unwrap_or_default().to_os_string();
 		let mut missing = false;
 		for name in &self.names {
 			let found = locate(host, &search_path, name, self.all);
 			missing |= found.is_empty();
 			if !self.silent {
 				for path in found {
-					let _ = writeln!(host.stdout, "{}", path.display());
+					let mut line = os_bytes_lossy(path.as_os_str()).into_owned();
+					line.push(b'\n');
+					let _ = host.stdout.write_all(&line);
 				}
 			}
 		}
@@ -57,9 +62,9 @@ impl Utility for WhichCli {
 /// The executables `name` stands for: itself when it contains a directory
 /// separator, else the matches in the `search_path` directories, in order
 /// (only the first unless `all`). Directories never match.
-fn locate(host: &Host, search_path: &str, name: &str, all: bool) -> Vec<PathBuf> {
-	let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
-	if name.contains(separators) {
+fn locate(host: &Host, search_path: &OsStr, name: &OsStr, all: bool) -> Vec<PathBuf> {
+	let separators: &[u8] = if cfg!(windows) { b"/\\" } else { b"/" };
+	if os_bytes_lossy(name).iter().any(|byte| separators.contains(byte)) {
 		return runnable(host.fs(), &host.resolve(name)).into_iter().collect();
 	}
 	let mut found = Vec::new();

@@ -256,6 +256,8 @@ pub(crate) fn invocation(
 	umask: u32,
 	config: &ToolConfig,
 ) -> Invocation {
+	// The bytes as given, which on Unix are any: `cat $'\xff'` opens the file
+	// whose name is that byte.
 	let argv = argv
 		.iter()
 		.map(|arg| arg.to_os_str_lossy().into_owned())
@@ -266,6 +268,13 @@ pub(crate) fn invocation(
 	invocation.env = env
 		.iter()
 		.map(|(name, value)| (name.to_str_lossy().into_owned(), value.to_str_lossy().into_owned()))
+		.collect();
+	// The bytes of each value that is not UTF-8: `TMPDIR=$'\xff' mktemp`
+	// makes its file in the directory whose name is that byte.
+	invocation.env_bytes = env
+		.iter()
+		.filter(|(_, value)| value.to_str().is_err())
+		.map(|(name, value)| (name.to_str_lossy().into_owned(), value.to_os_str_lossy().into_owned()))
 		.collect();
 	let [stdin, stdout, stderr] = stdio;
 	invocation.stdio = [open_fd(stdin, false), open_fd(stdout, true), open_fd(stderr, true)];

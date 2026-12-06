@@ -16,7 +16,7 @@ use os_display::Quotable;
 use uucore::{
 	checksum::{
 		AlgoKind, BlakeLength, ChecksumError, ReadingMode, ShaLength, SizedAlgoKind,
-		digest_reader, escape_filename, parse_blake_length, unescape_filename, SUPPORTED_ALGORITHMS,
+		digest_reader, parse_blake_length, unescape_filename, SUPPORTED_ALGORITHMS,
 	},
 	hardware::{HasHardwareFeatures as _, SimdPolicy},
 	line_ending::LineEnding,
@@ -26,7 +26,7 @@ use uucore::{
 	sum::{self, Blake2b, Blake3, DigestOutput},
 };
 
-use crate::host::{Host, Utility, matches_parser, os_bytes};
+use crate::host::{Host, Utility, matches_parser, os_bytes, os_bytes_lossy};
 
 #[derive(Debug, Clone)]
 struct Failure(String);
@@ -716,6 +716,26 @@ impl OutputFormat {
 	}
 }
 
+/// `filename` as a checksum line names it: its bytes, with each backslash,
+/// newline and carriage return escaped by a backslash and the line then
+/// started with one (the second value), unless the lines end in NUL.
+fn line_name(filename: &OsStr, line_ending: LineEnding) -> (Vec<u8>, &'static str) {
+	let name = os_bytes_lossy(filename);
+	if line_ending == LineEnding::Nul || !name.iter().any(|byte| matches!(byte, b'\\' | b'\n' | b'\r')) {
+		return (name.into_owned(), "");
+	}
+	let mut escaped = Vec::with_capacity(name.len() + 2);
+	for &byte in name.iter() {
+		match byte {
+			b'\\' => escaped.extend_from_slice(b"\\\\"),
+			b'\n' => escaped.extend_from_slice(b"\\n"),
+			b'\r' => escaped.extend_from_slice(b"\\r"),
+			_ => escaped.push(byte),
+		}
+	}
+	(escaped, "\\")
+}
+
 fn print_legacy_checksum(
 	host: &mut Host,
 	options: &ChecksumComputeOptions,
@@ -726,11 +746,7 @@ fn print_legacy_checksum(
 	debug_assert!(options.algo_kind.is_legacy());
 	debug_assert!(matches!(sum, DigestOutput::U16(_) | DigestOutput::Crc(_)));
 
-	let (escaped_filename, prefix) = if options.line_ending == LineEnding::Nul {
-		(filename.to_string_lossy().to_string(), "")
-	} else {
-		escape_filename(filename)
-	};
+	let (escaped_filename, prefix) = line_name(filename, options.line_ending);
 
 	// Print the sum
 	match (options.algo_kind, sum) {
@@ -757,24 +773,20 @@ fn print_legacy_checksum(
 	}
 
 	// Print the filename after a space if not stdin
-	if escaped_filename != "-" {
+	if escaped_filename != b"-" {
 		let _ = write!(&mut host.stdout, " ");
-		let _dropped_result = &mut host.stdout.write_all(escaped_filename.as_bytes());
+		let _dropped_result = &mut host.stdout.write_all(&escaped_filename);
 	}
 }
 
 fn print_tagged_checksum(host: &mut Host, options: &ChecksumComputeOptions, filename: &OsStr, sum: &String) {
-	let (escaped_filename, prefix) = if options.line_ending == LineEnding::Nul {
-		(filename.to_string_lossy().to_string(), "")
-	} else {
-		escape_filename(filename)
-	};
+	let (escaped_filename, prefix) = line_name(filename, options.line_ending);
 
 	// Print algo name and opening parenthesis.
 	let _ = write!(&mut host.stdout, "{prefix}{} (", options.algo_kind.to_tag());
 
 	// Print filename
-	let _dropped_result = &mut host.stdout.write_all(escaped_filename.as_bytes());
+	let _dropped_result = &mut host.stdout.write_all(&escaped_filename);
 
 	// Print closing parenthesis and sum
 	let _ = write!(&mut host.stdout, ") = {sum}");
@@ -787,11 +799,7 @@ fn print_untagged_checksum(
 	sum: &String,
 	reading_mode: ReadingMode,
 ) {
-	let (escaped_filename, prefix) = if options.line_ending == LineEnding::Nul {
-		(filename.to_string_lossy().to_string(), "")
-	} else {
-		escape_filename(filename)
-	};
+	let (escaped_filename, prefix) = line_name(filename, options.line_ending);
 
 	// Print checksum and reading mode flag
 	let _ = write!(&mut host.stdout, "{prefix}{sum} {}", match reading_mode {
@@ -800,7 +808,7 @@ fn print_untagged_checksum(
 	});
 
 	// Print filename
-	let _dropped_result = &mut host.stdout.write_all(escaped_filename.as_bytes());
+	let _dropped_result = &mut host.stdout.write_all(&escaped_filename);
 }
 
 /// Calculate checksum

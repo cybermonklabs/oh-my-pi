@@ -3,7 +3,7 @@
 //! Ported from uutils coreutils 0.8.0.
 
 use std::{
-	ffi::OsString,
+	ffi::{OsStr, OsString},
 	fmt,
 	io::{self, Write},
 	path::{Path, PathBuf},
@@ -19,7 +19,7 @@ use thiserror::Error;
 #[cfg(unix)]
 use uucore::fs::display_permissions_unix;
 use uucore::{
-	backup_control::{self, BackupMode, source_is_target_backup},
+	backup_control::{self, BackupMode},
 	display::Quotable,
 	fs::path_ends_with_terminator,
 	update_control::{self, UpdateMode},
@@ -27,7 +27,7 @@ use uucore::{
 
 use crate::{
 	cp::{CpError, MoveCopier},
-	file_backup::{backup_display, backup_path, determine_backup_mode, determine_backup_suffix},
+	file_backup::{backup_display, backup_path, determine_backup_mode, determine_backup_suffix, suffix_arg},
 	host::{Host, Utility, format_usage, matches_parser},
 };
 
@@ -98,7 +98,7 @@ pub struct Options {
 	pub backup: BackupMode,
 
 	/// '-S' --suffix' backup suffix
-	pub suffix: String,
+	pub suffix: OsString,
 
 	/// Available update mode "--update-mode=all|none|older"
 	pub update: UpdateMode,
@@ -129,7 +129,7 @@ impl Default for Options {
 		Self {
 			overwrite:     OverwriteMode::default(),
 			backup:        BackupMode::default(),
-			suffix:        backup_control::DEFAULT_BACKUP_SUFFIX.to_owned(),
+			suffix:        OsString::from(backup_control::DEFAULT_BACKUP_SUFFIX),
 			update:        UpdateMode::default(),
 			target_dir:    None,
 			no_target_dir: false,
@@ -307,7 +307,7 @@ fn app() -> Command {
 		)
 		.arg(backup_control::arguments::backup())
 		.arg(backup_control::arguments::backup_no_args())
-		.arg(backup_control::arguments::suffix())
+		.arg(suffix_arg())
 		.arg(update_control::arguments::update())
 		.arg(update_control::arguments::update_no_args())
 		.arg(
@@ -1011,6 +1011,14 @@ fn can_delete_file(_host: &Host, _: &Path) -> bool {
 	// rename failing with errors other than EXDEV means the operation cannot
 	// succeed even with a copy+delete approach (e.g. permission errors).
 	false
+}
+
+/// Whether `source` is the backup `target` would get with `suffix`, compared
+/// as bytes.
+fn source_is_target_backup(source: &Path, target: &Path, suffix: &OsStr) -> bool {
+	let mut backup = target.as_os_str().to_owned();
+	backup.push(suffix);
+	source.as_os_str() == backup
 }
 
 #[cfg(test)]

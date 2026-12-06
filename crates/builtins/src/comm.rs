@@ -16,7 +16,7 @@ use omp_vfs::BlockingFs;
 use uucore::{display::Quotable, line_ending::LineEnding};
 
 use crate::{
-	host::{Host, Utility, format_usage, matches_parser},
+	host::{Host, Utility, format_usage, matches_parser, os_bytes_lossy},
 	locale::shell_collator,
 };
 
@@ -160,7 +160,7 @@ fn compare(
 	b: &mut LineReader<'_>,
 	name1: &OsStr,
 	name2: &OsStr,
-	delim: &str,
+	delim: &[u8],
 	opts: &ArgMatches,
 	order: &LineOrder,
 	identical: bool,
@@ -206,7 +206,7 @@ fn compare(
 					break;
 				}
 				if !opts.get_flag(options::COLUMN_2) {
-					write_delimited(&mut *stdout, col2.as_bytes(), &rb)
+					write_delimited(&mut *stdout, &col2, &rb)
 						.map_err(|e| format!("write error: {e}"))?;
 				}
 				rb.clear();
@@ -220,7 +220,7 @@ fn compare(
 					break;
 				}
 				if !opts.get_flag(options::COLUMN_3) {
-					write_delimited(&mut *stdout, col3.as_bytes(), &ra)
+					write_delimited(&mut *stdout, &col3, &ra)
 						.map_err(|e| format!("write error: {e}"))?;
 				}
 				ra.clear();
@@ -236,8 +236,13 @@ fn compare(
 	}
 	if opts.get_flag(options::TOTAL) {
 		let ending = LineEnding::from_zero_flag(opts.get_flag(options::ZERO_TERMINATED));
-		write!(stdout, "{n1}{delim}{n2}{delim}{n3}{delim}total{ending}")
-			.map_err(|e| format!("write error: {e}"))?;
+		let mut line = Vec::new();
+		for count in [n1, n2, n3] {
+			line.extend_from_slice(count.to_string().as_bytes());
+			line.extend_from_slice(delim);
+		}
+		line.extend_from_slice(format!("total{ending}").as_bytes());
+		stdout.write_all(&line).map_err(|e| format!("write error: {e}"))?;
 	}
 	stdout.flush().map_err(|e| format!("write error: {e}"))?;
 	if should_check && (c1.has_error || c2.has_error) {
@@ -288,16 +293,18 @@ impl Utility for Comm {
 		// Cloned so opening files does not hold a `host` borrow alongside the
 		// `&mut host.stdin` handed to one of the readers.
 		let fs = host.fs().clone();
+		// The delimiter's bytes, as GNU's comm writes them.
 		let delimiters: Vec<_> = self
 			.matches
-			.get_many::<String>(options::DELIMITER)
+			.get_many::<OsString>(options::DELIMITER)
 			.unwrap()
 			.collect();
 		if delimiters[1..].iter().any(|d| *d != delimiters[0]) {
 			host.error("multiple conflicting output delimiters specified", 1);
 			return 1;
 		}
-		let delim = if delimiters[0].is_empty() { "\0" } else { delimiters[0] };
+		let delim = os_bytes_lossy(delimiters[0]);
+		let delim: &[u8] = if delim.is_empty() { b"\0" } else { &delim };
 		let identical = if name1 == "-" || name2 == "-" {
 			false
 		} else {
@@ -372,7 +379,7 @@ fn app() -> Command {
 		.arg(Arg::new(options::COLUMN_1).short('1').help("suppress column 1 (lines unique to FILE1)").action(ArgAction::SetTrue))
 		.arg(Arg::new(options::COLUMN_2).short('2').help("suppress column 2 (lines unique to FILE2)").action(ArgAction::SetTrue))
 		.arg(Arg::new(options::COLUMN_3).short('3').help("suppress column 3 (lines that appear in both files)").action(ArgAction::SetTrue))
-		.arg(Arg::new(options::DELIMITER).long(options::DELIMITER).help("separate columns with STR").value_name("STR").default_value("\t").allow_hyphen_values(true).action(ArgAction::Append).hide_default_value(true))
+		.arg(Arg::new(options::DELIMITER).long(options::DELIMITER).help("separate columns with STR").value_name("STR").default_value("\t").allow_hyphen_values(true).action(ArgAction::Append).hide_default_value(true).value_parser(clap::value_parser!(OsString)))
 		.arg(Arg::new(options::ZERO_TERMINATED).long(options::ZERO_TERMINATED).short('z').overrides_with(options::ZERO_TERMINATED).help("line delimiter is NUL, not newline").action(ArgAction::SetTrue))
 		.arg(Arg::new(options::FILE_1).required(true).value_hint(clap::ValueHint::FilePath).value_parser(clap::value_parser!(OsString)))
 		.arg(Arg::new(options::FILE_2).required(true).value_hint(clap::ValueHint::FilePath).value_parser(clap::value_parser!(OsString)))

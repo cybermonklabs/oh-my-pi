@@ -19,7 +19,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use omp_diff::{Run, diff_line_tokens};
 
 use crate::{
-	host::{Host, Utility, forward_slash_display, strip_errno},
+	host::{Host, Utility, forward_slash_display, os_bytes_lossy, strip_errno},
 	time_zone::shell_time_zone,
 };
 
@@ -92,7 +92,7 @@ pub(crate) struct Diff {
 
 	/// Exclude files whose base names match the PAT glob (directory diffs).
 	#[arg(short = 'x', long = "exclude", value_name = "PAT", action = ArgAction::Append)]
-	exclude: Vec<String>,
+	exclude: Vec<OsString>,
 
 	/// Use LABEL instead of a file name and timestamp in headers (may be
 	/// given twice: first for FILE1, second for FILE2).
@@ -136,7 +136,7 @@ struct Options<'a> {
 	ignore_blank_lines:  bool,
 	strip_trailing_cr:   bool,
 	labels:              &'a [OsString],
-	excludes:            &'a [glob::Pattern],
+	excludes:            &'a crate::host::BytePatterns<glob::Pattern>,
 	time_zone:           &'a TimeZone,
 }
 
@@ -182,18 +182,13 @@ impl Utility for Diff {
 			host.error("too many file label options", 2);
 			return 2;
 		}
-		// Compile `-x` globs once; a syntactically invalid glob falls back to a
-		// literal name match, like fnmatch treating a bad bracket literally.
-		let excludes: Vec<glob::Pattern> = self
-			.exclude
-			.iter()
-			.map(|pat| {
-				glob::Pattern::new(pat).unwrap_or_else(|_| {
-					glob::Pattern::new(&glob::Pattern::escape(pat))
-						.expect("escaped pattern always compiles")
-				})
-			})
-			.collect();
+		// Compile `-x` globs once, matched against names by their bytes; a
+		// syntactically invalid glob falls back to a literal name match, like
+		// fnmatch treating a bad bracket literally.
+		let mut excludes = crate::host::BytePatterns::new(glob_or_literal);
+		for pat in &self.exclude {
+			excludes.push(&os_bytes_lossy(pat));
+		}
 		let format = if let Some(num) = self.unified {
 			Format::Unified(num)
 		} else if self.unified_flag {
@@ -479,6 +474,47 @@ fn wline(out: &mut impl Write, line: std::fmt::Arguments<'_>) -> Result<(), Stri
 	writeln!(out, "{line}").map_err(|e| strip_errno(&e))
 }
 
+/// [`wline`] for a line of bytes, which may hold names that are not UTF-8.
+fn wbytes(out: &mut impl Write, parts: &[&[u8]]) -> Result<(), String> {
+	let mut line = parts.concat();
+	line.push(b'\n');
+	out.write_all(&line).map_err(|e| strip_errno(&e))
+}
+
+/// The bytes of `name` as given.
+fn name_bytes(name: &OsStr) -> Vec<u8> {
+	os_bytes_lossy(name).into_owned()
+}
+
+/// `name` as diffutils 3.10 writes it in a `diff -r A B` line and in a
+/// header: as it is, unless it holds a space, `"`, `\` or a byte outside
+/// printable ASCII and DEL; then between double quotes, `\a \b \t \n \v \f
+/// \r`, `\"` and `\\` for those characters, DEL as it is, and three octal
+/// digits for any other byte: `"x\377"`, `"a b"`.
+fn quoted_name(name: &OsStr) -> Vec<u8> {
+	let bytes = os_bytes_lossy(name);
+	if !bytes.iter().any(|&byte| matches!(byte, b' ' | b'"' | b'\\') || !(0x20..=0x7f).contains(&byte)) {
+		return bytes.into_owned();
+	}
+	let mut quoted = vec![b'"'];
+	for &byte in bytes.iter() {
+		match byte {
+			0x07 => quoted.extend_from_slice(b"\\a"),
+			0x08 => quoted.extend_from_slice(b"\\b"),
+			b'\t' => quoted.extend_from_slice(b"\\t"),
+			b'\n' => quoted.extend_from_slice(b"\\n"),
+			0x0b => quoted.extend_from_slice(b"\\v"),
+			0x0c => quoted.extend_from_slice(b"\\f"),
+			b'\r' => quoted.extend_from_slice(b"\\r"),
+			b'"' | b'\\' => quoted.extend_from_slice(&[b'\\', byte]),
+			0x20..=0x7f => quoted.push(byte),
+			_ => quoted.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+		}
+	}
+	quoted.push(b'"');
+	quoted
+}
+
 /// Diffs one pair of already-read inputs. `prefix` is the `diff -r A/x B/x`
 /// line emitted before per-pair output in directory mode.
 #[allow(clippy::too_many_arguments)]
@@ -490,22 +526,22 @@ fn diff_pair(
 	bytes_b: &[u8],
 	mtime_b: Option<SystemTime>,
 	opts: Options<'_>,
-	prefix: Option<&str>,
+	prefix: Option<&[u8]>,
 	out: &mut impl Write,
 ) -> Result<bool, String> {
 	let label_a = display_label(opts.labels.first(), name_a);
 	let label_b = display_label(opts.labels.get(1), name_b);
 	if bytes_a == bytes_b {
 		if opts.report_identical {
-			wline(out, format_args!("Files {label_a} and {label_b} are identical"))?;
+			wbytes(out, &[b"Files ", &label_a, b" and ", &label_b, b" are identical"])?;
 		}
 		return Ok(false);
 	}
 	if is_binary(bytes_a) || is_binary(bytes_b) {
 		if opts.brief {
-			wline(out, format_args!("Files {label_a} and {label_b} differ"))?;
+			wbytes(out, &[b"Files ", &label_a, b" and ", &label_b, b" differ"])?;
 		} else {
-			wline(out, format_args!("Binary files {label_a} and {label_b} differ"))?;
+			wbytes(out, &[b"Binary files ", &label_a, b" and ", &label_b, b" differ"])?;
 		}
 		return Ok(true);
 	}
@@ -522,43 +558,50 @@ fn diff_pair(
 	// files count as identical, exit 0.
 	if !ops.iter().zip(&suppressed).any(|(op, &sup)| op.kind != LineChange::Equal && !sup) {
 		if opts.report_identical {
-			wline(out, format_args!("Files {label_a} and {label_b} are identical"))?;
+			wbytes(out, &[b"Files ", &label_a, b" and ", &label_b, b" are identical"])?;
 		}
 		return Ok(false);
 	}
 	if opts.brief {
-		wline(out, format_args!("Files {label_a} and {label_b} differ"))?;
+		wbytes(out, &[b"Files ", &label_a, b" and ", &label_b, b" differ"])?;
 		return Ok(true);
 	}
 	if let Some(line) = prefix {
-		wline(out, format_args!("{line}"))?;
+		wbytes(out, &[line])?;
 	}
 	match opts.format {
 		Format::Normal => write_normal(out, &ops, &suppressed, &old, &new)?,
 		Format::Unified(context) => {
-			wline(out, format_args!("--- {}", header(opts.labels.first(), name_a, mtime_a, opts.time_zone)))?;
-			wline(out, format_args!("+++ {}", header(opts.labels.get(1), name_b, mtime_b, opts.time_zone)))?;
+			wbytes(out, &[b"--- ", &header(opts.labels.first(), name_a, mtime_a, opts.time_zone)])?;
+			wbytes(out, &[b"+++ ", &header(opts.labels.get(1), name_b, mtime_b, opts.time_zone)])?;
 			write_unified(out, &ops, &suppressed, &old, &new, context)?;
 		},
 		Format::Context(context) => {
-			wline(out, format_args!("*** {}", header(opts.labels.first(), name_a, mtime_a, opts.time_zone)))?;
-			wline(out, format_args!("--- {}", header(opts.labels.get(1), name_b, mtime_b, opts.time_zone)))?;
+			wbytes(out, &[b"*** ", &header(opts.labels.first(), name_a, mtime_a, opts.time_zone)])?;
+			wbytes(out, &[b"--- ", &header(opts.labels.get(1), name_b, mtime_b, opts.time_zone)])?;
 			write_context_format(out, &ops, &suppressed, &old, &new, context)?;
 		},
 	}
 	Ok(true)
 }
 
-fn display_label(label: Option<&OsString>, name: &Path) -> String {
-	label.map_or_else(|| name.display().to_string(), |label| label.to_string_lossy().into_owned())
+/// The label given, else the name: each as its bytes.
+fn display_label(label: Option<&OsString>, name: &Path) -> Vec<u8> {
+	name_bytes(label.map_or(name.as_os_str(), OsString::as_os_str))
 }
 
 /// Unified/context header field: the label verbatim when given, otherwise
-/// `NAME<TAB>TIMESTAMP` with the GNU timestamp format.
-fn header(label: Option<&OsString>, name: &Path, mtime: Option<SystemTime>, time_zone: &TimeZone) -> String {
+/// `NAME<TAB>TIMESTAMP` with the GNU timestamp format, the name quoted as
+/// [`quoted_name`] quotes it.
+fn header(label: Option<&OsString>, name: &Path, mtime: Option<SystemTime>, time_zone: &TimeZone) -> Vec<u8> {
 	match label {
-		Some(label) => label.to_string_lossy().into_owned(),
-		None => format!("{}\t{}", name.display(), timestamp(mtime, time_zone)),
+		Some(label) => name_bytes(label),
+		None => {
+			let mut header = quoted_name(name.as_os_str());
+			header.push(b'\t');
+			header.extend_from_slice(timestamp(mtime, time_zone).as_bytes());
+			header
+		},
 	}
 }
 
@@ -784,18 +827,24 @@ fn write_context_format(
 
 /// The `diff [-r] A/x B/x` line printed before each differing pair in
 /// directory mode.
-fn pair_prefix(name_a: &Path, name_b: &Path, opts: Options<'_>) -> String {
-	let flag = if opts.recursive { " -r" } else { "" };
-	format!("diff{flag} {} {}", name_a.display(), name_b.display())
+fn pair_prefix(name_a: &Path, name_b: &Path, opts: Options<'_>) -> Vec<u8> {
+	let flag: &[u8] = if opts.recursive { b" -r" } else { b"" };
+	[b"diff", flag, b" ", &quoted_name(name_a.as_os_str()), b" ", &quoted_name(name_b.as_os_str())].concat()
+}
+
+/// `pattern` as a glob, or as a literal name when it is no valid glob.
+fn glob_or_literal(pattern: &str) -> glob::Pattern {
+	glob::Pattern::new(pattern).unwrap_or_else(|_| {
+		glob::Pattern::new(&glob::Pattern::escape(pattern)).expect("escaped pattern always compiles")
+	})
 }
 
 /// True when a directory entry's base name matches an `-x` glob.
-fn is_excluded(name: &OsStr, excludes: &[glob::Pattern]) -> bool {
+fn is_excluded(name: &OsStr, excludes: &crate::host::BytePatterns<glob::Pattern>) -> bool {
 	if excludes.is_empty() {
 		return false;
 	}
-	let name = name.to_string_lossy();
-	excludes.iter().any(|pattern| pattern.matches(&name))
+	excludes.with_name(&os_bytes_lossy(name), |patterns, name| patterns.iter().any(|pattern| pattern.matches(name)))
 }
 
 /// Compares two directories over the sorted union of their entries, GNU
@@ -850,14 +899,12 @@ fn diff_dirs(
 						out,
 					)?;
 				} else {
-					wline(
-						out,
-						format_args!(
-							"Common subdirectories: {} and {}",
-							child_name_a.display(),
-							child_name_b.display()
-						),
-					)?;
+					wbytes(out, &[
+						b"Common subdirectories: ",
+						&name_bytes(child_name_a.as_os_str()),
+						b" and ",
+						&name_bytes(child_name_b.as_os_str()),
+					])?;
 				}
 			},
 			(Some(ma), Some(mb)) if ma.is_dir() != mb.is_dir() => {
@@ -866,14 +913,13 @@ fn diff_dirs(
 				} else {
 					(&child_name_b, &child_name_a)
 				};
-				wline(
-					out,
-					format_args!(
-						"File {} is a directory while file {} is a regular file",
-						dir.display(),
-						file.display()
-					),
-				)?;
+				wbytes(out, &[
+					b"File ",
+					&name_bytes(dir.as_os_str()),
+					b" is a directory while file ",
+					&name_bytes(file.as_os_str()),
+					b" is a regular file",
+				])?;
 				differed = true;
 			},
 			(Some(ma), Some(mb)) => {
@@ -894,7 +940,7 @@ fn diff_dirs(
 					&bytes_b,
 					mb.modified().ok(),
 					opts,
-					Some(&prefix),
+					Some(prefix.as_slice()),
 					out,
 				)?;
 			},
@@ -926,19 +972,12 @@ fn diff_dirs(
 						bb,
 						mtb,
 						opts,
-						Some(&prefix),
+						Some(prefix.as_slice()),
 						out,
 					)?;
 				} else {
 					let present_dir = if in_a { name_a } else { name_b };
-					wline(
-						out,
-						format_args!(
-							"Only in {}: {}",
-							present_dir.display(),
-							Path::new(&name).display()
-						),
-					)?;
+					wbytes(out, &[b"Only in ", &name_bytes(present_dir.as_os_str()), b": ", &name_bytes(&name)])?;
 					differed = true;
 				}
 			},
@@ -968,7 +1007,7 @@ mod tests {
 	use chrono::TimeZone as _;
 	use clap::Parser as _;
 
-	use super::{Diff, Format, Options, diff_pair};
+	use super::{Diff, Format, Options, diff_pair, glob_or_literal};
 	use crate::host::{Host, Utility, run_caught, run_util};
 
 	fn run_in(cwd: &Path, stdin: &str, args: &[&str]) -> (i32, String, String) {
@@ -1114,7 +1153,7 @@ mod tests {
 				let opts = Options {
 					format, brief: false, report_identical: false, recursive: false, new_file: false,
 					ignore_case: false, ignore_all_space: false, ignore_space_change: false,
-					ignore_blank_lines: false, strip_trailing_cr: false, labels: &[], excludes: &[],
+					ignore_blank_lines: false, strip_trailing_cr: false, labels: &[], excludes: &crate::host::BytePatterns::new(glob_or_literal),
 					time_zone: &time_zone,
 				};
 				let mut output = Vec::new();

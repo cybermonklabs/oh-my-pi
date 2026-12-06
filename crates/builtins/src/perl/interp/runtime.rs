@@ -248,7 +248,11 @@ impl<'h> Interp<'h> {
 			"main::ENV" => if let Some(g) = self.startup_host.env.take().and_then(|w| w.upgrade()) {
 				let hash = g.hash.borrow();
 				let mut entries = hash.entries_mut();
-				entries.extend(self.host.env().map(|(k, v)| (HKey::from_pstr(PStr::from_str(k)), new_sv(Value::str(v)))));
+				// A value that is not UTF-8 keeps its bytes: `$ENV{F}` names the file `touch "$F"` made.
+				entries.extend(self.host.env_os().map(|(k, v)| {
+					let value = v.to_str().map_or_else(|| Value::bytes(&crate::host::os_bytes_lossy(v)), Value::str);
+					(HKey::from_pstr(PStr::from_str(k)), new_sv(value))
+				}));
 			},
 			"main::^UTF8LOCALE" => if let Some(g) = self.startup_host.locale.take().and_then(|w| w.upgrade()) {
 				g.scalar.borrow().set(Value::Int(i64::from(utf8_locale(self.host))));

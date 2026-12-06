@@ -82,7 +82,7 @@ fn optional_values_never_swallow_the_command() {
 	assert_eq!(parsed.clear, Some(super::Clear::Clear));
 	assert_eq!(parsed.poll.map(|poll| poll.span), Some(Duration::from_secs(30)));
 	assert_eq!(parsed.exts, ["rs", ".toml"]);
-	assert_eq!(parsed.command, os(&["make", "-c", "test"]));
+	assert_eq!(parsed.command, ["make", "-c", "test"]);
 	assert!(parsed.restart);
 }
 
@@ -273,7 +273,7 @@ fn ignore_files_apply_from_the_origin_down_and_can_be_switched_off() {
 		("extra.ignore", "extra.txt\n"),
 	]);
 	let fs = omp_vfs::BlockingFs::native();
-	let home = root.join("home").to_string_lossy().into_owned();
+	let home = root.join("home");
 	let with = |discovery, ignore_files| {
 		Filterer::new(&fs, Settings {
 			discovery,
