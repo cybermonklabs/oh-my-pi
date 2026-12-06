@@ -1326,7 +1326,10 @@ impl Session {
 				})
 				.collect()
 		};
-		let command = ShellCommand::new(argv);
+		// A utility whose `exec` the system refuses is entr's to report, as
+		// entr reports an `execvp` that failed (`exec NAME: ERROR`, 1, in
+		// `Session::ended`), instead of the shell's diagnostic.
+		let command = ShellCommand::new(argv).refusal_as_error();
 		if self.default_pager { command.env("PAGER", "/bin/cat") } else { command }
 	}
 

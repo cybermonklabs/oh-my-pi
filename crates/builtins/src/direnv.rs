@@ -1454,6 +1454,10 @@ impl Run<'_> {
 		if let Ok(stdin) = self.host.stdin.file().to_fd() {
 			command = command.stdin(stdin);
 		}
+		// A program whose `exec` the system refuses is direnv's to report, as
+		// direnv reports its `syscall.Exec` error (`direnv: error ERROR`, 1),
+		// instead of the shell's diagnostic.
+		command = command.refusal_as_error();
 		match self.host.run_command(command) {
 			Ok(status) => Ok(status.code()),
 			Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
