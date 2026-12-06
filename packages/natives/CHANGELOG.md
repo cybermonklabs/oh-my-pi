@@ -72,6 +72,10 @@
 - For background jobs launched as `env VAR=… program &`, `$!` now returns the program’s OS process ID so it can be passed to tools such as `o2ctl services add`. Other `env` forms and `xargs` or `find -exec` jobs still return virtual process IDs ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria)).
 - On Windows, `press()` no longer incorrectly returns `BackgroundUnavailable` for items in open WPF context menus or submenus when the app is already in the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz)).
 - `FileLock.release()` frees the lock at once on Unix, also while a child process forked meanwhile has not started its program yet, instead of leaving it held until then ([#21514](https://github.com/can1357/oh-my-pi/pull/21514) by [@sjawhar](https://github.com/sjawhar))
+### Fixed
+
+- Fixed the built-in `grep`, `sed` and `nl` reading simple ordinary escapes as regex engine escapes: `\d` matches `d` in `grep`, and `\A` matches `A` in `sed`. In `grep` and `nl`, `` \` `` and `\'` can match the start and end of a line instead of a backtick and a quote ([#20938](https://github.com/can1357/oh-my-pi/pull/20938) by [@sjawhar](https://github.com/sjawhar))
+- Fixed builtin `sed` reading a line by characters where GNU sed 4.9 reads its bytes: after an empty match it steps one byte inside a multibyte character for most patterns; in the C locale every byte is a unit; on a line that is not UTF-8, `.` and bracket expressions take only valid characters; a numeric escape such as `\xC3` takes its byte, also inside a valid character; and the POSIX classes, `\w`, `\W`, `\s`, `\S`, the word anchors and `I` read a UTF-8 locale's characters as GNU sed does ([#20961](https://github.com/can1357/oh-my-pi/pull/20961) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.1] - 2026-12-01
 
