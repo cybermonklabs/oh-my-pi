@@ -146,9 +146,14 @@ function answer(tool: { name: string; args: Record<string, unknown> } | undefine
 	return new Response(body, { headers: { "content-type": "text/event-stream" } });
 }
 
-/** Start the server on 127.0.0.1 with a port the system picks. */
-export function startMockProvider(): MockProvider {
+/**
+ * Start the server on 127.0.0.1 with a port the system picks. `onChatRequest`
+ * hears each chat-completions request as it arrives, before its body is read,
+ * with its index (0 for the first): the start driver marks the turn there.
+ */
+export function startMockProvider(options: { onChatRequest?: (index: number) => void } = {}): MockProvider {
 	const requests: MockRequestRecord[] = [];
+	let chatRequests = 0;
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -161,6 +166,7 @@ export function startMockProvider(): MockProvider {
 				});
 			}
 			if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
+			options.onChatRequest?.(chatRequests++);
 			const body = (await request.json()) as { messages?: ChatMessage[]; tools?: ChatTool[]; stream?: boolean };
 			const messages = body.messages ?? [];
 			const tools = body.tools ?? [];

@@ -44,6 +44,29 @@ Each start reports:
   tree changes.
 - **The session it opened:** from RPC `get_state`, whether it is the right one, whether the start answered
   that the session is not found, exit code, timings and peak RSS.
+- **Areas:** each row of `omp_session_files` the proxy decodes, and each part or slice read by its path,
+  also falls in one area, in this order: `roleTree` (the role's own directory and below), `idNamed` (a
+  path a read of `omp_session_files_ids` returned in the start), `openedSubdir` (under the opened session's
+  subdirectory, its file's path without `.jsonl`, any depth: its subagents, nested ones and advisors),
+  `other` (anything else; a check of a scoped store wants 0 here) and `unattributed` (no path to read). A
+  session opened in the role's directory has its subdirectory in `roleTree`. The JSON holds them in
+  `phases.<phase>.rows` and in `partReadsByArea` and `phases.<phase>.partReadsByArea` of `proxyStatements`
+  and `statementLog`; `classify.ts`'s `classifyArea` decides them, and
+  `test/session-store-harness-classify.test.ts` tests it.
+- **Up to the turn and during it:** the turn begins when the mock provider receives its first model
+  request. At that moment the driver marks the proxy (each statement sent from then on is the turn's), notes
+  the server log's size (the log slice is read in two parts at that offset) and the proxy's counts, and
+  sends the process SIGUSR2, on which the preload copies its counters (`beforeTurn` in its dump). `phases`
+  in the JSON then holds, for `upToTurn` and `duringTurn`: round trips, rows by area, in-memory counts, and
+  the sequential scans the phase's statements planned (`plannedSeqScans`: each distinct statement on a store
+  table is prepared with the parameter types of its client's Parse message and planned by `EXPLAIN EXECUTE`
+  with the values of its first run, or by its generic plan when a value was binary or that fails; the scans of
+  that plan times its runs in the phase, a parallel scan counted once in the leader and once per planned worker,
+  as the server counts it). `seqScanPlans` says how many statements were planned, how many by their generic
+  plan, how many failed (with samples) and how many runs no plan covers, and lists the first statements whose
+  plan scans a store table (`scanning`: the plan's scan lines and the runs in each phase); `scans` holds the
+  server's own total over the start, which the planned scans of both phases should add up to. `turn` says
+  when the turn began. A count of the turn with no mark reads "not measured".
 
 A count with no source reads `"not measured"` in the JSON and the report, never 0; an in-memory count whose
 hook the preload did not find in the build (a renamed class, method or helper) does too, and the JSON lists
@@ -149,7 +172,8 @@ sends one prompt over RPC, waits until the session is settled, closes stdin and 
 
 Each start prints one JSON line: `build`, `fixture`, `case`, `flags`, `env`, `requested`, `opened`,
 `rightSession`, `notFound`, `exitCode`, `timing`, `peakRssMb`, `mock`, `roundTrips`, `proxyStatements`
-(the proxy's classes, with rows), `statementLog` (the server log's), `scans` and `memory`. A start whose
+(the proxy's classes, with rows), `statementLog` (the server log's), `sessionRows`, `idsExplain`, `scans`,
+`indexes`, `memory`, and the split at the turn: `turn`, `phases` and `seqScanPlans`. A start whose
 process grows past `--max-rss-mb` (default 2500) or runs past `--timeout` seconds (default 1800) is killed and
 says so. Run one start at a time per fixture: a start takes a lock file in the fixture's directory. `--keep`
 keeps the run database and run directory for inspection.
@@ -160,7 +184,13 @@ keeps the run database and run directory for inspection.
 bun cli.ts report --base base.jsonl --head head.jsonl --out report.md
 ```
 
-A summary table of every case, then one table per case with base and head side by side and their difference.
+A summary table of every case; a table of every case with one row per phase (up to the turn, during it) and
+these columns, each base / head: rows of `omp_session_files` and part or slice reads in the role's tree,
+id-named, in the opened session's subdirectory, other and unattributed, reads of `omp_session_files_ids`,
+planned sequential scans of `omp_session_files`, whole-table loads, walks of the sessions root and round
+trips; then one table per case with base and head side by side and their difference, which also holds the
+part and slice reads by area over the whole start and the same counts by phase. A line written before the
+split (no `phases`) reads "not measured" in those rows, so earlier outputs still make a report.
 
 ## Round trips of one append, in process: `append-rt`
 

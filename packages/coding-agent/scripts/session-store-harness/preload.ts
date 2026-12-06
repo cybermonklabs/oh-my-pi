@@ -27,7 +27,10 @@
  *
  * A subagent runs in this same process, so its store calls are counted with
  * the parent's. At exit the counters are written to
- * `$OMP_STORE_HARNESS_OUT/counters-<pid>.json`.
+ * `$OMP_STORE_HARNESS_OUT/counters-<pid>.json`. When the start driver sends
+ * SIGUSR2 (as the mock provider receives the first model request), the
+ * counters are copied as they stand then (`beforeTurn` in the dump), so each
+ * count splits into up to the turn and during it.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -76,6 +79,8 @@ export interface CounterDump {
 	 * hook is missing is "not measured".
 	 */
 	hooks: Record<string, true>;
+	/** The counters as they stood when SIGUSR2 marked the turn; absent when no turn was marked. */
+	beforeTurn?: CounterDump;
 }
 
 /** Most listings kept one by one; later ones are only counted. */
@@ -438,7 +443,16 @@ class StoreCounters {
 			readsByMethodAndDir: this.readsByMethodAndDir,
 			callers: this.callers,
 			hooks: this.hooks,
+			beforeTurn: this.beforeTurn,
 		};
+	}
+
+	/** The counters as they stood at the turn's mark. */
+	beforeTurn: CounterDump | undefined;
+
+	/** Copy the counters as they stand now, once: the start driver's mark of the first model request. */
+	markTurn(): void {
+		this.beforeTurn ??= structuredClone(this.dump());
 	}
 }
 
@@ -484,6 +498,8 @@ Bun.plugin({
 
 const outDir = process.env.OMP_STORE_HARNESS_OUT;
 if (outDir) {
+	// Installed only under the start driver, which sends it when the mock provider hears the first model request.
+	process.on("SIGUSR2", () => counters.markTurn());
 	process.on("exit", () => {
 		try {
 			fs.mkdirSync(outDir, { recursive: true });

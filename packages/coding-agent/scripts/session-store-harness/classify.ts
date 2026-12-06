@@ -106,6 +106,65 @@ export interface RowOwnerSummary {
 	idRows: number;
 }
 
+/** The two parts of a start every count is split into: up to the first model request, and the turn from it on. */
+export const PHASES = ["upToTurn", "duringTurn"] as const;
+export type PhaseName = (typeof PHASES)[number];
+/** A statement's phase: 0 up to the turn, 1 during it. */
+export type Phase = 0 | 1;
+
+/**
+ * Where a row of `omp_session_files`, or a part or slice read, falls, as a
+ * check of a store that opens a session by its id reads it. One area each, in
+ * this order of precedence:
+ *
+ * - `roleTree`: in the role's own directory or under it;
+ * - `idNamed`: a path a read of `omp_session_files_ids` returned in the start;
+ * - `openedSubdir`: under the opened session's subdirectory, its file's path
+ *   without `.jsonl` (`<stem>/…`, any depth: its subagents, nested ones and
+ *   advisors), which such a check allows during the turn only;
+ * - `other`: any other path, which such a check wants at 0;
+ * - `unattributed`: a read no path can be read for.
+ *
+ * A session in the role's directory has its subdirectory in the role's tree,
+ * where its reads count.
+ */
+export type Area = "roleTree" | "idNamed" | "openedSubdir" | "other" | "unattributed";
+export const AREAS: readonly Area[] = ["roleTree", "idNamed", "openedSubdir", "other", "unattributed"];
+
+export interface AreaContext {
+	roleDir: string;
+	/** The session file the start opened; without it no path is in `openedSubdir`. */
+	openedFile?: string;
+	/** The paths reads of `omp_session_files_ids` returned in the start. */
+	idNamed: ReadonlySet<string>;
+}
+
+export function emptyAreas(): Record<Area, number> {
+	return { roleTree: 0, idNamed: 0, openedSubdir: 0, other: 0, unattributed: 0 };
+}
+
+/** The area of `file` (see {@link Area}); null or undefined is unattributed. */
+export function classifyArea(file: string | null | undefined, context: AreaContext): Area {
+	if (file === null || file === undefined || file === "") return "unattributed";
+	const resolved = path.resolve(file);
+	if (resolved.startsWith(`${path.resolve(context.roleDir)}/`)) return "roleTree";
+	if (context.idNamed.has(file) || context.idNamed.has(resolved)) return "idNamed";
+	const opened = context.openedFile;
+	if (opened?.endsWith(".jsonl")) {
+		const stem = path.resolve(opened).slice(0, -".jsonl".length);
+		if (resolved.startsWith(`${stem}/`)) return "openedSubdir";
+	}
+	return "other";
+}
+
+/** Rows of `omp_session_files` in one phase, by area, over every read and by statement class. */
+export interface RowAreaPhase {
+	total: Record<Area, number>;
+	byClass: Partial<Record<StatementClass, Record<Area, number>>>;
+	/** Rows reads of `omp_session_files_ids` returned in this phase. */
+	idRows: number;
+}
+
 /** The classes of every read of `omp_session_files` rows. */
 const SESSION_ROW_READS: readonly StatementClass[] = [
 	"sessionWholeLoad",
@@ -140,9 +199,41 @@ export class RowOwnerTally {
 	readonly #idNamed = new Set<string>();
 	readonly byClass: Partial<Record<StatementClass, Record<RowOwner, number>>> = {};
 	idRows = 0;
+	readonly #roleDir: string;
+	/** Per phase: rows in the role's tree and unattributed rows, by class, counted as they arrive. */
+	readonly #roleRows: [Partial<Record<StatementClass, number>>, Partial<Record<StatementClass, number>>] = [{}, {}];
+	readonly #noPathRows: [Partial<Record<StatementClass, number>>, Partial<Record<StatementClass, number>>] = [{}, {}];
+	/** Per phase and class: rows outside the role's tree, by path, whose area is decided once the opened session is known. */
+	readonly #outsideRows: [Map<StatementClass, Map<string, number>>, Map<StatementClass, Map<string, number>>] = [
+		new Map(),
+		new Map(),
+	];
+	readonly #idRowsByPhase = [0, 0];
 
 	constructor(roleDir: string) {
+		this.#roleDir = roleDir;
 		this.#rolePrefix = `${path.resolve(roleDir)}/`;
+	}
+
+	/** Count one row of class `kind` in `phase` toward its area: `value` its path, or none. */
+	#area(kind: StatementClass, phase: Phase, value: string | null | undefined): void {
+		if (value === null || value === undefined) {
+			this.#noPathRows[phase][kind] = (this.#noPathRows[phase][kind] ?? 0) + 1;
+		} else if (value.startsWith(this.#rolePrefix)) {
+			this.#roleRows[phase][kind] = (this.#roleRows[phase][kind] ?? 0) + 1;
+		} else {
+			let paths = this.#outsideRows[phase].get(kind);
+			if (!paths) {
+				paths = new Map();
+				this.#outsideRows[phase].set(kind, paths);
+			}
+			paths.set(value, (paths.get(value) ?? 0) + 1);
+		}
+	}
+
+	/** The paths reads of `omp_session_files_ids` returned in the start. */
+	get idNamed(): ReadonlySet<string> {
+		return this.#idNamed;
 	}
 
 	#owner(value: string | null | undefined): RowOwner {
@@ -158,6 +249,7 @@ export class RowOwnerTally {
 	decoder(
 		sql: string,
 		params: readonly (string | null)[],
+		phase: Phase = 0,
 	): { column: string; onValue: (value: string | null) => void; onRowWithoutColumn: () => void } | undefined {
 		const kind = classifyStatement(sql);
 		if (kind === "idsKeyed" || kind === "idsOtherRead") {
@@ -165,26 +257,59 @@ export class RowOwnerTally {
 				column: "path",
 				onValue: value => {
 					this.idRows++;
+					this.#idRowsByPhase[phase]++;
 					if (value !== null) this.#idNamed.add(value);
 				},
 				onRowWithoutColumn: () => {
 					this.idRows++;
+					this.#idRowsByPhase[phase]++;
 				},
 			};
 		}
 		if (!SESSION_ROW_READS.includes(kind)) return undefined;
 		const counts = (this.byClass[kind] ??= { roleTree: 0, idNamed: 0, other: 0, unattributed: 0 });
 		const bound = BOUND_PATH.exec(sql);
-		const boundPath = bound ? params[Number(bound[1]) - 1] : undefined;
+		const rawBound = bound ? params[Number(bound[1]) - 1] : undefined;
+		const boundPath = rawBound?.startsWith("<binary ") ? undefined : rawBound;
 		return {
 			column: "path",
 			onValue: value => {
 				counts[this.#owner(value)]++;
+				this.#area(kind, phase, value);
 			},
 			onRowWithoutColumn: () => {
-				counts[this.#owner(boundPath?.startsWith("<binary ") ? undefined : boundPath)]++;
+				counts[this.#owner(boundPath)]++;
+				this.#area(kind, phase, boundPath);
 			},
 		};
+	}
+
+	/**
+	 * Rows by area (see {@link Area}) in each phase, the opened session being
+	 * `openedFile`; a path is id-named when any read of the id table in the
+	 * start returned it.
+	 */
+	areaSummary(openedFile: string | undefined): Record<PhaseName, RowAreaPhase> {
+		const context: AreaContext = { roleDir: this.#roleDir, openedFile, idNamed: this.#idNamed };
+		const phase = (index: Phase): RowAreaPhase => {
+			const total = emptyAreas();
+			const byClass: RowAreaPhase["byClass"] = {};
+			const bump = (kind: StatementClass, area: Area, by: number) => {
+				const counts = (byClass[kind] ??= emptyAreas());
+				counts[area] += by;
+				total[area] += by;
+			};
+			for (const [kind, by] of Object.entries(this.#roleRows[index]))
+				bump(kind as StatementClass, "roleTree", by ?? 0);
+			for (const [kind, by] of Object.entries(this.#noPathRows[index])) {
+				bump(kind as StatementClass, "unattributed", by ?? 0);
+			}
+			for (const [kind, paths] of this.#outsideRows[index]) {
+				for (const [file, by] of paths) bump(kind, classifyArea(file, context), by);
+			}
+			return { total, byClass, idRows: this.#idRowsByPhase[index] };
+		};
+		return { upToTurn: phase(0), duringTurn: phase(1) };
 	}
 
 	/** Rows by owner over every read of the session table, and by class. */
@@ -219,6 +344,8 @@ export interface OwnerContext {
 	sessionsRoot: string;
 	roleDir: string;
 	openedFile?: string;
+	/** The paths reads of `omp_session_files_ids` returned in the start, for the areas of part reads. */
+	idNamed?: ReadonlySet<string>;
 }
 
 export function classifyPath(file: string, context: OwnerContext): PathOwner {
@@ -269,10 +396,25 @@ export interface StatementSummary {
 	partReadFiles: Record<PathOwner, number>;
 	/** Keyed reads of `omp_session_files` rows, by whose file. */
 	sessionKeyedReads: Record<PathOwner, number>;
+	/** Part and slice reads by area (see {@link Area}), over the start. */
+	partReadsByArea: Record<Area, number>;
+	/** Each count of a phase: up to the first model request, and during the turn. */
+	phases: Record<PhaseName, StatementPhase>;
 	/** The text of each distinct whole-table load. */
 	wholeLoadStatements: string[];
 	/** A few statements no class took, to show what "other" holds. */
 	otherSamples: string[];
+}
+
+/** The statements of one phase. */
+export interface StatementPhase {
+	total: number;
+	byClass: Partial<Record<StatementClass, number>>;
+	/** Part and slice reads (every class of {@link PART_READ_CLASSES}) by area. */
+	partReadsByArea: Record<Area, number>;
+	partReadsByClassAndArea: Partial<Record<StatementClass, Partial<Record<Area, number>>>>;
+	/** Distinct files whose bytes were read in this phase, by area. */
+	partReadFilesByArea: Record<Area, number>;
 }
 
 function emptyOwners(): Record<PathOwner, number> {
@@ -287,6 +429,11 @@ function emptyOwners(): Record<PathOwner, number> {
 export class StatementTally {
 	#total = 0;
 	readonly #byClass: Partial<Record<StatementClass, number>> = {};
+	readonly #phaseTotals = [0, 0];
+	readonly #phaseByClass: [Partial<Record<StatementClass, number>>, Partial<Record<StatementClass, number>>] = [
+		{},
+		{},
+	];
 	readonly #rowsByClass: Partial<Record<StatementClass, number>> = {};
 	readonly #byClassPath = new Map<string, number>();
 	readonly #wholeLoads = new Set<string>();
@@ -295,10 +442,12 @@ export class StatementTally {
 
 	constructor(readonly sessionsRoot: string) {}
 
-	add(sql: string, params: readonly (string | null)[], rows?: number): void {
+	add(sql: string, params: readonly (string | null)[], rows?: number, phase: Phase = 0): void {
 		const kind = classifyStatement(sql);
 		this.#total++;
 		this.#byClass[kind] = (this.#byClass[kind] ?? 0) + 1;
+		this.#phaseTotals[phase]++;
+		this.#phaseByClass[phase][kind] = (this.#phaseByClass[phase][kind] ?? 0) + 1;
 		if (rows !== undefined) {
 			this.#rowsSeen = true;
 			this.#rowsByClass[kind] = (this.#rowsByClass[kind] ?? 0) + rows;
@@ -307,7 +456,7 @@ export class StatementTally {
 		if (kind === "other" && this.#others.size < 5) this.#others.add(sql.trim().slice(0, 300));
 		if (PART_READ_CLASSES.includes(kind) || kind === "sessionKeyedRead") {
 			const file = sessionPathParam(params, this.sessionsRoot) ?? "";
-			const key = `${kind}\t${file}`;
+			const key = `${phase}\t${kind}\t${file}`;
 			this.#byClassPath.set(key, (this.#byClassPath.get(key) ?? 0) + 1);
 		}
 	}
@@ -318,8 +467,22 @@ export class StatementTally {
 		const sessionKeyedReads = emptyOwners();
 		const partReadsByClass: StatementSummary["partReadsByClass"] = {};
 		const seenFiles = new Set<string>();
+		const areaContext: AreaContext = {
+			roleDir: context.roleDir,
+			openedFile: context.openedFile,
+			idNamed: context.idNamed ?? new Set(),
+		};
+		const partReadsByArea = emptyAreas();
+		const phases = PHASES.map((_name, index): StatementPhase => ({
+			total: this.#phaseTotals[index],
+			byClass: this.#phaseByClass[index],
+			partReadsByArea: emptyAreas(),
+			partReadsByClassAndArea: {},
+			partReadFilesByArea: emptyAreas(),
+		}));
+		const seenInPhase = [new Set<string>(), new Set<string>()];
 		for (const [key, count] of this.#byClassPath) {
-			const [kind, file] = key.split("\t") as [StatementClass, string];
+			const [phaseText, kind, file] = key.split("\t") as [string, StatementClass, string];
 			const owner = file ? classifyPath(file, context) : "unknown";
 			if (kind === "sessionKeyedRead") {
 				sessionKeyedReads[owner] += count;
@@ -332,6 +495,17 @@ export class StatementTally {
 				seenFiles.add(file);
 				partReadFiles[owner]++;
 			}
+			const index = Number(phaseText) as Phase;
+			const area = classifyArea(file, areaContext);
+			const inPhase = phases[index];
+			partReadsByArea[area] += count;
+			inPhase.partReadsByArea[area] += count;
+			const byArea = (inPhase.partReadsByClassAndArea[kind] ??= {});
+			byArea[area] = (byArea[area] ?? 0) + count;
+			if (!seenInPhase[index].has(file)) {
+				seenInPhase[index].add(file);
+				inPhase.partReadFilesByArea[area]++;
+			}
 		}
 		return {
 			total: this.#total,
@@ -341,6 +515,8 @@ export class StatementTally {
 			partReadsByClass,
 			partReadFiles,
 			sessionKeyedReads,
+			partReadsByArea,
+			phases: { upToTurn: phases[0], duringTurn: phases[1] },
 			wholeLoadStatements: [...this.#wholeLoads],
 			otherSamples: [...this.#others],
 		};

@@ -16,6 +16,10 @@
  * With `rowDecoder`, it also hands one column of each row a statement
  * returns to a callback, by the column's name in the RowDescription.
  *
+ * `markTurn()` starts the second phase of a measurement: each statement
+ * carries the phase it was sent in (0 before the mark, 1 after), taken when
+ * the client sent its Query or Execute message.
+ *
  * Use it in process (`startCountingProxy`, then `counts()` / `reset()` around
  * the call to count), or standalone through the harness CLI's `proxy` command.
  */
@@ -34,6 +38,10 @@ export interface StatementRecord {
 	rows: number;
 	/** CommandComplete messages for it: 1 for an execute, one per completed statement of a simple query. */
 	completed: number;
+	/** 0 when the client sent it before `markTurn()`, 1 after. */
+	phase: 0 | 1;
+	/** The parameter type OIDs its Parse message gave (0: left to the server); empty for a simple query. */
+	paramTypes: number[];
 	tag?: string;
 	error?: string;
 }
@@ -87,6 +95,8 @@ export interface CountingProxy {
 	readonly port: number;
 	counts(): ProxyCounts;
 	reset(): void;
+	/** From now on, statements the client sends are in phase 1. */
+	markTurn(): void;
 	close(): Promise<void>;
 }
 
@@ -107,8 +117,11 @@ export interface CountingProxyOptions {
 	onStatement?: (statement: StatementRecord) => void;
 	/** How many statements each connection keeps in its counts (default: all); the rest are only counted. */
 	keepStatements?: number;
-	/** Called once per statement run, with its bound values: the column of its rows to decode, or undefined for none. */
-	rowDecoder?: (sql: string, params: readonly (string | null)[]) => RowDecoding | undefined;
+	/**
+	 * Called once per statement run, with its bound values and the phase it was
+	 * sent in: the column of its rows to decode, or undefined for none.
+	 */
+	rowDecoder?: (sql: string, params: readonly (string | null)[], phase: 0 | 1) => RowDecoding | undefined;
 }
 
 /**
@@ -224,6 +237,8 @@ interface PendingExecution {
 	params: (string | null)[];
 	rows: number;
 	completed: number;
+	phase: 0 | 1;
+	paramTypes: number[];
 	/** A simple query: one record for all its statements, written at ReadyForQuery. */
 	simple: boolean;
 	/** The prepared statement it executes (extended protocol). */
@@ -238,6 +253,7 @@ interface PendingExecution {
 class ConnectionState {
 	readonly counts: ConnectionCounts;
 	readonly #statements = new Map<string, string>();
+	readonly #paramTypes = new Map<string, number[]>();
 	readonly #columns = new Map<string, string[]>();
 	readonly #portals = new Map<string, { statement: string; sql: string; params: (string | null)[] }>();
 	readonly #pending: PendingExecution[] = [];
@@ -247,6 +263,7 @@ class ConnectionState {
 	constructor(
 		id: number,
 		readonly options: Pick<CountingProxyOptions, "onStatement" | "keepStatements" | "rowDecoder">,
+		readonly phase: () => 0 | 1,
 	) {
 		this.counts = {
 			id,
@@ -308,8 +325,10 @@ class ConnectionState {
 	}
 
 	#pendingFor(sql: string, params: (string | null)[], simple: boolean, statement?: string): PendingExecution {
-		const entry: PendingExecution = { sql, params, rows: 0, completed: 0, simple, statement };
-		entry.decoding = this.options.rowDecoder?.(sql, params);
+		const phase = this.phase();
+		const paramTypes = statement === undefined ? [] : (this.#paramTypes.get(statement) ?? []);
+		const entry: PendingExecution = { sql, params, rows: 0, completed: 0, phase, paramTypes, simple, statement };
+		entry.decoding = this.options.rowDecoder?.(sql, params, phase);
 		if (entry.decoding && statement !== undefined) {
 			const index = this.#columns.get(statement)?.indexOf(entry.decoding.column);
 			if (index !== undefined && index >= 0) entry.decodeIndex = index;
@@ -327,8 +346,12 @@ class ConnectionState {
 			}
 			case "P": {
 				const [name, next] = cString(body, 0);
-				const [sql] = cString(body, next);
+				const [sql, after] = cString(body, next);
 				this.#statements.set(name, sql);
+				const types: number[] = [];
+				const count = after + 2 <= body.length ? body.readInt16BE(after) : 0;
+				for (let i = 0; i < count; i++) types.push(body.readUInt32BE(after + 2 + i * 4));
+				this.#paramTypes.set(name, types);
 				this.#columns.delete(name);
 				break;
 			}
@@ -359,6 +382,7 @@ class ConnectionState {
 				const [name] = cString(body, 1);
 				if (String.fromCharCode(body[0]) === "S") {
 					this.#statements.delete(name);
+					this.#paramTypes.delete(name);
 					this.#columns.delete(name);
 				} else this.#portals.delete(name);
 				break;
@@ -372,6 +396,8 @@ class ConnectionState {
 			params: head.params,
 			rows: head.rows,
 			completed: head.completed,
+			phase: head.phase,
+			paramTypes: head.paramTypes,
 			tag: head.tag,
 			error: head.error,
 		};
@@ -477,8 +503,9 @@ export async function startCountingProxy(options: CountingProxyOptions): Promise
 	const connections: ConnectionState[] = [];
 	const sockets = new Set<net.Socket>();
 	let nextId = 1;
+	let phase: 0 | 1 = 0;
 	const server = net.createServer(client => {
-		const state = new ConnectionState(nextId++, options);
+		const state = new ConnectionState(nextId++, options, () => phase);
 		connections.push(state);
 		const upstream = net.connect(options.upstreamPort, options.upstreamHost);
 		sockets.add(client);
@@ -566,6 +593,9 @@ export async function startCountingProxy(options: CountingProxyOptions): Promise
 			for (const state of connections) state.reset();
 			// Closed connections no longer count toward anything after a reset.
 			for (let i = connections.length - 1; i >= 0; i--) if (connections[i].counts.closed) connections.splice(i, 1);
+		},
+		markTurn(): void {
+			phase = 1;
 		},
 		close(): Promise<void> {
 			for (const socket of sockets) socket.destroy();

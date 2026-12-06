@@ -7,11 +7,16 @@
  * come from the server log when the start read it, else from the proxy's
  * classes, which count the same statements (the statement count of each says
  * which source a start had).
+ *
+ * Each start is also split at its turn (the first model request): a table of
+ * every case with one row per phase, and the same counts by phase in each
+ * case's table. A line written before the split existed reads "not measured"
+ * there.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { RowOwner, StatementClass, StatementSummary } from "./classify";
-import { type MemorySummary, NOT_MEASURED, type StartResult } from "./start";
+import type { Area, PhaseName, RowOwner, StatementClass, StatementPhase, StatementSummary } from "./classify";
+import { type MemorySummary, NOT_MEASURED, type PhaseCounts, type StartResult } from "./start";
 
 type Cell = string | number | boolean | undefined;
 
@@ -45,6 +50,118 @@ const scan = (table: string, key: keyof StartResult["scans"][string]) => (result
 	result.scans[table]?.[key] ?? NOT_MEASURED;
 const index = (name: string) => (result: StartResult) => result.indexes[name]?.idx_scan ?? NOT_MEASURED;
 const rows = (owner: RowOwner) => (result: StartResult) => result.sessionRows.total[owner];
+
+const PHASE_LABELS: Record<PhaseName, string> = { upToTurn: "up to the turn", duringTurn: "during the turn" };
+
+/** The counts of `phase`, or undefined when the line has no split or the start had no turn to split at. */
+function phaseOf(result: StartResult, phase: PhaseName): PhaseCounts | undefined {
+	if (!result.phases || (phase === "duringTurn" && !result.turn?.started)) return undefined;
+	return result.phases[phase];
+}
+
+function statementPhase(result: StartResult, phase: PhaseName): StatementPhase | undefined {
+	if (!phaseOf(result, phase)) return undefined;
+	return statements(result).phases?.[phase];
+}
+
+interface PhaseMetric extends Metric {
+	/** The column heading in the table of every case by phase. */
+	short: string;
+}
+
+/** The counts of one phase: rows and part or slice reads by area, id-table reads, scans, whole loads, root walks. */
+function phaseMetrics(phase: PhaseName): PhaseMetric[] {
+	const rowsIn = (area: Area) => (result: StartResult) => phaseOf(result, phase)?.rows.total[area] ?? NOT_MEASURED;
+	const partsIn = (area: Area) => (result: StartResult) =>
+		statementPhase(result, phase)?.partReadsByArea[area] ?? NOT_MEASURED;
+	const classes =
+		(...kinds: StatementClass[]) =>
+		(result: StartResult): Cell => {
+			const counts = statementPhase(result, phase);
+			return counts ? kinds.reduce((sum, kind) => sum + (counts.byClass[kind] ?? 0), 0) : NOT_MEASURED;
+		};
+	const metrics: Array<{ short: string; label: string; value: (result: StartResult) => Cell }> = [
+		{ short: "rows: role's tree", label: "rows of omp_session_files read: role's tree", value: rowsIn("roleTree") },
+		{
+			short: "rows: id-named",
+			label: "rows of omp_session_files read: named by the id table",
+			value: rowsIn("idNamed"),
+		},
+		{
+			short: "rows: opened subdirectory",
+			label: "rows of omp_session_files read: opened session's subdirectory",
+			value: rowsIn("openedSubdir"),
+		},
+		{ short: "rows: other", label: "rows of omp_session_files read: other", value: rowsIn("other") },
+		{
+			short: "rows: unattributed",
+			label: "rows of omp_session_files read: unattributed",
+			value: rowsIn("unattributed"),
+		},
+		{
+			short: "part/slice reads: role's tree",
+			label: "part and slice reads: role's tree",
+			value: partsIn("roleTree"),
+		},
+		{
+			short: "part/slice reads: id-named",
+			label: "part and slice reads: named by the id table",
+			value: partsIn("idNamed"),
+		},
+		{
+			short: "part/slice reads: opened subdirectory",
+			label: "part and slice reads: opened session's subdirectory",
+			value: partsIn("openedSubdir"),
+		},
+		{ short: "part/slice reads: other", label: "part and slice reads: other", value: partsIn("other") },
+		{
+			short: "part/slice reads: unattributed",
+			label: "part and slice reads: unattributed",
+			value: partsIn("unattributed"),
+		},
+		{
+			short: "id-table reads",
+			label: "reads of omp_session_files_ids (keyed + other)",
+			value: classes("idsKeyed", "idsOtherRead"),
+		},
+		{
+			short: "seq scans of omp_session_files (planned)",
+			label: "sequential scans of omp_session_files (EXPLAIN of each statement × its executions)",
+			value: result => {
+				const counts = phaseOf(result, phase);
+				return counts ? (counts.plannedSeqScans.omp_session_files ?? 0) : NOT_MEASURED;
+			},
+		},
+		{ short: "whole loads", label: "whole-table loads of omp_session_files", value: classes("sessionWholeLoad") },
+		{
+			short: "root walks",
+			label: "in memory: walks of the sessions root",
+			value: result => {
+				const memoryCounts = phaseOf(result, phase)?.memory;
+				return memoryCounts === undefined || memoryCounts === NOT_MEASURED
+					? NOT_MEASURED
+					: memoryCounts.listings.rootWalks;
+			},
+		},
+		{
+			short: "round trips",
+			label: "round trips (ReadyForQuery)",
+			value: result => {
+				const trips = phaseOf(result, phase)?.roundTrips;
+				return trips === undefined || trips === NOT_MEASURED ? NOT_MEASURED : trips.total;
+			},
+		},
+	];
+	return metrics.map(metric => ({ ...metric, label: `${PHASE_LABELS[phase]}: ${metric.label}` }));
+}
+
+const PHASE_METRICS: Record<PhaseName, PhaseMetric[]> = {
+	upToTurn: phaseMetrics("upToTurn"),
+	duringTurn: phaseMetrics("duringTurn"),
+};
+
+/** Part and slice reads over the whole start by area, or "not measured" on a line written before areas existed. */
+const partsByArea = (area: Area) => (result: StartResult) => statements(result).partReadsByArea?.[area] ?? NOT_MEASURED;
 
 const METRICS: Metric[] = [
 	{
@@ -146,6 +263,25 @@ const METRICS: Metric[] = [
 				: NOT_MEASURED,
 		),
 	},
+	{ label: "part and slice reads: role's tree", value: partsByArea("roleTree") },
+	{ label: "part and slice reads: named by the id table", value: partsByArea("idNamed") },
+	{ label: "part and slice reads: opened session's subdirectory", value: partsByArea("openedSubdir") },
+	{ label: "part and slice reads: other", value: partsByArea("other") },
+	{
+		label: "turn began (first model request), ms after spawn",
+		value: result => (result.turn?.started ? result.turn.atMs : NOT_MEASURED),
+	},
+	{
+		label: "planned scans: statements planned / by generic plan / failed / runs not planned",
+		value: result => {
+			const plans = result.seqScanPlans;
+			return plans
+				? `${plans.statements} / ${plans.generic ?? NOT_MEASURED} / ${plans.explainFailed} / ${plans.executionsNotExplained}`
+				: NOT_MEASURED;
+		},
+	},
+	...PHASE_METRICS.upToTurn,
+	...PHASE_METRICS.duringTurn,
 ];
 
 /** The metrics of the summary table, by label. */
@@ -211,6 +347,26 @@ export function report(baseFile: string, headFile: string): string {
 		const h = head.get(name);
 		const cells = SUMMARY.map(metric => `${show(b && metric.value(b))} / ${show(h && metric.value(h))}`);
 		out.push(`| ${name} | ${cells.join(" | ")} |`);
+	}
+	const byPhase = PHASE_METRICS.upToTurn;
+	out.push(
+		"",
+		"## Up to the turn and during it",
+		"",
+		"The turn begins at the first model request. The opened session's subdirectory is its file's path without `.jsonl`.",
+		"",
+		`| Case | Phase | ${byPhase.map(metric => `${metric.short} (base / head)`).join(" | ")} |`,
+		`| --- | --- | ${byPhase.map(() => "---").join(" | ")} |`,
+	);
+	for (const name of cases) {
+		const b = base.get(name);
+		const h = head.get(name);
+		for (const phase of ["upToTurn", "duringTurn"] as const) {
+			const cells = PHASE_METRICS[phase].map(
+				metric => `${show(b && metric.value(b))} / ${show(h && metric.value(h))}`,
+			);
+			out.push(`| ${name} | ${PHASE_LABELS[phase]} | ${cells.join(" | ")} |`);
+		}
 	}
 	for (const name of cases) {
 		const b = base.get(name);
