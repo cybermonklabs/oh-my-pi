@@ -1021,23 +1021,14 @@ function untaggedChainFiles(fixtureId: string): Record<string, string> {
 }
 
 /**
- * An entry that imports pkg-c by package name, so that its load tags pkg-c,
- * and then holds at a top-level await until the test releases it, so that its
- * load stays in flight with pkg-c evaluated ({@link holdLoad}). It publishes
- * pkg-c's object and requireTarget, its own require of pkg-c; with `reachesD`,
- * for {@link untaggedChainFiles}, also dFromC, the d.cjs object that pkg-c
- * exports, and requireD, its own require of pkg-c/d.cjs, so that its load tags
- * d.cjs too.
+ * An entry of `lines` that then holds at a top-level await until the test
+ * releases it, so that its load stays in flight with what it imported
+ * evaluated ({@link holdLoad}). While it holds, it publishes `published`, the
+ * members of an object literal.
  */
-function heldEntryImportingC(fixtureId: string, reachesD = false): string {
-	const published = reachesD ? "direct, requireTarget, dFromC, requireD" : "direct, requireTarget";
+function heldEntry(fixtureId: string, lines: readonly string[], published: string): string {
 	return [
-		'import c from "pkg-c";',
-		"export const direct = c.obj;",
-		'export function requireTarget() { return require("pkg-c"); }',
-		...(reachesD
-			? ["export const dFromC = c.d.obj;", 'export function requireD() { return require("pkg-c/d.cjs"); }']
-			: []),
+		...lines,
 		"const held = Promise.withResolvers();",
 		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.release.${fixtureId}`)})] = held.resolve;`,
 		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.held.${fixtureId}`)})] = { ${published} };`,
@@ -1047,7 +1038,30 @@ function heldEntryImportingC(fixtureId: string, reachesD = false): string {
 	].join("\n");
 }
 
-/** A load that holds at its entry's top-level await ({@link heldEntryImportingC}). */
+/**
+ * A {@link heldEntry} that imports pkg-c by package name, so that its load
+ * tags pkg-c. It publishes pkg-c's object and requireTarget, its own require
+ * of pkg-c; with `reachesD`, for {@link untaggedChainFiles}, also dFromC, the
+ * d.cjs object that pkg-c exports, and requireD, its own require of
+ * pkg-c/d.cjs, so that its load tags d.cjs too.
+ */
+function heldEntryImportingC(fixtureId: string, reachesD = false): string {
+	const published = reachesD ? "direct, requireTarget, dFromC, requireD" : "direct, requireTarget";
+	return heldEntry(
+		fixtureId,
+		[
+			'import c from "pkg-c";',
+			"export const direct = c.obj;",
+			'export function requireTarget() { return require("pkg-c"); }',
+			...(reachesD
+				? ["export const dFromC = c.d.obj;", 'export function requireD() { return require("pkg-c/d.cjs"); }']
+				: []),
+		],
+		published,
+	);
+}
+
+/** A load that holds at its entry's top-level await ({@link heldEntry}). */
 interface HeldLoad {
 	/** What the entry published while its await was pending. */
 	readonly pending: Record<string, unknown>;
@@ -1057,7 +1071,7 @@ interface HeldLoad {
 	readonly settled: Promise<Record<string, unknown>>;
 }
 
-/** Start the load of `entry`, a {@link heldEntryImportingC} file, and return once it holds at its await. */
+/** Start the load of `entry`, a {@link heldEntry} file, and return once it holds at its await. */
 async function holdLoad(fixtureId: string, entry: string): Promise<HeldLoad> {
 	const started = Promise.withResolvers<void>();
 	Reflect.set(globalThis, Symbol.for(`${EVALUATION_LOG}.started.${fixtureId}`), started.resolve);
@@ -1112,6 +1126,412 @@ const OVERLAP_PROMISES = {
 	unownedTagger: "promise 2, an unowned require gets the record of the one in-flight load that tags the file",
 	noThirdRecord: "promise 2, an unowned require makes no third record",
 } as const;
+
+/**
+ * A CommonJS file under test of {@link untaggedPlacesFiles}, which index.ts's
+ * untagged chain reaches by one kind of untagged reach that the loader's
+ * rewrite writes. It logs under `<fixtureId>.<key>` and exports an object it
+ * allocates.
+ */
+interface UntaggedPlace {
+	/** The key of its log, and the name under which each reach of it gives its object. */
+	readonly key: string;
+	/** The file, by path from the fixture root. */
+	readonly file: string;
+	/** The reach of index.ts's untagged chain, as the messages name it. */
+	readonly reach: string;
+}
+
+const UNTAGGED_PLACES: readonly UntaggedPlace[] = [
+	{ key: "relative", file: "node_modules/pkg-q/rel.cjs", reach: 'pkg-q\'s relative import "./rel.cjs"' },
+	{ key: "directory", file: "node_modules/pkg-s/lib/index.js", reach: 'pkg-s/lib/dot.ts\'s directory import "."' },
+	{ key: "packageImports", file: "node_modules/pkg-q/hash.cjs", reach: 'pkg-q\'s package #imports import "#hash"' },
+	{ key: "packageName", file: "node_modules/pkg-c/index.cjs", reach: 'pkg-q\'s package-name import "pkg-c"' },
+	{ key: "reexport", file: "node_modules/pkg-x/index.cjs", reach: 'pkg-q\'s export { obj as reexport } from "pkg-x"' },
+	{
+		key: "dynamicImport",
+		file: "node_modules/pkg-z/index.cjs",
+		reach: 'pkg-q\'s import("pkg-z"), called after the load returned',
+	},
+	{
+		key: "commonJsImport",
+		file: "node_modules/pkg-v/index.cjs",
+		reach: 'pkg-w\'s import("pkg-v"), in a CommonJS file, called after the load returned',
+	},
+	{
+		key: "createRequireCall",
+		file: "node_modules/pkg-y/index.cjs",
+		reach: 'pkg-q\'s createRequire(import.meta.url)("pkg-y")',
+	},
+];
+
+/**
+ * One CommonJS file under test for each {@link UNTAGGED_PLACES} entry, which
+ * only untagged files of index.ts's load reach: the entry imports pkg-p, which
+ * re-exports pkg-q, and pkg-q reaches each file in its own way. pkg-q also
+ * exports `loaders`, pkg-q/loaders.cjs, whose function for each file requires
+ * it. pkg-p is a package file that a package file imports by package name, so
+ * no tag rule reaches pkg-q or what it reaches, and no require of theirs
+ * leaves the analysis. second.ts imports every file relatively, so that its
+ * load tags them, publishes each one's object as `direct` and requireAll, its
+ * own require of each, and holds ({@link heldEntry}).
+ */
+function untaggedPlacesFiles(fixtureId: string): Record<string, string> {
+	const fromPackageQ = (file: string): string => {
+		const relative = path.posix.relative("node_modules/pkg-q", file);
+		return relative.startsWith(".") ? relative : `./${relative}`;
+	};
+	const files: Record<string, string> = {
+		"package.json": rootPackageJson("untagged-commonjs-places"),
+		"node_modules/pkg-c/package.json": commonJsPackageJson("pkg-c"),
+		"node_modules/pkg-x/package.json": commonJsPackageJson("pkg-x"),
+		"node_modules/pkg-z/package.json": commonJsPackageJson("pkg-z"),
+		"node_modules/pkg-v/package.json": commonJsPackageJson("pkg-v"),
+		"node_modules/pkg-y/package.json": commonJsPackageJson("pkg-y"),
+		"node_modules/pkg-s/package.json": JSON.stringify({ name: "pkg-s", version: "1.0.0" }),
+		"node_modules/pkg-s/lib/dot.ts": [
+			'import directory from ".";',
+			"export const objFromDirectory = directory.obj;",
+		].join("\n"),
+		"node_modules/pkg-w/package.json": commonJsPackageJson("pkg-w"),
+		"node_modules/pkg-w/index.cjs": 'module.exports = { importV: () => import("pkg-v") };',
+		"node_modules/pkg-q/package.json": packageJson(
+			"pkg-q",
+			{ ".": "./index.ts" },
+			{ imports: { "#hash": "./hash.cjs" } },
+		),
+		"node_modules/pkg-q/loaders.cjs": [
+			"module.exports = {",
+			...UNTAGGED_PLACES.map(place => `\t${place.key}: () => require(${JSON.stringify(fromPackageQ(place.file))}),`),
+			"};",
+		].join("\n"),
+		"node_modules/pkg-q/index.ts": [
+			'import { createRequire } from "node:module";',
+			'import rel from "./rel.cjs";',
+			'import hashed from "#hash";',
+			'import c from "pkg-c";',
+			'import { objFromDirectory } from "pkg-s/lib/dot.ts";',
+			'import w from "pkg-w";',
+			'import loaders from "./loaders.cjs";',
+			'export { obj as reexport } from "pkg-x";',
+			"export const relative = rel.obj;",
+			"export const directory = objFromDirectory;",
+			"export const packageImports = hashed.obj;",
+			"export const packageName = c.obj;",
+			'export const createRequireCall = createRequire(import.meta.url)("pkg-y").obj;',
+			'export function dynamicImport() { return import("pkg-z"); }',
+			"export function commonJsImport() { return w.importV(); }",
+			"export { loaders };",
+		].join("\n"),
+		"node_modules/pkg-p/package.json": packageJson("pkg-p", { ".": "./index.ts" }),
+		"node_modules/pkg-p/index.ts": 'export * from "pkg-q";',
+		"index.ts": ['export * from "pkg-p";', ENTRY_DEFAULT_EXPORT].join("\n"),
+		"second.ts": heldEntry(
+			fixtureId,
+			[
+				...UNTAGGED_PLACES.map(place => `import ${place.key} from ${JSON.stringify(`./${place.file}`)};`),
+				`export const direct = { ${UNTAGGED_PLACES.map(place => `${place.key}: ${place.key}.obj`).join(", ")} };`,
+				`export function requireAll() { return { ${UNTAGGED_PLACES.map(place => `${place.key}: require(${JSON.stringify(`./${place.file}`)}).obj`).join(", ")} }; }`,
+			],
+			"direct, requireAll",
+		),
+	};
+	for (const place of UNTAGGED_PLACES) {
+		files[place.file] = [
+			recordEvaluation(`${fixtureId}.${place.key}`, "__filename"),
+			"module.exports = { obj: {} };",
+		].join("\n");
+	}
+	return files;
+}
+
+/** How many evaluations of each {@link UNTAGGED_PLACES} file the logs of `fixtureId` hold, by key. */
+function placeEvaluations(fixtureId: string): Record<string, number> {
+	return Object.fromEntries(
+		UNTAGGED_PLACES.map(place => [place.key, evaluations(`${fixtureId}.${place.key}`).length]),
+	);
+}
+
+/** The evaluations of each {@link UNTAGGED_PLACES} file since `mark`, a {@link placeEvaluations} result. */
+function placeEvaluationsSince(fixtureId: string, mark: Record<string, number>): Record<string, number> {
+	const now = placeEvaluations(fixtureId);
+	return Object.fromEntries(UNTAGGED_PLACES.map(place => [place.key, (now[place.key] ?? 0) - (mark[place.key] ?? 0)]));
+}
+
+/**
+ * The object of each {@link UNTAGGED_PLACES} file as index.ts's untagged reach
+ * of it got it ({@link untaggedPlacesFiles}), calling the reaches that the
+ * entry exports as functions.
+ */
+async function untaggedPlaceReaches(mod: Record<string, unknown>): Promise<Record<string, unknown>> {
+	const reached: Record<string, unknown> = {};
+	for (const place of UNTAGGED_PLACES) {
+		const reach = mod[place.key];
+		if (typeof reach !== "function") {
+			reached[place.key] = reach;
+			continue;
+		}
+		const namespace: unknown = await reach();
+		assert(isRecord(namespace) && isRecord(namespace.default), `${place.reach} got no module`);
+		reached[place.key] = namespace.default.obj;
+	}
+	return reached;
+}
+
+/** The object of each {@link UNTAGGED_PLACES} file as pkg-q/loaders.cjs's require of it gets it. */
+function ownedPlaceReaches(mod: Record<string, unknown>): Record<string, unknown> {
+	const loaders = mod.loaders;
+	assert(isRecord(loaders), "the entry exports no loaders");
+	return Object.fromEntries(UNTAGGED_PLACES.map(place => [place.key, callReach(loaders, place.key).obj]));
+}
+
+/** Host code's require of each {@link UNTAGGED_PLACES} file by its absolute path under `dir` ({@link hostRequire}). */
+function hostPlaceReaches(dir: string): Record<string, unknown> {
+	return Object.fromEntries(UNTAGGED_PLACES.map(place => [place.key, hostRequire(path.join(dir, place.file)).obj]));
+}
+
+/**
+ * tool.cjs, a CommonJS file under test that a `reload: false` load imports as
+ * its entry: it exports requireTarget, which requires tool.cjs again through
+ * helper.cjs, a CommonJS file that tool.cjs requires. second.ts imports
+ * tool.cjs, so that its load tags it, and holds ({@link heldEntry}).
+ */
+function untaggedCommonJsEntryFiles(fixtureId: string): Record<string, string> {
+	return {
+		"package.json": rootPackageJson("untagged-commonjs-entry"),
+		"tool.cjs": [
+			recordEvaluation(fixtureId, "__filename"),
+			'const helper = require("./helper.cjs");',
+			"module.exports = { obj: {}, requireTarget: () => helper.requireTool() };",
+		].join("\n"),
+		"helper.cjs": 'module.exports = { requireTool: () => require("./tool.cjs") };',
+		"second.ts": heldEntry(
+			fixtureId,
+			[
+				'import tool from "./tool.cjs";',
+				"export const direct = tool.obj;",
+				'export function requireTarget() { return require("./tool.cjs"); }',
+			],
+			"direct, requireTarget",
+		),
+	};
+}
+
+/**
+ * index.ts, an ES module that a `reload: false` load imports untagged, imports
+ * pkg-c by package name and exports requireTarget, which requires pkg-c with a
+ * computed name through `requireCall`, Bun's `require` or `import.meta.require`
+ * of the module: the rewrite pins no specifier for that call. second.ts
+ * imports pkg-c, so that its load tags it, and holds ({@link heldEntryImportingC}).
+ */
+function untaggedModuleRequireFiles(
+	fixtureId: string,
+	requireCall: "require" | "import.meta.require",
+): Record<string, string> {
+	return {
+		"package.json": rootPackageJson("untagged-module-require"),
+		...commonJsPackageC(fixtureId),
+		"index.ts": [
+			'import c from "pkg-c";',
+			'const name = ["pkg", "c"].join("-");',
+			"export const direct = c.obj;",
+			`export function requireTarget() { return ${requireCall}(name); }`,
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n"),
+		"second.ts": heldEntryImportingC(fixtureId),
+	};
+}
+
+/** Load `entry` with `reload: false`, so that every file of its graph is untagged. */
+async function loadUntaggedRecord(entry: string): Promise<Record<string, unknown>> {
+	const loaded = await loadLegacyPiModule(entry, { reload: false });
+	assert(isRecord(loaded));
+	return loaded;
+}
+
+/**
+ * The shape of {@link untaggedRequirerFiles} with pkg-e, an ESM file under
+ * test, in place of pkg-c: pkg-q imports pkg-e and pkg-d, a CommonJS package
+ * whose loadE requires it, and the entry imports pkg-p, which re-exports
+ * pkg-q's objFromE and loadE, so no tag rule reaches pkg-q, pkg-d or pkg-e.
+ * second.ts imports pkg-e by package name, so that its load tags it, and
+ * publishes pkg-e's object and requireTarget, its own require of pkg-e, while
+ * it holds ({@link heldEntry}).
+ */
+function untaggedEsmRequirerFiles(fixtureId: string): Record<string, string> {
+	return {
+		"package.json": rootPackageJson("untagged-esm-requirer"),
+		"node_modules/pkg-e/package.json": packageJson("pkg-e", { ".": "./index.ts" }),
+		"node_modules/pkg-e/index.ts": esmFileUnderTest(fixtureId),
+		"node_modules/pkg-d/package.json": commonJsPackageJson("pkg-d"),
+		"node_modules/pkg-d/index.cjs": 'module.exports = { loadE: () => require("pkg-e") };',
+		"node_modules/pkg-p/package.json": packageJson("pkg-p", { ".": "./index.ts" }),
+		"node_modules/pkg-p/index.ts": 'export { objFromE, loadE } from "pkg-q";',
+		"node_modules/pkg-q/package.json": packageJson("pkg-q", { ".": "./index.ts" }),
+		"node_modules/pkg-q/index.ts": [
+			'import { obj } from "pkg-e";',
+			'import d from "pkg-d";',
+			"export const objFromE = obj;",
+			"export const loadE = d.loadE;",
+		].join("\n"),
+		"index.ts": [
+			'import { objFromE, loadE } from "pkg-p";',
+			"export const direct = objFromE;",
+			"export const requireTarget = loadE;",
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n"),
+		"second.ts": heldEntry(
+			fixtureId,
+			[
+				'import { obj } from "pkg-e";',
+				"export const direct = obj;",
+				'export function requireTarget() { return require("pkg-e"); }',
+			],
+			"direct, requireTarget",
+		),
+	};
+}
+
+/**
+ * An overlap row in which one load reaches a file untagged before second.ts's
+ * load, which tags the file, starts and holds at its top-level await, in the
+ * order of the row of fixture I72 ({@link expectUntaggedReachBeforeTaggingLoad}).
+ */
+interface UntaggedReachFirstRow {
+	readonly fixtureId: string;
+	/** The fixture root; its second.ts is a {@link heldEntry} that tags the file and publishes `direct` and `requireTarget`. */
+	readonly dir: string;
+	/** The file under test, by path from `dir`. */
+	readonly file: string;
+	/** Run the first load: it reaches the file untagged and exports `requireTarget`, its owned require of the file. */
+	readonly loadFirst: () => Promise<Record<string, unknown>>;
+	/** The first load's export that holds the file's object as its untagged reach got it. */
+	readonly untaggedExport: string;
+	/** The first load, as the messages name it. */
+	readonly firstLoad: string;
+	/** The first load's untagged reach of the file, as the messages name it. */
+	readonly untaggedReach: string;
+	/** The first load's owned require of the file, as the messages name it. */
+	readonly ownedRequire: string;
+	/** second.ts's require of the file, as the messages name it. */
+	readonly taggedRequire: string;
+}
+
+/**
+ * Run an {@link UntaggedReachFirstRow} and check each step before, while and
+ * after second.ts's load is in flight: the first load and its owned require;
+ * second.ts's load; while it holds, both loads' owned requires and host code's
+ * require of the file by its absolute path; once it settled, all three again.
+ * Each step's evaluations of the file and the objects it got are checked.
+ */
+async function expectUntaggedReachBeforeTaggingLoad(row: UntaggedReachFirstRow): Promise<void> {
+	const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+	const { fixtureId, file, firstLoad, untaggedReach, ownedRequire, taggedRequire } = row;
+	const target = path.join(row.dir, file);
+	const start = evaluations(fixtureId).length;
+
+	// The first load holds its untagged record before second.ts's load starts.
+	const { result: first, added: firstAdded } = await counting(fixtureId, row.loadFirst);
+	const untagged = first[row.untaggedExport];
+	const { result: requiredBefore, added: addedBefore } = await counting(fixtureId, async () =>
+		requireTargetAfterLoad(first),
+	);
+	expect(
+		firstAdded,
+		`${oneRecord}: ${firstLoad} must evaluate ${file} once, for ${untaggedReach}: ${JSON.stringify(firstAdded)}`,
+	).toHaveLength(1);
+	expect(
+		requiredBefore.obj,
+		`${ownedRecord}: before second.ts's load started, ${ownedRequire} got another ${file} object than ${untaggedReach}`,
+	).toBe(untagged);
+	expect(
+		addedBefore,
+		`${ownedRecord}: before second.ts's load started, ${ownedRequire} evaluated ${file} again`,
+	).toEqual([]);
+
+	// second.ts's load tags the file and holds at its top-level await.
+	const { result: held, added: addedBySecond } = await counting(fixtureId, () =>
+		holdLoad(fixtureId, path.join(row.dir, "second.ts")),
+	);
+	let requiredDuring: Record<string, unknown>;
+	let secondRequiredDuring: Record<string, unknown>;
+	let addedByOwnedDuring: string[];
+	let hostDuring: Record<string, unknown>;
+	let addedByHostDuring: string[];
+	try {
+		const beforeOwned = evaluations(fixtureId).length;
+		requiredDuring = requireTargetAfterLoad(first);
+		secondRequiredDuring = requireTargetAfterLoad(held.pending);
+		addedByOwnedDuring = evaluations(fixtureId).slice(beforeOwned);
+		// Host code reaches the file by its absolute path while second.ts's load waits.
+		const beforeHost = evaluations(fixtureId).length;
+		hostDuring = hostRequire(target);
+		addedByHostDuring = evaluations(fixtureId).slice(beforeHost);
+	} finally {
+		held.release();
+	}
+	const second = await held.settled;
+	const beforeOwnedAfter = evaluations(fixtureId).length;
+	const requiredAfter = requireTargetAfterLoad(first);
+	const secondRequiredAfter = requireTargetAfterLoad(second);
+	const addedByOwnedAfter = evaluations(fixtureId).slice(beforeOwnedAfter);
+	const beforeHostAfter = evaluations(fixtureId).length;
+	const hostAfter = hostRequire(target);
+	const addedByHostAfter = evaluations(fixtureId).slice(beforeHostAfter);
+
+	const secondLog = JSON.stringify(addedBySecond);
+	expect(
+		addedBySecond,
+		`${taggedOnce}: second.ts's load, which tags ${file}, must evaluate it once, for its own record: ${secondLog}`,
+	).toHaveLength(1);
+	expect(
+		secondRequiredDuring.obj,
+		`${ownedRecord}: second.ts's pending ${taggedRequire} got another ${file} object than its tagged import`,
+	).toBe(held.pending.direct);
+	expect(
+		requiredDuring.obj,
+		`${ownedRecord}: while second.ts's load, which tags ${file}, was in flight, ${ownedRequire} got another ${file} object than ${untaggedReach}. Evaluations in second.ts's load: ${secondLog}`,
+	).toBe(untagged);
+	expect(
+		addedByOwnedDuring,
+		`${ownedRecord}: the owned require calls while second.ts's load was in flight evaluated ${file} again`,
+	).toEqual([]);
+	expect(
+		addedByHostDuring,
+		`${noThirdRecord}: host code's require of ${file} while second.ts's load was in flight evaluated it`,
+	).toEqual([]);
+	expect(
+		hostDuring.obj,
+		`${unownedTagger}: host code's require of ${file} while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import`,
+	).toBe(held.pending.direct);
+	expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
+		held.pending.direct,
+	);
+	expect(
+		secondRequiredAfter.obj,
+		`${ownedRecord}: second.ts's settled ${taggedRequire} got another ${file} object than its import`,
+	).toBe(held.pending.direct);
+	expect(
+		requiredAfter.obj,
+		`${ownedRecord}: after second.ts's load settled, ${ownedRequire} got another ${file} object than ${untaggedReach}`,
+	).toBe(untagged);
+	expect(
+		addedByOwnedAfter,
+		`${ownedRecord}: the owned require calls after second.ts's load settled evaluated ${file} again`,
+	).toEqual([]);
+	expect(
+		addedByHostAfter,
+		`${noThirdRecord}: host code's require of ${file} after second.ts's load settled evaluated it`,
+	).toEqual([]);
+	expect(
+		hostAfter.obj === untagged || hostAfter.obj === held.pending.direct,
+		`${noThirdRecord}: host code's require of ${file} after second.ts's load settled got the ${file} object of neither load`,
+	).toBe(true);
+	expect(
+		evaluations(fixtureId).slice(start),
+		`${noThirdRecord}: the two loads must evaluate ${file} once each, and no other reach may evaluate it`,
+	).toHaveLength(2);
+}
 
 describe("one legacy extension load evaluates each source file once", () => {
 	describe("a file two imports reach", () => {
@@ -3097,6 +3517,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
 		it("gives an untagged CommonJS file's import and owned require one record, and an unowned require no third, before, while and after another load that tags the file is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(
@@ -3209,6 +3632,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toHaveLength(2);
 		});
 
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
 		it("gives an untagged CommonJS file's import and owned require one record, and an unowned require the in-flight tagging load's record, when the load first reaches the file while another load that tags it is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(
@@ -3222,15 +3648,19 @@ describe("one legacy extension load evaluates each source file once", () => {
 				holdLoad("I75", path.join(dir, "second.ts")),
 			);
 			let secondRequiredBefore: Record<string, unknown>;
+			let addedBySecondRequireBefore: string[];
 			let first: Record<string, unknown>;
 			let addedByFirst: string[];
 			let requiredDuring: Record<string, unknown>;
 			let addedByLoadC: string[];
 			let secondRequiredDuring: Record<string, unknown>;
+			let addedBySecondRequireDuring: string[];
 			let hostDuring: Record<string, unknown>;
 			let addedByHostDuring: string[];
 			try {
+				const beforeSecondRequire = evaluations("I75").length;
 				secondRequiredBefore = requireTargetAfterLoad(held.pending);
+				addedBySecondRequireBefore = evaluations("I75").slice(beforeSecondRequire);
 				// index.ts's load first reaches pkg-c while second.ts's load waits: by its import chain, then by pkg-d's loadC.
 				const counted = await counting("I75", () => loadRecord(path.join(dir, "index.ts")));
 				first = counted.result;
@@ -3238,7 +3668,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 				const beforeLoadC = evaluations("I75").length;
 				requiredDuring = requireTargetAfterLoad(first);
 				addedByLoadC = evaluations("I75").slice(beforeLoadC);
+				const beforeSecondRequireDuring = evaluations("I75").length;
 				secondRequiredDuring = requireTargetAfterLoad(held.pending);
+				addedBySecondRequireDuring = evaluations("I75").slice(beforeSecondRequireDuring);
 				// Host code reaches pkg-c by its absolute path while second.ts's load waits.
 				const beforeHost = evaluations("I75").length;
 				hostDuring = hostRequire(target);
@@ -3265,6 +3697,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${ownedRecord}: before index.ts's load started, second.ts's pending require("pkg-c") got another pkg-c/index.cjs object than its tagged import`,
 			).toBe(held.pending.direct);
 			expect(
+				addedBySecondRequireBefore,
+				`${ownedRecord}: before index.ts's load started, second.ts's pending require("pkg-c") evaluated pkg-c again`,
+			).toEqual([]);
+			expect(
 				requiredDuring.obj,
 				`${ownedRecord}: index.ts's load first reached pkg-c while second.ts's load, which tags it, was in flight, and pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's untagged import in index.ts's load. Evaluations by index.ts's load and by its loadC: ${firstLog}`,
 			).toBe(first.direct);
@@ -3276,6 +3712,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 				secondRequiredDuring.obj,
 				`${ownedRecord}: while index.ts's load ran, second.ts's pending require("pkg-c") got another pkg-c/index.cjs object than its tagged import`,
 			).toBe(held.pending.direct);
+			expect(
+				addedBySecondRequireDuring,
+				`${ownedRecord}: while index.ts's load ran, second.ts's pending require("pkg-c") evaluated pkg-c again`,
+			).toEqual([]);
 			expect(
 				addedByHostDuring,
 				`${noThirdRecord}: host code's require of pkg-c/index.cjs while second.ts's load was in flight evaluated it`,
@@ -3314,6 +3754,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toBeLessThanOrEqual(2);
 		});
 
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
 		it("gives a load's untagged chain one record of a CommonJS file and of the file it requires, and an unowned require the in-flight tagging load's records, when the chain first reaches the file while another load that tags both is in flight", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(
@@ -3354,6 +3797,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const bySecond = addedSince(beforeSecond);
 			let secondRequiredC: Record<string, unknown>;
 			let secondRequiredD: Record<string, unknown>;
+			let bySecondRequires: { c: number; d: number };
 			let importedDuring: Record<string, unknown>;
 			let byImport: { c: number; d: number };
 			let requiredC: Record<string, unknown>;
@@ -3363,8 +3807,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 			let hostD: Record<string, unknown>;
 			let byHost: { c: number; d: number };
 			try {
+				const beforeSecondRequires = logged();
 				secondRequiredC = callReach(held.pending, "requireTarget");
 				secondRequiredD = callReach(held.pending, "requireD");
+				bySecondRequires = addedSince(beforeSecondRequires);
 				// index.ts's load first reaches pkg-c while second.ts's load waits: by its lazy import, then by pkg-r's loadC.
 				const beforeImport = logged();
 				importedDuring = await importedC(first);
@@ -3407,6 +3853,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 				secondRequiredD.obj,
 				`${ownedRecord}: second.ts's pending require("pkg-c/d.cjs") got another d.cjs object than pkg-c's require of it in second.ts's load`,
 			).toBe(held.pending.dFromC);
+			expect(
+				bySecondRequires,
+				`${ownedRecord}: second.ts's pending requires of pkg-c and pkg-c/d.cjs evaluated a file again`,
+			).toEqual({ c: 0, d: 0 });
 			expect(
 				dObjectOf(importedDuring),
 				`${oneRecord}: index.ts's importC first reached pkg-c while second.ts's load, which tags pkg-c and d.cjs, was in flight, and the pkg-c/index.cjs it got holds another d.cjs object than pkg-q's untagged import in index.ts's load. Evaluations by index.ts's reaches: ${firstLog}`,
@@ -3490,6 +3940,319 @@ describe("one legacy extension load evaluates each source file once", () => {
 				all.c <= 2 && all.d <= 2,
 				`${noThirdRecord}: the two loads may evaluate pkg-c/index.cjs and d.cjs once each at most, and no other reach may evaluate them: ${JSON.stringify(all)}`,
 			).toBe(true);
+		});
+	});
+
+	describe("a file that one load reaches untagged while another load that tags it is in flight", () => {
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
+		it("gives each kind of untagged reach of a CommonJS file that the loader writes the load's one record, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the files is in flight", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(untaggedPlacesFiles("I77")));
+			const start = placeEvaluations("I77");
+
+			// index.ts's load holds its untagged record of each file before second.ts's load starts.
+			const first = await loadRecord(path.join(dir, "index.ts"));
+			const reached = await untaggedPlaceReaches(first);
+			const byFirst = placeEvaluationsSince("I77", start);
+			const beforeOwned = placeEvaluations("I77");
+			const ownedBefore = ownedPlaceReaches(first);
+			const byOwnedBefore = placeEvaluationsSince("I77", beforeOwned);
+			for (const { key, file, reach } of UNTAGGED_PLACES) {
+				expect(byFirst[key], `${oneRecord}: index.ts's load must evaluate ${file} once, for ${reach}`).toBe(1);
+				expect(
+					ownedBefore[key],
+					`${ownedRecord}: before second.ts's load started, pkg-q/loaders.cjs's require of ${file} in index.ts's load got another object than ${reach}`,
+				).toBe(reached[key]);
+				expect(
+					byOwnedBefore[key],
+					`${ownedRecord}: before second.ts's load started, pkg-q/loaders.cjs's require of ${file} evaluated it again`,
+				).toBe(0);
+			}
+
+			// second.ts's load tags every file and holds at its top-level await.
+			const beforeSecond = placeEvaluations("I77");
+			const held = await holdLoad("I77", path.join(dir, "second.ts"));
+			const bySecond = placeEvaluationsSince("I77", beforeSecond);
+			const tagged = held.pending.direct;
+			assert(isRecord(tagged), "second.ts published no direct objects");
+			let secondOwnedDuring: Record<string, unknown>;
+			let ownedDuring: Record<string, unknown>;
+			let byOwnedDuring: Record<string, number>;
+			let hostDuring: Record<string, unknown>;
+			let byHostDuring: Record<string, number>;
+			try {
+				const beforeOwnedDuring = placeEvaluations("I77");
+				secondOwnedDuring = callReach(held.pending, "requireAll");
+				ownedDuring = ownedPlaceReaches(first);
+				byOwnedDuring = placeEvaluationsSince("I77", beforeOwnedDuring);
+				// Host code reaches each file by its absolute path while second.ts's load waits.
+				const beforeHost = placeEvaluations("I77");
+				hostDuring = hostPlaceReaches(dir);
+				byHostDuring = placeEvaluationsSince("I77", beforeHost);
+			} finally {
+				held.release();
+			}
+			const second = await held.settled;
+			const beforeOwnedAfter = placeEvaluations("I77");
+			const secondOwnedAfter = callReach(second, "requireAll");
+			const ownedAfter = ownedPlaceReaches(first);
+			const byOwnedAfter = placeEvaluationsSince("I77", beforeOwnedAfter);
+			const beforeHostAfter = placeEvaluations("I77");
+			const hostAfter = hostPlaceReaches(dir);
+			const byHostAfter = placeEvaluationsSince("I77", beforeHostAfter);
+			const all = placeEvaluationsSince("I77", start);
+
+			for (const { key, file, reach } of UNTAGGED_PLACES) {
+				expect(
+					bySecond[key],
+					`${taggedOnce}: second.ts's load, which tags ${file}, must evaluate it once, for its own record`,
+				).toBe(1);
+				expect(
+					secondOwnedDuring[key],
+					`${ownedRecord}: second.ts's pending require of ${file} got another object than its tagged import`,
+				).toBe(tagged[key]);
+				expect(
+					ownedDuring[key],
+					`${ownedRecord}: while second.ts's load, which tags ${file}, was in flight, pkg-q/loaders.cjs's require of it in index.ts's load got another object than ${reach}`,
+				).toBe(reached[key]);
+				expect(
+					byOwnedDuring[key],
+					`${ownedRecord}: the owned requires of ${file} while second.ts's load was in flight evaluated it again`,
+				).toBe(0);
+				expect(
+					byHostDuring[key],
+					`${noThirdRecord}: host code's require of ${file} while second.ts's load was in flight evaluated it`,
+				).toBe(0);
+				expect(
+					hostDuring[key],
+					`${unownedTagger}: host code's require of ${file} while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; index.ts's load reached the file by ${reach}`,
+				).toBe(tagged[key]);
+			}
+			expect(second.direct, `${oneRecord}: second.ts's imports changed objects when its await settled`).toBe(tagged);
+			for (const { key, file, reach } of UNTAGGED_PLACES) {
+				expect(
+					secondOwnedAfter[key],
+					`${ownedRecord}: second.ts's settled require of ${file} got another object than its import`,
+				).toBe(tagged[key]);
+				expect(
+					ownedAfter[key],
+					`${ownedRecord}: after second.ts's load settled, pkg-q/loaders.cjs's require of ${file} in index.ts's load got another object than ${reach}`,
+				).toBe(reached[key]);
+				expect(
+					byOwnedAfter[key],
+					`${ownedRecord}: the owned requires of ${file} after second.ts's load settled evaluated it again`,
+				).toBe(0);
+				expect(
+					byHostAfter[key],
+					`${noThirdRecord}: host code's require of ${file} after second.ts's load settled evaluated it`,
+				).toBe(0);
+				expect(
+					hostAfter[key] === reached[key] || hostAfter[key] === tagged[key],
+					`${noThirdRecord}: host code's require of ${file} after second.ts's load settled got the object of neither load`,
+				).toBe(true);
+				expect(
+					all[key],
+					`${noThirdRecord}: the two loads must evaluate ${file} once each, and no other reach may evaluate it`,
+				).toBe(2);
+			}
+		});
+
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
+		it("gives a reload: false load's CommonJS entry and its owned require one record, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the entry is in flight", async () => {
+			const dir = await fs.realpath(await writePackage(untaggedCommonJsEntryFiles("I78")));
+
+			await expectUntaggedReachBeforeTaggingLoad({
+				fixtureId: "I78",
+				dir,
+				file: "tool.cjs",
+				loadFirst: () => loadUntaggedRecord(path.join(dir, "tool.cjs")),
+				untaggedExport: "obj",
+				firstLoad: "tool.cjs's reload: false load",
+				untaggedReach: "the load's untagged import of its entry tool.cjs",
+				ownedRequire: 'helper.cjs\'s require("./tool.cjs") in the reload: false load',
+				taggedRequire: 'require("./tool.cjs")',
+			});
+		});
+
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
+		it("gives an untagged ES module's Bun require of a computed name the load's record of a CommonJS file, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the file is in flight", async () => {
+			const dir = await fs.realpath(await writePackage(untaggedModuleRequireFiles("I79", "require")));
+
+			await expectUntaggedReachBeforeTaggingLoad({
+				fixtureId: "I79",
+				dir,
+				file: "node_modules/pkg-c/index.cjs",
+				loadFirst: () => loadUntaggedRecord(path.join(dir, "index.ts")),
+				untaggedExport: "direct",
+				firstLoad: "index.ts's reload: false load",
+				untaggedReach: 'index.ts\'s untagged package-name import "pkg-c"',
+				ownedRequire: "index.ts's Bun require of a computed name in requireTarget",
+				taggedRequire: 'require("pkg-c")',
+			});
+		});
+
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
+		it("gives an untagged ES module's import.meta.require of a computed name the load's record of a CommonJS file, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the file is in flight", async () => {
+			const dir = await fs.realpath(await writePackage(untaggedModuleRequireFiles("I80", "import.meta.require")));
+
+			await expectUntaggedReachBeforeTaggingLoad({
+				fixtureId: "I80",
+				dir,
+				file: "node_modules/pkg-c/index.cjs",
+				loadFirst: () => loadUntaggedRecord(path.join(dir, "index.ts")),
+				untaggedExport: "direct",
+				firstLoad: "index.ts's reload: false load",
+				untaggedReach: 'index.ts\'s untagged package-name import "pkg-c"',
+				ownedRequire: "index.ts's import.meta.require of a computed name in requireTarget",
+				taggedRequire: 'require("pkg-c")',
+			});
+		});
+
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
+		it("gives an untagged ES module's import and owned require one record, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the file is in flight", async () => {
+			const dir = await fs.realpath(await writePackage(untaggedEsmRequirerFiles("I81")));
+
+			await expectUntaggedReachBeforeTaggingLoad({
+				fixtureId: "I81",
+				dir,
+				file: "node_modules/pkg-e/index.ts",
+				loadFirst: () => loadRecord(path.join(dir, "index.ts")),
+				untaggedExport: "direct",
+				firstLoad: "index.ts's load",
+				untaggedReach: "pkg-q's untagged import of pkg-e in index.ts's load",
+				ownedRequire: "pkg-d's require(\"pkg-e\") in index.ts's loadE",
+				taggedRequire: 'require("pkg-e")',
+			});
+		});
+
+		// "With one load in flight, it shares that load's evaluation, as it does at
+		// H. When two loads that tag the file are in flight, it uses the evaluation
+		// of the load that started first and makes no third evaluation."
+		it("gives an untagged ES module's import and owned require one record, and an unowned require the in-flight tagging load's record, when the load first reaches the file while another load that tags it is in flight", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(untaggedEsmRequirerFiles("I82")));
+			const target = path.join(dir, "node_modules/pkg-e/index.ts");
+			const start = evaluations("I82").length;
+
+			// second.ts's load tags pkg-e and holds at its top-level await before index.ts's load starts.
+			const { result: held, added: addedBySecond } = await counting("I82", () =>
+				holdLoad("I82", path.join(dir, "second.ts")),
+			);
+			let secondRequiredBefore: Record<string, unknown>;
+			let addedBySecondRequireBefore: string[];
+			let first: Record<string, unknown>;
+			let addedByFirst: string[];
+			let requiredDuring: Record<string, unknown>;
+			let addedByLoadE: string[];
+			let secondRequiredDuring: Record<string, unknown>;
+			let addedBySecondRequireDuring: string[];
+			let hostDuring: Record<string, unknown>;
+			let addedByHostDuring: string[];
+			try {
+				const beforeSecondRequire = evaluations("I82").length;
+				secondRequiredBefore = requireTargetAfterLoad(held.pending);
+				addedBySecondRequireBefore = evaluations("I82").slice(beforeSecondRequire);
+				// index.ts's load first reaches pkg-e while second.ts's load waits: by its import chain, then by pkg-d's loadE.
+				const counted = await counting("I82", () => loadRecord(path.join(dir, "index.ts")));
+				first = counted.result;
+				addedByFirst = counted.added;
+				const beforeLoadE = evaluations("I82").length;
+				requiredDuring = requireTargetAfterLoad(first);
+				addedByLoadE = evaluations("I82").slice(beforeLoadE);
+				const beforeSecondRequireDuring = evaluations("I82").length;
+				secondRequiredDuring = requireTargetAfterLoad(held.pending);
+				addedBySecondRequireDuring = evaluations("I82").slice(beforeSecondRequireDuring);
+				// Host code reaches pkg-e by its absolute path while second.ts's load waits.
+				const beforeHost = evaluations("I82").length;
+				hostDuring = hostRequire(target);
+				addedByHostDuring = evaluations("I82").slice(beforeHost);
+			} finally {
+				held.release();
+			}
+			const second = await held.settled;
+			const beforeOwnedAfter = evaluations("I82").length;
+			const requiredAfter = requireTargetAfterLoad(first);
+			const secondRequiredAfter = requireTargetAfterLoad(second);
+			const addedByOwnedAfter = evaluations("I82").slice(beforeOwnedAfter);
+			const beforeHostAfter = evaluations("I82").length;
+			const hostAfter = hostRequire(target);
+			const addedByHostAfter = evaluations("I82").slice(beforeHostAfter);
+
+			const firstLog = JSON.stringify({ load: addedByFirst, loadE: addedByLoadE });
+			expect(
+				addedBySecond,
+				`${taggedOnce}: second.ts's load, which tags pkg-e, must evaluate pkg-e/index.ts once, for its own record: ${JSON.stringify(addedBySecond)}`,
+			).toHaveLength(1);
+			expect(
+				secondRequiredBefore.obj,
+				`${ownedRecord}: before index.ts's load started, second.ts's pending require("pkg-e") got another pkg-e/index.ts object than its tagged import`,
+			).toBe(held.pending.direct);
+			expect(
+				addedBySecondRequireBefore,
+				`${ownedRecord}: before index.ts's load started, second.ts's pending require("pkg-e") evaluated pkg-e again`,
+			).toEqual([]);
+			expect(
+				requiredDuring.obj,
+				`${ownedRecord}: index.ts's load first reached pkg-e while second.ts's load, which tags it, was in flight, and pkg-d's require("pkg-e") in index.ts's loadE got another pkg-e/index.ts object than pkg-q's untagged import in index.ts's load. Evaluations by index.ts's load and by its loadE: ${firstLog}`,
+			).toBe(first.direct);
+			expect(
+				addedByFirst.length + addedByLoadE.length,
+				`${oneRecord}: index.ts's load and its loadE evaluated pkg-e/index.ts more than once: ${firstLog}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				secondRequiredDuring.obj,
+				`${ownedRecord}: while index.ts's load ran, second.ts's pending require("pkg-e") got another pkg-e/index.ts object than its tagged import`,
+			).toBe(held.pending.direct);
+			expect(
+				addedBySecondRequireDuring,
+				`${ownedRecord}: while index.ts's load ran, second.ts's pending require("pkg-e") evaluated pkg-e again`,
+			).toEqual([]);
+			expect(
+				addedByHostDuring,
+				`${noThirdRecord}: host code's require of pkg-e/index.ts while second.ts's load was in flight evaluated it`,
+			).toEqual([]);
+			expect(
+				hostDuring.obj,
+				`${unownedTagger}: host code's require of pkg-e/index.ts while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import. Evaluations by index.ts's load and by its loadE: ${firstLog}`,
+			).toBe(held.pending.direct);
+			expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
+				held.pending.direct,
+			);
+			expect(
+				secondRequiredAfter.obj,
+				`${ownedRecord}: second.ts's settled require("pkg-e") got another pkg-e/index.ts object than its import`,
+			).toBe(held.pending.direct);
+			expect(
+				requiredAfter.obj,
+				`${ownedRecord}: after second.ts's load settled, pkg-d's require("pkg-e") in index.ts's loadE got another pkg-e/index.ts object than pkg-q's untagged import in index.ts's load`,
+			).toBe(first.direct);
+			expect(
+				addedByOwnedAfter,
+				`${ownedRecord}: the owned require calls after second.ts's load settled evaluated pkg-e again`,
+			).toEqual([]);
+			expect(
+				addedByHostAfter,
+				`${noThirdRecord}: host code's require of pkg-e/index.ts after second.ts's load settled evaluated it`,
+			).toEqual([]);
+			expect(
+				hostAfter.obj === first.direct || hostAfter.obj === held.pending.direct,
+				`${noThirdRecord}: host code's require of pkg-e/index.ts after second.ts's load settled got the pkg-e/index.ts object of neither load`,
+			).toBe(true);
+			const all = evaluations("I82").slice(start);
+			expect(
+				all.length,
+				`${noThirdRecord}: the two loads may evaluate pkg-e/index.ts once each at most, and no other reach may evaluate it: ${JSON.stringify(all)}`,
+			).toBeLessThanOrEqual(2);
 		});
 	});
 });
