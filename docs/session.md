@@ -526,7 +526,8 @@ effort rules as other session metadata.
 `isolated: true` marks an isolation-worktree child that cannot be cold-revived.
 `skills` is present when the subagent's agent definition declares a `skills` allowlist: it names
 every skill the subagent was given, and `hiddenSkills` names those kept out of its `<skills>`
-listing. Cold revival restores exactly these skills by name instead of rediscovering every skill.
+listing. Cold revival restores exactly these skills by name instead of taking the live parent's
+skills.
 Anonymized exports replace both with placeholders.
 `mountedTools` names the entries of `tools` presented as tool commands rather than top-level
 tools; cold revival mounts them again, so the revived session sends the same tool list and tool
