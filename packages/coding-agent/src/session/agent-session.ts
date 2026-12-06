@@ -5118,16 +5118,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Drops queued `todo-error-reminder`s superseded by a successful `todo` call.
+	 * Drops `todo-error-reminder`s superseded by a successful `todo` call, from the queue and from the put-back
+	 * candidates of hidden takes that still hold them. Held takes count first, the oldest take first, then the queue:
+	 * the queue as it would be without the takes.
 	 * Exact retries clear every matching failure. Otherwise the call is treated
 	 * as a corrected retry of the oldest outstanding failure with the same op
 	 * (placeholder task text, missing items, ...); failures of other ops stay queued.
 	 */
 	#dropSupersededTodoReminders(retry: Record<string, unknown>, op: string | undefined): void {
 		const reminders: Array<{ message: CustomMessage; details: Record<string, unknown> }> = [];
-		for (const message of this.#pendingNextTurnMessages) {
-			if (message.customType === "todo-error-reminder" && isRecord(message.details)) {
-				reminders.push({ message, details: message.details });
+		const outstanding: (readonly CustomMessage[])[] = Array.from(this.#heldNextTurnBatches, batch => batch.messages);
+		outstanding.push(this.#pendingNextTurnMessages);
+		for (const messages of outstanding) {
+			for (const message of messages) {
+				if (message.customType === "todo-error-reminder" && isRecord(message.details)) {
+					reminders.push({ message, details: message.details });
+				}
 			}
 		}
 		const exact = reminders.filter(({ details }) => {
