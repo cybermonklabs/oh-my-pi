@@ -4735,7 +4735,6 @@ pub(crate) use testing::{Refused, Refusing, on_path, run_extra_with};
 #[cfg(all(test, target_os = "linux"))]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
 pub(crate) use testing::{SHOW_ARGS, exec_limits, exec_refusal, lines_run};
-#[cfg(all(test, unix))]
 #[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
 pub(crate) use testing::sleeper;
 
