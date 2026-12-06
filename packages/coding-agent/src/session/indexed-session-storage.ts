@@ -4,6 +4,7 @@ import {
 	directChildKeyName,
 	SessionWriteConflictError,
 	type SessionStorage,
+	type SessionStorageScope,
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
@@ -31,6 +32,7 @@ export interface SessionStorageIndexEntry {
 export interface SessionStorageBackend {
 	init(): Promise<void>;
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>>;
+	loadIndexScope?(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<Iterable<SessionStorageIndexEntry>>;
 	readFull(path: string): Promise<string | null>;
 	readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
 	/**
