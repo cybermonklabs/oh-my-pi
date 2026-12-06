@@ -23,6 +23,19 @@ pub(crate) enum Backrefs {
 	Unsupported,
 }
 
+/// What a BRE's `\|` is to the check of which group a back-reference may
+/// name ([`ClosedGroups`]). The engine reads it as an alternation either way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code, reason = "each variant is used by a different utility feature")]
+pub(crate) enum Bar {
+	/// An alternative starts, as GNU grep, nl and sed read it:
+	/// `\(a\)\|\(b\)\1` is refused.
+	Alternative,
+	/// Nothing starts, as GNU sed 4.9 reads it under `--posix`, where `\|` is
+	/// no operator: `\(a\)\|\(b\)\1` names group 1, closed before it.
+	Plain,
+}
+
 /// What a BRE `\{` with nothing to repeat is, which the GNU tools read apart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code, reason = "each variant is used by a different utility feature")]
@@ -302,7 +315,8 @@ fn fetch_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> (Count, 
 /// Which of groups 1 to 9 a back-reference may name at a point of a pattern,
 /// BRE or ERE: as glibc reads it, only a group closed before it in its own
 /// alternative, so `\(a\)\|\(b\)\1` and `\(a\1\)` are refused, while a group
-/// closed in an alternative of a group that has closed counts.
+/// closed in an alternative of a group that has closed counts. Where `\|`
+/// starts no alternative ([`Bar::Plain`]), the first is not refused.
 struct ClosedGroups {
 	/// The groups opened so far.
 	opened:       u32,
@@ -391,6 +405,7 @@ impl ClosedGroups {
 pub(crate) fn bre_to_ere(
 	pattern: &str,
 	backrefs: Backrefs,
+	bar: Bar,
 	lone_brace: LoneBrace,
 	haystack: Haystack,
 	escape_interval: EscapeInterval,
@@ -472,7 +487,9 @@ pub(crate) fn bre_to_ere(
 				Some('|') => {
 					chars.next();
 					result.push('|'); // Alternation operator
-					closed.alternate();
+					if bar == Bar::Alternative {
+						closed.alternate();
+					}
 					(branch_anchored, branch_word) =
 						group_anchored.last().copied().unwrap_or((false, false));
 					has_atom = false;
@@ -2042,6 +2059,7 @@ mod tests {
 		bre_to_ere(
 			pattern,
 			Backrefs::Supported,
+			Bar::Alternative,
 			LoneBrace::Invalid,
 			Haystack::Text,
 			EscapeInterval::Text,
@@ -2112,6 +2130,29 @@ mod tests {
 		assert_eq!(ere(r"\(.\)\1\(.\)\2"), r"(.)(?:\1)(.)(?:\2)");
 	}
 
+	/// Under `sed --posix` GNU sed 4.9 reads `\|` as no operator, so a
+	/// back-reference after it may name a group closed before it:
+	/// `\(a\)\|\(b\)\1` translates there, where GNU grep and sed, reading an
+	/// alternation, refuse it. The engine still reads `|` as an alternation.
+	/// Failure mode: `sed --posix 's/\(a\)\|\(b\)\1/X/'` exited 1 with
+	/// `Invalid back reference`, where GNU sed leaves `bb` as it is.
+	#[test]
+	fn a_posix_bar_starts_no_alternative_for_back_references() {
+		let translate = |bar| {
+			bre_to_ere(
+				r"\(a\)\|\(b\)\1",
+				Backrefs::Supported,
+				bar,
+				LoneBrace::Invalid,
+				Haystack::Text,
+				EscapeInterval::Text,
+				OpenBracket::Escaped,
+			)
+		};
+		assert_eq!(translate(Bar::Alternative), Err(BreError::InvalidBackReference));
+		assert_eq!(translate(Bar::Plain), Ok(r"(a)|(b)(?:\1)".to_owned()));
+	}
+
 	#[test]
 	fn back_references_pass_through_when_the_engine_does_not() {
 		// THE PASS-THROUGH CONTRACT, stated because `grep` depends on it.
@@ -2123,6 +2164,7 @@ mod tests {
 			bre_to_ere(
 				r"\(a\)\1",
 				Backrefs::Unsupported,
+				Bar::Alternative,
 				LoneBrace::Invalid,
 				Haystack::Lines,
 				EscapeInterval::Text,
@@ -2176,6 +2218,7 @@ mod tests {
 			bre_to_ere(
 				pattern,
 				Backrefs::Supported,
+				Bar::Alternative,
 				LoneBrace::Literal,
 				Haystack::Lines,
 				EscapeInterval::Text,

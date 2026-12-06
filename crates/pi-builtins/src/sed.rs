@@ -1391,12 +1391,20 @@ fn translate_regex(
 	crate::bre::bre_to_ere(
 		pattern,
 		crate::bre::Backrefs::Supported,
+		bar(context),
 		crate::bre::LoneBrace::Invalid,
 		crate::bre::Haystack::Text,
 		crate::bre::EscapeInterval::Text,
 		context.open_bracket,
 	)
 	.map(Some)
+}
+
+/// What a BRE's `\|` is to its check of back-references: no operator under
+/// `--posix`, as GNU sed 4.9 reads it, where the engine still reads an
+/// alternation.
+fn bar(context: &ProcessingContext) -> crate::bre::Bar {
+	if context.posix { crate::bre::Bar::Plain } else { crate::bre::Bar::Alternative }
 }
 
 /// Compile the provided regular expression string into a corresponding engine.
@@ -1470,8 +1478,14 @@ fn compile_addr_regex(
 	{
 		return Ok(None);
 	}
-	let translated =
-		translate_bre(lines, line, pattern, crate::bre::Haystack::Lines, context.open_bracket)?;
+	let translated = translate_bre(
+		lines,
+		line,
+		pattern,
+		bar(context),
+		crate::bre::Haystack::Lines,
+		context.open_bracket,
+	)?;
 	build_regex(&translated, icase, true, context.utf8, false, escaped_u, byte_markers)
 		.map(Some)
 		.or_else(|msg| compilation_error(lines, line, msg))
@@ -1491,17 +1505,20 @@ fn utf8_reads_as_s(pattern: &str) -> bool {
 }
 
 /// The BRE `pattern` in the engine's syntax, its `` \` `` and `\'` written
-/// for `haystack` and its bracket expressions as `open_bracket` says.
+/// for `haystack`, its bracket expressions as `open_bracket` says, and its
+/// `\|` read for the check of back-references as `bar` says.
 fn translate_bre(
 	lines: &ScriptLineProvider,
 	line: &ScriptCharProvider,
 	pattern: &str,
+	bar: crate::bre::Bar,
 	haystack: crate::bre::Haystack,
 	open_bracket: crate::bre::OpenBracket,
 ) -> SedResult<String> {
 	crate::bre::bre_to_ere(
 		pattern,
 		crate::bre::Backrefs::Supported,
+		bar,
 		crate::bre::LoneBrace::Invalid,
 		haystack,
 		crate::bre::EscapeInterval::Text,

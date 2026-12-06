@@ -1013,36 +1013,67 @@ fn canonicalize_indicator_value(value: &str) -> Cow<'_, str> {
 /// colours `x\377.tar`, `*.\377` colours `x.\377` and not `x.\357\277\275`,
 /// and `*.\357\277\275` the second and not the first (coreutils 9.7,
 /// measured). For a name that is UTF-8, where `LS_COLORS` is UTF-8 or unset,
-/// lscolors matches the name, as before.
+/// lscolors matches the name, as before; the bytes are matched as lscolors
+/// matches it: the last suffix that matches wins, also where its style turns
+/// colour off, and a suffix matches without ASCII case unless another case of
+/// it ends with another style.
 pub(crate) struct SuffixStyles {
 	/// Whether `LS_COLORS` is UTF-8 or unset.
 	text:     bool,
-	/// Each suffix and its style, in the order given; the last that matches
-	/// a name wins.
-	suffixes: Vec<(Vec<u8>, Style)>,
+	/// Each suffix, in the order given.
+	suffixes: Vec<Suffix>,
+}
+
+/// One `*SUFFIX=STYLE` entry of `LS_COLORS` ([`SuffixStyles`]).
+struct Suffix {
+	bytes:    Vec<u8>,
+	/// `None` where the style turns colour off, or is none.
+	style:    Option<Style>,
+	/// Whether it matches a name without ASCII case.
+	caseless: bool,
 }
 
 impl SuffixStyles {
 	/// The suffix styles of `ls_colors`, the bytes of `LS_COLORS`.
 	pub(crate) fn new(ls_colors: Option<&[u8]>) -> Self {
-		let mut suffixes = Vec::new();
+		let mut entries: Vec<(Vec<u8>, Option<Style>)> = Vec::new();
 		for entry in ls_colors.unwrap_or_default().split(|&byte| byte == b':') {
-			let Some(equals) = entry.iter().position(|&byte| byte == b'=') else {
-				continue;
-			};
-			let (key, value) = (&entry[..equals], String::from_utf8_lossy(&entry[equals + 1..]));
-			if let Some(suffix) = key.strip_prefix(b"*")
-				&& !value.is_empty()
-				&& !value.chars().all(|c| c == '0')
-				&& let Some(style) = Style::from_ansi_sequence(&canonicalize_indicator_value(&value))
+			// As lscolors reads an entry, its style ends at the next `=`.
+			let mut parts = entry.split(|&byte| byte == b'=');
+			if let (Some(key), Some(style)) = (parts.next(), parts.next())
+				&& let Some(suffix) = key.strip_prefix(b"*")
 			{
-				suffixes.push((suffix.to_vec(), style));
+				entries.push((suffix.to_vec(), Style::from_ansi_sequence(&String::from_utf8_lossy(style))));
 			}
 		}
+		// lscolors' rule of case: the cases of a suffix match with case where
+		// the last entry of one of them has another style than the last
+		// entry of them all.
+		let lower: Vec<Vec<u8>> = entries.iter().map(|(bytes, _)| bytes.to_ascii_lowercase()).collect();
+		let caseless: Vec<bool> = {
+			let mut last_of_case: FxHashMap<&[u8], usize> = FxHashMap::default();
+			let mut last_of_all: FxHashMap<&[u8], usize> = FxHashMap::default();
+			for (i, (bytes, _)) in entries.iter().enumerate() {
+				last_of_case.insert(bytes, i);
+				last_of_all.insert(&lower[i], i);
+			}
+			let mut with_case: FxHashMap<&[u8], bool> = FxHashMap::default();
+			for &i in last_of_case.values() {
+				let differs = entries[i].1 != entries[last_of_all[lower[i].as_slice()]].1;
+				*with_case.entry(&lower[i]).or_default() |= differs;
+			}
+			lower.iter().map(|key| !with_case[key.as_slice()]).collect()
+		};
+		let suffixes = entries
+			.into_iter()
+			.zip(caseless)
+			.map(|((bytes, style), caseless)| Suffix { bytes, style, caseless })
+			.collect();
 		Self { text: ls_colors.is_none_or(|bytes| std::str::from_utf8(bytes).is_ok()), suffixes }
 	}
 
-	/// The style of the last suffix that matches `name`.
+	/// The style of the last suffix that matches `name`: `None` where none
+	/// does, or where that one turns colour off.
 	fn style_for<'c>(&'c self, colors: &'c LsColors, name: &OsStr) -> Option<&'c Style> {
 		if self.text
 			&& let Some(name) = name.to_str()
@@ -1050,7 +1081,13 @@ impl SuffixStyles {
 			return colors.style_for_str(name);
 		}
 		let name = os_bytes_lossy(name);
-		self.suffixes.iter().rev().find_map(|(suffix, style)| name.ends_with(suffix).then_some(style))
+		let matches = |suffix: &&Suffix| {
+			name.len() >= suffix.bytes.len() && {
+				let end = &name[name.len() - suffix.bytes.len()..];
+				end == suffix.bytes.as_slice() || (suffix.caseless && end.eq_ignore_ascii_case(&suffix.bytes))
+			}
+		};
+		self.suffixes.iter().rev().find(matches).and_then(|suffix| suffix.style.as_ref())
 	}
 }
 

@@ -851,20 +851,20 @@ fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
 /// leaves a bracket expression or a group open, or escapes its wrapper's `)`
 /// with a trailing `\`, can be closed by a later one, and the search then
 /// matches text that neither pattern matches alone. Each pattern is the final
-/// text the engine is given, parsed in the same wrapping and with
-/// `grep-regex`'s parser settings (nest limit 250, no octal, whitespace not
-/// ignored): a pattern whose comment would run past the wrapper's `)`, as
-/// `(?x)a#` does, fails here as it fails in the joined text. One pattern needs
-/// no check, as the joined text is its own. A parse that succeeds is no build
-/// that succeeds: the caller still builds. Each pattern gets a parser of its
-/// own, as `regex-syntax`'s parser parses one pattern (it asserts that it
-/// starts at offset 0).
+/// text the engine is given, parsed in the same wrapping and with the
+/// engine's parser settings (nest limit [`TRANSLATED_NEST_LIMIT`], no octal,
+/// whitespace not ignored): a pattern whose comment would run past the
+/// wrapper's `)`, as `(?x)a#` does, fails here as it fails in the joined text.
+/// One pattern needs no check, as the joined text is its own. A parse that
+/// succeeds is no build that succeeds: the caller still builds. Each pattern
+/// gets a parser of its own, as `regex-syntax`'s parser parses one pattern (it
+/// asserts that it starts at offset 0).
 fn unparsed_alone<P: AsRef<str>>(patterns: &[P]) -> Option<String> {
 	if patterns.len() < 2 {
 		return None;
 	}
 	let mut builder = ast::parse::ParserBuilder::new();
-	builder.nest_limit(250).octal(false).ignore_whitespace(false);
+	builder.nest_limit(TRANSLATED_NEST_LIMIT).octal(false).ignore_whitespace(false);
 	let mut wrapped = String::new();
 	patterns.iter().find_map(|pattern| {
 		wrapped.clear();
@@ -873,6 +873,56 @@ fn unparsed_alone<P: AsRef<str>>(patterns: &[P]) -> Option<String> {
 		wrapped.push(')');
 		builder.build().parse(&wrapped).err().map(|error| error.to_string())
 	})
+}
+
+/// The deepest nesting of groups, bracket expressions, repetitions,
+/// alternatives and sequences that the patterns of an ERE search may have as
+/// given: `grep-regex`'s parser's limit, past which the release refused the
+/// search ([`nested_too_deep`]). The release searched a BRE nested past it as
+/// its own text ([`build_default_matcher`]).
+const NEST_LIMIT: u32 = 250;
+
+/// The nest limit of every parse of the patterns once translated: the levels
+/// the patterns as given may have ([`NEST_LIMIT`], `grep-regex`'s wrapping
+/// counted) and five more. The translation adds up to three at one point
+/// ([`StandIns::finish`] writes a pattern byte alone, as under a repetition,
+/// as a group of the byte's own group and its test,
+/// `(?:(?-u:\xC3)(?-u:\b{start-half}))`; [`letters_in_locale`] writes
+/// `[[:alpha:]]` as `[\p{Alphabetic}[\p{Nd}--0-9]]`; [`name_back_references`]
+/// writes `\1` as a group), and [`ByteWords`] and [`build_longest`] wrap the
+/// joined patterns in two more than `grep-regex` does under `-x` (`^(?:…)$`)
+/// and `-w`, as [`Backrefs`] wraps each pattern in one more at most. A pattern
+/// the release read is so never refused for the levels the translation adds,
+/// and the parsers' stacks stay bounded.
+const TRANSLATED_NEST_LIMIT: u32 = NEST_LIMIT + 5;
+
+/// The release's refusal of an ERE search whose `patterns`, in the `regex`
+/// crate's syntax before [`StandIns::finish`] reads them, nest deeper than
+/// [`NEST_LIMIT`]: they are parsed as `grep-regex` parses them, each in `(?:`
+/// and `)` and joined by `|`, with each run of stand-ins written as the
+/// release read those bytes ([`StandIns::write_lossy`]), so that the message
+/// is the release's. Any other error is left to the build.
+fn nested_too_deep<P: AsRef<str>>(stand_ins: Option<&StandIns>, patterns: &[P]) -> Option<String> {
+	let mut joined = String::new();
+	for (index, pattern) in patterns.iter().enumerate() {
+		if index > 0 {
+			joined.push('|');
+		}
+		joined.push_str("(?:");
+		match stand_ins {
+			Some(stand_ins) => stand_ins.write_lossy(pattern.as_ref(), &mut joined),
+			None => joined.push_str(pattern.as_ref()),
+		}
+		joined.push(')');
+	}
+	let error = ast::parse::ParserBuilder::new()
+		.nest_limit(NEST_LIMIT)
+		.octal(false)
+		.ignore_whitespace(false)
+		.build()
+		.parse(&joined)
+		.err()?;
+	matches!(error.kind(), ast::ErrorKind::NestLimitExceeded(_)).then(|| error.to_string())
 }
 
 /// The most memory, in bytes, that each automaton the engine compiles from
@@ -1048,10 +1098,12 @@ struct StandIns {
 	/// UTF-8 at any offset, inside a character too, unless `-i`, `-w`, a word
 	/// assertion, `\w`, `\s` or their negations, a range, a class or a negation
 	/// in a bracket, or a character outside ASCII in a bracket is in any of the
-	/// patterns. With any of them it matches a byte that is no part of a
-	/// character, a lead byte (and the bytes after it in the pattern) also the
-	/// start of a character, and under `-i` the start of the character's upper
-	/// case (`\303` matches `é` and `À`, not `ÿ`, whose upper case is `Ÿ`).
+	/// patterns. With any of them a byte from 0x80 to 0xBF matches only a
+	/// byte that is no part of a character, and a lead byte (and the bytes
+	/// after it in the pattern) also the start of a character; under `-i`, at
+	/// the end of a pattern, only where the bytes after it begin no character,
+	/// or begin one whose upper case begins with it (`\303` matches the first
+	/// byte of `é` and `À`, not of `ÿ`, whose upper case is `Ÿ`).
 	by_characters: bool,
 }
 
@@ -1081,11 +1133,14 @@ impl StandIns {
 	/// Decides, from the translations of all the patterns and `-w` (`word`),
 	/// whether a stand-in is read beside characters (see [`Self::by_characters`]).
 	fn read_by_characters<P: AsRef<str>>(&mut self, translations: &[P], word: bool) {
+		// A parser parses one pattern ([`unparsed_alone`]).
+		let mut parser = ast::parse::ParserBuilder::new();
+		parser.nest_limit(TRANSLATED_NEST_LIMIT);
 		self.by_characters = self.ignore_case
 			|| word
-			|| translations.iter().any(|pattern| {
-				ast::parse::Parser::new().parse(pattern.as_ref()).is_ok_and(|tree| reads_characters(&tree))
-			});
+			|| translations
+				.iter()
+				.any(|pattern| parser.build().parse(pattern.as_ref()).is_ok_and(|tree| reads_characters(&tree)));
 	}
 
 	/// `pattern` as the translators read it: its UTF-8 as text, and each
@@ -1107,6 +1162,25 @@ impl StandIns {
 		u8::try_from(offset).ok().filter(|&offset| offset < 0x80).map(|offset| 0x80 | offset)
 	}
 
+	/// Appends `text`, a translation of a [`Self::text`], to `written` with
+	/// each run of stand-ins written as `String::from_utf8_lossy` writes their
+	/// bytes, one U+FFFD for each sequence that is not UTF-8: as the release
+	/// read such a pattern ([`nested_too_deep`]).
+	fn write_lossy(&self, text: &str, written: &mut String) {
+		let mut bytes = Vec::new();
+		for c in text.chars() {
+			match self.byte(c) {
+				Some(byte) => bytes.push(byte),
+				None => {
+					written.push_str(&String::from_utf8_lossy(&bytes));
+					bytes.clear();
+					written.push(c);
+				},
+			}
+		}
+		written.push_str(&String::from_utf8_lossy(&bytes));
+	}
+
 	/// `pattern`, a translation of a [`Self::text`] in the `regex` crate's
 	/// syntax, with each stand-in read as its byte. A stand-in matches its
 	/// byte, inside a character too. In a bracket expression it is no member,
@@ -1123,24 +1197,35 @@ impl StandIns {
 		if !self.ignore_case && !pattern.chars().any(|c| self.byte(c).is_some()) {
 			return pattern;
 		}
-		let Ok(mut tree) = ast::parse::Parser::new().parse(&pattern) else {
+		// A pattern the parser refuses is left as it is: the engine's parser,
+		// with the same settings, refuses it too, and the search with it.
+		let parsed = ast::parse::ParserBuilder::new().nest_limit(TRANSLATED_NEST_LIMIT).build().parse(&pattern);
+		let Ok(mut tree) = parsed else {
 			return pattern;
 		};
-		self.read_bytes(&mut tree);
+		// What comes before a pattern is not known: a match starts anywhere.
+		self.read_bytes(&mut tree, false);
 		let mut written = String::with_capacity(pattern.len() * 2);
 		let _ = ast::print::Printer::new().print(&tree, &mut written);
 		std::borrow::Cow::Owned(written)
 	}
 
 	/// Writes each stand-in of `tree`, and without case each character's
-	/// counterparts, as [`Self::finish`] reads them.
-	fn read_bytes(&self, tree: &mut Ast) {
+	/// counterparts, as [`Self::finish`] reads them: `after_character` where
+	/// every match of what comes before `tree` ends a whole character
+	/// ([`Self::ends_character`]).
+	fn read_bytes(&self, tree: &mut Ast, after_character: bool) {
 		if self.by_characters && self.node_byte(tree).is_some() {
-			// A stand-in alone, as under a repetition: a sequence of one.
+			// A stand-in alone, as under a repetition: a sequence of one, in a
+			// group, as its reading may be more than one node.
 			let span = *tree.span();
 			let mut nodes = vec![std::mem::replace(tree, Ast::empty(span))];
-			self.read_sequence(&mut nodes);
-			*tree = Ast::concat(ast::Concat { span, asts: nodes });
+			self.read_sequence(&mut nodes, after_character);
+			*tree = Ast::group(ast::Group {
+				span,
+				kind: ast::GroupKind::NonCapturing(ast::Flags { span, items: vec![] }),
+				ast: Box::new(Ast::concat(ast::Concat { span, asts: nodes })),
+			});
 			return;
 		}
 		match tree {
@@ -1161,13 +1246,20 @@ impl StandIns {
 				}
 			},
 			Ast::ClassBracketed(class) => self.read_class_bytes(class),
-			Ast::Repetition(repetition) => self.read_bytes(&mut repetition.ast),
-			Ast::Group(group) => self.read_bytes(&mut group.ast),
-			Ast::Alternation(alternation) => {
-				alternation.asts.iter_mut().for_each(|ast| self.read_bytes(ast));
+			Ast::Repetition(repetition) => {
+				// A node that repeats also comes after its own match.
+				let (_, most) = repetition_bounds(&repetition.op);
+				let after = after_character
+					&& (most.is_some_and(|most| most <= 1) || self.ends_character(&repetition.ast, true));
+				self.read_bytes(&mut repetition.ast, after);
 			},
-			Ast::Concat(concat) if self.by_characters => self.read_sequence(&mut concat.asts),
-			Ast::Concat(concat) => concat.asts.iter_mut().for_each(|ast| self.read_bytes(ast)),
+			Ast::Group(group) => self.read_bytes(&mut group.ast, after_character),
+			Ast::Alternation(alternation) => {
+				alternation.asts.iter_mut().for_each(|ast| self.read_bytes(ast, after_character));
+			},
+			Ast::Concat(concat) if self.by_characters => self.read_sequence(&mut concat.asts, after_character),
+			// Read apart from characters, a stand-in is its byte wherever it is.
+			Ast::Concat(concat) => concat.asts.iter_mut().for_each(|ast| self.read_bytes(ast, false)),
 			_ => {},
 		}
 	}
@@ -1180,42 +1272,72 @@ impl StandIns {
 		}
 	}
 
+	/// Whether every match of `node` ends a whole character, or the start of
+	/// a line, where `after_character` says whether every match of what
+	/// comes before it does: so that a byte after it starts no part of one.
+	/// A stand-in counts as one, as [`Self::read_run`] reads a byte after it.
+	/// A word assertion, as a group, passes on what came before it.
+	fn ends_character(&self, node: &Ast, after_character: bool) -> bool {
+		match node {
+			Ast::Literal(_) | Ast::Dot(_) | Ast::ClassPerl(_) | Ast::ClassUnicode(_) | Ast::ClassBracketed(_) => true,
+			Ast::Assertion(assertion) => match &assertion.kind {
+				ast::AssertionKind::StartLine | ast::AssertionKind::StartText => true,
+				kind if is_word_edge(kind) => after_character,
+				_ => false,
+			},
+			Ast::Empty(_) | Ast::Flags(_) => after_character,
+			Ast::Group(group) => self.ends_character(&group.ast, after_character),
+			Ast::Repetition(repetition) => {
+				// Each match after the first comes after the one before it:
+				// it ends as the first does.
+				let once = self.ends_character(&repetition.ast, after_character);
+				let (fewest, _) = repetition_bounds(&repetition.op);
+				once && (fewest > 0 || after_character)
+			},
+			Ast::Alternation(alternation) => {
+				alternation.asts.iter().all(|ast| self.ends_character(ast, after_character))
+			},
+			Ast::Concat(concat) => {
+				concat.asts.iter().fold(after_character, |after, ast| self.ends_character(ast, after))
+			},
+		}
+	}
+
 	/// Reads the stand-ins of the sequence `nodes` beside characters, a run of
 	/// consecutive ones at a time ([`Self::read_run`]), and every other node as
-	/// [`Self::read_bytes`] reads it.
-	fn read_sequence(&self, nodes: &mut Vec<Ast>) {
+	/// [`Self::read_bytes`] reads it, with `after_character` for what comes
+	/// before the sequence.
+	fn read_sequence(&self, nodes: &mut Vec<Ast>, after_character: bool) {
 		let old = std::mem::take(nodes);
 		let mut run: Vec<(ast::Span, u8)> = Vec::new();
-		let mut after_character = false;
-		let mut previous_ends_character = false;
-		for node in old {
+		let mut run_after_character = false;
+		// Whether every match of the nodes so far ends a whole character.
+		let mut ends = after_character;
+		for mut node in old {
 			if let Some(byte) = self.node_byte(&node) {
 				if run.is_empty() {
-					after_character = previous_ends_character;
+					run_after_character = ends;
 				}
 				run.push((*node.span(), byte));
+				ends = true;
 				continue;
 			}
 			if !run.is_empty() {
-				self.read_run(nodes, &std::mem::take(&mut run), after_character, false);
+				self.read_run(nodes, &std::mem::take(&mut run), run_after_character, false);
 			}
-			// A word assertion matches no byte: a pattern byte after it follows
-			// whatever came before the assertion.
-			if !matches!(&node, Ast::Assertion(assertion) if is_word_edge(&assertion.kind)) {
-				previous_ends_character = ends_character(&node);
-			}
-			let mut node = node;
-			self.read_bytes(&mut node);
+			let before = ends;
+			ends = self.ends_character(&node, before);
+			self.read_bytes(&mut node, before);
 			nodes.push(node);
 		}
 		if !run.is_empty() {
-			self.read_run(nodes, &run, after_character, true);
+			self.read_run(nodes, &run, run_after_character, true);
 		}
 	}
 
 	/// Pushes onto `nodes` the reading beside characters of `run`, consecutive
-	/// stand-ins: `after_character` where a node that matches one whole
-	/// character comes before it, and `last` where nothing follows it in its
+	/// stand-ins: `after_character` where every match of what comes before it
+	/// ends a whole character, and `last` where nothing follows it in its
 	/// sequence.
 	fn read_run(&self, nodes: &mut Vec<Ast>, run: &[(ast::Span, u8)], after_character: bool, last: bool) {
 		let bytes: Vec<u8> = run.iter().map(|&(_, byte)| byte).collect();
@@ -1225,19 +1347,21 @@ impl StandIns {
 			let prefix = utf8_prefix_len(&bytes[at..]);
 			if prefix == 0 {
 				// A byte no character begins with. One that can end one
-				// (0x80 to 0xBF) matches it only as no part of a character,
-				// as it is after a whole character or another such byte;
-				// where a character could be before it, it is read as
-				// matching nothing, as the regex crate cannot test that.
-				let stray = !(0x80..=0xBF).contains(&byte) || at > 0 || after_character;
-				nodes.push(if stray { byte_literal(span, byte) } else { nothing(span) });
+				// (0x80 to 0xBF) matches it only as no part of a character:
+				// it is, after a whole character or another such byte; else
+				// the matcher tests the line there ([`no_part_of_character`]).
+				if (0x80..=0xBF).contains(&byte) && at == 0 && !after_character {
+					nodes.push(no_part_of_character(span));
+				}
+				nodes.push(byte_literal(span, byte));
 				at += 1;
 				continue;
 			}
+			nodes.extend(run[at..at + prefix].iter().map(|&(span, byte)| byte_literal(span, byte)));
 			if self.ignore_case && last && at + prefix == run.len() {
-				nodes.push(upper_case_start(span, &bytes[at..]));
-			} else {
-				nodes.extend(run[at..at + prefix].iter().map(|&(span, byte)| byte_literal(span, byte)));
+				// Under `-i` the matcher tests the bytes after these
+				// ([`ends_lead`]).
+				nodes.push(lead_ended(span));
 			}
 			at += prefix;
 		}
@@ -1422,15 +1546,16 @@ fn is_word_edge(kind: &ast::AssertionKind) -> bool {
 	)
 }
 
-/// Whether `node` always matches one whole character, so that a byte after
-/// it starts no part of one.
-fn ends_character(node: &Ast) -> bool {
-	match node {
-		Ast::Literal(_) | Ast::Dot(_) | Ast::ClassPerl(_) | Ast::ClassUnicode(_) | Ast::ClassBracketed(_) => true,
-		Ast::Assertion(assertion) => {
-			matches!(assertion.kind, ast::AssertionKind::StartLine | ast::AssertionKind::StartText)
-		},
-		_ => false,
+/// The fewest and the most times `op` repeats its node, `None` for no most.
+fn repetition_bounds(op: &ast::RepetitionOp) -> (u32, Option<u32>) {
+	use ast::{RepetitionKind as K, RepetitionRange as R};
+	match op.kind {
+		K::ZeroOrOne => (0, Some(1)),
+		K::ZeroOrMore => (0, None),
+		K::OneOrMore => (1, None),
+		K::Range(R::Exactly(n)) => (n, Some(n)),
+		K::Range(R::AtLeast(n)) => (n, None),
+		K::Range(R::Bounded(fewest, most)) => (fewest, Some(most)),
 	}
 }
 
@@ -1466,107 +1591,41 @@ fn begins_character(bytes: &[u8]) -> bool {
 		&& bytes.iter().skip(2).all(|byte| (0x80..=0xBF).contains(byte))
 }
 
-/// Under `-i`, the lead byte and its continuations `prefix` at the end of a
-/// pattern: the start of a character whose upper case ([`upper`]) begins with
-/// them, or those bytes as no part of a character (followed by a byte that
-/// continues none, or by the end of the line).
-fn upper_case_start(span: ast::Span, prefix: &[u8]) -> Ast {
-	let mut items = Vec::new();
-	let mut start: Option<char> = None;
-	let mut previous = '\0';
-	let mut buffer = [0; 4];
-	for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
-		let starts = upper(c).encode_utf8(&mut buffer).as_bytes().starts_with(prefix);
-		match (starts, start) {
-			(true, None) => start = Some(c),
-			(false, Some(first)) => {
-				items.push(range_item(span, first, previous));
-				start = None;
-			},
-			_ => {},
-		}
-		previous = c;
-	}
-	if let Some(first) = start {
-		items.push(range_item(span, first, previous));
-	}
-	let flag = |kind| ast::FlagsItem { span, kind };
-	let characters = Ast::group(ast::Group {
+/// Before a pattern byte from 0x80 to 0xBF: it matches the line's byte there
+/// only where that byte is no part of a character, a zero-width test
+/// ([`splits_char`]). Written as `(?-u:\b{end-half})`, which no other
+/// translation in a UTF-8 locale holds: [`gnu_look_holds`] reads it as the
+/// test, so the patterns that hold it are searched by [`ByteWords`] on every
+/// line, and every other matcher reads it as holding, as it does before a
+/// byte past ASCII.
+fn no_part_of_character(span: ast::Span) -> Ast {
+	ascii_half_edge(span, ast::AssertionKind::WordBoundaryEndHalf)
+}
+
+/// Under `-i`, after a lead byte and its continuations at the end of a
+/// pattern: they match only where the line's bytes after them begin no
+/// character, or begin one whose upper case begins with them, a zero-width
+/// test ([`ends_lead`]). Written as `(?-u:\b{start-half})`, read as
+/// [`no_part_of_character`] says, which holds after a byte past ASCII.
+fn lead_ended(span: ast::Span) -> Ast {
+	ascii_half_edge(span, ast::AssertionKind::WordBoundaryStartHalf)
+}
+
+/// `(?-u:\b{start-half})` or `(?-u:\b{end-half})`, the half word edge `kind`
+/// of ASCII.
+fn ascii_half_edge(span: ast::Span, kind: ast::AssertionKind) -> Ast {
+	let item = |kind| ast::FlagsItem { span, kind };
+	Ast::group(ast::Group {
 		span,
 		kind: ast::GroupKind::NonCapturing(ast::Flags {
 			span,
-			items: vec![flag(ast::FlagsItemKind::Negation), flag(ast::FlagsItemKind::Flag(ast::Flag::CaseInsensitive))],
-		}),
-		ast: Box::new(Ast::class_bracketed(ast::ClassBracketed {
-			span,
-			negated: false,
-			kind: if items.is_empty() {
-				nothing_set(span)
-			} else {
-				ast::ClassSet::Item(ast::ClassSetItem::Union(ast::ClassSetUnion { span, items }))
-			},
-		})),
-	});
-	let mut alone: Vec<Ast> = prefix.iter().map(|&byte| byte_literal(span, byte)).collect();
-	alone.push(Ast::group(ast::Group {
-		span,
-		kind: ast::GroupKind::NonCapturing(ast::Flags { span, items: vec![] }),
-		ast: Box::new(Ast::alternation(ast::Alternation {
-			span,
-			asts: vec![
-				Ast::group(ast::Group {
-					span,
-					kind: ast::GroupKind::NonCapturing(ast::Flags {
-						span,
-						items: vec![flag(ast::FlagsItemKind::Negation), flag(ast::FlagsItemKind::Flag(ast::Flag::Unicode))],
-					}),
-					ast: Box::new(Ast::class_bracketed(ast::ClassBracketed {
-						span,
-						negated: true,
-						kind: ast::ClassSet::Item(ast::ClassSetItem::Range(ast::ClassSetRange {
-							span,
-							start: byte_class_literal(span, 0x80),
-							end: byte_class_literal(span, 0xBF),
-						})),
-					})),
-				}),
-				Ast::assertion(ast::Assertion { span, kind: ast::AssertionKind::EndLine }),
+			items: vec![
+				item(ast::FlagsItemKind::Negation),
+				item(ast::FlagsItemKind::Flag(ast::Flag::Unicode)),
 			],
-		})),
-	}));
-	Ast::group(ast::Group {
-		span,
-		kind: ast::GroupKind::NonCapturing(ast::Flags { span, items: vec![] }),
-		ast: Box::new(Ast::alternation(ast::Alternation {
-			span,
-			asts: vec![characters, Ast::concat(ast::Concat { span, asts: alone })],
-		})),
+		}),
+		ast: Box::new(Ast::assertion(ast::Assertion { span, kind })),
 	})
-}
-
-fn range_item(span: ast::Span, start: char, end: char) -> ast::ClassSetItem {
-	ast::ClassSetItem::Range(ast::ClassSetRange { span, start: char_literal(span, start), end: char_literal(span, end) })
-}
-
-/// A node that matches nothing.
-fn nothing(span: ast::Span) -> Ast {
-	Ast::class_bracketed(ast::ClassBracketed { span, negated: false, kind: nothing_set(span) })
-}
-
-/// A bracket set that holds no character: `[a&&b]`.
-fn nothing_set(span: ast::Span) -> ast::ClassSet {
-	ast::ClassSet::BinaryOp(ast::ClassSetBinaryOp {
-		span,
-		kind: ast::ClassSetBinaryOpKind::Intersection,
-		lhs: Box::new(ast::ClassSet::Item(ast::ClassSetItem::Literal(char_literal(span, 'a')))),
-		rhs: Box::new(ast::ClassSet::Item(ast::ClassSetItem::Literal(char_literal(span, 'b')))),
-	})
-}
-
-/// `\xHH` in a class of `(?-u)`: the byte `byte` (the regex crate reads a
-/// byte there only from this fixed form, `\x{HH}` being a character).
-fn byte_class_literal(span: ast::Span, byte: u8) -> ast::Literal {
-	ast::Literal { span, kind: ast::LiteralKind::HexFixed(ast::HexLiteralKind::X), c: char::from(byte) }
 }
 
 /// `c`'s upper case in a UTF-8 locale, as GNU grep 3.11 reads it on glibc
@@ -2144,9 +2203,10 @@ struct RustMatcher {
 }
 
 impl RustMatcher {
-	/// The [`ByteWords`] that read `haystack`, where it is not UTF-8.
+	/// The [`ByteWords`] that read `haystack`: where it is not UTF-8, and on
+	/// every line where a pattern holds a test of the line's bytes.
 	fn words_for(&self, haystack: &[u8]) -> Option<&ByteWords> {
-		self.words.as_ref().filter(|_| std::str::from_utf8(haystack).is_err())
+		self.words.as_ref().filter(|words| words.every_line || std::str::from_utf8(haystack).is_err())
 	}
 
 	/// The `regex` crate's matcher where it reads every line, so that the
@@ -2365,17 +2425,24 @@ fn line_end(haystack: &[u8], at: usize, terminator: u8) -> usize {
 /// such a byte for the character of its value (0xFF is `ÿ`, a word
 /// character; 0x80 none), and `-w`'s edges take it for no word character.
 /// Such a line is searched with the patterns' automaton under those readings,
-/// for GNU's leftmost-longest match.
+/// for GNU's leftmost-longest match. So is every line where a pattern holds a
+/// test of the line's bytes beside a pattern byte ([`no_part_of_character`],
+/// [`lead_ended`]), which only this search reads.
 #[derive(Clone)]
 struct ByteWords {
 	nfa:        thompson::NFA,
 	looks:      LookMatcher,
 	/// The patterns with every word edge taken to hold: they match wherever
-	/// the patterns can, so a line they reject has no match.
-	candidates: meta::Regex,
+	/// the patterns can, so a line they reject has no match. `None` where they
+	/// do not build within the engine's limits: the automaton then reads
+	/// every line itself, more slowly.
+	candidates: Option<meta::Regex>,
 	/// Finds where one of the patterns' prefixes starts, where they have one:
 	/// no match starts elsewhere.
 	prefilter:  Option<Prefilter>,
+	/// Whether a pattern holds a test of the line's bytes, so that this
+	/// search reads every line.
+	every_line: bool,
 	/// The thread lists and stack of a search, kept for the next one.
 	scratch:    Arc<Pool<Scratch, ScratchFn>>,
 }
@@ -2387,13 +2454,15 @@ impl ByteWords {
 	/// The reading of `patterns`, compiled as the `regex` crate's matcher
 	/// compiles them under `-w` (`word`) and `-x` (`line`), with no case
 	/// folding of its own ([`StandIns::finish`]); `None` where no word
-	/// edge is read.
-	fn new<P: AsRef<str>>(patterns: &[P], word: bool, line: bool) -> Option<Self> {
+	/// edge, and no test of the line's bytes, is read. Where the automaton
+	/// does not build, the search is refused with the limit it went past:
+	/// no other matcher reads these edges as GNU grep does.
+	fn new<P: AsRef<str>>(patterns: &[P], word: bool, line: bool) -> Result<Option<Self>, String> {
 		let word = word && !line;
 		if patterns.is_empty()
 			|| !(word || patterns.iter().any(|pattern| holds_word_assertion(pattern.as_ref())))
 		{
-			return None;
+			return Ok(None);
 		}
 		let alternation = patterns
 			.iter()
@@ -2407,13 +2476,14 @@ impl ByteWords {
 		} else {
 			alternation
 		};
-		let hir = syntax::parse_with(&pattern, &syntax::Config::new().utf8(false)).ok()?;
+		let config = syntax::Config::new().utf8(false).nest_limit(TRANSLATED_NEST_LIMIT);
+		let hir = syntax::parse_with(&pattern, &config).map_err(|error| innermost_cause(&error))?;
 		let nfa = thompson::Compiler::new()
 			.configure(
 				thompson::Config::new().utf8(false).which_captures(thompson::WhichCaptures::None),
 			)
 			.build_from_hir(&hir)
-			.ok()?;
+			.map_err(|error| innermost_cause(&error))?;
 		let candidates = meta::Regex::builder()
 			.configure(
 				meta::Regex::config()
@@ -2421,17 +2491,20 @@ impl ByteWords {
 					.which_captures(thompson::WhichCaptures::Implicit),
 			)
 			.build_from_hir(&without_word_edges(&hir))
-			.ok()?;
+			.ok();
 		let prefilter = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir);
+		let looks = nfa.look_set_any();
+		let every_line = looks.contains(Look::WordStartHalfAscii) || looks.contains(Look::WordEndHalfAscii);
 		let states = nfa.states().len();
 		let scratch: ScratchFn = Box::new(move || Scratch::new(states));
-		Some(Self {
+		Ok(Some(Self {
 			nfa,
 			looks: LookMatcher::new(),
 			candidates,
 			prefilter,
+			every_line,
 			scratch: Arc::new(Pool::new(scratch)),
-		})
+		}))
 	}
 
 	/// The leftmost match at or after `at`, extended to the longest that
@@ -2451,9 +2524,9 @@ impl ByteWords {
 	/// Steps the automaton's threads together over `haystack` from `at`, each
 	/// with the position its match started at. `unanchored`, a thread starts
 	/// at each position until one matches, and the first match in the `regex`
-	/// crate's priority is kept, once [`ByteWords::candidates`] finds that a
-	/// match can start at or after `at`; anchored, the threads start at `at`
-	/// alone and the longest match is kept.
+	/// crate's priority is kept, once [`ByteWords::candidates`], where they
+	/// built, find that a match can start at or after `at`; anchored, the
+	/// threads start at `at` alone and the longest match is kept.
 	fn search(
 		&self,
 		scratch: &mut Scratch,
@@ -2462,10 +2535,9 @@ impl ByteWords {
 		unanchored: bool,
 	) -> Option<grep_matcher::Match> {
 		if unanchored
-			&& !self
-				.candidates
-				.is_match(regex_automata::Input::new(haystack).span(at..haystack.len()))
-		{
+			&& self.candidates.as_ref().is_some_and(|candidates| {
+				!candidates.is_match(regex_automata::Input::new(haystack).span(at..haystack.len()))
+			}) {
 			return None;
 		}
 		let Scratch { current, next, stack } = scratch;
@@ -2547,7 +2619,7 @@ impl ByteWords {
 			}
 			match self.nfa.state(state) {
 				State::Look { look, next } => {
-					if gnu_look_holds(&self.looks, *look, haystack, at) {
+					if gnu_look_holds(&self.looks, *look, haystack, at, true) {
 						stack.push(*next);
 					}
 				},
@@ -2565,8 +2637,11 @@ impl ByteWords {
 
 /// Whether `look` holds at `at`, its word edges read as GNU grep reads them:
 /// a byte that is not UTF-8 is the character of its value to `\<`, `\>`, `\b`
-/// and `\B`, and no word character to `-w`'s edges. `looks` reads the others.
-fn gnu_look_holds(looks: &LookMatcher, look: Look, haystack: &[u8], at: usize) -> bool {
+/// and `\B`, and no word character to `-w`'s edges. In a UTF-8 locale
+/// (`utf8`) the half word edges of ASCII are the tests of the line's bytes
+/// that only a pattern byte's translation writes ([`no_part_of_character`],
+/// [`lead_ended`]). `looks` reads the others.
+fn gnu_look_holds(looks: &LookMatcher, look: Look, haystack: &[u8], at: usize, utf8: bool) -> bool {
 	let assertion = |unit: Option<Result<char, u8>>| {
 		unit.is_some_and(|unit| is_word_character(unit.unwrap_or_else(char::from)))
 	};
@@ -2583,6 +2658,8 @@ fn gnu_look_holds(looks: &LookMatcher, look: Look, haystack: &[u8], at: usize) -
 		Look::WordEndUnicode => assertion(before()) && !assertion(after()),
 		Look::WordStartHalfUnicode => !edge(before()),
 		Look::WordEndHalfUnicode => !edge(after()),
+		Look::WordEndHalfAscii if utf8 => !splits_char(haystack, at),
+		Look::WordStartHalfAscii if utf8 => ends_lead(haystack, at),
 		_ => looks.matches(look, haystack, at),
 	}
 }
@@ -2714,6 +2791,19 @@ impl From<NoError> for BackrefLimit {
 	}
 }
 
+/// The innermost cause of a build's `error`, in one line, never the
+/// wrapper's: the limit it went past, where it went past one (`exceed the
+/// maximum number of nested parentheses/brackets (255)`).
+fn innermost_cause(error: &dyn std::error::Error) -> String {
+	let mut cause = error;
+	while let Some(source) = cause.source() {
+		cause = source;
+	}
+	let text = cause.to_string();
+	let line = text.lines().map(str::trim).rfind(|line| !line.is_empty());
+	line.unwrap_or_default().trim_start_matches("error: ").to_owned()
+}
+
 impl Backrefs {
 	/// The search of `patterns`, as [`name_back_references`] wrote them and
 	/// the locale (`utf8`) reads them, under `-w` (`word`), `-x` (`line`) and
@@ -2740,7 +2830,11 @@ impl Backrefs {
 			.collect();
 		// Where the patterns hold GNU's case counterparts (`fold` off), the
 		// automaton's own case folding would widen them.
-		let config = syntax::Config::new().case_insensitive(fold).unicode(utf8).utf8(false);
+		let config = syntax::Config::new()
+			.case_insensitive(fold)
+			.unicode(utf8)
+			.utf8(false)
+			.nest_limit(TRANSLATED_NEST_LIMIT);
 		let nfa = thompson::Compiler::new()
 			.syntax(config)
 			.configure(
@@ -2750,16 +2844,7 @@ impl Backrefs {
 					.which_captures(thompson::WhichCaptures::All),
 			)
 			.build_many(&wrapped)
-			.map_err(|error| {
-				// The innermost cause, in one line, never the wrapper.
-				let mut cause: &dyn std::error::Error = &error;
-				while let Some(source) = cause.source() {
-					cause = source;
-				}
-				let text = cause.to_string();
-				let line = text.lines().map(str::trim).rfind(|line| !line.is_empty());
-				line.unwrap_or_default().trim_start_matches("error: ").to_owned()
-			})?;
+			.map_err(|error| innermost_cause(&error))?;
 		let info = nfa.group_info();
 		let mut targets = vec![None; info.slot_len()];
 		for pid in nfa.patterns() {
@@ -3042,7 +3127,7 @@ impl BackrefSearch<'_> {
 					State::Sparse(sparse) => byte.and_then(|byte| sparse.matches_byte(byte)),
 					State::Dense(dense) => byte.and_then(|byte| dense.matches_byte(byte)),
 					State::Look { look, next } => {
-						if !gnu_look_holds(&backrefs.looks, *look, haystack, at) {
+						if !gnu_look_holds(&backrefs.looks, *look, haystack, at, backrefs.utf8) {
 							break;
 						}
 						state = *next;
@@ -3172,6 +3257,25 @@ fn splits_char(haystack: &[u8], at: usize) -> bool {
 			(at - start + 1..=4)
 				.any(|len| haystack.get(start..start + len).and_then(one_char).is_some())
 		})
+}
+
+/// Whether the bytes before `at`, from the last one there that continues no
+/// character, a pattern's last bytes under `-i` ([`lead_ended`]), match as
+/// GNU grep 3.11 matches them (measured in C.UTF-8): where they begin no
+/// character of the line, or begin one whose upper case ([`upper`]) begins
+/// with them (`\303` matches the first byte of `é`, not of `ÿ`).
+fn ends_lead(haystack: &[u8], at: usize) -> bool {
+	let lead = (at.saturating_sub(3)..at).rev().find(|&start| !(0x80..0xc0).contains(&haystack[start]));
+	let Some(lead) = lead else {
+		return true;
+	};
+	let prefix = &haystack[lead..at];
+	match unit_after(haystack, lead) {
+		Some(Ok(c)) if c.len_utf8() > prefix.len() => {
+			upper(c).encode_utf8(&mut [0; 4]).as_bytes().starts_with(prefix)
+		},
+		_ => true,
+	}
 }
 
 /// `expr` with each word edge taken to hold (an empty match): it matches
@@ -3453,11 +3557,15 @@ fn build_matcher(
 	// matcher's own case folding would widen ([`StandIns::finish`]).
 	let fold = ignore_case && stand_ins.is_none();
 	let mut builder = RegexMatcherBuilder::new();
+	// The translated patterns may nest deeper than the patterns as given: an
+	// ERE nested deeper than the release read is refused before
+	// ([`nested_too_deep`]), and a BRE that does not build is its own text.
 	builder
 		.case_insensitive(fold && !patterns.is_empty())
 		.unicode(unicode)
 		.word(cli.word && !cli.line_regexp && edges.is_none())
-		.whole_line(cli.line_regexp);
+		.whole_line(cli.line_regexp)
+		.nest_limit(TRANSLATED_NEST_LIMIT);
 	if cli.null_data {
 		builder.line_terminator(Some(b'\0'));
 	}
@@ -3537,6 +3645,7 @@ fn build_matcher(
 				bre::bre_to_ere(
 					pattern,
 					bre::Backrefs::Unsupported,
+					bre::Bar::Alternative,
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 					escape_interval,
@@ -3546,6 +3655,10 @@ fn build_matcher(
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|e: bre::BreError| e.message().to_owned())?;
+		// A BRE that nests too deep for the parser is searched as its own text
+		// ([`build_default_matcher`]), as the release searched it, and not
+		// refused: here only once its translation nests deeper than
+		// [`TRANSLATED_NEST_LIMIT`].
 		if let Some(stand_ins) = &mut stand_ins {
 			stand_ins.read_by_characters(&translated, word);
 		}
@@ -3626,6 +3739,11 @@ fn build_matcher(
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
+	// The release refused an ERE that nests deeper than its parser's limit,
+	// counted on the pattern as given, not on its translation.
+	if let Some(error) = nested_too_deep(stand_ins.as_ref(), &patterns) {
+		return Err(error);
+	}
 	if let Some(stand_ins) = &mut stand_ins {
 		stand_ins.read_by_characters(&patterns, word);
 	}
@@ -3722,7 +3840,7 @@ fn rust_matcher<P: AsRef<str>>(
 		},
 		(regex, _, backrefs) => {
 			let longest = build_longest(prints_matches, patterns, cli, fold, unicode);
-			let words = utf8.then(|| ByteWords::new(patterns, cli.word, cli.line_regexp)).flatten();
+			let words = if utf8 { ByteWords::new(patterns, cli.word, cli.line_regexp)? } else { None };
 			let terminator = if cli.null_data { b'\0' } else { b'\n' };
 			let matcher = RustMatcher { regex, words, backrefs, longest: None, terminator };
 			Ok((Compiled::Rust(matcher), longest))
@@ -3769,7 +3887,13 @@ fn build_longest<P: AsRef<str>>(
 		meta::Regex::config().match_kind(MatchKind::All).auto_prefilter(false).utf8_empty(false);
 	meta::Regex::builder()
 		.configure(config)
-		.syntax(syntax::Config::new().case_insensitive(ignore_case).unicode(unicode).utf8(false))
+		.syntax(
+			syntax::Config::new()
+				.case_insensitive(ignore_case)
+				.unicode(unicode)
+				.utf8(false)
+				.nest_limit(TRANSLATED_NEST_LIMIT),
+		)
 		.build(&pattern)
 		.ok()
 }
@@ -9411,6 +9535,110 @@ mod tests {
 			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
 			assert_eq!((code, out.as_slice()), expected, "LC_ALL={locale} grep {shown:?}: {err}");
 		}
+	}
+
+	/// `ByteWords` keeps its automaton where the regex of its candidates goes
+	/// past the engine's limit, and then reads each line's bytes itself, more
+	/// slowly, with the tests of the line's bytes: `\w{256}` before a lead byte
+	/// under `-i` holds on 256 `a` and `é`, not on 256 `a` and `ÿ`. Failure
+	/// mode: `ByteWords::new` gave `None`, and the `regex` crate, which takes
+	/// the tests to hold, searched those lines alone.
+	#[test]
+	fn byte_words_without_their_filter_still_test_each_line() {
+		let words = ByteWords::new(&[r"\w{256}(?-u:\xC3)(?-u:\b{start-half})"], false, false)
+			.expect("the automaton builds")
+			.expect("the pattern holds a test of the line's bytes");
+		assert!(words.candidates.is_none(), "the filter went past the engine's limit");
+		assert!(words.every_line);
+		let line = |tail: &[u8]| [b"a".repeat(256).as_slice(), tail].concat();
+		assert_eq!(words.match_end(&line(b"\xc3\xbf"), 0), None);
+		assert_eq!(words.match_end(&line(b"\xc3\xa9"), 0), Some(257));
+	}
+
+	/// Where its automaton does not build, `ByteWords::new` refuses the search
+	/// with the limit it went past, and so does `Backrefs::new`: neither gives a
+	/// search without its tests. Here a pattern nests past
+	/// `TRANSLATED_NEST_LIMIT`, which the patterns a search is built from do
+	/// not ([`nested_too_deep`]).
+	#[test]
+	fn byte_words_and_backrefs_refuse_where_they_do_not_build() {
+		let deep = |inner: &str| {
+			let depth = TRANSLATED_NEST_LIMIT as usize + 1;
+			format!("{}{inner}{}", "(".repeat(depth), ")".repeat(depth))
+		};
+		let limit = format!("({TRANSLATED_NEST_LIMIT})");
+		let refused = ByteWords::new(&[deep(r"(?-u:\xC3)(?-u:\b{start-half})")], false, false).err();
+		assert!(refused.as_ref().is_some_and(|error| error.contains(&limit)), "{refused:?}");
+		let refused = Backrefs::new(&[deep("a")], false, false, false, false, true).err();
+		assert!(refused.as_ref().is_some_and(|error| error.contains(&limit)), "{refused:?}");
+	}
+
+	/// The deepest patterns the release reads, 249 levels in an ERE (250 in
+	/// `grep-regex`'s wrapping), each holding the most levels the translation
+	/// adds there (a lone pattern byte under `-i`, with its test, under `-x`,
+	/// `-w` and `-o` beside a second pattern; a back-reference), parse, build
+	/// and search on a thread with the stack the builtin runs on: a worker of
+	/// the Tokio runtime napi-rs builds for the addon, which sets no stack size
+	/// (napi 3.14.2, `src/tokio_runtime.rs`, `create_runtime`), so Tokio's
+	/// default of 2 MiB. Each answer is GNU grep 3.11's, measured in C.UTF-8.
+	/// Failure mode: the parsers refused them, exit 2, for the levels the
+	/// translation adds; a stack that overflowed would abort the test.
+	#[cfg(unix)]
+	#[test]
+	fn the_deepest_patterns_the_release_reads_run_on_the_builtins_stack() {
+		const WORKER_STACK: usize = 2 << 20;
+		let search = || {
+			let deep = |depth: usize, inner: &[u8]| [b"(".repeat(depth), inner.to_vec(), b")".repeat(depth)].concat();
+			let lead = deep(249, b"\xc3");
+			let bre = [br"\(".repeat(249), b"\xc3".to_vec(), br"\)".repeat(249)].concat();
+			let backref = [b"(a)".to_vec(), deep(249, b"\\1\xc3")].concat();
+			let two = deep(248, b"\xc3");
+			let continuation = deep(249, b"\xa9");
+			let letter = deep(249, b"k");
+			let byte = deep(249, b"\xff");
+			let rows: &[(&[&[u8]], &[u8], (i32, &[u8]))] = &[
+				(&[b"-aEic", &lead], b"\xc3\xbf\n", (1, b"0\n")),
+				(&[b"-aEicx", &lead], b"\xc3\n", (0, b"1\n")),
+				(&[b"-aEicw", &lead], b"\xc3 x\n", (0, b"1\n")),
+				(&[b"-aEiow", b"-e", &two, b"-e", b"z"], b"\xc3 x\n", (0, b"\xc3\n")),
+				(&[b"-aEic", &continuation], b"\xa9\n", (0, b"1\n")),
+				(&[b"-Eic", &letter], b"K\n", (0, b"1\n")),
+				(&[b"-aEcw", &byte], b"\xff x\n", (0, b"1\n")),
+				(&[b"-aic", &bre], b"\xc3\xbf\n", (1, b"0\n")),
+				(&[b"-aEic", &backref], b"aa\xc3\xa9\n", (0, b"1\n")),
+				(&[b"-aEic", &backref], b"aa\xc3\xbf\n", (1, b"0\n")),
+				(&[b"-aEicx", &backref], b"aa\xc3\n", (0, b"1\n")),
+				(&[b"-aEicw", &backref], b"aa\xc3 x\n", (0, b"1\n")),
+			];
+			let runtime = tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(1)
+				.thread_stack_size(WORKER_STACK)
+				.enable_all()
+				.build()
+				.expect("a runtime");
+			runtime.block_on(async {
+				let mut wrong = Vec::new();
+				for &(args, line, expected) in rows {
+					let (code, out, err) = run_bytes(args, line, "C.UTF-8").await;
+					if (code, out.as_slice()) != expected {
+						let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+						wrong.push(format!(
+							"grep {shown:?} on {}: {code} {:?} {err}",
+							line.escape_ascii(),
+							out.escape_ascii().to_string()
+						));
+					}
+				}
+				wrong
+			})
+		};
+		let wrong = std::thread::Builder::new()
+			.stack_size(WORKER_STACK)
+			.spawn(search)
+			.expect("a thread")
+			.join()
+			.expect("no panic");
+		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 	}
 }
 

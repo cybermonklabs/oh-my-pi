@@ -225,6 +225,7 @@ impl Style {
 				let ere = bre::bre_to_ere(
 					&spec[1..],
 					bre::Backrefs::Supported,
+					bre::Bar::Alternative,
 					bre::LoneBrace::Literal,
 					bre::Haystack::Lines,
 					bre::EscapeInterval::Text,
