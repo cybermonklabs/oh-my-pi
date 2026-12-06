@@ -9640,5 +9640,35 @@ mod tests {
 			.expect("no panic");
 		assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 	}
+
+	/// Under `-o` GNU grep 3.11 selects a line, for its exit status, by an
+	/// interval with nothing before it read as nothing, as under `-c`, `-l`
+	/// and `-q`, and prints in it the matches of glibc's reading, the `{`
+	/// skipped and the rest text: `grep -E -o '{1}'` exits 0 on a line
+	/// without `1}` and prints nothing, and prints `1}` on a line that holds
+	/// it. Failure mode: glibc's reading selected the lines under `-o` too, so
+	/// a line without `1}` exited 1, where the release refused the pattern,
+	/// exit 2. Each expectation is GNU grep 3.11's exit status and stdout.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn only_matching_selects_a_line_as_gnu_with_an_interval_with_nothing_before_it() {
+		let mut rows: Vec<(&str, [&[u8]; 4], &[u8], (i32, &[u8]))> = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			for pattern in [&b"{1}"[..], b"({1})"] {
+				for line in [&b"a\n"[..], b"\n", b"x\n", b"1}\n"] {
+					let printed: &[u8] = if line == b"1}\n" { b"1}\n" } else { b"" };
+					rows.push((locale, [b"-E", b"-o", b"--", pattern], line, (0, printed)));
+					rows.push((locale, [b"-E", b"-c", b"--", pattern], line, (0, b"1\n")));
+					rows.push((locale, [b"-E", b"-l", b"--", pattern], line, (0, b"(standard input)\n")));
+					rows.push((locale, [b"-E", b"-q", b"--", pattern], line, (0, b"")));
+				}
+			}
+		}
+		for (locale, args, stdin, expected) in rows {
+			let (code, out, err) = run_bytes(&args, stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!((code, out.as_slice()), expected, "LC_ALL={locale} grep {shown:?}: {err}");
+		}
+	}
 }
 
