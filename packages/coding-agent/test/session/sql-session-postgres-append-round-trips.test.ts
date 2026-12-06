@@ -786,6 +786,50 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 	);
 
 	it(
+		"refuses an append where the session keeps a read-only default under exit_on_error once, with the read-only error, on one connection, writing nothing",
+		async () => {
+			// If this regresses, the check's refusal, which exit_on_error turns into a FATAL that ends the connection,
+			// reads as an ended connection: the store runs the append again on a new one and then throws the raw
+			// `invalid input syntax for type integer` of the check's mark.
+			await using rig = await openRig(url, { claims: false });
+			const { writer, stored } = await warmWriter(rig);
+			await writer.close();
+			const readOnly = new SQL(rig.proxied, {
+				max: 1,
+				idleTimeout: 0,
+				connection: { default_transaction_read_only: "on", exit_on_error: "on" },
+			});
+			try {
+				const refusing = await SqlSessionStorage.create({
+					client: readOnly,
+					table: rig.db.table,
+					createTable: false,
+				});
+				const readOnlyWriter = refusing.openWriter(rig.file);
+				rig.proxy.reset();
+				const error = await rejection(readOnlyWriter.append(line(1)));
+				// A FATAL gets no ReadyForQuery, so the proxy keeps no statement record of it: the openings sent are
+				// counted as the simple queries the client sent.
+				const counts = rig.proxy.counts();
+				await readOnlyWriter.close().catch(() => undefined);
+				expect({
+					error: String(error),
+					attempts: counts.total.clientMessages.Q ?? 0,
+					newConnections: counts.total.newConnections,
+				}).toEqual({
+					error: expect.stringContaining("keeps a read-only default (default_transaction_read_only = on)"),
+					attempts: 1,
+					newConnections: 0,
+				});
+				expect((await rig.db.row(rig.file))?.content).toBe(stored);
+			} finally {
+				await readOnly.end();
+			}
+		},
+		TIMEOUT,
+	);
+
+	it(
 		"refuses an append where the session keeps a read-only default before its fence waits for a lock",
 		async () => {
 			// If this regresses, the fence runs first and a lock it waits for past 2 s refuses the append as a lost
@@ -1285,6 +1329,50 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 					later: SLOT + header,
 					laterIds: [ID],
 					completed: { first: ["BEGIN", "WITH"], last: "COMMIT", readAgain: true },
+				});
+			},
+			TIMEOUT,
+		);
+	}
+
+	for (const [encoding, encodedUrl] of [
+		["UTF8", URL_ENV],
+		["SQL_ASCII", ASCII_URL],
+	] as const) {
+		it.skipIf(!encodedUrl)(
+			`gives a batch whose lines cut a surrogate pair in the header the id row its stored bytes give, on a ${encoding} database`,
+			async () => {
+				// If this regresses, the store's rule (which decides on a database that is not UTF8) reads the batch's
+				// head from its lines joined as the caller passed them, where the cut pair makes one character, while
+				// each part holds its line's well-formed text, the pair's halves as two U+FFFD: the row names an id the
+				// stored bytes do not hold.
+				await using rig = await openRig(encodedUrl ?? "", { claims: false });
+				const cutHeader = (n: number): string[] => [
+					`{"type":"session","version":3,"id":"ab${n}\uD83D`,
+					`\uDE00cd","timestamp":"2026-11-17T00:00:00.000Z","cwd":"/project"}\n`,
+				];
+				const zeroWriter = rig.storage.openWriter(rig.file);
+				await queueTogether(zeroWriter, cutHeader(1));
+				await zeroWriter.close();
+				// The slot alone, then the header past offset 0 in one batch.
+				const later = path.join(path.dirname(rig.file), `2026-12-05T00-00-04-000Z_${ID}.jsonl`);
+				const slotWriter = rig.storage.openWriter(later);
+				await slotWriter.append(SLOT);
+				await queueTogether(slotWriter, cutHeader(2));
+				await slotWriter.close();
+				const held = async (file: string) => {
+					const content = (await rig.db.row(file))?.content;
+					return {
+						content,
+						rule: content === undefined ? undefined : storedSessionId(content),
+						ids: await idRowsOf(rig, file),
+					};
+				};
+				// Each half of the cut pair is stored as U+FFFD.
+				const stored = (n: number): string => cutHeader(n).join("").replace("\uD83D\uDE00", "\uFFFD\uFFFD");
+				expect({ atZero: await held(rig.file), afterSlot: await held(later) }).toEqual({
+					atZero: { content: stored(1), rule: "ab1\uFFFD\uFFFDcd", ids: ["ab1\uFFFD\uFFFDcd"] },
+					afterSlot: { content: SLOT + stored(2), rule: "ab2\uFFFD\uFFFDcd", ids: ["ab2\uFFFD\uFFFDcd"] },
 				});
 			},
 			TIMEOUT,

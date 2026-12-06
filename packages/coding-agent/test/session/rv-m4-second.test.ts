@@ -151,8 +151,9 @@ describe.skipIf(!URL_ENV)("member 4 second review: PostgreSQL appends answer as 
 			const file = fileIn(db, 2);
 			const start = '{"type":"session","version":3,"id":"';
 			const rest = 'ab\uD800cd","timestamp":"2026-11-17T00:00:00.000Z","cwd":"/project"}\n';
-			// The rule, on the text the caller appends: an id with a lone surrogate gets no row.
-			expect(storedSessionId(start + rest)).toBeUndefined();
+			// The rule reads a lone surrogate as U+FFFD, as every store writes it, so the caller's text and the stored
+			// bytes give one row.
+			expect(storedSessionId(start + rest)).toBe("ab\uFFFDcd");
 			const writer = storage.openWriter(file);
 			await writer.append(start);
 			await writer.append(rest);

@@ -1518,14 +1518,18 @@ function isPgReadOnlyRefusal(error: unknown): boolean {
  * `#postgres`): `unopened` before the opening's answer, `open` in the
  * transaction, `over` once an append's first round trip failed after `BEGIN`
  * and the store's `COMMIT` ended the transaction, `ended` when the
- * connection ended in an append's first round trip, which committed nothing.
+ * connection ended in an append's first round trip, which committed nothing,
+ * and `refused` when it ended there with the read-only check's refusal.
  */
-type PgTransactionState = "unopened" | "open" | "over" | "ended";
+type PgTransactionState = "unopened" | "open" | "over" | "ended" | "refused";
 /**
  * Where an error in answer to an append's first round trip (see `#postgres`)
- * leaves its transaction. A `FATAL` (a backend the server ended with
- * `pg_terminate_backend`, a shutdown or an idle session timeout, a pooler's
- * own end of a connection such as PgBouncer's `08P01` on
+ * leaves its transaction. The read-only check's refusal is read first: it is
+ * the store's own, today's read-only refusal, never an ended connection to
+ * run again, though under `exit_on_error` it arrives as a `FATAL` that ended
+ * the connection (`refused`). Otherwise a `FATAL` (a backend the server ended
+ * with `pg_terminate_backend`, a shutdown or an idle session timeout, a
+ * pooler's own end of a connection such as PgBouncer's `08P01` on
  * `query_wait_timeout`) and a connection that closed with no answer are
  * `ended`: the first round trip commits nothing, so nothing of the append is
  * left behind. Any other server error, which may have left the connection
@@ -1534,10 +1538,11 @@ type PgTransactionState = "unopened" | "open" | "over" | "ended";
  * `BEGIN` had run, and the error is the opening's `SET LOCAL`'s, the
  * read-only check's or the fence's); with no block open it answers `COMMIT`
  * (`unopened`: the error answered `BEGIN` itself, as a pooler's own refusal
- * does). A connection that cannot run that `COMMIT` has ended too (`ended`).
- * SQLSTATE 25006 or 42501, which close the connection wherever they come
- * from, and an error that is neither the server's nor a closed connection's
- * are `open`: handled as errors after an opening.
+ * does). A connection that cannot run that `COMMIT` has ended too (`ended`,
+ * or `refused` after the check's refusal). SQLSTATE 25006 or 42501, which
+ * close the connection wherever they come from, and an error that is neither
+ * the server's nor a closed connection's are `open`: handled as errors after
+ * an opening.
  */
 async function pgFirstRoundTripEnd(
 	reserved: SqlSessionStorageReservedConnection,
@@ -1545,15 +1550,16 @@ async function pgFirstRoundTripEnd(
 ): Promise<PgTransactionState> {
 	const sqlstate = pgSqlstate(error);
 	if (sqlstate === undefined) return pgErrorCode(error) === "ERR_POSTGRES_CONNECTION_CLOSED" ? "ended" : "open";
+	const refused = isPgReadOnlyRefusal(error);
 	if (error instanceof Error && "severity" in error && (error.severity === "FATAL" || error.severity === "PANIC")) {
-		return "ended";
+		return refused ? "refused" : "ended";
 	}
 	if (sqlstate === "25006" || sqlstate === "42501") return "open";
 	try {
 		const ended = await reserved.unsafe("COMMIT");
 		return ended.command === "ROLLBACK" ? "over" : "unopened";
 	} catch {
-		return "ended";
+		return refused ? "refused" : "ended";
 	}
 }
 const utf8Decoder = new TextDecoder("utf-8");
@@ -3123,11 +3129,15 @@ function* appendedParts(lines: readonly string[]): Generator<{ content: string; 
 	if (size > 0) yield { content: pieces.join(""), bytes: size };
 }
 
-/** The first {@link SESSION_HEADER_PREFIX_BYTES} characters that appending `lines` writes, where a header would be. */
+/**
+ * The first {@link SESSION_HEADER_PREFIX_BYTES} characters that appending `lines` writes, where a header would be:
+ * each line's well-formed text, as {@link appendedParts} stores it, so a surrogate pair cut across two lines reads
+ * as the two U+FFFD the stored bytes hold, not as the character the joined text would make.
+ */
 function appendedHead(lines: readonly string[]): string {
 	let head = "";
 	for (const line of lines) {
-		head += line.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
+		head += line.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length).toWellFormed();
 		if (head.length >= SESSION_HEADER_PREFIX_BYTES) break;
 	}
 	return head;
@@ -5022,7 +5032,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *   `FATAL`, or no answer): the store closes it and runs the attempt once
 	 *   more on a new one, which reads its fence again, so a lease that no
 	 *   longer holds refuses it; a second connection that ends there is
-	 *   closed and its error thrown.
+	 *   closed and its error thrown. The read-only check's refusal is no
+	 *   such end, though under `exit_on_error` it arrives as a `FATAL`: the
+	 *   store closes the connection and throws {@link READ_ONLY_REFUSAL}, once.
 	 * - The connection ended after the opening's answer, `COMMIT` included:
 	 *   the store closes it and throws, and runs nothing again, since whether
 	 *   `work` committed is unknown and an append is not idempotent.
@@ -5066,7 +5078,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...after].join("; "));
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
-						if (state === "over" && isPgReadOnlyRefusal(err)) throw new Error(READ_ONLY_REFUSAL);
+						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
+							throw new Error(READ_ONLY_REFUSAL);
+						}
 						throw err;
 					}
 					state = "open";
@@ -5111,7 +5125,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					await reserved.release();
 					throw err;
 				}
-				if (pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
+				if (left === "refused" || pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
 					await reserved.close();
 					throw err;
 				}
