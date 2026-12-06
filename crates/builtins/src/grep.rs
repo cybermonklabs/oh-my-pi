@@ -4967,5 +4967,304 @@ mod tests {
 			assert_eq!((code, out), (expected.0, expected.1.to_vec()), "grep {args:?}: {err}");
 		}
 	}
+
+	/// Runs `grep` with the bytes of each of `args` as its arguments, on `stdin`, in the shell locale `locale`.
+	#[cfg(unix)]
+	async fn run_bytes(args: &[&[u8]], stdin: &[u8], locale: &str) -> (i32, Vec<u8>, String) {
+		use std::os::unix::ffi::OsStrExt as _;
+
+		let args: Vec<_> = args.iter().map(|arg| OsStr::from_bytes(arg)).collect();
+		run_in_locale(&args, stdin, locale).await
+	}
+
+	/// In a UTF-8 locale `-i` matches a character and the counterparts GNU
+	/// grep 3.11 gives it: its upper case, that one's lower case, and the
+	/// lower-case letters whose upper case it is (`ſ` for `s`, `ς` for `σ`).
+	/// It does not add Unicode's case folding: `k` and the Kelvin sign, `å` and
+	/// the Ångström sign, `ω` and the Ohm sign, and `ß` and `ẞ` stay apart.
+	/// This holds in bracket expressions and ranges too, with `-F`, `-w` and
+	/// `-x`, and beside a byte that is not UTF-8. A class such as
+	/// `[[:lower:]]` holds every case of its letters. Failure mode: `-i` was
+	/// Unicode's simple case folding, so `grep -ic k` counted a line holding
+	/// the Kelvin sign. Each expectation is GNU grep 3.11's.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn case_counterparts_in_a_utf8_locale_are_gnus() {
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		let kelvin = "\u{212a}".as_bytes();
+		let mut failed = Vec::new();
+		for (locale, args, stdin, expected) in [
+			// The Kelvin sign, the Ångström sign, the Ohm sign and `ẞ` are the
+			// counterparts of no other letter, and have none.
+			("C.UTF-8", &[&b"-ic"[..], b"k"][..], "\u{212a}\n".as_bytes(), (1, &b"0\n"[..])),
+			("C.UTF-8", &[b"-ic", b"k"], b"\xe2\x84\xaa\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"K"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-iFc", b"k"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", kelvin], b"K\nk\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", kelvin], b"k\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"[k]"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"[^k]"], "\u{212a}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[a-z]"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-icw", b"k"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-icx", b"k"], "\u{212a}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{c5}".as_bytes()], b"\xe2\x84\xab\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{e5}".as_bytes()], b"\xe2\x84\xab\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{212b}".as_bytes()], "\u{e5}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{3c9}".as_bytes()], "\u{2126}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{2126}".as_bytes()], "\u{3c9}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{3a9}".as_bytes()], "\u{2126}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{df}".as_bytes()], "\u{1e9e}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{1e9e}".as_bytes()], "\u{df}\n".as_bytes(), (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", "\u{1e9e}".as_bytes()], "\u{1e9e}\n".as_bytes(), (0, b"1\n")),
+			// The counterparts GNU gives: the upper case, its lower case, and
+			// the lower-case letters whose upper case it is.
+			("C.UTF-8", &[b"-ic", b"aB"], b"ab\nAB\n", (0, b"2\n")),
+			("C.UTF-8", &[b"-iEc", b"a|B"], b"ab\nAB\n", (0, b"2\n")),
+			("C.UTF-8", &[b"-io", b"\xc3\xa9"], b"\xc3\xa9\xc3\x89\n", (0, b"\xc3\xa9\n\xc3\x89\n")),
+			("C.UTF-8", &[b"-ic", "\u{e9}".as_bytes()], b"\xc3\x89\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"s"], "\u{17f}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"S"], "\u{17f}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{17f}".as_bytes()], b"S\ns\n", (0, b"2\n")),
+			("C.UTF-8", &[b"-ic", "\u{3c3}".as_bytes()], "\u{3c2}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{3c2}".as_bytes()], "\u{3a3}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{3bc}".as_bytes()], "\u{b5}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{b5}".as_bytes()], "\u{3bc}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{1f80}".as_bytes()], "\u{1f88}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", "\u{1f88}".as_bytes()], "\u{1f80}\n".as_bytes(), (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[s\xe9]"], b"\xc5\xbf\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[\xc2\xb5\xe9]"], b"\xce\xbc\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[\xce\xa3\xe9]"], b"\xcf\x82\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[^\xce\xa3\xe9]"], b"\xcf\x82\xff\n", (1, b"0\n")),
+			("C.UTF-8", &[b"-ic", b"[\xcf\x82\xe9]"], b"\xcf\x83\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[\xe1\xbe\x80\xe9]"], b"\xe1\xbe\x88\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[\xc5\xbf\xe9]"], b"s\xff\n", (0, b"1\n")),
+			("C.UTF-8", &[b"-ic", b"[a-z]"], "\u{17f}\n\u{131}\n".as_bytes(), (0, b"2\n")),
+			("C.UTF-8", &[b"-io", b"x.y"], "x\u{212a}y\n".as_bytes(), (0, "x\u{212a}y\n".as_bytes())),
+			// A class holds every case of its letters.
+			(
+				"C.UTF-8",
+				&[b"-ic", b"[[:lower:]]"],
+				"\u{212a}\n\u{17f}\n\u{131}\n".as_bytes(),
+				(0, b"3\n"),
+			),
+			(
+				"C.UTF-8",
+				&[b"-ic", b"[^[:lower:]]"],
+				"\u{212a}\n\u{17f}\n\u{131}\n".as_bytes(),
+				(1, b"0\n"),
+			),
+			("C.UTF-8", &[b"-ic", b"[[:xdigit:]]"], "\u{212a}\n\u{17f}\n".as_bytes(), (1, b"0\n")),
+			// The C locale folds ASCII alone.
+			("C", &[b"-ic", b"k"], "\u{212a}\nK\n".as_bytes(), (0, b"1\n")),
+		] {
+			let (code, out, err) = run_bytes(args, stdin, locale).await;
+			if (code, out.as_slice()) != expected {
+				let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+				failed.push(format!(
+					"LC_ALL={locale} grep {shown:?} on {}: {code} {}, want {} {} {err}",
+					stdin.escape_ascii(),
+					out.escape_ascii(),
+					expected.0,
+					expected.1.escape_ascii()
+				));
+			}
+		}
+		assert!(failed.is_empty(), "{} rows differ:\n{}", failed.len(), failed.join("\n"));
+	}
+
+	/// Under `-i` a range holds the characters whose simple case folding is in
+	/// it in every UTF-8 locale but C.UTF-8, as GNU grep 3.11 reads it:
+	/// `[a-z]` holds the Kelvin sign in en_US.UTF-8, de_DE.UTF-8 and
+	/// tr_TR.UTF-8, and not in C.UTF-8. A letter alone in a bracket does not:
+	/// `[k]` holds no Kelvin sign anywhere. In tr_TR.UTF-8 `İ` is in no range.
+	/// Each row gives GNU's exit status for the line in en_US.UTF-8,
+	/// de_DE.UTF-8, tr_TR.UTF-8 and C.UTF-8, each without `-i` and then with
+	/// it; a `.` is left out, where GNU reads the range by the locale's
+	/// collation (`[A-Z]` holds the Kelvin sign without `-i` in en_US.UTF-8)
+	/// or under `-i` holds `İ` or `ı` by another rule, and this grep reads the
+	/// range as before. Failure mode: under `-i` outside C.UTF-8 a range held
+	/// only the counterparts of its letters, so `grep -i '[a-z]'` did not
+	/// match the Kelvin sign. Each locale is skipped where it does not load.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn ranges_fold_case_as_gnu_outside_c_utf8() {
+		let rows: [(&str, [(&str, &str); 9]); 8] = [
+			("\u{212a}", [
+				("[a-z]", "10101011"),
+				("[A-Z]", ".0.0.011"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "10101011"),
+				("[J-L]", ".0.0.011"),
+				("[a-zA-Z]", ".0.0.011"),
+			]),
+			("\u{17f}", [
+				("[a-z]", ".0.0.010"),
+				("[A-Z]", "10101010"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "10101010"),
+				("[S]", "10101010"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", ".0.0.010"),
+			]),
+			("K", [
+				("[a-z]", "10101010"),
+				("[A-Z]", "00000000"),
+				("[k]", "10101010"),
+				("[K]", "00000000"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "10101010"),
+				("[J-L]", "00000000"),
+				("[a-zA-Z]", "00000000"),
+			]),
+			("k", [
+				("[a-z]", "00000000"),
+				("[A-Z]", "10101010"),
+				("[k]", "00000000"),
+				("[K]", "10101010"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "00000000"),
+				("[J-L]", "10101010"),
+				("[a-zA-Z]", "00000000"),
+			]),
+			("S", [
+				("[a-z]", "10101010"),
+				("[A-Z]", "00000000"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "10101010"),
+				("[S]", "00000000"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", "00000000"),
+			]),
+			("s", [
+				("[a-z]", "00000000"),
+				("[A-Z]", "10101010"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "00000000"),
+				("[S]", "10101010"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", "00000000"),
+			]),
+			("\u{130}", [
+				("[a-z]", "1.1.1111"),
+				("[A-Z]", "....1111"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", "....1111"),
+			]),
+			("\u{131}", [
+				("[a-z]", ".0.01.10"),
+				("[A-Z]", "10101.10"),
+				("[k]", "11111111"),
+				("[K]", "11111111"),
+				("[s]", "11111111"),
+				("[S]", "11111111"),
+				("[j-l]", "11111111"),
+				("[J-L]", "11111111"),
+				("[a-zA-Z]", ".0.01.10"),
+			]),
+		];
+		let locales = ["en_US.UTF-8", "de_DE.UTF-8", "tr_TR.UTF-8", "C.UTF-8"];
+		let mut failed = Vec::new();
+		for (at, locale) in locales.into_iter().enumerate() {
+			if !crate::locale::locale_loadable(locale, libc::LC_CTYPE_MASK) {
+				eprintln!("skipping: the {locale} locale is not installed");
+				continue;
+			}
+			for (line, patterns) in rows {
+				let stdin = format!("{line}\n");
+				for (pattern, exits) in patterns {
+					for (flag, exit) in [(&b"-e"[..], 2 * at), (b"-ie", 2 * at + 1)] {
+						let code = match exits.as_bytes()[exit] {
+							b'0' => 0,
+							b'1' => 1,
+							_ => continue,
+						};
+						let out: &[u8] = if code == 0 { stdin.as_bytes() } else { b"" };
+						let args = [flag, pattern.as_bytes()];
+						let (got, printed, err) = run_bytes(&args, stdin.as_bytes(), locale).await;
+						if (got, printed.as_slice()) != (code, out) {
+							failed.push(format!(
+								"LC_ALL={locale} grep {} {pattern} on {line}: {got}, want {code} {err}",
+								String::from_utf8_lossy(flag)
+							));
+						}
+					}
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{} rows differ:\n{}", failed.len(), failed.join("\n"));
+	}
+
+	/// An empty pattern file (`-f`) holds zero patterns, so it selects no line
+	/// even under `-i`, in both the C and C.UTF-8 locales and across BRE, `-E`
+	/// and `-F`. `-i -e ''` still holds one empty pattern and selects every
+	/// line, and `-i -f empty -e x` still matches `x`. Failure mode: in the C
+	/// locale `-i` stayed on for an empty pattern list, so the engine joined
+	/// zero patterns into `""` and selected every line. Each expectation is
+	/// GNU grep 3.11's.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn empty_pattern_file_under_ignore_case_selects_no_lines() {
+		let tree = tempfile::tempdir().unwrap();
+		std::fs::write(tree.path().join("empty"), "").unwrap();
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let has_utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !has_utf8 {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+		}
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !has_utf8 {
+				continue;
+			}
+			for mode in [None, Some("-E"), Some("-F")] {
+				for (extra, expected) in [
+					(&["-i", "-f", "empty"][..], (1, "")),
+					(&["-f", "empty"][..], (1, "")),
+					(&["-i", "-e", ""][..], (0, "x\ny\n")),
+					(&["-i", "-f", "empty", "-e", "x"][..], (0, "x\n")),
+				] {
+					let mut argv: Vec<&str> = Vec::new();
+					if let Some(flag) = mode {
+						argv.push(flag);
+					}
+					argv.extend_from_slice(extra);
+					let (mut host, capture) = Host::for_test_async("grep", "x\ny\n", tree.path());
+					host.set_test_var("LC_ALL", locale);
+					let code = run_parsed(&argv, &mut host).await;
+					host.sync_output().await.expect("output is delivered");
+					let out = capture.out();
+					let err = capture.err();
+					if (code, out.as_str(), err.as_str()) != (expected.0, expected.1, "") {
+						failed.push(format!(
+							"LC_ALL={locale} grep {argv:?}: {code} {out:?} {err:?}, want {} {:?}",
+							expected.0, expected.1
+						));
+					}
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{} rows differ:\n{}", failed.len(), failed.join("\n"));
+	}
 }
 
