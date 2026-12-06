@@ -3700,15 +3700,10 @@ interface CommonJsModuleRecord {
 
 /**
  * The CommonJS definitions and evaluations that share one cache: those of one
- * load's tagged files (`LegacyPiLoad.commonJs`), or the untagged ones
- * (`untaggedCommonJs`), one stable context for the process. A reach under a
- * load's tag, and a `require` of a load that tags the file, use that load's
- * context. A reach by the file's plain path (an untagged import, or a
- * `require()` that no load owns: host code, a native `require` of the path,
- * the bridge on `globalThis`) and every `require` that the loader builds for
- * code whose load does not tag the file use the untagged context. No other
- * reach takes a load's context, even while the load is in flight, so a file
- * that both contexts execute has two records, each evaluated once.
+ * load's tagged files (`LegacyPiLoad.commonJs`), or those of every untagged
+ * record (`untaggedCommonJs`), which an owned `require` whose load does not
+ * tag the file gets, and an untagged import or `require()` that no in-flight
+ * load claims ({@link evaluateGraphCommonJsByPath}).
  * Definitions embed their load's tagged targets. An evaluation stays for the
  * life of the process: a load's, because a function of the load can require
  * the file at any later time; an untagged one, because the untagged import
@@ -3775,15 +3770,14 @@ function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict
 /**
  * Evaluate a graph-owned CommonJS module once per context: in the context of
  * `owner`, a load that tags the file, or with no owner in the untagged
- * context ({@link CommonJsContext}). Every reach of a file in one load (an
- * import's `onLoad`, a sibling's `require()`, any `require` the load owns)
- * gets the same context, so the file keeps one evaluation and one
- * `module.exports` per load. The bridge on `globalThis`, whose caller brings
- * only a path, passes no owner. The module's own `require` belongs to the
- * graph whose record it makes: the owner load's, or, for an untagged record,
- * the graph of the walk that prepared the module ({@link untaggedCommonJsGraphs}).
+ * context. Every reach of a file in one load (an import's `onLoad`, a
+ * sibling's `require()`, any `require` the load owns) gets the same context,
+ * so the file keeps one evaluation and one `module.exports` per load. The
+ * module's own `require` belongs to the graph whose record it makes: the owner
+ * load's, or, for an untagged record, the graph of the walk that prepared the
+ * module ({@link untaggedCommonJsGraphs}).
  */
-function evaluateGraphCommonJs(modulePath: string, owner?: LegacyPiLoad): unknown {
+function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad | undefined): unknown {
 	const context = owner?.commonJs ?? untaggedCommonJs;
 	const cached = context.cache.get(modulePath);
 	if (cached) {
@@ -3831,6 +3825,24 @@ function evaluateGraphCommonJs(modulePath: string, owner?: LegacyPiLoad): unknow
 		context.cache.delete(modulePath);
 		throw error;
 	}
+}
+
+/**
+ * The CommonJS module for a reach that brings only a path: the CommonJS
+ * `onLoad`, whose path names a load only by its tag, and the bridge on
+ * `globalThis`. In `load`'s context when that load tags the file. A path that
+ * names no such load comes from code the hook cannot tell apart: host code or
+ * another `require` that no load owns, or an untagged graph file's import or
+ * Bun `require`. It takes the context of the one in-flight load that tags the
+ * file ({@link inFlightLoadTagging}), else the untagged one. A `require` that
+ * the loader builds for a graph file names its own context instead
+ * ({@link graphRequireCall}).
+ */
+function evaluateGraphCommonJsByPath(modulePath: string, load?: LegacyPiLoad): unknown {
+	return evaluateGraphCommonJs(
+		modulePath,
+		load?.taggedModules.has(modulePath) ? load : inFlightLoadTagging(modulePath),
+	);
 }
 
 /** The bundled host module of `omp-legacy-pi-bundled:<key>`, loaded before the graph runs ({@link primeLegacyPiRequire}). */
@@ -4034,7 +4046,7 @@ function loadBoundRequire(modulePath: string, tag: string, ...forwarders: object
 }
 
 /**
- * Register {@link evaluateGraphCommonJs} as the graph-owned CommonJS require
+ * Register {@link evaluateGraphCommonJsByPath} as the graph-owned CommonJS require
  * bridge, {@link bindGraphCreateRequire} for rewritten `createRequire` calls
  * and values, {@link bindNodeModule} for rewritten `node:module` values, and
  * {@link loadBoundRequire} for an ES module's own `require`, on `globalThis`,
@@ -4050,7 +4062,7 @@ function loadBoundRequire(modulePath: string, tag: string, ...forwarders: object
  */
 export function ensureGraphCommonJsRequireRegistered(): void {
 	const bridges: ReadonlyArray<readonly [string, unknown]> = [
-		[COMMONJS_REQUIRE_GLOBAL, evaluateGraphCommonJs],
+		[COMMONJS_REQUIRE_GLOBAL, evaluateGraphCommonJsByPath],
 		[BIND_CREATE_REQUIRE_GLOBAL, bindGraphCreateRequire],
 		[LOAD_REQUIRE_GLOBAL, loadBoundRequire],
 		[BIND_NODE_MODULE_GLOBAL, bindNodeModule],
@@ -4076,10 +4088,9 @@ function nextLegacyPiLoadTag(): string {
  * (`taggedGraphModules`). Each `onLoad` and the CommonJS bridge find the load by
  * the tag in the path they serve, never by the entry whose hook serves it: the
  * hooks are process-wide, each filter matches any load of its paths, and
- * `loadExtensions` imports entries concurrently. A reach of a CommonJS file
- * that names no load that tags it, an untagged path at its `onLoad` or a call
- * of the bridge, uses the untagged context, never an in-flight load's
- * ({@link CommonJsContext}).
+ * `loadExtensions` imports entries concurrently. Only a reach of a CommonJS
+ * file that names no load, an untagged path at its `onLoad` or a call of the
+ * bridge, falls back to {@link inFlightLoadTagging}.
  */
 interface LegacyPiLoad {
 	readonly tag: string;
@@ -4120,6 +4131,31 @@ interface ServedGraphModule {
 function servedGraphModule(servedPath: string): ServedGraphModule {
 	const { sourcePath, tag } = splitLoadTag(servedPath);
 	return { servedPath, sourcePath, tag, load: tag === null ? undefined : legacyPiLoads.get(tag) };
+}
+
+/** The tagged loads between their preparation and the `clear()` after their import. */
+const inFlightLegacyPiLoads = new Set<LegacyPiLoad>();
+
+/**
+ * The load that a reach of a CommonJS graph file which names no load belongs
+ * to ({@link evaluateGraphCommonJsByPath}). Every `require` that the loader
+ * builds for a graph file names its load, or the untagged context, itself;
+ * what is left comes from code outside every graph file (host code, or a
+ * `require` function from outside the graph) or from an untagged module's
+ * import or Bun `require`, which the hook cannot tell apart. While
+ * one in-flight load tags the file, it shares that load's evaluation. With two
+ * or more, it takes the one of the load that started first (smallest tag),
+ * evaluating it there if needed, so it never makes an evaluation of its own.
+ * With none, it keeps the untagged context.
+ */
+function inFlightLoadTagging(modulePath: string): LegacyPiLoad | undefined {
+	let first: LegacyPiLoad | undefined;
+	for (const load of inFlightLegacyPiLoads) {
+		if (load.taggedModules.has(modulePath) && (!first || Number(load.tag) < Number(first.tag))) {
+			first = load;
+		}
+	}
+	return first;
 }
 
 /** Resolve symlinks in a path, falling back to the input if realpath fails. */
@@ -4732,12 +4768,7 @@ function installExtensionGraphHook(
 			setup(build) {
 				build.onLoad({ filter, namespace: "file" }, args => {
 					const served = servedGraphModule(args.path);
-					// A plain path, or a tag whose load does not tag the file, takes the
-					// untagged context, never an in-flight load's ({@link CommonJsContext}).
-					const moduleExports = evaluateGraphCommonJs(
-						served.sourcePath,
-						served.load?.taggedModules.has(served.sourcePath) ? served.load : undefined,
-					);
+					const moduleExports = evaluateGraphCommonJsByPath(served.sourcePath, served.load);
 					const moduleNamespace: Record<string, unknown> = Object.create(null);
 					moduleNamespace.default = moduleExports;
 					if (
@@ -4766,9 +4797,10 @@ function installExtensionGraphHook(
  * registered under its tag before its import, so concurrent loads never read
  * each other's.
  *
- * Returns a handle that drops what only the load's import reads: the walk's
- * sources that import did not consume and the load-time CommonJS definitions.
- * Every CommonJS evaluation stays ({@link CommonJsContext}).
+ * Returns a handle that drops what only the load's import reads, the walk's
+ * sources that import did not consume and the load-time CommonJS definitions,
+ * and ends the load's time in flight. Every CommonJS evaluation stays
+ * ({@link CommonJsContext}).
  */
 async function ensureExtensionGraphHook(entryRealPath: string, tag: string | null): Promise<{ clear(): void }> {
 	installNodeModuleHook();
@@ -4846,6 +4878,7 @@ async function ensureExtensionGraphHook(entryRealPath: string, tag: string | nul
 	}
 	if (load) {
 		legacyPiLoads.set(load.tag, load);
+		inFlightLegacyPiLoads.add(load);
 	}
 	return {
 		clear() {
@@ -4856,6 +4889,7 @@ async function ensureExtensionGraphHook(entryRealPath: string, tag: string | nul
 				untaggedCommonJs.definitions.delete(modulePath);
 			}
 			if (load) {
+				inFlightLegacyPiLoads.delete(load);
 				// The load's evaluations stay with it: an `import()` or `require()`
 				// under its tag after this gets the same `module.exports`. A module
 				// it never evaluated is rebuilt from disk then.
