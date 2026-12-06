@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	AuthStorage,
 	type ListResetCreditsOptions,
@@ -414,5 +414,100 @@ describe("Claude saved reset account safety", () => {
 		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
 		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
 		expect(resetReport?.limits.map(limit => limit.id)).toContain("anthropic:5h");
+	});
+
+	it.each([
+		{ label: "in the same millisecond", spendClockStepMs: 0 },
+		{ label: "one millisecond later", spendClockStepMs: 1 },
+	])("drops restored quota when the spend comes $label", async ({ spendClockStepMs }) => {
+		const f = await fixture({ genericUsageEnabled: true });
+		let now = Date.now();
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		try {
+			await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+			now += spendClockStepMs;
+			expect((await f.redeem()).ok).toBe(true);
+		} finally {
+			clock.mockRestore();
+		}
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+		expect(resetReport?.resetCredits).toBeUndefined();
+	});
+
+	it("drops restored quota from a fetch that straddles a lost spend when it is reconciled", async () => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		const arrived = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let arrivals = 0;
+		f.state.usageArrived = () => {
+			if (++arrivals === 2) arrived.resolve();
+		};
+		f.state.usageGate = release.promise;
+		cleanups.push(() => release.resolve());
+		let now = Date.now();
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		cleanups.push(() => clock.mockRestore());
+
+		// Both usage fetches start before the spend, but their responses remain pending.
+		const refresh = f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		await arrived.promise;
+		// Reset discovery must pass the gate while the two earlier fetches remain held.
+		f.state.usageGate = undefined;
+		f.state.usageArrived = undefined;
+		expect((await f.redeem()).ok).toBe(false);
+
+		// Parse and cache the old quota after the lost spend request has ended.
+		now += 1;
+		release.resolve();
+		await refresh;
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+		expect(resetReport?.resetCredits).toBeUndefined();
+		expect(f.posts).toHaveLength(1);
+	});
+
+	it.each([
+		{ label: "confirmation", lost: false },
+		{ label: "late reconciliation", lost: true },
+	])("drops restored quota fetched during a pending spend on $label", async ({ lost }) => {
+		const f = await fixture({ genericUsageEnabled: true, ...(lost ? LOST_RESPONSE : {}) });
+		const arrived = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		f.state.postArrived = arrived.resolve;
+		f.state.postGate = release.promise;
+		cleanups.push(() => release.resolve());
+		let now = Date.now();
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		cleanups.push(() => clock.mockRestore());
+
+		const redemption = f.redeem();
+		await arrived.promise;
+		// A later fetch can still observe the old quota while the spend is pending.
+		now += 1;
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		now += 1;
+		release.resolve();
+		const outcome = await redemption;
+		expect(outcome.ok).toBe(!lost);
+		if (lost) {
+			f.state.remaining = 1;
+			expect((await f.redeem()).code).toBe("already_redeemed");
+		}
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+		expect(resetReport?.resetCredits).toBeUndefined();
+		expect(f.posts).toHaveLength(1);
 	});
 });
