@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the bash tool's built-in `grep` running supported back-references, except beside word assertions in UTF-8 locales; Unicode letter-class back-reference builds beyond 2 MiB now report a resource limit ([#PR_NUMBER](https://github.com/can1357/oh-my-pi/pull/PR_NUMBER) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes
