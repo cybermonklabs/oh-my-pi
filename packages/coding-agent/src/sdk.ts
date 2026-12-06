@@ -3485,6 +3485,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		);
 		// Save caller provenance before settings can temporarily promote it. CLI early
 		// results and ordinary discovery instead follow this session's live roots.
+		// Only the main session's live reconcile reads this map.
 		let callerExtensionScopes: Map<string, ExtensionScope> | undefined;
 		if (agentKind === "main") {
 			if (callerOwnedExtensionScopes) {

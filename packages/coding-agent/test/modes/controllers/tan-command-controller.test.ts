@@ -5,7 +5,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { AsyncJobRegisterOptions, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionPathEntry, PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -447,7 +447,7 @@ describe("TanCommandController", () => {
 				configured: [],
 				configuredLevel: "user",
 			};
-			const extensionPaths = [{ path: "/ext/provider.ts", scope: "explicit" }];
+			const extensionPaths: ExtensionPathEntry[] = [{ path: "/ext/provider.ts", scope: "explicit" }];
 			const tan = await dispatch("chase the tangent", {
 				context: { preparedExtensions: prepared, effectiveExtensionRoots, extensionPaths },
 			});

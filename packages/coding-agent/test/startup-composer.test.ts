@@ -28,6 +28,7 @@ import type { StatusPrediction } from "../src/modes/interactive/status-predictio
 import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
+import { ownedExtensionsResult } from "./helpers/sdk-bare-session";
 import { assistantMsg, createTestSession, userMsg } from "./utilities";
 
 import {
@@ -169,7 +170,7 @@ describe("outer startup collaboration gate", () => {
 				return {
 					session: testSession.session,
 					setToolUIContext: () => {},
-					extensionsResult: options.preloadedExtensions,
+					extensionsResult: ownedExtensionsResult(options.preloadedExtensions),
 					eventBus: options.eventBus,
 				};
 			},
