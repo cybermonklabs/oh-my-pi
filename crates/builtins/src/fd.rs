@@ -1629,8 +1629,8 @@ mod tests {
 	/// An `-X` line the system refuses as too long (`E2BIG`) runs again as
 	/// two halves of its matches, first then second, until each half runs;
 	/// one match refused on its own is a command that could not run, which
-	/// ends the search. Any other refusal is the shell's diagnostic and
-	/// status 126: the command failed, and its line is not split.
+	/// ends the search. Any other refusal is a command that could not run as
+	/// well, reported in the system's words, and its line is not split.
 	#[cfg(unix)]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn exec_batch_halves_a_refused_line() {
@@ -1646,9 +1646,10 @@ mod tests {
 		assert_eq!((code, err.as_str()), (1, "fd: Problem while executing command: Argument list too long\n"));
 		assert_eq!(tried, [10, 5, 2, 1]);
 		assert!(ran.is_empty(), "{ran:?}");
-		for errno in [libc::EACCES, libc::ENAMETOOLONG] {
+		for (errno, text) in [(libc::EACCES, "Permission denied"), (libc::ENAMETOOLONG, "File name too long")] {
 			let (code, err, tried, ran) = refused_above(0, errno).await;
-			assert_eq!((code, err.as_str(), tried.as_slice()), (1, "", &[10][..]), "errno {errno}");
+			let expected = format!("fd: Problem while executing command: {text}\n");
+			assert_eq!((code, err, tried.as_slice()), (1, expected, &[10][..]), "errno {errno}");
 			assert!(ran.is_empty(), "errno {errno}: {ran:?}");
 		}
 	}

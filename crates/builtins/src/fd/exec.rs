@@ -426,9 +426,9 @@ impl Runner {
 		let mut pending = vec![head..tail];
 		while let Some(matches) = pending.pop() {
 			let line = argv[..head].iter().chain(&argv[matches.clone()]).chain(&argv[tail..]).cloned().collect();
-			// Only a refusal of the line as too long comes back as an error, to
-			// be split; any other is the shell's diagnostic and status 126.
-			let status = host.run_command_async(self.command(line).too_long_as_error()).await;
+			// A refusal of the line as too long comes back as an error, to be
+			// split; any other comes back as a command fd could not run.
+			let status = host.run_command_async(self.command(line)).await;
 			match status {
 				Err(err) if matches.len() > 1 && command_line_too_long(&err) => {
 					let middle = matches.start + matches.len() / 2;

@@ -6,6 +6,7 @@
 
 - Fixed the embedded shell's `xargs`, `find -exec ... {} +` and `fd -X` failing with "Argument list too long" when the system refused a command line they had sized to fit, as it can with large exported shell variables, a long program path, or gVisor's 2 MiB limit. Like GNU xargs, they now run a refused line again as two halves; one argument too long on its own is still an error ([#21327](https://github.com/can1357/oh-my-pi/pull/21327) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed `env`, `xargs`, `find -exec`, `ifne` and `fd --exec` to report `Not a directory` when the `PATH` search ends at an entry that is a file and `Too many levels of symbolic links` for a command that is a symlink loop, and on Linux to skip a script whose `#!` interpreter path runs through a file, as GNU `env` does ([#21802](https://github.com/can1357/oh-my-pi/pull/21802) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the embedded shell's builtins that run a program (`env`, `flock`, `entr`, `watchexec`, `direnv exec`, `xargs`, `find -exec`, `fd --exec`, `ifne`, `say`, and `perl`'s `system` and backticks) showing the shell's own `bash: line 1: P: Operation not permitted` and status 126 when the system refused to start the program; each now reports the refusal in its own words and status, as the tool it copies does (`env: 'P': Operation not permitted`, 126; `flock: failed to execute P: Operation not permitted`, 69) ([#<RUNNER_PR>](https://github.com/can1357/oh-my-pi/pull/<RUNNER_PR>) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.5] - 2026-12-05
 

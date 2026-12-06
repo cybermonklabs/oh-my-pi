@@ -37,13 +37,17 @@
 //! reaches that command's tree alone, as one to its process group would;
 //! `KILL` also goes to the externals the tree left running, as for `timeout`.
 //!
-//! A program the system refuses to `exec` because its command line is too
-//! long (`E2BIG`) is the shell's diagnostic and status 126, unless the
-//! command asked to hear of it ([`ShellCommand::too_long_as_error`]) and is a
-//! program this callout `exec`s itself: then the shell prints nothing and
-//! the utility gets the error, so `xargs` can run the line again with fewer
-//! arguments. A builtin's own `exec` (`xargs eval '…; exec prog'`) stays the
-//! shell's, since a retry would run what the builtin did before it again.
+//! A program this callout `exec`s itself that the system refuses to start
+//! (`execve` fails: `EPERM`, `E2BIG`, a missing `#!` interpreter) is the
+//! utility's to report: where the shell would print its diagnostic (bash's
+//! or zsh's), it prints nothing, the command ends with status 126, and the
+//! utility gets the error, so it prints its own words and status (`env`:
+//! `env: 'P': Operation not permitted`, 126) or runs a line too long again
+//! with fewer arguments (`xargs`). A refusal the shell turns into a run stays
+//! the shell's: a file `execve` refuses with `ENOEXEC` runs as a script, and
+//! zsh runs a `#!` interpreter it looks up itself. So does a builtin's own
+//! `exec` (`xargs eval '…; exec prog'`), since a retry would run what the
+//! builtin did before it again.
 
 use std::{
 	ffi::OsStr,
@@ -261,15 +265,15 @@ impl Extra {
 	}
 
 	/// `run` ended with `status`; `false` when it is not one of this call's
-	/// commands. `refusal` is the error of an `exec` the system refused as
-	/// too long, for a command that asked to hear of it
-	/// ([`ShellCommand::too_long_as_error`]).
+	/// commands. `refusal` is the system's refusal to start the program the
+	/// command names, which the shell did not report
+	/// ([`Script::refusal_to_host`]).
 	pub(super) fn on_done(
 		&mut self,
 		run: RunId,
 		status: i32,
 		signal: Option<i32>,
-		refusal: Option<i32>,
+		refusal: Option<&io::Error>,
 	) -> bool {
 		let Some(at) = self.runs.iter().position(|r| r.id == run) else {
 			return false;
@@ -285,7 +289,15 @@ impl Extra {
 			},
 			None => CommandStatus::Exited(code),
 		};
-		let outcome = refusal.map_or(Ok(outcome), |errno| Err(io::Error::from_raw_os_error(errno)));
+		// The utility gets a copy: the shell keeps its own until the next
+		// run's report.
+		let outcome = match refusal {
+			Some(error) => Err(match error.raw_os_error() {
+				Some(errno) => io::Error::from_raw_os_error(errno),
+				None => io::Error::new(error.kind(), error.to_string()),
+			}),
+			None => Ok(outcome),
+		};
 		// The utility may have stopped waiting (cancelled).
 		let _ = reply.send(outcome);
 		true
@@ -434,9 +446,10 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	script.unexport_env = unexport_env;
 	script.source_snapshot = command.take_source_snapshot();
 	script.args = Some(args);
-	// Only the generated `exec` of a program: a builtin may have done work
-	// before an `exec` of its own, which a retry would repeat.
-	script.e2big_to_host = matches!(program, Program::Path(_)) && command.too_long_is_error();
+	// Only the generated `exec` of a program: a builtin's own `exec` is the
+	// shell's to report, and a retry of a line it refused would repeat what
+	// the builtin did before it.
+	script.refusal_to_host = matches!(program, Program::Path(_));
 	// The working directory is logical, as after `cd`: `-execdir` hands over
 	// `<root>/./sub`, and the command's `$PWD` is `<root>/sub`.
 	script.cwd = command

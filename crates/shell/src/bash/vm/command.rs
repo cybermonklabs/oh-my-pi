@@ -2645,17 +2645,6 @@ fn spawned_external(
 			s.stage = Stage::Await;
 			k.emit_op(cx, vp, op.node, EventData::Spawn { pid, argv });
 		},
-		Err(err) if e2big_to_host(vp, &err) => {
-			// The host runs the line again with fewer arguments (`xargs`): no
-			// diagnostic, and the `exec` fails as a refused one does.
-			if let (Some(errno), Some(run)) = (err.raw_os_error(), vp.runs.front()) {
-				k.exec_refusals.insert(run.id, errno);
-			}
-			let s = st(vp);
-			s.status = 126;
-			s.stage = Stage::Output;
-			exec_failed(k, cx, vp);
-		},
 		Err(err)
 			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh
 				&& !interp
@@ -2671,6 +2660,12 @@ fn spawned_external(
 		Err(err) if is_enoexec(&err, k.engine.config().platform) && !interp => {
 			// Retried as `Target::Script` (stage stays `Dispatch`).
 			st(vp).target = Some(Target::Script(path));
+		},
+		Err(err)
+			if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh && refusal_goes_to_host(vp) =>
+		{
+			// The report of the arm below goes to the host instead.
+			hand_refusal_to_host(k, cx, vp, err);
 		},
 		Err(err) if vp.mode.dialect() == crate::bash::ids::Dialect::Zsh => {
 			// zsh `execute`: `%e: NAME` with the name as written;
@@ -2696,6 +2691,11 @@ fn spawned_external(
 			let code = err.raw_os_error().unwrap_or_default();
 			st(vp).target = Some(Target::Refused { path, code });
 		},
+		Err(err) if refusal_goes_to_host(vp) => {
+			// The report of the arm below (`spawn_error`) goes to the host
+			// instead.
+			hand_refusal_to_host(k, cx, vp, err);
+		},
 		Err(err) => {
 			// bash names the file it tried: the PATH (or hash table)
 			// result, a name with `/` as written.
@@ -2714,20 +2714,30 @@ fn spawned_external(
 	None
 }
 
-/// Whether the host hears of `err` instead of the user: the system refused
-/// the command line as too long
-/// ([`command_line_too_long`](omp_builtins::extras::command_line_too_long),
-/// the rule `xargs`, `find` and `fd` split by) for an `exec` replacing a run
+/// Whether the host hears of the refusal of an `exec` replacing a run
 /// submitted with
-/// [`Script::e2big_to_host`](crate::bash::Script::e2big_to_host): the
-/// `exec` a callout generated for a program. Nothing else runs in that
-/// vproc: a file it cannot `exec` (`ENOEXEC`) runs in a new shell, which
-/// has no run.
-fn e2big_to_host(vp: &mut Vproc, err: &std::io::Error) -> bool {
-	err.raw_os_error().is_some()
-		&& omp_builtins::extras::command_line_too_long(err)
-		&& matches!(st(vp).control, Some(Transfer::Exec))
-		&& vp.runs.front().is_some_and(|run| run.e2big_to_host)
+/// [`Script::refusal_to_host`](crate::bash::Script::refusal_to_host) (the
+/// `exec` a callout generated for a program a builtin started) where the
+/// shell would report it. Nothing else runs in that vproc: a file it cannot
+/// `exec` (`ENOEXEC`) runs in a new shell, which has no run.
+fn refusal_goes_to_host(vp: &mut Vproc) -> bool {
+	matches!(st(vp).control, Some(Transfer::Exec))
+		&& vp.runs.front().is_some_and(|run| run.refusal_to_host)
+}
+
+/// Hands `err`, a refusal [`refusal_goes_to_host`] allows, to the host in
+/// place of the shell's report: nothing is printed, the `exec` fails with
+/// status 126, and [`Shell::exec_refusal`](crate::bash::Shell::exec_refusal)
+/// has `err` once the run ends, so the callout reports it in its own words
+/// (`env`), or runs a line too long again with fewer arguments (`xargs`).
+fn hand_refusal_to_host(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc, err: std::io::Error) {
+	if let Some(run) = vp.runs.front() {
+		k.exec_refusals.insert(run.id, err);
+	}
+	let s = st(vp);
+	s.status = 126;
+	s.stage = Stage::Output;
+	exec_failed(k, cx, vp);
 }
 
 /// The failure of a prefix assignment to `UID`, `EUID`, `GID` or `EGID`
@@ -5168,7 +5178,8 @@ fn interpreter(text: &[u8]) -> BString {
 /// non-executable file, `E2BIG` and `ENOMEM` report the error; an
 /// executable whose `#!` interpreter cannot run is a `bad interpreter`
 /// (126); else `ENOENT` is `required file not found`. Status 127 for
-/// `ENOENT`, else 126.
+/// `ENOENT`, else 126. The host hears of the refusal in place of the report
+/// where [`refusal_goes_to_host`] says so.
 fn refused(
 	k: &mut Kernel,
 	vp: &mut Vproc,
@@ -5227,6 +5238,11 @@ fn refused(
 			}
 		}
 	};
+	if refusal_goes_to_host(vp) {
+		// The report goes to the host instead.
+		hand_refusal_to_host(k, cx, vp, std::io::Error::from_raw_os_error(code));
+		return None;
+	}
 	k.diag(cx, vp, line, diag);
 	let s = st(vp);
 	s.status = status;
@@ -5242,7 +5258,9 @@ fn refused(
 /// interpreter not found: `PATH: bad interpreter: INTERP: ERROR` (the
 /// only message: zsh's error flag is set). `ENOEXEC` without `#!`: the
 /// file runs as a script. Otherwise zsh `execute`'s report: `%e: NAME` for
-/// a name with a slash, else `command not found`.
+/// a name with a slash, else `command not found`. The host hears of the
+/// refusal in place of a report where [`refusal_goes_to_host`] says so; a
+/// file that runs still runs.
 #[inline(never)]
 fn zsh_refused(
 	k: &mut Kernel,
@@ -5314,6 +5332,11 @@ fn zsh_refused(
 	} else {
 		format!("command not found: {name}")
 	};
+	if refusal_goes_to_host(vp) {
+		// The report goes to the host instead.
+		hand_refusal_to_host(k, cx, vp, err);
+		return None;
+	}
 	k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
 	let s = st(vp);
 	s.status = status;

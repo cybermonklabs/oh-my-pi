@@ -1385,3 +1385,359 @@ async fn watchexec_filter_programs_decide_which_events_run_the_command() {
 		assert!(line.ends_with(&format!(":{}", keep.display())), "{}", ran.stdout);
 	}
 }
+
+/// A copy of `/bin/true` in `dir` that `execve` refuses with `EPERM`, or
+/// `None`, with the reason on stderr, where this process cannot make one.
+/// It is `omp-builtins`' test fixture of the same name
+/// (`crates/builtins/src/host.rs`), which this crate cannot reach. The copy
+/// gets a file capability, with the effective bit, that the process's
+/// bounding set lacks, and the kernel refuses to run such a file with
+/// `EPERM`. That takes a `/bin/true` to copy, `CAP_SETFCAP` (a process that
+/// is not root lacks it), a file system that keeps `security.capability` and
+/// is not mounted `nosuid`, and a bounding set that lacks a capability.
+///
+/// A `cp` child makes the copy: had this process written it, a child that
+/// another test forks meanwhile would hold the write descriptor until its
+/// own `exec`, and running the copy could fail with `ETXTBSY` (`Text file
+/// busy`) instead.
+#[cfg(target_os = "linux")]
+fn eperm_program(dir: &Path) -> Option<std::path::PathBuf> {
+	use std::ffi::CString;
+
+	let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+	let bounding = status
+		.lines()
+		.find_map(|line| line.strip_prefix("CapBnd:"))
+		.and_then(|bits| u64::from_str_radix(bits.trim(), 16).ok());
+	let last = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
+		.ok()
+		.and_then(|cap| cap.trim().parse::<u32>().ok());
+	let (Some(bounding), Some(last)) = (bounding, last) else {
+		eprintln!("skipped: no bounding set to read");
+		return None;
+	};
+	let Some(cap) = (0..=last.min(63)).find(|&cap| bounding & (1 << cap) == 0) else {
+		eprintln!("skipped: the bounding set lacks no capability");
+		return None;
+	};
+	let program = dir.join("capped");
+	let mut copy = std::process::Command::new("cp");
+	copy.arg("/bin/true").arg(&program);
+	match copy.status() {
+		Ok(status) if status.success() => {},
+		Ok(status) => {
+			eprintln!("skipped: cp /bin/true: {status}");
+			return None;
+		},
+		Err(error) => {
+			eprintln!("skipped: cp /bin/true: {error}");
+			return None;
+		},
+	}
+	let path = CString::new(program.as_os_str().as_bytes()).unwrap();
+	// `vfs_cap_data` revision 2 with the effective bit: `cap` in the
+	// permitted set, nothing in the inheritable set.
+	let permitted = 1u64 << cap;
+	let mut data = Vec::with_capacity(20);
+	data.extend_from_slice(&0x0200_0001u32.to_le_bytes());
+	for half in [permitted as u32, (permitted >> 32) as u32] {
+		data.extend_from_slice(&half.to_le_bytes());
+		data.extend_from_slice(&0u32.to_le_bytes());
+	}
+	let attr = c"security.capability";
+	// SAFETY: both names are NUL-terminated and `data` outlives the call.
+	let set =
+		unsafe { libc::setxattr(path.as_ptr(), attr.as_ptr(), data.as_ptr().cast(), data.len(), 0) };
+	if set != 0 {
+		eprintln!("skipped: setxattr: {}", io::Error::last_os_error());
+		return None;
+	}
+	// SAFETY: a `statvfs` of zeros is valid; the call fills it.
+	let mut mount: libc::statvfs = unsafe { std::mem::zeroed() };
+	// SAFETY: `path` is NUL-terminated and `mount` is writable.
+	let stat = unsafe { libc::statvfs(path.as_ptr(), &raw mut mount) };
+	if stat != 0 {
+		eprintln!("skipped: statvfs: {}", io::Error::last_os_error());
+		return None;
+	}
+	if mount.f_flag & libc::ST_NOSUID != 0 {
+		eprintln!("skipped: the file system is mounted nosuid");
+		return None;
+	}
+	Some(program)
+}
+
+/// `command` from a new directory holding the file `x`, with its `bin` first
+/// on `PATH`, where `name` is a program that `execve` refuses with `EPERM`
+/// ([`eperm_program`]), followed by `echo "status $?"`; and the directory.
+/// `None` where the program cannot be made.
+#[cfg(target_os = "linux")]
+async fn with_a_refused_program(name: &str, command: &str) -> Option<(Ran, std::path::PathBuf)> {
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	let bin = root.join("bin");
+	std::fs::create_dir(&bin).unwrap();
+	std::fs::rename(eperm_program(&bin)?, bin.join(name)).unwrap();
+	std::fs::write(root.join("x"), "x\n").unwrap();
+	let line = format!("PATH={}:$PATH; {command}; echo \"status $?\"", bin.display());
+	let ran = run(&mut session_in(&root, &[]), &line).await;
+	Some((ran, root))
+}
+
+/// [`with_a_refused_program`] for a program named `capped`: `command` prints
+/// `stdout` (which ends with the `status` line) and `stderr`. Returns early
+/// where the program cannot be made.
+#[cfg(target_os = "linux")]
+async fn assert_refused(command: &str, stdout: &str, stderr: &str) {
+	let Some((ran, _)) = with_a_refused_program("capped", command).await else {
+		return;
+	};
+	assert_eq!((ran.stdout.as_str(), ran.stderr.as_str()), (stdout, stderr), "{command}");
+}
+
+/// `env` reports a program `execve` refuses (`EPERM`) in its own words and
+/// status, as GNU's does, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_reports_a_refused_launch_in_its_own_words() {
+	assert_refused("env capped", "status 126\n", "env: 'capped': Operation not permitted\n").await;
+}
+
+/// `flock` reports a command `execve` refuses (`EPERM`) as util-linux's does,
+/// with status 69, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flock_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "flock: failed to execute capped: Operation not permitted\n";
+	assert_refused("flock lock capped", "status 69\n", stderr).await;
+}
+
+/// `entr` reports a utility `execve` refuses (`EPERM`) as entr's does, with
+/// status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn entr_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "entr: exec capped: Operation not permitted\n";
+	assert_refused("printf 'x\\n' | entr -nz capped", "status 1\n", stderr).await;
+}
+
+/// `watchexec` reports a command `execve` refuses (`EPERM`) in the form of
+/// its own missing-program case, with the refusal's words, and ends with
+/// status 126; the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watchexec_reports_a_refused_launch_as_a_missing_program() {
+	let stderr = concat!(
+		"[Running: capped]\n",
+		"watchexec: capped: Operation not permitted\n",
+		"[Command exited with 126]\n",
+	);
+	assert_refused("watchexec -1 -n capped", "status 126\n", stderr).await;
+}
+
+/// `direnv exec` reports a command `execve` refuses (`EPERM`) as direnv's
+/// does, with status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direnv_exec_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "\u{1b}[31mdirenv: error operation not permitted\u{1b}[0m\n";
+	assert_refused("direnv exec . capped", "status 1\n", stderr).await;
+}
+
+/// `direnv fetchurl` reports a `curl` that `execve` refuses (`EPERM`) in its
+/// own words, with status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direnv_fetchurl_reports_a_refused_launch_of_curl_in_its_own_words() {
+	let command = "XDG_CACHE_HOME=$PWD/cache direnv fetchurl http://127.0.0.1:9/x";
+	let Some((ran, _)) = with_a_refused_program("curl", command).await else {
+		return;
+	};
+	let stderr = concat!(
+		"\u{1b}[31mdirenv: error Get \"http://127.0.0.1:9/x\": ",
+		"operation not permitted\u{1b}[0m\n",
+	);
+	assert_eq!((ran.stdout.as_str(), ran.stderr.as_str()), ("status 1\n", stderr));
+}
+
+/// `xargs` reports a command `execve` refuses (`EPERM`) as a command it
+/// could not run, with status 126, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xargs_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "xargs: Command could not be run: Operation not permitted\n";
+	assert_refused("echo x | xargs capped", "status 126\n", stderr).await;
+}
+
+/// `find -exec ... ;` reports a command `execve` refuses (`EPERM`) as one it
+/// failed to run, which counts as false (status 0), and the shell prints
+/// nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_exec_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "Failed to run capped: Operation not permitted\n";
+	assert_refused("find x -exec capped {} \\;", "status 0\n", stderr).await;
+}
+
+/// `find -exec ... +`, which runs its batch through other code than
+/// `-exec ... ;`, reports a command `execve` refuses (`EPERM`) as one it
+/// failed to run, with status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn find_exec_plus_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "Failed to run capped: Operation not permitted\n";
+	assert_refused("find x -exec capped {} +", "status 1\n", stderr).await;
+}
+
+/// `fd -x` reports a command `execve` refuses (`EPERM`) as a problem while
+/// executing it, with status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fd_exec_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "fd: Problem while executing command: Operation not permitted\n";
+	assert_refused("fd -d 1 '^x$' -x capped", "status 1\n", stderr).await;
+}
+
+/// `fd -X`, which runs its batch through other code than `-x`, reports a
+/// command `execve` refuses (`EPERM`) as a problem while executing it, with
+/// status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fd_exec_batch_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "fd: Problem while executing command: Operation not permitted\n";
+	assert_refused("fd -d 1 '^x$' -X capped", "status 1\n", stderr).await;
+}
+
+/// `ifne` reports a command `execve` refuses (`EPERM`) in its own words,
+/// with status 126, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ifne_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "ifne: capped: Operation not permitted\n";
+	assert_refused("echo x | ifne capped", "status 126\n", stderr).await;
+}
+
+/// `say` reports a speech synthesizer that `execve` refuses (`EPERM`) in its
+/// own words, with status 1, and the shell prints nothing of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn say_reports_a_refused_launch_of_its_synthesizer_in_its_own_words() {
+	let Some((ran, root)) = with_a_refused_program("spd-say", "say hi").await else {
+		return;
+	};
+	let stderr = format!("say: {}/bin/spd-say: Operation not permitted\n", root.display());
+	assert_eq!((ran.stdout.as_str(), ran.stderr.as_str()), ("status 1\n", stderr.as_str()));
+}
+
+/// Perl's `system` returns -1 for a program `execve` refuses (`EPERM`), with
+/// `$!` set to the refusal, as perl's does, and the shell prints nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perl_system_returns_minus_one_for_a_refused_launch() {
+	let command = r#"perl -e 'my $r = system("capped"); print "$r $!\n"'"#;
+	assert_refused(command, "-1 Operation not permitted\nstatus 0\n", "").await;
+}
+
+/// Perl's backticks give `undef` for a program `execve` refuses (`EPERM`),
+/// with `$?` -1 and `$!` set to the refusal, as perl's do, and the shell
+/// prints nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perl_backticks_return_undef_for_a_refused_launch() {
+	let command = r#"perl -e 'my $o = `capped`; print defined($o) ? "out" : "undef", " $? $!\n"'"#;
+	assert_refused(command, "undef -1 Operation not permitted\nstatus 0\n", "").await;
+}
+
+/// `IPC::Open3`'s child that `execve` refuses (`EPERM`) waits as -1, with
+/// `$?` -1 and `$!` set to the refusal, and the shell prints nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perl_open3_waits_as_minus_one_for_a_refused_launch() {
+	let command = concat!(
+		"perl -e 'use IPC::Open3; my $pid = open3(my $in, my $out, undef, \"capped\"); ",
+		r#"my $w = waitpid($pid, 0); print "$w $? $!\n"'"#,
+	);
+	assert_refused(command, "-1 -1 Operation not permitted\nstatus 0\n", "").await;
+}
+
+/// `perl` with an option it lacks (`-U`) hands the program to the `perl` on
+/// `PATH`; where `execve` refuses that one (`EPERM`), it runs the program
+/// itself, as for a `perl` it cannot start, and the shell prints nothing.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perl_runs_itself_after_a_refused_launch_of_the_system_perl() {
+	let command = r#"perl -U -e 'print "ran\n"'"#;
+	let Some((ran, _)) = with_a_refused_program("perl", command).await else {
+		return;
+	};
+	assert_eq!((ran.stdout.as_str(), ran.stderr.as_str()), ("ran\nstatus 0\n", ""));
+}
+
+/// A directory holding the script `s`, whose `#!` interpreter `mid` is a
+/// script beside it whose own interpreter is missing, and `bin`, which holds
+/// another `mid` that runs (`echo ran`). The lookup of `./s` finds `mid` and
+/// leaves `s` to the run; `execve` of `s` then fails with `ENOENT`.
+#[cfg(target_os = "linux")]
+fn a_script_whose_interpreter_cannot_run() -> (tempfile::TempDir, std::path::PathBuf) {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let dir = tempfile::tempdir().unwrap();
+	let root = std::fs::canonicalize(dir.path()).unwrap();
+	std::fs::create_dir(root.join("bin")).unwrap();
+	for (name, text) in
+		[("s", "#!mid\n"), ("mid", "#!missing-interpreter\n"), ("bin/mid", "#!/bin/sh\necho ran\n")]
+	{
+		std::fs::write(root.join(name), text).unwrap();
+		std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+	}
+	(dir, root)
+}
+
+/// `env` reports a script `execve` refuses (`ENOENT`: its interpreter's own
+/// interpreter is missing) in its own words and status, as GNU's does, where
+/// the shell would report a bad interpreter.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_reports_a_refused_launch_of_a_script_in_its_own_words() {
+	let (_dir, root) = a_script_whose_interpreter_cannot_run();
+	let ran = run(&mut session_in(&root, &[]), "env ./s; echo \"status $?\"").await;
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 127\n", "env: './s': No such file or directory\n")
+	);
+}
+
+/// In zsh's dialect too, `env` reports a program `execve` refuses (`EPERM`)
+/// in its own words, where zsh would report it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_in_zsh_reports_a_refused_launch_in_its_own_words() {
+	let stderr = "env: 'capped': Operation not permitted\n";
+	assert_refused("zsh -fc 'env capped'", "status 126\n", stderr).await;
+}
+
+/// In zsh's dialect, `env` reports a script `execve` refuses (`ENOENT`) in
+/// its own words where zsh finds no interpreter for it on `PATH` and would
+/// report a bad interpreter.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_in_zsh_reports_a_refused_launch_of_a_script_in_its_own_words() {
+	let (_dir, root) = a_script_whose_interpreter_cannot_run();
+	let ran = run(&mut session_in(&root, &[]), "zsh -fc 'env ./s'; echo \"status $?\"").await;
+	assert_eq!(
+		(ran.stdout.as_str(), ran.stderr.as_str()),
+		("status 127\n", "env: './s': No such file or directory\n")
+	);
+}
+
+/// In zsh's dialect, a script `execve` refuses with `ENOENT` whose `#!`
+/// interpreter zsh finds on `PATH` still runs under `env`: zsh turns the
+/// refusal into a run, which stays the shell's.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_in_zsh_still_runs_a_refused_launch_that_zsh_turns_into_a_run() {
+	let (_dir, root) = a_script_whose_interpreter_cannot_run();
+	let line = "PATH=$PWD/bin:$PATH; zsh -fc 'env ./s'; echo \"status $?\"";
+	let ran = run(&mut session_in(&root, &[]), line).await;
+	assert_eq!((ran.stdout.as_str(), ran.stderr.as_str()), ("ran\nstatus 0\n", ""));
+}

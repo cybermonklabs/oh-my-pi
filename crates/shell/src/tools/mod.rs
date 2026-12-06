@@ -611,15 +611,16 @@ impl Tool {
 	}
 
 	/// `run` (one of the tool's subshells) ended, having used `usage`;
-	/// `false` when it is not the tool's. `refusal` is the error of an `exec`
-	/// the system refused as too long ([`Shell::exec_refusal`]).
+	/// `false` when it is not the tool's. `refusal` is the system's refusal
+	/// to start the program of an `exec` replacing the run, which the shell
+	/// did not report ([`Shell::exec_refusal`]).
 	fn on_done(
 		&mut self,
 		run: RunId,
 		status: i32,
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
-		refusal: Option<i32>,
+		refusal: Option<&std::io::Error>,
 	) -> bool {
 		let child = match self {
 			Self::Time(t) => return t.on_done(run, status, signal, usage),
@@ -793,15 +794,15 @@ impl ToolCalls {
 	/// to a tool (the driver ignores it then). `signal` is the actual
 	/// signal death of a command replacing the run, not an exit code;
 	/// `usage` what its externals used ([`Shell::run_usage`]); `refusal` the
-	/// error of an `exec` the system refused as too long
-	/// ([`Shell::exec_refusal`]).
+	/// system's refusal to start the program of an `exec` replacing the run,
+	/// which the shell did not report ([`Shell::exec_refusal`]).
 	pub fn on_done(
 		&mut self,
 		run: RunId,
 		status: i32,
 		signal: Option<i32>,
 		usage: Option<ProcUsage>,
-		refusal: Option<i32>,
+		refusal: Option<&std::io::Error>,
 	) -> bool {
 		if self
 			.active

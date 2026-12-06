@@ -1204,6 +1204,8 @@ impl Host {
 	/// - [`io::ErrorKind::NotFound`]: no builtin or program is named `argv[0]`.
 	/// - [`io::ErrorKind::PermissionDenied`]: the command cannot be executed
 	///   (not executable, or an external program in a virtual directory).
+	/// - The system's error when it refuses to start the program (`EPERM`,
+	///   `E2BIG`), with nothing printed for it ([`CommandRunner::start`]).
 	/// - [`io::ErrorKind::Interrupted`]: the shell cancelled this utility.
 	/// - [`io::ErrorKind::Unsupported`]: the utility did not set
 	///   [`Utility::RUNS_COMMANDS`].
@@ -1392,8 +1394,6 @@ pub struct ShellCommand {
 	source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// Signal numbers to deliver to the command while it runs.
 	signals: Option<flume::Receiver<i32>>,
-	/// [`ShellCommand::too_long_as_error`].
-	too_long_as_error: bool,
 }
 
 /// One environment change a [`ShellCommand`] makes for its own command,
@@ -1423,7 +1423,6 @@ impl ShellCommand {
 			env: Vec::new(),
 			source_snapshot: None,
 			signals: None,
-			too_long_as_error: false,
 		}
 	}
 
@@ -1442,7 +1441,6 @@ impl ShellCommand {
 			env: Vec::new(),
 			source_snapshot: None,
 			signals: None,
-			too_long_as_error: false,
 		}
 	}
 
@@ -1585,41 +1583,17 @@ impl ShellCommand {
 		self.signals = Some(signals);
 		self
 	}
-
-	/// Reports a program the system refuses to start because the command
-	/// line is too long ([`command_line_too_long`]) as that error from
-	/// [`RunningCommand::wait`], with nothing printed for it, so the utility
-	/// can run the line again with fewer arguments (`xargs`, `find -exec …
-	/// +`, `fd -X`). Only the program the command names counts: a builtin's
-	/// own `exec` (`xargs eval '…; exec prog'`) keeps the shell's diagnostic
-	/// and status 126, since a retry would repeat what the builtin did first.
-	/// Without it, and for any other refusal, the shell prints its diagnostic
-	/// and the command ends with status 126.
-	pub fn too_long_as_error(mut self) -> Self {
-		self.too_long_as_error = true;
-		self
-	}
-
-	/// Whether [`ShellCommand::too_long_as_error`] was asked for.
-	#[must_use]
-	pub fn too_long_is_error(&self) -> bool {
-		self.too_long_as_error
-	}
 }
 
 /// Whether `error`, the failure to start a command line, is the system
-/// refusing the line as too long (`E2BIG`), as a command run with
-/// [`ShellCommand::too_long_as_error`] reports it. `xargs`, `find -exec … +`
-/// and `fd -X` then run the line again as two halves of its arguments, as
-/// GNU xargs does: they size a line by `sysconf(_SC_ARG_MAX)` and this
-/// process's environment, but the command gets the shell's exported
-/// variables, and the system also counts the program's path and may take
-/// less (gVisor takes 2 MiB of arguments at any stack size), so a line that
-/// fits their count can still be refused. No other refusal is one: fewer
-/// arguments cannot help an `ENAMETOOLONG`, which is a path's.
-///
-/// A [`CommandRunner`] hands a refusal to a command that asked for it by this
-/// rule, so the utility gets exactly the refusals it splits.
+/// refusing the line as too long (`E2BIG`). `xargs`, `find -exec … +` and
+/// `fd -X` then run the line again as two halves of its arguments, as GNU
+/// xargs does: they size a line by `sysconf(_SC_ARG_MAX)` and this process's
+/// environment, but the command gets the shell's exported variables, and the
+/// system also counts the program's path and may take less (gVisor takes 2
+/// MiB of arguments at any stack size), so a line that fits their count can
+/// still be refused. No other refusal is one: fewer arguments cannot help an
+/// `ENAMETOOLONG`, which is a path's.
 #[must_use]
 pub fn command_line_too_long(error: &io::Error) -> bool {
 	error.kind() == io::ErrorKind::ArgumentListTooLong
@@ -1705,10 +1679,13 @@ pub trait CommandRunner: Send {
 	///
 	/// The future fails with [`io::ErrorKind::NotFound`] when nothing is named
 	/// `argv[0]`, [`io::ErrorKind::PermissionDenied`] when it cannot be
-	/// executed, and any other kind for other failures to run it. A command
-	/// line the system refuses as too long fails with that error (`E2BIG`) at
-	/// least for a command that asks for it
-	/// ([`ShellCommand::too_long_is_error`]).
+	/// executed, and any other kind for other failures to run it. A program
+	/// the system refuses to start fails with the system's error (`EPERM`,
+	/// `E2BIG`), with nothing printed for it, so the utility reports it in its
+	/// own words or, for a line too long, runs it again with fewer arguments.
+	/// A file the shell runs as a script instead (`ENOEXEC`) is no refusal,
+	/// and neither is one the command's own `exec` refuses (`eval '…; exec
+	/// prog'`): the shell reports that one.
 	fn start(&mut self, command: ShellCommand) -> BoxFuture<'static, io::Result<CommandStatus>>;
 }
 
@@ -3818,10 +3795,11 @@ mod testing {
 	/// that refuses, with the error `errno`, every command line with more
 	/// than `most` arguments after its first `fixed` words, and runs every
 	/// other line as a command that succeeds without doing anything. A
-	/// refusal reaches the utility as the shell's does: as the error when the
-	/// command asked to hear of it and it is a line too long
-	/// ([`ShellCommand::too_long_as_error`](super::ShellCommand::too_long_as_error)),
-	/// else as status 126 (the shell's diagnostic, not written here).
+	/// refusal reaches the utility as the shell's does
+	/// ([`CommandRunner::start`](super::CommandRunner::start)): as the error,
+	/// but for `ENOEXEC`, a file the shell runs as a script instead, which
+	/// here ends with status 126, as a binary the script cannot run does (the
+	/// shell's diagnostic, not written here).
 	#[cfg(unix)]
 	pub(crate) struct Refusing {
 		fixed:      usize,
@@ -3875,11 +3853,10 @@ mod testing {
 			}
 			seen.tried.push(args.len());
 			let outcome = if args.len() > self.most {
-				let error = io::Error::from_raw_os_error(self.errno);
-				if command.too_long_is_error() && super::command_line_too_long(&error) {
-					Err(error)
-				} else {
+				if self.errno == libc::ENOEXEC {
 					Ok(super::CommandStatus::Exited(126))
+				} else {
+					Err(io::Error::from_raw_os_error(self.errno))
 				}
 			} else {
 				seen.ran.extend(args.iter().map(|arg| arg.to_string_lossy().into_owned()));
