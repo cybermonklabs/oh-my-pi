@@ -82,7 +82,13 @@ function withoutRawPayload(value: unknown): unknown {
  * no earlier than the spend is kept: its limits may already be used up again.
  */
 function withoutSpentReset(report: UsageReport, { cleared, spentAt }: SpentReset): UsageReport | null {
-	if (spentAt !== undefined && report.fetchedAt >= spentAt) return report;
+	// INFRA-3907 trace probe (never for the pull request): record the inputs and the outcome of this test.
+	const kept = spentAt !== undefined && report.fetchedAt >= spentAt;
+	const trace: unknown = Reflect.get(globalThis, "__trace21932");
+	if (Array.isArray(trace)) {
+		trace.push({ at: "withoutSpentReset", org: report.metadata?.orgId, fetchedAt: report.fetchedAt, spentAt, kept, cleared });
+	}
+	if (kept) return report;
 	if (!cleared) return null;
 	const { resetCredits: _spent, ...rest } = report;
 	return { ...rest, limits: report.limits.filter(limit => !cleared.includes(limit.id)) };

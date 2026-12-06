@@ -861,6 +861,17 @@ export function parseClaudeUsagePayload(
 	endpoint?: string,
 	fetchedAt = Date.now(),
 ): UsageReport | null {
+	// INFRA-3907 trace probe (never for the pull request): when this report's fetchedAt was taken, to 1 µs.
+	const trace: unknown = Reflect.get(globalThis, "__trace21932");
+	if (Array.isArray(trace)) {
+		trace.push({
+			at: "parseClaudeUsagePayload",
+			org: identity.orgId,
+			endpoint,
+			fetchedAt,
+			wallUs: Math.round((performance.timeOrigin + performance.now()) * 1000),
+		});
+	}
 	if (!isRecord(raw)) return null;
 	const payload: ClaudeUsageResponse = raw;
 	const apiLimitEntries = parseApiLimitEntries(payload.limits);

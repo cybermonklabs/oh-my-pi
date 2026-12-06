@@ -64,6 +64,8 @@
 	},
 	"type": "module",
 	"scripts": {
+		"trace21932:bisect": "bash scripts/trace21932/run.sh bisect",
+		"trace21932:ci": "bash scripts/trace21932/run.sh ci",
 		"setup": "bun scripts/setup.ts",
 		"dev": "bun --cwd=packages/coding-agent src/cli.ts",
 		"dev:timing": "PI_TIMING=x bun --cwd=packages/coding-agent src/cli.ts",

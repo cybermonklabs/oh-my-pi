@@ -231,6 +231,17 @@ export class ResetCredits implements ResetsApi {
 			}
 			report = list.report ?? null;
 			spentAt = pending?.startedAt ?? Date.now();
+			// INFRA-3907 trace probe (never for the pull request): when spentAt was taken, to 1 µs.
+			const trace: unknown = Reflect.get(globalThis, "__trace21932");
+			if (Array.isArray(trace)) {
+				trace.push({
+					at: "spentAt",
+					org: access.orgId,
+					spentAt,
+					fromPending: pending !== undefined,
+					wallUs: Math.round((performance.timeOrigin + performance.now()) * 1000),
+				});
+			}
 			const requestId = pending?.requestId ?? crypto.randomUUID();
 			options.signal?.throwIfAborted();
 			this.#pendingClaudeResets.set(accountKey, {

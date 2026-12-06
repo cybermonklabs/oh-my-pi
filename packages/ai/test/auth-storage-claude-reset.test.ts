@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
 	AuthStorage,
 	type ListResetCreditsOptions,
@@ -38,7 +38,16 @@ const RESET_RESPONSE = { result: "reset", resets_left: 1, cleared: ["five_hour"]
 const DISCOVERY = "?cedar_ember=1&skip_spend=1";
 
 const cleanups: (() => void)[] = [];
+// INFRA-3907 trace probe (never for the pull request): the src probes push here; each test prints its records.
+const traceRecords: unknown[] = [];
+Reflect.set(globalThis, "__trace21932", traceRecords);
+let traceTest = 0;
+beforeEach(() => {
+	traceTest += 1;
+	traceRecords.length = 0;
+});
 afterEach(() => {
+	console.error(`TRACE21932 test#${traceTest} ${JSON.stringify(traceRecords)}`);
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
