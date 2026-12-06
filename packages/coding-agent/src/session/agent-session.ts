@@ -913,6 +913,8 @@ type AgentRunStopState = {
 	deferredEnd?: DeferredAgentEnd;
 	droppedContinuation?: StopContinuation;
 	hiddenContinuationEnd?: HiddenStopContinuationEnd;
+	/** The prompt sequence the run's own compaction continuation took when admitted; it is no newer prompt. */
+	ownContinuationSequence?: number;
 };
 
 /** How a settle describes what happens next; see {@link AgentSession} `#settleAgentEnd`. */
@@ -5255,7 +5257,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const generation = this.#activeAgentPromptGeneration;
 		const promptSequence = this.#promptSequence;
-		const turnId = Math.max(0, this.#turnIndex - 1);
+		// The core appends a newer run's messages to this array while this run's maintenance can still be running.
+		const endSnapshot = { messages: [...this.agent.state.messages], turnId: Math.max(0, this.#turnIndex - 1) };
 		const stopState = this.#agentRunStopState;
 		const { promise, resolve } = Promise.withResolvers<void>();
 		this.#trackPostPromptTask(promise);
@@ -5264,7 +5267,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Maintenance starts now, not behind the revocation ack: it classifies this run's end
 			// against live abort state, and a deferred start lets `abort()` settle first, so a
 			// deliberate empty abort reads as a reasonless one and is auto-retried.
-			await Promise.all([this.#processAgentEvent(event), computerControlRevocation]);
+			await Promise.all([this.#processAgentEvent(event, endSnapshot), computerControlRevocation]);
 		} catch (error) {
 			// Post-turn maintenance (compaction, pruning rewrites, hooks) threw before
 			// publishing the settle. Without it the run never reports idle and every
@@ -5273,14 +5276,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			logger.error("agent_end maintenance failed", { error: message });
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (!this.#settledAgentEnds.has(event)) {
-				const messages = [...this.agent.state.messages];
+				// A superseded end keeps its own copy; the live array may hold the newer run's messages.
+				const messages =
+					stopState === this.#agentRunStopState && promptSequence === this.#promptSequence
+						? [...this.agent.state.messages]
+						: endSnapshot.messages;
 				if (!this.#sessionStopPasses.has(event)) {
 					const lastAssistantMessage = event.messages.findLast(
 						(message): message is AssistantMessage => message.role === "assistant",
 					);
 					await this.#settleStoppedAgentEnd(
 						stopState,
-						{ event, messages, lastAssistantMessage, generation, promptSequence, turnId },
+						{ event, messages, lastAssistantMessage, generation, promptSequence, turnId: endSnapshot.turnId },
 						"maintenance-failed",
 					);
 				} else {
@@ -5741,13 +5748,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(message => !dropped.has(message));
 	}
 
-	#processAgentEvent = async (event: AgentEvent): Promise<void> => {
+	#processAgentEvent = async (
+		event: AgentEvent,
+		endSnapshot?: { messages: AgentMessage[]; turnId: number },
+	): Promise<void> => {
 		const eventPromptGeneration = this.#promptGeneration;
 		const stopState = this.#agentRunStopState;
 		const eventPromptSequence = this.#promptSequence;
-		const eventTurnId = event.type === "agent_end" ? Math.max(0, this.#turnIndex - 1) : 0;
-		// The core appends later turns to this array in place. Keep the ending run's own history.
-		const endMessages = event.type === "agent_end" ? [...this.agent.state.messages] : undefined;
 		if (event.type === "agent_end") {
 			stopState.deferredEnd = undefined;
 			stopState.droppedContinuation = undefined;
@@ -6171,7 +6178,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		// Check auto-retry and auto-compaction after agent completes
-		if (event.type === "agent_end" && endMessages) {
+		if (event.type === "agent_end" && endSnapshot) {
 			// The calls a restored turn skips are its first batch's; nothing later can repeat their ids.
 			this.#restoreSkippedCalls = undefined;
 			this.#restoreSkippedResults.clear();
@@ -6187,11 +6194,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#lastAssistantMessage = undefined;
 			const end: DeferredAgentEnd = {
 				event,
-				messages: endMessages,
+				messages: endSnapshot.messages,
 				lastAssistantMessage: msg,
 				generation: eventPromptGeneration,
 				promptSequence: eventPromptSequence,
-				turnId: eventTurnId,
+				turnId: endSnapshot.turnId,
 			};
 			const stop = (route: StopRoute) => this.#settleStoppedAgentEnd(stopState, end, route);
 			const settleContinuing = (options: { willContinue: true }) =>
@@ -6656,7 +6663,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			reason === "should-continue-false" ||
 			(reason === "session-unavailable" && this.#maintenance.isRewritingHistory)
 		) {
-			this.#recordDroppedContinuation(request);
+			this.#recordDroppedContinuation(request.stopState, request.generation);
 		}
 		request.options.onSkip?.(reason);
 	}
@@ -6665,23 +6672,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (outcome.status === "skipped") {
 			this.#skipAgentContinue(outcome.reason, request);
 		} else if (outcome.status === "failed") {
-			this.#recordDroppedContinuation(request);
+			this.#recordDroppedContinuation(request.stopState, request.generation);
 			request.options.onError?.(outcome.error);
 		}
 	}
 
-	#recordDroppedContinuation(request: ScheduledAgentContinueRequest): void {
+	#recordDroppedContinuation(stopState: AgentRunStopState, generation: number): void {
 		if (
-			request.generation !== this.#promptGeneration ||
+			generation !== this.#promptGeneration ||
 			this.#abortInProgress ||
 			this.#isDisposed ||
-			request.stopState !== this.#agentRunStopState
+			stopState !== this.#agentRunStopState
 		) {
 			return;
 		}
 		const continuation = this.#maintenance.isRewritingHistory ? "refused" : "allowed";
-		if (request.stopState.droppedContinuation !== "refused") {
-			request.stopState.droppedContinuation = continuation;
+		if (stopState.droppedContinuation !== "refused") {
+			stopState.droppedContinuation = continuation;
 		}
 	}
 
@@ -6899,13 +6906,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#scheduleAutoContinuePrompt(generation: number): boolean {
-		const continuePrompt = async () => {
+		// The continuation belongs to the run whose maintenance scheduled it.
+		const stopState = this.#agentRunStopState;
+		const continuePrompt = async (): Promise<boolean> => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
 			// delegate-via-tasks / phased-todo reminders on this auto-resumed turn. This runs
 			// at invocation (past the abort check below), so an aborted continuation queues
 			// nothing; scoped to this request via prependMessages, never the shared queue.
 			const eagerNudges = this.#todo.buildPostCompactionEagerNudges();
-			await this.#promptWithMessage(
+			return await this.#promptWithMessage(
 				{
 					role: "developer",
 					content: [{ type: "text", text: autoContinuePrompt }],
@@ -6920,6 +6929,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				{
 					skipPostPromptRecoveryWait: true,
 					prependMessages: eagerNudges.length > 0 ? eagerNudges : undefined,
+					onPromptAdmitted: () => {
+						if (stopState !== this.#agentRunStopState) return;
+						stopState.ownContinuationSequence = this.#promptSequence;
+						this.#adoptOwnContinuationSequence(stopState, stopState.deferredEnd);
+					},
 				},
 			);
 		};
@@ -6935,7 +6949,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					});
 					return;
 				}
-				await continuePrompt();
+				let started = false;
+				try {
+					started = await continuePrompt();
+				} finally {
+					// Dropped before its run started: the run's end still gets its stop pass and terminal settle.
+					if (!started) this.#recordDroppedContinuation(stopState, generation);
+				}
 			},
 			{ generation },
 		);
@@ -7269,14 +7289,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		end: DeferredAgentEnd,
 		options: { willContinue: true; awaitingAsyncWork?: true },
 	): Promise<void> {
-		if (
-			stopState === this.#agentRunStopState &&
-			end.generation === this.#promptGeneration &&
-			end.promptSequence === this.#promptSequence
-		) {
-			stopState.deferredEnd = end;
+		if (stopState === this.#agentRunStopState && end.generation === this.#promptGeneration) {
+			this.#adoptOwnContinuationSequence(stopState, end);
+			if (end.promptSequence === this.#promptSequence) stopState.deferredEnd = end;
 		}
 		return this.#settleAgentEnd(end.event, end.messages, options);
+	}
+
+	/** The run's own compaction continuation took the next prompt sequence when admitted; the run's end keeps it. */
+	#adoptOwnContinuationSequence(stopState: AgentRunStopState, end: DeferredAgentEnd | undefined): void {
+		const sequence = stopState.ownContinuationSequence;
+		if (end && sequence === this.#promptSequence && end.promptSequence + 1 === sequence) {
+			end.promptSequence = sequence;
+		}
 	}
 
 	#hasAgentEndWake(): boolean {
@@ -7360,19 +7385,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (this.#sessionStopPasses.has(event)) return false;
 		this.#sessionStopPasses.add(event);
-		// Use the compacted transcript only while this stop still owns the live history.
-		const useLiveHistory =
-			stopState === this.#agentRunStopState &&
-			promptSequence === this.#promptSequence &&
-			(route === "compaction-blocked" ||
-				route === "active-goal-compaction-blocked" ||
-				route === "trailing-tool-call" ||
-				route === "continuation-dropped" ||
-				route === "successful-yield" ||
-				route === "async-wait-ended");
+		// A stop that still owns the run reads the history as its settle left it, a compaction included.
+		// A superseded stop keeps the copy taken at its agent_end: a newer run appends to the live array.
+		const ownsLiveHistory = stopState === this.#agentRunStopState && promptSequence === this.#promptSequence;
 		const result = await this.#extensionRunner.emitSessionStop(
 			{
-				messages: useLiveHistory ? this.agent.state.messages : messages,
+				messages: ownsLiveHistory ? this.agent.state.messages : messages,
 				turn_id: end.turnId,
 				last_assistant_message: lastAssistantMessage,
 				session_id: this.sessionId,
