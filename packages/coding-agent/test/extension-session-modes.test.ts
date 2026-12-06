@@ -12,6 +12,7 @@ import type {
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -29,16 +30,37 @@ function changed(result: SessionModeResult): boolean {
 	return result.changed;
 }
 
+/** What a helper's caller gets instead of its fixture when the case ended before startup finished. */
+const CASE_ENDED = "The case ended before its fixture finished starting";
+
+/** One case's startups and cleanups; `ending` is its teardown, set once the case ends. */
+interface CaseLifetime {
+	startups: Promise<unknown>[];
+	cleanups: Array<() => Promise<void> | void>;
+	ending?: Promise<void>;
+}
+
 describe("ctx.sessionModes in the interactive TUI", () => {
 	let registry: ModelRegistry;
-	const cleanups: Array<() => Promise<void> | void> = [];
+	let lifetime: CaseLifetime = { startups: [], cleanups: [] };
 
 	beforeAll(() => {
 		initTheme();
 		registry = new ModelRegistry(createInMemoryAuthStorage());
 		registry.authStorage.keys.setRuntime("openai", "test-key");
 	});
-	beforeEach(() => {
+	beforeEach(begin);
+	afterEach(teardown);
+	afterAll(() => registry.authStorage.close());
+
+	/**
+	 * Starts a case once the previous one is torn down. A startup cannot be cancelled, and one that outlives its
+	 * test and teardown hook still writes process-wide state (the agent registry, the settings singleton), so no
+	 * case may run beside it.
+	 */
+	async function begin(): Promise<void> {
+		await Promise.allSettled([lifetime.ending]);
+		lifetime = { startups: [], cleanups: [] };
 		resetSettingsForTest();
 		// init() starts a ProcessTerminal; keep it off the real terminal.
 		vi.spyOn(process.stdout, "write").mockReturnValue(true);
@@ -48,71 +70,102 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		if (typeof process.stdin.setRawMode === "function") {
 			vi.spyOn(process.stdin, "setRawMode").mockReturnValue(process.stdin);
 		}
-	});
-	afterEach(async () => {
-		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-		vi.restoreAllMocks();
-		// Settings.init() binds a global singleton to this case's (now deleted) temp cwd.
-		resetSettingsForTest();
-	});
-	afterAll(() => registry.authStorage.close());
+	}
 
-	async function createSession(extension: ExtensionFactory, settings: Record<string, unknown> = {}) {
-		const dir = TempDir.createSync("omp-session-modes-");
-		cleanups.push(() => dir.removeSync());
-		await Settings.init({ inMemory: true, cwd: dir.path() });
-		const { session } = await createAgentSession({
-			cwd: dir.path(),
-			agentDir: dir.path(),
-			modelRegistry: registry,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			sessionManager: SessionManager.create(dir.path(), dir.path()),
-			settings: Settings.isolated({
-				"plan.enabled": true,
-				"goal.enabled": true,
-				"goal.continuationModes": [],
-				"compaction.enabled": false,
-				...settings,
-			}),
-			disableExtensionDiscovery: true,
-			extensions: [extension],
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			rules: [],
-			enableMCP: false,
-			enableLsp: false,
-			cacheWarming: false,
-			workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+	/**
+	 * Ends the current case: its startups settle before its cleanups run and global state is reset. A repeated
+	 * call, as after the next case's setup timed out, returns the same teardown.
+	 */
+	function teardown(): Promise<void> {
+		const owned = lifetime;
+		owned.ending ??= (async () => {
+			await Promise.allSettled(owned.startups);
+			for (const cleanup of owned.cleanups.splice(0).reverse()) await cleanup();
+			vi.restoreAllMocks();
+			// Settings.init() binds a global singleton to this case's (now deleted) temp cwd.
+			resetSettingsForTest();
+		})();
+		return owned.ending;
+	}
+
+	/**
+	 * Runs a helper's startup in the current case. If the case ends first, the caller gets `CASE_ENDED` and
+	 * never the fixture, so a timed-out test cannot go on to use it.
+	 */
+	async function start<T>(run: (cleanups: CaseLifetime["cleanups"]) => Promise<T>): Promise<T> {
+		const owned = lifetime;
+		if (owned.ending) throw new Error(CASE_ENDED);
+		const startup = run(owned.cleanups);
+		owned.startups.push(startup);
+		try {
+			const fixture = await startup;
+			if (!owned.ending) return fixture;
+		} catch (error) {
+			if (!owned.ending) throw error;
+		}
+		throw new Error(CASE_ENDED);
+	}
+
+	function createSession(extension: ExtensionFactory, settings: Record<string, unknown> = {}) {
+		return start(async cleanups => {
+			const dir = TempDir.createSync("omp-session-modes-");
+			cleanups.push(() => dir.removeSync());
+			await Settings.init({ inMemory: true, cwd: dir.path() });
+			const { session } = await createAgentSession({
+				cwd: dir.path(),
+				agentDir: dir.path(),
+				modelRegistry: registry,
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				sessionManager: SessionManager.create(dir.path(), dir.path()),
+				settings: Settings.isolated({
+					"plan.enabled": true,
+					"goal.enabled": true,
+					"goal.continuationModes": [],
+					"compaction.enabled": false,
+					...settings,
+				}),
+				disableExtensionDiscovery: true,
+				extensions: [extension],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				rules: [],
+				enableMCP: false,
+				enableLsp: false,
+				cacheWarming: false,
+				workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			});
+			cleanups.push(() => session.dispose());
+			const provider = createMockModel({ handler: () => ({ content: ["done"] }) });
+			session.agent.streamFn = provider.stream;
+			return { session, provider };
 		});
-		cleanups.push(() => session.dispose());
-		const provider = createMockModel({ handler: () => ({ content: ["done"] }) });
-		session.agent.streamFn = provider.stream;
-		return { session, provider };
 	}
 
 	/** A real TUI over a loaded extension that records `mode_changed` and keeps a context. */
-	async function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
-		const events: ModeChangedEvent[] = [];
-		let ctx: ExtensionContext | undefined;
-		const { session, provider } = await createSession(pi => {
-			// First, so the case's own handlers observe state at emit time.
-			extra?.(pi);
-			pi.on("session_start", (_event, context) => {
-				ctx = context;
-			});
-			pi.on("mode_changed", event => {
-				events.push(event);
-			});
-		}, settings);
-		const mode = new InteractiveMode(session, "test");
-		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
-		cleanups.push(() => mode.stop());
-		await mode.init();
-		const modes = ctx?.sessionModes;
-		if (!modes) throw new Error("TUI context must expose sessionModes");
-		return { session, provider, mode, modes, events };
+	function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
+		return start(async cleanups => {
+			const events: ModeChangedEvent[] = [];
+			let ctx: ExtensionContext | undefined;
+			const { session, provider } = await createSession(pi => {
+				// First, so the case's own handlers observe state at emit time.
+				extra?.(pi);
+				pi.on("session_start", (_event, context) => {
+					ctx = context;
+				});
+				pi.on("mode_changed", event => {
+					events.push(event);
+				});
+			}, settings);
+			const mode = new InteractiveMode(session, "test");
+			vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+			cleanups.push(() => mode.stop());
+			await mode.init();
+			const modes = ctx?.sessionModes;
+			if (!modes) throw new Error("TUI context must expose sessionModes");
+			return { session, provider, mode, modes, events };
+		});
 	}
 
 	it("a /mission command enters plan, sends its own prompt, and exits without approving or deleting the draft", async () => {
@@ -456,5 +509,80 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		});
 		expect(ctx).toBeDefined();
 		expect(ctx?.sessionModes).toBeUndefined();
+	});
+
+	it.each<[string, (held: Promise<void>, entered: () => void) => Promise<unknown>]>([
+		[
+			"Settings.init",
+			(held, entered) => {
+				const init = Settings.init.bind(Settings);
+				vi.spyOn(Settings, "init").mockImplementationOnce(async options => {
+					entered();
+					await held;
+					return init(options);
+				});
+				return createSession(() => {});
+			},
+		],
+		[
+			"createAgentSession",
+			(held, entered) =>
+				createSession(async () => {
+					entered();
+					await held;
+				}),
+		],
+		[
+			"failing createAgentSession",
+			(held, entered) =>
+				createSession(async () => {
+					entered();
+					await held;
+					throw new Error("extension failed to load");
+				}),
+		],
+		[
+			"mode.init",
+			(held, entered) =>
+				tui(pi => {
+					pi.on("session_start", async () => {
+						entered();
+						await held;
+					});
+				}),
+		],
+	])("keeps a %s that outlives its case away from its caller and the next case", async (_step, startup) => {
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		const order: string[] = [];
+		const settle = (result: string) => {
+			order.push("startup settled");
+			return result;
+		};
+		const outcome = startup(gate.promise, entered.resolve).then(
+			() => settle("returned the fixture"),
+			(error: Error) => settle(error.message),
+		);
+		await entered.promise;
+
+		// The case ends while startup is held and the next case is set up at once, as when startup outlives the
+		// test's and the teardown hook's timeouts. The next case then starts a real session of its own.
+		const ending = teardown().then(() => {
+			order.push("teardown finished");
+		});
+		const next = (async () => {
+			await begin();
+			order.push("next case began");
+			return createSession(() => {});
+		})();
+		gate.resolve();
+		await ending;
+		const { session } = await next;
+
+		expect(order).toEqual(["startup settled", "teardown finished", "next case began"]);
+		expect(await outcome).toBe(CASE_ENDED);
+		// Nothing the ended case's startup did reaches the next case's agent registry or settings.
+		expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(session);
+		expect(Settings.instance.getCwd()).toBe(session.sessionManager.getCwd());
 	});
 });

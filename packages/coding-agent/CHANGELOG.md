@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Session-mode tests wait for a timed-out startup to finish before resetting shared state for the next test.
+
 ## [18.18.6] - 2026-11-09
 
 ### Added
