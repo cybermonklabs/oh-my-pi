@@ -908,6 +908,7 @@ fn build_matcher(
 	cli: &GrepArgs,
 	mode: MatchMode,
 	ignore_case: bool,
+	prints_matches: bool,
 ) -> Result<Engine, String> {
 	// In the C locale each byte is a character, as GNU grep reads it: `.` and
 	// a bracket expression match one byte, and the classes, word edges and
@@ -1001,8 +1002,14 @@ fn build_matcher(
 		let translated: Vec<String> = patterns
 			.iter()
 			.map(|pattern| {
-				let translated =
-					bre::bre_to_ere(pattern, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, case, encoding)?;
+				let translated = bre::bre_to_ere(
+					pattern,
+					bre::Backrefs::Unsupported,
+					bre::StackedRepeats::Allowed,
+					bre::LoneBrace::Literal,
+					case,
+					encoding,
+				)?;
 				bre::check_collating_elements(pattern, collation_rules, case, encoding)?;
 				Ok(for_locale(bre::fold_dotless_i(translated.into(), utf8_fold).into_owned(), utf8))
 			})
@@ -1019,10 +1026,18 @@ fn build_matcher(
 		return build_default_matcher(&builder, &translated, patterns, utf8).map(Engine::Rust);
 	}
 
+	// An interval with nothing before it is nothing where GNU grep selects
+	// lines, and glibc's reading where it prints the matches and under `-w`
+	// in a UTF-8 locale ([`bre::StartInterval`]).
+	let start_interval = if prints_matches || (cli.word && locale_utf8) {
+		bre::StartInterval::Text
+	} else {
+		bre::StartInterval::Nothing
+	};
 	let translated = patterns
 		.iter()
 		.map(|pattern| {
-			let translated = bre::ere_to_rust(pattern, true, case, encoding)?;
+			let translated = bre::ere_to_rust(pattern, true, start_interval, case, encoding)?;
 			bre::check_collating_elements(pattern, collation_rules, case, encoding)?;
 			Ok(if utf8 {
 				bre::fold_dotless_i(translated, utf8_fold)
@@ -2387,12 +2402,21 @@ impl AsyncUtility for Grep {
 	if max_count == Some(0) && (!files_without_match || cli.quiet || host.stdout_is_null_device()) {
 		return 1;
 	}
+	// The lines `-v` selects hold no match, and `-c`, `-q`, `-l` and `-L`
+	// print none.
+	let prints_matches = cli.only_matching
+		&& !cli.invert
+		&& !cli.count
+		&& !cli.quiet
+		&& !files_with_matches
+		&& !files_without_match;
 	let matcher = match build_matcher(
 		host,
 		&patterns,
 		&cli,
 		resolve_match_mode(&matches),
 		resolve_ignore_case(&matches),
+		prints_matches,
 	) {
 		Ok(matcher) => matcher,
 		Err(error) => {
@@ -3489,7 +3513,7 @@ mod tests {
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
-	async fn repetition_with_no_operand_is_literal_in_bre_and_invalid_in_ere() {
+	async fn repetition_with_no_operand_is_literal_in_bre_and_skipped_in_ere() {
 		// Measured against GNU/BSD grep 2.6.0 on the same fixture. Before
 		// this, every BRE row below returned 5 - the whole file - because
 		// `^+` reached the engine as an operator and compiled to `(?:^)+`,
@@ -3510,28 +3534,31 @@ mod tests {
 			assert_eq!(out, want, "pattern {pattern}");
 		}
 
-		// ERE rejects it outright, as the real grep does, rather than
-		// silently accepting a repeated anchor. The anchor breaks adjacency
-		// to an earlier atom too: `a^+` repeats `^`, not `a`.
-		for pattern in ["^+", "a^+", "a$*"] {
-			let (code, _, err) = run(&["-Ec", pattern], input).await;
-			assert_eq!(code, 2, "-E {pattern:?} must be rejected");
-			assert!(err.contains("grep:"), "{pattern}: {err}");
+		// An ERE repeats the anchor, as GNU's dfa reads it: `^+` selects
+		// every line, and `a^+` none, as `^` follows `a`.
+		for (pattern, want) in [("^+", "5\n"), ("a^+", "0\n"), ("a$*", "3\n")] {
+			let (code, out, err) = run(&["-Ec", pattern], input).await;
+			assert!(code == 0 || code == 1, "-E {pattern}: {err}");
+			assert_eq!(out, want, "-E {pattern}");
 		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
-	async fn no_operand_brace_interval_is_rejected_through_grep() {
-		// Covered here rather than only in the translator, because the failure
-		// mode was invisible at that level: `^\{2\}` translated to `^{2}`,
-		// which `grep-regex` ACCEPTS as `(?:^){2}` and matches at every line
-		// start, so the whole file came back with exit 0.
+	async fn a_brace_with_nothing_to_repeat_is_text_in_a_bre() {
+		// GNU grep reads a `\{` with nothing to repeat as text, where GNU sed
+		// refuses it. Emitting it as an operator was wrong either way:
+		// `^\{2\}` became `^{2}`, which `grep-regex` ACCEPTS as `(?:^){2}` and
+		// matches at every line start, so the whole file came back.
 		let input = "alpha\n+added\n-removed\n context\n+another\n";
-		for pattern in [r"^\{2\}", r"^\{1,4\}", r"\{1,4\}", r"\(\{2\}\)", r"a\|\{2\}"] {
+		for (pattern, want) in
+			[(r"^\{2\}", "0\n"), (r"^\{1,4\}", "0\n"), (r"\{1,4\}", "0\n"), (r"\(\{2\}\)", "0\n"), (r"a\|\{2\}", "3\n")]
+		{
 			let (code, out, err) = run(&["-c", pattern], input).await;
-			assert_eq!(code, 2, "{pattern} must be rejected, got {out:?}");
-			assert_eq!(err, "grep: Invalid preceding regular expression\n", "{pattern}");
+			assert!(code == 0 || code == 1, "{pattern}: {err}");
+			assert_eq!(out, want, "{pattern}");
 		}
+		let (code, out, err) = run(&["-c", r"\{1,4\}"], "{1,4}\nx\n").await;
+		assert_eq!((code, out.as_str()), (0, "1\n"), "{err}");
 		// With an operand it is an ordinary quantifier and still works.
 		let (code, out, err) = run(&["-c", r"a\{1,2\}"], input).await;
 		assert_eq!(code, 0, "{err}");
@@ -3760,10 +3787,10 @@ mod tests {
 			assert_eq!(out, want, "-E {pattern}");
 		}
 
-		// A real interval with no operand stays refused rather than repeating
-		// the empty string at every position.
-		let (code, out, _) = run(&["-Ec", "{1}"], input).await;
-		assert_eq!(code, 2, "-E {{1}} must stay an error, got {out:?}");
+		// At the start of the pattern glibc skips the `{` of an interval and
+		// reads the rest as text, which `-o` prints.
+		let (code, out, err) = run(&["-Eo", "{1}"], input).await;
+		assert_eq!((code, out.as_str()), (0, "1}\n"), "{err}");
 	}
 
 	/// Failure: `grep -E 'a{1'` exited 2 where GNU grep 3.11 reads a `{` whose
