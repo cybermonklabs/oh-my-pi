@@ -60,6 +60,7 @@ import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { type AgentClaimGate, TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import * as fileMentions from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { computeNonMessageTokens } from "@oh-my-pi/pi-tui/status-line/context-usage";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
@@ -3339,33 +3340,29 @@ describe("AgentSession: interleavings at the branch window", () => {
 		const failure = new Error("Recorder drain failed before the session switch");
 		const window = holdDrainWindow({ stopAfterDrain: failure });
 		const model = recordingModel(window);
-		const clientText = `${LATE}\n${"More context to trigger compaction. ".repeat(2_000)}`;
-		const clientHook = Promise.withResolvers<void>();
+		const clientText = `${LATE} @notes.md\n${"More context to trigger compaction. ".repeat(2_000)}`;
+		const clientRead = Promise.withResolvers<void>();
 		const releaseClient = Promise.withResolvers<void>();
 		holds.push(releaseClient.resolve);
-		const { session } = await createExtensionSession(
-			api => {
-				api.on("before_agent_start", async event => {
-					if (event.prompt === clientText) {
-						clientHook.resolve();
-						await releaseClient.promise;
-					}
-				});
+		// The client's @file read comes after its plan reference is built and before its preparation is staged.
+		vi.spyOn(fileMentions, "generateFileMentionMessages").mockImplementationOnce(async () => {
+			clientRead.resolve();
+			await releaseClient.promise;
+			return [];
+		});
+		const { session } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			settings: {
+				"compaction.enabled": false,
+				"compaction.asyncEnabled": false,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": ["soft"],
+				"compaction.keepRecentTokens": 1,
+				"compaction.thresholdTokens": 8_000,
 			},
-			{
-				sessionManager: manager,
-				agent: { convertToLlm },
-				settings: {
-					"compaction.enabled": false,
-					"compaction.asyncEnabled": false,
-					"compaction.autoContinue": false,
-					"compaction.methodOrder": ["soft"],
-					"compaction.keepRecentTokens": 1,
-					"compaction.thresholdTokens": 8_000,
-				},
-				...model.options,
-			},
-		);
+			...model.options,
+		});
 		const planUrl = "local://approved-plan.md";
 		const planText = "Approved plan that survives the history rewrite";
 		await writeLocalPlan(manager, planUrl, planText);
@@ -3379,13 +3376,14 @@ describe("AgentSession: interleavings at the branch window", () => {
 		const branched = rejection(session.branch(abandoned));
 		await reached(window.reached, "the branch to stop before moving");
 		const client = rejection(session.prompt(clientText));
-		await reached(clientHook.promise, "the client to pause after building its own plan reference");
+		await reached(clientRead.promise, "the client to pause after building its own plan reference");
 		expect(claims).toEqual([]);
 		queueDeferredProbe(session);
 		await reached(hiddenPrepared.promise, "the hidden turn to reach its claim with the plan reference");
 		expect(await hiddenPrepared.promise).toContainEqual(
 			expect.objectContaining({ customType: "plan-mode-reference", content: expect.stringContaining(planText) }),
 		);
+		expectNoRunInWindow(session, model);
 		window.release();
 		await reached(branched, "the branch to throw without moving");
 		expect(await branched).toBe(failure);
@@ -4598,6 +4596,33 @@ describe("AgentSession: with throwOnDrop, a prompt a branch drops before it reac
 		return { reached: entered.promise, release: resume.resolve };
 	}
 
+	/** Holds the first @file read until `release()`, then reads nothing, so the prompt carries no file message. */
+	function holdFirstFileMentionRead() {
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		holds.push(resume.resolve);
+		vi.spyOn(fileMentions, "generateFileMentionMessages").mockImplementationOnce(async () => {
+			entered.resolve();
+			await resume.promise;
+			return [];
+		});
+		return { reached: entered.promise, release: resume.resolve };
+	}
+
+	/** Puts the session on automatic thinking and holds its first classification until `release()`. */
+	function holdFirstClassification(session: AgentSession) {
+		session.setThinkingLevel(AUTO_THINKING);
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		holds.push(resume.resolve);
+		vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockImplementationOnce(async () => {
+			entered.resolve();
+			await resume.promise;
+			return Effort.Low;
+		});
+		return { reached: entered.promise, release: resume.resolve };
+	}
+
 	it("a failed first-entry branch does not mark a later image-preparation abort as a branch drop", async () => {
 		const { manager, retained } = await seededSessionFile();
 		const model = recordingModel(noWindow);
@@ -4715,6 +4740,18 @@ describe("AgentSession: with throwOnDrop, a prompt a branch drops before it reac
 			text: LATE,
 			hold: () => holdFirstImageNormalization(),
 			send: (session, options) => session.prompt(LATE, { ...options, images: [image] }),
+		},
+		{
+			title: "a plain prompt with a file mention rejects when the branch drops it in its file read",
+			text: LATE,
+			hold: () => holdFirstFileMentionRead(),
+			send: (session, options) => session.prompt(`${LATE} @notes.md`, options),
+		},
+		{
+			title: "a plain prompt on automatic thinking rejects when the branch drops it in its classification",
+			text: LATE,
+			hold: session => holdFirstClassification(session),
+			send: (session, options) => session.prompt(LATE, options),
 		},
 	];
 
