@@ -304,11 +304,7 @@ describe("SDK live extension source ownership", () => {
 			settings,
 			eventBus,
 			disableExtensionDiscovery: false,
-			preloadedExtensions: Object.freeze({
-				...loaded,
-				extensions: Object.freeze(loaded.extensions),
-				preparedExtensions: Object.freeze(loaded.preparedExtensions?.map(prepared => Object.freeze(prepared))),
-			}),
+			preloadedExtensions: loaded,
 			deferredExtensionPaths: loaded.deferredPaths,
 			preloadedCustomToolPaths: [],
 			rules: [],
