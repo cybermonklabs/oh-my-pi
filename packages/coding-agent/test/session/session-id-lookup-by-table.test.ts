@@ -2,15 +2,18 @@
  * A lookup by a whole session id reads, beside the files named for the id, each file the store's id
  * table names for it, whatever its own name says: a generated `_<Y>.jsonl` whose header holds X is
  * found by X, in the launch directory and in another project's, on every store that keeps an id
- * table. SQLite always; PostgreSQL (with and without the index on `path COLLATE "C"`), MySQL and
- * Redis when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL` and `OMP_TEST_REDIS_URL` name
- * throwaway ones.
+ * table. And a lookup by a whole id or an id prefix, and a continuation search, judge each file by
+ * the header stored now: after another store rewrote a file with the same size and mtime, the file
+ * opens as the session it holds now, and a later file is followed as a continuation only while its
+ * stored header says it continues the session. SQLite always; PostgreSQL (with and without the index
+ * on `path COLLATE "C"`), MySQL and Redis when `OMP_TEST_SQL_POSTGRES_URL`, `OMP_TEST_SQL_MYSQL_URL`
+ * and `OMP_TEST_REDIS_URL` name throwaway ones.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
-import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { findSessionContinuation, resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getAgentDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -71,15 +74,16 @@ afterEach(() => {
 	tempDir = undefined;
 });
 
-/** A store of `kind` that keeps an id table, and its disposal. */
+/** A store of `kind` that keeps an id table, a store to open beside it on the same tables or keys, and their disposal. */
 async function openStore(
 	store: (typeof STORES)[number],
-): Promise<{ storage: SessionStorage; dispose(): Promise<void> }> {
+): Promise<{ storage: SessionStorage; another(): Promise<SessionStorage>; dispose(): Promise<void> }> {
 	if (store.kind === "redis") {
 		const client = new RedisClient(store.url ?? "");
 		const prefix = `omp-test:id-by-table:${crypto.randomUUID()}:`;
 		return {
 			storage: await RedisSessionStorage.create({ client, prefix }),
+			another: () => RedisSessionStorage.create({ client, prefix }),
 			async dispose() {
 				const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
 				if (keys.length > 0) await client.send("DEL", keys);
@@ -93,6 +97,7 @@ async function openStore(
 	if (store.cIndex === false) await db.sql(`DROP INDEX ${`${db.table}_ids_cpath`.slice(0, 63)}`);
 	return {
 		storage: await db.open({ claims: false }),
+		another: () => db.open({ claims: false }),
 		async dispose() {
 			await db[Symbol.asyncDispose]();
 		},
@@ -131,5 +136,180 @@ describe("a whole session id found by the id table", () => {
 				60_000,
 			);
 		}
+	}
+});
+
+describe("a lookup after another store rewrote a file with the same size and mtime", () => {
+	for (const store of STORES) {
+		it.skipIf(!store.url)(
+			`opens the session the file holds now, by its whole id and by an id prefix, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				const { storage: byId, another, dispose } = await openStore(store);
+				const realNow = Date.now;
+				try {
+					// Each kind of lookup reads through a store of its own, whose listing cache only that kind
+					// fills, so neither finds what the other read after the rewrite.
+					const byPrefix = await another();
+					const writer = await another();
+					const rewriter = await another();
+					const cwd = tempDir.join("role");
+					fs.mkdirSync(cwd, { recursive: true });
+					// A name that records no id, so only the header can match a key.
+					const file = path.join(computeDefaultSessionDir(cwd, byId), "current.jsonl");
+					// Each store picks a file's mtime from its own clock: both writes take the same millisecond.
+					const time = realNow() + 10_000;
+					const writeAt = async (storage: SessionStorage, id: string): Promise<void> => {
+						Date.now = () => time;
+						try {
+							await storage.writeText(file, transcript(id, cwd));
+							await storage.drain();
+						} finally {
+							Date.now = realNow;
+						}
+					};
+					const lookup = async (reader: SessionStorage, key: string): Promise<string | undefined> => {
+						const found = await resolveResumableSession(key, cwd, undefined, reader);
+						return found && `${path.basename(found.session.path)} ${found.session.id}`;
+					};
+					await writeAt(writer, X);
+					// Each lookup reads the file once, so each reader's listing cache holds it as X.
+					expect(await lookup(byId, X)).toBe(`current.jsonl ${X}`);
+					expect(await lookup(byPrefix, X.slice(0, 8))).toBe(`current.jsonl ${X}`);
+					const before = byId.statSync(file);
+					await writeAt(rewriter, Y);
+					await byId.refresh?.();
+					const after = byId.statSync(file);
+					// The case holds only while a stat cannot tell the two bodies apart.
+					expect({ size: after.size, mtimeMs: after.mtimeMs }).toEqual({
+						size: before.size,
+						mtimeMs: before.mtimeMs,
+					});
+					expect(JSON.parse((await byId.readText(file)).split("\n")[0]).id).toBe(Y);
+					expect({
+						wholeX: await lookup(byId, X),
+						wholeY: await lookup(byId, Y),
+						prefixX: await lookup(byPrefix, X.slice(0, 8)),
+						prefixY: await lookup(byPrefix, Y.slice(0, 8)),
+					}).toEqual({
+						wholeX: undefined,
+						wholeY: `current.jsonl ${Y}`,
+						prefixX: undefined,
+						prefixY: `current.jsonl ${Y}`,
+					});
+				} finally {
+					Date.now = realNow;
+					await dispose();
+				}
+			},
+			60_000,
+		);
+	}
+});
+
+describe("a continuation search after another store rewrote a later file with the same size and mtime", () => {
+	for (const store of STORES) {
+		it.skipIf(!store.url)(
+			`follows the continuation the stored bytes record, on ${store.name}`,
+			async () => {
+				if (!tempDir) throw new Error("no temporary directory");
+				const { storage: reader, another, dispose } = await openStore(store);
+				const realNow = Date.now;
+				try {
+					// Each write of a later file comes from a store of its own, opened before any write: a store
+					// that saw a file's mtime picks a later one for its next write of it.
+					const writers = [await another(), await another(), await another(), await another()];
+					const OTHER = "03c3fa00-3333-7000-8000-0000000000c3";
+					const prompt = (id: string, at: string) => ({
+						type: "message",
+						id,
+						parentId: null,
+						timestamp: at,
+						message: { role: "user", content: id, timestamp: 1 },
+					});
+					const lines = (entries: object[]): string =>
+						`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
+					// Each store picks a file's mtime from its own clock: both writes of a later file take the same
+					// millisecond, a second further for each direction, past every mtime a store saw before.
+					let time = realNow() + 10_000;
+					const results: unknown[] = [];
+					// Each direction in a directory of its own: a later file that starts continuing the session, and
+					// one that stops. The later file is a copy of the session's conversation, one turn further: it
+					// continues the session when its header says `continuationOf` X, and not when it names another
+					// session of the same length.
+					for (const [name, from, to] of [
+						["starts", OTHER, X],
+						["stops", X, OTHER],
+					] as const) {
+						time += 1000;
+						const at = time;
+						const cwd = tempDir.join(name);
+						fs.mkdirSync(cwd, { recursive: true });
+						const dir = computeDefaultSessionDir(cwd, reader);
+						const session = path.join(dir, `2026-12-05T00-00-00-001Z_${X}.jsonl`);
+						const later = path.join(dir, `2026-12-05T00-00-01-000Z_${Y}.jsonl`);
+						await reader.writeText(
+							session,
+							lines([
+								{ type: "session", version: 3, id: X, cwd, timestamp: "2026-12-05T00:00:00.000Z" },
+								prompt("u1", "2026-12-05T00:00:01.000Z"),
+							]),
+						);
+						await reader.drain();
+						const writeLater = async (continues: string): Promise<void> => {
+							const storage = writers.shift();
+							if (!storage) throw new Error("no store left to write with");
+							Date.now = () => at;
+							try {
+								await storage.writeText(
+									later,
+									lines([
+										{
+											type: "session",
+											version: 3,
+											id: Y,
+											cwd,
+											timestamp: "2026-12-05T00:00:01.000Z",
+											continuationOf: continues,
+										},
+										prompt("u1", "2026-12-05T00:00:01.000Z"),
+										prompt("u2", "2026-12-05T00:00:02.000Z"),
+									]),
+								);
+								await storage.drain();
+							} finally {
+								Date.now = realNow;
+							}
+						};
+						const followed = async (): Promise<string | undefined> => {
+							const found = await findSessionContinuation(session, reader);
+							return found && path.basename(found.session.path);
+						};
+						const stat = async (): Promise<{ size: number; mtimeMs: number }> => {
+							await reader.refresh?.();
+							const { size, mtimeMs } = reader.statSync(later);
+							return { size, mtimeMs };
+						};
+						await writeLater(from);
+						// The search reads the later file, so the listing's cache holds it as it was.
+						const before = await followed();
+						const first = await stat();
+						await writeLater(to);
+						// The case holds only while a stat cannot tell the two bodies apart.
+						expect(await stat()).toEqual(first);
+						results.push({ name, before, after: await followed() });
+					}
+					const copyName = `2026-12-05T00-00-01-000Z_${Y}.jsonl`;
+					expect(results).toEqual([
+						{ name: "starts", before: undefined, after: copyName },
+						{ name: "stops", before: copyName, after: undefined },
+					]);
+				} finally {
+					Date.now = realNow;
+					await dispose();
+				}
+			},
+			60_000,
+		);
 	}
 });

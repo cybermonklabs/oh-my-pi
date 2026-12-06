@@ -119,6 +119,11 @@ const HEADER_BODIES: Record<string, { body: string; id: string | undefined }> = 
 		body: `${headerWith(ID_G, { cwd: "/project/\ud83d" })}${turn("t")}`,
 		id: ID_G,
 	},
+	// A raw lone surrogate (not an escape) in the id: every store holds it as U+FFFD, and so the row names it.
+	"a header whose id holds a raw lone surrogate": {
+		body: `${rawHeader(`ab${String.fromCharCode(0xd800)}cd`, '"n":1')}${turn("t")}`,
+		id: "ab\ufffdcd",
+	},
 	"an id of 127 astral characters": { body: header("😀".repeat(127)), id: "😀".repeat(127) },
 	"an id of 128 astral characters": { body: header("😀".repeat(128)), id: undefined },
 	// Words and numbers JSON allows, and text JSON.parse refuses (and cjson, as it is set, takes).

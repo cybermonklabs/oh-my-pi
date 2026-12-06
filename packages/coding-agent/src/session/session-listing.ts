@@ -109,6 +109,13 @@ const SESSION_LIST_MAX_WORKERS = 16;
  *   `writeSync`, which leaves `size` unchanged but updates `mtimeMs`.
  * Negative results (unparseable files) are cached too, as `undefined` info.
  * Entries are small header objects, so a generous cap is cheap.
+ *
+ * A stat cannot tell a rewrite of the same size whose mtime matches: a
+ * shared store's mtime is the millisecond its writer chose, and another
+ * store's rewrite can choose the same one. So a lookup that opens what it
+ * finds ({@link resolveResumableSession}, and the continuation searches such
+ * as {@link findSessionContinuation}) takes no hit: it scans `fresh`,
+ * reading each candidate's bytes again, and caches what it read.
  */
 const SESSION_SCAN_CACHE_MAX = 4096;
 
@@ -485,6 +492,7 @@ async function scanSessionFile(
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
+	fresh = false,
 ): Promise<SessionInfo | undefined> {
 	let passes = 0;
 	try {
@@ -492,6 +500,7 @@ async function scanSessionFile(
 			passes++;
 			return scanSessionFileOnce(file, storage, withStatus, passes === 1 ? knownStat : undefined, {
 				lastPass: passes > RACED_READ_RETRIES,
+				fresh,
 			});
 		});
 	} catch {
@@ -502,14 +511,15 @@ async function scanSessionFile(
 /**
  * One pass of {@link scanSessionFile}. A full rewrite that races its line
  * scan fails the pass with `SessionReadConflictError`, except on the
- * `lastPass`, which keeps the bounded windows' evidence instead.
+ * `lastPass`, which keeps the bounded windows' evidence instead. A `fresh`
+ * pass reads the file whatever the cache holds for its stat.
  */
 async function scanSessionFileOnce(
 	file: string,
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat: SessionStorageStat | undefined,
-	options: { lastPass: boolean },
+	options: { lastPass: boolean; fresh: boolean },
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	try {
@@ -523,7 +533,7 @@ async function scanSessionFileOnce(
 	// two variants are cached under distinct keys.
 	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
 	const cached = cache.get(cacheKey);
-	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+	if (!options.fresh && cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
 		return cached.info ? { ...cached.info } : undefined;
 	}
 	try {
@@ -666,30 +676,33 @@ async function collectSessionsFromFileStride(
 	startIndex: number,
 	stride: number,
 	withStatus: boolean,
+	fresh: boolean,
 ): Promise<SessionInfo[]> {
 	const sessions: SessionInfo[] = [];
 
 	for (let i = startIndex; i < files.length; i += stride) {
-		const session = await scanSessionFile(files[i], storage, withStatus);
+		const session = await scanSessionFile(files[i], storage, withStatus, undefined, fresh);
 		if (session) sessions.push(session);
 	}
 
 	return sessions;
 }
 
+/** The sessions `files` hold, newest first; `fresh` reads each file whatever the scan cache holds (see {@link scanSessionFile}). */
 async function collectSessionsFromFiles(
 	files: string[],
 	storage: SessionStorage,
 	withStatus: boolean,
+	fresh = false,
 ): Promise<SessionInfo[]> {
 	const workerCount = getSessionListWorkerCount(files.length);
 	const sessions =
 		workerCount === 1
-			? await collectSessionsFromFileStride(files, storage, 0, 1, withStatus)
+			? await collectSessionsFromFileStride(files, storage, 0, 1, withStatus, fresh)
 			: (
 					await Promise.all(
 						Array.from({ length: workerCount }, (_, workerIndex) =>
-							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, withStatus),
+							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, withStatus, fresh),
 						),
 					)
 				).flat();
@@ -787,10 +800,11 @@ async function scanSessionDir(
 	sessionDir: string,
 	storage: SessionStorage,
 	withStatus: boolean,
+	fresh = false,
 ): Promise<SessionInfo[]> {
 	try {
 		const files = await listSessionDirFiles(sessionDir, storage);
-		return await collectSessionsFromFiles(files, storage, withStatus);
+		return await collectSessionsFromFiles(files, storage, withStatus, fresh);
 	} catch {
 		return [];
 	}
@@ -826,17 +840,22 @@ export function listSessionsReadOnly(sessionDir: string, storage: SessionStorage
 }
 
 /** List all sessions across all project directories (newest first). */
-export async function listAllSessions(
+export function listAllSessions(
 	storage: SessionStorage = defaultSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
+	return scanAllSessions(storage, sessionsRoot, false);
+}
+
+/** {@link listAllSessions}; `fresh` reads each file whatever the scan cache holds (see {@link scanSessionFile}). */
+async function scanAllSessions(storage: SessionStorage, sessionsRoot: string, fresh: boolean): Promise<SessionInfo[]> {
 	try {
 		await storage.refresh?.();
 		const files =
 			storage instanceof FileSessionStorage
 				? await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"))
 				: storage.listFilesSync(sessionsRoot, "*/*.jsonl");
-		return await collectSessionsFromFiles(files, storage, true);
+		return await collectSessionsFromFiles(files, storage, true, fresh);
 	} catch {
 		return [];
 	}
@@ -1208,7 +1227,9 @@ export interface FindSessionContinuationOptions {
  *
  * A continuation is named `<move time>_<id>.jsonl` and moves only after the
  * session it continues was created, so only files named after that creation
- * time are read: resuming a recent session reads almost nothing.
+ * time are read: resuming a recent session reads almost nothing. Each file
+ * is read again, never taken from the listing's scan cache, so the links
+ * followed are those of the bytes stored now.
  */
 export async function findSessionContinuation(
 	sessionPath: string,
@@ -1216,7 +1237,7 @@ export async function findSessionContinuation(
 	options: FindSessionContinuationOptions = {},
 ): Promise<SessionContinuation | undefined> {
 	const target = path.resolve(sessionPath);
-	const start = await scanSessionFile(target, storage, false);
+	const start = await scanSessionFile(target, storage, false, undefined, true);
 	const named = parseSessionFileName(target);
 	const replaced =
 		named !== undefined &&
@@ -1368,14 +1389,16 @@ export async function findUnlistedSessionContinuation(
  * directions, drops each copy a continuation of it holds entirely (the
  * continuation holds its newest turn), and takes the remaining copy with the
  * newest turn, keeping `sessionPath` on a tie. Two copies that both went on
- * after the move both remain, and the one with the later turn wins.
+ * after the move both remain, and the one with the later turn wins. As in
+ * {@link findSessionContinuation}, each file is read again, never taken from
+ * the listing's scan cache.
  */
 export async function findRecentSessionContinuation(
 	sessionPath: string,
 	storage: SessionStorage = defaultSessionStorage(),
 ): Promise<SessionContinuation | undefined> {
 	const target = path.resolve(sessionPath);
-	const picked = await scanSessionFile(target, storage, false);
+	const picked = await scanSessionFile(target, storage, false, undefined, true);
 	if (!picked) return undefined;
 	// Walk the links up to the first copy.
 	let root = picked;
@@ -1450,10 +1473,12 @@ async function findSessionInDirectory(
 ): Promise<SessionInfo | undefined> {
 	await storage.refresh?.();
 	const [namedFile] = storage.listFilesSync(dir, `*_${id}.jsonl`);
-	const named = namedFile ? await scanSessionFile(path.resolve(namedFile), storage, false) : undefined;
+	const named = namedFile
+		? await scanSessionFile(path.resolve(namedFile), storage, false, undefined, true)
+		: undefined;
 	if (named?.id === id) return named;
 	const otherNames = storage.listFilesSync(dir, "*.jsonl").filter(file => !parseSessionFileName(file));
-	return (await collectSessionsFromFiles(otherNames, storage, false)).find(session => session.id === id);
+	return (await collectSessionsFromFiles(otherNames, storage, false, true)).find(session => session.id === id);
 }
 
 /**
@@ -1475,7 +1500,7 @@ async function continuationsAfter(
 		return name !== undefined && name.createdAt >= after && path.resolve(file) !== self;
 	});
 	const continuations = new Map<string, SessionInfo[]>();
-	for (const session of await collectSessionsFromFiles(later, storage, false)) {
+	for (const session of await collectSessionsFromFiles(later, storage, false, true)) {
 		if (!session.continuationOf) continue;
 		const siblings = continuations.get(session.continuationOf);
 		if (siblings) siblings.push(session);
@@ -1867,9 +1892,10 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
  * are read first; when none of them holds it, the unnamed files are read too
  * (a session resumed by path keeps writing `current.jsonl`), with each file
  * the store's id table names for the id (`indexed`), whatever its name says:
- * the table read that file's header. Any other file named for another id is
- * never read, and a file named for the id that holds another session, or no
- * session, is no match.
+ * the table read that file's header. Each file is read whatever the scan
+ * cache holds for it, so the match is judged by the header stored now. Any
+ * other file named for another id is never read, and a file named for the
+ * id that holds another session, or no session, is no match.
  */
 async function findSessionByIdName(
 	sessionArg: string,
@@ -1886,8 +1912,8 @@ async function findSessionByIdName(
 		else if (!name || indexed.has(file)) others.push(file);
 	}
 	return (
-		findResumeMatch(await collectSessionsFromFiles(named, storage, true), sessionArg, true) ??
-		findResumeMatch(await collectSessionsFromFiles(others, storage, true), sessionArg, true)
+		findResumeMatch(await collectSessionsFromFiles(named, storage, true, true), sessionArg, true) ??
+		findResumeMatch(await collectSessionsFromFiles(others, storage, true, true), sessionArg, true)
 	);
 }
 
@@ -1896,12 +1922,15 @@ async function findSessionByIdName(
  * archive: {@link findSessionByIdName} over the files of `localDir`, then,
  * with `globalToo`, over those of every other project directory. The files
  * are picked by name from the store's index or directory listing, and by the
- * store's id table (`findPathsById`, SQL and Redis storage), so a scope reads
- * only the files that can hold the session. `localDir`'s orphaned backups are
- * recovered first, as {@link listSessions} does, and the index is refreshed
- * once unless `options.refresh` is false. A store that fails the refresh, or
- * its id read, fails the lookup; a directory that cannot be listed holds no
- * match, as in a listing.
+ * store's id table (`findPathsById`, SQL and Redis storage), which loads each
+ * file it names by its key: one committed since the refresh, or one under a
+ * session's artifacts directory, is read as well, in its own scope (under
+ * `localDir`, else under the sessions root). So a scope reads only the files
+ * that can hold the session. `localDir`'s orphaned backups are recovered
+ * first, as {@link listSessions} does, and the index is refreshed once unless
+ * `options.refresh` is false. A store that fails the refresh, or its id read,
+ * fails the lookup; a directory that cannot be listed holds no match, as in a
+ * listing.
  */
 async function resolveWholeSessionId(
 	sessionArg: string,
@@ -1913,8 +1942,11 @@ async function resolveWholeSessionId(
 	// A shared store (`session.storage: sql`) may hold sessions another
 	// process wrote since this one loaded its view.
 	if (options.refresh !== false) await storage.refresh?.();
-	// The files whose header the id table read as the id, a generated name for another id among them.
+	// The files whose header the id table read as the id, whatever their names say and whether the refresh saw
+	// them or not.
 	const indexed = new Set(((await storage.findPathsById?.(sessionArg)) ?? []).map(entry => entry.path));
+	const ownDir = path.resolve(localDir);
+	const under = (dir: string, file: string): boolean => path.resolve(file).startsWith(`${dir}${path.sep}`);
 	let localFiles: string[] = [];
 	try {
 		await recoverOrphanedBackups(localDir, storage);
@@ -1922,11 +1954,17 @@ async function resolveWholeSessionId(
 	} catch {
 		// Unlistable: nothing local to read.
 	}
-	const local = await findSessionByIdName(sessionArg, localFiles, storage, indexed);
+	const localCandidates = [...indexed].filter(file => under(ownDir, file));
+	const local = await findSessionByIdName(
+		sessionArg,
+		[...new Set([...localFiles, ...localCandidates])],
+		storage,
+		indexed,
+	);
 	if (local) return { session: local, scope: "local" };
 	if (!globalToo) return undefined;
 	const id = sessionArg.toLowerCase();
-	const ownDir = path.resolve(localDir);
+	const root = path.resolve(getSessionsDir());
 	let globalFiles: string[] = [];
 	try {
 		globalFiles = await pickProjectSessionFiles(getSessionsDir(), storage, file => {
@@ -1938,7 +1976,13 @@ async function resolveWholeSessionId(
 	} catch {
 		// Unlistable: nothing global to read.
 	}
-	const global = await findSessionByIdName(sessionArg, globalFiles, storage, indexed);
+	const globalCandidates = [...indexed].filter(file => !under(ownDir, file) && under(root, file));
+	const global = await findSessionByIdName(
+		sessionArg,
+		[...new Set([...globalFiles, ...globalCandidates])],
+		storage,
+		indexed,
+	);
 	return global ? { session: global, scope: "global" } : undefined;
 }
 
@@ -1959,7 +2003,9 @@ async function resolveWholeSessionId(
  * whose header holds it. When none does, the newest of them that does not
  * read as a session is handed back by its name. Any other key is matched
  * against every session a scope lists, and takes the newest archive it
- * names. `storageOrOptions` is the storage to read (default
+ * names. Each file a scope or the archive search reads is read again, never
+ * taken from the listing's scan cache, so a match is judged by the header
+ * of the bytes stored now. `storageOrOptions` is the storage to read (default
  * {@link defaultSessionStorage}) or, in its place, the options.
  */
 export async function resolveResumableSession(
@@ -1978,12 +2024,12 @@ export async function resolveResumableSession(
 		const match = await resolveWholeSessionId(sessionArg, localSessionDir, globalToo, storage, resolvedOptions);
 		if (match) return match;
 	} else {
-		const localMatch = findResumeMatch(await listSessions(localSessionDir, storage), sessionArg, false);
+		const localMatch = findResumeMatch(await scanSessionDir(localSessionDir, storage, true, true), sessionArg, false);
 		if (localMatch) {
 			return { session: localMatch, scope: "local" };
 		}
 		if (globalToo) {
-			const globalMatch = findResumeMatch(await listAllSessions(storage), sessionArg, false);
+			const globalMatch = findResumeMatch(await scanAllSessions(storage, getSessionsDir(), true), sessionArg, false);
 			if (globalMatch) {
 				return { session: globalMatch, scope: "global" };
 			}
@@ -2000,7 +2046,7 @@ export async function resolveResumableSession(
 	const archiveFiles = await findArchivedSessionFiles(sessionArg, undefined, wholeId);
 	let damaged: string | undefined;
 	for (const file of wholeId ? archiveFiles : archiveFiles.slice(0, 1)) {
-		const archived = await scanSessionFile(file, storage, true);
+		const archived = await scanSessionFile(file, storage, true, undefined, true);
 		if (!archived) damaged ??= file;
 		else if (!wholeId || archived.id.toLowerCase() === sessionArg.toLowerCase()) {
 			return { session: archived, scope: "archive" };

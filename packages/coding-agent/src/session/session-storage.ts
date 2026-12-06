@@ -1131,12 +1131,17 @@ function nestsWithinCap(line: string): boolean {
  * id the line names ({@link sessionIdRowKey}), or no id when the line names
  * none or one that gets no row, or nests its arrays and objects more than
  * {@link MAX_SESSION_HEADER_NESTING} levels deep (a first line nested that
- * deep is no title slot either). Redis's scripts read the bytes they hold by
- * the same rule (`HEADER` in `redis-session-storage.ts`).
+ * deep is no title slot either). The rule reads the bytes the stores hold,
+ * not the text a writer passed: UTF-8 has no form for a lone surrogate,
+ * which every store writes as U+FFFD, so it reads one as U+FFFD too, and a
+ * full write, a streamed one and an append of the same text give one row.
+ * Redis's scripts read the bytes they hold by the same rule (`HEADER` in
+ * `redis-session-storage.ts`).
  */
 export function storedSessionHeader(head: string): { id: string | undefined } | undefined {
 	// A character takes a byte at least, so the window's bytes lie within its first that many characters.
-	const window = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
+	const cut = head.length > SESSION_HEADER_PREFIX_BYTES ? head.slice(0, SESSION_HEADER_PREFIX_BYTES) : head;
+	const window = cut.isWellFormed() ? cut : cut.toWellFormed();
 	const first = window.indexOf("\n");
 	if (first === -1) return undefined;
 	const firstLine = window.slice(0, first);

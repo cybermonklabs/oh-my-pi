@@ -829,10 +829,25 @@ export class IndexedSessionStorage implements SessionStorage {
 		return [...this.#index.keys()];
 	}
 
-	/** {@link SessionStorage.findPathsById}, as the backend's id table answers it. */
+	/**
+	 * {@link SessionStorage.findPathsById}, as the backend's id table answers
+	 * it. Each file it names is loaded into this storage's index by its key,
+	 * with the size and time the same read gave, so a file another process
+	 * committed since the last {@link refresh} reads like any other; a path
+	 * this storage has a write in flight for keeps its local entry, as in a
+	 * refresh.
+	 */
 	async findPathsById(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		if (this.#deferredOpen) await this.pendingOpen();
-		return this.#backend.findPathsById?.(id);
+		const entries = await this.#backend.findPathsById?.(id);
+		for (const entry of entries ?? []) {
+			if (this.#pendingFrames.has(entry.path)) continue;
+			this.#index.set(entry.path, { size: entry.size, mtimeMs: entry.mtimeMs });
+			// A refresh whose read began before this one keeps the entry: its read may predate the file.
+			this.#touch(entry.path);
+			if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
+		}
+		return entries;
 	}
 
 	/** {@link SessionStorage.findPathsByIdPrefix}, as the backend's id table answers it. */
