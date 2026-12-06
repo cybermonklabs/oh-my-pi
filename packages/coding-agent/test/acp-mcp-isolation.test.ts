@@ -9,6 +9,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { ownedExtensionsResult } from "./helpers/sdk-bare-session";
 
 const authStorage = createInMemoryAuthStorage();
 const modelRegistry = new ModelRegistry(authStorage);
@@ -41,10 +42,10 @@ function recordCreation(
 		onCreate?.(options);
 		return {
 			session,
-			extensionsResult: options.preloadedExtensions ?? { extensions: [], errors: [], runner: undefined },
+			extensionsResult: ownedExtensionsResult(options.preloadedExtensions),
 			eventBus: options.eventBus ?? new EventBus(),
 			setToolUIContext: () => {},
-		} as CreateAgentSessionResult;
+		};
 	});
 }
 

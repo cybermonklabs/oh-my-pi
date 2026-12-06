@@ -1,8 +1,11 @@
-import type {
-	ExtensionActions,
-	ExtensionContextActions,
-	ExtensionRunner,
+import {
+	type ExtensionActions,
+	type ExtensionContextActions,
+	type ExtensionRunner,
+	type LoadExtensionsResult,
+	toExtensionPathEntry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 
 /** Options that switch off every ambient discovery source (extensions, skills, context, MCP, LSP, Python). */
@@ -16,6 +19,18 @@ export function bareSessionOptions(): CreateAgentSessionOptions {
 		enableMCP: false,
 		enableLsp: false,
 		skipPythonPreflight: true,
+	};
+}
+
+/** Model the SDK's owned preload result without rerunning loaded factories. */
+export function ownedExtensionsResult(
+	preloaded?: CreateAgentSessionOptions["preloadedExtensions"],
+): LoadExtensionsResult {
+	if (!preloaded) return { extensions: [], errors: [], runtime: new ExtensionRuntime() };
+	return {
+		...preloaded,
+		extensions: [...preloaded.extensions],
+		preparedExtensions: preloaded.preparedExtensions?.map(prepared => toExtensionPathEntry(prepared)),
 	};
 }
 

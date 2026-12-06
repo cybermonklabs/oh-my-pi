@@ -54,6 +54,7 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { Shell } from "../../src/ui/shell/shell";
 import { initTheme } from "../../src/ui/theme/service";
+import { ownedExtensionsResult } from "../helpers/sdk-bare-session";
 import { hostContext, joinWelcomed, RELAY_URL, runDeferred, sessionHeader } from "../helpers/tcodingagen21";
 import { createTestSession, type TestSessionContext } from "../utilities";
 import { FakeWebSocket, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
@@ -353,7 +354,7 @@ describe("interactive collaboration startup", () => {
 					return {
 						session: testSession.session,
 						setToolUIContext: () => {},
-						extensionsResult: options.preloadedExtensions,
+						extensionsResult: ownedExtensionsResult(options.preloadedExtensions),
 						eventBus: options.eventBus,
 					};
 				},

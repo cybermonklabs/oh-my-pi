@@ -44,6 +44,8 @@ import {
 import { listOmpExtensionRoots, type OmpExtensionRoot } from "./omp-extension-roots";
 import { resolvePluginStdioPaths } from "./substitute-plugin-root";
 
+// Do not read OMP_PLUGINS_PROVIDER_ID from the roots module during initialization:
+// the discovery import cycle can leave that binding uninitialized here.
 const PROVIDER_ID = "omp-plugins";
 const DISPLAY_NAME = "OMP Extension Packages";
 const DESCRIPTION =
