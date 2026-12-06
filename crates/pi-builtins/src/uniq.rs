@@ -20,7 +20,7 @@ use uucore::{
 
 use crate::{
 	host::{Host, StreamWriter, Utility, format_usage, matches_parser, strip_errno},
-	locale::shell_locale,
+	locale::is_c_locale,
 };
 
 mod options {
@@ -866,10 +866,6 @@ fn run_uniq(matches: &ArgMatches, host: &mut Host) -> PortResult<()> {
 
 fn operand_path(host: &Host, operand: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
 	operand.filter(|path| *path != "-").map(|path| host.resolve(path))
-}
-
-fn is_c_locale(host: &Host) -> bool {
-	shell_locale(host, "LC_CTYPE").is_none_or(|locale| locale == "C" || locale == "POSIX")
 }
 
 fn app() -> Command {

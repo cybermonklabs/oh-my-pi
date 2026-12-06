@@ -37,6 +37,12 @@ pub(crate) fn shell_locale<'h>(host: &'h Host, category: &str) -> Option<&'h str
 		.find_map(|key| host.var(key).filter(|value| !value.is_empty()))
 }
 
+/// Whether the shell's `LC_CTYPE` is C by name: none named, `C` or `POSIX`.
+#[cfg(any(feature = "util.grep", feature = "util.uniq"))]
+pub(crate) fn is_c_locale(host: &Host) -> bool {
+	shell_locale(host, "LC_CTYPE").is_none_or(|locale| locale == "C" || locale == "POSIX")
+}
+
 /// Whether a `language_TERRITORY[.codeset][@modifier]` name has a UTF-8
 /// codeset (`C.UTF-8` and `en_US.utf8` included): the field after a `.` that
 /// comes before any `@`. A modifier is no codeset, so `ja_JP@utf8` and

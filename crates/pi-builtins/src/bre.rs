@@ -997,6 +997,10 @@ struct Bracket {
 	/// Whether it holds a range, such as `a-z`.
 	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep reads it"))]
 	range:                    bool,
+	/// A range with an endpoint which the caller identifies as a real
+	/// non-ASCII character, rather than a stand-in for a pattern byte.
+	#[cfg_attr(not(feature = "util.grep"), allow(dead_code, reason = "only grep refuses it"))]
+	non_ascii_range:          bool,
 }
 
 /// How [`take_bracket_expression`] writes a bracket expression's body.
@@ -1040,6 +1044,16 @@ fn take_bracket_expression(
 	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
 	mode: BracketMode,
 ) -> Result<Bracket, BreError> {
+	take_bracket_expression_with(chars, mode, |_| false)
+}
+
+/// The same scanner, recording range endpoints according to the caller's
+/// character reading. Ordinary translations need no extra endpoint check.
+fn take_bracket_expression_with(
+	chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+	mode: BracketMode,
+	non_ascii: impl Fn(char) -> bool,
+) -> Result<Bracket, BreError> {
 	let mut probe = chars.clone();
 	let mut body = String::new();
 
@@ -1060,6 +1074,7 @@ fn take_bracket_expression(
 	let (mut colon_last, mut other, mut structured) = (false, false, false);
 	let (mut folds_backwards, mut folds_backwards_in_ascii, mut backwards, mut range) =
 		(false, false, false, false);
+	let mut non_ascii_range = false;
 	// The character the last member stands for, where it may start a range,
 	// and the start of a range whose `-` has been read.
 	let mut endpoint = leading_close.then_some(']');
@@ -1078,6 +1093,7 @@ fn take_bracket_expression(
 					folds_backwards_in_ascii,
 					backwards,
 					range,
+					non_ascii_range,
 				});
 			},
 			'-' if range_start.is_none()
@@ -1146,6 +1162,7 @@ fn take_bracket_expression(
 			folds_backwards_in_ascii |=
 				member.is_some_and(|end| start.to_ascii_uppercase() > end.to_ascii_uppercase());
 			backwards |= member.is_some_and(|end| start > end);
+			non_ascii_range |= member.is_some_and(|end| non_ascii(start) || non_ascii(end));
 			endpoint = None;
 		} else {
 			endpoint = member;
@@ -1164,6 +1181,25 @@ fn simple_upper(c: char) -> char {
 	}
 }
 
+/// Whether a BRE or ERE as given holds a `\1`–`\9` outside brackets.
+/// Within brackets, `\` is a member, not an escape for the closing `]`.
+#[cfg(feature = "util.grep")]
+pub(crate) fn has_raw_backreference(pattern: &str) -> bool {
+	let mut chars = pattern.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'\\' if matches!(chars.next(), Some('1'..='9')) => return true,
+			'[' => {
+				if take_bracket_expression(&mut chars, BracketMode::Verbatim).is_err() {
+					return false;
+				}
+			},
+			_ => {},
+		}
+	}
+	false
+}
+
 /// Refuses what GNU grep refuses in a bracket expression of `pattern`, a BRE
 /// or an ERE: what the translation refuses, and a class name without its
 /// outer brackets (`[:alpha:]`, "character class syntax is [[:space:]], not
@@ -1174,6 +1210,20 @@ fn simple_upper(c: char) -> char {
 /// `[:alpha:]` as a list, so the translation does not refuse it.
 #[cfg(feature = "util.grep")]
 pub(crate) fn check_brackets(pattern: &str, ignore_case: bool, bytes: bool) -> Result<(), BreError> {
+	check_brackets_with_ranges(pattern, ignore_case, bytes, |_| false)
+}
+
+/// [`check_brackets`], also refusing a range with an end `non_ascii` holds
+/// (C.UTF-8's "Invalid collation character"), each bracket expression in
+/// turn from the left. `non_ascii` excludes the stand-ins for pattern bytes
+/// which are not UTF-8.
+#[cfg(feature = "util.grep")]
+pub(crate) fn check_brackets_with_ranges(
+	pattern: &str,
+	ignore_case: bool,
+	bytes: bool,
+	non_ascii: impl Fn(char) -> bool,
+) -> Result<(), BreError> {
 	let mut chars = pattern.chars().peekable();
 	while let Some(c) = chars.next() {
 		match c {
@@ -1181,9 +1231,12 @@ pub(crate) fn check_brackets(pattern: &str, ignore_case: bool, bytes: bool) -> R
 				chars.next();
 			},
 			'[' => {
-				let bracket = take_bracket_expression(&mut chars, BracketMode::Verbatim)?;
+				let bracket = take_bracket_expression_with(&mut chars, BracketMode::Verbatim, &non_ascii)?;
 				if bracket.misspelled_class {
 					return Err(BreError::MisspelledClass);
+				}
+				if bracket.non_ascii_range {
+					return Err(BreError::InvalidCollation);
 				}
 				let folds_backwards =
 					if bytes { bracket.folds_backwards_in_ascii } else { bracket.folds_backwards };
@@ -1292,10 +1345,10 @@ pub(crate) fn case_as_glibc(
 }
 
 /// Rewrites `pattern`, in the `regex` crate's syntax (a BRE as this module
-/// writes it, or an ERE), so that the engine's folding of case under sed's
-/// `I` reads its brackets as GNU sed does in a byte locale. There GNU sed
-/// reads a range of ASCII ends two ways: with its ends in upper case (see
-/// [`upper_range_holds`]) it finds where each match starts and ends, but only
+/// writes it, or an ERE), for sed's `I` and grep's back-reference search
+/// under `-i` in a byte locale. There a range of ASCII ends is read two
+/// ways: with its ends in upper case (see [`upper_range_holds`]) it finds
+/// where each match starts and ends, but only
 /// in a pattern space where the pattern also matches with its ranges as
 /// written (measured: `s/[a-\u]/X/I` leaves `a`, which `[A-\u]` holds and
 /// `[a-\u]` as written does not, and makes `au` `Xu` and `ua` with `g` `XX`;
@@ -1310,7 +1363,7 @@ pub(crate) fn case_as_glibc(
 /// backwards in upper case is written so, and refused, as `[Z-a]` is. A
 /// pattern with a bracket expression this reading does not follow is left
 /// as it is (see [`case_as_glibc`]).
-#[cfg(feature = "util.sed")]
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
 pub(crate) fn case_as_glibc_bytes(
 	pattern: std::borrow::Cow<'_, str>,
 ) -> (std::borrow::Cow<'_, str>, Option<String>) {
@@ -1334,7 +1387,7 @@ pub(crate) fn case_as_glibc_bytes(
 /// any text, and with [`Ranges::Upper`] whether a range of ASCII ends holds
 /// other characters as written than with its ends in upper case; `None`
 /// where that reading does not follow a bracket expression.
-#[cfg(feature = "util.sed")]
+#[cfg(any(feature = "util.grep", feature = "util.sed"))]
 fn ranges_as_glibc_bytes(pattern: &str, ranges: Ranges) -> Option<(String, bool)> {
 	let mut written = String::with_capacity(pattern.len() + 8);
 	let mut differs = false;
@@ -1365,7 +1418,6 @@ const CASES_OF_I: &str = "Ii\u{131}";
 
 /// How [`push_bracket_as_glibc`] writes a range.
 #[cfg(any(feature = "util.grep", feature = "util.sed"))]
-#[cfg_attr(not(feature = "util.sed"), allow(dead_code, reason = "only sed reads a byte locale's ranges"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ranges {
 	/// With its ends in upper case (see [`upper_range_holds`]), and a list
@@ -1411,12 +1463,9 @@ fn push_bracket_as_glibc(
 			// As written, a list of ranges that hold nothing matches nothing,
 			// and negated any character.
 			if written.len() == body {
-				if !negated {
-					written.truncate(start);
-					written.push_str(NO_MATCH);
-					return Some(differs);
-				}
-				written.push_str(r"\P{Any}");
+				written.truncate(start);
+				written.push_str(if negated { "(?s:.)" } else { NO_MATCH });
+				return Some(differs);
 			}
 			written.push(c);
 			return Some(differs);
