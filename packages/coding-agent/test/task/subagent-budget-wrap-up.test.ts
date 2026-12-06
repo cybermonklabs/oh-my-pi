@@ -116,6 +116,9 @@ function report(): Response {
 /** The hidden reminder's own words: a request of a turn that takes no tool call asks for none in its messages. */
 const NO_TOOL_REMINDER = "Tools disabled for this reply";
 
+/** The report turn's prompt holds these words: `subagent-yield-reminder.md` with `budgetStop`, not `structured`. */
+const BUDGET_STOP_REMINDER = "Request budget crossed; in-flight turn stopped";
+
 /** A budget-stopped run: its result, the requests of its report turn, and the `read` calls that ran in that turn. */
 interface BudgetWrapUp {
 	result: SingleResult;
@@ -126,8 +129,9 @@ interface BudgetWrapUp {
 /**
  * Runs a message-result subagent on the gateway's claude-opus-5-5 with a request budget of 2: its free-running turn
  * reads `notes.txt` on every request until the budget stops it, and the executor asks for its report in a turn that
- * takes no tool call. `reportTurnReply` answers each request of that turn that sends no `tool_choice: none`, and a
- * request that sends it gets the report as text.
+ * takes no tool call, prompted by the budget-stop reminder. The first request that carries that reminder opens the
+ * report turn, and every request from it on is that turn's. `reportTurnReply` answers each request of that turn that
+ * sends no `tool_choice: none`, and a request that sends it gets the report as text.
  */
 async function budgetWrapUp(reportTurnReply: (turn: number) => Response): Promise<BudgetWrapUp> {
 	const cwd = path.join(root, "home", "work");
@@ -160,9 +164,10 @@ async function budgetWrapUp(reportTurnReply: (turn: number) => Response): Promis
 			if (!url.startsWith(`${GATEWAY}/v1/messages`)) throw new Error(`Unexpected request to ${url}`);
 			const body = JSON.parse(requestBodyText(init) ?? "{}") as MessagesRequest;
 			turn++;
-			// The report turn's first request carries the hidden reminder last; every request from it on is that turn's.
+			// The report turn's first request is the first to carry the budget-stop reminder, the turn's prompt; every
+			// request from it on is that turn's.
 			if (reportTurn.length === 0) {
-				if (!JSON.stringify(body.messages.at(-1)).includes(NO_TOOL_REMINDER)) return readCall(turn, "tool_use");
+				if (!JSON.stringify(body.messages).includes(BUDGET_STOP_REMINDER)) return readCall(turn, "tool_use");
 				readsBeforeReportTurn = reads.mock.calls.length;
 			}
 			reportTurn.push(body);
@@ -195,13 +200,14 @@ async function budgetWrapUp(reportTurnReply: (turn: number) => Response): Promis
 }
 
 /**
- * The report turn's first request sends no `tool_choice`, and exactly one request follows it, its continuation: that
- * request sends `tool_choice: none` with the first request's tools and system prompt, byte for byte. No `read` call
- * runs in the turn, and the run ends with the report.
+ * The report turn's first request sends no `tool_choice` and carries the hidden reminder last, and exactly one request
+ * follows it, its continuation: that request sends `tool_choice: none` with the first request's tools and system
+ * prompt, byte for byte. No `read` call runs in the turn, and the run ends with the report.
  */
 function expectOneContinuationWithNone({ result, reportTurn, readsInReportTurn }: BudgetWrapUp): void {
 	const [first, ...later] = reportTurn;
 	expect(first?.tool_choice).toBeUndefined();
+	expect(JSON.stringify(first?.messages.at(-1))).toContain(NO_TOOL_REMINDER);
 	expect(later.map(request => request.tool_choice)).toEqual([{ type: "none" }]);
 	expect(later.map(request => JSON.stringify([request.tools, request.system]))).toEqual([
 		JSON.stringify([first?.tools, first?.system]),
@@ -227,7 +233,10 @@ it("a subagent's last budget turn whose reply stops at its output limit after a 
 // The report turn's reply is the report itself, as text: the turn ends there, with no further request.
 it("a subagent's last budget turn whose reply is text sends no further request and reports", async () => {
 	const { result, reportTurn, readsInReportTurn } = await budgetWrapUp(report);
-	expect(reportTurn.map(request => request.tool_choice)).toEqual([undefined]);
+	expect(reportTurn).toHaveLength(1);
+	const [first] = reportTurn;
+	expect(first?.tool_choice).toBeUndefined();
+	expect(JSON.stringify(first?.messages.at(-1))).toContain(NO_TOOL_REMINDER);
 	expect(readsInReportTurn).toBe(0);
 	expect(result).toMatchObject({ exitCode: 0, aborted: false });
 	expect(result.output).toContain(REPORT);
