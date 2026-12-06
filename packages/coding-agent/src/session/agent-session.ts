@@ -8435,7 +8435,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#scheduleAutoContinuePrompt(generation: number): boolean {
 		// Capture the run that is current when this continuation is scheduled.
 		const stopState = this.#agentRunStopState;
-		const continuePrompt = async (): Promise<boolean> => {
+		const continuePrompt = async (): Promise<boolean | CostCapRefusal> => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
 			// delegate-via-tasks / phased-todo reminders on this auto-resumed turn. This runs
 			// at invocation (past the abort check below), so an aborted continuation queues
@@ -8483,9 +8483,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				let started = false;
 				try {
-					started = await continuePrompt();
+					started = (await continuePrompt()) === true;
 				} finally {
-					// Dropped before its run started: the run's end still gets its stop pass and terminal settle.
+					// Dropped before its run started (a cost-cap refusal included): the run's end still gets its stop
+					// pass and terminal settle.
 					if (!started) this.#recordDroppedContinuation(stopState, generation);
 				}
 			},

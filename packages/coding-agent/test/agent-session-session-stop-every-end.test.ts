@@ -45,7 +45,7 @@ interface Fixture {
 }
 interface Options {
 	family?: Family;
-	settings?: Parameters<typeof Settings.isolated>[0];
+	settings?: Readonly<Record<string, unknown>>;
 	tools?: AgentTool[];
 	kind?: "main" | "sub";
 	jobs?: AsyncJobManager;
@@ -1262,12 +1262,13 @@ it("drops deferred stop feedback when a new prompt is admitted during the hook",
 		});
 	const preflightEntered = Promise.withResolvers<void>();
 	const preflightRelease = gate<void>(undefined);
-	const restore = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
-	vi.spyOn(TurnRecovery.prototype, "maybeRestoreRetryFallbackPrimary").mockImplementationOnce(
-		async function (this: TurnRecovery) {
+	// The prompt's usage check runs after the prompt is admitted and before its run's first model request.
+	const applyFallback = TurnRecovery.prototype.maybeApplyUsageAwareFallback;
+	vi.spyOn(TurnRecovery.prototype, "maybeApplyUsageAwareFallback").mockImplementationOnce(
+		async function (this: TurnRecovery, signal, confirmer) {
 			preflightEntered.resolve();
 			await preflightRelease.promise;
-			return restore.call(this);
+			return applyFallback.call(this, signal, confirmer);
 		},
 	);
 
@@ -1475,6 +1476,44 @@ it("passes the compacted history when the compaction's own continuation is dropp
 	expect(messagesAtStop).toHaveLength(1);
 	expect(messagesAtStop[0]).toContainEqual(summary);
 	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
+});
+
+it("publishes the terminal end when the cost cap refuses the compaction's own continuation", async () => {
+	const f = await setup([reply(SEED), reply(TARGET, GRACE_BAND), reply(FOLLOW_UP)], "observe", {
+		family: "anthropic-messages",
+		settings: {
+			"compaction.methodOrder": ["soft"],
+			"compaction.asyncEnabled": false,
+			"compaction.autoContinue": true,
+			"session.maxCost": 1,
+		},
+	});
+	await prompt(f, "Earlier context to summarize. ".repeat(400));
+	f.events.length = 0;
+	f.sessionEvents.length = 0;
+	// An active goal lets the compaction resume a finished answer.
+	activateGoal(f);
+
+	const compact = holdSoftCompaction();
+	const turn = prompt(f);
+	try {
+		await reached(compact.started.promise, "the settle-time compaction request");
+		// The cap is reached before the compaction's own continuation prompt can start its run.
+		f.session.costGate.record(1);
+	} finally {
+		compact.finish.resolve();
+		await turn;
+	}
+	await idle(f);
+
+	expect(
+		f.sessionEvents.some(
+			event => event.type === "notice" && event.level === "error" && event.source === COST_GATE_NOTICE_SOURCE,
+		),
+	).toBe(true);
+	expect(f.mock.calls).toHaveLength(2);
+	expect(f.events).toEqual([end(TARGET, true), stop(TARGET), end(TARGET)]);
+	expect(f.sessionEvents.findLast(event => event.type === "agent_end")).toMatchObject({ isTerminal: true });
 });
 
 it("publishes only the new run's terminal end when a user prompt overtakes the hidden continuation", async () => {
