@@ -3730,87 +3730,188 @@ fn build_matcher(
 	} else {
 		bre::StartInterval::Nothing
 	};
-	let patterns = patterns
+	let translate = |pattern, start_interval| {
+		bre::ere_to_rust(pattern, escape_interval, open_bracket, start_interval)
+			.map(|ere| read_in_locale(ere, utf8, unicode, ignore_case))
+	};
+	let translated = patterns
 		.iter()
 		.map(|pattern| {
 			bre::check_brackets(pattern, ignore_case, !unicode)?;
-			bre::ere_to_rust(pattern, escape_interval, open_bracket, start_interval)
-				.map(|ere| read_in_locale(ere, utf8, unicode, ignore_case))
+			translate(pattern, start_interval)
 		})
 		.collect::<Result<Vec<_>, _>>()
 		.map_err(|e: bre::BreError| e.message().to_owned())?;
 	// The release refused an ERE that nests deeper than its parser's limit,
 	// counted on the pattern as given, not on its translation.
-	if let Some(error) = nested_too_deep(stand_ins.as_ref(), &patterns) {
+	if let Some(error) = nested_too_deep(stand_ins.as_ref(), &translated) {
 		return Err(error);
 	}
-	if let Some(stand_ins) = &mut stand_ins {
-		stand_ins.read_by_characters(&patterns, word);
-	}
-	// The `regex` crate cannot run a back-reference: `Backrefs` searches the
-	// patterns that hold one, and the `regex` crate the others. Where `-w` takes
-	// its edges from the locale ([`ByteEdges`]), which `Backrefs` does not read,
-	// every pattern is searched as before.
-	let (patterns, _, backrefs) = if edges.is_none() {
-		split_back_references(
-			patterns,
-			&texts,
-			letters.then_some(glibc_letters),
-			stand_ins.as_ref(),
-			cli,
-			ignore_case,
-			unicode,
-		)?
+	// Under `-o` GNU grep selects a line by the reading as nothing, and prints
+	// in it the matches of glibc's: `grep -E -o '{1}'` selects every line and
+	// prints `1}` where a line holds it, and `-o 'a({1}b)'` selects `ab`, where
+	// it prints nothing, and not `a1}b`. Where the two readings differ, a
+	// matcher of the first selects the lines ([`Selected`]). Under `-w` in a
+	// UTF-8 locale GNU selects them by glibc's reading.
+	let selecting = if start_interval == bre::StartInterval::Text
+		&& !(cli.word && utf8)
+		&& patterns.iter().any(|pattern| pattern.contains('{'))
+	{
+		let selecting = patterns
+			.iter()
+			.map(|pattern| translate(pattern, bre::StartInterval::Nothing))
+			.collect::<Result<Vec<_>, _>>()
+			.map_err(|e: bre::BreError| e.message().to_owned())?;
+		(selecting != translated).then_some(selecting)
 	} else {
-		(patterns, Vec::new(), None)
+		None
 	};
-	if patterns.is_empty() && backrefs.is_some() {
-		return rust_matcher(None, &patterns, backrefs, cli, fold, unicode, prints_matches, None, utf8);
-	}
-	if letters {
-		let bounded = utf8_alpha_builder(&builder);
-		for &glibc in letter_readings(glibc_letters, &patterns) {
-			let with_letters: Vec<_> = patterns
-				.iter()
-				.map(|ere| read_back(stand_ins.as_ref(), letters_in_locale((&**ere).into(), glibc, ignore_case)))
-				.collect();
-			// A pattern that does not parse alone fails this reading as a
-			// build that fails does ([`unparsed_alone`]).
-			if unparsed_alone(&with_letters).is_some() {
-				break;
-			}
-			match bounded.build_many(&with_letters) {
-				Ok(matcher) => {
-					return rust_matcher(Some(matcher), &with_letters, backrefs, cli, fold, unicode, prints_matches, None, utf8);
-				},
-				// Only the bound's refusal sends the patterns to the next reading.
-				Err(error) if exceeds_size_limit(&error) => {},
-				Err(_) => break,
+	// The matcher of the translated `patterns`, which read their stand-ins
+	// ([`StandIns::read_by_characters`]); it extends the matches `-o` prints
+	// where `prints_matches`.
+	let build = |patterns: Vec<std::borrow::Cow<'_, str>>,
+	             mut stand_ins: Option<StandIns>,
+	             prints_matches: bool|
+	 -> Result<(Compiled, Option<meta::Regex>), String> {
+		if let Some(stand_ins) = &mut stand_ins {
+			stand_ins.read_by_characters(&patterns, word);
+		}
+		// The `regex` crate cannot run a back-reference: `Backrefs` searches the
+		// patterns that hold one, and the `regex` crate the others. Where `-w`
+		// takes its edges from the locale ([`ByteEdges`]), which `Backrefs` does
+		// not read, every pattern is searched as before.
+		let (patterns, _, backrefs) = if edges.is_none() {
+			split_back_references(
+				patterns,
+				&texts,
+				letters.then_some(glibc_letters),
+				stand_ins.as_ref(),
+				cli,
+				ignore_case,
+				unicode,
+			)?
+		} else {
+			(patterns, Vec::new(), None)
+		};
+		if patterns.is_empty() && backrefs.is_some() {
+			return rust_matcher(None, &patterns, backrefs, cli, fold, unicode, prints_matches, None, utf8);
+		}
+		if letters {
+			let bounded = utf8_alpha_builder(&builder);
+			for &glibc in letter_readings(glibc_letters, &patterns) {
+				let with_letters: Vec<_> = patterns
+					.iter()
+					.map(|ere| read_back(stand_ins.as_ref(), letters_in_locale((&**ere).into(), glibc, ignore_case)))
+					.collect();
+				// A pattern that does not parse alone fails this reading as a
+				// build that fails does ([`unparsed_alone`]).
+				if unparsed_alone(&with_letters).is_some() {
+					break;
+				}
+				match bounded.build_many(&with_letters) {
+					Ok(matcher) => {
+						return rust_matcher(Some(matcher), &with_letters, backrefs, cli, fold, unicode, prints_matches, None, utf8);
+					},
+					// Only the bound's refusal sends the patterns to the next reading.
+					Err(error) if exceeds_size_limit(&error) => {},
+					Err(_) => break,
+				}
 			}
 		}
-	}
-	let patterns: Vec<std::borrow::Cow<'_, str>> =
-		patterns.into_iter().map(|ere| read_back(stand_ins.as_ref(), ere)).collect();
-	// A pattern that does not parse alone fails the search with its own error
-	// ([`unparsed_alone`]), so that no later pattern closes what it leaves
-	// open.
-	if let Some(error) = unparsed_alone(&patterns) {
-		return Err(error);
-	}
-	builder
-		.build_many(&patterns)
-		.map_err(|error| error.to_string())
-		.and_then(|matcher| {
-			rust_matcher(Some(matcher), &patterns, backrefs, cli, fold, unicode, prints_matches, edges.as_ref(), utf8)
-		})
+		let patterns: Vec<std::borrow::Cow<'_, str>> =
+			patterns.into_iter().map(|ere| read_back(stand_ins.as_ref(), ere)).collect();
+		// A pattern that does not parse alone fails the search with its own error
+		// ([`unparsed_alone`]), so that no later pattern closes what it leaves
+		// open.
+		if let Some(error) = unparsed_alone(&patterns) {
+			return Err(error);
+		}
+		builder
+			.build_many(&patterns)
+			.map_err(|error| error.to_string())
+			.and_then(|matcher| {
+				rust_matcher(Some(matcher), &patterns, backrefs, cli, fold, unicode, prints_matches, edges.as_ref(), utf8)
+			})
+	};
+	let (matcher, longest) = build(translated, stand_ins, prints_matches)?;
+	let Some(selecting) = selecting else {
+		return Ok((matcher, longest));
+	};
+	// The selecting matcher reads stand-ins of its own translations.
+	let stand_ins = if utf8 { StandIns::new(raw, ignore_case, fold_ranges) } else { None };
+	let (select, _) = build(selecting, stand_ins, false)?;
+	Ok((matcher.selected_by(select), longest))
 }
 
 /// What a search runs: the `regex` crate's matcher, that with [`ByteEdges`],
-/// or PCRE2's (`-P`).
+/// or PCRE2's (`-P`); under `-o` either of the first two beside the one that
+/// selects the lines ([`Selected`]).
 enum Compiled {
 	Rust(RustMatcher),
 	Edges(ByteEdges),
 	Pcre(PcreMatcher),
+	SelectedRust(Selected<RustMatcher>),
+	SelectedEdges(Selected<ByteEdges>),
+}
+
+impl Compiled {
+	/// This matcher, finding the matches `-o` prints in the lines `select`
+	/// selects.
+	fn selected_by(self, select: Self) -> Self {
+		match (self, select) {
+			(Self::Rust(print), Self::Rust(select)) => Self::SelectedRust(Selected { select, print }),
+			(Self::Edges(print), Self::Edges(select)) => Self::SelectedEdges(Selected { select, print }),
+			_ => unreachable!(
+				"the readings of an interval differ in no back-reference and no word edge, which choose the matcher"
+			),
+		}
+	}
+}
+
+/// Under `-o`, where GNU grep selects a line by one reading of the patterns
+/// and prints in it the matches of another ([`bre::StartInterval`]): the
+/// searcher asks `select` which lines it selects, and `-o` prints the matches
+/// `print` finds in them.
+#[derive(Clone)]
+struct Selected<M> {
+	select: M,
+	print:  M,
+}
+
+impl<M: Matcher> Matcher for Selected<M> {
+	type Captures = M::Captures;
+	type Error = M::Error;
+
+	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, M::Error> {
+		self.print.find_at(haystack, at)
+	}
+
+	fn new_captures(&self) -> Result<M::Captures, M::Error> {
+		self.print.new_captures()
+	}
+
+	fn try_find_iter_at<F, E>(&self, haystack: &[u8], at: usize, matched: F) -> Result<Result<(), E>, M::Error>
+	where
+		F: FnMut(grep_matcher::Match) -> Result<bool, E>,
+	{
+		self.print.try_find_iter_at(haystack, at, matched)
+	}
+
+	fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, M::Error> {
+		self.select.shortest_match_at(haystack, at)
+	}
+
+	fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, M::Error> {
+		self.select.find_candidate_line(haystack)
+	}
+
+	fn non_matching_bytes(&self) -> Option<&ByteSet> {
+		self.select.non_matching_bytes()
+	}
+
+	fn line_terminator(&self) -> Option<LineTerminator> {
+		self.select.line_terminator()
+	}
 }
 
 /// The matcher the `regex` crate gives the compiled `patterns`, with the regex
@@ -5545,7 +5646,7 @@ impl AsyncUtility for Grep {
 	};
 	// The matcher extends each match `-o` prints, and reads the line once for
 	// all of them (`RustMatcher::try_find_iter_at`).
-	if let Compiled::Rust(rust) = &mut matcher {
+	if let Compiled::Rust(rust) | Compiled::SelectedRust(Selected { print: rust, .. }) = &mut matcher {
 		rust.longest = longest;
 	}
 	// A search that selects no record never writes to the file it reads, so
@@ -5642,6 +5743,30 @@ impl AsyncUtility for Grep {
 		)
 		.await,
 		Compiled::Pcre(matcher) => execute_search(
+			host,
+			&cli,
+			&matcher,
+			&files,
+			directory_action,
+			follow_links,
+			&rules,
+			&opts,
+			max_count,
+		)
+		.await,
+		Compiled::SelectedRust(matcher) => execute_search(
+			host,
+			&cli,
+			&matcher,
+			&files,
+			directory_action,
+			follow_links,
+			&rules,
+			&opts,
+			max_count,
+		)
+		.await,
+		Compiled::SelectedEdges(matcher) => execute_search(
 			host,
 			&cli,
 			&matcher,
