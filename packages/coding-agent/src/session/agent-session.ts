@@ -1039,6 +1039,14 @@ interface BranchStamp {
 interface HeldNextTurnBatch {
 	messages: CustomMessage[];
 	advisorCardsToPreserve?: CustomMessage[];
+	/** Original-take occurrences removed by filter writes, consumed by the next claim check. */
+	filteredMessages?: CustomMessage[];
+	/** Number of leading marks still owned by this take, before the prompt adds later queued input. */
+	claimMarkCounts?: Map<AgentMessage, number>;
+	/** Marks moved out of the claim with advice; an undefined entry records an unmarked advisor occurrence. */
+	advisorCardMarks?: Map<AgentMessage, number[] | undefined>;
+	/** Set once the drain's prompt claims the Agent: its run delivers the take, which then counts as sent. */
+	claimed?: boolean;
 }
 
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
@@ -1321,9 +1329,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#filterPendingNextTurnMessages(keep: (message: CustomMessage) => boolean): void {
 		this.#pendingNextTurnMessages = this.#pendingNextTurnMessages.filter(keep);
 		for (const batch of this.#heldNextTurnBatches) {
-			// The prompt still owns its original input and marks until it settles. Only surviving candidates take
-			// marks back to the queue (#markPutBackNextTurn); a later use of the same object is a separate occurrence.
-			batch.messages = batch.messages.filter(keep);
+			// The prompt keeps its original input until its claim, which leaves out what this removed
+			// (#takeFilteredNextTurn). Only surviving candidates take marks back to the queue (#markPutBackNextTurn); a
+			// later use of the same object is a separate occurrence.
+			batch.messages = batch.messages.filter(message => {
+				if (keep(message)) return true;
+				(batch.filteredMessages ??= []).push(message);
+				return false;
+			});
 		}
 	}
 
@@ -5119,15 +5132,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Drops `todo-error-reminder`s superseded by a successful `todo` call, from the queue and from the put-back
-	 * candidates of hidden takes that still hold them. Held takes count first, the oldest take first, then the queue:
-	 * the queue as it would be without the takes.
+	 * candidates of hidden takes still in setup. Those takes count first, the oldest take first, then the queue: the
+	 * queue as it would be without them. A claimed take's run delivered its reminders, so it does not count.
 	 * Exact retries clear every matching failure. Otherwise the call is treated
 	 * as a corrected retry of the oldest outstanding failure with the same op
 	 * (placeholder task text, missing items, ...); failures of other ops stay queued.
 	 */
 	#dropSupersededTodoReminders(retry: Record<string, unknown>, op: string | undefined): void {
 		const reminders: Array<{ message: CustomMessage; details: Record<string, unknown> }> = [];
-		const outstanding: (readonly CustomMessage[])[] = Array.from(this.#heldNextTurnBatches, batch => batch.messages);
+		const outstanding: (readonly CustomMessage[])[] = [];
+		for (const batch of this.#heldNextTurnBatches) if (!batch.claimed) outstanding.push(batch.messages);
 		outstanding.push(this.#pendingNextTurnMessages);
 		for (const messages of outstanding) {
 			for (const message of messages) {
@@ -7069,10 +7083,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Removes the earliest occurrences with marks below the cutoff, in place. Each removal consumes one mark of `marks`
 	 * (the queue's, or those a taker holds). Returns the removed occurrences in order, or undefined if none were stale.
+	 * `heldMarkCounts`, when supplied by a claim, tracks the mark prefix owned by its original hidden take so a later
+	 * filter removal cannot consume marks belonging to input that the prompt took afterwards.
 	 */
 	#takeStaleNextTurn(
 		messages: AgentMessage[],
 		marks: Pick<WeakMap<AgentMessage, number[]>, "get"> = this.#putBackNextTurn,
+		heldMarkCounts?: Map<AgentMessage, number>,
 	): AgentMessage[] | undefined {
 		if (this.#branchCutoff === 0) return undefined;
 		let taken: AgentMessage[] | undefined;
@@ -7081,6 +7098,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const own = marks.get(message);
 			const stale = own ? own.findIndex(generation => generation < this.#branchCutoff) : -1;
 			if (own && stale !== -1) {
+				const held = heldMarkCounts?.get(message);
+				if (heldMarkCounts && held !== undefined && stale < held) {
+					if (held === 1) heldMarkCounts.delete(message);
+					else heldMarkCounts.set(message, held - 1);
+				}
 				own.splice(stale, 1);
 				taken ??= [];
 				taken.push(message);
@@ -7090,6 +7112,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		messages.length = kept;
 		return taken;
+	}
+
+	/**
+	 * Removes the original take's filter-removed occurrences before stale removal. A claim consumes each pending
+	 * occurrence once; later queue uses never enter this ledger. Its mark prefix leaves with it, retaining only the
+	 * generations needed to preserve advice that abort moved out of the claim.
+	 */
+	#takeFilteredNextTurn(
+		messages: AgentMessage[],
+		batch: HeldNextTurnBatch,
+		previouslyStale: readonly AgentMessage[] | undefined,
+		marks: Map<AgentMessage, number[]>,
+	): boolean {
+		const removed = batch.filteredMessages;
+		if (!removed?.length) return false;
+		delete batch.filteredMessages;
+		for (const message of removed) {
+			const held = batch.claimMarkCounts?.get(message) ?? 0;
+			const own = marks.get(message);
+			if (batch.advisorCardsToPreserve?.includes(message) && !batch.advisorCardMarks?.has(message)) {
+				const adviceMarks = own && held > 0 ? (held === own.length ? own : own.slice(0, held)) : undefined;
+				(batch.advisorCardMarks ??= new Map()).set(message, adviceMarks);
+			}
+			if (own && held > 0) {
+				if (held === own.length) marks.delete(message);
+				else {
+					own.copyWithin(0, held);
+					own.length -= held;
+				}
+			}
+			batch.claimMarkCounts?.delete(message);
+		}
+		// A previous claim check may already have removed some of these original occurrences as stale.
+		if (previouslyStale) removeOccurrences(removed, previouslyStale);
+		removeOccurrences(messages, removed);
+		return true;
 	}
 
 	/** Moves the marks of `taken`, occurrences that just left the queue, to `held`, which their taker keeps. */
@@ -10875,6 +10933,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			takenStale?: AgentMessage[];
 			/** The marks a hidden drain holds for its batch; this prompt's own take of the queue adds those it takes. */
 			nextTurnMarks?: Map<AgentMessage, number[]>;
+			/** A hidden drain's batch: its claim leaves out what a filter write removed from the batch since the take. */
+			heldBatch?: HeldNextTurnBatch;
 		},
 	): Promise<boolean | CostCapRefusal> {
 		// Returns true when dispatched, the prompt's own cost refusal when capped,
@@ -11002,6 +11062,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// The marks of what this turn took leave the queue with it; its claim removes stale occurrences by them.
 			const nextTurnMarks = options?.nextTurnMarks ?? new Map<AgentMessage, number[]>();
+			const heldBatch = options?.heldBatch;
+			if (heldBatch && nextTurnMarks.size > 0) {
+				const owned = new Map<AgentMessage, number>();
+				for (const [message, marks] of nextTurnMarks) owned.set(message, marks.length);
+				heldBatch.claimMarkCounts = owned;
+			}
 			this.#holdNextTurnMarks(takenNextTurn, nextTurnMarks);
 			this.#pendingNextTurnMessages = [];
 
@@ -11204,14 +11270,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						waitsForAgentRun = true;
 						return "wait-for-agent-run";
 					}
-					const takenStale = this.#takeStaleNextTurn(messages, nextTurnMarks);
-					if (takenStale) {
-						for (const stale of takenStale) options?.takenStale?.push(stale);
-						// If the drain's last message was stale, it needs another input from its batch to run.
-						if (!messages.includes(message)) {
-							const taken = new Set<AgentMessage>([...(options?.prependMessages ?? []), ...takenNextTurn]);
-							if (!messages.some(queued => taken.has(queued))) return "drop";
-						}
+					const filtered =
+						heldBatch !== undefined &&
+						this.#takeFilteredNextTurn(messages, heldBatch, options?.takenStale, nextTurnMarks);
+					const takenStale = this.#takeStaleNextTurn(messages, nextTurnMarks, heldBatch?.claimMarkCounts);
+					if (takenStale) for (const stale of takenStale) options?.takenStale?.push(stale);
+					// If the drain's last message was stale or filtered, it needs another input from its batch to run.
+					if ((takenStale || filtered) && !messages.includes(message)) {
+						const taken = new Set<AgentMessage>([...(options?.prependMessages ?? []), ...takenNextTurn]);
+						if (!messages.some(queued => taken.has(queued))) return "drop";
 					}
 					// The Agent reads the live prompt when it claims. Do not write it on a refused attempt.
 					if (publishAtClaim && !this.agent.state.isStreaming && this.agent.state.model) {
@@ -12245,7 +12312,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#markPutBackNextTurn(remaining, marks, cleared ? branch.generation : undefined);
 		};
 		let branchDropped = false;
-		let claimed = false;
 		this.#heldNextTurnBatches.add(batch);
 		try {
 			const sent = await this.#promptWithMessage(message, textContent, branch, {
@@ -12254,11 +12320,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				taskSignal,
 				takenStale,
 				nextTurnMarks: marks,
+				heldBatch: batch,
 				onPromptDropped: () => {
 					branchDropped = true;
 				},
 				onPromptClaimed: () => {
-					claimed = true;
+					batch.claimed = true;
 				},
 			});
 			if (sent !== true && branchDropped) putBack(false);
@@ -12268,15 +12335,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw error;
 		} finally {
 			this.#heldNextTurnBatches.delete(batch);
-			// Abort moves held advice out of the queue, but the prompt may still deliver it. Record only unsent
-			// advice, after setup unwinds, and never restore it as queued work or duplicate a claimed message.
+			// Abort moved these cards before the claim and the claim left them out. Preserve them once even when
+			// other input claimed; a batch already claimed when abort ran contributes no cards here.
 			const advice = batch.advisorCardsToPreserve;
-			if (!claimed && advice) {
+			if (advice) {
 				const cleared = this.#branchCommitsClosed !== clearsAtTake || this.#sessionGeneration !== sessionGeneration;
 				const cutoff = this.#currentBranchCutoff();
 				if (!cleared || branch.generation >= cutoff) {
 					removeOccurrences(advice, takenStale);
-					this.#takeStaleNextTurn(advice, marks);
+					const adviceMarks = batch.advisorCardMarks;
+					this.#takeStaleNextTurn(
+						advice,
+						adviceMarks
+							? { get: message => (adviceMarks.has(message) ? adviceMarks.get(message) : marks.get(message)) }
+							: marks,
+					);
 					for (const card of advice) this.#preserveAdvisorCard(card);
 				}
 			}
@@ -13956,6 +14029,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const parkedAdvisorCards = this.#pendingNextTurnMessages.filter(isAdvisorCard);
 			if (parkedAdvisorCards.length > 0 || this.#heldNextTurnHas(isAdvisorCard)) {
 				for (const batch of this.#heldNextTurnBatches) {
+					if (batch.claimed) continue;
 					for (const card of batch.messages) {
 						if (isAdvisorCard(card)) (batch.advisorCardsToPreserve ??= []).push(card);
 					}
