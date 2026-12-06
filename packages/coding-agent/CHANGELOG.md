@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Extension discovery and session path outputs now use `{ path, scope }` entries, and `PreparedExtension.scope` is required; legacy string paths and scopeless prepared inputs remain accepted ([#<SCOPE_PR>](https://github.com/can1357/oh-my-pi/pull/<SCOPE_PR>) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes

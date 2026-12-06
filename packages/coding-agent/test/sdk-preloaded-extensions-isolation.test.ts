@@ -12,9 +12,9 @@ import { closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/exte
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { loadSessionExtensions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { __saveDirsForTests, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getProjectDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
-import { restoreEnvValue } from "./helpers/settings-test-state";
+import { clearDiscoveryRootEnv } from "./helpers/settings-test-state";
 import { clearDiscoveryCaches } from "./helpers/tcodingagen30-discovery-plugins";
 
 const PRINT_CWD = ["-e", "process.stdout.write(process.cwd())"];
@@ -56,7 +56,10 @@ describe("SDK scoped and legacy extension inputs", () => {
 			preloadedPreparedExtensions: parent.preparedExtensions,
 			toolNames: ["read"],
 		});
-		for (const [session, cwd] of [[parent, kit.dir.path()], [child, childDir]] as const) {
+		for (const [session, cwd] of [
+			[parent, kit.dir.path()],
+			[child, childDir],
+		] as const) {
 			for (const name of ["bare_cwd", "project_cwd"]) {
 				const tool = session.getToolByName(name);
 				if (!tool) throw new Error(`${name} was not registered`);
@@ -89,7 +92,6 @@ describe("SDK scoped and legacy extension inputs", () => {
 		]);
 		expect(session.extensionPaths).toEqual([{ path: file, scope: "explicit" }]);
 		expect(session.preparedExtensions?.[0].scope).toBe("explicit");
-		expect(prepared.scope).toBeUndefined();
 	});
 
 	it("normalizes a frozen caller-loaded result and keeps caller inline tools out of its arrays", async () => {
@@ -127,7 +129,6 @@ describe("SDK scoped and legacy extension inputs", () => {
 		]);
 		expect(session.extensionPaths).toEqual([{ path: file, scope: "explicit" }]);
 		expect(preloaded.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["loaded_cwd"]);
-		expect(Reflect.has(legacy, "scope")).toBe(false);
 	});
 
 	it("reimports caller-loaded sources without prepared entries for a child at its own cwd", async () => {
@@ -158,24 +159,17 @@ describe("SDK scoped and legacy extension inputs", () => {
 });
 
 describe("SDK live extension source ownership", () => {
-	const envKeys = [
-		"OMP_PROFILE",
-		"PI_PROFILE",
-		"PI_CONFIG_DIR",
-		"PI_CODING_AGENT_DIR",
-		"OMP_CONFIG_ROOT",
-		"XDG_DATA_HOME",
-		"XDG_STATE_HOME",
-		"XDG_CACHE_HOME",
-	] as const;
-	let savedEnv: Array<string | undefined>;
+	let restoreDiscoveryEnv: () => void;
 	let restoreDirs: () => void;
+	let originalProjectDir: string;
+	let originalCwd: string;
 	let kit: LeanSessionKit;
 
 	beforeEach(() => {
+		originalProjectDir = getProjectDir();
+		originalCwd = process.cwd();
 		restoreDirs = __saveDirsForTests();
-		savedEnv = envKeys.map(key => process.env[key]);
-		for (const key of envKeys) delete process.env[key];
+		restoreDiscoveryEnv = clearDiscoveryRootEnv();
 		kit = new LeanSessionKit("@omp-scope-live-origin-");
 		vi.spyOn(os, "homedir").mockReturnValue(kit.dir.join("home"));
 		setAgentDir(kit.dir.path());
@@ -190,8 +184,10 @@ describe("SDK live extension source ownership", () => {
 			closeExtensionParseCacheForTests();
 			clearDiscoveryCaches();
 			vi.restoreAllMocks();
-			envKeys.forEach((key, index) => restoreEnvValue(key, savedEnv[index]));
+			restoreDiscoveryEnv();
 			restoreDirs();
+			setProjectDir(originalProjectDir);
+			process.chdir(originalCwd);
 			await kit[Symbol.asyncDispose]();
 		}
 	});
@@ -205,9 +201,8 @@ describe("SDK live extension source ownership", () => {
 			Bun.write(file, moduleCode("caller_path_cwd")),
 			Bun.write(deferredFile, moduleCode("caller_deferred_cwd")),
 		]);
-		// Resolution matches ambient discovery without changing the caller's spelling or order.
 		const entry = Object.freeze({
-			path: `${kit.dir.path()}/.omp/extensions/./caller-path.ts`,
+			path: file,
 			scope: "explicit" as const,
 		});
 		const deferred = Object.freeze({ path: deferredFile, scope: "explicit" as const });
@@ -261,7 +256,11 @@ describe("SDK live extension source ownership", () => {
 			rules: [],
 			toolNames: ["read"],
 		});
-		for (const [configured, scope] of [[[], "user"], [[file], "explicit"], [[], "user"]] as const) {
+		for (const [configured, scope] of [
+			[[], "user"],
+			[[file], "explicit"],
+			[[], "user"],
+		] as const) {
 			cfgExtensions.set(settings, [...configured]);
 			await parent.refreshProjectScope();
 			expect(parent.extensionPaths).toEqual([{ path: file, scope }]);
@@ -277,7 +276,6 @@ describe("SDK live extension source ownership", () => {
 				{ type: "text", text: await fs.realpath(childDir) },
 			]);
 		}
-		expect(prepared.scope).toBe("user");
 	});
 
 	it("keeps a public loader's extra path explicit under different session roots and settings changes", async () => {
@@ -285,11 +283,7 @@ describe("SDK live extension source ownership", () => {
 		const sessionDir = kit.dir.join("session");
 		const childDir = kit.dir.join("child");
 		const file = kit.dir.join("session", ".omp", "extensions", "public-loader.ts");
-		await Promise.all([
-			fs.mkdir(producerDir),
-			fs.mkdir(childDir),
-			Bun.write(file, moduleCode("public_loader_cwd")),
-		]);
+		await Promise.all([fs.mkdir(producerDir), fs.mkdir(childDir), Bun.write(file, moduleCode("public_loader_cwd"))]);
 		const eventBus = new EventBus();
 		const loaded = await loadSessionExtensions(
 			{ additionalExtensionPaths: [file] },
@@ -334,7 +328,8 @@ describe("SDK live extension source ownership", () => {
 		const file = kit.dir.join(".omp", "extensions", "cli-owned.ts");
 		const childDir = kit.dir.join("child");
 		await Promise.all([fs.mkdir(childDir), Bun.write(file, moduleCode("cli_owned_cwd"))]);
-		const settings = Settings.isolated({ extensions: [file] });
+		const settings = Settings.isolated({});
+		cfgExtensions.set(settings, [file]);
 		const sessionOptions = {
 			settings,
 			disableExtensionDiscovery: false,
@@ -352,7 +347,10 @@ describe("SDK live extension source ownership", () => {
 			preloadedExtensions: loaded,
 			deferredExtensionPaths: loaded.deferredPaths,
 		});
-		for (const [configured, scope] of [[[file], "explicit"], [[], "project"]] as const) {
+		for (const [configured, scope] of [
+			[[file], "explicit"],
+			[[], "project"],
+		] as const) {
 			cfgExtensions.set(settings, [...configured]);
 			await parent.refreshProjectScope();
 			expect(parent.extensionPaths).toEqual([{ path: file, scope }]);

@@ -301,9 +301,9 @@ De-duplication:
 
 - real file based, with an absolute-path fallback for missing files
 - first path spelling and position retained
-- later duplicates reuse the existing entry
+- a later explicit duplicate marks the kept entry `explicit` without changing its first spelling or position
 
-Implication: if the same module path is both auto-discovered and explicitly configured, it is loaded once at the first position (auto-discovered stage).
+Implication: if the same module path is both auto-discovered and explicitly configured, it is loaded once at the first position (auto-discovered stage), with `explicit` scope.
 
 Module evaluation runs concurrently, so top-level module side effects have no
 path-order guarantee. Factory invocation and registration remain sequential in

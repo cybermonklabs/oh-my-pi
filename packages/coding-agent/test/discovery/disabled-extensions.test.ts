@@ -149,7 +149,9 @@ describe("disabledExtensions runtime filtering", () => {
 		const hookOff = ["hook:pre:guard:guard.ts"];
 		expect(await moduleIds(hookOff)).toEqual(["extension-module:guard"]);
 		expect(
-			(await discoverExtensionPaths([fleet], project, [...hookOff, "extension-module:guard"])).map(entry => entry.path),
+			(await discoverExtensionPaths([fleet], project, [...hookOff, "extension-module:guard"])).map(
+				entry => entry.path,
+			),
 		).not.toContain(guard);
 	});
 });

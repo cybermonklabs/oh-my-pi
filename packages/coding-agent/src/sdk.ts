@@ -3486,19 +3486,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Save caller provenance before settings can temporarily promote it. CLI early
 		// results and ordinary discovery instead follow this session's live roots.
 		let callerExtensionScopes: Map<string, ExtensionScope> | undefined;
-		if (callerOwnedExtensionScopes) {
-			callerExtensionScopes = new Map();
-			for (const entry of forwardableExtensionPaths) {
-				callerExtensionScopes.set(resolvePath(entry.path, cwd), entry.scope);
+		if (agentKind === "main") {
+			if (callerOwnedExtensionScopes) {
+				callerExtensionScopes = new Map();
+				for (const entry of forwardableExtensionPaths) {
+					callerExtensionScopes.set(resolvePath(entry.path, cwd), entry.scope);
+				}
+				for (const [resolvedPath, prepared] of forwardablePreparedExtensions) {
+					callerExtensionScopes.set(resolvedPath, prepared.scope);
+				}
 			}
-			for (const [resolvedPath, prepared] of forwardablePreparedExtensions) {
-				callerExtensionScopes.set(resolvedPath, prepared.scope);
-			}
-		}
-		if ((callerOwnedExtensionScopes || !options.preloadedExtensions) && deferredExtensionPaths.length > 0) {
-			callerExtensionScopes ??= new Map();
-			for (const entry of deferredExtensionPaths) {
-				callerExtensionScopes.set(resolvePath(entry.path, cwd), entry.scope);
+			if ((callerOwnedExtensionScopes || !options.preloadedExtensions) && deferredExtensionPaths.length > 0) {
+				callerExtensionScopes ??= new Map();
+				for (const entry of deferredExtensionPaths) {
+					callerExtensionScopes.set(resolvePath(entry.path, cwd), entry.scope);
+				}
 			}
 		}
 
@@ -6264,9 +6266,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					0,
 					extensionPaths.length,
 					...forwardableExtensionPaths.filter(
-						extensionPath =>
-							!suspendedSources.has(extensionPath.path) &&
-							!suspendedSources.has(resolvePath(extensionPath.path, cwd)),
+						entry => !suspendedSources.has(entry.path) && !suspendedSources.has(resolvePath(entry.path, cwd)),
 					),
 				);
 				extensionsResult.preparedExtensions?.splice(
@@ -6306,22 +6306,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					const enabledEntries = enabledPaths.map(entry => ({ ...entry, path: resolvePath(entry.path, cwdNow) }));
 					enabled = new Set(enabledEntries.map(entry => entry.path));
 					const enabledScopes = new Map(enabledEntries.map(entry => [entry.path, entry.scope]));
+					const scopeForSource = (resolvedPath: string): ExtensionScope | undefined => {
+						const discoveredScope = enabledScopes.get(resolvedPath);
+						return discoveredScope === "explicit"
+							? discoveredScope
+							: (callerExtensionScopes?.get(resolvedPath) ?? discoveredScope);
+					};
 					for (let index = 0; index < forwardableExtensionPaths.length; index++) {
 						const entry = forwardableExtensionPaths[index];
 						const resolvedPath = resolvePath(entry.path, cwd);
-						const discoveredScope = enabledScopes.get(resolvedPath);
-						const scope =
-							discoveredScope === "explicit"
-								? discoveredScope
-								: (callerExtensionScopes?.get(resolvedPath) ?? discoveredScope);
+						const scope = scopeForSource(resolvedPath);
 						if (scope && scope !== entry.scope) forwardableExtensionPaths[index] = { ...entry, scope };
 					}
 					for (const [resolvedPath, prepared] of forwardablePreparedExtensions) {
-						const discoveredScope = enabledScopes.get(resolvedPath);
-						const scope =
-							discoveredScope === "explicit"
-								? discoveredScope
-								: (callerExtensionScopes?.get(resolvedPath) ?? discoveredScope);
+						const scope = scopeForSource(resolvedPath);
 						if (scope && scope !== prepared.scope) {
 							forwardablePreparedExtensions.set(resolvedPath, { ...prepared, scope });
 						}
@@ -6916,7 +6914,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const loaded = await logger.time(
 					"loadDeferredExtensions",
 					loadExtensions,
-					[...deferredExtensionPaths],
+					deferredExtensionPaths,
 					cwd,
 					eventBus,
 					runtime,

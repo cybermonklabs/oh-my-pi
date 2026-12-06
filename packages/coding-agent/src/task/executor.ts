@@ -4812,12 +4812,7 @@ interface SubagentSessionSpec {
 		| "systemPrompt"
 		| "resolveServiceTierByFamily"
 		| "onFirstChatDispatch"
-		| "preloadedExtensionPaths"
-		| "preloadedPreparedExtensions"
-	> & {
-		preloadedExtensionPaths?: readonly ExtensionPathEntry[];
-		preloadedPreparedExtensions?: readonly PreparedExtension[];
-	};
+	>;
 	prompt: SubagentPromptInputs;
 }
 

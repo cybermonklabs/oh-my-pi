@@ -803,7 +803,7 @@ export async function discoverExtensionPaths(
 			const entry = { path: extPath, scope };
 			byKey.set(key, entry);
 			entries.push(entry);
-		} else if (found.scope === "project") {
+		} else if (scope === "explicit") {
 			found.scope = scope;
 		}
 	};
@@ -846,9 +846,11 @@ export async function discoverExtensionPaths(
 	}
 
 	// 3. Installed-plugin entries keep the plugin's install scope.
-	for (const module of await listPackageExtensionModules([], cwd, { plugins: ambient })) {
-		if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
-		await addPath(module.path, module.level);
+	if (ambient) {
+		for (const module of await listPackageExtensionModules([], cwd, { plugins: true })) {
+			if (module.toggleable && isDisabledName(getExtensionNameFromPath(module.path))) continue;
+			await addPath(module.path, module.level);
+		}
 	}
 	// 4. Configured paths are explicit, regardless of the setting's level.
 	// Configured files still bypass the disabled-name filter.

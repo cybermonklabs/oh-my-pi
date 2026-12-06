@@ -17,7 +17,7 @@ import { closeExtensionParseCacheForTests } from "@oh-my-pi/pi-coding-agent/exte
 import { discoverSessionExtensionPaths } from "@oh-my-pi/pi-coding-agent/sdk";
 import { __saveDirsForTests, getPluginsDir, getProjectAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { filterUserScoped } from "./utils/filter-user-extensions";
-import { restoreEnvValue } from "./helpers/settings-test-state";
+import { clearDiscoveryRootEnv } from "./helpers/settings-test-state";
 import { clearDiscoveryCaches } from "./helpers/tcodingagen30-discovery-plugins";
 
 describe("extensions discovery", () => {
@@ -381,24 +381,13 @@ describe("extensions discovery", () => {
 	});
 
 	describe("discovery scope boundaries", () => {
-		const envKeys = [
-			"OMP_PROFILE",
-			"PI_PROFILE",
-			"PI_CONFIG_DIR",
-			"PI_CODING_AGENT_DIR",
-			"OMP_CONFIG_ROOT",
-			"XDG_DATA_HOME",
-			"XDG_STATE_HOME",
-			"XDG_CACHE_HOME",
-		] as const;
-		let savedEnv: Array<string | undefined>;
+		let restoreDiscoveryEnv: () => void;
 		let restoreDirs: () => void;
 		let userAgent: string;
 
 		beforeEach(() => {
 			restoreDirs = __saveDirsForTests();
-			savedEnv = envKeys.map(key => process.env[key]);
-			for (const key of envKeys) delete process.env[key];
+			restoreDiscoveryEnv = clearDiscoveryRootEnv();
 			vi.spyOn(os, "homedir").mockReturnValue(tempDir.join("scope-home"));
 			userAgent = tempDir.join("user-agent");
 			setAgentDir(userAgent);
@@ -408,7 +397,7 @@ describe("extensions discovery", () => {
 			closeExtensionParseCacheForTests();
 			clearDiscoveryCaches();
 			vi.restoreAllMocks();
-			envKeys.forEach((key, index) => restoreEnvValue(key, savedEnv[index]));
+			restoreDiscoveryEnv();
 			restoreDirs();
 		});
 
@@ -431,7 +420,10 @@ describe("extensions discovery", () => {
 			const entries = await discoverExtensionPaths([selected], tempDir.path());
 			expect(entries.find(entry => entry.path === project)?.scope).toBe("explicit");
 			expect(entries.map(entry => entry.path)).toEqual(ambient.map(entry => entry.path));
-			const loaded = await loadExtensions(entries.filter(entry => entry.scope === "explicit"), tempDir.path());
+			const loaded = await loadExtensions(
+				entries.filter(entry => entry.scope === "explicit"),
+				tempDir.path(),
+			);
 			expect(loaded.errors).toEqual([]);
 			expect(loaded.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["project-scope"]);
 		});
@@ -504,7 +496,10 @@ describe("extensions discovery", () => {
 					{ path: foreignPath, scope: "project" },
 				]),
 			);
-			const loaded = await loadExtensions(entries.filter(entry => entry.scope === "explicit"), tempDir.path());
+			const loaded = await loadExtensions(
+				entries.filter(entry => entry.scope === "explicit"),
+				tempDir.path(),
+			);
 			expect(loaded.errors).toEqual([]);
 			expect(loaded.extensions.flatMap(extension => [...extension.tools.keys()])).toEqual(["own-hook"]);
 		});

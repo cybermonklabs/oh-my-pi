@@ -69,7 +69,10 @@ export interface IntegrationsProbe {
 	/** Read local-protocol getters synchronously, twice with an awaited gap the test fills. */
 	localRoot(options: LocalProtocolOptions): Promise<string>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
-	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{
+	bindExtensions(
+		prepared: PreparedExtension[],
+		cwd: string,
+	): Promise<{
 		commands: string[];
 		errors: string[];
 		preparedExtensions: PreparedExtension[];

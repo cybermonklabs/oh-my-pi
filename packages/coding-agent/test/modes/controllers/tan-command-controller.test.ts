@@ -427,7 +427,15 @@ describe("TanCommandController", () => {
 	it.each([
 		[
 			"prepared extensions",
-			[{ path: "/ext/provider.ts", scope: "explicit", resolvedPath: "/ext/provider.ts", factory: null, error: null }],
+			[
+				{
+					path: "/ext/provider.ts",
+					scope: "explicit",
+					resolvedPath: "/ext/provider.ts",
+					factory: null,
+					error: null,
+				},
+			],
 		],
 		["an empty prepared list", []],
 	] as [string, PreparedExtension[]][])(

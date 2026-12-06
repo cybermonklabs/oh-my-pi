@@ -15,15 +15,16 @@
  *   worker with synchronous getters (`rpcSync`), since `resolveLocalRoot` reads them synchronously;
  *   a worker-side one reaches main as a snapshot of its current values.
  * - **Prepared extensions** (`"prepared-extension"`): a module-backed `PreparedExtension` crosses as
- *   its module path; the receiver re-imports the module on first bind, so the factory runs in the
- *   receiving thread against that thread's `ExtensionAPI`. An inline factory has no module to import
+ *   its module path and scope; the receiver re-imports the module on first bind, so the factory runs
+ *   in the receiving thread against that thread's `ExtensionAPI`. An inline factory has no module to import
  *   (its `<inline-N>` path is only a source id): it crosses without a factory, and the sender warns
  *   once per extension that worker-thread subagents run without it. Model providers such factories
  *   register in a worker are dropped by the worker's model-registry mirror: the parent bound the same
  *   prepared extensions to main's registry, which the mirror follows (see `./auth`).
  *
  * Main-side values that are plain functions (no type to match a codec on) are converted by
- * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
+ * {@link bridgeIntegrationOptions} before a `SubagentRunOptions` object crosses a link. Host-built
+ * prepared inputs without scope are normalized to `explicit` before the scoped codec matches them.
  */
 import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";

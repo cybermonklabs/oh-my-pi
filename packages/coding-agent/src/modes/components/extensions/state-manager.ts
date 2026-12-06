@@ -23,7 +23,11 @@ import {
 } from "../../../discovery";
 import { createSourceMeta, getExtensionNameFromPath } from "../../../discovery/helpers";
 import { OMP_PLUGINS_PROVIDER_ID } from "../../../discovery/omp-extension-roots";
-import { extensionPathKey, isExtensionFile, listPackageExtensionModules } from "../../../extensibility/extensions/loader";
+import {
+	extensionPathKey,
+	isExtensionFile,
+	listPackageExtensionModules,
+} from "../../../extensibility/extensions/loader";
 import { readDisabledServers, readEnabledServers } from "../../../mcp/config-writer";
 import type { MCPDroppedServer } from "../../../mcp/transforms";
 import { commandPreview } from "../../../extensibility/inventory/inspector-model";

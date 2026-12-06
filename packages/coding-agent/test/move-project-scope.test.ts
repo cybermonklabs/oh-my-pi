@@ -164,9 +164,9 @@ describe("/move re-scopes project-discovered capabilities", () => {
 				expect(taskDescription()).toContain(`${label}-agent`);
 				const extensionPath = path.join(sessionManager.getCwd(), ".omp", "extensions", `${label}.ts`);
 				expect(live.extensionPaths).toContainEqual({ path: extensionPath, scope: "project" });
-				expect(live.preparedExtensions).toEqual(expect.arrayContaining([
-					expect.objectContaining({ path: extensionPath, scope: "project" }),
-				]));
+				expect(live.preparedExtensions).toEqual(
+					expect.arrayContaining([expect.objectContaining({ path: extensionPath, scope: "project" })]),
+				);
 				if (previous) {
 					for (const name of [`${previous}_ext_tool`, `${previous}_custom_tool`])
 						expect(tools()).not.toContain(name);
@@ -195,13 +195,16 @@ describe("/move re-scopes project-discovered capabilities", () => {
 
 			// The same loaded file can move between ambient and explicit provenance without rebinding.
 			const selected = path.join(cwdA, ".omp", "extensions", "alpha.ts");
-			for (const [configured, scope] of [[[selected], "explicit"], [[], "project"]] as const) {
+			for (const [configured, scope] of [
+				[[selected], "explicit"],
+				[[], "project"],
+			] as const) {
 				cfgExtensions.set(settings, [...configured]);
 				await live.refreshProjectScope();
 				expect(live.extensionPaths).toContainEqual({ path: selected, scope });
-				expect(live.preparedExtensions).toEqual(expect.arrayContaining([
-					expect.objectContaining({ path: selected, scope }),
-				]));
+				expect(live.preparedExtensions).toEqual(
+					expect.arrayContaining([expect.objectContaining({ path: selected, scope })]),
+				);
 				expect(tools()).toContain("alpha_ext_tool");
 			}
 		} finally {

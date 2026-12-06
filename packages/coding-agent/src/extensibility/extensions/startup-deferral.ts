@@ -100,8 +100,8 @@ export async function partitionStartupExtensions(
 	todoBackend: string,
 ): Promise<StartupExtensionPartition> {
 	const deferrable = await Promise.all(
-		paths.map(async extensionPath => {
-			const resolvedPath = resolvePath(extensionPath.path, cwd);
+		paths.map(async entry => {
+			const resolvedPath = resolvePath(entry.path, cwd);
 			const verdict = readVerdict(storage, resolvedPath);
 			if (!verdict?.deferrable || verdict.todoBackends.includes(todoBackend)) return false;
 			return verdict.fingerprint === (await fingerprintSource(resolvedPath));
