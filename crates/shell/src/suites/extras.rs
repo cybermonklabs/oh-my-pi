@@ -1821,10 +1821,11 @@ fn busy_program(bin: &Path) -> Option<Holder> {
 	assert_eq!(line, "open\n", "the holder of {}", program.display());
 	match std::process::Command::new(&program).status() {
 		Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => Some(holder),
-		ran => {
-			eprintln!("skipped: execve of a file open for writing gave {ran:?}, not ETXTBSY");
+		Ok(status) if status.success() => {
+			eprintln!("skipped: execve of a file open for writing gave {status:?}, not ETXTBSY");
 			None
 		},
+		ran => panic!("execve of a file open for writing gave {ran:?}, expected ETXTBSY"),
 	}
 }
 
