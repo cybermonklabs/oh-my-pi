@@ -440,6 +440,21 @@ mod tests {
 		assert!(cwd.path().join("created").is_dir());
 	}
 
+	/// `EEXIST` prints the OS's text, `File exists`, as GNU's `mkdir` does,
+	/// not `Already exists`. A dangling symbolic link passes the existence
+	/// check, which follows it, and `mkdir(2)` then refuses its name with
+	/// `EEXIST`.
+	#[cfg(unix)]
+	#[test]
+	fn eexist_from_mkdir_is_file_exists() {
+		let cwd = tempfile::tempdir().unwrap();
+		std::os::unix::fs::symlink("missing", cwd.path().join("link")).unwrap();
+		let (code, capture) = run_util::<Mkdir>(&["link"], "", cwd.path());
+		let err = capture.err();
+		assert_eq!(code, 1);
+		assert!(err.ends_with(": File exists\n"), "{err}");
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn explicit_mode_applies_to_leaf_but_parents_keep_owner_write_and_search() {
