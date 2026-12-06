@@ -4496,7 +4496,6 @@ pub(crate) use testing::{
 pub(crate) use testing::tree_with_sparse_file;
 #[cfg(all(test, unix))]
 pub(crate) use testing::{widow, widowed_pipe};
-#[cfg(all(test, unix))]
 #[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
 pub(crate) use testing::sleeper;
 
