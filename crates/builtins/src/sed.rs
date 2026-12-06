@@ -11460,6 +11460,48 @@ mod tests {
 		}
 	}
 
+	/// Failure mode: in a UTF-8 locale a bracket of a script given as bytes
+	/// read a byte that is not UTF-8 as U+FFFD, so `[\x7f-\x80]` took every
+	/// character up to U+FFFD and printed `é`, `É` and lone bytes, where GNU
+	/// sed 4.9 prints none of them. sed refuses such a bracket in a UTF-8
+	/// locale, with status 1 and nothing on stdout, as it refuses a script it
+	/// cannot read; a byte outside a bracket still matches that byte.
+	#[cfg(unix)]
+	#[test]
+	fn a_bracket_byte_that_is_not_utf8_is_refused_in_a_utf8_locale() {
+		use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+		let (mut probe, _) = Host::for_test("sed", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if !crate::locale::ctype_is_utf8(&probe) {
+			eprintln!("skipping: the C.UTF-8 locale is not installed");
+			return;
+		}
+		let input = &b"\x7f\n\x80\n\xe9\n\xc3\xa9\n\xc3\x89\n"[..];
+		for (script, expected) in [
+			(&b"s/[\x7f-\x80]/<&>/p"[..], (1, &b""[..])),
+			(b"s/[\x80]/<&>/p", (1, b"")),
+			(b"s/[\x7f-\xff]/<&>/p", (1, b"")),
+			(b"s/[[.\x80.]]/<&>/p", (1, b"")),
+			(b"s/[[=\x80=]]/<&>/p", (1, b"")),
+			(b"s/\x80/<&>/p", (0, b"<\x80>\n")),
+		] {
+			let argv = ["sed", "-n"].map(OsString::from).into_iter();
+			let argv = argv.chain([OsString::from_vec(script.to_vec())]).collect();
+			let matches = uu_app().try_get_matches_from(normalize_args(argv)).expect("args");
+			let (mut host, capture) = Host::for_test("sed", input, "/");
+			host.set_test_var("LC_ALL", "C.UTF-8");
+			let status = Sed { matches }.run(&mut host);
+			assert_eq!(
+				(status, capture.stdout().as_slice()),
+				expected,
+				"sed -n {:?}: {}",
+				script.escape_ascii().to_string(),
+				capture.err()
+			);
+		}
+	}
+
 	/// GNU sed 4.9 closes its `w` files in the reverse of the order it opened
 	/// them, so when two names of one file write it, the first opened writes
 	/// it last. A name that writes more than one block (the file's

@@ -1692,6 +1692,23 @@ mod tests {
 		assert_eq!(ok(&["-t", "-l", "2"], "a b  c  d \ne f\n"), "a  b  c  d \ne  f\n");
 	}
 
+	/// Failure mode: a separator the locale cannot decode was split on anyway.
+	/// util-linux refuses it, and in the C locale every byte above 0x7f is one:
+	/// status 1, nothing on stdout, the input never read.
+	#[test]
+	fn a_separator_the_locale_cannot_decode_is_refused() {
+		let (code, out, err) = column(&["-t", "-s", "é"], "aéb\n");
+		assert_eq!(
+			(code, out.as_str(), err.as_str()),
+			(
+				1,
+				"",
+				"column: failed to parse input separator: Invalid or incomplete multibyte or wide \
+				 character\n"
+			)
+		);
+	}
+
 	#[test]
 	fn fill_mode_tabs_down_columns_or_across_rows() {
 		let input: String = (1..=7).map(|n| format!("{n}\n")).collect();

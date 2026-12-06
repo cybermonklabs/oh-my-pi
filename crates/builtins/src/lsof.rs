@@ -2096,6 +2096,32 @@ mod tests {
 			assert_eq!((code, out), (0, format!("{}\n", own_pid())));
 		}
 
+		/// Failure mode: on a union file system a regular file reports another
+		/// device number than the directory that holds it. A file operand was
+		/// then taken for a mount point, and `lsof FILE` listed every open file
+		/// on that device instead of the holders of the file, so a file nothing
+		/// holds still selected processes.
+		#[tokio::test]
+		async fn a_file_nobody_holds_selects_no_process() {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let path = dir.path().join("idle.txt");
+			std::fs::write(&path, "").expect("create");
+			let (code, out, _) = lsof(&["-t", path.to_str().expect("utf-8 path")]).await;
+			assert_eq!((code, out.as_str()), (1, ""));
+		}
+
+		/// A mount point still selects its whole file system: a descriptor on
+		/// `/proc` selects its holder through the directory that is the mount.
+		#[cfg(target_os = "linux")]
+		#[tokio::test]
+		async fn a_mount_point_selects_its_file_system() {
+			let held = std::fs::File::open("/proc/self/stat").expect("open stat");
+			let (code, out, _) = lsof(&["-t", "/proc"]).await;
+			drop(held);
+			assert_eq!(code, 0);
+			assert!(out.lines().any(|pid| pid == own_pid()), "{out}");
+		}
+
 		#[tokio::test]
 		async fn link_count_below_one_finds_deleted_open_file() {
 			let dir = tempfile::tempdir().expect("tempdir");

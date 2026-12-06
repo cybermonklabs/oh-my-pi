@@ -2963,9 +2963,9 @@ mod tests {
 
 	/// Parses `args` as the adapter does, runs `grep` on `host`, and drains
 	/// the output the body buffered.
-	async fn run_parsed(args: &[&str], host: &mut Host) -> i32 {
+	async fn run_parsed(args: &[impl AsRef<OsStr>], host: &mut Host) -> i32 {
 		let argv = std::iter::once(OsString::from("grep"))
-			.chain(args.iter().copied().map(OsString::from))
+			.chain(args.iter().map(|arg| arg.as_ref().to_os_string()))
 			.collect::<Vec<_>>();
 		let argv = Grep::rewrite_argv(argv).expect("rewrite argv");
 		let parsed = Grep::try_parse_from(argv).expect("parse");
@@ -4071,7 +4071,7 @@ mod tests {
 	/// Runs `grep` with `args` on `stdin` in the shell locale `locale`
 	/// (`LC_ALL`), returning its exit status, the bytes of its stdout and its
 	/// stderr.
-	async fn run_in_locale(args: &[&str], stdin: &[u8], locale: &str) -> (i32, Vec<u8>, String) {
+	async fn run_in_locale(args: &[impl AsRef<OsStr>], stdin: &[u8], locale: &str) -> (i32, Vec<u8>, String) {
 		let (mut host, capture) = Host::for_test_async("grep", stdin.to_vec(), "/");
 		host.set_test_var("LC_ALL", locale);
 		let code = run_parsed(args, &mut host).await;
@@ -4085,8 +4085,8 @@ mod tests {
 	/// outside ASCII repeats its last byte, also stacked on another (`é*\+`),
 	/// and a collating symbol or an equivalence class of such a character
 	/// (`[[=é=]]`) is several collating elements, which GNU grep refuses. A
-	/// pattern byte that is not UTF-8 reaches grep as U+FFFD (the shell's and
-	/// `-f`'s lossy reading), and stays one character there. Failure mode:
+	/// pattern byte that is not UTF-8, from an argument or from `-f`, is one
+	/// character too. Failure mode:
 	/// such a line was read as UTF-8, where neither byte is a character, so
 	/// `f.o` skipped `f\xe9o`, `-w caf` found `caf` inside a word, `-P` matched
 	/// nothing there, and `[[=é=]]` was searched as `é`. Each expectation is
@@ -4123,7 +4123,8 @@ mod tests {
 			assert_eq!(run_in_locale(args, input, "C").await, refused, "grep {args:?}");
 		}
 		assert_eq!(run_in_locale(&["-c", "[[=e=]]"], input, "C").await, (0, b"1\n".to_vec(), String::new()));
-		// `$'ab\377*c'` and `$'[\351]'`, as the shell and `-f` hand them over.
+		// `$'ab\377*c'`, `$'[\351]'` and `$'[a-\351]'`, as `-f` and the shell
+		// hand them over.
 		let dir = tempfile::tempdir().unwrap();
 		let file = |name: &str, bytes: &[u8]| {
 			let path = dir.path().join(name);
@@ -4132,16 +4133,27 @@ mod tests {
 		};
 		let (optional, bracket) = (file("optional", b"ab\xff?c\n"), file("bracket", b"[\xe9]\n"));
 		for (args, stdin, expected) in [
-			(&["-c", "ab\u{fffd}*c"][..], &b"abc\n"[..], (0, &b"1\n"[..])),
-			(&["-cE", "ab\u{fffd}?c"], b"abc\n", (0, b"1\n")),
-			(&["-cP", "ab\u{fffd}?c"], b"abc\n", (0, b"1\n")),
-			(&["-cEf", optional.as_str()], b"abc\n", (0, b"1\n")),
-			(&["-c", "[\u{fffd}]"], b"a\xbd\n", (1, b"0\n")),
+			(&["-cEf", optional.as_str()][..], &b"abc\n"[..], (0, &b"1\n"[..])),
 			(&["-cf", bracket.as_str()], b"a\xbd\n", (1, b"0\n")),
-			(&["-c", "[a-\u{fffd}]"], b"\xee\n", (1, b"0\n")),
 		] {
 			let (code, out, err) = run_in_locale(args, stdin, "C").await;
 			assert_eq!((code, out), (expected.0, expected.1.to_vec()), "grep {args:?}: {err}");
+		}
+		#[cfg(unix)]
+		{
+			use std::os::unix::ffi::OsStrExt as _;
+
+			for (option, pattern, stdin, expected) in [
+				("-c", &b"ab\xff*c"[..], &b"abc\n"[..], (0, &b"1\n"[..])),
+				("-cE", b"ab\xff?c", b"abc\n", (0, b"1\n")),
+				("-cP", b"ab\xff?c", b"abc\n", (0, b"1\n")),
+				("-c", b"[\xe9]", b"a\xbd\n", (1, b"0\n")),
+				("-c", b"[a-\xe9]", b"\xee\n", (1, b"0\n")),
+			] {
+				let args = [OsStr::new(option), OsStr::from_bytes(pattern)];
+				let (code, out, err) = run_in_locale(&args, stdin, "C").await;
+				assert_eq!((code, out), (expected.0, expected.1.to_vec()), "grep {args:?}: {err}");
+			}
 		}
 		for (args, stdin, expected) in [
 			(&["-c", "x\u{e9}*\\+y"][..], &b"x\xc3\xc3y\n"[..], (1, &b"0\n"[..])),

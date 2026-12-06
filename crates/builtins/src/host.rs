@@ -3474,10 +3474,10 @@ mod testing {
 		(code, String::from_utf8_lossy_owned(stdout), String::from_utf8_lossy_owned(stderr))
 	}
 
-	/// [`run_extra`] with raw byte streams: `stdin` in, stdout and stderr out
-	/// unconverted.
+	/// [`run_extra`] with raw bytes: each argument as the shell holds it,
+	/// `stdin` in, stdout and stderr out unconverted.
 	pub(crate) async fn run_extra_bytes(
-		argv: &[&str],
+		argv: &[impl AsRef<std::ffi::OsStr>],
 		stdin: &[u8],
 		cwd: &std::path::Path,
 		env: &[(&str, &str)],
@@ -3488,7 +3488,7 @@ mod testing {
 	/// [`run_extra_bytes`] that `cancel` cancels, as the shell cancels a
 	/// command it kills.
 	pub(crate) async fn run_extra_cancellable(
-		argv: &[&str],
+		argv: &[impl AsRef<std::ffi::OsStr>],
 		stdin: &[u8],
 		cwd: &std::path::Path,
 		env: &[(&str, &str)],
@@ -3510,7 +3510,7 @@ mod testing {
 			error.try_clone().expect("stderr"),
 		);
 		let mut invocation = crate::extras::Invocation::new(
-			argv.iter().map(OsString::from).collect(),
+			argv.iter().map(|arg| arg.as_ref().to_os_string()).collect(),
 			cwd.to_path_buf(),
 			omp_vfs::Fs::native(),
 		);

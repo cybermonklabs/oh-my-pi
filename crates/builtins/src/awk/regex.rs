@@ -435,4 +435,17 @@ mod tests {
 	fn dot_matches_newline() {
 		assert_eq!(find("a.b", "a\nb"), Some((0, 3)));
 	}
+
+	/// As GNU awk 5.3.2 answers in C.UTF-8: a bracket's member that is a
+	/// byte no UTF-8 character holds matches nothing, not even that byte or
+	/// a character it begins, and its negation matches characters only.
+	#[test]
+	fn a_bracket_takes_no_byte_outside_utf8() {
+		let find = |re: &[u8], hay: &[u8]| AwkRegex::new(re).unwrap().find_at(hay, 0);
+		assert_eq!(find(b"[^\\377]", "\u{ff}".as_bytes()), Some((0, 2)));
+		assert_eq!(find(b"[^\xff]", b"\xff\xfe"), None);
+		assert_eq!(find(b"[a\xff]", b"a"), Some((0, 1)));
+		assert_eq!(find(b"[\xc3]", "\u{e9}".as_bytes()), None);
+		assert_eq!(find(b"[\xff]|x", b"x"), Some((0, 1)));
+	}
 }
