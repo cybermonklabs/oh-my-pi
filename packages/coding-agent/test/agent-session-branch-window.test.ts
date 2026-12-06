@@ -1783,7 +1783,7 @@ describe("AgentSession: queueOnly custom prompts, admission, reservation, retrie
 		expect(claims).toEqual(["prompt", "prompt"]);
 	}, 30_000);
 
-	it("branch: a hidden next-turn message from before the move is not carried by the next prompt into the new file", async () => {
+	it("branch: a hidden next-turn message queued after the branch's clear rides the next prompt once when the branch drops its drain", async () => {
 		const { manager, abandoned } = await seededSessionFile();
 		const window = holdDrainWindow();
 		const model = recordingModel(window, ["After done"]);
@@ -1808,9 +1808,8 @@ describe("AgentSession: queueOnly custom prompts, admission, reservation, retrie
 
 		expectNoClaimsInWindow(model);
 		expect(await transitioned).toBeUndefined();
-		expect(model.texts()).toEqual([["Retained", AFTER]]);
-		expect(JSON.stringify(model.texts())).not.toContain(DEFERRED);
-		expect(await sessionFilesText()).not.toContain(DEFERRED);
+		expect(model.texts()).toEqual([["Retained", AFTER, expect.stringContaining(DEFERRED)]]);
+		expect(await sessionFileText(session.sessionFile)).toContain(DEFERRED);
 	}, 30_000);
 });
 
@@ -2237,10 +2236,9 @@ describe("AgentSession: interleavings at the branch window", () => {
 			settings: { "retry.modelFallback": false },
 			...model.options,
 		});
-		const branched = rejection(session.branch(abandoned));
-		await reached(window.reached, "the branch to reach its recorder drain without moving");
 		const key = holdMissingKey(modelRegistry);
-		// An advisor card is hidden next-turn context that counts as queued, so a queue-drain waiter waits on it.
+		// An advisor card is hidden next-turn context that counts as queued, so a queue-drain waiter waits on it. Its
+		// drain takes it before the branch clears the queue, so it goes back marked for the transcript being replaced.
 		session.queueDeferredMessage({
 			role: "custom",
 			customType: "advisor",
@@ -2249,6 +2247,8 @@ describe("AgentSession: interleavings at the branch window", () => {
 			timestamp: Date.now(),
 		});
 		await reached(key.reached, "the hidden drain to take the card and ask for a key");
+		const branched = rejection(session.branch(abandoned));
+		await reached(window.reached, "the branch to reach its recorder drain without moving");
 		key.fail();
 		await reached(session.waitForIdle(), "the failed hidden drain to put the card back");
 		expectNoRunInWindow(session, model);
@@ -2761,7 +2761,118 @@ describe("AgentSession: interleavings at the branch window", () => {
 		30_000,
 	);
 
-	it("branch to the first entry: a later use of a discarded object does not change the restore order", async () => {
+	it.each([
+		{
+			title: "branch: a fresh use of a hidden message goes out after a drain the branch dropped took its put-back occurrence",
+			second: "dropped" as const,
+		},
+		{
+			title: "branch: a fresh use of a hidden message goes out after a failed drain put its put-back occurrence back again",
+			second: "failed" as const,
+		},
+	])(
+		"$title",
+		async ({ second }) => {
+			const { manager, abandoned } = await seededSessionFile();
+			const window = holdDrainWindow();
+			const model = recordingModel(window);
+			const { session, modelRegistry } = createTestSession({
+				sessionManager: manager,
+				agent: { convertToLlm },
+				settings: { "retry.modelFallback": false },
+				...model.options,
+			});
+			const text = "One hidden message object used before and after the branch";
+			const reused = {
+				role: "custom" as const,
+				customType: "deferred-probe",
+				content: text,
+				display: false,
+				timestamp: Date.now(),
+			};
+			// Taken before the branch clears the queue, then put back with a mark inside its window.
+			const oldKey = holdMissingKey(modelRegistry);
+			session.queueDeferredMessage(reused);
+			await reached(oldKey.reached, "the old drain to take the object before the branch");
+			const branched = rejection(session.branch(abandoned));
+			await reached(window.reached, "the branch to clear the queue and stop in its recorder drain");
+			oldKey.fail();
+			await reached(session.waitForIdle(), "the old drain to put the object back inside the window");
+			// A second drain takes the put-back occurrence: the branch drops it, or it fails and puts it back again.
+			if (second === "dropped") {
+				const parked = observeGateWait();
+				queueDeferredProbe(session);
+				await reached(parked, "the second drain to wait at the closed window");
+			} else {
+				const secondKey = holdMissingKey(modelRegistry);
+				queueDeferredProbe(session);
+				await reached(secondKey.reached, "the second drain to take the put-back occurrence");
+				secondKey.fail();
+				await reached(session.waitForIdle(), "the second drain to put it back again inside the window");
+			}
+			expectNoRunInWindow(session, model);
+			window.release();
+			await reached(branched, "the branch to install");
+			expect(await branched).toBeUndefined();
+			await reached(session.waitForIdle(), "the second drain to settle");
+			expect(model.requests).toEqual([]);
+
+			// The same object queued again after the branch is new input for the new transcript.
+			session.queueDeferredMessage(reused);
+			await reached(session.waitForIdle(), "the fresh drain to run");
+			expectNoClaimsInWindow(model);
+			expect(model.requests).toHaveLength(1);
+			expect(model.texts()[0]?.at(-1)).toBe(text);
+			expect(model.texts()[0]?.filter(part => part === text)).toHaveLength(1);
+		},
+		30_000,
+	);
+
+	it("branch: a fresh use of a hidden message goes out after a later branch cleared its put-back occurrence", async () => {
+		const { manager, abandoned } = await seededSessionFile();
+		const failure = new Error("Recorder drain failed before the session switch");
+		const window = holdDrainWindow({ stopAfterDrain: failure });
+		const model = recordingModel(window);
+		const { session, modelRegistry } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			settings: { "retry.modelFallback": false },
+			...model.options,
+		});
+		const text = "One hidden message object used across two branches";
+		const reused = {
+			role: "custom" as const,
+			customType: "deferred-probe",
+			content: text,
+			display: false,
+			timestamp: Date.now(),
+		};
+		// Taken before the first branch clears the queue, put back with a mark inside its window, kept by its throw.
+		const oldKey = holdMissingKey(modelRegistry);
+		session.queueDeferredMessage(reused);
+		await reached(oldKey.reached, "the old drain to take the object before the first branch");
+		const thrown = rejection(session.branch(abandoned));
+		await reached(window.reached, "the first branch to clear the queue and stop in its recorder drain");
+		oldKey.fail();
+		await reached(session.waitForIdle(), "the old drain to put the object back inside the window");
+		expectNoRunInWindow(session, model);
+		window.release();
+		await reached(thrown, "the first branch to throw without moving");
+		expect(await thrown).toBe(failure);
+
+		// The second branch clears the queue, and the marked occurrence with it, then moves.
+		const moved = rejection(session.branch(abandoned));
+		await reached(moved, "the second branch to install");
+		expect(await moved).toBeUndefined();
+		expect(model.requests).toEqual([]);
+
+		session.queueDeferredMessage(reused);
+		await reached(session.waitForIdle(), "the fresh drain to run");
+		expectNoClaimsInWindow(model);
+		expect(model.texts()).toEqual([["Retained", text]]);
+	}, 30_000);
+
+	it("branch to the first entry: a later use of a put-back object does not change the restore order", async () => {
 		const { manager, retained } = await seededSessionFile();
 		const window = holdDrainWindow();
 		const move = holdBeforeFirstEntryMove(manager);
@@ -2818,11 +2929,11 @@ describe("AgentSession: interleavings at the branch window", () => {
 		expect(model.requests).toHaveLength(1);
 		const request = model.texts()[0] ?? [];
 		expect(request[0]).toBe(AFTER);
-		// The old occurrence went out with the transcript the branch replaced; the later one follows the earlier drain.
-		expect(request).toEqual([AFTER, inFlightText, reusedText]);
+		// The old occurrence, queued after the branch's clear, rides with the earlier drain's batch; the later follows.
+		expect(request).toEqual([AFTER, reusedText, inFlightText, reusedText]);
 	}, 30_000);
 
-	it("branch to the first entry: a failed fresh claim restores its own input but not a stale batch", async () => {
+	it("branch to the first entry: a failed fresh claim restores its whole batch, the old drain's input included", async () => {
 		const { manager, retained } = await seededSessionFile();
 		const window = holdDrainWindow();
 		const move = holdBeforeFirstEntryMove(manager);
@@ -2890,7 +3001,7 @@ describe("AgentSession: interleavings at the branch window", () => {
 		await reached(session.waitForIdle(), "the failed fresh drain to put back its remaining input");
 		expect(claims).toEqual(["prompt"]);
 		expectNoClaimsInWindow(model);
-		expect(model.texts()).toEqual([[freshText]]);
+		expect(model.texts()).toEqual([[oldText, freshText]]);
 
 		await reached(session.prompt(AFTER), "the next explicit prompt to carry the restored fresh input");
 		await reached(session.waitForIdle(), "the next explicit turn to settle");
@@ -2899,7 +3010,7 @@ describe("AgentSession: interleavings at the branch window", () => {
 		const nextPrompt = request.indexOf(AFTER);
 		expect(nextPrompt).toBeGreaterThanOrEqual(0);
 		expect(request.slice(nextPrompt + 1)).toContain(freshText);
-		expect(request).not.toContain(oldText);
+		expect(request.slice(nextPrompt + 1)).toContain(oldText);
 	}, 30_000);
 
 	it.each([
@@ -2967,7 +3078,7 @@ describe("AgentSession: interleavings at the branch window", () => {
 		30_000,
 	);
 
-	it("branch to the first entry: a fresh hidden drain cannot carry a restored old batch", async () => {
+	it("branch to the first entry: a fresh hidden drain carries the batch an old drain put back after the clear", async () => {
 		const { manager, retained } = await seededSessionFile();
 		const window = holdDrainWindow();
 		const move = holdFirstEntryMove(manager);
@@ -3012,9 +3123,9 @@ describe("AgentSession: interleavings at the branch window", () => {
 		expect(await branched).toBeUndefined();
 		expect(window.wasInstalled()).toBe(true);
 		expectNoClaimsInWindow(model);
-		expect(model.texts()).toEqual([[expect.stringContaining(freshText)]]);
+		expect(model.texts()).toEqual([[DEFERRED, expect.stringContaining(freshText)]]);
 		await reached(manager.flush(), "the new session to flush");
-		expect(await sessionFileText(session.sessionFile)).not.toContain(DEFERRED);
+		expect(await sessionFileText(session.sessionFile)).toContain(DEFERRED);
 	}, 30_000);
 
 	it("branch: a parked prompt that drops does not spend the approved plan reference", async () => {
@@ -3539,7 +3650,7 @@ describe("AgentSession: interleavings at the branch window", () => {
 	);
 
 	it.each(["before", "after"] as const)(
-		"branch: a hidden drain whose setup fails %s the move does not restore its old input",
+		"branch: a hidden drain whose setup fails %s the move restores the input queued after the branch's clear",
 		async when => {
 			const { manager, abandoned } = await seededSessionFile();
 			const window = holdDrainWindow();
@@ -3582,9 +3693,9 @@ describe("AgentSession: interleavings at the branch window", () => {
 			await reached(session.prompt(AFTER), "the next client prompt to run");
 			await reached(session.waitForIdle(), "the session to go idle");
 			expectNoClaimsInWindow(model);
-			expect(model.texts()).toEqual([["Retained", AFTER]]);
+			expect(model.texts()).toEqual([["Retained", AFTER, DEFERRED]]);
 			await reached(manager.flush(), "the session to flush");
-			expect(await sessionFilesText()).not.toContain(DEFERRED);
+			expect(await sessionFileText(session.sessionFile)).toContain(DEFERRED);
 		},
 		30_000,
 	);
@@ -3651,13 +3762,15 @@ describe("AgentSession: interleavings at the branch window", () => {
 			if (!plain) {
 				await reached(session.prompt(AFTER), "the next client prompt to run on the empty branch");
 				await reached(session.waitForIdle(), "the next client's turn to finish");
-				expect(model.texts()).toEqual([[AFTER]]);
+				// The drain's input was queued after the branch's clear: it goes back and rides this prompt.
+				expect(model.texts()).toEqual([[AFTER, DEFERRED]]);
 			}
 			expectNoClaimsInWindow(model);
 			await reached(manager.flush(), "both hosts' writes to settle");
 			const stale = plain ? LATE : DEFERRED;
 			expect(await sessionFileText(previousFile)).not.toContain(stale);
-			expect(await sessionFileText(session.sessionFile)).not.toContain(stale);
+			if (plain) expect(await sessionFileText(session.sessionFile)).not.toContain(stale);
+			else expect(await sessionFileText(session.sessionFile)).toContain(stale);
 		},
 		30_000,
 	);
@@ -4032,11 +4145,16 @@ describe("AgentSession: branch hooks, edges, and entry fork", () => {
 
 			await reached(session.prompt(AFTER), "a prompt after the throw to run");
 			await reached(session.waitForIdle(), "the session to go idle after the next prompt");
-			expect(model.texts()[0]?.at(-1)).toBe(AFTER);
-			expect(JSON.stringify(model.texts())).not.toContain(text);
+			// A hidden turn's input was queued after the branch's clear: it goes back and rides the next prompt once.
+			const carried = kind === "hidden turn";
+			expect(model.texts()[0]?.at(-1)).toBe(carried ? text : AFTER);
+			const sent = model.texts().flat();
+			if (carried) expect(sent.filter(part => part === text)).toHaveLength(1);
+			else expect(JSON.stringify(sent)).not.toContain(text);
 			expect(claims).toEqual(["prompt"]);
 			await reached(manager.flush(), "the session to flush");
-			expect(await sessionFilesText()).not.toContain(text);
+			if (carried) expect(await sessionFilesText()).toContain(text);
+			else expect(await sessionFilesText()).not.toContain(text);
 		},
 		30_000,
 	);
