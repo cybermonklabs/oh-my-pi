@@ -117,6 +117,13 @@ export interface SessionEntryBase {
 	 * cleared leaf.
 	 */
 	activeLeafId?: string | null;
+	/**
+	 * Original entry id for a row copied by `SessionManager.appendEntryCopies`; a copy of a copy keeps
+	 * the same origin. Usage stays intact for branch readers. Journal-wide totals count the first entry
+	 * with each `copyOf ?? id`, including a fork's first copy when that fork excludes the original.
+	 * Older readers ignore this optional field and count both the original and its copy.
+	 */
+	copyOf?: string;
 }
 
 export interface SessionMessageEntry extends SessionEntryBase {

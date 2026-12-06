@@ -283,12 +283,13 @@ async function readPersistedAgentHistory(
 	const modelChangeById = new Map<string, { model: string; role?: string; resolvedModelIsFallback: boolean }>();
 	// The content an `entry_patch` record set on a turn read after it, by the turn's id; the later record wins.
 	const contentBeforeTurn = new Map<string, EntryPatchContent>();
+	const usageOrigins = new Set<string>();
 	// Raw-record copy of `sessionEntryLeafId`/`resolveSessionLeafId` (session-entries.ts); keep them in sync.
 	let leafId: string | undefined;
 	let selfSelectedLeafId: string | undefined;
 	let leafTimestamp: number | undefined;
 	let directCost = 0;
-	// Direct cost mirrors lifetime SessionManager usage; legacy metrics below stay leaf-scoped.
+	// Direct cost mirrors lifetime SessionManager usage, a copied call counted once; legacy metrics below stay leaf-scoped.
 	try {
 		// A full rewrite between two chunks fails the read: read it again from its start.
 		await retryRacedRead(() => {
@@ -296,6 +297,7 @@ async function readPersistedAgentHistory(
 			assistantById.clear();
 			modelChangeById.clear();
 			contentBeforeTurn.clear();
+			usageOrigins.clear();
 			leafId = undefined;
 			selfSelectedLeafId = undefined;
 			leafTimestamp = undefined;
@@ -322,10 +324,14 @@ async function readPersistedAgentHistory(
 					}
 					const parsedTimestamp = timestampOf(record.timestamp);
 					if (parsedTimestamp !== undefined) leafTimestamp = parsedTimestamp;
+					const usageOrigin = typeof record.copyOf === "string" ? record.copyOf : id;
 					if (record.type === "model_usage") {
 						const usage = recordOf(record.usage);
 						const cost = recordOf(usage?.cost);
-						directCost += finiteNumber(cost?.total);
+						if (!usageOrigins.has(usageOrigin)) {
+							usageOrigins.add(usageOrigin);
+							directCost += finiteNumber(cost?.total);
+						}
 						return;
 					}
 					if (record.type === "model_change" && typeof record.model === "string") {
@@ -358,7 +364,10 @@ async function readPersistedAgentHistory(
 							setAssistantContent(assistant, patched);
 						}
 						assistantById.set(id, assistant);
-						directCost += assistant.cost;
+						if (!usageOrigins.has(usageOrigin)) {
+							usageOrigins.add(usageOrigin);
+							directCost += assistant.cost;
+						}
 					}
 				},
 				// Advisor transcripts are the one file that can grow pathologically large

@@ -17,7 +17,8 @@ import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/e
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -46,9 +47,10 @@ const NOTICE_LABEL = "workspace notice";
 
 /**
  * The gateway's reply cut at its output limit before any content: an Anthropic stream with no content block whose
- * `stop_reason` is `max_tokens`, reporting no output token, which Oh My Pi reads as an empty `length` stop.
+ * `stop_reason` is `max_tokens`, reporting no output token, which Oh My Pi reads as an empty `length` stop. With
+ * `noUsage` it reports no token at all, so it neither costs anything nor reads or writes the prompt cache.
  */
-function emptyLengthStop(turn: number): Response {
+function emptyLengthStop(turn: number, { noUsage = false }: { noUsage?: boolean } = {}): Response {
 	const events = [
 		{
 			type: "message_start",
@@ -61,10 +63,10 @@ function emptyLengthStop(turn: number): Response {
 				stop_reason: null,
 				stop_sequence: null,
 				usage: {
-					input_tokens: 5,
+					input_tokens: noUsage ? 0 : 5,
 					output_tokens: 0,
-					cache_read_input_tokens: 4096,
-					cache_creation_input_tokens: 256,
+					cache_read_input_tokens: noUsage ? 0 : 4096,
+					cache_creation_input_tokens: noUsage ? 0 : 256,
 				},
 			},
 		},
@@ -150,9 +152,9 @@ function noticePlaces(request: MessagesRequest): string[] {
 	return all.flatMap((text, at) => (text === NOTICE ? [all[at - 1] ?? ""] : []));
 }
 
-/** An entry without the fields a copy gets fresh: what two copies of one row share. */
+/** An entry without the fields a copy gets fresh or adds: what two copies of one row share. */
 function entryBody(entry: SessionEntry): string {
-	const { id: _id, parentId: _parentId, runtime: _runtime, ...body } = entry;
+	const { id: _id, parentId: _parentId, runtime: _runtime, copyOf: _copyOf, ...body } = entry;
 	return JSON.stringify(body);
 }
 
@@ -739,5 +741,360 @@ describe("a compaction entry among the rows copied past a dropped turn", () => {
 		const { before, after } = await copiedPastStoppedTurn("replayThroughTurn");
 		expect(after).toEqual(before);
 		expect(after).toContain(`custom:${NOTICE_TYPE}`);
+	}, 60_000);
+});
+
+/** The usage a cache refresh records (`model_usage` with `cacheRefresh`): it read the cached prompt. */
+const REFRESH_USAGE = {
+	input: 3,
+	output: 1,
+	cacheRead: 4096,
+	cacheWrite: 0,
+	totalTokens: 4100,
+	cost: { input: 0.01, output: 0.02, cacheRead: 0.03, cacheWrite: 0, total: 0.06 },
+};
+
+/**
+ * Saves a cache refresh's record after the session's leaf, as the cache warmer does after a refresh that read the
+ * cached prompt (`AgentSession`'s `#recordCacheWarmUsage`), sent at `sentAt`; returns its id.
+ */
+function saveCacheRefresh(
+	sessionManager: SessionManager,
+	model: { api: string; provider: string; id: string },
+	sentAt: number,
+): string {
+	const id = sessionManager.appendModelUsage(
+		{
+			purpose: "cache-warm",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: REFRESH_USAGE,
+			stopReason: "stop",
+			cacheRefresh: { sentAt, hit: true },
+		},
+		{ sessionId: sessionManager.getSessionId(), parentId: sessionManager.getLeafId() },
+	);
+	if (!id) throw new Error("Expected the cache refresh's record");
+	return id;
+}
+
+/** `total` less `usage`, the usage of a reply sent after the copy: what the total held before that reply. */
+function withoutReply(
+	total: UsageStatistics,
+	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: { total: number } },
+) {
+	return {
+		input: total.input - usage.input,
+		output: total.output - usage.output,
+		cacheRead: total.cacheRead - usage.cacheRead,
+		cacheWrite: total.cacheWrite - usage.cacheWrite,
+		cost: total.cost - usage.cost.total,
+	};
+}
+
+/** The token and cost fields of `total`, to compare with {@link withoutReply}. */
+function tokensAndCost(total: UsageStatistics) {
+	return {
+		input: total.input,
+		output: total.output,
+		cacheRead: total.cacheRead,
+		cacheWrite: total.cacheWrite,
+		cost: total.cost,
+	};
+}
+
+interface CacheTouch {
+	touchedAt: number;
+	refreshMissed: boolean | undefined;
+}
+
+/** What the prompt cache reader reads from the branch: when the cached prompt was last touched, and whether a refresh missed. */
+function cacheTouch(session: AgentSession): CacheTouch | undefined {
+	const entry = session.observedPromptCacheEntry();
+	return entry ? { touchedAt: entry.touchedAt, refreshMissed: entry.refreshMissed } : undefined;
+}
+
+/**
+ * A copy of a row that carries usage (a cache refresh's `model_usage` record) keeps that usage, so the cache reader
+ * reads the refresh from the branch as before, and names its original (`copyOf`), so the session's usage totals
+ * count the call once: before the drop, after it and after a reopen.
+ */
+describe("a usage row copied past a dropped turn", () => {
+	it("on the recovery of a stopped turn: the totals and the cache refresh's touch hold across the drop and a reopen", async () => {
+		using dir = TempDir.createSync("@pi-copied-usage-recovery-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		let sentAt = 0;
+		let refreshId = "";
+		const first = await runProcess(
+			dir,
+			undefined,
+			noExtension,
+			async session => {
+				await promptAndSettle(session, NEXT_PROMPT);
+				await promptAndSettle(session, LENGTH_STOPPED_TASK);
+				const model = session.model;
+				if (!model) throw new Error("Expected the session's model");
+				sentAt = Date.now();
+				refreshId = saveCacheRefresh(session.sessionManager, model, sentAt);
+			},
+			{
+				// The first reply writes the prompt cache; the second stops empty at its limit and reports no token.
+				reply: turn =>
+					turn === 1 ? answer(turn, { cacheWriteTokens: 100 }) : emptyLengthStop(turn, { noUsage: true }),
+				settings: { "compaction.enabled": false },
+			},
+		);
+		let current: AgentSession | undefined;
+		let atDrop: { usage: UsageStatistics; stats: SessionStats["tokens"]; cost: number } | undefined;
+		let before:
+			| { usage: UsageStatistics; stats: SessionStats["tokens"]; cost: number; cache: CacheTouch | undefined }
+			| undefined;
+		let liveEnd: UsageStatistics | undefined;
+		let reply: AgentMessage | undefined;
+		await runProcess(
+			dir,
+			first.sessionFile,
+			noExtension,
+			async session => {
+				current = session;
+				const stats = session.getSessionStats();
+				before = {
+					usage: session.sessionManager.getUsageStatistics(),
+					stats: stats.tokens,
+					cost: stats.cost,
+					cache: cacheTouch(session),
+				};
+				// The prompt's recovery drops the stopped turn and copies the refresh's record after its parent.
+				await promptAndSettle(session, RECREATED_PROMPTS[0]);
+				liveEnd = session.sessionManager.getUsageStatistics();
+				reply = session.agent.state.messages.at(-1);
+			},
+			{
+				// The prompt's request goes out after the drop: what the totals held then, before its reply.
+				reply: turn => {
+					if (current) {
+						const stats = current.getSessionStats();
+						atDrop = {
+							usage: current.sessionManager.getUsageStatistics(),
+							stats: stats.tokens,
+							cost: stats.cost,
+						};
+					}
+					return answer(turn);
+				},
+			},
+		);
+		let after: CacheTouch | undefined;
+		let reopened: UsageStatistics | undefined;
+		const relaunched = await runProcess(dir, first.sessionFile, noExtension, async session => {
+			after = cacheTouch(session);
+			reopened = session.sessionManager.getUsageStatistics();
+		});
+		const stored = await SessionManager.open(relaunched.sessionFile);
+		try {
+			const copies = stored.getBranch().filter(entry => entry.type === "model_usage" && entry.copyOf !== undefined);
+			if (!before || !atDrop || !liveEnd || !reopened || reply?.role !== "assistant") {
+				throw new Error("Expected each reading");
+			}
+			expect({
+				copies: copies.map(entry => entry.copyOf),
+				originalOffBranch:
+					stored.getEntries().some(entry => entry.id === refreshId) &&
+					!stored.getBranch().some(entry => entry.id === refreshId),
+				usageAtDrop: atDrop.usage,
+				statsAtDrop: { tokens: atDrop.stats, cost: atDrop.cost },
+				reopened,
+				cacheBefore: before.cache,
+				cacheAfter: after,
+			}).toEqual({
+				copies: [refreshId],
+				originalOffBranch: true,
+				usageAtDrop: before.usage,
+				// The branch window holds the copy, not the original: the session stats count it once too.
+				statsAtDrop: { tokens: before.stats, cost: before.cost },
+				reopened: liveEnd,
+				cacheBefore: { touchedAt: sentAt, refreshMissed: false },
+				cacheAfter: { touchedAt: sentAt, refreshMissed: false },
+			});
+			const beforeReply = withoutReply(reopened, reply.usage);
+			expect({ ...beforeReply, cost: undefined }).toEqual({ ...tokensAndCost(before.usage), cost: undefined });
+			expect(beforeReply.cost).toBeCloseTo(before.usage.cost, 10);
+		} finally {
+			await stored.close();
+		}
+	}, 60_000);
+
+	it("a copy of a copy names the first original, and a branched session that holds only a copy counts it once", async () => {
+		using dir = TempDir.createSync("@pi-copied-usage-repeat-");
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		let reopened: SessionManager | undefined;
+		let fork: SessionManager | undefined;
+		let reopenedFork: SessionManager | undefined;
+		let forkOfFork: SessionManager | undefined;
+		try {
+			const now = Date.now();
+			const promptId = manager.appendMessage({ role: "user", content: LENGTH_STOPPED_TASK, timestamp: now });
+			manager.appendMessage({
+				role: "assistant",
+				content: [],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "length",
+				timestamp: now + 1,
+			});
+			const refreshId = saveCacheRefresh(
+				manager,
+				{ api: "anthropic-messages", provider: "anthropic", id: "claude-opus-5-5" },
+				now + 2,
+			);
+			const total = manager.getUsageStatistics();
+			// A recovery moves the branch back past the turn and copies the refresh's record; a later one copies that copy.
+			const copyOnce = (id: string): SessionEntry => {
+				const entry = manager.getEntry(id);
+				if (!entry) throw new Error(`Expected entry ${id}`);
+				manager.branch(promptId);
+				manager.appendEntryCopies([entry]);
+				const copy = manager.getEntry(manager.getLeafId() ?? "");
+				if (!copy) throw new Error("Expected the copy");
+				return copy;
+			};
+			const first = copyOnce(refreshId);
+			const second = copyOnce(first.id);
+			const live = manager.getUsageStatistics();
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected a persisted session");
+			reopened = await SessionManager.open(file);
+			// A branched session (`/fork` from the second copy) holds the copy and not its original.
+			fork = await SessionManager.open(file);
+			fork.createBranchedSession(second.id);
+			await fork.ensureOnDisk();
+			await fork.flush();
+			const forkFile = fork.getSessionFile();
+			if (!forkFile || forkFile === file) throw new Error("Expected the branched session's own file");
+			reopenedFork = await SessionManager.open(forkFile);
+			const forkUsage = tokensAndCost(reopenedFork.getUsageStatistics());
+			reopenedFork.createBranchedSession(second.id);
+			await reopenedFork.ensureOnDisk();
+			await reopenedFork.flush();
+			const forkOfForkFile = reopenedFork.getSessionFile();
+			if (!forkOfForkFile) throw new Error("Expected the second fork");
+			forkOfFork = await SessionManager.open(forkOfForkFile);
+			expect({
+				marks: [first.copyOf, second.copyOf],
+				storedMarks: [reopened.getEntry(first.id)?.copyOf, reopened.getEntry(second.id)?.copyOf],
+				live,
+				reopened: reopened.getUsageStatistics(),
+				forkHoldsOriginal: reopenedFork.getEntry(refreshId) !== undefined,
+				fork: forkUsage,
+				forkOfFork: tokensAndCost(forkOfFork.getUsageStatistics()),
+			}).toEqual({
+				marks: [refreshId, refreshId],
+				storedMarks: [refreshId, refreshId],
+				live: total,
+				reopened: total,
+				forkHoldsOriginal: false,
+				fork: { input: 3, output: 1, cacheRead: 4096, cacheWrite: 0, cost: 0.06 },
+				forkOfFork: { input: 3, output: 1, cacheRead: 4096, cacheWrite: 0, cost: 0.06 },
+			});
+		} finally {
+			await forkOfFork?.close();
+			await reopenedFork?.close();
+			await fork?.close();
+			await reopened?.close();
+			await manager.close();
+		}
+	}, 60_000);
+
+	it("does not count an orphaned fork copy again when a later recovery copies it", async () => {
+		using dir = TempDir.createSync("@pi-copied-usage-orphan-");
+		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
+		try {
+			const now = Date.now();
+			manager.appendMessage({ role: "user", content: LENGTH_STOPPED_TASK, timestamp: now });
+			const stoppedId = manager.appendMessage({
+				role: "assistant",
+				content: [],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "length",
+				timestamp: now + 1,
+			});
+			manager.appendCustomEntry("later-turn");
+			const originalId = saveCacheRefresh(
+				manager,
+				{ api: "anthropic-messages", provider: "anthropic", id: "claude-opus-5-5" },
+				now + 2,
+			);
+			const original = manager.getEntry(originalId);
+			if (!original) throw new Error("Expected the usage entry");
+			// A previous drop keeps the earlier stopped turn, then copies the refresh after it.
+			manager.branch(stoppedId);
+			manager.appendEntryCopies([original]);
+			const copyId = manager.getLeafId();
+			if (!copyId) throw new Error("Expected the first copy");
+			await manager.ensureOnDisk();
+			await manager.flush();
+			manager.createBranchedSession(copyId);
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected the fork file");
+			const before = manager.getUsageStatistics();
+			let atDrop = before;
+			let current: AgentSession | undefined;
+			const live = await runProcess(
+				dir,
+				file,
+				noExtension,
+				async session => {
+					current = session;
+					await promptAndSettle(session, RECREATED_PROMPTS[0]);
+				},
+				{
+					reply: turn => {
+						if (current) atDrop = current.sessionManager.getUsageStatistics();
+						return answer(turn);
+					},
+				},
+			);
+			const reopened = await SessionManager.open(live.sessionFile);
+			try {
+				expect({
+					originalAbsent: reopened.getEntry(originalId) === undefined,
+					before: before.cost,
+					after: atDrop.cost,
+				}).toEqual({
+					originalAbsent: true,
+					before: 0.06,
+					after: 0.06,
+				});
+			} finally {
+				await reopened.close();
+			}
+		} finally {
+			await manager.close();
+		}
 	}, 60_000);
 });

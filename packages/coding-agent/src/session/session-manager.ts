@@ -787,6 +787,7 @@ export class SessionEntryIndex {
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
 	#usage = emptyUsageStatistics();
+	readonly #usageOrigins = new Set<string>();
 	// Branch memo: getBranch() walks leaf-to-root per call (array + Set +
 	// reverse) on per-frame/per-turn paths. The branch only changes on
 	// insert/rebuild/setLeaf, so cache the array keyed on (leaf, generation).
@@ -803,6 +804,7 @@ export class SessionEntryIndex {
 		this.#labels.clear();
 		this.#leaf = null;
 		this.#usage = emptyUsageStatistics();
+		this.#usageOrigins.clear();
 		this.#generation++;
 		this.#branchCache = undefined;
 	}
@@ -856,11 +858,16 @@ export class SessionEntryIndex {
 		}
 
 		const usage = entryUsage(entry);
-		addUsage(this.#usage, usage);
-		// Completed `task` results carry the child's spend; tracked apart so the
-		// status line can split the session's own cost from its subagents'.
-		if (usage && entry.type === "message" && entry.message.role === "toolResult") {
-			this.#usage.subagentCost += usage.cost.total;
+		if (usage) {
+			const origin = entry.copyOf ?? entry.id;
+			if (!this.#usageOrigins.has(origin)) {
+				this.#usageOrigins.add(origin);
+				addUsage(this.#usage, usage);
+				// Completed task results include the child's spend; keep it separate from own-session cost.
+				if (entry.type === "message" && entry.message.role === "toolResult") {
+					this.#usage.subagentCost += usage.cost.total;
+				}
+			}
 		}
 	}
 
@@ -8205,7 +8212,8 @@ export class SessionManager {
 	 * compaction keeps the region it kept (`compactionKeptStart`). Its `firstKeptEntryId` names the copy of a
 	 * copied entry, and the first copy in place of an entry left off the branch (the dropped turn); its
 	 * `providerReplayThroughEntryId` names the copy of a copied entry, and the entry the copies follow in
-	 * place of one left off the branch.
+	 * place of one left off the branch. `copyOf` names the original entry, even for a copy of a copy.
+	 * Usage stays intact for branch readers; journal-wide totals count the first row for each origin.
 	 */
 	appendEntryCopies(entries: readonly SessionEntry[]): void {
 		const leafBefore = this.#index.leafId();
@@ -8218,7 +8226,7 @@ export class SessionManager {
 			const { id, parentId, runtime } = this.#freshEntryFields();
 			copyIds.set(entry.id, id);
 			firstCopyId ??= id;
-			const copy = { ...entry, id, parentId, runtime };
+			const copy = { ...entry, id, parentId, runtime, copyOf: entry.copyOf ?? entry.id };
 			if (copy.type === "label") copy.targetId = copyIds.get(copy.targetId) ?? copy.targetId;
 			if (copy.type === "compaction") {
 				const keptId = copy.firstKeptEntryId;

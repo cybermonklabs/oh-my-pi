@@ -273,6 +273,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"id",
 		"parentId",
 		"continuationOf",
+		"copyOf",
 		"toolCallId",
 		"call_id",
 		"responseId",

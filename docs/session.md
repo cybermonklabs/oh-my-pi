@@ -123,6 +123,10 @@ All non-header entries include:
 
 `parentId` can be `null` for a root entry (first append, or after `resetLeaf()`). Generated entry ids are normally eight hexadecimal characters, with a full Snowflake id as the collision-exhaustion fallback; consumers must not assume a fixed width.
 
+Recovery copies have optional `copyOf`, the original entry's id. A copy of a copy keeps that same origin, its usage fields, and its cache-refresh metadata. Whole-journal accounting counts the first entry for each `copyOf ?? id`; active-branch accounting still reads the active copy. Forks preserve the marker, so a fork without the original counts its first retained copy once. Older builds can read the optional field but ignore it and double-count usage when both original and copy are present.
+
+`omp stats` stores a call's logical `origin` (`copyOf ?? id`) beside its physical `entry_id` in `stats.db`. Its first-writer fork guard counts `(origin, timestamp)` once across journals and within a journal: the first stored row owns the call, and request details and reply links keep physical ids. Copied tails stay incremental. The migration that adds the column fills existing rows with `origin = entry_id` and, once, derives again the transcripts modified since 2026-12-06T07:53:12Z, the author time of the commit that first wrote recovery copies, which did not yet write `copyOf`; so a marked copy that an older reader stored as a call of its own yields to its call's first stored row. The column is nullable, so an older writer that omits it can still insert rows. Each sync derives again the sessions holding rows with a NULL origin, found through a partial index that stays empty unless an older writer ran, so those rows get their origins and duplicates leave the first stored row. Copies written before the `copyOf` marker existed carry no marker and remain indistinguishable from separate calls.
+
 ## Entry Taxonomy
 
 `SessionEntry` is the union of:
