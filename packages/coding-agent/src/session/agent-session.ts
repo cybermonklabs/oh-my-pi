@@ -4615,6 +4615,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
 			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
+			dropPersistedAssistantTurnDurably: message => this.#recovery.dropPersistedAssistantTurnDurably(message),
 			retainTerminalFailure: message => {
 				this.#prunedTerminalFailure = message;
 			},

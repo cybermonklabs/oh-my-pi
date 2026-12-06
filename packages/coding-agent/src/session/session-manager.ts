@@ -8165,10 +8165,11 @@ export class SessionManager {
 	 * The loader reconstructs the active branch from the last physical journal
 	 * entry, so changing the in-memory leaf alone is lost on reload. A
 	 * metadata-only branch marker under the discarded entry's parent moves the
-	 * leaf, followed by fresh copies of the entry's children when they are all
-	 * `service_tier_change` entries; a subtree that may carry content stays
-	 * off-branch as it is. The discard only appends, so it survives a restart
-	 * while full rewrites fail.
+	 * leaf, followed by fresh copies ({@link appendEntryCopies}) of `rowsAfter`,
+	 * the rows the active branch held after the entry that the branch keeps, or,
+	 * without them, of the entry's children when they are all
+	 * `service_tier_change` entries; any other subtree stays off-branch as it is.
+	 * The discard only appends, so it survives a restart while full rewrites fail.
 	 *
 	 * The discarded entry stays in the journal off-branch, so a discarded
 	 * assistant turn keeps its billed usage: session totals and `omp stats`
@@ -8176,7 +8177,7 @@ export class SessionManager {
 	 * appended, so the marker also records the turn's `errorMessage`: a retry
 	 * cap sets it on the in-memory message after that append.
 	 */
-	async discardEntryDurably(entryId: string): Promise<void> {
+	async discardEntryDurably(entryId: string, rowsAfter: readonly SessionEntry[] = []): Promise<void> {
 		const entry = this.#index.get(entryId);
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
@@ -8187,7 +8188,9 @@ export class SessionManager {
 			discardedEntryId: entryId,
 			...(errorMessage === undefined ? {} : { errorMessage }),
 		});
-		if (children.every((child): child is ServiceTierChangeEntry => child.type === "service_tier_change")) {
+		if (rowsAfter.length > 0) {
+			this.appendEntryCopies(rowsAfter);
+		} else if (children.every((child): child is ServiceTierChangeEntry => child.type === "service_tier_change")) {
 			for (const child of children) this.appendServiceTierChange(child.serviceTier);
 		}
 		await this.flush();
@@ -8197,12 +8200,35 @@ export class SessionManager {
 	 * Appends a copy of each of `entries` to the current leaf, in order, and advances the leaf: a fresh id,
 	 * parent and runtime, every other field (the timestamp included) as the original has it. Keeps entries
 	 * on the branch when the leaf moves back past an entry before them (a dropped turn), which a reload
-	 * would otherwise leave off the branch it builds.
+	 * would otherwise leave off the branch it builds. A copy that names another entry names what the branch
+	 * holds after the copy: a copied label whose target is copied too marks that target's copy, and a copied
+	 * compaction keeps the region it kept (`compactionKeptStart`). Its `firstKeptEntryId` names the copy of a
+	 * copied entry, and the first copy in place of an entry left off the branch (the dropped turn); its
+	 * `providerReplayThroughEntryId` names the copy of a copied entry, and the entry the copies follow in
+	 * place of one left off the branch.
 	 */
 	appendEntryCopies(entries: readonly SessionEntry[]): void {
+		const leafBefore = this.#index.leafId();
+		let branchIds: Set<string> | undefined;
+		const leftOff = (id: string): boolean =>
+			!(branchIds ??= new Set(this.#index.pathTo(leafBefore).map(entry => entry.id))).has(id);
+		const copyIds = new Map<string, string>();
+		let firstCopyId: string | undefined;
 		for (const entry of entries) {
 			const { id, parentId, runtime } = this.#freshEntryFields();
-			this.#recordEntry({ ...entry, id, parentId, runtime });
+			copyIds.set(entry.id, id);
+			firstCopyId ??= id;
+			const copy = { ...entry, id, parentId, runtime };
+			if (copy.type === "label") copy.targetId = copyIds.get(copy.targetId) ?? copy.targetId;
+			if (copy.type === "compaction") {
+				const keptId = copy.firstKeptEntryId;
+				if (keptId !== "" && leftOff(keptId)) copy.firstKeptEntryId = copyIds.get(keptId) ?? firstCopyId;
+				const throughId = copy.providerReplayThroughEntryId;
+				if (throughId && leftOff(throughId)) {
+					copy.providerReplayThroughEntryId = copyIds.get(throughId) ?? leafBefore ?? undefined;
+				}
+			}
+			this.#recordEntry(copy);
 		}
 	}
 
