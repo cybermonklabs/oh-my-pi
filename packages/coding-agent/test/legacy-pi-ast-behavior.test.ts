@@ -249,7 +249,7 @@ const rewriteCases: RewriteCase[] = [
 				'import { createRequire as makeNodeRequire } from "node:module";',
 				'import * as nodeModule from "node:module";',
 				`const direct = makeNodeRequire(import.meta.url)(${JSON.stringify(requirePath)});`,
-				`const viaModule = nodeModule.createRequire("./anchor")(${JSON.stringify(requirePath)});`,
+				'const viaModule = globalThis.__ompLegacyPiBindCreateRequire(nodeModule.createRequire)("./anchor")("tracked-dep");',
 				'const relative = makeNodeRequire(import.meta.url)("./sibling");',
 				"const createRequire = () => makeRequire;",
 				'const shadowed = createRequire(import.meta.url)("tracked-dep");',
