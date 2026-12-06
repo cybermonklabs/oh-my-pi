@@ -9795,5 +9795,49 @@ mod tests {
 			assert_eq!((code, out.as_slice()), expected, "LC_ALL={locale} grep {shown:?}: {err}");
 		}
 	}
+
+	/// Under `-w` in a UTF-8 locale GNU grep 3.11 selects a line by an
+	/// interval with nothing before it only where glibc's reading, the `{`
+	/// skipped and the rest text, matches it as a word, and the reading as
+	/// nothing matches it anywhere, as a word or not: `grep -E -w 'a({1}b)'`
+	/// selects `a1}b xab` and not `a1}b`, which holds no `ab`. `-o` prints
+	/// the matches of glibc's reading in those lines. In C it selects by the
+	/// reading as nothing, as a word. Failure mode: glibc's reading alone
+	/// selected the lines in UTF-8, so the line `a1}b` exited 0, where the
+	/// release refused the pattern, exit 2. Each expectation is GNU grep
+	/// 3.11's exit status and stdout.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn word_selects_a_line_as_gnu_with_an_interval_with_nothing_before_it() {
+		let pattern: &[u8] = b"a({1}b)";
+		// Each line, whether GNU selects it, and what `-o` prints in it.
+		let lines: [(&str, &[u8], bool, &[u8]); 8] = [
+			("C.UTF-8", b"a1}b\n", false, b""),
+			("C.UTF-8", b"a1}b xab\n", true, b"a1}b\n"),
+			("C.UTF-8", b"xab a1}b\n", true, b"a1}b\n"),
+			("C.UTF-8", b"ab\n", false, b""),
+			("C", b"a1}b\n", false, b""),
+			("C", b"a1}b xab\n", false, b""),
+			("C", b"xab a1}b\n", false, b""),
+			("C", b"ab\n", true, b""),
+		];
+		let mut rows: Vec<(&str, [&[u8]; 4], &[u8], (i32, &[u8]))> = Vec::new();
+		for (locale, line, selected, printed) in lines {
+			let code = if selected { 0 } else { 1 };
+			let whole: &[u8] = if selected { line } else { b"" };
+			let count: &[u8] = if selected { b"1\n" } else { b"0\n" };
+			let named: &[u8] = if selected { b"(standard input)\n" } else { b"" };
+			rows.push((locale, [b"-E", b"-w", b"--", pattern], line, (code, whole)));
+			rows.push((locale, [b"-E", b"-cw", b"--", pattern], line, (code, count)));
+			rows.push((locale, [b"-E", b"-ow", b"--", pattern], line, (code, printed)));
+			rows.push((locale, [b"-E", b"-qw", b"--", pattern], line, (code, b"")));
+			rows.push((locale, [b"-E", b"-lw", b"--", pattern], line, (code, named)));
+		}
+		for (locale, args, stdin, expected) in rows {
+			let (code, out, err) = run_bytes(&args, stdin, locale).await;
+			let shown: Vec<String> = args.iter().map(|arg| arg.escape_ascii().to_string()).collect();
+			assert_eq!((code, out.as_slice()), expected, "LC_ALL={locale} grep {shown:?}: {err}");
+		}
+	}
 }
 
