@@ -57,6 +57,7 @@ import {
 	pruneSupersededToolResults,
 	pruneToolOutputs,
 	readToolSupersedeKey,
+	type ToolResultPrune,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import { PrefixToolCallCache, type ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
 import type {
@@ -979,7 +980,7 @@ export class SessionMaintenance {
 		// The pruning pass has already blanked the stored messages. Live copies
 		// (e.g. after deobfuscation) have the same persistence key, not necessarily
 		// the same object identity.
-		const replacements = new Map<string, PruneResult["pruned"][number]>();
+		const replacements = new Map<string, ToolResultPrune>();
 		for (const prune of result.pruned) {
 			const entry = this.#host.sessionManager.getEntry(prune.entryId);
 			if (entry?.type === "message" && entry.message.role === "toolResult") {
