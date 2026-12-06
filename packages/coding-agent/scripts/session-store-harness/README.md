@@ -55,18 +55,28 @@ Each start reports:
   `test/session-store-harness-classify.test.ts` tests it.
 - **Up to the turn and during it:** the turn begins when the mock provider receives its first model
   request. At that moment the driver marks the proxy (each statement sent from then on is the turn's), notes
-  the server log's size (the log slice is read in two parts at that offset) and the proxy's counts, and
-  sends the process SIGUSR2, on which the preload copies its counters (`beforeTurn` in its dump). `phases`
-  in the JSON then holds, for `upToTurn` and `duringTurn`: round trips, rows by area, in-memory counts, and
-  the sequential scans the phase's statements planned (`plannedSeqScans`: each distinct statement on a store
-  table is prepared with the parameter types of its client's Parse message and planned by `EXPLAIN EXECUTE`
-  with the values of its first run, or by its generic plan when a value was binary or that fails; the scans of
-  that plan times its runs in the phase, a parallel scan counted once in the leader and once per planned worker,
-  as the server counts it). `seqScanPlans` says how many statements were planned, how many by their generic
-  plan, how many failed (with samples) and how many runs no plan covers, and lists the first statements whose
-  plan scans a store table (`scanning`: the plan's scan lines and the runs in each phase); `scans` holds the
-  server's own total over the start, which the planned scans of both phases should add up to. `turn` says
-  when the turn began. A count of the turn with no mark reads "not measured".
+  the server log's size (the log slice is read in two parts at that offset) and the proxy's counts. The
+  in-memory counters split in the process itself: the preload wraps `fetch`, and as the first
+  chat-completions request to the mock provider (`$OMP_STORE_HARNESS_MOCK_URL`, which the driver sets) is
+  made, before it leaves, it copies the counters once (`beforeTurn` in its dump), so a store call after the
+  request, however soon, is the turn's. `phases` in the JSON then holds, for `upToTurn` and `duringTurn`:
+  round trips, rows by area, in-memory counts, and the sequential scans the phase's statements planned. `turn`
+  says when the turn began. A count of the turn with no mark reads "not measured".
+- **Planned sequential scans** (`phases.<phase>.plannedSeqScans`, `seq-scans.ts`): each distinct statement on
+  a store table is prepared with the parameter types of its client's Parse message and planned by `EXPLAIN
+EXECUTE` with the values of its first run, or by its generic plan when a value was binary or that fails; the
+  scans of that plan times its runs in the phase, a parallel scan counted once in the leader and once per
+  planned worker, as the server counts it. A plan made once can disagree with what the server ran (a run
+  whose values give another plan, a scan repeated inside a loop or a subplan), so per table the planned scans
+  of both phases are compared with the server's `seq_scan` delta over the start (`scans`). A table keeps its
+  per-phase numbers only when every statement naming it was planned and the sum equals the delta; any other
+  table reads "not measured" in each phase. `seqScanPlans.check` holds, per table, the planned sum (or
+  `"unknown"` when a statement naming the table had no plan or runs were left unplanned), the server's delta,
+  whether they match, and on a mismatch the statements naming the table with their runs by phase and the
+  scans their plan makes per run. The server's delta in `scans` is the number a check uses for the whole
+  start. `seqScanPlans` also says how many statements were planned, how many by their generic plan, how many
+  failed (with samples) and how many runs no plan covers, and lists the first statements whose plan scans a
+  store table (`scanning`).
 
 A count with no source reads `"not measured"` in the JSON and the report, never 0; an in-memory count whose
 hook the preload did not find in the build (a renamed class, method or helper) does too, and the JSON lists
@@ -188,9 +198,20 @@ A summary table of every case; a table of every case with one row per phase (up 
 these columns, each base / head: rows of `omp_session_files` and part or slice reads in the role's tree,
 id-named, in the opened session's subdirectory, other and unattributed, reads of `omp_session_files_ids`,
 planned sequential scans of `omp_session_files`, whole-table loads, walks of the sessions root and round
-trips; then one table per case with base and head side by side and their difference, which also holds the
-part and slice reads by area over the whole start and the same counts by phase. A line written before the
-split (no `phases`) reads "not measured" in those rows, so earlier outputs still make a report.
+trips, and beside them two whole-start columns: the server's `seq_scan` delta of `omp_session_files` and
+whether the planned scans of both phases matched it (`yes`, `no: planned N, server M`, or `unknown`). Then
+one table per case with base and head side by side and their difference, which also holds the part and slice
+reads by area over the whole start, the same counts by phase, and for `omp_session_files`, its parts, the id
+table and the lease table: the planned scans of each phase and whether they matched the server's delta. A
+line written before the split (no `phases`) reads "not measured" in those rows, and so does a line written
+before the scan check (no `seqScanPlans.check`), whose planned scans were never compared with the server's;
+earlier outputs still make a report.
+
+Fields whose values changed with the scan check and the in-process turn mark: `phases.<phase>.plannedSeqScans`
+holds every table the check compared, and a table reads "not measured" when it did not match;
+`phases.<phase>.memory` and the preload's `beforeTurn` split as the first chat request leaves the process, no
+longer when the process handled a signal from the driver. `seqScanPlans.check` is new; every other field keeps
+its meaning.
 
 ## Round trips of one append, in process: `append-rt`
 
@@ -237,8 +258,13 @@ Run databases (`omp_harness_run_*`, `omp_harness_append_*`) are dropped after ea
 | `start.ts`                 | One measured start.                                                           |
 | `mock-provider.ts`         | The mock model provider.                                                      |
 | `proxy.ts`                 | The counting proxy.                                                           |
+| `seq-scans.ts`             | The planned sequential scans, and their check against the server's count.     |
 | `statement-log.ts`         | The server log slice, read as one database's statements.                      |
 | `classify.ts`              | Statement classes, whose file a read read, and the tallies.                   |
 | `preload.ts`               | The in-memory counters (`bun --preload`).                                     |
 | `report.ts`                | The Markdown report.                                                          |
 | `append-rt.ts`             | Round trips of one append, counted in process.                                |
+
+The tests are `test/session-store-harness-*.test.ts`: the areas (`classify`), the scan check (`scans`; its
+case on a server runs when `OMP_TEST_SQL_POSTGRES_ADMIN_URL` names a local PostgreSQL with a login that may
+create databases) and the in-memory turn mark (`turn-mark`).

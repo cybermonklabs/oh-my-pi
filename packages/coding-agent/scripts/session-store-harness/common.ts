@@ -11,6 +11,12 @@ import { SQL } from "bun";
 /** The `bun --preload` script that counts the store's in-memory calls. */
 export const PRELOAD = path.join(import.meta.dir, "preload.ts");
 
+/** What a count with no source reads, in the JSON and in the report. */
+export const NOT_MEASURED = "not measured";
+export type NotMeasured = typeof NOT_MEASURED;
+/** A count, or "not measured" when no source gave it (a hook missing from the build, a check that failed). */
+export type Measured = number | NotMeasured;
+
 /** An error the CLI prints as one line, without a stack. */
 export class HarnessError extends Error {
 	override name = "HarnessError";

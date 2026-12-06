@@ -16,7 +16,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Area, PhaseName, RowOwner, StatementClass, StatementPhase, StatementSummary } from "./classify";
-import { type MemorySummary, NOT_MEASURED, type PhaseCounts, type StartResult } from "./start";
+import { NOT_MEASURED } from "./common";
+import type { MemorySummary, PhaseCounts, StartResult } from "./start";
 
 type Cell = string | number | boolean | undefined;
 
@@ -63,6 +64,34 @@ function statementPhase(result: StartResult, phase: PhaseName): StatementPhase |
 	if (!phaseOf(result, phase)) return undefined;
 	return statements(result).phases?.[phase];
 }
+
+/** Tables whose planned sequential scans the case tables show, beside the server's delta. */
+const SCAN_TABLES = ["omp_session_files", "omp_session_files_parts", "omp_session_files_ids", "omp_session_leases"];
+
+/**
+ * A table's planned sequential scans in `phase`, as checked against the
+ * server's delta ("not measured" when they did not add up to it). A line
+ * written before the check existed reads "not measured": its numbers were
+ * never compared with the server's.
+ */
+function plannedScans(result: StartResult, phase: PhaseName, table: string): Cell {
+	const counts = phaseOf(result, phase);
+	if (!counts || !result.seqScanPlans?.check) return NOT_MEASURED;
+	return counts.plannedSeqScans[table] ?? NOT_MEASURED;
+}
+
+/** The server's `seq_scan` delta of `table` over the whole start: the number a check uses. */
+const serverScans = (table: string) => (result: StartResult) => result.scans[table]?.seq_scan ?? NOT_MEASURED;
+
+/** Whether the planned scans of both phases added up to the server's delta for `table`, and if not, the two. */
+const scanMatch = (table: string) => (result: StartResult) => {
+	const check = result.seqScanPlans?.check?.[table];
+	if (!check) return NOT_MEASURED;
+	if (check.match) return "yes";
+	return check.planned === "unknown"
+		? `unknown: not all planned (server ${check.server})`
+		: `no: planned ${check.planned}, server ${check.server}`;
+};
 
 interface PhaseMetric extends Metric {
 	/** The column heading in the table of every case by phase. */
@@ -126,11 +155,8 @@ function phaseMetrics(phase: PhaseName): PhaseMetric[] {
 		},
 		{
 			short: "seq scans of omp_session_files (planned)",
-			label: "sequential scans of omp_session_files (EXPLAIN of each statement × its executions)",
-			value: result => {
-				const counts = phaseOf(result, phase);
-				return counts ? (counts.plannedSeqScans.omp_session_files ?? 0) : NOT_MEASURED;
-			},
+			label: "sequential scans of omp_session_files planned (EXPLAIN of each statement × its runs; only when both phases add up to the server's delta)",
+			value: result => plannedScans(result, phase, "omp_session_files"),
 		},
 		{ short: "whole loads", label: "whole-table loads of omp_session_files", value: classes("sessionWholeLoad") },
 		{
@@ -159,6 +185,20 @@ const PHASE_METRICS: Record<PhaseName, PhaseMetric[]> = {
 	upToTurn: phaseMetrics("upToTurn"),
 	duringTurn: phaseMetrics("duringTurn"),
 };
+
+/** Columns of the table by phase that hold whole-start values: the server's scan count and the planned scans' check. */
+const PHASE_TABLE_WHOLE_START: PhaseMetric[] = [
+	{
+		short: "seq scans of omp_session_files (server delta, whole start)",
+		label: "omp_session_files seq_scan",
+		value: serverScans("omp_session_files"),
+	},
+	{
+		short: "planned seq scans of omp_session_files = server delta",
+		label: "omp_session_files: planned seq scans of both phases = server's seq_scan delta",
+		value: scanMatch("omp_session_files"),
+	},
+];
 
 /** Part and slice reads over the whole start by area, or "not measured" on a line written before areas existed. */
 const partsByArea = (area: Area) => (result: StartResult) => statements(result).partReadsByArea?.[area] ?? NOT_MEASURED;
@@ -234,6 +274,7 @@ const METRICS: Metric[] = [
 	{ label: "omp_session_files_parts seq_scan", value: scan("omp_session_files_parts", "seq_scan") },
 	{ label: "omp_session_files_parts idx_scan", value: scan("omp_session_files_parts", "idx_scan") },
 	{ label: "omp_session_files_ids seq_scan", value: scan("omp_session_files_ids", "seq_scan") },
+	{ label: "omp_session_leases seq_scan", value: scan("omp_session_leases", "seq_scan") },
 	{ label: "index scans: omp_session_files_pkey", value: index("omp_session_files_pkey") },
 	{ label: "index scans: omp_session_files_cpath", value: index("omp_session_files_cpath") },
 	{ label: "index scans: omp_session_files_parts_pkey", value: index("omp_session_files_parts_pkey") },
@@ -280,6 +321,17 @@ const METRICS: Metric[] = [
 				: NOT_MEASURED;
 		},
 	},
+	...SCAN_TABLES.flatMap(table => [
+		{
+			label: `${table}: planned seq scans up to the turn`,
+			value: (result: StartResult) => plannedScans(result, "upToTurn", table),
+		},
+		{
+			label: `${table}: planned seq scans during the turn`,
+			value: (result: StartResult) => plannedScans(result, "duringTurn", table),
+		},
+		{ label: `${table}: planned seq scans of both phases = server's seq_scan delta`, value: scanMatch(table) },
+	]),
 	...PHASE_METRICS.upToTurn,
 	...PHASE_METRICS.duringTurn,
 ];
@@ -348,12 +400,13 @@ export function report(baseFile: string, headFile: string): string {
 		const cells = SUMMARY.map(metric => `${show(b && metric.value(b))} / ${show(h && metric.value(h))}`);
 		out.push(`| ${name} | ${cells.join(" | ")} |`);
 	}
-	const byPhase = PHASE_METRICS.upToTurn;
+	const byPhase = [...PHASE_METRICS.upToTurn, ...PHASE_TABLE_WHOLE_START];
 	out.push(
 		"",
 		"## Up to the turn and during it",
 		"",
 		"The turn begins at the first model request. The opened session's subdirectory is its file's path without `.jsonl`.",
+		'The planned sequential scans of a phase read "not measured" unless both phases add up to the server\'s `seq_scan` delta over the whole start, shown beside them; that delta is the number a check uses.',
 		"",
 		`| Case | Phase | ${byPhase.map(metric => `${metric.short} (base / head)`).join(" | ")} |`,
 		`| --- | --- | ${byPhase.map(() => "---").join(" | ")} |`,
@@ -362,7 +415,7 @@ export function report(baseFile: string, headFile: string): string {
 		const b = base.get(name);
 		const h = head.get(name);
 		for (const phase of ["upToTurn", "duringTurn"] as const) {
-			const cells = PHASE_METRICS[phase].map(
+			const cells = [...PHASE_METRICS[phase], ...PHASE_TABLE_WHOLE_START].map(
 				metric => `${show(b && metric.value(b))} / ${show(h && metric.value(h))}`,
 			);
 			out.push(`| ${name} | ${PHASE_LABELS[phase]} | ${cells.join(" | ")} |`);

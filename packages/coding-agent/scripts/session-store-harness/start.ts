@@ -32,6 +32,9 @@ import {
 	FIXTURE_DIR_PREFIX,
 	type FixtureMeta,
 	HarnessError,
+	type Measured,
+	NOT_MEASURED,
+	type NotMeasured,
 	PRELOAD,
 	readFixtureMeta,
 	treePaths,
@@ -40,6 +43,7 @@ import {
 import { MOCK_MODEL, MOCK_PROVIDER, PARENT_PROMPT, startMockProvider, writeModelsYml } from "./mock-provider";
 import type { CounterDump, ListingRecord } from "./preload";
 import { type CountingProxy, type ProxyCounts, startCountingProxy } from "./proxy";
+import { compareSeqScans, ScanPlanner, type SeqScanPlans } from "./seq-scans";
 import { logSize, readStatements } from "./statement-log";
 
 export const START_CASES = [
@@ -58,10 +62,6 @@ export const DEFAULT_CASES: StartCase[] = [
 	"resume-other-project",
 	"session-id-current",
 ];
-
-/** What a count with no source reads, in the JSON and in the report. */
-export const NOT_MEASURED = "not measured";
-export type NotMeasured = typeof NOT_MEASURED;
 
 /** The store's tables whose scan counters a start reads. */
 const STORE_TABLES = [
@@ -118,9 +118,6 @@ interface ListingSummary {
 	keysVisitedByHelpers: number;
 	results: number;
 }
-
-/** A count, or "not measured" when the hook it reads was not installed in the build. */
-export type Measured = number | NotMeasured;
 
 export interface MemorySummary {
 	processes: number;
@@ -216,19 +213,10 @@ export interface StartResult {
 	/** Each count split up to the turn and during it; statements by phase are in `proxyStatements.phases` and `statementLog.phases`. */
 	phases: Record<PhaseName, PhaseCounts>;
 	/**
-	 * How the planned sequential scans of `phases` were found: the distinct
-	 * statements planned, those planned by their generic plan, those `EXPLAIN`
-	 * failed on (a few of them in `failedSamples`), and the runs no plan covers.
+	 * How the planned sequential scans of `phases` were found, and their check
+	 * against the server's delta in `scans`, table by table (`check`).
 	 */
-	seqScanPlans: {
-		statements: number;
-		explainFailed: number;
-		executionsNotExplained: number;
-		generic: number;
-		failedSamples: Array<{ sql: string; error: string }>;
-		/** The first statements whose plan scans a store table: the plan's scan lines and the runs in each phase. */
-		scanning: Array<{ sql: string; executions: [number, number]; plan: string[] }>;
-	};
+	seqScanPlans: SeqScanPlans;
 }
 
 /** The counts of one phase of a start. */
@@ -247,13 +235,14 @@ export interface PhaseCounts {
 	/** Rows of `omp_session_files` by area (proxy). */
 	rows: RowAreaPhase;
 	/**
-	 * Sequential scans of each store table the statements of the phase planned:
-	 * the `EXPLAIN` of each distinct statement after the start times its
-	 * executions in the phase, a parallel scan counted once per planned process
-	 * (leader and workers) as the server counts it. `scans` holds the server's
-	 * own total, which their sum should equal.
+	 * Sequential scans of each table the statements of the phase planned: the
+	 * `EXPLAIN` of each distinct statement after the start times its executions
+	 * in the phase, a parallel scan counted once per planned process (leader and
+	 * workers) as the server counts it. A table reads "not measured" unless every
+	 * statement naming it was planned and the planned sum of both phases equals
+	 * its `seq_scan` delta in `scans` (see `seqScanPlans.check`).
 	 */
-	plannedSeqScans: Record<string, number>;
+	plannedSeqScans: Record<string, Measured>;
 	memory: MemorySummary | NotMeasured;
 }
 
@@ -302,7 +291,7 @@ function planCase(meta: FixtureMeta, name: StartCase): CasePlan {
 	}
 }
 
-async function readScans(
+export async function readScans(
 	dsn: string,
 ): Promise<{ tables: Record<string, ScanCounts>; indexes: Record<string, IndexCounts> }> {
 	const client = connect(dsn);
@@ -442,7 +431,7 @@ export async function explainReads(
 }
 
 /** Wait until no backend of `database` is left, so its statistics are flushed; then a little longer. */
-async function awaitBackendsGone(adminDsn: string, database: string): Promise<void> {
+export async function awaitBackendsGone(adminDsn: string, database: string): Promise<void> {
 	const client = connect(adminDsn);
 	try {
 		const until = Date.now() + 20_000;
@@ -778,7 +767,7 @@ export function diffDumps(after: CounterDump, before: CounterDump): CounterDump 
 	};
 }
 
-/** The in-memory counts up to the turn (the preload's copy at SIGUSR2) and during it (the rest). */
+/** The in-memory counts up to the turn (the preload's copy as the first chat request left) and during it (the rest). */
 function memoryPhases(
 	dumps: CounterDump[],
 	mainPid: number,
@@ -799,164 +788,11 @@ function memoryPhases(
 	};
 }
 
-/** A statement the planned scan count can `EXPLAIN`: one DML or query statement naming a store table. */
-const STORE_TABLE_NAME = /\bomp_session_(?:files(?:_parts|_blobs|_refs|_ids)?|leases)\b/;
-const EXPLAINABLE = /^\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE)\b/i;
-/** Most distinct statement texts planned; the executions of any later one are counted as not explained. */
-const MAX_PLANNED_STATEMENTS = 2000;
-
-interface PlannedStatement {
-	params: (string | null)[];
-	/** The parameter type OIDs of the client's Parse message (0: left to the server). */
-	paramTypes: number[];
-	executions: [number, number];
-}
-
-function literal(value: string | null | undefined): string {
-	return value === null || value === undefined ? "NULL" : `'${value.replaceAll("'", "''")}'`;
-}
-
-interface ScanPlan {
-	/** Sequential scans by table, counted as `pg_stat_user_tables` counts them. */
-	scans: Record<string, number>;
-	/** The plan's scan lines and its `Workers Planned` line. */
-	lines: string[];
-}
-
-/**
- * The sequential scans of an `EXPLAIN` output by table. `pg_stat_user_tables`
- * counts a parallel scan once in each process that runs it, so a `Parallel Seq
- * Scan` counts 1 (the leader) plus the workers its `Gather` planned.
- */
-function seqScansOf(rows: Array<Record<string, string>>): ScanPlan {
-	const scans: Record<string, number> = {};
-	const lines: string[] = [];
-	let workers = 0;
-	for (const row of rows) {
-		const line = row["QUERY PLAN"] ?? String(Object.values(row)[0]);
-		const planned = /Workers Planned: (\d+)/.exec(line);
-		if (planned) {
-			workers = Number(planned[1]);
-			lines.push(line.trim());
-			continue;
-		}
-		const match = /(Parallel )?Seq Scan on (?:"?public"?\.)?"?(\w+)"?/.exec(line);
-		if (!match) continue;
-		scans[match[2]] = (scans[match[2]] ?? 0) + (match[1] ? 1 + workers : 1);
-		lines.push(line.trim());
-	}
-	return { scans, lines };
-}
-
-/**
- * The planned sequential scans of the store's tables in each phase (see
- * {@link PhaseCounts.plannedSeqScans}). Each statement is prepared with the
- * parameter types its client's Parse gave (`unknown` where it left one to the
- * server, so the server infers it as it did then) and planned by `EXPLAIN
- * EXECUTE` with the values of its first run (a custom plan, as the server makes
- * for a statement's first runs), or, when a value was sent in binary or the
- * custom plan fails, by its generic plan (`plan_cache_mode =
- * force_generic_plan`, every value NULL).
- */
-async function planSeqScans(
-	dsn: string,
-	plans: ReadonlyMap<string, PlannedStatement>,
-	executionsNotExplained: number,
-): Promise<{ perPhase: [Record<string, number>, Record<string, number>]; meta: StartResult["seqScanPlans"] }> {
-	const perPhase: [Record<string, number>, Record<string, number>] = [{}, {}];
-	const meta: StartResult["seqScanPlans"] = {
-		statements: plans.size,
-		explainFailed: 0,
-		executionsNotExplained,
-		generic: 0,
-		failedSamples: [],
-		scanning: [],
-	};
-	const typeNames = new Map<number, string>([[0, "unknown"]]);
-	// One connection (`max: 1`), so a statement's PREPARE, EXPLAIN EXECUTE and DEALLOCATE share it.
-	const client = connect(dsn);
-	const typeName = async (oid: number): Promise<string> => {
-		let name = typeNames.get(oid);
-		if (name === undefined) {
-			const [row] = (await client.unsafe("SELECT format_type($1::oid, NULL) AS name", [oid])) as Array<{
-				name: string;
-			}>;
-			name = row.name;
-			typeNames.set(oid, name);
-		}
-		return name;
-	};
-	try {
-		let index = 0;
-		for (const [sql, entry] of plans) {
-			let plan: ScanPlan;
-			const name = `harness_plan_${index++}`;
-			try {
-				if (/;\s*\S/.test(sql)) throw new Error("more than one statement");
-				const count = Math.max(
-					entry.paramTypes.length,
-					entry.params.length,
-					...[...sql.matchAll(/\$(\d+)/g)].map(match => Number(match[1])),
-				);
-				if (count === 0) {
-					plan = seqScansOf(await client.unsafe(`EXPLAIN ${sql}`));
-				} else {
-					const types: string[] = [];
-					for (let i = 0; i < count; i++) types.push(await typeName(entry.paramTypes[i] ?? 0));
-					await client.unsafe(`PREPARE ${name} (${types.join(", ")}) AS ${sql}`);
-					try {
-						const binary = entry.params.some(value => value?.startsWith("<binary "));
-						let custom: ScanPlan | undefined;
-						if (!binary) {
-							const values = Array.from({ length: count }, (_, i) => literal(entry.params[i]));
-							custom = await client
-								.unsafe(`EXPLAIN EXECUTE ${name} (${values.join(", ")})`)
-								.then(seqScansOf, () => undefined);
-						}
-						if (custom) plan = custom;
-						else {
-							await client.unsafe("SET plan_cache_mode = force_generic_plan");
-							try {
-								plan = seqScansOf(
-									await client.unsafe(`EXPLAIN EXECUTE ${name} (${Array(count).fill("NULL").join(", ")})`),
-								);
-							} finally {
-								await client.unsafe("RESET plan_cache_mode");
-							}
-							meta.generic++;
-						}
-					} finally {
-						await client.unsafe(`DEALLOCATE ${name}`);
-					}
-				}
-			} catch (err) {
-				meta.explainFailed++;
-				meta.executionsNotExplained += entry.executions[0] + entry.executions[1];
-				if (meta.failedSamples.length < 5) {
-					meta.failedSamples.push({ sql: sql.slice(0, 300), error: (err as Error).message });
-				}
-				continue;
-			}
-			if (Object.keys(plan.scans).some(table => STORE_TABLE_NAME.test(table)) && meta.scanning.length < 10) {
-				meta.scanning.push({ sql: sql.slice(0, 300), executions: entry.executions, plan: plan.lines });
-			}
-			for (const phase of [0, 1] as const) {
-				for (const [table, count] of Object.entries(plan.scans)) {
-					perPhase[phase][table] = (perPhase[phase][table] ?? 0) + count * entry.executions[phase];
-				}
-			}
-		}
-	} finally {
-		await client.close();
-	}
-	return { perPhase, meta };
-}
-
 /** The counts of each phase, from each source's split. */
 function phaseCounts(parts: {
 	roundTrips: Record<PhaseName, PhaseCounts["roundTrips"]>;
 	rows: Record<PhaseName, RowAreaPhase>;
-	plannedSeqScans: [Record<string, number>, Record<string, number>];
+	plannedSeqScans: [Record<string, Measured>, Record<string, Measured>];
 	memory: Record<PhaseName, MemorySummary | NotMeasured>;
 }): Record<PhaseName, PhaseCounts> {
 	const one = (name: PhaseName, index: Phase): PhaseCounts => ({
@@ -1022,22 +858,13 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
 		// The first few distinct reads of the id table, with their values, for EXPLAIN after the start.
 		const idSamples: Array<{ sql: string; params: (string | null)[] }> = [];
 		// Each distinct statement on a store table, with its executions by phase, for the planned scans.
-		const plans = new Map<string, PlannedStatement>();
-		let executionsNotPlanned = 0;
+		const scanPlanner = new ScanPlanner();
 		proxy = await startCountingProxy({
 			upstreamHost: admin.hostname === "localhost" ? "127.0.0.1" : admin.hostname,
 			upstreamPort: Number(admin.port || 5432),
 			onStatement: statement => {
 				tally.add(statement.sql, statement.params, statement.rows, statement.phase);
-				if (EXPLAINABLE.test(statement.sql) && STORE_TABLE_NAME.test(statement.sql)) {
-					let entry = plans.get(statement.sql);
-					if (!entry && plans.size < MAX_PLANNED_STATEMENTS) {
-						entry = { params: statement.params, paramTypes: statement.paramTypes, executions: [0, 0] };
-						plans.set(statement.sql, entry);
-					}
-					if (entry) entry.executions[statement.phase]++;
-					else executionsNotPlanned++;
-				}
+				scanPlanner.add(statement);
 				const kind = classifyStatement(statement.sql);
 				if (
 					(kind === "idsKeyed" || kind === "idsOtherRead") &&
@@ -1065,6 +892,8 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
 			OMP_SESSION_STORAGE: "sql",
 			OMP_SESSION_SQL_DSN_FILE: dsnFile,
 			OMP_STORE_HARNESS_OUT: outDir,
+			// The preload copies its counters as the first chat request to this origin leaves.
+			OMP_STORE_HARNESS_MOCK_URL: `http://127.0.0.1:${mock.port}`,
 			...plan.env,
 		});
 		const deadline = Date.now() + options.timeoutSec * 1000;
@@ -1088,19 +917,15 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
 			{ cwd: meta.roleCwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
 		);
 		const child = proc;
-		// The turn begins as the mock provider hears the first model request: the proxy's statements from then on,
-		// the server log from its size then, and the preload's counters from its copy at SIGUSR2 are the turn's.
+		// The turn begins as the mock provider hears the first model request: the proxy's statements from then on and
+		// the server log from its size then are the turn's. The preload's counters split in the child itself, as its
+		// first chat request leaves (its fetch wrapper; see preload.ts).
 		markTurn = () => {
 			turn.started = true;
 			turn.atMs = Math.round(performance.now() - spawnedAt);
 			proxy?.markTurn();
 			countsAtTurn = proxy?.counts();
 			if (options.serverLog) turn.logOffset = logSize(options.serverLog);
-			try {
-				child.kill("SIGUSR2");
-			} catch {
-				// Gone already: its counters then hold no copy, and the turn's in-memory counts read "not measured".
-			}
 		};
 		const stderrText = new Response(child.stderr).text();
 		let peakRssKb = 0;
@@ -1167,7 +992,11 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
 		const scansAfter = await readScans(runDsn);
 		const idsExplain =
 			idSamples.length > 0 ? await explainReads(runDsn, idSamples) : "no read of omp_session_files_ids";
-		const seqScans = await planSeqScans(runDsn, plans, executionsNotPlanned);
+		const scans = scanDelta(scansBefore.tables, scansAfter.tables);
+		const seqScans = compareSeqScans(
+			await scanPlanner.plan(runDsn),
+			Object.fromEntries(Object.entries(scans).map(([table, counts]) => [table, counts.seq_scan])),
+		);
 		const counts = proxy.counts();
 		const sessionFile = typeof state?.sessionFile === "string" ? state.sessionFile : undefined;
 		const sessionId = typeof state?.sessionId === "string" ? state.sessionId : undefined;
@@ -1249,7 +1078,7 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
 			statementLog,
 			sessionRows: rowOwners.summary(),
 			idsExplain,
-			scans: scanDelta(scansBefore.tables, scansAfter.tables),
+			scans,
 			indexes: indexDelta(scansBefore.indexes, scansAfter.indexes),
 			memory: summarizeCounters(dumps, child.pid, context),
 			turn,
@@ -1259,7 +1088,7 @@ export async function runStart(options: StartOptions): Promise<StartResult> {
 				plannedSeqScans: seqScans.perPhase,
 				memory: memoryPhases(dumps, child.pid, context, turn.started),
 			}),
-			seqScanPlans: seqScans.meta,
+			seqScanPlans: seqScans.seqScanPlans,
 		};
 	} finally {
 		if (proc && proc.exitCode === null && proc.signalCode === null) {

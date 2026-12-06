@@ -27,10 +27,11 @@
  *
  * A subagent runs in this same process, so its store calls are counted with
  * the parent's. At exit the counters are written to
- * `$OMP_STORE_HARNESS_OUT/counters-<pid>.json`. When the start driver sends
- * SIGUSR2 (as the mock provider receives the first model request), the
- * counters are copied as they stand then (`beforeTurn` in the dump), so each
- * count splits into up to the turn and during it.
+ * `$OMP_STORE_HARNESS_OUT/counters-<pid>.json`. When `$OMP_STORE_HARNESS_MOCK_URL`
+ * names the mock provider, a wrapper of `fetch` copies the counters once, as
+ * the first chat-completions request to it leaves (`beforeTurn` in the dump):
+ * the moment the proxy and the server log split at, seen from the child, so
+ * each count splits into up to the turn and during it.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -79,7 +80,7 @@ export interface CounterDump {
 	 * hook is missing is "not measured".
 	 */
 	hooks: Record<string, true>;
-	/** The counters as they stood when SIGUSR2 marked the turn; absent when no turn was marked. */
+	/** The counters as they stood when the first chat request left; absent when none did. */
 	beforeTurn?: CounterDump;
 }
 
@@ -450,7 +451,7 @@ class StoreCounters {
 	/** The counters as they stood at the turn's mark. */
 	beforeTurn: CounterDump | undefined;
 
-	/** Copy the counters as they stand now, once: the start driver's mark of the first model request. */
+	/** Copy the counters as they stand now, once: the first chat request is leaving. */
 	markTurn(): void {
 		this.beforeTurn ??= structuredClone(this.dump());
 	}
@@ -496,10 +497,36 @@ Bun.plugin({
 	},
 });
 
+/** Whether `input` asks for chat completions at `origin`. */
+function isChatRequest(input: Parameters<typeof fetch>[0], origin: string): boolean {
+	try {
+		const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+		return url.origin === origin && url.pathname.endsWith("/chat/completions");
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Wrap `fetch` so that the counters are copied once, synchronously, as the
+ * first chat-completions request to `mockUrl`'s origin is made, before it is
+ * handed to the network: a store call after it, however soon, is the turn's.
+ * Every request then goes on to the real `fetch` as it was.
+ */
+function installTurnMark(mockUrl: string | undefined): void {
+	if (!mockUrl) return;
+	const origin = new URL(mockUrl).origin;
+	const original = globalThis.fetch;
+	const wrapped = (...args: Parameters<typeof fetch>): ReturnType<typeof fetch> => {
+		if (counters.beforeTurn === undefined && isChatRequest(args[0], origin)) counters.markTurn();
+		return original(...args);
+	};
+	globalThis.fetch = Object.assign(wrapped, { preconnect: original.preconnect }) as typeof fetch;
+}
+
 const outDir = process.env.OMP_STORE_HARNESS_OUT;
 if (outDir) {
-	// Installed only under the start driver, which sends it when the mock provider hears the first model request.
-	process.on("SIGUSR2", () => counters.markTurn());
+	installTurnMark(process.env.OMP_STORE_HARNESS_MOCK_URL);
 	process.on("exit", () => {
 		try {
 			fs.mkdirSync(outDir, { recursive: true });
