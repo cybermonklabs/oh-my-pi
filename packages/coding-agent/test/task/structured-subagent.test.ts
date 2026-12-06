@@ -16,7 +16,11 @@ import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolv
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BeforeSubagentSpawnEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	BeforeSubagentSpawnEvent,
+	ExtensionPathEntry,
+	PreparedExtension,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import {
 	artifactsDirsFromRegistry,
 	resetRegisteredArtifactDirsForTests,
@@ -497,9 +501,15 @@ describe("structured subagent dispatch", () => {
 	it("suppresses plan capability sources while preserving non-plan propagation", async () => {
 		mockDiscovery();
 		const mcpManager = {};
-		const extensionPaths = ["/plugins/example.ts"];
-		const preparedExtensions = [
-			{ path: extensionPaths[0], resolvedPath: extensionPaths[0], factory: () => {}, error: null },
+		const extensionPaths: ExtensionPathEntry[] = [{ path: "/plugins/example.ts", scope: "project" }];
+		const preparedExtensions: PreparedExtension[] = [
+			{
+				path: extensionPaths[0].path,
+				scope: "project",
+				resolvedPath: extensionPaths[0].path,
+				factory: () => {},
+				error: null,
+			},
 		];
 		const customToolPaths = [{ path: "/tools/example.ts", source: "project" }];
 		const sources = { mcpManager, extensionPaths, customToolPaths };
@@ -546,7 +556,9 @@ describe("structured subagent dispatch", () => {
 
 	it("forwards a restricted parent's extension-tool opt-in to its children (#20291)", async () => {
 		mockDiscovery();
-		const preparedExtensions = [{ path: "<inline-0>", resolvedPath: "<inline-0>", factory: () => {}, error: null }];
+		const preparedExtensions: PreparedExtension[] = [
+			{ path: "<inline-0>", scope: "inline", resolvedPath: "<inline-0>", factory: () => {}, error: null },
+		];
 		const options = captureDispatch();
 		for (const runSession of [
 			Object.assign(session(), { preparedExtensions, restrictToolNames: true, allowRestrictedExtensionTools: true }),

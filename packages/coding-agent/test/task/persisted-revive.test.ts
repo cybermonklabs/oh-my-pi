@@ -409,6 +409,7 @@ describe("persisted subagent revival", () => {
 		const blockedPath = path.join(cwd, "blocked.txt");
 		const policy: PreparedExtension = {
 			path: "<owner-policy>",
+			scope: "inline",
 			resolvedPath: "<owner-policy>",
 			factory: pi => {
 				pi.registerTool({
@@ -448,6 +449,7 @@ describe("persisted subagent revival", () => {
 		const cwd = makeTempDir();
 		const toolExtension: PreparedExtension = {
 			path: "<owner-tools>",
+			scope: "inline",
 			resolvedPath: "<owner-tools>",
 			factory: pi => {
 				pi.registerTool({

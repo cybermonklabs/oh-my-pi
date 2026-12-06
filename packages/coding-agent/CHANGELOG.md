@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Extension discovery and session path outputs now use `{ path, scope }` entries, and `PreparedExtension.scope` is required; legacy string paths and scopeless prepared inputs remain accepted ([#<SCOPE_PR>](https://github.com/can1357/oh-my-pi/pull/<SCOPE_PR>) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed providers routed through an auth gateway (`transport: pi-native`) losing their gateway-listed models after a restart loaded them from the model cache ([#21930](https://github.com/can1357/oh-my-pi/issues/21930))

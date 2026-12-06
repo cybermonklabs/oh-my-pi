@@ -61,7 +61,12 @@ import { type OverlayLayers, Settings } from "../config/settings";
 
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { PreparedExtension } from "../extensibility/extensions/types";
+import {
+	type ExtensionPathEntry,
+	type PreparedExtension,
+	type PreparedExtensionInput,
+	toExtensionPathEntry,
+} from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
@@ -636,9 +641,9 @@ export interface ExecutorOptions {
 	 * extension FS scan in the subagent; the subagent then re-binds each
 	 * extension against its own `ExtensionAPI` (cwd, eventBus, runtime).
 	 */
-	preloadedExtensionPaths?: string[];
-	/** Parent-imported extension factories rebound to the child runtime. */
-	preloadedPreparedExtensions?: readonly PreparedExtension[];
+	preloadedExtensionPaths?: readonly (string | ExtensionPathEntry)[];
+	/** Parent-imported factories; host-built inputs without scope are explicit. */
+	preloadedPreparedExtensions?: readonly PreparedExtensionInput[];
 	/**
 	 * Parent's discovered custom-tool source paths. Forwarded to skip the
 	 * `.omp/tools/` FS scan in the subagent; the subagent then re-binds each
@@ -731,6 +736,15 @@ export interface ExecutorOptions {
 	deferIrcWakeRelease?: (release: () => void) => void;
 	/** Internal cleanup grace override for deterministic lifecycle tests. */
 	cleanupGraceMs?: number;
+}
+
+/** Executor inputs after the public boundary has normalized extension sources. */
+export interface SubagentRunOptions extends Omit<
+	ExecutorOptions,
+	"preloadedExtensionPaths" | "preloadedPreparedExtensions"
+> {
+	preloadedExtensionPaths?: readonly ExtensionPathEntry[];
+	preloadedPreparedExtensions?: readonly PreparedExtension[];
 }
 
 function parseStringifiedJson(value: unknown): unknown {
@@ -5151,6 +5165,26 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 	};
 }
 
+function isScopedPath(entry: string | ExtensionPathEntry): entry is ExtensionPathEntry {
+	return typeof entry !== "string" && entry.scope !== undefined;
+}
+
+function isScopedPrepared(prepared: PreparedExtensionInput): prepared is PreparedExtension {
+	return prepared.scope !== undefined;
+}
+
+/** Normalize before worker placement, without copying already-canonical lists. */
+function withExtensionEntries(options: ExecutorOptions): SubagentRunOptions {
+	const { preloadedExtensionPaths: paths, preloadedPreparedExtensions: prepared } = options;
+	return {
+		...options,
+		preloadedExtensionPaths:
+			!paths || paths.every(isScopedPath) ? paths : paths.map(entry => toExtensionPathEntry(entry)),
+		preloadedPreparedExtensions:
+			!prepared || prepared.every(isScopedPrepared) ? prepared : prepared.map(entry => toExtensionPathEntry(entry)),
+	};
+}
+
 /**
  * Run a single agent. On the main thread with worker mode on, the pool places the whole run
  * on this thread or in a pooled subagent worker (the child session is homed where it runs),
@@ -5159,20 +5193,21 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
-	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
-	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
+	const run = withExtensionEntries(options);
+	const pool = isMainThread() && run.settings ? subagentWorkerPool(run.settings) : undefined;
+	return pool ? runSubprocessPlaced(pool, run, runSubprocessOnThisThread) : runSubprocessOnThisThread(run);
 }
 
 /** A routed {@link runSubprocess} call as it crosses into a worker. */
 export interface SubagentRunRequest {
 	/** The caller's options, after `bridgeIntegrationOptions`. */
-	readonly options: ExecutorOptions;
+	readonly options: SubagentRunOptions;
 	/** Root compaction thresholds tagged on `options.settings` (a symbol property, which never crosses). */
 	readonly rootThresholds: RootCompactionThresholds | undefined;
 }
 
 /** Package `options` for a worker, carrying what the settings' symbol tag holds explicitly. */
-export function subagentRunRequest(options: ExecutorOptions): SubagentRunRequest {
+export function subagentRunRequest(options: SubagentRunOptions): SubagentRunRequest {
 	const settings: SubagentChainSettings | undefined = options.settings;
 	return { options, rootThresholds: settings?.[kRootCompactionThresholds] };
 }
@@ -5188,7 +5223,7 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
  * Run a single agent on the calling thread: create the child session here, drive and
  * monitor it, and finalize its lifecycle. {@link runSubprocess} routes here.
  */
-async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<SingleResult> {
+async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<SingleResult> {
 	const {
 		cwd,
 		agent,
