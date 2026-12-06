@@ -3048,6 +3048,144 @@ describe("AgentSession: interleavings at the branch window", () => {
 		expect(displayed).toHaveLength(1);
 	}, 30_000);
 
+	it("filter put-back: abort between a hidden take's claim and its claim callback leaves the card in the request only", async () => {
+		const { manager } = await seededSessionFile();
+		const model = recordingModel(noWindow);
+		const { session } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			settings: { "retry.modelFallback": false },
+			...model.options,
+		});
+		const advice = "Advice the claim sends before abort's advisor move runs";
+		const external = vi.spyOn(session.agent, "emitExternalEvent");
+		const displayed: AgentMessage[] = [];
+		session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "custom" &&
+				event.message.customType === "advisor" &&
+				event.message.content === advice
+			) {
+				displayed.push(event.message);
+			}
+		});
+		const atCleanup = Promise.withResolvers<void>();
+		const resumeAbort = Promise.withResolvers<void>();
+		holds.push(resumeAbort.resolve);
+		const onTaskAborted = session.goalRuntime.onTaskAborted.bind(session.goalRuntime);
+		// Abort awaits the returned promise directly, so it resumes in the first microtask after the claim resolves it.
+		vi.spyOn(session.goalRuntime, "onTaskAborted").mockImplementationOnce(options => {
+			atCleanup.resolve(onTaskAborted(options));
+			return resumeAbort.promise;
+		});
+		const aborted = session.abort();
+		await reached(atCleanup.promise, "abort to finish its cancellation and goal cleanup before its advisor move");
+		const realPrompt = Agent.prototype.prompt as AgentPromptSignature;
+		const claimThenResumeAbort: AgentPromptSignature = function (input, imagesOrOptions, options) {
+			const claimed = realPrompt.call(this, input, imagesOrOptions, options);
+			// Queued ahead of the claim loop's one-microtask probe, before the claim callback marks the batch.
+			resumeAbort.resolve();
+			return claimed;
+		};
+		vi.spyOn(session.agent, "prompt").mockImplementationOnce(claimThenResumeAbort);
+		session.queueDeferredMessage({
+			role: "custom",
+			customType: "advisor",
+			content: advice,
+			display: true,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		await reached(aborted, "abort's advisor move to run between the claim and its callback");
+		await reached(session.waitForIdle(), "the claimed hidden turn to settle");
+		expect(claims).toEqual(["prompt"]);
+		expect(model.requests).toHaveLength(1);
+		expect(model.texts()[0]?.filter(text => text === advice)).toHaveLength(1);
+		// The claim's own message event shows the card once; preserved advice would add an external message event.
+		expect(displayed).toEqual([expect.objectContaining({ display: true, attribution: "agent" })]);
+		expect(
+			external.mock.calls.filter(
+				([event]) =>
+					event.type === "message_end" &&
+					event.message.role === "custom" &&
+					event.message.customType === "advisor" &&
+					event.message.content === advice,
+			),
+		).toHaveLength(0);
+		await reached(manager.flush(), "the claimed card's transcript entry to reach disk");
+		expect(
+			(await sessionFileText(session.sessionFile)).split("\n").filter(line => line.includes(advice)),
+		).toHaveLength(1);
+
+		await reached(session.prompt(AFTER), "the next explicit prompt to read the delivered card once");
+		await reached(session.waitForIdle(), "the next explicit turn to settle");
+		expect(model.requests).toHaveLength(2);
+		expect(model.texts()[1]?.filter(text => text === advice)).toHaveLength(1);
+		expect(displayed).toHaveLength(1);
+	}, 30_000);
+
+	it("filter put-back: a filtered marked occurrence leaves with its stale mark while a fresh use goes out once", async () => {
+		const { manager, retained } = await seededSessionFile();
+		const window = holdDrainWindow();
+		const move = holdBeforeFirstEntryMove(manager);
+		const model = recordingModel(window);
+		const { session, modelRegistry } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			settings: { "retry.modelFallback": false },
+			...model.options,
+		});
+		const text = "One Vibe context object marked before a filter and used again after it";
+		const otherText = "Other input of the take that holds the marked occurrence";
+		const reused = {
+			role: "custom" as const,
+			customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+			content: text,
+			display: false,
+			attribution: "agent" as const,
+			timestamp: Date.now(),
+		};
+		session.setVibeModeState({ enabled: true });
+		// Taken before the branch clears the queue, then put back with a mark inside its window.
+		const oldKey = holdMissingKey(modelRegistry);
+		session.queueDeferredMessage(reused);
+		await reached(oldKey.reached, "the old take to hold the object before the branch");
+		const branched = rejection(session.branch(retained));
+		await reached(window.reached, "the first-entry branch to clear the queue and stop in its recorder drain");
+		oldKey.fail();
+		await reached(session.waitForIdle(), "the old take to put back a marked occurrence inside the window");
+		expectNoRunInWindow(session, model);
+		window.release();
+
+		await reached(move.reached, "the generation to move before the manager swaps sessions");
+		const markedKey = holdNextKeyLookup(modelRegistry);
+		queueDeferredProbe(session, otherText);
+		await reached(markedKey.reached, "a take on the new generation to hold the marked occurrence and its own input");
+		session.setVibeModeState(undefined);
+		// The same object queued after the filter is a fresh use. Its own take fails before its prompt takes the
+		// queue, so it goes back unmarked and the marked take's prompt takes it as later input.
+		const freshKey = holdMissingKey(modelRegistry);
+		session.queueDeferredMessage(reused);
+		await reached(freshKey.reached, "a later take to hold a fresh use of the same object");
+		await failKeyAndUnwind(freshKey.fail, "the fresh use to go back to the queue while the marked take is held");
+		expectNoRunInWindow(session, model);
+		move.release();
+		await reached(branched, "the first-entry branch to install and make the old mark stale");
+		expect(await branched).toBeUndefined();
+
+		markedKey.release();
+		await reached(session.waitForIdle(), "the marked take to claim with the fresh use as later input");
+		expectNoClaimsInWindow(model);
+		expect(claims).toEqual(["prompt"]);
+		expect(model.requests).toHaveLength(1);
+		const [request] = model.texts();
+		expect(request).toContain(otherText);
+		// The filtered occurrence leaves with its stale mark; the fresh use, later in the claim, keeps its place.
+		expect(request?.at(-1)).toBe(text);
+		expect(request?.filter(part => part === text)).toHaveLength(1);
+	}, 30_000);
+
 	it("branch: two failed hidden batches are restored in reverse failure order when the branch throws", async () => {
 		const { manager, abandoned } = await seededSessionFile();
 		const failure = new Error("Recorder drain failed before the session switch");
