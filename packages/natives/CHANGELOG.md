@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the bash tool's built-in `sed` reading `\u` and `\U` in a regex, and `\b` in a bracket expression, as escapes where GNU sed reads the letters, and matching bracket ranges under `I` in the C locale differently from GNU sed ([#21925](https://github.com/can1357/oh-my-pi/pull/21925) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the builtin `grep` and `sed` searching `[:alpha:]` written without its outer brackets (in `sed` unless `POSIXLY_CORRECT` is set, as in GNU sed), and `grep` searching a collating element GNU refuses, such as `[[.é.]]`, or `[[=é=]]` in the C and C.UTF-8 locales; both now stop with GNU's error
 
 ## [19.4.5] - 2026-12-05
 

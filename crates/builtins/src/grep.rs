@@ -972,6 +972,17 @@ fn build_matcher(
 			.map_err(|error| engine_error_message(&error));
 	}
 
+	// glibc compiles each pattern in turn, and GNU's dfa reads them all after,
+	// so a collating element is checked with each pattern and a class name
+	// without its outer brackets once every pattern compiled.
+	let collation_rules =
+		patterns.iter().any(|pattern| pattern.contains('[')) && has_collation_rules(host);
+	let check_class_syntax = || {
+		patterns
+			.iter()
+			.try_for_each(|pattern| bre::check_class_syntax(pattern, case, encoding))
+			.map_err(|error| error.gnu_message().to_owned())
+	};
 	// In a UTF-8 locale the letter classes hold the letters that are not
 	// ASCII, where the patterns of the search (`-e` and `-f`) build with them
 	// together within `UTF8_CLASSES_SIZE_LIMIT`; elsewhere every pattern is
@@ -990,11 +1001,14 @@ fn build_matcher(
 		let translated: Vec<String> = patterns
 			.iter()
 			.map(|pattern| {
-				bre::bre_to_ere(pattern, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, case, encoding)
-					.map(|ere| for_locale(bre::fold_dotless_i(ere.into(), utf8_fold).into_owned(), utf8))
+				let translated =
+					bre::bre_to_ere(pattern, bre::Backrefs::Unsupported, bre::StackedRepeats::Allowed, case, encoding)?;
+				bre::check_collating_elements(pattern, collation_rules, case, encoding)?;
+				Ok(for_locale(bre::fold_dotless_i(translated.into(), utf8_fold).into_owned(), utf8))
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|error: bre::BreError| error.gnu_message().to_owned())?;
+		check_class_syntax()?;
 		if locale_utf8
 			&& let Some(letters) = utf8_letter_patterns(&translated, ignore_case)
 			&& let Ok(matcher) =
@@ -1005,31 +1019,39 @@ fn build_matcher(
 		return build_default_matcher(&builder, &translated, patterns, utf8).map(Engine::Rust);
 	}
 
-	let patterns = patterns
+	let translated = patterns
 		.iter()
 		.map(|pattern| {
-			bre::ere_to_rust(pattern, true, case, encoding)
-				.map(|ere| {
-					if utf8 {
-						bre::fold_dotless_i(ere, utf8_fold)
-					} else {
-						for_locale(ere.into_owned(), false).into()
-					}
-				})
-				.map_err(|error| error.gnu_message().to_owned())
+			let translated = bre::ere_to_rust(pattern, true, case, encoding)?;
+			bre::check_collating_elements(pattern, collation_rules, case, encoding)?;
+			Ok(if utf8 {
+				bre::fold_dotless_i(translated, utf8_fold)
+			} else {
+				for_locale(translated.into_owned(), false).into()
+			})
 		})
-		.collect::<Result<Vec<_>, _>>()?;
+		.collect::<Result<Vec<_>, bre::BreError>>()
+		.map_err(|error| error.gnu_message().to_owned())?;
+	check_class_syntax()?;
 	if locale_utf8
-		&& let Some(letters) = utf8_letter_patterns(&patterns, ignore_case)
+		&& let Some(letters) = utf8_letter_patterns(&translated, ignore_case)
 		&& let Ok(matcher) = utf8_classes_builder(&builder).build_many(&letters)
 	{
 		return Ok(Engine::Rust(matcher));
 	}
 
 	builder
-		.build_many(&patterns)
+		.build_many(&translated)
 		.map(Engine::Rust)
 		.map_err(|error| engine_error_message(&error))
+}
+
+/// Whether the shell's `LC_COLLATE` has collation rules, as glibc reads a
+/// collating element by them: C, POSIX and C.UTF-8 have none, and GNU reads a
+/// locale the system cannot load as C.
+fn has_collation_rules(host: &Host) -> bool {
+	locale::shell_locale(host, "LC_COLLATE").and_then(locale::parse_locale_name).is_some()
+		&& !locale::collation_locale_failed(host)
 }
 
 /// The selected records and any binary-match notice for one input.
