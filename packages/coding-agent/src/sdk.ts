@@ -6311,7 +6311,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						const discoveredScope = enabledScopes.get(resolvedPath);
 						return discoveredScope === "explicit"
 							? discoveredScope
-							: (callerExtensionScopes?.get(resolvedPath) ?? discoveredScope);
+							: discoveredScope;
 					};
 					for (let index = 0; index < forwardableExtensionPaths.length; index++) {
 						const entry = forwardableExtensionPaths[index];
