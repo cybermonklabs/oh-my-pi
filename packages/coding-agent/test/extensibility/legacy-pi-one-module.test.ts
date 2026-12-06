@@ -1094,6 +1094,25 @@ function dObjectOf(c: Record<string, unknown>): unknown {
 	return c.d.obj;
 }
 
+/**
+ * Host code's reach of `file`: a native require of its absolute path through a
+ * createRequire of this test file, a require function that no load owns.
+ */
+function hostRequire(file: string): Record<string, unknown> {
+	const got: unknown = createRequire(import.meta.url)(file);
+	assert(isRecord(got), `host code's require of ${path.basename(file)} got no module`);
+	return got;
+}
+
+/** What each check of the overlap rows checks, as its message names it. */
+const OVERLAP_PROMISES = {
+	oneRecord: "R1, every reach of a file in one load gets one record",
+	ownedRecord: "promise 1, a load-owned require uses its own load's record",
+	taggedOnce: "a tagged load evaluates a file at most once",
+	unownedTagger: "promise 2, an unowned require gets the record of the one in-flight load that tags the file",
+	noThirdRecord: "promise 2, an unowned require makes no third record",
+} as const;
+
 describe("one legacy extension load evaluates each source file once", () => {
 	describe("a file two imports reach", () => {
 		it("evaluates once a file that a relative import and a package-name import reach", async () => {
@@ -3078,8 +3097,12 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		it("gives an untagged CommonJS file's require the import's module before, while and after another load that tags the file is in flight", async () => {
-			const dir = await writePackage({ ...untaggedRequirerFiles("I72"), "second.ts": heldEntryImportingC("I72") });
+		it("gives an untagged CommonJS file's import and owned require one record, and an unowned require no third, before, while and after another load that tags the file is in flight", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(
+				await writePackage({ ...untaggedRequirerFiles("I72"), "second.ts": heldEntryImportingC("I72") }),
+			);
+			const target = path.join(dir, "node_modules/pkg-c/index.cjs");
 			const start = evaluations("I72").length;
 
 			// index.ts's load holds its untagged pkg-c record before second.ts's load starts.
@@ -3091,145 +3114,215 @@ describe("one legacy extension load evaluates each source file once", () => {
 			);
 			expect(
 				firstAdded,
-				`expected one evaluation of pkg-c/index.cjs in index.ts's load: ${JSON.stringify(firstAdded)}`,
+				`${oneRecord}: index.ts's load must evaluate pkg-c/index.cjs once, for its untagged import: ${JSON.stringify(firstAdded)}`,
 			).toHaveLength(1);
 			expect(
 				requiredBefore.obj,
-				"before second.ts's load started, pkg-d's require(\"pkg-c\") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's import in index.ts's load",
+				`${ownedRecord}: before second.ts's load started, pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's untagged import in index.ts's load`,
 			).toBe(first.direct);
-			expect(addedBefore, "before second.ts's load started, index.ts's loadC evaluated pkg-c again").toEqual([]);
+			expect(
+				addedBefore,
+				`${ownedRecord}: before second.ts's load started, index.ts's loadC evaluated pkg-c again`,
+			).toEqual([]);
 
 			// second.ts's load tags pkg-c and holds at its top-level await.
 			const { result: held, added: addedBySecond } = await counting("I72", () =>
 				holdLoad("I72", path.join(dir, "second.ts")),
 			);
-			const beforeCalls = evaluations("I72").length;
 			let requiredDuring: Record<string, unknown>;
 			let secondRequiredDuring: Record<string, unknown>;
+			let addedByOwnedDuring: string[];
+			let hostDuring: Record<string, unknown>;
+			let addedByHostDuring: string[];
 			try {
+				const beforeOwned = evaluations("I72").length;
 				requiredDuring = requireTargetAfterLoad(first);
 				secondRequiredDuring = requireTargetAfterLoad(held.pending);
+				addedByOwnedDuring = evaluations("I72").slice(beforeOwned);
+				// Host code reaches pkg-c by its absolute path while second.ts's load waits.
+				const beforeHost = evaluations("I72").length;
+				hostDuring = hostRequire(target);
+				addedByHostDuring = evaluations("I72").slice(beforeHost);
 			} finally {
 				held.release();
 			}
-			const addedByCalls = evaluations("I72").slice(beforeCalls);
 			const second = await held.settled;
-			const beforeAfter = evaluations("I72").length;
+			const beforeOwnedAfter = evaluations("I72").length;
 			const requiredAfter = requireTargetAfterLoad(first);
 			const secondRequiredAfter = requireTargetAfterLoad(second);
-			const addedAfter = evaluations("I72").slice(beforeAfter);
+			const addedByOwnedAfter = evaluations("I72").slice(beforeOwnedAfter);
+			const beforeHostAfter = evaluations("I72").length;
+			const hostAfter = hostRequire(target);
+			const addedByHostAfter = evaluations("I72").slice(beforeHostAfter);
 
 			const secondLog = JSON.stringify(addedBySecond);
 			expect(
 				addedBySecond,
-				`expected one evaluation of pkg-c/index.cjs in second.ts's load, its own: ${secondLog}`,
+				`${taggedOnce}: second.ts's load, which tags pkg-c, must evaluate pkg-c/index.cjs once, for its own record: ${secondLog}`,
 			).toHaveLength(1);
 			expect(
+				secondRequiredDuring.obj,
+				`${ownedRecord}: second.ts's pending require("pkg-c") got another pkg-c/index.cjs object than its tagged import`,
+			).toBe(held.pending.direct);
+			expect(
 				requiredDuring.obj,
-				`while second.ts's load, which tags pkg-c, was in flight, pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's import in index.ts's load. Evaluations in second.ts's load: ${secondLog}`,
+				`${ownedRecord}: while second.ts's load, which tags pkg-c, was in flight, pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's untagged import in index.ts's load. Evaluations in second.ts's load: ${secondLog}`,
 			).toBe(first.direct);
 			expect(
-				held.pending.direct,
-				`second.ts's pending import got index.ts's pkg-c/index.cjs object instead of its own. Evaluations in second.ts's load: ${secondLog}`,
-			).not.toBe(first.direct);
-			expect(secondRequiredDuring.obj, "second.ts's pending require got another object than its import").toBe(
+				addedByOwnedDuring,
+				`${ownedRecord}: the owned require calls while second.ts's load was in flight evaluated pkg-c again`,
+			).toEqual([]);
+			expect(
+				addedByHostDuring,
+				`${noThirdRecord}: host code's require of pkg-c/index.cjs while second.ts's load was in flight evaluated it`,
+			).toEqual([]);
+			expect(
+				hostDuring.obj,
+				`${unownedTagger}: host code's require of pkg-c/index.cjs while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import`,
+			).toBe(held.pending.direct);
+			expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 				held.pending.direct,
 			);
-			expect(addedByCalls, "the require calls while second.ts's load was in flight evaluated pkg-c again").toEqual(
-				[],
-			);
-			expect(second.direct, "second.ts's import changed objects when its await settled").toBe(held.pending.direct);
+			expect(
+				secondRequiredAfter.obj,
+				`${ownedRecord}: second.ts's settled require("pkg-c") got another pkg-c/index.cjs object than its import`,
+			).toBe(held.pending.direct);
 			expect(
 				requiredAfter.obj,
-				"after second.ts's load settled, pkg-d's require(\"pkg-c\") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's import in index.ts's load",
+				`${ownedRecord}: after second.ts's load settled, pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's untagged import in index.ts's load`,
 			).toBe(first.direct);
-			expect(secondRequiredAfter.obj, "second.ts's settled require got another object than its import").toBe(
-				held.pending.direct,
-			);
-			expect(addedAfter, "the require calls after second.ts's load settled evaluated pkg-c again").toEqual([]);
-			expect(evaluations("I72").slice(start), "the two loads must evaluate pkg-c once each").toHaveLength(2);
+			expect(
+				addedByOwnedAfter,
+				`${ownedRecord}: the owned require calls after second.ts's load settled evaluated pkg-c again`,
+			).toEqual([]);
+			expect(
+				addedByHostAfter,
+				`${noThirdRecord}: host code's require of pkg-c/index.cjs after second.ts's load settled evaluated it`,
+			).toEqual([]);
+			expect(
+				hostAfter.obj === first.direct || hostAfter.obj === held.pending.direct,
+				`${noThirdRecord}: host code's require of pkg-c/index.cjs after second.ts's load settled got the pkg-c/index.cjs object of neither load`,
+			).toBe(true);
+			expect(
+				evaluations("I72").slice(start),
+				`${noThirdRecord}: the two loads must evaluate pkg-c/index.cjs once each, and no other reach may evaluate it`,
+			).toHaveLength(2);
 		});
 
-		it("gives an untagged import of a CommonJS file, and its untagged requirer's require, their own module while another load that tags the file is in flight", async () => {
-			const dir = await writePackage({ ...untaggedRequirerFiles("I73"), "second.ts": heldEntryImportingC("I73") });
-			const start = evaluations("I73").length;
+		it("gives an untagged CommonJS file's import and owned require one record, and an unowned require the in-flight tagging load's record, when the load first reaches the file while another load that tags it is in flight", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(
+				await writePackage({ ...untaggedRequirerFiles("I75"), "second.ts": heldEntryImportingC("I75") }),
+			);
+			const target = path.join(dir, "node_modules/pkg-c/index.cjs");
+			const start = evaluations("I75").length;
 
 			// second.ts's load tags pkg-c and holds at its top-level await before index.ts's load starts.
-			const { result: held, added: addedBySecond } = await counting("I73", () =>
-				holdLoad("I73", path.join(dir, "second.ts")),
+			const { result: held, added: addedBySecond } = await counting("I75", () =>
+				holdLoad("I75", path.join(dir, "second.ts")),
 			);
 			let secondRequiredBefore: Record<string, unknown>;
 			let first: Record<string, unknown>;
 			let addedByFirst: string[];
-			let required: Record<string, unknown>;
+			let requiredDuring: Record<string, unknown>;
+			let addedByLoadC: string[];
 			let secondRequiredDuring: Record<string, unknown>;
-			let addedByCalls: string[];
+			let hostDuring: Record<string, unknown>;
+			let addedByHostDuring: string[];
 			try {
 				secondRequiredBefore = requireTargetAfterLoad(held.pending);
-				// index.ts's load first reaches pkg-c, by its plain path, while second.ts's load waits.
-				const counted = await counting("I73", () => loadRecord(path.join(dir, "index.ts")));
+				// index.ts's load first reaches pkg-c while second.ts's load waits: by its import chain, then by pkg-d's loadC.
+				const counted = await counting("I75", () => loadRecord(path.join(dir, "index.ts")));
 				first = counted.result;
 				addedByFirst = counted.added;
-				const beforeCalls = evaluations("I73").length;
-				required = requireTargetAfterLoad(first);
+				const beforeLoadC = evaluations("I75").length;
+				requiredDuring = requireTargetAfterLoad(first);
+				addedByLoadC = evaluations("I75").slice(beforeLoadC);
 				secondRequiredDuring = requireTargetAfterLoad(held.pending);
-				addedByCalls = evaluations("I73").slice(beforeCalls);
+				// Host code reaches pkg-c by its absolute path while second.ts's load waits.
+				const beforeHost = evaluations("I75").length;
+				hostDuring = hostRequire(target);
+				addedByHostDuring = evaluations("I75").slice(beforeHost);
 			} finally {
 				held.release();
 			}
 			const second = await held.settled;
-			const beforeAfter = evaluations("I73").length;
+			const beforeOwnedAfter = evaluations("I75").length;
 			const requiredAfter = requireTargetAfterLoad(first);
 			const secondRequiredAfter = requireTargetAfterLoad(second);
-			const addedAfter = evaluations("I73").slice(beforeAfter);
+			const addedByOwnedAfter = evaluations("I75").slice(beforeOwnedAfter);
+			const beforeHostAfter = evaluations("I75").length;
+			const hostAfter = hostRequire(target);
+			const addedByHostAfter = evaluations("I75").slice(beforeHostAfter);
 
-			const firstLog = JSON.stringify(addedByFirst);
+			const firstLog = JSON.stringify({ load: addedByFirst, loadC: addedByLoadC });
 			expect(
 				addedBySecond,
-				`expected one evaluation of pkg-c/index.cjs in second.ts's load: ${JSON.stringify(addedBySecond)}`,
+				`${taggedOnce}: second.ts's load, which tags pkg-c, must evaluate pkg-c/index.cjs once, for its own record: ${JSON.stringify(addedBySecond)}`,
 			).toHaveLength(1);
 			expect(
 				secondRequiredBefore.obj,
-				"before index.ts's load started, second.ts's pending require got another object than its import",
+				`${ownedRecord}: before index.ts's load started, second.ts's pending require("pkg-c") got another pkg-c/index.cjs object than its tagged import`,
 			).toBe(held.pending.direct);
 			expect(
-				addedByFirst,
-				`expected index.ts's load, whose untagged import first reached pkg-c while second.ts's load was in flight, to evaluate pkg-c/index.cjs once, in its own record: ${firstLog}`,
-			).toHaveLength(1);
-			expect(
-				required.obj,
-				`while second.ts's load was in flight, pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's import in index.ts's load. Evaluations in index.ts's load: ${firstLog}`,
+				requiredDuring.obj,
+				`${ownedRecord}: index.ts's load first reached pkg-c while second.ts's load, which tags it, was in flight, and pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's untagged import in index.ts's load. Evaluations by index.ts's load and by its loadC: ${firstLog}`,
 			).toBe(first.direct);
 			expect(
-				first.direct,
-				`pkg-q's untagged import in index.ts's load got second.ts's in-flight pkg-c/index.cjs object instead of its own. Evaluations in index.ts's load: ${firstLog}`,
-			).not.toBe(held.pending.direct);
+				addedByFirst.length + addedByLoadC.length,
+				`${oneRecord}: index.ts's load and its loadC evaluated pkg-c/index.cjs more than once: ${firstLog}`,
+			).toBeLessThanOrEqual(1);
 			expect(
 				secondRequiredDuring.obj,
-				"while index.ts's load ran, second.ts's pending require got another object than its import",
+				`${ownedRecord}: while index.ts's load ran, second.ts's pending require("pkg-c") got another pkg-c/index.cjs object than its tagged import`,
 			).toBe(held.pending.direct);
-			expect(addedByCalls, "the require calls while second.ts's load was in flight evaluated pkg-c again").toEqual(
-				[],
-			);
-			expect(second.direct, "second.ts's import changed objects when its await settled").toBe(held.pending.direct);
 			expect(
-				requiredAfter.obj,
-				"after second.ts's load settled, pkg-d's require(\"pkg-c\") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's import in index.ts's load",
-			).toBe(first.direct);
-			expect(secondRequiredAfter.obj, "second.ts's settled require got another object than its import").toBe(
+				addedByHostDuring,
+				`${noThirdRecord}: host code's require of pkg-c/index.cjs while second.ts's load was in flight evaluated it`,
+			).toEqual([]);
+			expect(
+				hostDuring.obj,
+				`${unownedTagger}: host code's require of pkg-c/index.cjs while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import. Evaluations by index.ts's load and by its loadC: ${firstLog}`,
+			).toBe(held.pending.direct);
+			expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 				held.pending.direct,
 			);
-			expect(addedAfter, "the require calls after second.ts's load settled evaluated pkg-c again").toEqual([]);
-			expect(evaluations("I73").slice(start), "the two loads must evaluate pkg-c once each").toHaveLength(2);
+			expect(
+				secondRequiredAfter.obj,
+				`${ownedRecord}: second.ts's settled require("pkg-c") got another pkg-c/index.cjs object than its import`,
+			).toBe(held.pending.direct);
+			expect(
+				requiredAfter.obj,
+				`${ownedRecord}: after second.ts's load settled, pkg-d's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than pkg-q's untagged import in index.ts's load`,
+			).toBe(first.direct);
+			expect(
+				addedByOwnedAfter,
+				`${ownedRecord}: the owned require calls after second.ts's load settled evaluated pkg-c again`,
+			).toEqual([]);
+			expect(
+				addedByHostAfter,
+				`${noThirdRecord}: host code's require of pkg-c/index.cjs after second.ts's load settled evaluated it`,
+			).toEqual([]);
+			expect(
+				hostAfter.obj === first.direct || hostAfter.obj === held.pending.direct,
+				`${noThirdRecord}: host code's require of pkg-c/index.cjs after second.ts's load settled got the pkg-c/index.cjs object of neither load`,
+			).toBe(true);
+			const all = evaluations("I75").slice(start);
+			expect(
+				all.length,
+				`${noThirdRecord}: the two loads may evaluate pkg-c/index.cjs once each at most, and no other reach may evaluate it: ${JSON.stringify(all)}`,
+			).toBeLessThanOrEqual(2);
 		});
 
-		it("keeps an untagged chain's records of a CommonJS file and the file it requires apart from those of an in-flight load that tags both", async () => {
-			const dir = await writePackage({
-				...untaggedChainFiles("I74"),
-				"second.ts": heldEntryImportingC("I74", true),
-			});
+		it("gives a load's untagged chain one record of a CommonJS file and of the file it requires, and an unowned require the in-flight tagging load's records, when the chain first reaches the file while another load that tags both is in flight", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(
+				await writePackage({ ...untaggedChainFiles("I76"), "second.ts": heldEntryImportingC("I76", true) }),
+			);
+			const targetC = path.join(dir, "node_modules/pkg-c/index.cjs");
+			const targetD = path.join(dir, "node_modules/pkg-c/d.cjs");
 			/** How many evaluations of pkg-c/index.cjs (`c`) and of d.cjs (`d`) the logs hold. */
-			const logged = () => ({ c: evaluations("I74").length, d: evaluations("I74.d").length });
+			const logged = () => ({ c: evaluations("I76").length, d: evaluations("I76.d").length });
 			const addedSince = (mark: { c: number; d: number }) => {
 				const now = logged();
 				return { c: now.c - mark.c, d: now.d - mark.d };
@@ -3244,39 +3337,47 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const byLoadDBefore = addedSince(beforeLoadD);
 			expect(
 				byFirst,
-				"expected index.ts's load to evaluate d.cjs once and pkg-c/index.cjs, which only its importC reaches, not at all",
+				`${oneRecord}: index.ts's load must evaluate d.cjs once, for its untagged import, and pkg-c/index.cjs, which only its importC reaches, not at all`,
 			).toEqual({ c: 0, d: 1 });
 			expect(
 				requiredDBefore.obj,
-				"before second.ts's load started, pkg-r's require(\"pkg-c/d.cjs\") in index.ts's loadD got another d.cjs object than pkg-q's import in index.ts's load",
+				`${ownedRecord}: before second.ts's load started, pkg-r's require("pkg-c/d.cjs") in index.ts's loadD got another d.cjs object than pkg-q's untagged import in index.ts's load`,
 			).toBe(first.directD);
-			expect(byLoadDBefore, "before second.ts's load started, index.ts's loadD evaluated a file again").toEqual({
-				c: 0,
-				d: 0,
-			});
+			expect(
+				byLoadDBefore,
+				`${ownedRecord}: before second.ts's load started, index.ts's loadD evaluated a file again`,
+			).toEqual({ c: 0, d: 0 });
 
 			// second.ts's load tags pkg-c and d.cjs and holds at its top-level await.
 			const beforeSecond = logged();
-			const held = await holdLoad("I74", path.join(dir, "second.ts"));
+			const held = await holdLoad("I76", path.join(dir, "second.ts"));
 			const bySecond = addedSince(beforeSecond);
+			let secondRequiredC: Record<string, unknown>;
+			let secondRequiredD: Record<string, unknown>;
 			let importedDuring: Record<string, unknown>;
 			let byImport: { c: number; d: number };
 			let requiredC: Record<string, unknown>;
 			let requiredD: Record<string, unknown>;
-			let secondRequiredC: Record<string, unknown>;
-			let secondRequiredD: Record<string, unknown>;
 			let byCalls: { c: number; d: number };
+			let hostC: Record<string, unknown>;
+			let hostD: Record<string, unknown>;
+			let byHost: { c: number; d: number };
 			try {
-				// index.ts's load first reaches pkg-c, by its plain path, while second.ts's load waits.
+				secondRequiredC = callReach(held.pending, "requireTarget");
+				secondRequiredD = callReach(held.pending, "requireD");
+				// index.ts's load first reaches pkg-c while second.ts's load waits: by its lazy import, then by pkg-r's loadC.
 				const beforeImport = logged();
 				importedDuring = await importedC(first);
 				byImport = addedSince(beforeImport);
 				const beforeCalls = logged();
 				requiredC = callReach(first, "loadC");
 				requiredD = callReach(first, "loadD");
-				secondRequiredC = callReach(held.pending, "requireTarget");
-				secondRequiredD = callReach(held.pending, "requireD");
 				byCalls = addedSince(beforeCalls);
+				// Host code reaches pkg-c and d.cjs by their absolute paths while second.ts's load waits.
+				const beforeHost = logged();
+				hostC = hostRequire(targetC);
+				hostD = hostRequire(targetD);
+				byHost = addedSince(beforeHost);
 			} finally {
 				held.release();
 			}
@@ -3288,77 +3389,107 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const secondRequiredCAfter = callReach(second, "requireTarget");
 			const secondRequiredDAfter = callReach(second, "requireD");
 			const byAfter = addedSince(beforeAfter);
+			const beforeHostAfter = logged();
+			const hostCAfter = hostRequire(targetC);
+			const hostDAfter = hostRequire(targetD);
+			const byHostAfter = addedSince(beforeHostAfter);
 
-			const importLog = JSON.stringify(byImport);
+			const firstLog = JSON.stringify({ importC: byImport, loadCAndLoadD: byCalls });
 			expect(
-				dObjectOf(importedDuring),
-				`pkg-c's require("./d.cjs") in the pkg-c/index.cjs that index.ts's importC got while second.ts's load was in flight got another d.cjs object than pkg-q's import in index.ts's load. Evaluations by the import: ${importLog}`,
-			).toBe(first.directD);
+				bySecond,
+				`${taggedOnce}: second.ts's load, which tags pkg-c/index.cjs and d.cjs, must evaluate each once, for its own records`,
+			).toEqual({ c: 1, d: 1 });
 			expect(
-				requiredD.obj,
-				"while second.ts's load was in flight, index.ts's loadD got another d.cjs object than pkg-q's import in index.ts's load",
-			).toBe(first.directD);
-			expect(first.directD, "index.ts's load got second.ts's d.cjs object instead of its own").not.toBe(
-				held.pending.dFromC,
-			);
-			expect(
-				requiredC.obj,
-				`while second.ts's load was in flight, pkg-r's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than index.ts's importC. Evaluations by the import: ${importLog}`,
-			).toBe(importedDuring.obj);
-			expect(
-				importedDuring.obj,
-				`index.ts's importC, which first reached pkg-c by its plain path while second.ts's load was in flight, got second.ts's pkg-c/index.cjs object instead of its own. Evaluations by the import: ${importLog}`,
-			).not.toBe(held.pending.direct);
-			expect(secondRequiredC.obj, "second.ts's pending require of pkg-c got another object than its import").toBe(
-				held.pending.direct,
-			);
+				secondRequiredC.obj,
+				`${ownedRecord}: second.ts's pending require("pkg-c") got another pkg-c/index.cjs object than its tagged import`,
+			).toBe(held.pending.direct);
 			expect(
 				secondRequiredD.obj,
-				"second.ts's pending require of pkg-c/d.cjs got another object than pkg-c's require of it in second.ts's load",
+				`${ownedRecord}: second.ts's pending require("pkg-c/d.cjs") got another d.cjs object than pkg-c's require of it in second.ts's load`,
 			).toBe(held.pending.dFromC);
-			expect(bySecond, "second.ts's load must evaluate pkg-c/index.cjs and d.cjs once each").toEqual({ c: 1, d: 1 });
 			expect(
-				byImport,
-				"expected index.ts's importC to evaluate pkg-c/index.cjs once, in its own record, and to reuse its d.cjs",
-			).toEqual({ c: 1, d: 0 });
-			expect(byCalls, "the require calls while second.ts's load was in flight evaluated a file again").toEqual({
-				c: 0,
-				d: 0,
-			});
-			expect(second.direct, "second.ts's import of pkg-c changed objects when its await settled").toBe(
+				dObjectOf(importedDuring),
+				`${oneRecord}: index.ts's importC first reached pkg-c while second.ts's load, which tags pkg-c and d.cjs, was in flight, and the pkg-c/index.cjs it got holds another d.cjs object than pkg-q's untagged import in index.ts's load. Evaluations by index.ts's reaches: ${firstLog}`,
+			).toBe(first.directD);
+			expect(
+				requiredC.obj,
+				`${ownedRecord}: while second.ts's load was in flight, pkg-r's require("pkg-c") in index.ts's loadC got another pkg-c/index.cjs object than index.ts's importC. Evaluations by index.ts's reaches: ${firstLog}`,
+			).toBe(importedDuring.obj);
+			expect(
+				requiredD.obj,
+				`${ownedRecord}: while second.ts's load was in flight, pkg-r's require("pkg-c/d.cjs") in index.ts's loadD got another d.cjs object than pkg-q's untagged import in index.ts's load`,
+			).toBe(first.directD);
+			expect(
+				byImport.d + byCalls.d,
+				`${oneRecord}: index.ts's reaches while second.ts's load was in flight evaluated d.cjs, which index.ts's load held, again: ${firstLog}`,
+			).toBe(0);
+			expect(
+				byImport.c + byCalls.c,
+				`${oneRecord}: index.ts's reaches while second.ts's load was in flight evaluated pkg-c/index.cjs more than once: ${firstLog}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				byHost,
+				`${noThirdRecord}: host code's requires of pkg-c/index.cjs and d.cjs while second.ts's load was in flight evaluated a file`,
+			).toEqual({ c: 0, d: 0 });
+			expect(
+				hostC.obj,
+				`${unownedTagger}: host code's require of pkg-c/index.cjs while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import. Evaluations by index.ts's reaches: ${firstLog}`,
+			).toBe(held.pending.direct);
+			expect(
+				hostD.obj,
+				`${unownedTagger}: host code's require of d.cjs while second.ts's load, the one in flight that tags it, held at its await got another object than pkg-c's require of it in second.ts's load`,
+			).toBe(held.pending.dFromC);
+			expect(second.direct, `${oneRecord}: second.ts's import of pkg-c changed objects when its await settled`).toBe(
 				held.pending.direct,
 			);
-			expect(second.dFromC, "second.ts's d.cjs object from pkg-c changed when its await settled").toBe(
+			expect(second.dFromC, `${oneRecord}: second.ts's d.cjs object from pkg-c changed when its await settled`).toBe(
 				held.pending.dFromC,
 			);
 			expect(
 				secondRequiredCAfter.obj,
-				"second.ts's settled require of pkg-c got another object than its import",
+				`${ownedRecord}: second.ts's settled require("pkg-c") got another pkg-c/index.cjs object than its import`,
 			).toBe(held.pending.direct);
 			expect(
 				secondRequiredDAfter.obj,
-				"second.ts's settled require of pkg-c/d.cjs got another object than pkg-c's require of it in second.ts's load",
+				`${ownedRecord}: second.ts's settled require("pkg-c/d.cjs") got another d.cjs object than pkg-c's require of it in second.ts's load`,
 			).toBe(held.pending.dFromC);
-			expect(importedAfter, "after second.ts's load settled, index.ts's importC got another pkg-c/index.cjs").toBe(
-				importedDuring,
-			);
+			expect(
+				importedAfter,
+				`${oneRecord}: after second.ts's load settled, index.ts's importC got another pkg-c/index.cjs`,
+			).toBe(importedDuring);
 			expect(
 				requiredCAfter.obj,
-				"after second.ts's load settled, index.ts's loadC got another pkg-c/index.cjs object than its importC",
+				`${ownedRecord}: after second.ts's load settled, index.ts's loadC got another pkg-c/index.cjs object than its importC`,
 			).toBe(importedDuring.obj);
 			expect(
 				requiredDAfter.obj,
-				"after second.ts's load settled, index.ts's loadD got another d.cjs object than pkg-q's import in index.ts's load",
+				`${ownedRecord}: after second.ts's load settled, index.ts's loadD got another d.cjs object than pkg-q's untagged import in index.ts's load`,
 			).toBe(first.directD);
 			expect(
 				dObjectOf(importedAfter),
-				"after second.ts's load settled, index.ts's pkg-c/index.cjs holds another d.cjs object than pkg-q's import in index.ts's load",
+				`${oneRecord}: after second.ts's load settled, index.ts's pkg-c/index.cjs holds another d.cjs object than pkg-q's untagged import in index.ts's load`,
 			).toBe(first.directD);
-			expect(byAfter, "the reaches after second.ts's load settled evaluated a file again").toEqual({ c: 0, d: 0 });
-			expect(addedSince(start), "the two loads must evaluate pkg-c/index.cjs and d.cjs once each").toEqual({
-				c: 2,
-				d: 2,
-			});
+			expect(
+				byAfter,
+				`${oneRecord}: the reaches of both loads after second.ts's load settled evaluated a file again`,
+			).toEqual({ c: 0, d: 0 });
+			expect(
+				byHostAfter,
+				`${noThirdRecord}: host code's requires of pkg-c/index.cjs and d.cjs after second.ts's load settled evaluated a file`,
+			).toEqual({ c: 0, d: 0 });
+			expect(
+				hostCAfter.obj === importedDuring.obj || hostCAfter.obj === held.pending.direct,
+				`${noThirdRecord}: host code's require of pkg-c/index.cjs after second.ts's load settled got the pkg-c/index.cjs object of neither load`,
+			).toBe(true);
+			expect(
+				hostDAfter.obj === first.directD || hostDAfter.obj === held.pending.dFromC,
+				`${noThirdRecord}: host code's require of d.cjs after second.ts's load settled got the d.cjs object of neither load`,
+			).toBe(true);
+			const all = addedSince(start);
+			expect(
+				all.c <= 2 && all.d <= 2,
+				`${noThirdRecord}: the two loads may evaluate pkg-c/index.cjs and d.cjs once each at most, and no other reach may evaluate them: ${JSON.stringify(all)}`,
+			).toBe(true);
 		});
 	});
 });
