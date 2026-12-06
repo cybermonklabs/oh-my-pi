@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
+import type { EffectiveExtensionRoots } from "../capability/types";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
@@ -13,6 +14,8 @@ import {
 import { formatModelRoleAlias } from "../config/model-roles";
 import type { KeptOverlayLayers, Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
+import { loadSkills, type Skill } from "../extensibility/skills";
 import unavailableCustomToolsPrompt from "../prompts/system/unavailable-custom-tools.md" with { type: "text" };
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -504,6 +507,32 @@ function perCallApproval(
 }
 
 /**
+ * The fixed skill list of a revived subagent whose spawn narrowed it with an agent `skills` allowlist: the skills a
+ * fresh discovery finds under the names recorded in `session_init.skills`, with those in `hiddenSkills` kept
+ * unlisted. A skill removed since the spawn is dropped. The discovery runs outside createAgentSession's
+ * extension-root scope, so it takes the live owner's roots, as `rediscoverHostSkills` does, to find skills of
+ * explicit and configured extension packages.
+ */
+async function narrowedSkills(
+	names: readonly string[],
+	hidden: readonly string[] | undefined,
+	discovery: { cwd: string; settings: Settings; extensionRoots: EffectiveExtensionRoots | undefined },
+): Promise<Skill[]> {
+	if (names.length === 0) return [];
+	const kept = new Set(names);
+	const unlisted = new Set(hidden);
+	const { skills } = await loadSkills({
+		...cfgSkills.get(discovery.settings),
+		cwd: discovery.cwd,
+		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
+		extensionRoots: discovery.extensionRoots,
+	});
+	return skills
+		.filter(skill => kept.has(skill.name))
+		.map(skill => (unlisted.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+}
+
+/**
  * Rebuild the persisted subagent of `spec` on the calling thread (main, or the pooled
  * worker that will home it) and claim `expectedRef` for it.
  */
@@ -541,6 +570,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			approve ? perCallModelAssertion(approve, () => taskEffortCeiling(settingsParent)) : undefined,
 		),
 	};
+	// A list the spawn recorded remains fixed; records without one keep the live parent's inputs.
+	if (init.skills) {
+		live.skills = await narrowedSkills(init.skills, init.hiddenSkills, {
+			cwd,
+			settings: settingsParent,
+			extensionRoots: live.extensionRoots?.(),
+		});
+	}
 	const model = await coldReviveModel(spec, init, { spec: spawnSpec, live, sessionManager: reopened });
 	const session = await reviveSubagentSession({
 		spec: spawnSpec,
