@@ -2122,7 +2122,10 @@ export class TurnRecovery {
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
 		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-		await this.dropPersistedAssistantTurn(assistantMessage);
+		await this.#host.waitForSessionMessagePersistence(assistantMessage);
+		const droppedEntryId = this.#discardAssistantTurn(assistantMessage);
+		const assistantEntry =
+			droppedEntryId === undefined ? undefined : this.#host.sessionManager.getEntry(droppedEntryId);
 		const result = await this.#host.runAutoCompaction(reason, true, {
 			autoContinue: options.autoContinue,
 			triggerContextTokens: options.triggerContextTokens,
@@ -2131,13 +2134,19 @@ export class TurnRecovery {
 		});
 		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
-			this.#restoreFailedAssistantTurn(assistantMessage);
+			this.#restoreFailedAssistantTurn(assistantMessage, assistantEntry);
 		}
 		return result;
 	}
 
-	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage): void {
-		if (!isEmptyErrorTurn(assistantMessage)) this.#host.sessionManager.appendMessage(assistantMessage);
+	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage, assistantEntry: SessionEntry | undefined): void {
+		if (!isEmptyErrorTurn(assistantMessage)) {
+			if (assistantEntry?.type === "message") {
+				this.#host.sessionManager.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }]);
+			} else {
+				this.#host.sessionManager.appendMessage(assistantMessage);
+			}
+		}
 		const lastMessage = this.#host.agent.state.messages.at(-1);
 		if (
 			lastMessage?.role === "assistant" &&
@@ -2189,8 +2198,13 @@ export class TurnRecovery {
 	 * place: the branch takes a copy of each ({@link #takeOutAssistantTurn}).
 	 */
 	discardAssistantTurn(assistantMessage: AssistantMessage): void {
+		this.#discardAssistantTurn(assistantMessage);
+	}
+
+	#discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
 		const dropped = this.#takeOutAssistantTurn(assistantMessage);
 		if (dropped && dropped.kept.length > 0) this.#host.sessionManager.appendEntryCopies(dropped.kept);
+		return dropped?.entryId;
 	}
 
 	/**
@@ -2225,21 +2239,7 @@ export class TurnRecovery {
 
 	/** Moves the stored branch to the parent of `assistantMessage`'s entry; returns that entry's id, if stored. */
 	#branchPastAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
-		const branch = this.#host.sessionManager.getBranchView();
-		const persistedEntryId = this.#host.persistedAssistantEntryId(assistantMessage);
-		const branchEntry =
-			(persistedEntryId === undefined
-				? undefined
-				: branch.find(
-						entry =>
-							entry.id === persistedEntryId && entry.type === "message" && entry.message.role === "assistant",
-					)) ??
-			branch.findLast(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, assistantMessage),
-			);
+		const branchEntry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), assistantMessage);
 		if (!branchEntry) {
 			return undefined;
 		}

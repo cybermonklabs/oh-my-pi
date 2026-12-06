@@ -165,10 +165,10 @@ const ENTRY_PATCH_SINCE_MS = Date.parse("2026-11-15T13:34:58Z");
 // A reader that ignored `copyOf` stored a marked recovery copy as a call of its
 // own, and the `origin` migration gives such a row its own entry id: with that
 // migration, and never again, the files modified since the floor are derived
-// again once, so the copy's row yields to its call's first stored row. The
-// floor is the author time of the commit that first wrote recovery copies
-// (7ec44d2f), which did not yet write `copyOf`, so no older file holds a marked
-// copy and older cursors stay put.
+// again once, so the copy's row yields to its call's first stored row. No
+// journal holds `copyOf` before the build that first writes it. The floor
+// precedes that build, so no older file holds a marked copy and older
+// cursors stay put.
 const ORIGIN_BACKFILL_KEY = "messages_origin_v1";
 const ORIGIN_SINCE_MS = Date.parse("2026-12-06T07:53:12Z");
 function shouldResetBackfill(value: string | undefined): boolean {

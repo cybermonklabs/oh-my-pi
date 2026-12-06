@@ -18464,9 +18464,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!checkpointState) {
 			return;
 		}
+		// Settle emitted messages before leaving their branch; a result not emitted yet remains a first write.
+		if (turn?.message.role === "assistant") {
+			await this.#waitForSessionMessagePersistence(turn.message);
+			for (const result of turn.toolResults) await this.#waitForSessionMessagePersistence(result);
+		}
 		// The rewound turn's reply is the exploration branch's newest, so these record its prompt and tools.
 		const explorationPromptDigest = this.#tools.recordedPromptDigest();
 		const explorationToolsDigest = this.#tools.recordedToolsDigest();
+		const explorationBranch = this.sessionManager.getBranchView();
 		this.#bash.withBranchTransition(() => {
 			try {
 				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
@@ -18503,14 +18509,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				if (calls.length > 0) {
 					const callIds = new Set(calls.map(call => call.id));
+					const appendRetainedMessage = (
+						message: AssistantMessage | ToolResultMessage,
+						original = message,
+					): void => {
+						const key = sessionMessagePersistenceKey(original);
+						const entry = explorationBranch.findLast(
+							entry =>
+								entry.type === "message" &&
+								entry.message.timestamp === original.timestamp &&
+								entry.message.role === original.role &&
+								sessionMessagePersistenceKey(entry.message) === key &&
+								sameMessageContent(entry.message, original),
+						);
+						if (entry?.type === "message") {
+							this.sessionManager.appendEntryCopies([{ ...entry, message }]);
+						} else {
+							this.sessionManager.appendMessage(message);
+						}
+					};
 					// The rewind branch ends at the checkpoint, whose records may predate this reply's.
 					this.#tools.recordPromptDigest(explorationPromptDigest);
 					this.#tools.recordToolsDigest(explorationToolsDigest);
-					this.sessionManager.appendMessage(
+					appendRetainedMessage(
 						sanitizeAssistantForReparentedHistory({ ...turn.message, content: calls }),
+						turn.message,
 					);
 					for (const result of siblingResults) {
-						if (callIds.has(result.toolCallId)) this.sessionManager.appendMessage(result);
+						if (callIds.has(result.toolCallId)) appendRetainedMessage(result);
 					}
 				}
 			}

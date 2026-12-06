@@ -312,15 +312,23 @@ function isCutOffTurn(message: AgentMessage): boolean {
  * A session file whose last turn is a reply cut off at its output limit by a request that filled a 200k window, so
  * the next prompt's recovery compacts, dropping the turn first. With `toolCall`, the reply called a tool before the
  * cut and the loop wrote the skipped result for that call, as a process lost while its continuation ran leaves it.
+ * With `text`, the reply wrote that text before the cut. `toolCall` ignores `text`.
  */
-async function storeCutOffTurn(dir: TempDir, { toolCall }: { toolCall: boolean }): Promise<string> {
+async function storeCutOffTurn(
+	dir: TempDir,
+	{ toolCall, text }: { toolCall: boolean; text?: string },
+): Promise<string> {
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml(200_000));
 	const stored = SessionManager.create(dir.path(), dir.join("sessions"));
 	const now = Date.now();
 	stored.appendMessage({ role: "user", content: LENGTH_STOPPED_TASK, timestamp: now });
 	stored.appendMessage({
 		role: "assistant",
-		content: toolCall ? [{ type: "toolCall", id: CUT_OFF_CALL, name: "read", arguments: { path: "notes.md" } }] : [],
+		content: toolCall
+			? [{ type: "toolCall", id: CUT_OFF_CALL, name: "read", arguments: { path: "notes.md" } }]
+			: text
+				? [{ type: "text", text }]
+				: [],
 		api: "anthropic-messages",
 		provider: "anthropic",
 		model: "claude-opus-5-5",
@@ -821,6 +829,78 @@ function cacheTouch(session: AgentSession): CacheTouch | undefined {
  * count the call once: before the drop, after it and after a reopen.
  */
 describe("a usage row copied past a dropped turn", () => {
+	it("a rolled-back recovery compaction counts the restored non-empty turn once, including after a reopen", async () => {
+		using dir = TempDir.createSync("@pi-restored-turn-usage-");
+		const sessionFile = await storeCutOffTurn(dir, { toolCall: false, text: "I started the plan." });
+		let current: AgentSession | undefined;
+		let before: UsageStatistics | undefined;
+		let atDrop: UsageStatistics | undefined;
+		let restored: UsageStatistics | undefined;
+		let reopened: UsageStatistics | undefined;
+		let reopenedTurn: SessionEntry | undefined;
+		let active: SessionStats | undefined;
+		let compactions = 0;
+		let turnAbsentDuringCompaction = false;
+		const vetoCompaction: ExtensionFactory = pi => {
+			recreatedNotice(true, false)(pi);
+			pi.on("session_before_compact", async () => ({ cancel: true }));
+			pi.on("before_provider_request", async () => {
+				if (!current) throw new Error("Expected the session before its request");
+				// Read the restored branch before another reply can add its own usage.
+				restored = current.sessionManager.getUsageStatistics();
+				active = current.getSessionStats();
+				await current.sessionManager.flush();
+				const file = current.sessionManager.getSessionFile();
+				if (!file) throw new Error("Expected the restored session's file");
+				const reloaded = await SessionManager.open(file);
+				try {
+					reopened = reloaded.getUsageStatistics();
+					reopenedTurn = reloaded
+						.getBranch()
+						.find(entry => entry.type === "message" && isCutOffTurn(entry.message));
+				} finally {
+					await reloaded.close();
+				}
+			});
+		};
+		await runProcess(dir, sessionFile, vetoCompaction, async session => {
+			current = session;
+			before = session.sessionManager.getUsageStatistics();
+			session.subscribe(event => {
+				if (event.type !== "auto_compaction_start" || event.reason !== "incomplete") return;
+				compactions++;
+				atDrop = session.sessionManager.getUsageStatistics();
+				turnAbsentDuringCompaction = !session.sessionManager
+					.getBranch()
+					.some(entry => entry.type === "message" && isCutOffTurn(entry.message));
+			});
+			const original = session.sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && isCutOffTurn(entry.message));
+			if (original?.type !== "message") throw new Error("Expected the stopped turn");
+			await promptAndSettle(session, RECREATED_PROMPTS[0]);
+			expect({ compactions, turnAbsentDuringCompaction }).toEqual({
+				compactions: 1,
+				turnAbsentDuringCompaction: true,
+			});
+			expect(before).toMatchObject({ input: 190_000, output: 128, totalTokens: 190_128 });
+			expect({ atDrop, restored, reopened }).toEqual({ atDrop: before, restored: before, reopened: before });
+			expect(active).toMatchObject({
+				assistantMessages: 1,
+				tokens: { input: 190_000, output: 128, total: 190_128 },
+			});
+			const copy = session.sessionManager
+				.getBranch()
+				.find(entry => entry.type === "message" && isCutOffTurn(entry.message));
+			expect(copy?.copyOf).toBe(original.copyOf ?? original.id);
+			expect(JSON.stringify(copy?.type === "message" ? copy.message : undefined)).toBe(
+				JSON.stringify(original.message),
+			);
+			expect(reopenedTurn?.copyOf).toBe(original.copyOf ?? original.id);
+			expect(reopenedTurn?.type === "message" ? reopenedTurn.message : undefined).toEqual(original.message);
+		});
+	}, 60_000);
+
 	it("on the recovery of a stopped turn: the totals and the cache refresh's touch hold across the drop and a reopen", async () => {
 		using dir = TempDir.createSync("@pi-copied-usage-recovery-");
 		await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -917,6 +997,8 @@ describe("a usage row copied past a dropped turn", () => {
 				cacheBefore: { touchedAt: sentAt, refreshMissed: false },
 				cacheAfter: { touchedAt: sentAt, refreshMissed: false },
 			});
+			// The one active refresh read 4096 cached tokens: neither zero nor two requests may count.
+			expect(atDrop.stats.cacheRead).toBe(4096);
 			const beforeReply = withoutReply(reopened, reply.usage);
 			expect({ ...beforeReply, cost: undefined }).toEqual({ ...tokensAndCost(before.usage), cost: undefined });
 			expect(beforeReply.cost).toBeCloseTo(before.usage.cost, 10);

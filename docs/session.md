@@ -123,7 +123,7 @@ All non-header entries include:
 
 `parentId` can be `null` for a root entry (first append, or after `resetLeaf()`). Generated entry ids are normally eight hexadecimal characters, with a full Snowflake id as the collision-exhaustion fallback; consumers must not assume a fixed width.
 
-Recovery copies have optional `copyOf`, the original entry's id. A copy of a copy keeps that same origin, its usage fields, and its cache-refresh metadata. Whole-journal accounting counts the first entry for each `copyOf ?? id`; active-branch accounting still reads the active copy. Forks preserve the marker, so a fork without the original counts its first retained copy once. Older builds can read the optional field but ignore it and double-count usage when both original and copy are present.
+Recovery and checkpoint-rewind copies have optional `copyOf`, the original entry's id. A copy of a copy keeps that same origin, its usage fields, and its cache-refresh metadata. Whole-journal accounting counts the first entry for each `copyOf ?? id`; active-branch accounting still reads the active copy. Forks preserve the marker, so a fork without the original counts its first retained copy once. Older builds can read the optional field but ignore it and double-count usage when both original and copy are present.
 
 `omp stats` stores a call's logical `origin` (`copyOf ?? id`) beside its physical `entry_id` in `stats.db`.
 Its fork guard counts `(origin, timestamp)` once across journals and within a journal.
@@ -133,7 +133,7 @@ Copied tails stay incremental.
 The origin-column migration fills existing rows with `origin = entry_id`.
 The migration also re-derives transcripts modified since 2026-12-06T07:53:12Z once.
 Marked copies cached by an older reader then yield to their call's first stored row.
-The floor is the author time of the commit that first wrote recovery copies, before those copies carried `copyOf`.
+No journal holds `copyOf` before the build that first writes it; the floor precedes that build.
 The nullable column lets older writers continue to insert rows.
 Each sync finds their NULL-origin rows through a partial index and re-derives only those sessions.
 If every indexed row's journal is readable, the repair empties the index until an older writer inserts such rows again.
