@@ -521,7 +521,10 @@ describe("Claude saved reset account safety", () => {
 			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsageProvider : undefined),
 		});
 		cleanups.push(() => other.close());
-		await other.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		await other.credentials.reload();
+		const foreignReports = await other.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const foreignReport = foreignReports?.find(report => report.metadata?.orgId === "org-b");
+		expect(foreignReport?.limits.map(limit => limit.id)).toContain("anthropic:5h");
 		f.state.remaining = 1;
 		expect((await f.redeem()).code).toBe("already_redeemed");
 
