@@ -42,6 +42,7 @@ import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { BtwHistoryRecord } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
+import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
@@ -10648,9 +10649,10 @@ it("N3: a model and thinking change made in a context handler keeps the run's ro
 
 /**
  * Runs a session at thinking level `auto` on the gateway's `modelId`, beside claude-sonnet-4-5, which thinks on a token
- * budget, through one prompt for each of `levels`, with `settings` and `betweenPrompts` run after each prompt but the
- * last; the judge, the gateway's `judgeId`, answers each classification with the next of `levels`. Returns the
- * session's requests on `modelId` and the level `auto` resolved after each prompt.
+ * budget, through one prompt for each of `levels`, with `settings` and `compat`, `beforePrompts` run before the first
+ * prompt and `betweenPrompts` after each prompt but the last; the judge, the gateway's `judgeId`, answers each
+ * classification with the next of `levels`, and `reply` (a text answer unless given) the session's `request`th request
+ * on `modelId`. Returns the session's requests on `modelId` and the level `auto` resolved after each prompt.
  */
 async function autoThinkingRequests(
 	modelId: string,
@@ -10658,10 +10660,16 @@ async function autoThinkingRequests(
 	levels: readonly (string | null)[],
 	{
 		settings,
+		compat,
+		reply,
+		beforePrompts,
 		betweenPrompts,
 		prompts,
 	}: {
 		settings?: Record<string, unknown>;
+		compat?: Partial<Model<"anthropic-messages">["compat"]>;
+		reply?: (request: number) => Response;
+		beforePrompts?: (session: AgentSession) => void;
 		betweenPrompts?: (session: AgentSession) => Promise<void>;
 		prompts?: readonly string[];
 	} = {},
@@ -10684,6 +10692,10 @@ async function autoThinkingRequests(
 			}
 			return streamedAnswer(turn, { type: "text", text: "" }, [{ type: "text_delta", text: nextLevel }], "end_turn");
 		}
+		if (reply) {
+			const onModel = requests.slice(0, turn).filter(request => "model" in request && request.model === modelId);
+			return reply(onModel.length);
+		}
 		return answer(turn, { cacheWriteTokens: 100 });
 	});
 	const authStorage = createInMemoryAuthStorage();
@@ -10691,6 +10703,10 @@ async function autoThinkingRequests(
 		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 		const model = modelRegistry.find("anthropic", modelId);
 		if (!model) throw new Error(`Expected the gateway's ${modelId}`);
+		if (compat) {
+			if (!isAnthropicMessagesModel(model)) throw new Error(`Expected the gateway's Anthropic ${modelId}`);
+			model.compat = { ...model.compat, ...compat };
+		}
 		const { session } = await createAgentSession({
 			...gatewaySessionOptions(dir),
 			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
@@ -10709,6 +10725,7 @@ async function autoThinkingRequests(
 		});
 		const resolved: (string | undefined)[] = [];
 		try {
+			beforePrompts?.(session);
 			const promptList = prompts ?? levels.map((_, index) => `Task ${index + 1}`);
 			for (const [index, promptText] of promptList.entries()) {
 				if (index > 0) await betweenPrompts?.(session);
@@ -10785,6 +10802,91 @@ it("O9: the prompt after a compaction takes its own automatic thinking level", a
 	const compacted = requests.at(-1);
 	expect(textOf(compacted?.messages.at(-1))).toContain("Task 2");
 	expect(compacted?.thinking).not.toEqual(first?.thinking);
+}, 60_000);
+
+// On claude-sonnet-4-5 at `auto` the first prompt is rated `low`, and the next prompt finds the session over its
+// compaction threshold, so it compacts before its own request. The compaction request keeps the first run's thinking
+// budget, which the cached conversation was sent with. The compaction rewrote that conversation, so the prompt that
+// triggered it is classified (`high`) for its own request over the rewritten history, and the prompt after it keeps
+// that level: a change there would write the just-compacted conversation to the cache again.
+it("O9: the automatic thinking level is classified for the prompt whose pre-prompt compaction released it", async () => {
+	const { requests, resolved } = await autoThinkingRequests(
+		"claude-sonnet-4-5",
+		"claude-opus-5-5",
+		["low", "high", "medium"],
+		{
+			compat: { supportsServerCompaction: true, bedrockMessagesApi: true },
+			settings: {
+				"compaction.enabled": true,
+				"compaction.asyncEnabled": false,
+				"compaction.autoContinue": false,
+				"compaction.methodOrder": ["remote"],
+				"compaction.keepRecentTokens": 1,
+				"contextPromotion.enabled": false,
+			},
+			// The first run reports 24,000 prompt tokens, under the default threshold; the threshold then drops to 20,000.
+			reply: request =>
+				request === 1
+					? answer(request, { inputTokens: 24_000, cacheWriteTokens: 100 })
+					: request === 2
+						? streamedAnswer(
+								request,
+								{ type: "compaction", content: "Summary", signature: "sig" },
+								[],
+								"compaction",
+							)
+						: answer(request, { cacheWriteTokens: 100 }),
+			betweenPrompts: async session => {
+				cfgCompactionThresholdTokens.set(session.settings, 20_000);
+			},
+		},
+	);
+
+	expect(requests).toHaveLength(4);
+	const [first, compaction, compacted, next] = requests;
+	// Preconditions: the second request is the pre-prompt compaction, at the first run's thinking budget.
+	expect(compaction).toMatchObject({ compaction: { type: "summarize" } });
+	expect(compaction?.thinking).toEqual(first?.thinking);
+	expect(resolved).toEqual([ThinkingLevel.Low, ThinkingLevel.High, ThinkingLevel.High]);
+	expect(compacted?.thinking).not.toEqual(first?.thinking);
+	expectEachContinuesWithSettings([compacted!, next!]);
+}, 60_000);
+
+// `/clear` drops the conversation, and the cached one with it: on claude-sonnet-4-5 at `auto` the first prompt after
+// it must be classified for its own level, as the first prompt of a new session is.
+it("O9: the automatic thinking level is classified again after the conversation is cleared", async () => {
+	const { requests, resolved } = await autoThinkingRequests("claude-sonnet-4-5", "claude-opus-5-5", ["low", "high"], {
+		betweenPrompts: async session => {
+			await session.resetSessionContext();
+		},
+	});
+
+	expect(resolved).toEqual([ThinkingLevel.Low, ThinkingLevel.High]);
+	expect(requests).toHaveLength(2);
+	expect(requests[1]?.thinking).not.toEqual(requests[0]?.thinking);
+}, 60_000);
+
+// A `thinking_level_changed` subscriber cancels the first prompt once its level is classified, before the prompt is
+// sent. The canceled prompt fixed no level: on claude-sonnet-4-5 at `auto` the next prompt must be classified for its
+// own level instead of keeping the canceled prompt's.
+it("O9: a prompt canceled before it is sent leaves the automatic thinking level for the next prompt to classify", async () => {
+	let canceled: Promise<void> | undefined;
+	let unsubscribe: (() => void) | undefined;
+	const { requests, resolved } = await autoThinkingRequests("claude-sonnet-4-5", "claude-opus-5-5", ["low", "high"], {
+		beforePrompts: session => {
+			unsubscribe = session.subscribe(event => {
+				if (event.type === "thinking_level_changed" && !canceled) canceled = session.abort();
+			});
+		},
+		betweenPrompts: async () => {
+			unsubscribe?.();
+			await canceled;
+		},
+	});
+
+	// Precondition: the canceled prompt never reached the provider.
+	expect(requests).toHaveLength(1);
+	expect(resolved[1]).toBe(ThinkingLevel.High);
 }, 60_000);
 
 // claude-opus-5-5 takes per-message effort: the second prompt's level goes out after the newest content, and the request

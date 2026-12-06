@@ -10263,6 +10263,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// calls, and error state. agent.reset() keeps the model and system prompt.
 		this.#releaseQueuedInputReservations();
 		this.agent.reset();
+		// The cached conversation went with it: the next user turn on `auto` classifies its level again.
+		this.#models.releaseAutoThinkingLevel();
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()). The reset has no rollback, so the
 		// queued records go with the bump and any end held open for a turn one of them promised settles now.
@@ -13947,23 +13949,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			unstartedRun = this.#preparedRun;
 			messages.push(...preparedMessages);
 
-			// Auto thinking: classify this real user turn and set the effective level
-			// before the model request. A user-invoked `/skill:<name>` arrives as a
-			// user-attributed skill custom message whose expanded body is the task
-			// prompt, so it counts as a user turn. Synthetic/tool-continuation turns
-			// (developer roles), agent-originated or autoloaded skill injections, and
-			// non-auto sessions are skipped. Never blocks the turn — failures fall
-			// back to a concrete level inside the helper.
-			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
-			// `chillax` settles the turn's effort itself, so classification is skipped.
-			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
-			if (this.isAutoThinking && isUserTurn && !relaxed) {
-				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
-				if (this.#promptGeneration !== generation) {
-					return false;
-				}
-			}
-
 			// Only the xd:// mount notice can carry substantial inline docs (up to
 			// XDEV_DOCS_TOTAL_BUDGET), so preview it in a copy and let context
 			// maintenance see the request's true size. The tool-roster notice is a
@@ -13979,6 +13964,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 			if (this.#promptGeneration !== generation) {
 				return false;
+			}
+			// Auto thinking: classify this real user turn and set the effective level
+			// before the model request. A user-invoked `/skill:<name>` arrives as a
+			// user-attributed skill custom message whose expanded body is the task
+			// prompt, so it counts as a user turn. Synthetic/tool-continuation turns
+			// (developer roles), agent-originated or autoloaded skill injections, and
+			// non-auto sessions are skipped. Never blocks the turn — failures fall
+			// back to a concrete level inside the helper. After the pre-prompt
+			// compaction: its request keeps the level the cached conversation was sent
+			// with, and the level it releases is classified for this turn's request over
+			// the rewritten history rather than the next turn's.
+			const isUserTurn = message.role === "user" || (message.role === "custom" && isUserInvokedSkillPrompt(message));
+			// `chillax` settles the turn's effort itself, so classification is skipped.
+			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
+			if (this.isAutoThinking && isUserTurn && !relaxed) {
+				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
+				if (this.#promptGeneration !== generation) {
+					return false;
+				}
 			}
 			// A withheld prompt change that is due (a held settings rebuild, a kept restored transcript prompt) goes
 			// into this request's prompt, a held one instead of its notice.
@@ -14045,6 +14049,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					unstartedRun = undefined;
 					options?.followUpBatch?.release();
 					this.#promptSentWithheldChanges = true;
+					// The level this turn's classification resolved is kept now: a turn canceled before its run went
+					// live keeps none.
+					this.#models.commitAutoThinkingLevel();
 				});
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
