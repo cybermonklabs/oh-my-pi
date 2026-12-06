@@ -10221,6 +10221,8 @@ it("O7: a prompt that takes no tool call starts no speculative tool work or suba
 			discarded: [],
 			prewarmed: 0,
 		});
+		// The reply ended on the declined call, so the turn made its one continuation: three requests in all.
+		expect(requests).toHaveLength(3);
 	} finally {
 		updates.mockRestore();
 		discovery.mockRestore();
