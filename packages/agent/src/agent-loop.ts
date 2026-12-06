@@ -2554,6 +2554,7 @@ async function runLoopBody(
 						// cache again, but only after the model called a tool it was told it has none of. The continuation
 						// comes once a turn: a tool call its reply makes is declined like this one, and the turn ends.
 						if (
+							false &&
 							!toolFreeContinuation &&
 							!deadlinePassed &&
 							(message.stopReason === "length" || message.content.at(-1)?.type === "toolCall")

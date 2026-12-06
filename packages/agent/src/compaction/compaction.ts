@@ -1247,8 +1247,7 @@ export async function generateHandoffFromContext(
 	if (
 		toolFreeTurn &&
 		!refusedNone &&
-		(response.stopReason === "toolUse" || response.stopReason === "stop") &&
-		response.content.at(-1)?.type === "toolCall"
+		response.stopReason === "toolUse"
 	) {
 		const toolCallReply = response;
 		const retryResponse = await instrumentedCompleteSimple(
