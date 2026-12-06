@@ -1797,8 +1797,8 @@ impl Drop for Holder {
 /// it for writing on fd 3, then became `sleep`. A `cp` child makes the
 /// copy, so neither write descriptor is ever this process's: a child that
 /// another test forks meanwhile holds none, and no other test's run fails
-/// with `Text file busy`. `None`, with a `skipped:` line, where `execve`
-/// still runs the copy.
+/// with `Text file busy`. `None`, with a `skipped:` line, only where the
+/// copy runs and exits 0 instead.
 #[cfg(target_os = "linux")]
 fn busy_program(bin: &Path) -> Option<Holder> {
 	use std::io::BufRead as _;
@@ -1832,14 +1832,12 @@ fn busy_program(bin: &Path) -> Option<Holder> {
 /// Runs `command` in a new directory holding `a.txt`, with its `bin` first
 /// on `PATH`, where `busy` is a program `execve` refuses with `ETXTBSY`
 /// ([`busy_program`]), and asserts its status, stdout and stderr. Returns
-/// early where the program cannot be made.
+/// early only where `busy` runs and exits 0 instead.
 #[cfg(target_os = "linux")]
 async fn assert_busy(command: &str, expected: (i32, &str, &str)) {
-	let dir = tempfile::tempdir().unwrap();
-	let root = std::fs::canonicalize(dir.path()).unwrap();
+	let (_dir, root) = watched_dir();
 	let bin = root.join("bin");
 	std::fs::create_dir(&bin).unwrap();
-	std::fs::write(root.join("a.txt"), "a\n").unwrap();
 	let Some(_holder) = busy_program(&bin) else {
 		return;
 	};
