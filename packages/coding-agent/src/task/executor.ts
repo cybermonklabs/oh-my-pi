@@ -4868,7 +4868,8 @@ type SubagentLiveOptionKeys =
 
 /**
  * The live inputs of a subagent build: the spawner's objects at the spawn and at a warm revive, the
- * live parent session's at a cold revive. A build never reads one of them from a transcript.
+ * live parent session's at a cold revive. A build never reads one of them from a transcript, except
+ * that a cold revive narrows `skills` to the names its record's `session_init.skills` holds.
  */
 export interface SubagentLiveInputs extends Pick<CreateAgentSessionOptions, SubagentLiveOptionKeys> {
 	/** The parent's pre-discovered extension paths and prepared extensions. */
@@ -5882,7 +5883,7 @@ function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
 /**
  * The `session_init` fields for an agent that declares a `skills` allowlist: the names of the skills the child got,
  * and which of them stay unlisted, so cold revival restores the same list. Empty when the agent declares none; a
- * revived child then rediscovers its skills.
+ * revived child then takes its live parent's skills, as it takes its other live inputs.
  */
 function narrowedSkillsInit(
 	agent: AgentDefinition,
