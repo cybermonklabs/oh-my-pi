@@ -3373,8 +3373,8 @@ mod tests {
 			(&["-c", r"[[:alpha:]]\{1,5000\}"], "a\n", (0, "1\n")),
 			// An ERE, built without the literal fallback.
 			(&["-cE", "[[:alpha:]]{1,5000}"], "a\n", (0, "1\n")),
-			// Beside a back-reference the list does not parse, and the
-			// bounded build refuses the class in its own pattern.
+			// Beside a back-reference, which its own search runs, the bounded
+			// build refuses the class in its own pattern.
 			(&["-c", "-e", r"[[:alpha:]]\{1,5000\}", "-e", r"\(b\)\1"], "a\n", (0, "1\n")),
 			// 100 patterns that each fit in the bound, counted together.
 			(&["-c", "-f", "classes"], "a\n", (0, "1\n")),
@@ -3392,6 +3392,103 @@ mod tests {
 			}
 		}
 		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// Back-reference patterns preserve exact Unicode letter classes while
+	/// their forward NFA fits `UTF8_CLASSES_SIZE_LIMIT`. Larger expansions
+	/// refuse the command with a resource diagnostic, never an ASCII count.
+	/// Unexpanded patterns still use `BACKREF_NFA_SIZE`. Failure mode: a
+	/// Unicode input such as `bbé` silently counted zero past the small bound.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn back_reference_letter_classes_follow_the_size_bound() {
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		let mut failed = Vec::new();
+		let nested: [(&[&str], &str); 4] = [
+			(&["-c", r"\(a\)\(\1\{1000\}\)\{32767\}"], "a\n"),
+			(&["-Ec", r"(a)(\1{1000}){32767}"], "a\n"),
+			(&["-c", r"\(a\)\(\1\{200\}\)\{10000\}"], "a\n"),
+			(&["-Ec", r"(a)(\1{200}){10000}"], "a\n"),
+		];
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			for (args, stdin) in nested {
+				let (code, out, err) = run_in_locale(args, stdin.as_bytes(), locale).await;
+				if (code, out.as_slice(), err.as_str())
+					!= (
+						2,
+						b"".as_slice(),
+						"grep: back-reference NFA compilation exceeded the supported size limit of 104857600 bytes\n",
+					)
+				{
+					failed.push(format!(
+						"LC_ALL={locale} grep {args:?} on {stdin:?}: {code}, {:?}: {err:?}",
+						String::from_utf8_lossy(&out)
+					));
+				}
+			}
+		}
+		if utf8 {
+			let within_bound: [&[&str]; 6] = [
+				&["-c", r"\(b\)\1[[:alpha:]]\{1,42\}"],
+				&["-c", r"\(b\)\1[[:alpha:]]\{1,43\}"],
+				&["-Ec", r"(b)\1[[:alpha:]]{1,42}"],
+				&["-Ec", r"(b)\1[[:alpha:]]{1,43}"],
+				&["-ci", r"\(b\)\1[[:upper:]]\{1,42\}"],
+				&["-ci", r"\(b\)\1[[:upper:]]\{1,43\}"],
+			];
+			for args in within_bound {
+				let (code, out, err) = run_in_locale(args, "bbé\n".as_bytes(), "C.UTF-8").await;
+				if (code, out.as_slice(), err.as_str()) != (0, b"1\n".as_slice(), "") {
+					failed.push(format!(
+						"LC_ALL=C.UTF-8 grep {args:?} on bbé: {code}, {:?}: {err:?}",
+						String::from_utf8_lossy(&out)
+					));
+				}
+			}
+			let over_bound: [(&[&str], &str); 12] = [
+				(
+					&["-c", "-e", r"\(b\)\1[[:alpha:]]\{1,100\}", "-e", r"\(c\)\1[[:alpha:]]\{1,100\}"],
+					"bbé\n",
+				),
+				(
+					&["-c", "-e", r"\(b\)\1[[:alpha:]]\{1,100\}", "-e", r"\(c\)\1[[:alpha:]]\{1,100\}"],
+					"bba\n",
+				),
+				(&["-c", r"\(b\)\1[[:alpha:]]\{1,2000\}"], "bbé\n"),
+				(&["-Ec", r"(b)\1[[:alpha:]]{1,2000}"], "bbé\n"),
+				(&["-c", r"\(b\)\1[[:alpha:]]\{1,2000\}"], "bba\n"),
+				(&["-Ec", r"(b)\1[[:alpha:]]{1,2000}"], "bba\n"),
+				(&["-ci", r"\(b\)\1[[:upper:]]\{1,2000\}"], "bbé\n"),
+				(&["-c", r"\(b\)\1[[:alpha:]]\{1,5000\}"], "bba\n"),
+				(&["-c", r"\(b\)\1[[:alpha:]]\{1,5000\}"], "bbé\n"),
+				(&["-Ec", r"(b)\1[[:alpha:]]{1,5000}"], "bbé\n"),
+				(&["-c", r"\(b\)\1[[:alpha:]]\{1,10000\}"], "bba\n"),
+				(&["-Ec", r"(b)\1[[:alpha:]]{1,10000}"], "bba\n"),
+			];
+			for (args, stdin) in over_bound {
+				let (code, out, err) = run_in_locale(args, stdin.as_bytes(), "C.UTF-8").await;
+				if (code, out.as_slice(), err.as_str())
+					!= (
+						2,
+						b"".as_slice(),
+						"grep: back-reference NFA compilation exceeded the supported size limit of 2097152 bytes\n",
+					)
+				{
+					failed.push(format!(
+						"LC_ALL=C.UTF-8 grep {args:?} on {stdin:?}: {code}, {:?}: {err:?}",
+						String::from_utf8_lossy(&out)
+					));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{} wrong answers: {failed:#?}", failed.len());
 	}
 
 	/// GNU grep's `setlocale(LC_ALL, "")` keeps the C locale when any
@@ -3539,18 +3636,169 @@ mod tests {
 		// means rewriting ERE patterns rather than validating them.
 	}
 
+	/// A back-reference matches the text its group matched, as GNU grep 3.11
+	/// runs it (measured in C and C.UTF-8): in a BRE (`\(a\)\1`) and an ERE
+	/// (`(a)\1`), to a group of its own alternative, to a group closed in an
+	/// alternative of an enclosing group, past a ninth group, after a
+	/// repeated group, and in each of several patterns, which number their
+	/// groups apart. A back-reference to a group that matched nothing matches
+	/// nothing, and a pattern is never matched as its own text. Failure mode:
+	/// a BRE with a back-reference was matched as its own text, so
+	/// `\(\(a\)\|b\)\1` counted no line `aa` and `\(a\)\1` counted the line
+	/// `x\(a\)\1y`, and an ERE with one was refused, exit 2.
 	#[tokio::test(flavor = "multi_thread")]
-	async fn unsupported_backreference_falls_back_to_the_users_own_text() {
-		// `grep-regex` cannot compile a back-reference, so the pattern is
-		// matched literally. That literal must be what the user typed: after
-		// translation the pattern reads `(a)\1`, and escaping THAT made
-		// `\(a\)\1` match the text `(a)\1` instead of `\(a\)\1`.
-		let (code, out, err) = run(&["-c", r"\(a\)\1"], "x\\(a\\)\\1y\nnope\n").await;
-		assert_eq!(code, 0, "{err}");
-		assert_eq!(out, "1\n", "fallback must match the original pattern text");
-		let (code, out, _) = run(&["-c", r"\(a\)\1"], "x(a)\\1y\nnope\n").await;
-		assert_eq!(code, 1, "translated text must not be what is matched");
-		assert_eq!(out, "0\n");
+	async fn a_back_reference_runs_as_gnu_grep_runs_it() {
+		// The C rows run everywhere; the C.UTF-8 rows only where that locale is
+		// installed.
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		let rows: [(&[&str], &str, (i32, &str)); 16] = [
+			(&["-c", r"\(\(a\)\|b\)\1"], "aa\n", (0, "1\n")),
+			(&["-c", r"\(a\)x\|\(b\)\2"], "bb\n", (0, "1\n")),
+			(&["-c", r"\(a\)\|\(b\)\2"], "bb\n", (0, "1\n")),
+			(&["-c", "-e", r"\(a\)", "-e", r"\(b\)\1"], "bb\n", (0, "1\n")),
+			(&["-c", r"\(\(a\)\|b\)\2"], "ab\n", (1, "0\n")),
+			(&["-c", r"\(a\)\1"], "aa\n", (0, "1\n")),
+			(&["-c", r"\(a\)\1"], "x\\(a\\)\\1y\nnope\n", (1, "0\n")),
+			(&["-c", r"\(a\)\1"], "x(a)\\1y\nnope\n", (1, "0\n")),
+			(&["-E", "-c", r"((a)|b)\2"], "ab\n", (1, "0\n")),
+			(&["-E", "-c", r"((a)|b)\1"], "aa\n", (0, "1\n")),
+			(&["-E", "-c", r"(a)x|(b)\2"], "bb\n", (0, "1\n")),
+			(&["-E", "-c", r"(a)|(b)\2"], "bb\n", (0, "1\n")),
+			(&["-E", "-c", "-e", "(a)", "-e", r"(b)\1"], "bb\n", (0, "1\n")),
+			(&["-E", "-c", r"(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\9"], "abcdefghijj\n", (1, "0\n")),
+			(&["-E", "-c", r"(a)*\1"], "aa\n", (0, "1\n")),
+			(&["-E", "-c", r"(a)\1"], "a\n", (1, "0\n")),
+		];
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			for (args, stdin, expected) in rows {
+				let (code, out, err) = run_in_locale(args, stdin.as_bytes(), locale).await;
+				if (code, out.as_slice()) != (expected.0, expected.1.as_bytes()) {
+					failed.push(format!(
+						"LC_ALL={locale} grep {args:?} on {stdin:?}: {code}, {:?}: {err}",
+						String::from_utf8_lossy(&out)
+					));
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{failed:#?}");
+	}
+
+	/// Word-assertion back-references (`\b`, `\B`, `\<`, `\>`) run through
+	/// `Backrefs` in the C locale and stay on the regex crate's matcher (its
+	/// BRE literal fallback) in UTF-8 locales. These rows pin the measured
+	/// GNU-agreeing answers on both paths.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn word_assertion_back_reference_keeps_fallback_and_c_answers() {
+		let mut failed = Vec::new();
+		let c_rows: [(&[&str], &str, (i32, &str)); 8] = [
+			(&["-c", r"\b\(a\)\1\b"], "aa\n", (0, "1\n")),
+			(&["-c", r"\b\(a\)\1\b"], "ab\n", (1, "0\n")),
+			(&["-c", r"\B\(a\)\1\B"], "xaay\n", (0, "1\n")),
+			(&["-c", r"\B\(a\)\1\B"], "aa\n", (1, "0\n")),
+			(&["-c", r"\<\(a\)\1\>"], "aa\n", (0, "1\n")),
+			(&["-c", r"\<\(a\)\1\>"], "ab\n", (1, "0\n")),
+			(&["-Ec", r"\b(a)\1\b"], "aa\n", (0, "1\n")),
+			(&["-Ec", r"\b(a)\1\b"], "ab\n", (1, "0\n")),
+		];
+		for (args, stdin, expected) in c_rows {
+			let (code, out, err) = run_in_locale(args, stdin.as_bytes(), "C").await;
+			if (code, out.as_slice(), err.as_str()) != (expected.0, expected.1.as_bytes(), "") {
+				failed.push(format!(
+					"LC_ALL=C grep {args:?} on {stdin:?}: {code}, {:?}: {err:?}",
+					String::from_utf8_lossy(&out)
+				));
+			}
+		}
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		if crate::locale::ctype_is_utf8(&probe) {
+			// In C.UTF-8 these BREs route through `build_default_matcher`'s
+			// literal fallback and agree with both GNU grep 3.11 and `main`.
+			let utf8_fallback_rows: [(&[&str], &str, (i32, &str)); 3] = [
+				(&["-c", r"\b\(a\)\1\b"], "ab\n", (1, "0\n")),
+				(&["-c", r"\B\(a\)\1\B"], "aa\n", (1, "0\n")),
+				(&["-c", r"\<\(a\)\1\>"], "ab\n", (1, "0\n")),
+			];
+			for (args, stdin, expected) in utf8_fallback_rows {
+				let (code, out, err) = run_in_locale(args, stdin.as_bytes(), "C.UTF-8").await;
+				if (code, out.as_slice(), err.as_str()) != (expected.0, expected.1.as_bytes(), "") {
+					failed.push(format!(
+						"LC_ALL=C.UTF-8 grep {args:?} on {stdin:?}: {code}, {:?}: {err:?}",
+						String::from_utf8_lossy(&out)
+					));
+				}
+			}
+		} else {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		assert!(failed.is_empty(), "{} wrong answers: {failed:#?}", failed.len());
+	}
+
+	/// GNU grep 3.11 keeps the original capture numbers when `{0}` or
+	/// `{0,0}` removes a back-reference or its enclosing group. Counting an
+	/// optimized-away injected group as a user capture instead rejects
+	/// `abcc` and accepts `abcb` for `(a)\1{0}(b)(c)\3`.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn zero_repeats_do_not_shift_back_reference_targets() {
+		let (mut probe, _) = Host::for_test_async("grep", "", "/");
+		probe.set_test_var("LC_ALL", "C.UTF-8");
+		let utf8 = crate::locale::ctype_is_utf8(&probe);
+		if !utf8 {
+			eprintln!("skipping the C.UTF-8 rows: the C.UTF-8 locale is not installed");
+		}
+		let rows = [
+			(r"\(a\)\1\{0\}\(b\)\2", r"(a)\1{0}(b)\2", "abb\n", true),
+			(r"\(a\)\1\{0\}\(b\)\(c\)\3", r"(a)\1{0}(b)(c)\3", "abcc\n", true),
+			(r"\(a\)\1\{0\}\(b\)\(c\)\3", r"(a)\1{0}(b)(c)\3", "abcb\n", false),
+			(r"\(a\)\1\{0,0\}\(b\)\2", r"(a)\1{0,0}(b)\2", "abb\n", true),
+			(r"\(a\)\1\{0,0\}\(b\)\(c\)\3", r"(a)\1{0,0}(b)(c)\3", "abcc\n", true),
+			(r"\(a\)\1\{0,0\}\(b\)\(c\)\3", r"(a)\1{0,0}(b)(c)\3", "abcb\n", false),
+			(r"\(a\)\(b\1\)\{0\}\(c\)\3", r"(a)(b\1){0}(c)\3", "acc\n", true),
+			(r"\(a\)\(b\1\)\{0\}\(c\)\(d\)\4", r"(a)(b\1){0}(c)(d)\4", "acdd\n", true),
+			(r"\(a\)\(b\1\)\{0\}\(c\)\(d\)\4", r"(a)(b\1){0}(c)(d)\4", "acdc\n", false),
+			(r"\(a\)\(b\1\)\{0,0\}\(c\)\3", r"(a)(b\1){0,0}(c)\3", "acc\n", true),
+			(r"\(a\)\(b\1\)\{0,0\}\(c\)\(d\)\4", r"(a)(b\1){0,0}(c)(d)\4", "acdd\n", true),
+			(r"\(a\)\(b\1\)\{0,0\}\(c\)\(d\)\4", r"(a)(b\1){0,0}(c)(d)\4", "acdc\n", false),
+			(r"\(a\)\1\{1\}\(b\)\(c\)\3", r"(a)\1{1}(b)(c)\3", "aabcc\n", true),
+			(r"\(a\)\1\{1\}\(b\)\(c\)\3", r"(a)\1{1}(b)(c)\3", "aabcb\n", false),
+			(r"\(a\)\1*\(b\)\(c\)\3", r"(a)\1*(b)(c)\3", "abcc\n", true),
+			(r"\(a\)\1*\(b\)\(c\)\3", r"(a)\1*(b)(c)\3", "abcb\n", false),
+			(r"\(a\)\(b\1\)\{1\}\(c\)\(d\)\4", r"(a)(b\1){1}(c)(d)\4", "abacdd\n", true),
+			(r"\(a\)\(b\1\)\{1\}\(c\)\(d\)\4", r"(a)(b\1){1}(c)(d)\4", "abacdc\n", false),
+			(r"\(a\)\(b\1\)*\(c\)\(d\)\4", r"(a)(b\1)*(c)(d)\4", "acdd\n", true),
+			(r"\(a\)\(b\1\)*\(c\)\(d\)\4", r"(a)(b\1)*(c)(d)\4", "acdc\n", false),
+		];
+		let mut failed = Vec::new();
+		for locale in ["C", "C.UTF-8"] {
+			if locale == "C.UTF-8" && !utf8 {
+				continue;
+			}
+			for (bre, ere, input, matches) in rows {
+				for (mode, pattern) in [("-c", bre), ("-Ec", ere)] {
+					let (code, out, err) =
+						run_in_locale(&[mode, pattern], input.as_bytes(), locale).await;
+					let expected = if matches { (0, "1\n") } else { (1, "0\n") };
+					if (code, out.as_slice(), err.as_str())
+						!= (expected.0, expected.1.as_bytes(), "")
+					{
+						failed.push(format!(
+							"LC_ALL={locale} grep {mode} {pattern:?} on {input:?}: {code}, {:?}: {err}",
+							String::from_utf8_lossy(&out)
+						));
+					}
+				}
+			}
+		}
+		assert!(failed.is_empty(), "{} wrong answers: {failed:#?}", failed.len());
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
@@ -3785,11 +4033,9 @@ mod tests {
 			assert_eq!((code, out.as_str(), err), (2, "", format!("grep: {want}\n")), "{args:?}");
 		}
 
-		// A valid back-reference has no glibc error; the engine's refusal
-		// still comes out as one line without the wrapper.
-		let (code, _, err) = run(&["-E", r"(a)\1"], "a\n").await;
-		assert_eq!(code, 2);
-		assert!(err.starts_with("grep: ") && err.lines().count() == 1 && !err.contains("(?:"), "{err}");
+		// A valid back-reference is no error: GNU grep runs it.
+		let (code, out, err) = run(&["-E", r"(a)\1"], "a\n").await;
+		assert_eq!((code, out.as_str(), err.as_str()), (1, "", ""));
 	}
 
 	/// Failure: `seq 20 | grep -A0 -e 5 -e 15` printed no `--` between the two
