@@ -166,6 +166,7 @@ async function fixture(initial?: Partial<ResetState>) {
 	const baseUrlResolver = () => server.url.origin;
 	return {
 		storage,
+		store,
 		posts,
 		state,
 		usageRequests,
@@ -509,5 +510,71 @@ describe("Claude saved reset account safety", () => {
 		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
 		expect(resetReport?.resetCredits).toBeUndefined();
 		expect(f.posts).toHaveLength(1);
+	});
+
+	it("drops restored quota from a report another usage cache stored after a lost spend", async () => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		await f.redeem();
+		// Another process (or this one before a restart) caches a report after the
+		// lost spend. Its fetch has no order that this usage cache can compare.
+		const other = new AuthStorage(f.store, {
+			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsageProvider : undefined),
+		});
+		cleanups.push(() => other.close());
+		await other.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+		expect(resetReport?.resetCredits).toBeUndefined();
+	});
+
+	it("keeps a report fetched after a lost spend that a failed refresh stored again", async () => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		await f.redeem();
+		await f.storage.usage.invalidate("anthropic");
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		// Past the report's 5-minute freshness, a throttled refresh stores the
+		// report again as its fallback.
+		const staleAt = Date.now() + 5 * 60_000 + 1;
+		const clock = spyOn(Date, "now").mockImplementation(() => staleAt);
+		cleanups.push(() => clock.mockRestore());
+		f.state.genericUsageEnabled = false;
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toContain("anthropic:5h");
+	});
+
+	it("drops restored quota from a report that headers merged into after a lost spend", async () => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		await f.redeem();
+		await f.storage.usage.invalidate("anthropic");
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		// Response headers update the report's weekly row. The request that
+		// returned them cannot be ordered against the spend.
+		expect(f.storage.sessions.pin("anthropic", "header-session", f.target.credentialId)).toBe(true);
+		const weeklyReset = String(Math.floor(Date.now() / 1000) + 72 * 3600);
+		const headers = {
+			"anthropic-ratelimit-unified-7d-utilization": "0.4",
+			"anthropic-ratelimit-unified-7d-reset": weeklyReset,
+			"anthropic-ratelimit-unified-7d-status": "allowed",
+		};
+		const options = { sessionId: "header-session", baseUrl: f.baseUrlResolver() };
+		expect(f.storage.usage.ingestHeaders("anthropic", headers, options)).toBe(true);
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+		expect(resetReport?.resetCredits).toBeUndefined();
 	});
 });
