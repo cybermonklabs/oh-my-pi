@@ -1,16 +1,14 @@
 /**
- * Round 3 review: the size of each compaction's record in a 5-day long role session at 12 cards an hour, under the
- * bounded rules (`relayRules`) and the reducer (`relayReducer`) declared for the two extensions' kind names (here
- * neutral names of the same lengths), built by this review's own
- * generator from the size section of the round 2 review (each hour: 12 cards with their delivery, replay and
- * consumer-state records, 4 turns, a person's message, a command with two receipts, an answers read, a gated write
- * and two phase-stall records; every 6 hours a follow change, a replay state, a held and a handed notice and a phase
- * reminder; a compaction every 4 hours keeping the last turn). Every record must be under RESUME_RECORD_MAX_BYTES as
- * the writer measures it, and the readers must agree with a full read. Then the cap itself: a record of exactly
+ * The size of each compaction's record in a 5-day role session at 12 cards an hour, under bounded relay rules and a
+ * reducer. Each hour includes delivery and replay records, consumer state, four turns, command receipts, answers,
+ * a gated write and phase-stall records; every six hours includes follow changes, replay state, held and handed
+ * notices, and a phase reminder. A compaction every four hours keeps the last turn. The readers must agree with a
+ * full read and every record must stay under RESUME_RECORD_MAX_BYTES.
+ * The cap boundary uses fixed entry ids: a record of exactly
  * 262,144 bytes is written whole and without a warning, one of 262,145 is written without its id set, and one that is
  * over the cap without its id set is left out, each of the two with its warning; those sessions use fixed entry ids.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, type Mock, setSystemTime, spyOn } from "bun:test";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
@@ -179,7 +177,7 @@ function roleSession(cardsPerHour: number, hours: number) {
 						id,
 						events,
 					),
-					readSessionReducer(REAL_REDUCER, all.slice(fileCut), branch.slice(cut), Date.now(), { events }),
+					readSessionReducer(REAL_REDUCER, all.slice(fileCut), branch.slice(cut), Date.now(), { events }, id),
 				);
 				for (const key of Object.keys(full) as (keyof typeof full)[]) {
 					if (JSON.stringify(full[key]) !== JSON.stringify(part[key])) differ.push(key);
@@ -230,7 +228,7 @@ describe("the cap the writer uses", () => {
 		}
 	}
 
-	let warn: ReturnType<typeof spyOn<typeof logger, "warn">>;
+	let warn: Mock<typeof logger.warn>;
 	beforeEach(() => {
 		warn = spyOn(logger, "warn");
 	});

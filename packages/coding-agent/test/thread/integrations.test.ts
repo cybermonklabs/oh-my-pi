@@ -12,6 +12,11 @@ import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-
 import { MCPManager } from "../../src/mcp/manager";
 import type { MCPStdioServerConfig } from "../../src/mcp/types";
 import type { SubagentRunOptions } from "../../src/task/executor";
+import { carryRulesDigest } from "../../src/session/cold-entry-policy";
+import type { CompactionEntry } from "../../src/session/session-entries";
+import { SessionManager } from "../../src/session/session-manager";
+import { sessionReducersDigest } from "../../src/session/session-reducers";
+import { threadCountReducer } from "../fixtures/integrations-extension";
 import { isMainThread } from "../../src/thread/identity";
 import { authService } from "../../src/thread/services/auth";
 import {
@@ -232,6 +237,35 @@ describe("integrations thread service", () => {
 		expect(local.extensions.flatMap(extension => [...extension.commands.keys()])).toEqual(["thread-main"]);
 
 		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["thread-worker"], errors: [] });
+	}, 20_000);
+
+	it("reuses a main-thread record after its prepared extension crosses the worker codec", async () => {
+		const prepared = await importExtensionModule(
+			{ path: path.join(FIXTURES, "integrations-extension.ts"), scope: "explicit" },
+			dir,
+		);
+		expect((await bindPreparedExtensions([prepared], dir)).errors).toEqual([]);
+		const session = SessionManager.inMemory();
+		session.appendCustomEntry("thread-probe-delivery", { privateBody: "one" });
+		session.appendCustomEntry("thread-probe-delivery", { privateBody: "two" });
+		const keep = session.appendMessage({ role: "user", content: "tail", timestamp: Date.now() });
+		const compaction = session.getEntry(session.appendCompaction("summary", undefined, keep, 100)) as CompactionEntry;
+		session.appendCustomEntry("thread-probe-delivery", { privateBody: "three" });
+		const cut = session.getEntries().findIndex(entry => entry.id === keep);
+		const result = await probe.reuseRecord([prepared], dir, session.getEntries().slice(cut), session.getSessionId());
+		expect(result).toEqual({
+			accepted: true,
+			count: 3,
+			reducerDigest: sessionReducersDigest(),
+			rulesDigest: carryRulesDigest(),
+			moduleHash: new Bun.CryptoHasher("sha256").update(await Bun.file(prepared.resolvedPath).bytes()).digest("hex"),
+		});
+		expect(result.count).toBe(session.readReducer(threadCountReducer));
+		expect(
+			compaction.resume!.carried.some(
+				item => item.entry.type === "custom" && item.entry.customType === "thread-probe-delivery",
+			),
+		).toBe(false);
 	}, 20_000);
 
 	it("keeps each prepared extension's scope when it crosses to the worker and back to main", async () => {

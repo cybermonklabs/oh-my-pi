@@ -7,6 +7,15 @@ import type { PreparedExtension } from "../../src/extensibility/extensions/types
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
 import { MCPManager } from "../../src/mcp/manager";
 import { SessionManager } from "../../src/session/session-manager";
+import { carryRulesDigest } from "../../src/session/cold-entry-policy";
+import { readResumeRecord } from "../../src/session/resume-record";
+import type { CompactionEntry, SessionEntry } from "../../src/session/session-entries";
+import {
+	SessionReducerReads,
+	sessionReducersDigest,
+	sessionReducerIdentities,
+} from "../../src/session/session-reducers";
+import { threadCountReducer } from "./integrations-extension";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
@@ -59,6 +68,19 @@ export interface IntegrationsProbe {
 	localRoot(options: LocalProtocolOptions): Promise<string>;
 	/** Bind prepared extensions in this thread and list the commands they registered. */
 	bindExtensions(prepared: PreparedExtension[], cwd: string): Promise<{ commands: string[]; errors: string[] }>;
+	/** Bind through the real codec, then consume another thread's record using only its tail. */
+	reuseRecord(
+		prepared: PreparedExtension[],
+		cwd: string,
+		tail: SessionEntry[],
+		sessionId: string,
+	): Promise<{
+		accepted: boolean;
+		count: number | null;
+		reducerDigest: string;
+		rulesDigest: string;
+		moduleHash: string | undefined;
+	}>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: IntegrationsProbe): void } {
@@ -197,6 +219,32 @@ function buildProbe(): IntegrationsProbe {
 			return {
 				commands: result.extensions.flatMap(extension => [...extension.commands.keys()]),
 				errors: result.errors.map(entry => entry.error),
+			};
+		},
+		reuseRecord: async (prepared, cwd, tail, sessionId) => {
+			const result = await bindPreparedExtensions(prepared, cwd);
+			if (result.errors.length) throw new Error(result.errors.map(item => item.error).join("; "));
+			const compaction = tail.find(entry => entry.type === "compaction") as CompactionEntry;
+			const accepted = readResumeRecord(compaction, sessionId) !== undefined;
+			const count = accepted
+				? new SessionReducerReads().read(
+						threadCountReducer,
+						tail,
+						tail,
+						"0",
+						Date.now(),
+						undefined,
+						false,
+						() => true,
+						sessionId,
+					)
+				: null;
+			return {
+				accepted,
+				count,
+				reducerDigest: sessionReducersDigest(),
+				rulesDigest: carryRulesDigest(),
+				moduleHash: sessionReducerIdentities().find(item => item.id === threadCountReducer.id)?.moduleHash,
 			};
 		},
 	};

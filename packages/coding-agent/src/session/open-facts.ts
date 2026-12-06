@@ -12,6 +12,7 @@ import {
 	isSuccessfulCheckpointEntry,
 } from "./checkpoint-entries";
 import { approvedPlanFileOf } from "./cold-message";
+import { setOwnField } from "./cold-entries";
 import { type ModelCandidates, readModelCandidatesEntry } from "./retry-fallback-chains";
 import {
 	EPHEMERAL_MODEL_CHANGE_ROLE,
@@ -224,11 +225,9 @@ export const branchFactsReducer: SessionReducer<BranchFactsState, BranchFactsAns
 	step(state, entry) {
 		switch (entry.type) {
 			case "credential_pin":
-				Object.defineProperty(state.pins, entry.provider, {
-					value: { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() },
-					enumerable: true,
-					configurable: true,
-					writable: true,
+				setOwnField(state.pins, entry.provider, {
+					hash: entry.hash,
+					lastUsedAt: new Date(entry.timestamp).getTime(),
 				});
 				break;
 			case "message": {

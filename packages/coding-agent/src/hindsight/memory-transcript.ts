@@ -11,7 +11,7 @@ import { isSettingsInitialized, Settings } from "../config/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiRecallContextTurns } from "../mnemopi/settings";
 import type { SessionEntry } from "../session/session-entries";
-import { pastReducerBound, type SessionReducer } from "../session/session-reducers";
+import { pastReducerBound, positionOf, type SessionReducer } from "../session/session-reducers";
 import {
 	type AppendDocumentState,
 	appendClaimOf,
@@ -63,20 +63,13 @@ export interface MemoryTranscriptSettings {
 	recallTurns: number;
 }
 
-function defaultNumber(setting: { readonly definition: { readonly default?: unknown } }): number {
-	return Number(setting.definition.default);
-}
-
 /** {@link MemoryTranscriptSettings} by this thread's settings; with settings nobody loaded, the defaults. */
 export function memoryTranscriptSettings(): MemoryTranscriptSettings {
 	if (!isSettingsInitialized()) {
 		return {
-			everyNTurns: defaultNumber(cfgHindsightRetainEveryNTurns),
-			overlapTurns: defaultNumber(cfgHindsightRetainOverlapTurns),
-			recallTurns: Math.max(
-				defaultNumber(cfgMnemopiRecallContextTurns),
-				defaultNumber(cfgHindsightRecallContextTurns),
-			),
+			everyNTurns: cfgHindsightRetainEveryNTurns.default,
+			overlapTurns: cfgHindsightRetainOverlapTurns.default,
+			recallTurns: Math.max(cfgMnemopiRecallContextTurns.default, cfgHindsightRecallContextTurns.default),
 		};
 	}
 	const settings = Settings.instance;
@@ -90,9 +83,6 @@ export function memoryTranscriptSettings(): MemoryTranscriptSettings {
 				: Math.max(cfgHindsightRecallContextTurns.get(settings), cfgMnemopiRecallContextTurns.get(settings)),
 	};
 }
-
-/** `customType` of an entry's frame in the journal: its id, parent and time, which the readers find by id only. */
-const TRANSCRIPT_POSITION_TYPE = "resume-position";
 
 const HINDSIGHT_TYPES: ReadonlySet<string> = new Set([
 	HINDSIGHT_RETAIN_ENTRY_TYPE,
@@ -154,16 +144,6 @@ export interface MemoryTranscriptAnswer {
 	documentText?: string;
 	/** The messages of the newest `recallTurns` user turns (`sliceLastTurnsByUserBoundary` of `extractMessages`). */
 	recallMessages?: HindsightMessage[];
-}
-
-function positionOf(entry: SessionEntry): SessionEntry {
-	return {
-		type: "custom",
-		customType: TRANSCRIPT_POSITION_TYPE,
-		id: entry.id,
-		parentId: entry.parentId,
-		timestamp: entry.timestamp,
-	};
 }
 
 function isHindsightRecord(entry: SessionEntry): boolean {

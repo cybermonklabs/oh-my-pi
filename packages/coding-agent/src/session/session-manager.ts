@@ -6956,7 +6956,17 @@ export class SessionManager {
 		const revision = `${this.#bodyRevision}:${this.#loadRevision}`;
 		const branch = this.#index.branchView();
 		const unmasked = () => this.storeMask() === null;
-		return this.#reducerReads.read(reducer, this.#entries, branch, revision, now, query, true, unmasked);
+		return this.#reducerReads.read(
+			reducer,
+			this.#entries,
+			branch,
+			revision,
+			now,
+			query,
+			true,
+			unmasked,
+			this.#header.id,
+		);
 	}
 
 	/**
@@ -7699,12 +7709,13 @@ export class SessionManager {
 	 */
 	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
 		if (this.#released || this.#entriesReleased) return undefined;
+		const mask = this.storeMask();
 		return buildResumeRecord({
 			sessionId: this.#header.id,
 			entries: this.#entries,
 			path: this.#index.branchView(),
 			compaction,
-			copy: entry => JSON.parse(this.#lineFor(entry)) as SessionEntry,
+			copy: entry => JSON.parse(this.#lineFor(entry, mask)) as SessionEntry,
 			held: id => this.#index.get(id),
 		});
 	}

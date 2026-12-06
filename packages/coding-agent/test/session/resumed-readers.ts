@@ -95,16 +95,16 @@ export function resumedRead<State, Answer, Query>(
 	reducer: SessionReducer<State, Answer, Query>,
 	query: Query,
 ): Answer | typeof FENCED {
-	if (!reducerResumeBase(view.tail, view.tailPath, view.now)) return FENCED;
+	if (!reducerResumeBase(view.tail, view.tailPath, view.now, view.record.sessionId)) return FENCED;
 	try {
-		return readSessionReducer(reducer, view.tail, view.tailPath, view.now, query);
+		return readSessionReducer(reducer, view.tail, view.tailPath, view.now, query, view.record.sessionId);
 	} catch (error) {
 		if (error instanceof SessionHistoryNotLoadedError) return FENCED;
 		throw error;
 	}
 }
 
-function messageText(message: AgentMessage): string {
+export function messageText(message: AgentMessage): string {
 	return `${message.role}:${JSON.stringify("content" in message ? message.content : "")}`;
 }
 
@@ -120,7 +120,7 @@ export function resumedCoreReaders(
 ): Record<string, unknown> {
 	// Where no reducer can start from the record (a patch or prune after its cut changed an entry before it), the
 	// resume reads every entry: each read here is then the typed error's outcome, not an answer from the tail alone.
-	const base = reducerResumeBase(view.tail, view.tailPath, view.now);
+	const base = reducerResumeBase(view.tail, view.tailPath, view.now, read.sessionId);
 	const get = <State, Answer, Query>(reducer: SessionReducer<State, Answer, Query>, query: Query) =>
 		base ? resumedRead(view, reducer, query) : FENCED;
 	const map = <T, R>(value: T | typeof FENCED, project: (value: T) => R): R | typeof FENCED =>

@@ -41,7 +41,7 @@ import {
 	type SessionEntry,
 	type SessionMessageEntry,
 } from "./session-entries";
-import { pastReducerBound, type SessionReducer } from "./session-reducers";
+import { pastReducerBound, positionOf, type SessionReducer } from "./session-reducers";
 
 // #4470 crash artifacts had legacy frames (no shape metadata) with 17 frames,
 // ~306k archive chars, and ~1.5M truncated chars. Current snapcompact frames
@@ -940,9 +940,6 @@ export interface ModelContextState {
 	bound?: number;
 }
 
-/** `customType` of an entry's frame in {@link ModelContextState.path}: its id, parent and time, read by place only. */
-const CONTEXT_POSITION_TYPE = "resume-position";
-
 function isContextEntry(entry: SessionEntry): boolean {
 	return (
 		entry.type === "message" ||
@@ -957,16 +954,6 @@ function isContextEntry(entry: SessionEntry): boolean {
 		entry.type === "mode_change" ||
 		(entry.type === "custom" && entry.customType === CONTEXT_NOTES_ENTRY_TYPE)
 	);
-}
-
-function positionOf(entry: SessionEntry): SessionEntry {
-	return {
-		type: "custom",
-		customType: CONTEXT_POSITION_TYPE,
-		id: entry.id,
-		parentId: entry.parentId,
-		timestamp: entry.timestamp,
-	};
 }
 
 /**

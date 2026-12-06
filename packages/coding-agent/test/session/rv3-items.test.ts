@@ -1,13 +1,11 @@
 /**
- * Round 3 review of the resume record: one case per round 2 item (1-5, 7-16), each in a shape of its own. Each case
- * compares a real reader over the whole session with what a resume from a compaction's record reads: each core
- * reader's session reducer from the record's state plus the entries from the cut on, and each extension reader over
- * the record's copies plus those entries (patch and prune records applied, as the round 2 reviews read them).
+ * Regression cases comparing full-history readers with a compaction's reducer states plus its tail, or with its
+ * carried extension entries plus that tail. Patch and prune records are applied before comparing answers.
  */
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { isEvalActivity } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { composeRecallQuery, truncateRecallQuery } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import {
@@ -59,6 +57,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { activeModelUsage, readFromRecord, resumedReaderDifferences, resumeRead } from "./reducer-readers";
 import { tokenTotals } from "./resumed-readers";
 
+import { relayKinds, relayReads } from "./resume-record-relay-kinds";
 const NOW = Date.now();
 const HOUR = 3_600_000;
 const MODEL = "anthropic/claude-sonnet-4-5";
@@ -170,20 +169,8 @@ function recallQuery(history: readonly { role: string; content: string }[]) {
 const fullRecallQuery = (entries: readonly SessionEntry[]) => recallQuery(extractMessagesFrom(entries, 0));
 const resumedRecallQuery = (session: SessionManager, compactionId: string) =>
 	recallQuery(readFromRecord(session, compactionId, memoryTranscriptReducer, { recallTurns: 3 }).recallMessages ?? []);
-/** agent-session.ts `isEvalActivity`, the reader the branch facts reducer's `evalHistory` replaced. */
-function isEvalActivity(message: { role: string; toolName?: string; content?: unknown }): boolean {
-	if (message.role === "pythonExecution" || (message.role === "toolResult" && message.toolName === "eval"))
-		return true;
-	return (
-		message.role === "assistant" &&
-		Array.isArray(message.content) &&
-		message.content.some(
-			(block: { type: string; name?: string }) => block.type === "toolCall" && block.name === "eval",
-		)
-	);
-}
 
-describe("item 1: a compaction that keeps no entry", () => {
+describe("a compaction that keeps no entry", () => {
 	it("gives the interrupted-turn recovery a turn killed after its tool results (control: the compaction keeps it)", () => {
 		for (const keepsTurn of [false, true]) {
 			const s = SessionManager.inMemory();
@@ -276,8 +263,8 @@ describe("item 1: a compaction that keeps no entry", () => {
 	});
 });
 
-describe("items 2, 3, 11: readers that take any recall since /clear, or the newest valid record", () => {
-	it("item 2: finds each recall of three since /clear by its text, and none from before /clear", () => {
+describe("recalls since /clear and newest valid records", () => {
+	it("finds each recall of three since /clear by its text, and none from before /clear", () => {
 		const s = SessionManager.inMemory();
 		persistRecall(s, "scope-a", { text: "before the clear", memories: [] });
 		s.appendResetBoundary();
@@ -305,7 +292,7 @@ describe("items 2, 3, 11: readers that take any recall since /clear, or the newe
 		}
 	});
 
-	it("item 3: keeps the newest valid transfer marker behind a newer forked marker with no source", () => {
+	it("keeps the newest valid transfer marker behind a newer forked marker with no source", () => {
 		const s = SessionManager.inMemory();
 		s.appendCustomMessageEntry("session-transfer", "arrived", true, { kind: "arrived", fromCwd: "/a", cwd: "/b" });
 		s.appendCustomMessageEntry("session-transfer", "forked", true, { kind: "forked", to: "/c" });
@@ -315,7 +302,7 @@ describe("items 2, 3, 11: readers that take any recall since /clear, or the newe
 		expect(readFromRecord(s, c, sessionFactsReducer, undefined).transfer).toEqual(lastSessionTransfer(v.all));
 	});
 
-	it("item 11: keeps the newest exit record readSessionExit reads behind a newer one with no kind", () => {
+	it("keeps the newest exit record readSessionExit reads behind a newer one with no kind", () => {
 		const s = SessionManager.inMemory();
 		s.appendMessage(user("q"));
 		s.appendCustomEntry("session_exit", {
@@ -332,7 +319,7 @@ describe("items 2, 3, 11: readers that take any recall since /clear, or the newe
 	});
 });
 
-describe("item 4: the carry API", () => {
+describe("the carry API", () => {
 	it("takes a validity filter, a computed key and several keys", () => {
 		const kind = "review3.consumer";
 		registerCarryRule(kind, {
@@ -391,8 +378,8 @@ describe("item 4: the carry API", () => {
 	});
 });
 
-describe("items 7, 8: the model context and the write at open", () => {
-	it("item 7: replays the turns appended after the replay-through entry, a mode change among them", () => {
+describe("the model context and the write at open", () => {
+	it("replays the turns appended after the replay-through entry, a mode change among them", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange(MODEL);
 		s.appendMessage(user("q1"));
@@ -411,7 +398,7 @@ describe("items 7, 8: the model context and the write at open", () => {
 		expect(messageTexts(readFromRecord(s, c, modelContextReducer, undefined).messages)).toEqual(contextTexts(v.path));
 	});
 
-	it("item 8: writes no abort record at open for a turn that ended in a custom tool's result and a reply", () => {
+	it("writes no abort record at open for a turn that ended in a custom tool's result and a reply", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange(MODEL);
 		s.appendMessage(user("q"));
@@ -435,8 +422,8 @@ describe("items 7, 8: the model context and the write at open", () => {
 	});
 });
 
-describe("items 9, 10: Hindsight, and a record built on the previous one", () => {
-	it("item 9: a pending record after the cut whose window lies before it", () => {
+describe("Hindsight and record composition", () => {
+	it("restores a pending record after the cut whose window lies before it", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange(MODEL);
 		const first = s.appendMessage(user("turn one"));
@@ -462,7 +449,7 @@ describe("items 9, 10: Hindsight, and a record built on the previous one", () =>
 		);
 	});
 
-	it("item 9: a newer marker that names no entry the session holds hides no older valid one", () => {
+	it("a newer marker that names no entry the session holds hides no older valid one", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange(MODEL);
 		const retained = s.appendMessage(user("turn one"));
@@ -479,7 +466,7 @@ describe("items 9, 10: Hindsight, and a record built on the previous one", () =>
 		);
 	});
 
-	it("item 10: three compactions, a hidden recall and a marker naming entries before the first cut", () => {
+	it("restores three compactions, a hidden recall and a marker naming entries before the first cut", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange(MODEL);
 		persistRecall(s, "scope-a", { text: "the old recall", memories: [] });
@@ -510,8 +497,8 @@ describe("items 9, 10: Hindsight, and a record built on the previous one", () =>
 	});
 });
 
-describe("items 12, 13: totals and extension rules", () => {
-	it("item 12: counts the side calls between the last message and the first kept entry, past a custom message", () => {
+describe("totals and extension rules", () => {
+	it("counts the side calls between the last message and the first kept entry, past a custom message", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange(MODEL);
 		s.appendMessage(user("q1"));
@@ -548,7 +535,7 @@ describe("items 12, 13: totals and extension rules", () => {
 		expect(tokenTotals(readFromRecord(s, c, usageReducer, undefined).activeModelUsage)).toEqual(full);
 	});
 
-	it("item 13a: with maxAgeMs and a key, an entry a newer one ended (aged out) does not come back", () => {
+	it("with untilField and a key, an expired newest entry does not revive an older entry", () => {
 		const kind = "review3.lease";
 		registerCarryRule(kind, "newest", { key: "peer", untilField: "until" });
 		const s = SessionManager.inMemory();
@@ -570,7 +557,7 @@ describe("items 12, 13: totals and extension rules", () => {
 		expect(live(v.resumed)).toEqual(live(v.all));
 	});
 
-	it("item 13b: a reader refuses a record built before the rule of a kind it copies changed", () => {
+	it("a reader refuses a record built before the rule of a kind it copies changed", () => {
 		const kind = "review3.changed";
 		registerCarryRule(kind, "newest");
 		const s = SessionManager.inMemory();
@@ -584,7 +571,7 @@ describe("items 12, 13: totals and extension rules", () => {
 	});
 });
 
-describe("item 15: a full rewrite", () => {
+describe("a full rewrite", () => {
 	it("leaves out the record of a compaction whose earlier entry a patch changed, so a resume reads every entry", async () => {
 		using dir = TempDir.createSync("@omp-rv3-rewrite-");
 		const storage = new FileSessionStorage();
@@ -612,8 +599,8 @@ describe("item 15: a full rewrite", () => {
 	});
 });
 
-describe("item 16: readers read in code in round 2", () => {
-	it("historyHasEval: eval activity before a cut that keeps no entry", () => {
+describe("open-time eval and stored-prompt readers", () => {
+	it("historyHasEval: eval activity before a cut that keeps the newest request", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange(MODEL);
 		s.appendMessage(user("run it"));
@@ -624,7 +611,7 @@ describe("item 16: readers read in code in round 2", () => {
 		const c = s.appendCompaction("all", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
 		const hasEval = (branch: readonly SessionEntry[]) =>
-			branch.some(entry => entry.type === "message" && isEvalActivity(entry.message as never));
+			branch.some(entry => entry.type === "message" && isEvalActivity(entry.message));
 		expect(hasEval(v.path)).toBe(true);
 		expect(readFromRecord(s, c, branchFactsReducer, undefined).evalHistory).toBe(hasEval(v.path));
 	});
@@ -652,19 +639,21 @@ describe("item 16: readers read in code in round 2", () => {
 	});
 });
 
-describe("item 5: what the committed proof holds", () => {
-	it("names relay kinds and a compaction that keeps nothing (the plugin run with a listener is outside the fork)", async () => {
-		const dir = path.join(import.meta.dir);
-		const sources = await Promise.all(
-			["resume-record.test.ts", "resume-record-review2-fable-fuzz.test.ts", "resume-record-relay.test.ts"].map(
-				name =>
-					Bun.file(path.join(dir, name))
-						.text()
-						.catch(() => ""),
-			),
+describe("relay readers when a compaction keeps no entry", () => {
+	it("preserves card delivery times from before the cut alongside cards in the tail", () => {
+		const kinds = relayKinds("kept-none-relay-");
+		const s = SessionManager.inMemory();
+		s.appendMessage(user("before"));
+		s.appendCustomMessageEntry(kinds.message, "before card", true, { event_id: "before" });
+		const id = s.appendCompaction("native", undefined, "", 100, { preserveData: NATIVE_KEPT_NONE });
+		s.appendCustomMessageEntry(kinds.message, "after card", true, { event_id: "after" });
+		const v = view(s, id);
+		const compaction = s.getEntry(id) as CompactionEntry;
+		expect(compactionKeptStart(v.path, compaction, v.path.indexOf(compaction))).toBe(v.path.indexOf(compaction));
+		const full = relayReads(kinds, v.all, v.path, Date.now(), s.getSessionId(), ["before", "after"]);
+		expect(full.cardTimes.every(([, , at]) => at !== null)).toBe(true);
+		expect(relayReads(kinds, v.resumed, v.resumedPath, Date.now(), s.getSessionId(), ["before", "after"])).toEqual(
+			full,
 		);
-		const all = sources.join("\n");
-		expect(all).toContain('"", ');
-		expect(all).toMatch(/relayKinds|relay-message/);
 	});
 });

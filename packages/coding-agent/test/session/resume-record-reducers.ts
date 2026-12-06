@@ -6,44 +6,12 @@
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { registerSessionReducer, type SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { fallbackRestoreReducer } from "./fixture-reducers";
+import { fallbackRestoreReducer, fallbackRestoreView } from "./fixture-reducers";
 
 /** A card an extension writes, whose first time on the branch its reader dates by the newest message time. */
 export const CARD_TYPE = "test.resume-record.card";
 /** A card an extension writes, whose values its reader folds. */
 export const FOLDED_CARD_TYPE = "test.resume-record.folded-card";
-
-/**
- * An extension's fallback restore walk over `branch`: the newest model change on the branch, the one before it, the
- * change a run of live fallbacks before it started from, the thinking level in force before that run (`"auto"` with
- * none), and the newest thinking level.
- */
-export function fallbackRestoreView(branch: readonly SessionEntry[]) {
-	const changeBefore = (end: number) =>
-		branch.findLastIndex((entry, index) => index < end && entry.type === "model_change");
-	const levelBefore = (end: number) => {
-		const at = branch.findLastIndex((entry, index) => index < end && entry.type === "thinking_level_change");
-		if (at < 0) return "auto";
-		const entry = branch[at]!;
-		const level = entry.type === "thinking_level_change" ? (entry.configured ?? entry.thinkingLevel) : undefined;
-		return typeof level === "string" && level !== "" ? level : undefined;
-	};
-	const isLiveFallback = (entry: SessionEntry) =>
-		entry.type === "model_change" && entry.role === "fallback" && entry.resolvedModelIsFallback === true;
-	const at = changeBefore(branch.length);
-	if (at < 0) return undefined;
-	let start = at;
-	for (let index = changeBefore(at); index >= 0 && isLiveFallback(branch[index]!); index = changeBefore(index)) {
-		start = index;
-	}
-	return {
-		entry: branch[at]!.id,
-		previous: branch[changeBefore(at)]?.id,
-		walkedFrom: branch[changeBefore(start)]?.id,
-		walkedFromLevel: levelBefore(start),
-		currentLevel: levelBefore(branch.length),
-	};
-}
 
 /** The fallback restore walk, through the reducer its extension declares. */
 export const FALLBACK_REDUCER = fallbackRestoreReducer("test.resume-record.fallback", fallbackRestoreView);

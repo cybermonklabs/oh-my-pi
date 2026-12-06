@@ -4,6 +4,7 @@
  */
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { setOwnField } from "./cold-entries";
 import type { SessionEntry, UsageStatistics } from "./session-entries";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
 
@@ -86,13 +87,13 @@ export interface UsageReducerState {
 	calls: Usage[];
 	/** Side calls on the path before `calls[0]`, which a bounded state dropped. */
 	offset: number;
-	/** By entry on the path (from the window's start on, in a bounded state): the side calls before its window boundary. */
+	/** By entry on the path: side calls before its window boundary. A bounded state drops every prior position. */
 	positions: Record<string, number>;
 	/** The side calls before the newest window boundary. */
 	boundary: number;
 	/** The side calls before the current window. */
 	start: number;
-	/** Whether a bounded state dropped the positions of entries before its window. */
+	/** Whether a bounded state dropped entry positions before its cut. */
 	trimmed: boolean;
 	/** A compaction whose first kept entry this state cannot place: its window is not known here. */
 	lost?: string;
@@ -103,10 +104,6 @@ export interface UsageReducerAnswer {
 	activeModelUsage: Usage[];
 }
 
-function setPosition(positions: Record<string, number>, id: string, value: number): void {
-	Object.defineProperty(positions, id, { value, enumerable: true, configurable: true, writable: true });
-}
-
 /**
  * The session's usage totals ({@link SessionManager.getUsageStatistics}) and the side calls of the context's usage window
  * (`forEachActiveModelUsage` in session-stats.ts) as a fold: totals over every entry, side calls on the path.
@@ -115,7 +112,7 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 	id: "core.usage",
 	version: 2,
 	scope: "file",
-	retains: "the usage totals, and the side calls and entry positions from the current usage window's start",
+	retains: "the usage totals and the side calls from the newest usage window boundary, without older entry positions",
 	init: () => ({
 		totals: emptyUsageStatistics(),
 		calls: [],
@@ -128,7 +125,7 @@ export const usageReducer: SessionReducer<UsageReducerState, UsageReducerAnswer>
 	step(state, entry, { onPath }) {
 		addEntryUsage(state.totals, entry);
 		if (!onPath) return;
-		setPosition(state.positions, entry.id, state.boundary);
+		setOwnField(state.positions, entry.id, state.boundary);
 		if (entry.type === "model_usage") state.calls.push(entry.usage);
 		const count = state.offset + state.calls.length;
 		if (entry.type === "compaction") {

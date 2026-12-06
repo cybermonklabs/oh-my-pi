@@ -1,5 +1,5 @@
 /**
- * Second independent review of the resume record (round 2).
+ * Regression cases comparing resumed reads with independent full-history readers.
  *
  * Each case builds a session with the real `SessionManager`, takes the record of a compaction on the leaf's path,
  * and compares a real reader over the full session with what a resume from that record reads: each core reader's
@@ -147,7 +147,7 @@ function builtAnew(session: SessionManager, compaction: CompactionEntry) {
 const texts = (entries: readonly { role: string; content?: unknown }[]) =>
 	entries.map(message => `${message.role}:${JSON.stringify(message.content)}`);
 
-describe("resume record, second review: the model context", () => {
+describe("resume records: the model context", () => {
 	it("keeps the turns after a native Anthropic compaction's replay-through entry (firstKeptEntryId '')", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -168,7 +168,7 @@ describe("resume record, second review: the model context", () => {
 	});
 });
 
-describe("resume record, second review: a compaction that keeps no entry, resumed before the next turn", () => {
+describe("a compaction that keeps no entry, resumed before the next turn", () => {
 	it("appends no interrupted-turn abort record for a turn that ended before the compaction", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -210,7 +210,7 @@ describe("resume record, second review: a compaction that keeps no entry, resume
 	});
 });
 
-describe("resume record, second review: Hindsight's readers", () => {
+describe("resume records: Hindsight's readers", () => {
 	it("keeps the entry that a marker after the cut names before the cut", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -305,11 +305,11 @@ describe("resume record, second review: Hindsight's readers", () => {
 	});
 });
 
-describe("resume record, second review: readers that take the newest valid record", () => {
+describe("resume records: readers that take the newest valid record", () => {
 	it("keeps an older valid session-transfer marker behind a newer one no reader takes", () => {
 		const s = SessionManager.inMemory();
 		s.appendCustomMessageEntry("session-transfer", "left", true, { kind: "departed", to: "host-b" });
-		// The shape resume-record.test.ts writes for this type: `sessionTransferDetails` reads it as no marker.
+		// An arrived marker without fromCwd and cwd is not a valid transfer marker.
 		s.appendCustomMessageEntry("session-transfer", "moved", true, { kind: "arrived", from: "host-1" });
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
@@ -367,7 +367,7 @@ describe("resume record, second review: readers that take the newest valid recor
 	});
 });
 
-describe("resume record, second review: totals", () => {
+describe("resume records: totals", () => {
 	it("counts a side call's usage that lies right before the first kept entry in the active window's tokens", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -402,7 +402,7 @@ describe("resume record, second review: totals", () => {
 	});
 });
 
-describe("resume record, second review: extension rules", () => {
+describe("resume records: extension rules", () => {
 	/** An extension's reader: the newest record of each peer, in force while its `untilMs` is later than now. */
 	function followsInForce(entries: readonly SessionEntry[]): string[] {
 		const newest = new Map<string, number>();
@@ -442,7 +442,7 @@ describe("resume record, second review: extension rules", () => {
 	});
 });
 
-describe("resume record, second review: replication", () => {
+describe("resume records: replication", () => {
 	it("sends a collab guest no copy of an entry the host does not replicate", () => {
 		const s = SessionManager.inMemory();
 		// `custom` entries are extension and runtime state: the host sends guests none but the context notebook.
@@ -451,12 +451,11 @@ describe("resume record, second review: replication", () => {
 		const c = s.getEntry(s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100)) as CompactionEntry;
 		// collab/host.ts sends each wire entry, a compaction among them, as this JSON.
 		const sent = serializeReplicatedEntry(c as ReplicatedEntry).json;
-		expect(sent).not.toContain("state-the-host-keeps-from-guests");
-		expect(sent).not.toContain("the-host's-system-prompt");
+		expect(JSON.parse(sent)).not.toHaveProperty("resume");
 	});
 });
 
-describe("resume record, second review: a full rewrite after the compaction", () => {
+describe("resume records: a full rewrite after compaction", () => {
 	it("leaves out the record of a compaction whose earlier entry a patch changed, so a resume reads every entry", async () => {
 		using dir = TempDir.createSync("@omp-resume-record-review2-");
 		const storage = new FileSessionStorage();
@@ -481,7 +480,7 @@ describe("resume record, second review: a full rewrite after the compaction", ()
 	});
 });
 
-describe("resume record, second review: what holds", () => {
+describe("resume records: expiry and fork isolation", () => {
 	it("gives a reader of running records the same when their end passes between the compaction and the resume", () => {
 		const s = SessionManager.inMemory();
 		s.appendCustomEntry(LEDGER_TYPE, { id: "over at the compaction", untilMs: NOW - HOUR });
@@ -531,10 +530,11 @@ describe("resume record, second review: what holds", () => {
 			fork.appendCompaction("two", undefined, fork.appendMessage(user("kept two")), 100),
 		) as CompactionEntry;
 		expect(c2.resume!.sessionId).toBe(fork.getSessionId());
+		const rebuilt = builtAnew(fork, c2)!;
 		expect(c2.resume!.carried.map(carried => carried.entry.id)).toEqual(
-			builtAnew(fork, c2)!.carried.map(carried => carried.entry.id),
+			rebuilt.carried.map(carried => carried.entry.id),
 		);
-		expect(c2.resume!.entryCount).toBe(builtAnew(fork, c2)!.entryCount);
+		expect(c2.resume!.entryCount).toBe(rebuilt.entryCount);
 		expect(resumedReaderDifferences(fork, c2.id).differences).toEqual([]);
 		await fork.close();
 
@@ -567,20 +567,39 @@ async function writeOpenedFiles(root: string, session: SessionManager, compactio
 	return { full, partial };
 }
 
-/** Runs the member's `resume-record-open-probe.ts` on `file` in a process of its own, as resume-record.test.ts does. */
-async function openProbe(file: string): Promise<{ context: { messages: { role: string; content?: unknown }[] } }> {
+interface ProbeContext {
+	context: { messages: { role: string; content?: unknown }[] };
+}
+
+interface ProbePreparation {
+	partial: string;
+	compactionId: string;
+}
+
+/** Run the isolated probe, optionally rebuilding both fixture files under the child's registrations first. */
+function openProbe(file: string): Promise<ProbeContext>;
+function openProbe(file: string, prepare: ProbePreparation): Promise<Record<string, unknown>>;
+async function openProbe(file: string, prepare?: ProbePreparation): Promise<unknown> {
 	const home = path.join(path.dirname(file), "home");
-	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "resume-record-open-probe.ts"), file], {
-		cwd: path.join(import.meta.dir, "../../../.."),
-		env: {
-			PATH: process.env.PATH ?? "",
-			HOME: home,
-			TMPDIR: path.dirname(file),
-			PI_CODING_AGENT_DIR: path.join(home, "agent"),
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			path.join(import.meta.dir, "resume-record-open-probe.ts"),
+			file,
+			...(prepare ? ["--prepare", prepare.partial, prepare.compactionId] : []),
+		],
+		{
+			cwd: path.join(import.meta.dir, "../../../.."),
+			env: {
+				PATH: process.env.PATH ?? "",
+				HOME: home,
+				TMPDIR: path.dirname(file),
+				PI_CODING_AGENT_DIR: path.join(home, "agent"),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
 		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
+	);
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),
@@ -590,7 +609,7 @@ async function openProbe(file: string): Promise<{ context: { messages: { role: s
 	return JSON.parse(stdout.trim().split("\n").at(-1)!);
 }
 
-describe("resume record, second review: the member's own open probe", () => {
+describe("resume records: isolated open probe", () => {
 	it("gives the same model context for a native compaction with a replay-through entry", async () => {
 		using dir = TempDir.createSync("@omp-resume-record-review2-");
 		const s = SessionManager.inMemory();
@@ -604,6 +623,7 @@ describe("resume record, second review: the member's own open probe", () => {
 			preserveData: NATIVE_KEPT_NONE,
 		});
 		const { full, partial } = await writeOpenedFiles(dir.path(), s, c);
+		await openProbe(full, { partial, compactionId: c });
 		const whole = await openProbe(full);
 		const resumed = await openProbe(partial);
 		expect(texts(whole.context.messages)).toContain('user:"appended while the compaction ran"');

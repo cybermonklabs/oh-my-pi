@@ -9,11 +9,22 @@
 import { isRecord, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { ENTRY_PATCH_CUSTOM_TYPE } from "@oh-my-pi/pi-utils/entry-patches";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
+import { validatedResumeRecord } from "./resume-record-validation";
 import type { ResumeRecord, SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 
-/** `customType` of the record that blanks tool results in place (`tool-result-prunes.ts`). */
-const TOOL_RESULT_PRUNE_TYPE = "tool_result_prune";
+import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "./tool-result-prunes";
+
+/** An entry's position without a body that the reader does not use. */
+export function positionOf(entry: SessionEntry): SessionEntry {
+	return {
+		type: "custom",
+		customType: "resume-position",
+		id: entry.id,
+		parentId: entry.parentId,
+		timestamp: entry.timestamp,
+	};
+}
 
 /**
  * A deterministic fold of a session's entries. `step` reads neither the clock nor settings; settings a reducer
@@ -52,7 +63,7 @@ export interface SessionReducerOptions {
 	readonly settings?: unknown;
 }
 
-/** Each state is compressed apart, so a reader decodes only its own. */
+/** States are compressed independently; strict record admission validates every one before consumption. */
 export interface SessionReducerSnapshot {
 	digest: string;
 	states: Record<string, string>;
@@ -105,12 +116,6 @@ export function registerSessionReducer<State, Answer, Query>(
 		moduleHash: options.moduleHash,
 		settings: options.settings,
 	});
-}
-
-/** The registered reducers, in id order. */
-export function sessionReducers(): AnySessionReducer[] {
-	const reducers = registered();
-	return [...reducers.keys()].sort().map(id => reducers.get(id)!.reducer);
 }
 
 /**
@@ -215,7 +220,7 @@ function changedEntryIds(entry: SessionEntry): string[] {
 	const list =
 		entry.customType === ENTRY_PATCH_CUSTOM_TYPE
 			? entry.data.patches
-			: entry.customType === TOOL_RESULT_PRUNE_TYPE
+			: entry.customType === TOOL_RESULT_PRUNE_CUSTOM_TYPE
 				? entry.data.results
 				: undefined;
 	if (!Array.isArray(list)) return [];
@@ -255,14 +260,15 @@ export function reducerResumeBase(
 	entries: readonly SessionEntry[],
 	path: readonly SessionEntry[],
 	now: number,
+	sessionId: string,
 ): ReducerResumeBase | undefined {
 	for (let index = path.length - 1; index >= 0; index--) {
 		const entry = path[index]!;
 		// A cold compaction holds its fields behind accessors that read its record back from the store: one written
 		// without a resume record has no `resume` key, and is passed over without that read.
 		if (entry.type !== "compaction" || !Object.hasOwn(entry, "resume")) continue;
-		const record = entry.resume;
-		if (!record || !(now >= record.builtAt) || !validReducerSnapshot(record.reducers)) continue;
+		const record = validatedResumeRecord(entry.resume, sessionId);
+		if (!record || !(now >= record.builtAt)) continue;
 		const start = entries.findIndex(candidate => candidate.id === record.cutEntryId);
 		if (start !== -1 && !changesBeforeCut(entries, start)) return { record, start };
 	}
@@ -295,10 +301,9 @@ export function foldSessionReducer<State, Answer, Query>(
 }
 
 /**
- * `reducer`'s answer over a session's `entries` (file order) and branch `path` at `now`: from the newest record that
- * can serve it ({@link reducerResumeBase}) plus the entries from its cut on, else from every entry. Throws
- * {@link SessionHistoryNotLoadedError} when the read needs more than the record's state retains; the caller then reads
- * every entry ({@link fullReadSessionReducer}) once it holds them.
+ * `reducer`'s answer from a validated record of `sessionId` plus its tail. Without a usable record, or when the
+ * requested answer exceeds retained state, throws {@link SessionHistoryNotLoadedError}. A caller holding complete
+ * history can then use {@link fullReadSessionReducer}; this function never folds a partial tail from init.
  */
 export function readSessionReducer<State, Answer, Query>(
 	reducer: SessionReducer<State, Answer, Query>,
@@ -306,9 +311,11 @@ export function readSessionReducer<State, Answer, Query>(
 	path: readonly SessionEntry[],
 	now: number,
 	query: Query,
+	sessionId: string,
 ): Answer {
-	const base = reducerResumeBase(entries, path, now);
-	const state = foldSessionReducer(reducer, entries, path, base && servesReducer(base, reducer) ? base : undefined);
+	const base = reducerResumeBase(entries, path, now, sessionId);
+	if (!base || !servesReducer(base, reducer)) throw pastReducerBound(reducer, "no usable resume record");
+	const state = foldSessionReducer(reducer, entries, path, base);
 	return reducer.read(state, now, query);
 }
 
@@ -362,6 +369,7 @@ export class SessionReducerReads {
 		query: Query,
 		holdsEveryEntry: boolean,
 		useRecords: () => boolean,
+		sessionId: string,
 	): Answer {
 		let cached = this.#reads.get(entries)?.get(reducer);
 		if (
@@ -372,9 +380,16 @@ export class SessionReducerReads {
 			path.length < cached.pathLength ||
 			(cached.builtAt !== undefined && now < cached.builtAt)
 		) {
-			const found = useRecords() ? reducerResumeBase(entries, path, now) : undefined;
+			const found = useRecords() ? reducerResumeBase(entries, path, now, sessionId) : undefined;
 			const base = found && servesReducer(found, reducer) ? found : undefined;
-			cached = this.#fold(reducer, entries, path, revision, base);
+			if (!base && !holdsEveryEntry) throw pastReducerBound(reducer, "no usable resume record");
+			try {
+				cached = this.#fold(reducer, entries, path, revision, base);
+			} catch (error) {
+				if (!base) throw error;
+				if (!holdsEveryEntry) throw pastReducerBound(reducer, "the stored state cannot be folded");
+				cached = this.#fold(reducer, entries, path, revision, undefined);
+			}
 		} else {
 			this.#extend(reducer, entries, cached);
 		}

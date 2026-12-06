@@ -3,9 +3,9 @@
  * `SessionHistoryNotLoadedError` from the reducer read, and the same read folded from `init()` over every entry gives
  * the full reader's answer: for the model context (a model that cannot replay the newest compaction, a compaction that
  * names an entry before the bound), the usage window (one that starts before the retained side calls), and the bounded
- * fixture reducers of a relay extension (a card, a record or a redelivered attempt after their window, a fifth answer
- * sent) and of its branch-time reader. Then the record's size at every compaction of the 10-day relay fixture at 2, 6
- * and 12 cards an hour, and with Hindsight's position 25, 50 and 125 turns behind (`-t 'record sizes'`; with
+ * fixture reducers of a relay extension (a card, a record or a redelivered attempt after their window) and of its
+ * branch-time reader. Then the record's size at every compaction of the 10-day relay fixture at 2, 6 and 12 cards an
+ * hour, and with Hindsight's position 25, 50 and 125 turns behind (`-t 'record sizes'`; with
  * `REDUCER_SIZES_REPORT` naming a file, the rows are written there as JSON).
  */
 import { afterAll, describe, expect, it, setSystemTime } from "bun:test";
@@ -25,15 +25,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { activeModelUsage, readFromRecord, resumedReaderDifferences } from "./reducer-readers";
-import { longSession } from "./resume-record-relay.test";
+import { BOUNDED, longSession } from "./resume-record-relay-fixture";
 import { HOUR, relayKinds, relayReads, relayReducer, relayRules } from "./resume-record-relay-kinds";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
-import {
-	BRANCH_TIME_WINDOW_MS,
-	branchTimeReducer,
-	branchTimesFullRead,
-	branchTimesInWindow,
-} from "./session-reducers-extension";
+import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
 
 const NOW = Date.parse("2026-12-05T12:00:00.000Z");
 /** An OpenAI remote compaction: only an OpenAI Responses model replays it (`canReplayRemoteCompaction`). */
@@ -108,7 +103,7 @@ describe("the model context's bound", () => {
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
 		s.appendMessage(user("first task"));
 		s.appendMessage(assistant("first answer"));
-		const older = s.appendCompaction("local summary", undefined, s.appendMessage(user("second task")), 10);
+		s.appendCompaction("local summary", undefined, s.appendMessage(user("second task")), 10);
 		s.appendMessage(assistant("second answer"));
 		const remote = s.appendCompaction("remote summary", undefined, s.appendMessage(user("third task")), 10, {
 			preserveData: REMOTE,
@@ -119,7 +114,6 @@ describe("the model context's bound", () => {
 		const full = buildSessionContext([...path], path.at(-1)!.id, undefined, { model: ANTHROPIC });
 		// An Anthropic model reads the older compaction, whose kept entry lies before the remote record's cut.
 		expect(full.messages.some(message => message.role === "user" && message.content === "second task")).toBe(true);
-		expect(older).toBeDefined();
 		expectFencedThenFull(s, remote, modelContextReducer, { model: ANTHROPIC }, full);
 		// The model that can replay it reads from the record.
 		expect(readFromRecord(s, remote, modelContextReducer, { model: OPENAI })).toEqual(
@@ -280,7 +274,6 @@ describe("the branch-time fixture's bound", () => {
 		s.appendCustomMessageEntry("relay-message", "the card again", true, { event_id: "old" });
 		const full = branchTimesInWindow(branchTimesFullRead(s.getBranch()), now);
 		expect([...full.keys()]).toEqual(["new"]);
-		expect(BRANCH_TIME_WINDOW_MS).toBe(72 * HOUR);
 		expectFencedThenFull(s, id, branchTimeReducer, undefined, full, now);
 	});
 });
@@ -304,7 +297,7 @@ describe("record sizes", () => {
 		for (const rate of [2, 6, 12]) {
 			const rateRows: SizeRow[] = [];
 			// longSession compares every reducer's reads from each record with its reader (`compareRecordReads`).
-			const { session, sizes } = longSession(relayKinds("relay-"), rate, 240, (s, id, hour) => {
+			const { session, sizes } = longSession(BOUNDED, rate, 240, (s, id, hour) => {
 				const record = (s.getEntry(id) as CompactionEntry).resume;
 				const states = Object.fromEntries(
 					Object.entries(record?.reducers.states ?? {}).map(([key, value]) => [key, Buffer.byteLength(value)]),
@@ -319,6 +312,9 @@ describe("record sizes", () => {
 					fenced: [],
 				});
 			});
+			expect(sizes).toHaveLength(60);
+			expect(sizes.flatMap(size => size.differences)).toEqual([]);
+			for (const size of sizes) expect(size.reads).toBeGreaterThan(0);
 			for (const row of rateRows) {
 				row.fenced = sizes.find(size => size.hour === row.hour)?.fences ?? [];
 				console.log(JSON.stringify(row));

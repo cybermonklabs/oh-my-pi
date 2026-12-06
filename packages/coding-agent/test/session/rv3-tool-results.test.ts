@@ -1,6 +1,6 @@
 /**
- * Round 3 review: the interrupted-turn recovery at open (`sdk.ts`: the abort record, then a result for each call of
- * the last assistant reply that no result answers) over a resume from a compaction that keeps no entry, after a batch
+ * Interrupted-turn recovery at open (`sdk.ts`: a result for each unanswered tool call, then the abort record) over
+ * a resume from a compaction that keeps no entry, after a batch
  * of several tool calls whose results were all recorded before the compaction: the readers over the whole session
  * against their reducers read from the record plus the entries from the cut on. Control: the same with a compaction
  * that keeps the turn.

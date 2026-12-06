@@ -78,14 +78,12 @@ export function relayKinds(prefix: string): RelayKinds {
 }
 
 type Data = Record<string, unknown>;
-const isObject = (value: unknown): value is Data =>
-	typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** The payload of a `custom` entry or a `custom_message` of `customType`. */
 function payloadOf(entry: SessionEntry, customType: string): Data | undefined {
-	if (entry.type === "custom" && entry.customType === customType) return isObject(entry.data) ? entry.data : undefined;
+	if (entry.type === "custom" && entry.customType === customType) return isRecord(entry.data) ? entry.data : undefined;
 	if (entry.type === "custom_message" && entry.customType === customType) {
-		return isObject(entry.details) ? entry.details : undefined;
+		return isRecord(entry.details) ? entry.details : undefined;
 	}
 	return undefined;
 }
@@ -144,7 +142,7 @@ function anchorTime(anchor: string): number {
 
 /** An answers-sent record as the reader takes it. */
 function answerOf(entry: SessionEntry, kinds: RelayKinds): { after: string; blocks: unknown[] } | undefined {
-	if (entry.type !== "custom" || entry.customType !== kinds.answers || !isObject(entry.data)) return undefined;
+	if (entry.type !== "custom" || entry.customType !== kinds.answers || !isRecord(entry.data)) return undefined;
 	const { after, blocks } = entry.data;
 	return typeof after === "string" && Array.isArray(blocks) ? { after, blocks } : undefined;
 }
@@ -290,7 +288,7 @@ export function relayRules(kinds: RelayKinds): [string, CarryRuleSpec][] {
 		[kinds.managed, { rule: "newest-on-path", accepts: e => typeof at(e, kinds.managed)?.session_id === "string" }],
 		[
 			kinds.roleClaim,
-			{ rule: "newest-on-path", accepts: e => isObject(at(e, kinds.roleClaim)) && isClaim(at(e, kinds.roleClaim)!) },
+			{ rule: "newest-on-path", accepts: e => isRecord(at(e, kinds.roleClaim)) && isClaim(at(e, kinds.roleClaim)!) },
 		],
 		[
 			kinds.receipt,
@@ -298,7 +296,7 @@ export function relayRules(kinds: RelayKinds): [string, CarryRuleSpec][] {
 				rule: "newest",
 				accepts: (e, context) => {
 					const data = at(e, kinds.receipt);
-					return isObject(data) && isReceipt(data) && data.session_id === context.sessionId;
+					return isRecord(data) && isReceipt(data) && data.session_id === context.sessionId;
 				},
 				key: e => {
 					const data = at(e, kinds.receipt)!;
@@ -324,7 +322,7 @@ export function relayRules(kinds: RelayKinds): [string, CarryRuleSpec][] {
 			kinds.phaseStall,
 			{
 				rule: "newest-on-path",
-				accepts: e => isObject(at(e, kinds.phaseStall)) && isStall(at(e, kinds.phaseStall)!),
+				accepts: e => isRecord(at(e, kinds.phaseStall)) && isStall(at(e, kinds.phaseStall)!),
 			},
 		],
 		[kinds.handled, { rule: "none" }],
@@ -411,8 +409,12 @@ export function relayReducer(kinds: RelayKinds): SessionReducer<RelayState, Rela
 	/** The key's first time is the one in `pairs`; a key met again after the bound dropped it is uncertain. */
 	const meet = (state: RelayState, pairs: Pairs<number>, prefix: string, key: string, at: number) => {
 		if (getPair(pairs, key) !== undefined) return;
-		if (mayHaveDropped(state.dropped, `${prefix}:${key}`)) setFirst(state.uncertain, `${prefix}:${key}`, at);
-		else pairs.push([key, at]);
+		if (mayHaveDropped(state.dropped, `${prefix}:${key}`)) {
+			const uncertainKey = `${prefix}:${key}`;
+			const previous = getPair(state.uncertain, uncertainKey);
+			if (previous === undefined || at > previous || Number.isNaN(previous))
+				setNewest(state.uncertain, uncertainKey, at);
+		} else pairs.push([key, at]);
 	};
 	const uncertainSince = (state: RelayState, prefix: string, after: number) =>
 		state.uncertain.find(([key, at]) => key.startsWith(`${prefix}:`) && at > after)?.[0];

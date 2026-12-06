@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setOwnField } from "./cold-entries";
 import {
 	type Agent,
 	type AgentMessage,
@@ -1029,12 +1030,7 @@ export const promptRecordsReducer: SessionReducer<PromptRecordsState, PromptReco
 		const digest = withheld?.digest ?? named?.digest;
 		if (digest === undefined) return;
 		if (!Object.hasOwn(state.holds, digest)) {
-			Object.defineProperty(state.holds, digest, {
-				value: { settings: [], holds: [] },
-				enumerable: true,
-				configurable: true,
-				writable: true,
-			});
+			setOwnField(state.holds, digest, { settings: [], holds: [] });
 		}
 		const fold = state.holds[digest]!;
 		if (withheld) {

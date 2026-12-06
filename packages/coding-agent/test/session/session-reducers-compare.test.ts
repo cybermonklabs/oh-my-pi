@@ -23,10 +23,17 @@ import {
 	reducerResumeBase,
 	registerSessionReducer,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
-import { BRANCH_TIME_CASE, callSiteAnswers, callSiteReaders, compareRecordReads, recordTail } from "./reducer-readers";
-import * as r2 from "./resume-record-review2-fable-fuzz.test";
+import {
+	BRANCH_TIME_CASE,
+	callSiteAnswers,
+	callSiteReaders,
+	compareRecordReads,
+	readerComparisons,
+	recordTail,
+} from "./reducer-readers";
+import * as r2 from "./resume-record-generated-fixture";
 import { branchTimeReducer } from "./session-reducers-extension";
-import * as r3 from "./zz-r3-fuzz.test";
+import * as r3 from "./resume-record-sequence-fixture";
 
 registerSessionReducer(branchTimeReducer);
 const first = Number(process.env.REDUCER_FIRST ?? 1);
@@ -47,11 +54,17 @@ beforeAll(() => {
 });
 afterAll(async () => {
 	setSystemTime();
+	expect(readerComparisons.size, "independent reader comparisons must run").toBeGreaterThan(0);
+	for (const [key, coverage] of readerComparisons) {
+		expect(coverage.full, `${key}: full-history oracle coverage`).toBeGreaterThan(0);
+		expect(coverage.resumed + coverage.fenced, `${key}: record answer or typed fence coverage`).toBeGreaterThan(0);
+	}
 	const summary = {
 		first,
 		last,
 		...comparisons,
 		callSites,
+		readerComparisons: Object.fromEntries(readerComparisons),
 		fences: Object.fromEntries([...fences].sort(([a], [b]) => (a < b ? -1 : 1))),
 		peakRss,
 		maxRssKiB: process.resourceUsage().maxRSS,
@@ -94,11 +107,11 @@ function compareCallSites(session: SessionManager, compactionId: string, label: 
 	if (!Bun.deepEquals(managed, expected))
 		expect(managed, `${label}: call sites through readReducer`).toEqual(expected);
 	const { tail, tailPath } = recordTail(session, compactionId);
-	if (!reducerResumeBase(tail, tailPath, now)) return;
+	if (!reducerResumeBase(tail, tailPath, now, session.getSessionId())) return;
 	const resumed = callSiteAnswers((reducer, query) => {
 		callSites.reads++;
 		try {
-			return readSessionReducer(reducer, tail, tailPath, now, query);
+			return readSessionReducer(reducer, tail, tailPath, now, query, session.getSessionId());
 		} catch (error) {
 			if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 			callSites.fenced[reducer.id] = (callSites.fenced[reducer.id] ?? 0) + 1;

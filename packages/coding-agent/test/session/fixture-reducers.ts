@@ -1,8 +1,4 @@
-/**
- * Session reducers the generated-session tests' extensions declare for the readers whose carry rules took a `fold` or
- * a `limit` before reducers: the newest results of a tool on the path, a sequence folded over a kind's entries, and a
- * fallback restore walk back through the model changes. Each mirrors the test's reader.
- */
+/** Fixture reducers for tool-result windows, sequence folds and fallback restoration, with independent full-history readers. */
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -99,5 +95,36 @@ export function fallbackRestoreReducer<Answer>(
 		},
 		read: state => restore(state.changes),
 		validate: (state): state is FallbackState => isRecord(state) && Array.isArray(state.changes),
+	};
+}
+/**
+ * An extension's fallback restore walk over `branch`: the newest model change on the branch, the one before it, the
+ * change a run of live fallbacks before it started from, the thinking level in force before that run (`"auto"` with
+ * none), and the newest thinking level.
+ */
+export function fallbackRestoreView(branch: readonly SessionEntry[]) {
+	const changeBefore = (end: number) =>
+		branch.findLastIndex((entry, index) => index < end && entry.type === "model_change");
+	const levelBefore = (end: number) => {
+		const at = branch.findLastIndex((entry, index) => index < end && entry.type === "thinking_level_change");
+		if (at < 0) return "auto";
+		const entry = branch[at]!;
+		const level = entry.type === "thinking_level_change" ? (entry.configured ?? entry.thinkingLevel) : undefined;
+		return typeof level === "string" && level !== "" ? level : undefined;
+	};
+	const isLiveFallback = (entry: SessionEntry) =>
+		entry.type === "model_change" && entry.role === "fallback" && entry.resolvedModelIsFallback === true;
+	const at = changeBefore(branch.length);
+	if (at < 0) return undefined;
+	let start = at;
+	for (let index = changeBefore(at); index >= 0 && isLiveFallback(branch[index]!); index = changeBefore(index)) {
+		start = index;
+	}
+	return {
+		entry: branch[at]!.id,
+		previous: branch[changeBefore(at)]?.id,
+		walkedFrom: branch[changeBefore(start)]?.id,
+		walkedFromLevel: levelBefore(start),
+		currentLevel: levelBefore(branch.length),
 	};
 }

@@ -215,7 +215,7 @@ function recordedHold(branch: readonly SessionEntry[], entries: readonly Session
 }
 
 /** `SessionManager.getCredentialPins` over `branch`. */
-function credentialPins(branch: readonly SessionEntry[]) {
+export function credentialPins(branch: readonly SessionEntry[]) {
 	const pins = new Map<string, { hash: string; lastUsedAt: number }>();
 	for (const entry of branch) {
 		if (entry.type === "credential_pin") {
@@ -506,9 +506,6 @@ const CASES: readonly ReducerCase[] = [
 	},
 ];
 
-/** The core reducers this module compares, by id. */
-export const COMPARED_REDUCERS = CASES.map(item => item.reducer.id);
-
 /**
  * The branch-time reader of a relay extension (`session-reducers-extension.ts`) beside its reducer, which a test
  * compares as an extension's reducer once it registers it: the first time of each event on the branch, in the window
@@ -548,7 +545,7 @@ export function callSiteAnswers(read: ReducerRead) {
 }
 
 /** The same answers from the readers those call sites read before, over `branch` at `now`. */
-export function callSiteReaders(branch: readonly SessionEntry[], now: number): ReturnType<typeof callSiteAnswers> {
+export function callSiteReaders(branch: readonly SessionEntry[], now: number) {
 	return {
 		restorable: hasRestorableTurn(branch),
 		restoreAbort: createInterruptedTurnAbortMessage(branch, SESSION_MODEL, { assumeExit: true, now }),
@@ -581,15 +578,18 @@ export function reducerAnswers(
 	entries: readonly SessionEntry[],
 	path: readonly SessionEntry[],
 	full: boolean,
+	sessionId: string,
 	extensions: readonly ReducerCase[] = [],
 ): Map<string, unknown> {
 	const answers = new Map<string, unknown>();
 	for (const item of [...CASES, ...extensions]) {
 		for (const [name, query] of Object.entries(item.queries(view))) {
-			const read = full ? fullReadSessionReducer : readSessionReducer;
 			let answer: unknown;
 			try {
-				answer = item.project(read(item.reducer, entries, path, view.now, query as never) as never, view, name);
+				const value = full
+					? fullReadSessionReducer(item.reducer, entries, path, view.now, query as never)
+					: readSessionReducer(item.reducer, entries, path, view.now, query as never, sessionId);
+				answer = item.project(value as never, view, name);
 			} catch (error) {
 				if (!(error instanceof SessionHistoryNotLoadedError)) throw error;
 				answer = { fenced: error.message.split(" (")[1]?.split(")")[0] ?? error.message } satisfies Fenced;
@@ -606,6 +606,9 @@ function withoutResume(entry: SessionEntry): SessionEntry {
 	return plain;
 }
 
+/** Independent full-history comparisons and record outcomes, by reducer/query answer. */
+export const readerComparisons = new Map<string, { full: number; resumed: number; fenced: number }>();
+
 /**
  * Each reducer's answer for each of its queries at `compactionId`'s record (`record`, by default its own), against the
  * reader it replaces over the whole session, read three ways: folded from `init()` over every entry; from the record
@@ -620,6 +623,7 @@ export function compareRecordReads(
 		getEntries(): SessionEntry[];
 		getBranch(): SessionEntry[];
 		getEntry(id: string): SessionEntry | undefined;
+		getSessionId(): string;
 	},
 	compactionId: string,
 	label: string,
@@ -638,8 +642,11 @@ export function compareRecordReads(
 	const expected = referenceAnswers(view, extensions);
 	const plainAll = all.map(withoutResume);
 	const plainPath = path.map(withoutResume);
-	const full = reducerAnswers(view, plainAll, plainPath, true, extensions);
+	const full = reducerAnswers(view, plainAll, plainPath, true, session.getSessionId(), extensions);
 	for (const [key, answer] of expected) {
+		const coverage = readerComparisons.get(key) ?? { full: 0, resumed: 0, fenced: 0 };
+		coverage.full++;
+		readerComparisons.set(key, coverage);
 		if (!Bun.deepEquals(full.get(key), answer)) expect(full.get(key), `${label}: full fold ${key}`).toEqual(answer);
 	}
 	const prefixPath = new Set(path.slice(0, cut).map(entry => entry.id));
@@ -656,18 +663,20 @@ export function compareRecordReads(
 			.map(entry => (entry.id === compactionId ? { ...compaction, resume } : withoutResume(entry)));
 		const byId = new Map(tail.map(entry => [entry.id, entry]));
 		const tailPath = path.slice(cut).map(entry => byId.get(entry.id)!);
-		if (!reducerResumeBase(tail, tailPath, view.now)) {
+		if (!reducerResumeBase(tail, tailPath, view.now, session.getSessionId())) {
 			fences.push(`(record) / serves no read / ${mode}`);
 			continue;
 		}
-		const resumed = reducerAnswers(view, tail, tailPath, false, extensions);
+		const resumed = reducerAnswers(view, tail, tailPath, false, session.getSessionId(), extensions);
 		for (const [key, answer] of expected) {
 			const got = resumed.get(key);
 			reads++;
 			if (isFenced(got)) {
+				readerComparisons.get(key)!.fenced++;
 				fences.push(`${key.split("/")[0]} / ${got.fenced.replace(/\b[0-9a-f]{8}\b/g, "<id>")} / ${mode}`);
 				continue;
 			}
+			readerComparisons.get(key)!.resumed++;
 			if (!Bun.deepEquals(got, answer)) expect(got, `${label}: ${mode} ${key}`).toEqual(answer);
 		}
 	}
@@ -711,15 +720,14 @@ export function recordTail(
  * build): a resume then reads every entry, which this read of the tail alone is not.
  */
 export function readFromRecord<State, Answer, Query>(
-	session: { getEntries(): SessionEntry[]; getBranch(): SessionEntry[] },
+	session: { getEntries(): SessionEntry[]; getBranch(): SessionEntry[]; getSessionId(): string },
 	compactionId: string,
 	reducer: SessionReducer<State, Answer, Query>,
 	query: Query,
 	now = Date.now(),
 ): Answer {
 	const { tail, tailPath } = recordTail(session, compactionId);
-	if (!reducerResumeBase(tail, tailPath, now)) throw new Error(`compaction ${compactionId}'s record serves no read`);
-	return readSessionReducer(reducer, tail, tailPath, now, query);
+	return readSessionReducer(reducer, tail, tailPath, now, query, session.getSessionId());
 }
 
 /**
@@ -728,7 +736,7 @@ export function readFromRecord<State, Answer, Query>(
  * from `init()` over every entry. `fenced` says whether the read from the record threw.
  */
 export function resumeRead<State, Answer, Query>(
-	session: { getEntries(): SessionEntry[]; getBranch(): SessionEntry[] },
+	session: { getEntries(): SessionEntry[]; getBranch(): SessionEntry[]; getSessionId(): string },
 	compactionId: string,
 	reducer: SessionReducer<State, Answer, Query>,
 	query: Query,
@@ -749,15 +757,16 @@ export function resumeRead<State, Answer, Query>(
  * record could not serve (`reducer/query: reason`).
  */
 export function resumedReaderDifferences(
-	session: { getEntries(): SessionEntry[]; getBranch(): SessionEntry[] },
+	session: { getEntries(): SessionEntry[]; getBranch(): SessionEntry[]; getSessionId(): string },
 	compactionId: string,
 	now = Date.now(),
 ): { differences: string[]; fenced: string[] } {
 	const { all, path, tail, tailPath } = recordTail(session, compactionId);
-	if (!reducerResumeBase(tail, tailPath, now)) return { differences: [], fenced: ["(record): serves no read"] };
+	if (!reducerResumeBase(tail, tailPath, now, session.getSessionId()))
+		return { differences: [], fenced: ["(record): serves no read"] };
 	const view: ReaderView = { all, path, now };
 	const expected = referenceAnswers(view);
-	const got = reducerAnswers(view, tail, tailPath, false);
+	const got = reducerAnswers(view, tail, tailPath, false, session.getSessionId());
 	const differences: string[] = [];
 	const fenced: string[] = [];
 	for (const [key, answer] of expected) {

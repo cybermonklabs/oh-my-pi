@@ -297,8 +297,8 @@ function coreCarryCustomTypes(): ReadonlySet<string> {
 
 /** Carry rules extensions declared for their own `customType`s and tools ({@link registerCarryRule}). */
 const registeredCarryRules = new Map<string, CarryRuleSpec>();
-/** The build of the extension that declared each rule, where its loader gave one ({@link registerCarryRule}). */
-const registeredBuilds = new Map<string, string>();
+/** The module hash of the extension that declared each rule, where its loader gave one. */
+const registeredModuleHashes = new Map<string, string>();
 /** Tools whose `onSession` reads the session: their results, with no rule declared, are carried wherever they lie. */
 const sessionReadingTools = new Set<string>();
 
@@ -311,10 +311,8 @@ const sessionReadingTools = new Set<string>();
  * lies, and so are the results of a tool whose `onSession` reads the session
  * ({@link noteSessionReadingTool}). A later declaration for the same name
  * replaces an earlier one; a record built under other declarations is not
- * built on ({@link carryRulesDigest}). `build` identifies the code of the
- * extension that declares the rule (the extension loader gives a hash of its
- * module file's bytes): a record built under another build of the extension
- * is not read either, whatever its functions' source text. Throws for a rule
+ * built on ({@link carryRulesDigest}). `moduleHash` identifies the bytes of the declaring extension's module:
+ * a record built under another hash is not read, whatever its functions' source text. Throws for a rule
  * that is none of them, for options of another shape, and for a type the core
  * writes, which keeps the core's rule.
  */
@@ -322,7 +320,7 @@ export function registerCarryRule(
 	name: string,
 	rule: CarryRule | CarryRuleSpec,
 	options: CarryRuleOptions = {},
-	build?: string,
+	moduleHash?: string,
 ): void {
 	const spec: CarryRuleSpec = typeof rule === "string" ? { rule, ...options } : rule;
 	if (!Object.hasOwn(CARRY_RULES, spec.rule)) {
@@ -345,8 +343,8 @@ export function registerCarryRule(
 		throw new Error(`registerCarryRule: "${name}" is a core entry type, whose carry rule is fixed`);
 	}
 	registeredCarryRules.set(name, { rule: spec.rule, key, untilField, maxAgeMs, version, accepts });
-	if (build === undefined) registeredBuilds.delete(name);
-	else registeredBuilds.set(name, build);
+	if (moduleHash === undefined) registeredModuleHashes.delete(name);
+	else registeredModuleHashes.set(name, moduleHash);
 	registeredRulesDigest = undefined;
 }
 
@@ -364,7 +362,7 @@ let registeredRulesDigest: string | undefined;
 
 /**
  * A digest of the carry rules extensions declared ({@link registerCarryRule}), each function by its source text, with
- * each rule's `version` and the build of the extension that declared it, and of the tools whose results are carried
+ * each rule's `version` and the module hash of the extension that declared it, and of the tools whose results are carried
  * for their `onSession` ({@link noteSessionReadingTool}): a record holds the digest it was built under, and a later
  * record builds on it, and a reader reads it, only under the same rules.
  */
@@ -374,7 +372,7 @@ export function carryRulesDigest(): string {
 			[
 				[...registeredCarryRules].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
 				[...sessionReadingTools].sort(),
-				[...registeredBuilds].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+				[...registeredModuleHashes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
 			],
 			(_key, value: unknown) => (typeof value === "function" ? `function:${String(value)}` : value),
 		),

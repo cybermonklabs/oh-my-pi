@@ -90,7 +90,7 @@ function context(path: SessionEntry[]) {
 	return buildSessionContext(linked, linked.at(-1)!.id);
 }
 
-describe("independent resume-record equivalence review", () => {
+describe("resume-record equivalence with independent readers", () => {
 	it("keeps an extension's unregistered custom_message for its session_start reader", () => {
 		const s = SessionManager.inMemory();
 		s.appendCustomMessageEntry("review.extension-state", "notification", false, { cursor: 42 });
@@ -288,16 +288,26 @@ describe("independent resume-record equivalence review", () => {
 		const c = compact(s);
 		const v0 = view(s, c);
 		expect(
-			reducerResumeBase(v0.all.slice(v0.fileCut), v0.path.slice(v0.path.indexOf(v0.all[v0.fileCut]!)), Date.now()),
+			reducerResumeBase(
+				v0.all.slice(v0.fileCut),
+				v0.path.slice(v0.path.indexOf(v0.all[v0.fileCut]!)),
+				Date.now(),
+				s.getSessionId(),
+			),
 		).toBeDefined();
 		s.appendCustomEntry("tool_result_prune", { results: [{ entryId: todo, notice: "pruned", prunedAt: NOW }] });
 		await s.patchEntries([{ entryId: note, entry: { content: "patched" } }]);
 		const v = view(s, c);
 		// Its states folded those entries as they were: no reducer starts from it.
 		expect(
-			reducerResumeBase(v.all.slice(v.fileCut), v.path.slice(v.path.indexOf(v.all[v.fileCut]!)), Date.now()),
+			reducerResumeBase(
+				v.all.slice(v.fileCut),
+				v.path.slice(v.path.indexOf(v.all[v.fileCut]!)),
+				Date.now(),
+				s.getSessionId(),
+			),
 		).toBeUndefined();
-		expect(reducerResumeBase(v.all, v.path, Date.now())).toBeUndefined();
+		expect(reducerResumeBase(v.all, v.path, Date.now(), s.getSessionId())).toBeUndefined();
 		// A full read applies the prune and the patch.
 		const full = clone(v.all);
 		applyToolResultPrunes(full);

@@ -2,7 +2,6 @@
  * Extension loader - loads TypeScript extension modules using native Bun import.
  */
 import type * as fs1 from "node:fs";
-import { readFileSync, statSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -532,15 +531,12 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
  * Hash the module before import. Prepared factories keep this value, so rebinding cannot accidentally name bytes
  * that changed on disk after the code was loaded. Inline factories have no module file.
  */
-function extensionBuild(resolvedPath: string): string | undefined {
-	let stat: fs1.Stats;
+async function extensionModuleHash(resolvedPath: string): Promise<string | undefined> {
 	try {
-		stat = statSync(resolvedPath);
+		return new Bun.CryptoHasher("sha256").update(await Bun.file(resolvedPath).bytes()).digest("hex");
 	} catch {
 		return undefined;
 	}
-	if (!stat.isFile()) return undefined;
-	return new Bun.CryptoHasher("sha256").update(readFileSync(resolvedPath)).digest("hex");
 }
 
 /**
@@ -602,7 +598,7 @@ export async function importExtensionModule(
 	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
-		const moduleHash = extensionBuild(resolvedPath);
+		const moduleHash = await extensionModuleHash(resolvedPath);
 		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 

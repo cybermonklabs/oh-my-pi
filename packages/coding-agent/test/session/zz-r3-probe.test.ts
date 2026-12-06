@@ -1,4 +1,4 @@
-import { describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
@@ -44,6 +44,7 @@ import { sequenceReducer } from "./fixture-reducers";
 import { activeModelUsage, readFromRecord } from "./reducer-readers";
 import { tokenTotals } from "./resumed-readers";
 
+afterEach(() => setSystemTime());
 const NOW = Date.now();
 const HOUR = 3_600_000;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -640,19 +641,19 @@ describe("P-L near the cap", () => {
 		const c3 = s.getEntry(s.appendCompaction("three", undefined, kept3, 100)) as CompactionEntry;
 		console.log("L1 c3 bytes", size(c3.resume), "has ids", c3.resume?.ids !== undefined);
 		for (const c of [c1, c2, c3]) {
-			if (!c.resume) continue;
+			expect(c.resume, `compaction ${c.id} must retain a record`).toBeDefined();
 			expect(size(c.resume)).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
 			const v = view(s, c.id);
 			expect(dataOf(v.resumed, BIG).length).toBe(dataOf(v.all, BIG).length);
 			const anew = builtAnew(s, c);
-			expect(c.resume.carried.map(i => i.entry.id)).toEqual(anew?.carried.map(i => i.entry.id) ?? []);
-			expect(c.resume.entryCount).toBe(v.fileCut);
+			expect(c.resume!.carried.map(i => i.entry.id)).toEqual(anew?.carried.map(i => i.entry.id) ?? []);
+			expect(c.resume!.entryCount).toBe(v.fileCut);
 		}
 		// Over the cap without the id set: no record, and the next compaction's record still counts every entry.
 		for (let n = 0; n < 3; n++) s.appendCustomEntry(BIG, { n: 200 + n, text: blob(10_000) });
 		const kept4 = s.appendMessage(user("kept 4"));
 		const c4 = s.getEntry(s.appendCompaction("four", undefined, kept4, 100)) as CompactionEntry;
-		console.log("L1 c4 has record", c4.resume !== undefined);
+		expect(c4.resume).toBeUndefined();
 	});
 });
 
@@ -726,15 +727,12 @@ describe("P-E rules registered or changed between compactions (last: they change
 			"v2",
 			`(entry: ${entryType}) => entry.type === "custom" && (entry.data.ok === true || entry.data.v2 === true)`,
 		);
-		console.log("E1 digest same", carryRulesDigest() === before);
-		const record = readResumeRecord(s.getEntry(c) as CompactionEntry, s.getSessionId());
-		console.log("E1 record read under the changed rule", record !== undefined);
-		if (record) {
-			const v = view(s, c);
-			const newest = (entries: readonly SessionEntry[]) => dataOf(entries.filter(valid), TYPE).at(-1);
-			console.log("E1 full", JSON.stringify(newest(v.all)), "resumed", JSON.stringify(newest(v.resumed)));
-			expect(newest(v.resumed)).toEqual(newest(v.all));
-		}
+		expect(carryRulesDigest()).not.toBe(before);
+		expect(readResumeRecord(s.getEntry(c) as CompactionEntry, s.getSessionId())).toBeUndefined();
+		const next = s.getEntry(s.appendCompaction("updated rule", undefined, kept, 100)) as CompactionEntry;
+		const v = view(s, next.id);
+		const newest = (entries: readonly SessionEntry[]) => dataOf(entries.filter(valid), TYPE).at(-1);
+		expect(newest(v.resumed)).toEqual(newest(v.all));
 	});
 	it("E2 a rule registered between two compactions", () => {
 		const TYPE = "r3.late";

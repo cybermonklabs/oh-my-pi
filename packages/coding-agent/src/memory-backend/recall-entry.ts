@@ -10,6 +10,7 @@
  * rather than rewriting the block.
  */
 import { isRecord, once } from "@oh-my-pi/pi-utils";
+import { setOwnField } from "../session/cold-entries";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import { pastReducerBound, type SessionReducer } from "../session/session-reducers";
@@ -404,12 +405,8 @@ export interface RecallAnswer {
 	recorded: boolean[];
 }
 
-function defineField<T>(record: Record<string, T>, key: string, value: T): void {
-	Object.defineProperty(record, key, { value, enumerable: true, configurable: true, writable: true });
-}
-
 function scopeState(state: RecallState, scope: string): RecallScopeState {
-	if (!Object.hasOwn(state.scopes, scope)) defineField(state.scopes, scope, { newestFollowed: false, reports: [] });
+	if (!Object.hasOwn(state.scopes, scope)) setOwnField(state.scopes, scope, { newestFollowed: false, reports: [] });
 	return state.scopes[scope]!;
 }
 
@@ -461,7 +458,7 @@ export const recallReducer: SessionReducer<
 			scope.newest = { text: recall.text, memories: recall.memories, at: state.at };
 			scope.newestFollowed = false;
 			scope.reports = [];
-			defineField(state.texts, recall.text, recall.scope);
+			setOwnField(state.texts, recall.text, recall.scope);
 			return;
 		}
 		if (entry.type !== "custom_message" || typeof entry.content !== "string") return;
@@ -489,7 +486,7 @@ export const recallReducer: SessionReducer<
 			if (scope.followed) kept.add(scope.followed.text);
 		}
 		const texts: Record<string, string> = {};
-		for (const [text, scope] of Object.entries(state.texts)) if (kept.has(text)) defineField(texts, text, scope);
+		for (const [text, scope] of Object.entries(state.texts)) if (kept.has(text)) setOwnField(texts, text, scope);
 		return { ...state, texts, textsTrimmed: state.textsTrimmed || kept.size < Object.keys(state.texts).length };
 	},
 	read(state, _now, { scope, texts = [] }) {

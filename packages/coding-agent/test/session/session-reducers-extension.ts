@@ -102,7 +102,10 @@ function stored(at: number): StoredTime {
 function keepFirst(state: BranchTimeState, target: FirstTimes, event: string, at: number): void {
 	if (Object.hasOwn(target.times, event)) return;
 	if (mayHaveDropped(state.dropped, event)) {
-		if (!state.uncertain.some(([key]) => key === event)) state.uncertain.push([event, at]);
+		const uncertain = state.uncertain.findIndex(([key]) => key === event);
+		if (uncertain === -1) state.uncertain.push([event, at]);
+		else if (at > state.uncertain[uncertain]![1] || Number.isNaN(state.uncertain[uncertain]![1]))
+			state.uncertain[uncertain] = [event, at];
 		return;
 	}
 	target.order.push(event);

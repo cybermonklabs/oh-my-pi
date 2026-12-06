@@ -9,7 +9,7 @@
  * any branch, while in force.
  */
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
-import { isRecord, logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
+import { logger, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import { CarryRuleError, carryKindOf, carryOf, carryRulesDigest, type EntryCarry } from "./cold-entry-policy";
 import "./core-reducers";
 import {
@@ -21,7 +21,8 @@ import {
 	type ResumeRecord,
 	type SessionEntry,
 } from "./session-entries";
-import { changesBeforeCut, foldSessionReducers, validReducerSnapshot } from "./session-reducers";
+import { changesBeforeCut, foldSessionReducers } from "./session-reducers";
+import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
 
 /** Bytes of JSON text past which a record is left out of its compaction entry: 256 KiB. */
 export const RESUME_RECORD_MAX_BYTES = 256 * 1024;
@@ -59,6 +60,8 @@ interface Candidate {
 	readonly onPath: boolean;
 	/** A previous record's copy of an entry the session does not hold, in its stored form already. */
 	readonly stored: boolean;
+	/** The stored-line copy already made for this build's reducer fold. */
+	readonly copied?: SessionEntry;
 }
 
 /**
@@ -130,12 +133,13 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	for (let index = from; index < cut.fileIndex; index++) {
 		const entry = entries[index]!;
 		ids?.add(entry.id);
-		candidates.push({ entry, onPath: onPath.has(entry.id), stored: false });
-		folded.push(copy(withoutRecord(entry)));
+		const copied = copy(withoutRecord(entry));
+		candidates.push({ entry, onPath: onPath.has(entry.id), stored: false, copied });
+		folded.push(copied);
 	}
 	const carried = selectCarried(candidates, { sessionId, now }).map(candidate => {
 		const kept: ResumeCarriedEntry = {
-			entry: withoutRecord(candidate.stored ? candidate.entry : copy(candidate.entry)),
+			entry: withoutRecord(candidate.stored ? candidate.entry : (candidate.copied ?? copy(candidate.entry))),
 			onPath: candidate.onPath,
 		};
 		return kept;
@@ -224,33 +228,14 @@ function selectCarried(candidates: readonly Candidate[], context: { sessionId: s
  * reducer does not take, a count that is not a whole number of zero or more, an id set whose filters do not hold the
  * bits their capacities give or do not count every entry (an empty set for entries among them), a copy that is no
  * entry. A record may hold no id set (one past its cap): the older entries are then loaded before an id is minted.
+ * `expected.deferDeclarations` admits only the wire shape before extension binding; it never authorizes state reads.
  */
 export function readResumeRecord(
 	compaction: CompactionEntry,
 	sessionId?: string,
-	expected?: { readonly rules?: string },
+	expected?: ResumeRecordValidation,
 ): ResumeRecord | undefined {
-	const record: unknown = compaction.resume;
-	if (!isRecord(record) || record.version !== RESUME_RECORD_VERSION) return undefined;
-	if (typeof record.sessionId !== "string" || (sessionId !== undefined && record.sessionId !== sessionId)) {
-		return undefined;
-	}
-	if (record.rules !== (expected?.rules ?? carryRulesDigest())) return undefined;
-	if (!Number.isFinite(record.builtAt) || !validReducerSnapshot(record.reducers, true)) return undefined;
-	const { entryCount, cutEntryId, ids, carried } = record;
-	if (!isCount(entryCount)) return undefined;
-	if (typeof cutEntryId !== "string" || cutEntryId === "") return undefined;
-	if (ids !== undefined && !isIdSetOf(ids, entryCount)) return undefined;
-	if (!Array.isArray(carried)) return undefined;
-	for (const item of carried) {
-		if (!isRecord(item) || !isRecord(item.entry) || typeof item.onPath !== "boolean") return undefined;
-		if (typeof item.entry.id !== "string" || typeof item.entry.type !== "string") return undefined;
-	}
-	return record as unknown as ResumeRecord;
-}
-
-function isCount(value: unknown): value is number {
-	return Number.isSafeInteger(value) && (value as number) >= 0;
+	return validatedResumeRecord(compaction.resume, sessionId, expected);
 }
 
 /** Bits a record's id filters give each id they hold: a full filter reads about 0.8% of other ids as held. */
@@ -259,24 +244,6 @@ const ID_FILTER_BITS_PER_ID = 10;
 const ID_FILTER_HASHES = 7;
 /** Ids the first filter holds; each later filter holds twice as many as the one before. */
 const ID_FILTER_FIRST_CAPACITY = 1024;
-
-/** Whether `value` is an id set ({@link ResumeIdSet}) whose filters hold their bits and count `entryCount` ids. */
-function isIdSetOf(value: unknown, entryCount: number): value is ResumeIdSet {
-	if (!isRecord(value) || !Array.isArray(value.filters)) return false;
-	const { hashes, bitsPerId, filters } = value;
-	if (!Number.isSafeInteger(hashes) || (hashes as number) < 1 || (hashes as number) > 32) return false;
-	if (!Number.isSafeInteger(bitsPerId) || (bitsPerId as number) < 1) return false;
-	let counted = 0;
-	for (const filter of filters) {
-		if (!isRecord(filter) || !Number.isSafeInteger(filter.capacity) || typeof filter.bits !== "string") return false;
-		const capacity = filter.capacity as number;
-		const bits = capacity * (bitsPerId as number);
-		if (capacity < 1 || bits % 8 !== 0 || !isCount(filter.count) || filter.count > capacity) return false;
-		if (Buffer.from(filter.bits, "base64").length !== bits / 8) return false;
-		counted += filter.count;
-	}
-	return counted === entryCount;
-}
 
 /*
  * The bit positions an id sets in a filter of `m` bits are `(h1 + j * h2) mod m`

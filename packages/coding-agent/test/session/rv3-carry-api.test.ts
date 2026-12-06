@@ -1,10 +1,6 @@
 /**
- * Round 3 review: each option of `registerCarryRule` (`accepts`, `key` as a field, a function and several keys,
- * `maxAgeMs`, `untilField`, a tool's name) against what its doc says; a record built on the previous record against one
- * built from every entry, copies compared whole; and the refusal of a record built under other rules. The `limit`,
- * `project` and `fold` options are gone: an extension whose reader takes a bounded number, a projection or a fold of
- * its entries declares a session reducer, and each case of those options is that reducer, read from the record as
- * from every entry.
+ * Carry rules (`accepts`, field and computed keys, expiry and tool names), record composition from a previous cut,
+ * and rejection after a rule change. Reducers cover bounded counts, projections and folds.
  */
 import { afterAll, describe, expect, it, setSystemTime } from "bun:test";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
@@ -58,7 +54,7 @@ const ofType = (record: ResumeRecord | undefined, customType: string) =>
 		.filter(entry => (entry.type === "custom" || entry.type === "custom_message") && entry.customType === customType);
 const dataOf = (entry: SessionEntry) => (entry.type === "custom" ? (entry.data as Record<string, unknown>) : {});
 
-/** Append `entries` an hour apart from `hour`, then compact keeping a new user message; returns the compaction. */
+/** Compact at `hour`, keeping a new user message; return the compaction. */
 function compactAt(session: SessionManager, hour: number): CompactionEntry {
 	setSystemTime(new Date(START + hour * HOUR));
 	const kept = session.appendMessage(user(`kept ${hour}`));

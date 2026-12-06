@@ -26,20 +26,20 @@ import {
 	type SessionHeader,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { decodeReducerState, sessionReducerIdentities } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createTodoHudStateData, getLatestTodoPhasesFromEntries } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { readFromRecord, resumedReaderDifferences } from "./reducer-readers";
+import { fallbackRestoreView } from "./fixture-reducers";
 import {
 	CARD_TIMES_REDUCER,
 	CARD_TYPE,
 	FALLBACK_REDUCER,
 	FOLDED_CARD_REDUCER,
 	FOLDED_CARD_TYPE,
-	fallbackRestoreView,
 } from "./resume-record-reducers";
 
 const HOUR = 60 * 60 * 1000;
@@ -945,25 +945,36 @@ async function writeOpenedFiles(root: string, session: SessionManager, compactio
 	const partial = path.join(root, "partial", "session.jsonl");
 	await Bun.write(full, lines(view.entries));
 	await Bun.write(partial, lines([...carried, ...tail]));
-	return { full, partial, view };
+	return { full, partial };
 }
 
 /** Runs `resume-record-open-probe.ts` on `file` in a process of its own, with no session store or home of this one. */
-async function openProbe(file: string): Promise<Record<string, unknown>> {
+async function openProbe(
+	file: string,
+	prepare?: { partial: string; compactionId: string },
+): Promise<Record<string, unknown>> {
 	const home = path.join(path.dirname(file), "home");
 	const extensions = process.env.OMP_TEST_RESUME_EXTENSIONS;
-	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "resume-record-open-probe.ts"), file], {
-		cwd: path.join(import.meta.dir, "../../../.."),
-		env: {
-			PATH: process.env.PATH ?? "",
-			HOME: home,
-			TMPDIR: path.dirname(file),
-			PI_CODING_AGENT_DIR: path.join(home, "agent"),
-			...(extensions && { OMP_TEST_RESUME_EXTENSIONS: extensions }),
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			path.join(import.meta.dir, "resume-record-open-probe.ts"),
+			file,
+			...(prepare ? ["--prepare", prepare.partial, prepare.compactionId] : []),
+		],
+		{
+			cwd: path.join(import.meta.dir, "../../../.."),
+			env: {
+				PATH: process.env.PATH ?? "",
+				HOME: home,
+				TMPDIR: path.dirname(file),
+				PI_CODING_AGENT_DIR: path.join(home, "agent"),
+				...(extensions && { OMP_TEST_RESUME_EXTENSIONS: extensions }),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
 		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
+	);
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),
@@ -979,21 +990,22 @@ describe("the readers a resume runs at open, and extensions' session_start hooks
 		const { session, c3 } = await generatedSession();
 		appendEveryKind(session, 7);
 		const { full, partial } = await writeOpenedFiles(dir.path(), session, c3);
+		const prepared = await openProbe(full, { partial, compactionId: c3 });
 		const whole = await openProbe(full);
 		const resumed = await openProbe(partial);
 
-		// The child registers the reducers this process built the record under, and starts each read from the record.
-		const record = (session.getEntry(c3) as CompactionEntry).resume!;
+		// The preparer and readers run in isolated processes with only the fixture's registrations.
 		const child = resumed.reducers as {
 			digest: string;
 			identities: unknown[];
 			storeMasksNothing: boolean;
 			recordBase: string;
 		};
-		expect(child.identities).toEqual(JSON.parse(JSON.stringify(sessionReducerIdentities())));
-		expect(child.digest).toBe(record.reducers.digest);
+		if (!Array.isArray(prepared.identities)) throw new Error("The isolated preparer returned no reducer identities");
+		expect(child.identities).toEqual(prepared.identities);
+		expect(child.digest).toBe(prepared.digest as string);
 		expect(child.storeMasksNothing).toBe(true);
-		expect(child.recordBase).toBe(record.cutEntryId);
+		expect(child.recordBase).toBe(prepared.cutEntryId as string);
 		// Each reader at open reads its reducer from the record plus the entries from the cut on.
 		expect(resumed).toEqual(whole);
 		if (process.env.OMP_TEST_RESUME_EXTENSIONS) {

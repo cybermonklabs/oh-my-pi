@@ -8,6 +8,7 @@
  * at open reads its session reducer: from the record's state plus the entries from the cut on where it can.
  */
 import * as path from "node:path";
+import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -23,6 +24,8 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { branchFactsReducer, sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import { buildResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
+import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { extractSessionInit, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -88,6 +91,52 @@ if (extensionPaths.length > 0) {
 	);
 	runner.onError(error => trace.push({ error: plain(error) }));
 }
+if (process.argv[3] === "--prepare") {
+	const partial = process.argv[4]!;
+	const compactionId = process.argv[5]!;
+	// Build both files under this process's extension registrations, never a test runner's global registry.
+	const entries = structuredClone(manager.getEntries());
+	const byId = new Map(entries.map(entry => [entry.id, entry]));
+	const builtAt = new Map(
+		entries.flatMap(entry =>
+			entry.type === "compaction" && entry.resume ? [[entry.id, entry.resume.builtAt] as const] : [],
+		),
+	);
+	for (const entry of entries) if (entry.type === "compaction") delete entry.resume;
+	for (const [index, entry] of entries.entries()) {
+		if (entry.type !== "compaction") continue;
+		entry.resume = buildResumeRecord({
+			sessionId: manager.getSessionId(),
+			entries: entries.slice(0, index),
+			path: manager.getBranch(entry.parentId!).map(item => byId.get(item.id)!),
+			compaction: entry,
+			copy: structuredClone,
+			now: builtAt.get(entry.id) ?? Date.now(),
+		});
+	}
+	const compaction = byId.get(compactionId) as CompactionEntry;
+	if (!compaction.resume) throw new Error("The isolated fixture must build a usable record");
+	const branch = manager.getBranch().map(entry => byId.get(entry.id)!);
+	const cut = compactionKeptStart(branch, compaction, branch.indexOf(compaction));
+	const fileCut = entries.findIndex(entry => entry.id === compaction.resume!.cutEntryId);
+	const carried: SessionEntry[] = [];
+	let parentId: string | null = null;
+	for (const item of compaction.resume.carried) {
+		carried.push(item.onPath ? { ...item.entry, parentId } : item.entry);
+		if (item.onPath) parentId = item.entry.id;
+	}
+	const tail = entries.slice(fileCut).map(entry => (entry.id === branch[cut]!.id ? { ...entry, parentId } : entry));
+	const lines = (body: readonly SessionEntry[]) =>
+		[manager.getHeader(), ...body].map(entry => `${JSON.stringify(entry)}\n`).join("");
+	await manager.close();
+	authStorage.close();
+	await Bun.write(file, lines(entries));
+	await Bun.write(partial, lines([...carried, ...tail]));
+	process.stdout.write(
+		`${JSON.stringify({ identities: sessionReducerIdentities(), digest: sessionReducersDigest(), cutEntryId: compaction.resume.cutEntryId })}\n`,
+	);
+	process.exit(0);
+}
 const agent = new Agent({
 	initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 	convertToLlm,
@@ -118,7 +167,9 @@ const observed = {
 		digest: sessionReducersDigest(),
 		identities: plain(sessionReducerIdentities()),
 		storeMasksNothing: manager.storeMask() === null,
-		recordBase: reducerResumeBase(manager.getEntries(), manager.getBranch(), Date.now())?.record.cutEntryId ?? null,
+		recordBase:
+			reducerResumeBase(manager.getEntries(), manager.getBranch(), Date.now(), manager.getSessionId())?.record
+				.cutEntryId ?? null,
 	},
 	appended: manager
 		.getEntries()

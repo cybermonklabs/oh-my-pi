@@ -2327,10 +2327,9 @@ export interface ExtensionAPI {
 	 * (the newest on the branch the compaction is on), `"newest"` (on any branch), `"all-on-path"`, `"all"` or
 	 * `"none"`, with `options` (`key`: a `data`/`details` field a newest rule keeps one entry for each value of;
 	 * `maxAgeMs` from the entry's `timestamp` and `untilField`, a field holding Unix ms, end an entry's carrying), or
-	 * a {@link CarryRuleSpec}: `accepts` (the entries its readers take), `key` (a field, or a function giving one key
-	 * or several), `limit`, `project` (the fields its readers read) and `fold` (derived state folded from the entries
-	 * of a key). A type with no rule is carried wherever it lies, as are the results of a tool with an `onSession`
-	 * handler. Applies to every session of the process; a later declaration for the name replaces an earlier one.
+	 * a {@link CarryRuleSpec}: `accepts` selects the entries its readers take and `key` is a field or a function
+	 * giving one key or several. For projections, bounded counts or folds, use {@link registerSessionReducer}.
+	 * Applies to every session of the process; a later declaration for the name replaces an earlier one.
 	 * Throws for any other rule or option, and for a type omp itself writes.
 	 */
 	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void;

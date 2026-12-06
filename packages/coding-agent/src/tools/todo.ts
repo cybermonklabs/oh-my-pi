@@ -200,6 +200,17 @@ export function getLatestTodoSnapshotIdentity(entries: SessionEntry[]): TodoSnap
 	return { sourceEntryId, fingerprint: todoPhasesFingerprint(latest) };
 }
 
+/** A HUD choice applies only to the snapshot it names and fingerprints. */
+function hudChoiceOf(entry: SessionEntry, snapshot: TodoSnapshotIdentity): TodoHudVisibility | undefined {
+	if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) return undefined;
+	const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
+	return data?.sourceEntryId === snapshot.sourceEntryId &&
+		data.fingerprint === snapshot.fingerprint &&
+		(data.visibility === "dismissed" || data.visibility === "revealed")
+		? data.visibility
+		: undefined;
+}
+
 /**
  * Return the persisted HUD choice only when it targets the current canonical
  * snapshot exactly. Only a choice recorded after that snapshot can, so the
@@ -214,15 +225,8 @@ export function getTodoHudVisibility(
 	for (let i = entries.length - 1; i >= 0; i--) {
 		const entry = entries[i];
 		if (entry.id === snapshot.sourceEntryId) break;
-		if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) continue;
-		const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
-		if (
-			data?.sourceEntryId === snapshot.sourceEntryId &&
-			data.fingerprint === snapshot.fingerprint &&
-			(data.visibility === "dismissed" || data.visibility === "revealed")
-		) {
-			return data.visibility;
-		}
+		const choice = hudChoiceOf(entry, snapshot);
+		if (choice !== undefined) return choice;
 	}
 	return undefined;
 }
@@ -293,14 +297,9 @@ function resolvedTodo(state: TodoState): Pick<TodoState, "snapshot" | "hud"> {
 	if (!snapshot) return {};
 	for (let index = later.length - 1; index > start; index--) {
 		const entry = later[index]!;
-		if (entry.type !== "custom" || entry.customType !== TODO_HUD_STATE_CUSTOM_TYPE) continue;
-		const data = entry.data as Partial<TodoHudStateEntryData> | undefined;
-		if (
-			data?.sourceEntryId === snapshot.sourceEntryId &&
-			data.fingerprint === snapshot.fingerprint &&
-			(data.visibility === "dismissed" || data.visibility === "revealed")
-		) {
-			hud = data.visibility;
+		const choice = hudChoiceOf(entry, snapshot);
+		if (choice !== undefined) {
+			hud = choice;
 			break;
 		}
 	}

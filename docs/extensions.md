@@ -1301,7 +1301,7 @@ pi.on("session_start", async (_event, ctx) => {
 
 For an open-time reader, declare a reducer with `pi.registerSessionReducer(reducer, settings?)`. It has an `id`, a positive integer `version`, a `scope` of `"path"` or `"file"`, a `retains` text saying what its stored state keeps, `init()`, `step(state, entry, { onPath })`, an optional `bound(state, builtAt)`, `read(state, now, query)` and a `validate(state)` type guard. State must survive a JSON round trip. `step` mutates its own state and must not read the clock or settings; capture dependent settings when registering and apply expiry in `read`. Read its answer through `ctx.sessionManager.readReducer(reducer, query)`.
 
-The compaction record ([`compaction`](./session.md#compaction)) stores each reducer's state independently, after `bound` where you give one: keep only what your reader can name inside its window (for example the entries of the last 72 hours your reader takes), and give back a bounded state unchanged. A fold from `init()` over every entry is never bounded. A `read` that needs what the bound dropped must throw `SessionHistoryNotLoadedError` (from `session/session-history-error.ts`), naming your reducer and what it needed, never answer from the shorter history; `readReducer` then folds every entry and answers. The digest includes each reducer's id, version, scope, `retains`, captured settings and the extension module's hash. The loader captures that hash when importing the module and keeps it on a prepared factory when rebinding it; changing the file after import does not change the identity of the running code. The `"core."` id prefix is reserved. Synchronous reducer reads are unavailable across tool-worker thread boundaries, as transcript reads are.
+The compaction record ([`compaction`](./session.md#compaction)) stores each reducer's state independently, after `bound` where you give one: keep only what your reader can name inside its window and give back a bounded state unchanged. A fold from `init()` over every entry is never bounded. A `read` that needs what the bound dropped must throw `SessionHistoryNotLoadedError`, exported with `SessionReducer` from `@oh-my-pi/pi-coding-agent`, naming your reducer and what it needed. A caller holding complete history can fold it from init; a partial-history caller must obtain that history before retrying. Neither may answer from the shorter history. The digest includes each reducer's id, version, scope, `retains`, captured settings and the extension module's hash. The loader captures that hash when importing the module and keeps it on a prepared factory when rebinding it; changing the file after import does not change the identity of the running code. The `"core."` id prefix is reserved. Synchronous reducer reads are unavailable across tool-worker thread boundaries, as transcript reads are.
 
 Each compaction entry carries a resume record ([`compaction`](./session.md#compaction)): the reducers' states, and copies of the older entries your carry rules keep, so a resume can later read only the entries from the newest compaction on. Declare what it copies of your entries with `pi.registerCarryRule(name, rule, options?)` at load, one rule per name: `name` is a `customType` you write (`appendEntry`, `sendMessage`) or the name of one of your tools, whose results it then covers:
 
@@ -1338,48 +1338,69 @@ Where your readers take only some entries, or read entries by a key that spans f
 
 A function that throws leaves the compaction's record out, with a warning naming the name and the function; the compaction itself is written, and a resume reads the whole session. A reader that folds many entries, keeps a bounded number of them or reads a few fields of large ones declares a reducer instead, and the rule `"none"` for its names.
 
-`context` holds the record's `sessionId`, the compaction's time `now`, and whether the entry lies on the branch the compaction is on (`onPath`). For example, records of the current session keyed on two fields, and a ledger of the last 72 hours as a reducer:
+`context` holds the record's `sessionId`, the compaction's time `now`, and whether the entry lies on the branch the compaction is on (`onPath`). This self-contained extension keeps receipts keyed on two fields and the latest delivery time of each event in the last 72 hours. It does not claim to recover first deliveries: forgetting an old delivery is safe for a maximum, not for a first-seen ledger.
 
 ```ts
-pi.registerCarryRule("com.example.my-extension.receipt", {
-	rule: "newest",
-	accepts: (entry, context) =>
-		entry.type === "custom" && (entry.data as { session?: string }).session === context.sessionId,
-	key: entry => {
-		const data = (entry as { data: { message: string; attempt: number } }).data;
-		return `${data.message}#${data.attempt}`;
-	},
-	maxAgeMs: 72 * 60 * 60 * 1000,
-});
+// delivery-window.ts
+import { type ExtensionAPI, SessionHistoryNotLoadedError, type SessionReducer } from "@oh-my-pi/pi-coding-agent";
+
 const WINDOW = 72 * 60 * 60 * 1000;
-pi.registerCarryRule("com.example.my-extension.delivered", "none");
-pi.registerSessionReducer({
-	id: "com.example.my-extension.ledger",
+interface DeliveryState {
+	latest: [string, number][];
+	from: number | null;
+}
+const deliveries: SessionReducer<DeliveryState, [string, number][], number | undefined> = {
+	id: "com.example.my-extension.deliveries",
 	version: 1,
 	scope: "file",
-	retains: "each event's first delivery time of the last 72 hours",
-	init: () => ({ ledger: [] as [string, number][], from: null as number | null }),
+	retains: "each event's latest delivery time in the last 72 hours",
+	init: () => ({ latest: [], from: null }),
 	step(state, entry) {
 		if (entry.type !== "custom" || entry.customType !== "com.example.my-extension.delivered") return;
-		const { event, at } = entry.data as { event: string; at: number };
-		if (!state.ledger.some(([known]) => known === event)) state.ledger.push([event, at]);
+		const data = entry.data;
+		if (typeof data !== "object" || data === null || !("event" in data) || !("at" in data)) return;
+		if (typeof data.event !== "string" || typeof data.at !== "number" || !Number.isFinite(data.at)) return;
+		const known = state.latest.find(item => item[0] === data.event);
+		if (known) known[1] = Math.max(known[1], data.at);
+		else state.latest.push([data.event, data.at]);
 	},
 	bound: (state, builtAt) => ({
-		ledger: state.ledger.filter(([, at]) => at > builtAt - WINDOW),
-		from: builtAt - WINDOW,
+		latest: state.latest.filter(([, at]) => at > builtAt - WINDOW),
+		from: Math.max(state.from ?? -Infinity, builtAt - WINDOW),
 	}),
-	read: (state, now, since = now - WINDOW) => {
+	read(state, now, since = now - WINDOW) {
 		if (state.from !== null && since < state.from) {
-			throw new SessionHistoryNotLoadedError("read com.example.my-extension.ledger (deliveries before its window)");
+			throw new SessionHistoryNotLoadedError("read com.example.my-extension.deliveries (deliveries before its window)");
 		}
-		return state.ledger.filter(([, at]) => at > since);
+		// Sorting keeps the answer independent of when a dropped event was first encountered.
+		return state.latest.filter(([, at]) => at > since).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 	},
-	validate: (state): state is { ledger: [string, number][]; from: number | null } =>
-		typeof state === "object" && state !== null && "ledger" in state,
-});
+	validate: (state): state is DeliveryState =>
+		typeof state === "object" && state !== null &&
+		"from" in state && (state.from === null || (typeof state.from === "number" && Number.isFinite(state.from))) &&
+		"latest" in state && Array.isArray(state.latest) &&
+		state.latest.every(item => Array.isArray(item) && item.length === 2 &&
+			typeof item[0] === "string" && typeof item[1] === "number" && Number.isFinite(item[1])),
+};
+
+export default function deliveryWindow(pi: ExtensionAPI) {
+	pi.registerCarryRule("com.example.my-extension.receipt", {
+		rule: "newest",
+		accepts: (entry, context) => entry.type === "custom" &&
+			typeof entry.data === "object" && entry.data !== null &&
+			"session" in entry.data && entry.data.session === context.sessionId,
+		key: entry => {
+			const data = entry.type === "custom" ? entry.data : undefined;
+			if (typeof data !== "object" || data === null || !("message" in data) || !("attempt" in data)) return [];
+			return `${data.message}#${data.attempt}`;
+		},
+		maxAgeMs: WINDOW,
+	});
+	pi.registerCarryRule("com.example.my-extension.delivered", "none");
+	pi.registerSessionReducer(deliveries);
+}
 ```
 
-(A ledger like this one also has to know that a delivery of an event whose first delivery the bound dropped is not that event's first; the relay fixture in the tests keeps the dropped events in a filter for it.)
 
 A `custom` entry or `custom_message` of a type with no rule is copied wherever it lies, which a type written on every turn soon makes larger than the record's 256 KiB cap, and so are the results of a tool with an `onSession` handler that declares no rule; a record over the cap is left out, and a resume then reads the whole session. The rule applies in every session of the process; a later call for the name replaces an earlier one, and the next compaction then builds its record from every older entry (the record holds a digest of every rule, each function's source text and the rule's `version` included). The call throws for any other rule or option and for a type omp itself writes.
 
