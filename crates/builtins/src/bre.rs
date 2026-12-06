@@ -9,8 +9,8 @@ use std::{iter::Peekable, str::Chars};
 ///
 /// `sed` compiles with `fancy-regex`, which does; `grep` compiles with
 /// `grep-regex` (the `regex` crate), which does not. When back-references are
-/// unsupported the sequence is passed through unchanged, leaving the caller's
-/// own compilation failure to decide what happens next.
+/// unsupported the sequence is passed through unchanged, for the caller to
+/// run: `grep` searches such a pattern with its own back-reference search.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[allow(dead_code, reason = "each variant is used by a different utility feature")]
 pub(crate) enum Backrefs {
@@ -690,7 +690,7 @@ impl RangeCase {
 
 /// `c`'s upper case in the locale's rules: Unicode's, where that is one
 /// character, in a UTF-8 locale (`utf8`), else ASCII's.
-fn upper(c: char, utf8: bool) -> char {
+pub(crate) fn upper(c: char, utf8: bool) -> char {
 	if !utf8 {
 		return c.to_ascii_uppercase();
 	}
@@ -1282,14 +1282,11 @@ mod tests {
 
 	#[test]
 	fn back_references_pass_through_when_the_engine_does_not() {
-		// THE FALLBACK CONTRACT, stated because `grep` depends on it.
+		// THE PASS-THROUGH CONTRACT, stated because `grep` depends on it.
 		//
-		// `grep-regex` cannot compile a back-reference at all. Rather than
-		// inventing a translation, the sequence is emitted unchanged, so the
-		// pattern fails to compile and `grep`'s `build_default_matcher`
-		// escapes it and matches it LITERALLY - which is exactly what
-		// happened before this module existed. The behaviour is unchanged by
-		// the refactor; it is not an endorsement of matching `\1` literally.
+		// `grep-regex` cannot compile a back-reference at all, so the
+		// sequence is emitted unchanged, and `grep` writes each `\1`-`\9` it
+		// finds as a named group for its own back-reference search.
 		assert_eq!(
 			bre_to_ere(r"\(a\)\1", Backrefs::Unsupported, StackedRepeats::Allowed, RangeCase::Exact, Encoding::Utf8)
 				.expect("translatable"),

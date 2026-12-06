@@ -20,10 +20,15 @@ use std::{
 
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, ValueEnum, parser::ValueSource};
 use globset::{Glob, GlobMatcher};
-use grep_matcher::{LineTerminator, Matcher};
+use grep_matcher::{ByteSet, LineMatchKind, LineTerminator, Matcher, NoCaptures, NoError};
 use omp_xfs::grep::pcre::RegexMatcherBuilder as PcreMatcherBuilder;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch};
+use regex_automata::{
+	meta,
+	nfa::thompson::{self, State},
+	util::{look::LookMatcher, primitives::StateID, syntax},
+};
 use omp_xfs::{
 	FileType,
 	exec,
@@ -761,15 +766,17 @@ fn normalize_context_args(argv: Vec<OsString>) -> Vec<OsString> {
 
 /// Build a matcher, falling back to a literal match for a pattern whose
 /// back-reference the engine cannot run. Any other refusal is an error: the
-/// BRE translation has already rejected malformed patterns.
+/// BRE translation has already rejected malformed patterns. A pattern with a
+/// back-reference reaches this matcher only when [`split_back_references`]
+/// leaves it to the regex crate's literal fallback beside a word assertion in
+/// a UTF-8 locale.
 ///
 /// `fallbacks` supplies the text to escape when the corresponding entry of
 /// `patterns` will not compile. The two differ for a BRE, where `patterns`
-/// holds the translated form: a back-reference cannot be compiled by
-/// `grep-regex` at all, and escaping the TRANSLATION would make `\(a\)\1`
+/// holds the translated form: escaping the TRANSLATION would make `\(a\)\1`
 /// match the text `(a)\1` rather than the bytes the user typed. The literal
-/// fallback must reproduce the user's pattern, which is what it did before the
-/// translation step existed. `utf8` is the locale's, as for [`for_locale`].
+/// fallback must reproduce the user's pattern. `utf8` is the locale's, as for
+/// [`for_locale`].
 fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 	builder: &RegexMatcherBuilder,
 	patterns: &[P],
@@ -803,15 +810,92 @@ fn build_default_matcher<P: AsRef<str>, F: AsRef<str>>(
 		.map_err(|_| engine_error_message(&error))
 }
 
-/// Whether a translated pattern holds a `\1`-`\9` back-reference.
-fn has_backreference(pattern: &str) -> bool {
+/// Whether a translated pattern holds an unescaped `\` followed by a character
+/// matching `is`.
+fn holds_escape(pattern: &str, is: fn(char) -> bool) -> bool {
 	let mut chars = pattern.chars();
 	while let Some(c) = chars.next() {
-		if c == '\\' && chars.next().is_some_and(|next| matches!(next, '1'..='9')) {
+		if c == '\\' && chars.next().is_some_and(is) {
 			return true;
 		}
 	}
 	false
+}
+
+/// Whether a translated pattern holds a `\1`-`\9` back-reference.
+fn has_backreference(pattern: &str) -> bool {
+	holds_escape(pattern, |next| matches!(next, '1'..='9'))
+}
+
+/// Whether a translated pattern holds a word assertion (`\b`, `\B`, `\<`,
+/// `\>`). In a UTF-8 locale [`split_back_references`] leaves a pattern that
+/// holds one and a back-reference to the regex crate (its literal fallback for
+/// a BRE, or refusal for an ERE), because GNU grep reads word assertions beside
+/// a byte that is not UTF-8 otherwise than [`Backrefs`] does.
+fn holds_word_assertion(pattern: &str) -> bool {
+	holds_escape(pattern, |next| matches!(next, 'b' | 'B' | '<' | '>'))
+}
+
+/// The name of the groups [`write_back_references`] writes: `backref1_0` for
+/// the first `\1` of a pattern.
+const BACKREF_GROUP: &str = "backref";
+
+/// `pattern`, a translation in the regex crate's syntax, with each
+/// back-reference `\1`-`\9` written as a group named for it that holds a NUL
+/// byte, which [`Backrefs`] reads as the back-reference, never as the byte;
+/// the byte is there because the syntax tree repeats an empty group at most
+/// once, so that `\1\{2\}` would read as `\1`. Where `any`, each is written as
+/// any text instead, for a superset of the pattern. A translation writes each
+/// `\` of a bracket expression as `\\`, so none is read there.
+///
+/// The returned map gives each original capture's index in the rewritten
+/// pattern, counting every injected capture even when `{0}` later removes
+/// it. The superset needs no capture map.
+fn write_back_references(pattern: &str, any: bool) -> (String, Vec<usize>) {
+	use std::fmt::Write as _;
+
+	let mut written = String::with_capacity(pattern.len() + 24);
+	let mut chars = pattern.chars().peekable();
+	let mut count = 0;
+	let mut capture = 0;
+	let mut brackets = 0;
+	let mut groups = Vec::new();
+	while let Some(c) = chars.next() {
+		if c != '\\' {
+			if !any {
+				match c {
+					'[' => brackets += 1,
+					']' if brackets > 0 => brackets -= 1,
+					'(' if brackets == 0 && chars.peek() != Some(&'?') => {
+						capture += 1;
+						groups.push(capture);
+					},
+					_ => {},
+				}
+			}
+			written.push(c);
+			continue;
+		}
+		match chars.next() {
+			Some('1'..='9') if any => written.push_str("(?:(?s-u:.)*)"),
+			Some(digit @ '1'..='9') => {
+				let _ = write!(written, r"(?P<{BACKREF_GROUP}{digit}_{count}>\x00)");
+				count += 1;
+				capture += 1;
+			},
+			Some(next) => {
+				written.push(c);
+				written.push(next);
+			},
+			None => written.push(c),
+		}
+	}
+	(written, groups)
+}
+
+/// The group number a group named by [`write_back_references`] refers to.
+fn back_reference_number(name: &str) -> Option<usize> {
+	name.strip_prefix(BACKREF_GROUP)?.split('_').next()?.parse().ok()
 }
 
 /// Whether the engine refused a program bigger than its size limit, which
@@ -820,13 +904,19 @@ fn exceeds_size_limit(error: &grep_regex::Error) -> bool {
 	error.to_string().starts_with("compiled regex exceeds size limit")
 }
 
+/// The final non-empty trimmed line of a regex engine error, without a leading
+/// `"error: "` prefix.
+fn last_line(text: &str) -> &str {
+	let line = text.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or_default();
+	line.strip_prefix("error: ").unwrap_or(line)
+}
+
 /// One line for an error the regex engine raised after translation: GNU's
 /// wording where glibc has a counterpart, else the engine's own final line,
 /// never its multi-line excerpt of the internal `(?:…)` wrapper.
 fn engine_error_message(error: &grep_regex::Error) -> String {
 	let text = error.to_string();
-	let line = text.lines().map(str::trim).rfind(|line| !line.is_empty()).unwrap_or_default();
-	let line = line.strip_prefix("error: ").unwrap_or(line);
+	let line = last_line(&text);
 	if line.starts_with("invalid character class range") {
 		bre::BreError::InvalidCharacterRange.gnu_message().to_owned()
 	} else if line.contains("size limit") {
@@ -901,14 +991,70 @@ fn utf8_classes_builder(builder: &RegexMatcherBuilder) -> RegexMatcherBuilder {
 	bounded
 }
 
-/// Compile all patterns using the last-selected matcher mode.
+/// The patterns of `translated`, in the regex crate's syntax, that the regex
+/// crate searches, with their `fallbacks` (see [`build_default_matcher`]), and
+/// the [`Backrefs`] search of the others, which hold a back-reference the
+/// regex crate cannot run (`None` where none does). In a UTF-8 reading
+/// (`utf8`) a pattern that also holds a word assertion stays with the regex
+/// crate ([`holds_word_assertion`]). Where `letters`, the back-reference
+/// patterns build together with UTF-8 letter classes under
+/// [`UTF8_CLASSES_SIZE_LIMIT`]. An oversized expansion is refused, not
+/// replaced by ASCII classes. Other patterns use [`BACKREF_NFA_SIZE`].
+fn split_back_references<'p>(
+	translated: Vec<String>,
+	fallbacks: &'p [String],
+	cli: &GrepArgs,
+	ignore_case: bool,
+	utf8: bool,
+	letters: bool,
+) -> Result<(Vec<String>, Vec<&'p str>, Option<Backrefs>), String> {
+	let mut plain = Vec::with_capacity(translated.len());
+	let mut plain_fallbacks = Vec::with_capacity(translated.len());
+	let mut searched = Vec::new();
+	for (pattern, fallback) in translated.into_iter().zip(fallbacks) {
+		if !has_backreference(&pattern) || (utf8 && holds_word_assertion(&pattern)) {
+			plain.push(pattern);
+			plain_fallbacks.push(fallback.as_str());
+		} else {
+			searched.push(pattern);
+		}
+	}
+	let backrefs = if searched.is_empty() {
+		None
+	} else {
+		let word = cli.word && !cli.line_regexp;
+		let built = if letters && let Some(expanded) = utf8_letter_patterns(&searched, ignore_case) {
+			Backrefs::new(
+				&expanded,
+				word,
+				cli.line_regexp,
+				ignore_case,
+				utf8,
+				UTF8_CLASSES_SIZE_LIMIT,
+			)
+		} else {
+			Backrefs::new(&searched, word, cli.line_regexp, ignore_case, utf8, BACKREF_NFA_SIZE)
+		};
+		Some(built.map_err(|error| match error {
+			BackrefBuildError::SizeLimit(limit) => format!(
+				"back-reference NFA compilation exceeded the supported size limit of {limit} bytes"
+			),
+			BackrefBuildError::Message(message) => message,
+		})?)
+	};
+	Ok((plain, plain_fallbacks, backrefs))
+}
+
+/// Compile all patterns using the last-selected matcher mode. In a BRE or an
+/// ERE the patterns that hold a back-reference are searched by [`Backrefs`],
+/// beside the regex crate's matcher of the others ([`split_back_references`]).
 fn build_matcher(
 	host: &Host,
 	patterns: &[String],
 	cli: &GrepArgs,
 	mode: MatchMode,
 	ignore_case: bool,
-) -> Result<Engine, String> {
+) -> Result<Compiled, String> {
 	// In the C locale each byte is a character, as GNU grep reads it: `.` and
 	// a bracket expression match one byte, and the classes, word edges and
 	// case folding are ASCII. grep is in the C locale where any category the
@@ -936,7 +1082,7 @@ fn build_matcher(
 			.jit_if_available(pcre2_jit_enabled(host.var("OMP_PCRE2_JIT")));
 		return builder
 			.build_many(patterns)
-			.map(Engine::Pcre)
+			.map(|matcher| Compiled::Engine(Engine::Pcre(matcher)))
 			.map_err(|error| error.to_string());
 	}
 
@@ -968,9 +1114,10 @@ fn build_matcher(
 			.collect();
 		return builder
 			.build_many(&escaped)
-			.map(Engine::Rust)
+			.map(|matcher| Compiled::Engine(Engine::Rust(matcher)))
 			.map_err(|error| engine_error_message(&error));
 	}
+	let terminator = if cli.null_data { b'\0' } else { b'\n' };
 
 	// In a UTF-8 locale the letter classes hold the letters that are not
 	// ASCII, where the patterns of the search (`-e` and `-f`) build with them
@@ -982,11 +1129,10 @@ fn build_matcher(
 		// shared BRE module is what makes `grep 'fo+'` mean "fo+" and
 		// `grep '^+'` mean a leading plus, as GNU and BSD grep both do.
 		//
-		// The ORIGINAL patterns are handed to the fallback. `grep-regex`
-		// cannot compile a back-reference, so `\(a\)\1` falls back to a
-		// literal match, and it has to be the user's own text - escaping the
-		// translated `(a)\1` would silently match different bytes than before
-		// this translation step existed.
+		// The ORIGINAL patterns are handed to the fallback: a literal match of
+		// a pattern the engine refuses has to be the user's own text, never
+		// its translation. A pattern with a back-reference goes to `Backrefs`
+		// ([`split_back_references`]).
 		let translated: Vec<String> = patterns
 			.iter()
 			.map(|pattern| {
@@ -995,41 +1141,688 @@ fn build_matcher(
 			})
 			.collect::<Result<_, _>>()
 			.map_err(|error: bre::BreError| error.gnu_message().to_owned())?;
+		let (translated, fallbacks, backrefs) =
+			split_back_references(translated, patterns, cli, ignore_case, utf8, locale_utf8)?;
+		let backrefs = match backrefs {
+			Some(backrefs) if translated.is_empty() => return Ok(Compiled::only(backrefs, terminator)),
+			backrefs => backrefs,
+		};
 		if locale_utf8
 			&& let Some(letters) = utf8_letter_patterns(&translated, ignore_case)
 			&& let Ok(matcher) =
-				build_default_matcher(&utf8_classes_builder(&builder), &letters, patterns, utf8)
+				build_default_matcher(&utf8_classes_builder(&builder), &letters, &fallbacks, utf8)
 		{
-			return Ok(Engine::Rust(matcher));
+			return Ok(Compiled::rust(matcher, backrefs, terminator));
 		}
-		return build_default_matcher(&builder, &translated, patterns, utf8).map(Engine::Rust);
+		return build_default_matcher(&builder, &translated, &fallbacks, utf8)
+			.map(|matcher| Compiled::rust(matcher, backrefs, terminator));
 	}
 
-	let patterns = patterns
+	let translated = patterns
 		.iter()
 		.map(|pattern| {
 			bre::ere_to_rust(pattern, true, case, encoding)
 				.map(|ere| {
 					if utf8 {
-						bre::fold_dotless_i(ere, utf8_fold)
+						bre::fold_dotless_i(ere, utf8_fold).into_owned()
 					} else {
-						for_locale(ere.into_owned(), false).into()
+						for_locale(ere.into_owned(), false)
 					}
 				})
 				.map_err(|error| error.gnu_message().to_owned())
 		})
 		.collect::<Result<Vec<_>, _>>()?;
+	let (translated, _, backrefs) =
+		split_back_references(translated, patterns, cli, ignore_case, utf8, locale_utf8)?;
+	let backrefs = match backrefs {
+		Some(backrefs) if translated.is_empty() => return Ok(Compiled::only(backrefs, terminator)),
+		backrefs => backrefs,
+	};
 	if locale_utf8
-		&& let Some(letters) = utf8_letter_patterns(&patterns, ignore_case)
+		&& let Some(letters) = utf8_letter_patterns(&translated, ignore_case)
 		&& let Ok(matcher) = utf8_classes_builder(&builder).build_many(&letters)
 	{
-		return Ok(Engine::Rust(matcher));
+		return Ok(Compiled::rust(matcher, backrefs, terminator));
 	}
 
 	builder
-		.build_many(&patterns)
-		.map(Engine::Rust)
+		.build_many(&translated)
+		.map(|matcher| Compiled::rust(matcher, backrefs, terminator))
 		.map_err(|error| engine_error_message(&error))
+}
+
+/// What a search runs: a matcher of [`Engine`], or where a pattern holds a
+/// back-reference, [`BackrefMatcher`].
+enum Compiled {
+	Engine(Engine),
+	Backrefs(BackrefMatcher),
+}
+
+impl Compiled {
+	/// The regex crate's `matcher`, beside `backrefs` where a pattern holds a
+	/// back-reference, each line ended by `terminator`.
+	fn rust(matcher: RegexMatcher, backrefs: Option<Backrefs>, terminator: u8) -> Self {
+		match backrefs {
+			None => Self::Engine(Engine::Rust(matcher)),
+			Some(backrefs) => {
+				Self::Backrefs(BackrefMatcher { regex: Some(matcher), backrefs, terminator })
+			},
+		}
+	}
+
+	/// `backrefs` alone, where every pattern holds a back-reference.
+	fn only(backrefs: Backrefs, terminator: u8) -> Self {
+		Self::Backrefs(BackrefMatcher { regex: None, backrefs, terminator })
+	}
+}
+
+/// The regex crate's matcher of the patterns that hold no back-reference,
+/// beside [`Backrefs`] of those that hold one. Of the two searches' matches
+/// the one that starts first is taken, and the longer one where both start
+/// at the same place, as GNU grep takes the leftmost-longest match of the
+/// whole list.
+#[derive(Clone)]
+struct BackrefMatcher {
+	/// `None` where every pattern holds a back-reference.
+	regex:      Option<RegexMatcher>,
+	backrefs:   Backrefs,
+	/// The byte that ends a line: `\n`, or NUL under `-z`.
+	terminator: u8,
+}
+
+impl Matcher for BackrefMatcher {
+	type Captures = NoCaptures;
+	type Error = BackrefLimit;
+
+	fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, BackrefLimit> {
+		let found = match &self.regex {
+			Some(regex) => regex.find_at(haystack, at)?,
+			None => None,
+		};
+		// Only a match that starts no later than the regex crate's can be the
+		// leftmost.
+		let last = found.map_or(haystack.len(), |found| found.start());
+		Ok(match (found, self.backrefs.find_at(haystack, at, last, true)?) {
+			(Some(found), Some(other)) if other.start() == found.start() => {
+				Some(if other.end() > found.end() { other } else { found })
+			},
+			(found, other) => other.or(found),
+		})
+	}
+
+	fn new_captures(&self) -> Result<NoCaptures, BackrefLimit> {
+		Ok(NoCaptures::new())
+	}
+
+	// Choosing a line needs only where some match ends.
+	fn shortest_match_at(&self, haystack: &[u8], at: usize) -> Result<Option<usize>, BackrefLimit> {
+		if let Some(regex) = &self.regex
+			&& let Some(end) = regex.shortest_match_at(haystack, at)?
+		{
+			return Ok(Some(end));
+		}
+		Ok(self.backrefs.find_at(haystack, at, haystack.len(), false)?.map(|found| found.end()))
+	}
+
+	// The searcher may hand over many lines at once where the regex crate's
+	// matcher matches no line terminator: `find_candidate_line` reads each
+	// line `Backrefs` may match on its own.
+	fn line_terminator(&self) -> Option<LineTerminator> {
+		let terminator = LineTerminator::byte(self.terminator);
+		let reads_terminator = |regex: &RegexMatcher| {
+			regex.line_terminator() != Some(terminator)
+				&& !regex.non_matching_bytes().is_some_and(|bytes| bytes.contains(self.terminator))
+		};
+		(!self.regex.as_ref().is_some_and(reads_terminator)).then_some(terminator)
+	}
+
+	fn find_candidate_line(&self, haystack: &[u8]) -> Result<Option<LineMatchKind>, BackrefLimit> {
+		let terminator = self.terminator;
+		let Some(regex) = &self.regex else {
+			let line = self.backrefs.first_line(haystack, 0, haystack.len(), terminator)?;
+			return Ok(line.map(LineMatchKind::Confirmed));
+		};
+		// Both read the lines part by part, each part twice as long as the
+		// last, and `Backrefs` only those before the regex crate's find, so
+		// that neither reads far past the first line that either matches.
+		let (mut read, mut part) = (0, CANDIDATE_PART);
+		loop {
+			let end = line_end(haystack, read + part, terminator);
+			let found = match regex.find_candidate_line(&haystack[read..end])? {
+				// An empty match where the part ends is the next line's.
+				Some(LineMatchKind::Confirmed(at) | LineMatchKind::Candidate(at))
+					if read + at == end && end < haystack.len() =>
+				{
+					None
+				},
+				Some(LineMatchKind::Confirmed(at)) => Some(LineMatchKind::Confirmed(read + at)),
+				Some(LineMatchKind::Candidate(at)) => Some(LineMatchKind::Candidate(read + at)),
+				None => None,
+			};
+			let before = match found {
+				Some(LineMatchKind::Confirmed(at) | LineMatchKind::Candidate(at)) => {
+					line_start(haystack, at, terminator)
+				},
+				None => end,
+			};
+			if let Some(line) = self.backrefs.first_line(haystack, read, before, terminator)? {
+				return Ok(Some(LineMatchKind::Confirmed(line)));
+			}
+			if found.is_some() || end == haystack.len() {
+				return Ok(found);
+			}
+			read = end;
+			part *= 2;
+		}
+	}
+}
+
+/// The bytes of lines the regex crate's matcher first reads at once, in
+/// [`BackrefMatcher::find_candidate_line`].
+const CANDIDATE_PART: usize = 1 << 8;
+
+/// Where the line that holds `at` starts, its lines ended by `terminator`.
+fn line_start(haystack: &[u8], at: usize, terminator: u8) -> usize {
+	memchr::memrchr(terminator, &haystack[..at]).map_or(0, |end| end + 1)
+}
+
+/// Where the line that holds `at` ends, past its `terminator`.
+fn line_end(haystack: &[u8], at: usize, terminator: u8) -> usize {
+	match haystack.get(at..) {
+		Some(rest) => memchr::memchr(terminator, rest).map_or(haystack.len(), |end| at + end + 1),
+		None => haystack.len(),
+	}
+}
+
+/// GNU grep's search of the patterns that hold a back-reference, which the
+/// regex crate cannot run: a backtracking search of their automaton, for
+/// GNU's leftmost-longest match.
+///
+/// Each pattern numbers its own groups. A back-reference, the group that
+/// [`write_back_references`] wrote for it, matches the text its group last
+/// matched, under `-i` in either case by the locale's case mapping
+/// ([`bre::upper`]), and nothing while its group has matched nothing. A line
+/// is read as the regex crate's matcher reads it, with its assertions: a
+/// byte to a character in the C locale, else as text. A search tries a match
+/// only where the line's byte can start one, and is bounded in steps
+/// ([`BACKREF_STEPS`]); one that goes past its bound is refused
+/// ([`BackrefLimit`]).
+#[derive(Clone)]
+struct Backrefs {
+	nfa:         thompson::NFA,
+	looks:       LookMatcher,
+	/// For the slot that opens a back-reference's group, the slot that opens
+	/// the group it names.
+	targets:     Arc<[Option<usize>]>,
+	/// The bytes a match can start with, where none is empty
+	/// ([`Backrefs::first_bytes`]).
+	first_bytes: Option<ByteSet>,
+	ignore_case: bool,
+	utf8:        bool,
+	/// The buffers of finished searches, for the next ones.
+	caches:      Arc<parking_lot::Mutex<Vec<BackrefCache>>>,
+	/// A superset of the patterns, with each back-reference as any text: a
+	/// line it does not match has no match. `None` where it does not build.
+	superset:    Option<meta::Regex>,
+}
+
+/// The steps one [`Backrefs`] search may take: this many, and
+/// [`BACKREF_STEPS_PER_BYTE`] more for each byte of the line.
+const BACKREF_STEPS: u64 = 1 << 24;
+const BACKREF_STEPS_PER_BYTE: u64 = 1 << 10;
+
+/// The size bound of a [`Backrefs`] automaton: `grep-regex`'s own.
+const BACKREF_NFA_SIZE: usize = 100 << 20;
+
+/// A line that a [`Backrefs`] search did not finish within its steps.
+#[derive(Debug)]
+struct BackrefLimit;
+
+impl fmt::Display for BackrefLimit {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("the search of a line with back-references took too many steps")
+	}
+}
+
+impl From<NoError> for BackrefLimit {
+	fn from(_: NoError) -> Self {
+		unreachable!("the regex crate's matcher never fails")
+	}
+}
+
+enum BackrefBuildError {
+	SizeLimit(usize),
+	Message(String),
+}
+
+impl Backrefs {
+	/// The search of `patterns`, translations that hold a back-reference, as
+	/// the regex crate's matcher reads them (with Unicode where `utf8`), under
+	/// `-w` (`word`), `-x` (`line`), `-i`, and `nfa_size_limit`.
+	fn new(
+		patterns: &[String],
+		word: bool,
+		line: bool,
+		ignore_case: bool,
+		utf8: bool,
+		nfa_size_limit: usize,
+	) -> Result<Self, BackrefBuildError> {
+		let wrap = |pattern: String| {
+			if line {
+				format!("^(?:{pattern})$")
+			} else if word {
+				format!(r"\b{{start-half}}(?:{pattern})\b{{end-half}}")
+			} else {
+				pattern
+			}
+		};
+		let (named, groups): (Vec<_>, Vec<_>) = patterns
+			.iter()
+			.map(|pattern| {
+				let (written, groups) = write_back_references(pattern, false);
+				(wrap(written), groups)
+			})
+			.unzip();
+		let config = syntax::Config::new().case_insensitive(ignore_case).unicode(utf8).utf8(false);
+		let nfa = thompson::Compiler::new()
+			.syntax(config)
+			.configure(
+				thompson::Config::new()
+					.utf8(false)
+					.nfa_size_limit(Some(nfa_size_limit))
+					.which_captures(thompson::WhichCaptures::All),
+			)
+			.build_many(&named)
+			.map_err(|error| {
+				if let Some(limit) = error.size_limit() {
+					return BackrefBuildError::SizeLimit(limit);
+				}
+				// The innermost cause, in one line, never the wrapper.
+				let mut cause: &dyn std::error::Error = &error;
+				while let Some(source) = cause.source() {
+					cause = source;
+				}
+				let text = cause.to_string();
+				BackrefBuildError::Message(last_line(&text).to_owned())
+			})?;
+		let info = nfa.group_info();
+		let mut targets = vec![None; info.slot_len()];
+		for pid in nfa.patterns() {
+			// Use the pre-optimization map: an unnamed NFA index may be a
+			// removed injected capture rather than an original capture.
+			for (index, name) in info.pattern_names(pid).enumerate().skip(1) {
+				let Some(number) = name.and_then(back_reference_number) else {
+					continue;
+				};
+				let target = number.checked_sub(1).and_then(|number| groups[pid.as_usize()].get(number));
+				match (info.slot(pid, index), target.and_then(|&group| info.slot(pid, group))) {
+					(Some(slot), Some(target)) => targets[slot] = Some(target),
+					_ => {
+						return Err(BackrefBuildError::Message(
+							bre::BreError::InvalidBackReference.gnu_message().to_owned(),
+						));
+					},
+				}
+			}
+		}
+		let first_bytes = Self::first_bytes(&nfa, &targets);
+		// Read as the automaton reads the patterns, with each back-reference
+		// as any text.
+		let any: Vec<String> =
+			patterns.iter().map(|pattern| wrap(write_back_references(pattern, true).0)).collect();
+		let superset = meta::Regex::builder()
+			.syntax(config)
+			.configure(
+				meta::Regex::config()
+					.utf8_empty(false)
+					.nfa_size_limit(Some(nfa_size_limit))
+					.which_captures(thompson::WhichCaptures::Implicit),
+			)
+			.build_many(&any)
+			.ok();
+		Ok(Self {
+			nfa,
+			looks: LookMatcher::new(),
+			targets: targets.into(),
+			first_bytes,
+			ignore_case,
+			utf8,
+			caches: Arc::default(),
+			superset,
+		})
+	}
+
+	/// The bytes that a match of `nfa` can start with, or `None` where a
+	/// match can be empty. Each look is taken to hold, and a back-reference
+	/// reads nothing where a match starts: its group has matched nothing
+	/// there, or the empty text.
+	fn first_bytes(nfa: &thompson::NFA, targets: &[Option<usize>]) -> Option<ByteSet> {
+		let mut bytes = ByteSet::empty();
+		let mut seen = vec![false; nfa.states().len()];
+		let mut stack = vec![nfa.start_anchored()];
+		while let Some(state) = stack.pop() {
+			if std::mem::replace(&mut seen[state.as_usize()], true) {
+				continue;
+			}
+			match nfa.state(state) {
+				State::ByteRange { trans } => bytes.add_all(trans.start, trans.end),
+				State::Sparse(sparse) => {
+					for trans in sparse.transitions.iter() {
+						bytes.add_all(trans.start, trans.end);
+					}
+				},
+				State::Dense(dense) => {
+					for byte in (0..=u8::MAX).filter(|&byte| dense.matches_byte(byte).is_some()) {
+						bytes.add(byte);
+					}
+				},
+				State::Look { next, .. } => stack.push(*next),
+				State::Union { alternates } => stack.extend(alternates.iter().copied()),
+				State::BinaryUnion { alt1, alt2 } => stack.extend([*alt1, *alt2]),
+				// A back-reference goes on past the byte its group holds.
+				State::Capture { next, slot, .. } => {
+					match (targets[slot.as_usize()], nfa.state(*next)) {
+						(Some(_), State::ByteRange { trans }) => stack.push(trans.next),
+						_ => stack.push(*next),
+					}
+				},
+				State::Fail => {},
+				State::Match { .. } => return None,
+			}
+		}
+		Some(bytes)
+	}
+
+	/// The leftmost match that starts from `at` to `last`: the longest that
+	/// starts there where `longest`, else the first one found.
+	fn find_at(
+		&self,
+		haystack: &[u8],
+		at: usize,
+		last: usize,
+		longest: bool,
+	) -> Result<Option<grep_matcher::Match>, BackrefLimit> {
+		let mut starts = (at..=last).filter(|&start| self.can_start(haystack, start)).peekable();
+		if starts.peek().is_none() {
+			return Ok(None);
+		}
+		// A back-reference is any text in the superset, so a line the superset
+		// does not match has no match, and the bounded search is skipped: it
+		// could only run out of steps.
+		let input = regex_automata::Input::new(haystack).range(at..);
+		if self.superset.as_ref().is_some_and(|superset| !superset.is_match(input)) {
+			return Ok(None);
+		}
+		let mut cache = self.caches.lock().pop().unwrap_or_else(|| BackrefCache {
+			slots:   vec![None; self.targets.len()],
+			entered: vec![(usize::MAX, 0); self.nfa.states().len()],
+			stack:   Vec::new(),
+		});
+		let steps = u64::try_from(haystack.len()).map_or(u64::MAX, |len| {
+			BACKREF_STEPS.saturating_add(len.saturating_mul(BACKREF_STEPS_PER_BYTE))
+		});
+		let mut search =
+			BackrefSearch { backrefs: self, haystack, cache: &mut cache, steps, writes: 0 };
+		let found = starts
+			.find_map(|start| {
+				search
+					.run(start, longest)
+					.transpose()
+					.map(|end| end.map(|end| grep_matcher::Match::new(start, end)))
+			})
+			.transpose();
+		search.unwind();
+		self.caches.lock().push(cache);
+		found
+	}
+
+	/// Whether a match can start at `start` of `haystack`: where the byte
+	/// there is one that a match can start with, or anywhere where a match
+	/// can be empty.
+	fn can_start(&self, haystack: &[u8], start: usize) -> bool {
+		match (&self.first_bytes, haystack.get(start)) {
+			(None, _) => true,
+			(Some(bytes), Some(&byte)) => bytes.contains(byte),
+			(Some(_), None) => false,
+		}
+	}
+
+	/// The start of the first line of `haystack` from `from` to `to` that
+	/// holds a match, its lines ended by `terminator`. Each of `from` and
+	/// `to` is where a line starts, or the end.
+	fn first_line(
+		&self,
+		haystack: &[u8],
+		from: usize,
+		to: usize,
+		terminator: u8,
+	) -> Result<Option<usize>, BackrefLimit> {
+		let mut at = from;
+		while let Some(start) = (at..to).find(|&start| self.can_start(haystack, start)) {
+			let line = line_start(haystack, start, terminator);
+			let end = line_end(haystack, start, terminator);
+			let text =
+				haystack[line..end].strip_suffix(&[terminator]).unwrap_or(&haystack[line..end]);
+			if self.find_at(text, 0, text.len(), false)?.is_some() {
+				return Ok(Some(line));
+			}
+			at = end;
+		}
+		Ok(None)
+	}
+
+	/// Where the text `group` of `haystack` matches again at `at`: the same
+	/// bytes, or under `-i` each character in either case by the locale's
+	/// case mapping, where a byte that is not UTF-8 matches itself alone.
+	fn same_text(
+		&self,
+		haystack: &[u8],
+		group: std::ops::Range<usize>,
+		at: usize,
+	) -> Option<usize> {
+		let text = &haystack[group];
+		if !self.ignore_case {
+			return haystack[at..].starts_with(text).then(|| at + text.len());
+		}
+		let (mut from, mut to) = (0, at);
+		while from < text.len() {
+			let (ours, our_len) = self.unit(text, from)?;
+			let (theirs, their_len) = self.unit(haystack, to)?;
+			let same = match (ours, theirs) {
+				(Ok(ours), Ok(theirs)) => ours == theirs || bre::upper(ours, true) == bre::upper(theirs, true),
+				(Err(ours), Err(theirs)) => ours.eq_ignore_ascii_case(&theirs),
+				_ => false,
+			};
+			if !same {
+				return None;
+			}
+			from += our_len;
+			to += their_len;
+		}
+		Some(to)
+	}
+
+	/// The character at `at` of `bytes`, and its length, as the locale reads
+	/// it: a byte (`Err`) outside a UTF-8 reading, or where it is not UTF-8.
+	fn unit(&self, bytes: &[u8], at: usize) -> Option<(Result<char, u8>, usize)> {
+		let &first = bytes.get(at)?;
+		match bstr::decode_utf8(&bytes[at..]) {
+			(Some(c), len) if self.utf8 => Some((Ok(c), len)),
+			_ => Some((Err(first), 1)),
+		}
+	}
+}
+
+/// The buffers of a [`Backrefs`] search, as each search leaves them: no slot
+/// set, no union entered, and no frame.
+struct BackrefCache {
+	/// Where each group's last match starts and ends.
+	slots:   Vec<Option<usize>>,
+	/// Where the search last entered each union, and the slots it had set
+	/// then ([`BackrefSearch::writes`]): it enters one there again only once
+	/// a slot changed, so that a repetition does not turn again and again on
+	/// turns that read nothing.
+	entered: Vec<(usize, usize)>,
+	/// The ways still to try, and the slots and unions to give back on the
+	/// way back to them.
+	stack:   Vec<BackrefFrame>,
+}
+
+enum BackrefFrame {
+	/// Goes on from a state at a position.
+	Try(StateID, usize),
+	/// Gives a slot back its value.
+	Slot(usize, Option<usize>),
+	/// Gives a union back where it was last entered.
+	Entered(StateID, (usize, usize)),
+}
+
+/// One [`Backrefs`] search of a line.
+struct BackrefSearch<'a> {
+	backrefs: &'a Backrefs,
+	haystack: &'a [u8],
+	cache:    &'a mut BackrefCache,
+	/// The steps left.
+	steps:    u64,
+	/// The slots the way being tried has set, each counted where it changed.
+	writes:   usize,
+}
+
+impl BackrefSearch<'_> {
+	/// The end of the longest match that starts at `start` where `longest`,
+	/// else of the first one found. Once one is found, the frames are left
+	/// for [`Self::unwind`].
+	fn run(&mut self, start: usize, longest: bool) -> Result<Option<usize>, BackrefLimit> {
+		let (backrefs, haystack) = (self.backrefs, self.haystack);
+		let nfa = &backrefs.nfa;
+		let mut found = None;
+		self.cache.stack.push(BackrefFrame::Try(nfa.start_anchored(), start));
+		while let Some(frame) = self.cache.stack.pop() {
+			let (mut state, mut at) = match frame {
+				BackrefFrame::Try(state, at) => (state, at),
+				BackrefFrame::Slot(slot, old) => {
+					self.cache.slots[slot] = old;
+					self.writes -= 1;
+					continue;
+				},
+				BackrefFrame::Entered(state, old) => {
+					self.cache.entered[state.as_usize()] = old;
+					continue;
+				},
+			};
+			loop {
+				self.steps = self.steps.checked_sub(1).ok_or(BackrefLimit)?;
+				let byte = haystack.get(at).copied();
+				let read = match nfa.state(state) {
+					State::Match { .. } => {
+						found = found.max(Some(at));
+						if !longest || at == haystack.len() {
+							return Ok(found);
+						}
+						break;
+					},
+					State::ByteRange { trans } => {
+						byte.filter(|&byte| trans.matches_byte(byte)).map(|_| trans.next)
+					},
+					State::Sparse(sparse) => byte.and_then(|byte| sparse.matches_byte(byte)),
+					State::Dense(dense) => byte.and_then(|byte| dense.matches_byte(byte)),
+					State::Look { look, next } => {
+						if !backrefs.looks.matches(*look, haystack, at) {
+							break;
+						}
+						state = *next;
+						continue;
+					},
+					State::Union { alternates } => {
+						let Some((&first, rest)) = alternates.split_first() else {
+							break;
+						};
+						if !self.enter(state, at) {
+							break;
+						}
+						let rest = rest.iter().rev().map(|&alternate| BackrefFrame::Try(alternate, at));
+						self.cache.stack.extend(rest);
+						state = first;
+						continue;
+					},
+					State::BinaryUnion { alt1, alt2 } => {
+						if !self.enter(state, at) {
+							break;
+						}
+						self.cache.stack.push(BackrefFrame::Try(*alt2, at));
+						state = *alt1;
+						continue;
+					},
+					State::Capture { next, slot, .. } => {
+						let slot = slot.as_usize();
+						let Some(target) = backrefs.targets[slot] else {
+							if self.cache.slots[slot] != Some(at) {
+								let old = self.cache.slots[slot];
+								self.cache.stack.push(BackrefFrame::Slot(slot, old));
+								self.cache.slots[slot] = Some(at);
+								self.writes += 1;
+							}
+							state = *next;
+							continue;
+						};
+						// The back-reference, in place of the NUL byte its group
+						// holds.
+						let (Some(from), Some(to)) =
+							(self.cache.slots[target], self.cache.slots[target + 1])
+						else {
+							break;
+						};
+						let (Some(end), State::ByteRange { trans }) =
+							(backrefs.same_text(haystack, from..to, at), nfa.state(*next))
+						else {
+							break;
+						};
+						at = end;
+						state = trans.next;
+						continue;
+					},
+					State::Fail => break,
+				};
+				match read {
+					Some(next) => {
+						state = next;
+						at += 1;
+					},
+					None => break,
+				}
+			}
+		}
+		Ok(found)
+	}
+
+	/// Enters the union `state` at `at`; false where the search entered it
+	/// there last with the same slots, as after a turn of a repetition that
+	/// read and set nothing.
+	fn enter(&mut self, state: StateID, at: usize) -> bool {
+		let mark = (at, self.writes);
+		let entered = &mut self.cache.entered[state.as_usize()];
+		if *entered == mark {
+			return false;
+		}
+		self.cache.stack.push(BackrefFrame::Entered(state, *entered));
+		*entered = mark;
+		true
+	}
+
+	/// Gives back the slots and unions that the frames left on the stack
+	/// changed, and drops the frames.
+	fn unwind(&mut self) {
+		while let Some(frame) = self.cache.stack.pop() {
+			match frame {
+				BackrefFrame::Try(..) => {},
+				BackrefFrame::Slot(slot, old) => {
+					self.cache.slots[slot] = old;
+					self.writes -= 1;
+				},
+				BackrefFrame::Entered(state, old) => self.cache.entered[state.as_usize()] = old,
+			}
+		}
+	}
 }
 
 /// The selected records and any binary-match notice for one input.
@@ -2443,7 +3236,7 @@ impl AsyncUtility for Grep {
 	let follow_links = resolve_follow_links(&cli, &matches);
 
 	match matcher {
-		Engine::Rust(matcher) => execute_search(
+		Compiled::Engine(Engine::Rust(matcher)) => execute_search(
 			host,
 			&cli,
 			&matcher,
@@ -2454,7 +3247,18 @@ impl AsyncUtility for Grep {
 			&opts,
 		)
 		.await,
-		Engine::Pcre(matcher) => execute_search(
+		Compiled::Engine(Engine::Pcre(matcher)) => execute_search(
+			host,
+			&cli,
+			&matcher,
+			&files,
+			directory_action,
+			follow_links,
+			&rules,
+			&opts,
+		)
+		.await,
+		Compiled::Backrefs(matcher) => execute_search(
 			host,
 			&cli,
 			&matcher,
