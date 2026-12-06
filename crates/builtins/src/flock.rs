@@ -1430,6 +1430,24 @@ mod tests {
 		assert!(free(&other_handle(dir.path())));
 	}
 
+	/// Failure mode: a command that `exec` refuses with `EPERM` is reported
+	/// with the text of `EACCES`, `Permission denied`, as Rust's `ErrorKind`
+	/// for both is `PermissionDenied`, where util-linux's `flock` prints
+	/// `strerror`'s `Operation not permitted`. Returns early where
+	/// [`eperm_program`](crate::host::eperm_program) cannot make the program.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn a_command_refused_with_eperm_is_operation_not_permitted() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let programs = tempfile::tempdir().expect("program directory");
+		let Some(program) = crate::host::eperm_program(programs.path()) else { return };
+		let name = program.to_str().expect("utf-8 path");
+		let run = flock(&["lock", name], dir.path()).await;
+		assert_eq!(run.code, 69);
+		assert_eq!(run.err, format!("flock: failed to execute {name}: Operation not permitted\n"));
+		assert!(free(&other_handle(dir.path())));
+	}
+
 	#[tokio::test]
 	async fn unopenable_lock_file_exits_66() {
 		let dir = tempfile::tempdir().expect("tempdir");

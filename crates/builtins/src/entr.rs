@@ -1676,6 +1676,23 @@ mod watching {
 		assert_eq!((code, out.as_str()), (3, "ran\n"));
 	}
 
+	/// Failure mode: a utility that `exec` refuses with `EPERM` is reported
+	/// with the text of `EACCES`, `Permission denied`, as Rust's `ErrorKind`
+	/// for both is `PermissionDenied`, where `strerror` says `Operation not
+	/// permitted`. Returns early where
+	/// [`eperm_program`](crate::host::eperm_program) cannot make the program.
+	#[cfg(target_os = "linux")]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_utility_refused_with_eperm_is_operation_not_permitted() {
+		let (_dir, root) = tree(&["a.txt"]);
+		let programs = tempfile::tempdir().expect("program directory");
+		let Some(program) = crate::host::eperm_program(programs.path()) else { return };
+		let name = program.to_str().expect("utf-8 path");
+		let (code, out, err) = Watching::start(&root, &["-z", name], "a.txt\n").exit().await;
+		let want = format!("entr: exec {name}: Operation not permitted\n");
+		assert_eq!((code, out.as_str(), err.as_str()), (1, "", want.as_str()));
+	}
+
 	/// Failure mode: a file added to the directory of a listed file goes
 	/// unnoticed, so the caller's loop never lists it; or a hidden file ends
 	/// the watch without `-dd`.
