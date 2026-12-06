@@ -4,6 +4,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { resolvePlanFilePath } from "@oh-my-pi/pi-coding-agent/plan-mode/plan-files";
+import { reducerResumeBase } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, gatewaySessionOptions, mockGatewayFetch } from "../helpers/anthropic-gateway";
 
@@ -256,8 +258,8 @@ function appendRandom(s: SessionManager, r: Rng, step: number, hiddenRecalls: bo
 			s.appendModeChange("plan");
 			return;
 		case 15:
-			// Plan mode names its plans as `local://` URLs, which an open resolves under the session's local root; no
-			// file backs this one, so both opens read no plan.
+			// writeOpenFiles lists each approved plan; openAndPrompt writes it as a real file under each opened session's
+			// local root.
 			s.appendModeChange("none", r.next() < 0.5 ? { approvedPlanFilePath: `local://plan-${step}.md` } : undefined);
 			return;
 		case 16:
@@ -1076,13 +1078,32 @@ async function writeOpenFiles(root: string, session: SessionManager, compactionI
 	const tail = entries.slice(fileCut).map(entry => (entry.id === cutId ? { ...entry, parentId: lastOnPath } : entry));
 	const full = nodePath.join(root, "full", "session.jsonl");
 	const partial = nodePath.join(root, "partial", "session.jsonl");
-	await Bun.write(full, lines(entries));
+	await Bun.write(
+		full,
+		lines(
+			entries.map(entry => {
+				if (entry.type !== "compaction") return entry;
+				const { resume: _resume, ...plain } = entry;
+				return plain;
+			}),
+		),
+	);
 	await Bun.write(partial, lines([...carried, ...tail]));
-	return { full, partial };
+	const plans = entries.flatMap(entry =>
+		entry.type === "mode_change" && typeof entry.data?.approvedPlanFilePath === "string"
+			? [
+					{
+						url: entry.data.approvedPlanFilePath,
+						body: `Approved fixture plan ${entry.data.approvedPlanFilePath}: implement the parser and verify its output.`,
+					},
+				]
+			: [],
+	);
+	return { full, partial, plans };
 }
 
 /** One process on `sessionFile` through sdk.ts: the entries its open appends, and the first request of a prompt. */
-async function openAndPrompt(tempDir: TempDir, sessionFile: string) {
+async function openAndPrompt(tempDir: TempDir, sessionFile: string, plans: readonly { url: string; body: string }[]) {
 	// Only the first request is compared. A session whose newest mode is goal mode goes on with the goal after the
 	// prompt, request after request, as the gateway's answers never complete it: the run is stopped at the second.
 	let stop: (() => unknown) | undefined;
@@ -1095,6 +1116,25 @@ async function openAndPrompt(tempDir: TempDir, sessionFile: string) {
 	const model = modelRegistry.find("anthropic", "claude-opus-5-5");
 	if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
 	const sessionManager = await SessionManager.open(sessionFile);
+	const recordBase =
+		reducerResumeBase(
+			sessionManager.getEntries(),
+			sessionManager.getBranch(),
+			Date.now(),
+			sessionManager.getSessionId(),
+		)?.record.cutEntryId ?? null;
+	for (const plan of plans) {
+		await Bun.write(
+			resolvePlanFilePath(plan.url, {
+				cwd: sessionManager.getCwd(),
+				localProtocolOptions: {
+					getArtifactsDir: () => sessionManager.getArtifactsDir(),
+					getSessionId: () => sessionManager.getSessionId(),
+				},
+			}),
+			plan.body,
+		);
+	}
 	const before = sessionManager.getEntries().length;
 	const { session } = await createAgentSession({
 		...gatewaySessionOptions(tempDir),
@@ -1119,7 +1159,17 @@ async function openAndPrompt(tempDir: TempDir, sessionFile: string) {
 			);
 		stop = () => session.abort();
 		await session.prompt("what now?");
-		return { appended, messages: stable(requests[0]?.messages), system: stable(requests[0]?.system) };
+		const firstRequest = requests[0];
+		if (!firstRequest) throw new Error("The SDK comparison did not reach the first provider request");
+		const messages = stable(firstRequest.messages);
+		return {
+			appended,
+			messages,
+			system: stable(firstRequest.system),
+			request: stable(firstRequest),
+			recordBase,
+			plans: plans.filter(plan => messages.includes(plan.body)).map(plan => plan.url),
+		};
 	} finally {
 		await session.dispose();
 		authStorage.close();

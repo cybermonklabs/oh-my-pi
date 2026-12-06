@@ -144,7 +144,9 @@ it("folds reducer states from each entry in the form its stored line holds", () 
 it("keeps the imported module hash when a prepared factory is rebound after its file changes", async () => {
 	using root = TempDir.createSync("@reducer-module-");
 	const file = root.join("extension.ts");
-	const source = `export { default } from ${JSON.stringify(`${import.meta.dir}/session-reducers-extension.ts`)};\n`;
+	const source = `import { branchTimeReducer } from ${JSON.stringify(`${import.meta.dir}/session-reducers-extension.ts`)};
+export default api => api.registerSessionReducer({ ...branchTimeReducer, id: ${JSON.stringify(`fixture.rebound-hash.${root.path()}`)} });
+`;
 	await Bun.write(file, source);
 	const prepared = await importExtensionModule(file, root.path());
 	expect(prepared.error).toBeNull();

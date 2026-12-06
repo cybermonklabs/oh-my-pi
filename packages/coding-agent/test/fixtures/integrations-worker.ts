@@ -1,3 +1,4 @@
+import { spyOn } from "bun:test";
 import { type MessagePort, parentPort } from "node:worker_threads";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "../../src/config/model-registry";
@@ -10,11 +11,7 @@ import { SessionManager } from "../../src/session/session-manager";
 import { carryRulesDigest } from "../../src/session/cold-entry-policy";
 import { readResumeRecord } from "../../src/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "../../src/session/session-entries";
-import {
-	SessionReducerReads,
-	sessionReducersDigest,
-	sessionReducerIdentities,
-} from "../../src/session/session-reducers";
+import * as registry from "../../src/session/session-reducers";
 import { threadCountReducer } from "./integrations-extension";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { setCurrentThreadId } from "../../src/thread/identity";
@@ -222,13 +219,25 @@ function buildProbe(): IntegrationsProbe {
 			};
 		},
 		reuseRecord: async (prepared, cwd, tail, sessionId) => {
-			const result = await bindPreparedExtensions(prepared, cwd);
-			if (result.errors.length) throw new Error(result.errors.map(item => item.error).join("; "));
+			// The binding imports the extension module afresh, so the reducer this file imports is another object, which
+			// owns no recorded state. Read with the reducer this thread's binding registered, as the extension would.
+			const registration = spyOn(registry, "registerSessionReducer");
+			let bound: typeof threadCountReducer | undefined;
+			try {
+				const result = await bindPreparedExtensions(prepared, cwd);
+				if (result.errors.length) throw new Error(result.errors.map(item => item.error).join("; "));
+				bound = registration.mock.calls.find(([reducer]) => reducer.id === threadCountReducer.id)?.[0] as
+					| typeof threadCountReducer
+					| undefined;
+			} finally {
+				registration.mockRestore();
+			}
+			if (!bound) throw new Error(`The worker's binding registered no ${threadCountReducer.id} reducer`);
 			const compaction = tail.find(entry => entry.type === "compaction") as CompactionEntry;
 			const accepted = readResumeRecord(compaction, sessionId) !== undefined;
 			const count = accepted
-				? new SessionReducerReads().read(
-						threadCountReducer,
+				? new registry.SessionReducerReads().read(
+						bound,
 						tail,
 						tail,
 						"0",
@@ -242,9 +251,9 @@ function buildProbe(): IntegrationsProbe {
 			return {
 				accepted,
 				count,
-				reducerDigest: sessionReducersDigest(),
+				reducerDigest: registry.sessionReducersDigest(),
 				rulesDigest: carryRulesDigest(),
-				moduleHash: sessionReducerIdentities().find(item => item.id === threadCountReducer.id)?.moduleHash,
+				moduleHash: registry.sessionReducerIdentities().find(item => item.id === threadCountReducer.id)?.moduleHash,
 			};
 		},
 	};

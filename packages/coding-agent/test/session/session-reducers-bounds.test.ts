@@ -254,7 +254,7 @@ describe("the bounded fixture reducers of a relay extension", () => {
 });
 
 describe("the branch-time fixture's bound", () => {
-	registerSessionReducer(branchTimeReducer);
+	registerSessionReducer(branchTimeReducer, { owner: `${import.meta.dir}/session-reducers-extension.ts` });
 
 	it("throws the typed error for a card of an event whose time the bound dropped, and a full fold gives the windowed read", () => {
 		const START = Date.parse("2026-12-01T00:00:00.000Z");

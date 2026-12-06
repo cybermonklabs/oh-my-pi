@@ -46,6 +46,9 @@ interface PromptRead {
 	appended: string[];
 	messages: string;
 	system: string;
+	request: string;
+	recordBase: string | null;
+	plans: string[];
 }
 
 describe("generated sessions through the SDK", () => {
@@ -54,6 +57,7 @@ describe("generated sessions through the SDK", () => {
 		const last = Number(process.env.R3_LAST ?? 40);
 		const found: string[] = [];
 		let compared = 0;
+		let withPlan = 0;
 		for (let seed = first; seed <= last; seed++) {
 			using tempDir = TempDir.createSync("@r3-e2e-fuzz-");
 			await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
@@ -71,18 +75,23 @@ describe("generated sessions through the SDK", () => {
 			let whole: PromptRead;
 			let resumed: PromptRead;
 			try {
-				whole = await openAndPrompt(tempDir, files.full);
+				whole = await openAndPrompt(tempDir, files.full, files.plans);
 			} catch (error) {
 				found.push(`seed ${seed}: full open failed: ${String(error).slice(0, 300)}`);
 				continue;
 			}
 			try {
-				resumed = await openAndPrompt(tempDir, files.partial);
+				resumed = await openAndPrompt(tempDir, files.partial, files.plans);
 			} catch (error) {
 				found.push(`seed ${seed}: partial open failed: ${String(error).slice(0, 300)}`);
 				continue;
 			}
 			compared++;
+			expect(whole.recordBase, `seed ${seed}: the full SDK baseline must not use a record`).toBeNull();
+			expect(resumed.recordBase, `seed ${seed}: the resumed SDK read must start from the selected record`).toBe(
+				onPath.resume!.cutEntryId,
+			);
+			if (whole.plans.length > 0) withPlan++;
 			if (stable(whole.appended) !== stable(resumed.appended)) {
 				found.push(
 					`seed ${seed}: appended at open: full ${stable(whole.appended).slice(0, 500)} | resumed ${stable(resumed.appended).slice(0, 500)}`,
@@ -96,9 +105,11 @@ describe("generated sessions through the SDK", () => {
 				);
 			}
 			if (whole.system !== resumed.system) found.push(`seed ${seed}: first request system differs`);
+			if (whole.request !== resumed.request) found.push(`seed ${seed}: first request payload differs`);
 		}
 		console.log(`compared ${compared} sessions (seeds ${first}-${last})`);
 		expect(compared, "at least one full and resumed SDK read must be compared").toBeGreaterThan(0);
+		expect(withPlan, "at least one first SDK request must include a real approved plan").toBeGreaterThan(0);
 		expect(found).toEqual([]);
 	}, 1_200_000);
 });

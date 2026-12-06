@@ -111,7 +111,7 @@ import {
 import { branchTimeReducer, branchTimesFullRead, branchTimesInWindow } from "./session-reducers-extension";
 
 /** The scopes, texts, digests and banks the generators write, and one each that they never write. */
-export const RECALL_SCOPES = ["scope-a", "scope-b", "scope-z"];
+export const RECALL_SCOPES = ["scope-a", "scope-b", "scope-z", "memory"];
 export const RECALL_TEXTS = ["recall one", "recall two", "recall three", "recall never"];
 export const PROMPT_DIGESTS = ["d0", "d1", "d2", "dz"];
 export const RETAIN_BANKS = ["bank-a", "bank-b", "bank-z"];
@@ -329,14 +329,17 @@ const CASES: readonly ReducerCase[] = [
 	},
 	{
 		reducer: recallReducer as unknown as AnySessionReducer,
-		queries: () => Object.fromEntries(RECALL_SCOPES.map(scope => [scope, { scope, texts: RECALL_TEXTS }])),
+		queries: () =>
+			Object.fromEntries(
+				RECALL_SCOPES.map(scope => [scope, { scope, texts: scope === "memory" ? [] : RECALL_TEXTS }]),
+			),
 		reference: ({ path }, scope) => ({
 			persisted: findPersistedRecall({ getBranch: () => [...path] }, scope),
 			conversation: findConversationRecall(path, () => scope),
 			delivered: findDeliveredRecall(path, () => scope),
 			newestDelivered: findDeliveredRecall(path),
 			changes: findDeliveredRecallChanges(path, () => scope),
-			recorded: RECALL_TEXTS.map(text => isRecordedRecall(path, text)),
+			recorded: (scope === "memory" ? [] : RECALL_TEXTS).map(text => isRecordedRecall(path, text)),
 		}),
 		project: answer => answer,
 	},
@@ -727,6 +730,9 @@ export function readFromRecord<State, Answer, Query>(
 	now = Date.now(),
 ): Answer {
 	const { tail, tailPath } = recordTail(session, compactionId);
+	if (!reducerResumeBase(tail, tailPath, now, session.getSessionId())) {
+		throw new Error(`compaction ${compactionId} serves no read`);
+	}
 	return readSessionReducer(reducer, tail, tailPath, now, query, session.getSessionId());
 }
 

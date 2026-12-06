@@ -12,6 +12,7 @@ import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
 import { validatedResumeRecord } from "./resume-record-validation";
 import type { ResumeRecord, SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
+import { loadSessionReducers } from "./session-reducer-loaders";
 
 import { TOOL_RESULT_PRUNE_CUSTOM_TYPE } from "./tool-result-prunes";
 
@@ -57,6 +58,8 @@ export interface SessionReducer<State, Answer, Query = void> {
 export type AnySessionReducer = SessionReducer<unknown, unknown, never>;
 
 export interface SessionReducerOptions {
+	/** The owning extension's module path, or the process-local identity of an inline factory. */
+	readonly owner?: string;
 	/** Hash of the module bytes of the extension that registered it. */
 	readonly moduleHash?: string;
 	/** The settings `bound` and `read` depend on: a value, or a function read each time the digest is taken. */
@@ -71,21 +74,17 @@ export interface SessionReducerSnapshot {
 
 interface RegisteredReducer {
 	readonly reducer: AnySessionReducer;
+	readonly owner: string | undefined;
 	readonly moduleHash: string | undefined;
 	readonly settings: unknown;
 }
 
 const registry = new Map<string, RegisteredReducer>();
-/** Registrations deferred to the first use of the registry, so that registering never reads a module still loading. */
-const loaders: (() => void)[] = [];
-
-/** Run `load` (which registers reducers) before the registry is first read. */
-export function addSessionReducerLoader(load: () => void): void {
-	loaders.push(load);
-}
+/** Registrations of older reducer objects remain valid only for a rebind of the same owner and declaration. */
+const registrations = new WeakMap<object, RegisteredReducer>();
 
 function registered(): Map<string, RegisteredReducer> {
-	while (loaders.length > 0) loaders.shift()!();
+	loadSessionReducers();
 	return registry;
 }
 
@@ -100,7 +99,7 @@ export function pastReducerBound(reducer: { readonly id: string }, what: string)
 	return new SessionHistoryNotLoadedError(`read ${reducer.id} (${what})`);
 }
 
-/** Register `reducer`; a later registration replaces the same id, as rebinding an extension does. */
+/** Register `reducer`; only its owning extension may rebind the same id. */
 export function registerSessionReducer<State, Answer, Query>(
 	reducer: SessionReducer<State, Answer, Query>,
 	options: SessionReducerOptions = {},
@@ -111,19 +110,30 @@ export function registerSessionReducer<State, Answer, Query>(
 	if (typeof reducer.retains !== "string" || reducer.retains === "") {
 		throw new Error(`Session reducer ${reducer.id} must declare what its stored state retains`);
 	}
-	registry.set(reducer.id, {
+	const previous = registry.get(reducer.id);
+	if (previous && previous.owner !== options.owner) {
+		throw new Error(
+			`Session reducer "${reducer.id}" belongs to "${previous.owner ?? "host"}"; ` +
+				`"${options.owner ?? "host"}" cannot register it`,
+		);
+	}
+	const registration: RegisteredReducer = {
 		reducer: reducer as unknown as AnySessionReducer,
+		owner: options.owner,
 		moduleHash: options.moduleHash,
 		settings: options.settings,
-	});
+	};
+	registry.set(reducer.id, registration);
+	registrations.set(reducer, registration);
 }
 
 /**
- * Each registered reducer's identity, in id order: its id, version, scope, retention, module hash and settings (a
- * settings function is read now). The digest a record stores is taken over these.
+ * Each registered reducer's identity, in id order: its id, owner, version, scope, retention, module hash and settings
+ * (a settings function is read now). The digest a record stores is taken over these.
  */
 export function sessionReducerIdentities(): {
 	id: string;
+	owner: string | undefined;
 	version: number;
 	scope: "path" | "file";
 	retains: string;
@@ -132,10 +142,11 @@ export function sessionReducerIdentities(): {
 }[] {
 	const reducers = registered();
 	return [...reducers.keys()].sort().map(id => {
-		const { reducer, moduleHash, settings } = reducers.get(id)!;
+		const { reducer, owner, moduleHash, settings } = reducers.get(id)!;
 		return {
 			id,
 			version: reducer.version,
+			owner,
 			scope: reducer.scope,
 			retains: reducer.retains,
 			moduleHash,
@@ -330,14 +341,35 @@ export function fullReadSessionReducer<State, Answer, Query>(
 	return reducer.read(foldSessionReducer(reducer, entries, path, undefined), now, query);
 }
 
-/** Whether `base`'s record stores a state of `reducer`. */
-function servesReducer(base: ReducerResumeBase, reducer: { readonly id: string }): boolean {
-	return Object.hasOwn(base.record.reducers.states, reducer.id);
+/** Extension states require their registered owner; unowned host readers may recreate the same declaration. */
+function servesReducer(
+	base: ReducerResumeBase,
+	reducer: Pick<AnySessionReducer, "id" | "version" | "scope" | "retains">,
+): boolean {
+	const current = registered().get(reducer.id);
+	if (!current || !Object.hasOwn(base.record.reducers.states, reducer.id)) return false;
+	if (current.reducer === reducer) return true;
+	if (
+		reducer.version !== current.reducer.version ||
+		reducer.scope !== current.reducer.scope ||
+		reducer.retains !== current.reducer.retains
+	) {
+		return false;
+	}
+	const supplied = registrations.get(reducer);
+	if (!supplied) return current.owner === undefined;
+	return (
+		supplied.owner === current.owner &&
+		supplied.moduleHash === current.moduleHash &&
+		canonical(typeof supplied.settings === "function" ? supplied.settings() : supplied.settings) ===
+			canonical(typeof current.settings === "function" ? current.settings() : current.settings)
+	);
 }
 
 interface CachedRead {
 	readonly path: readonly SessionEntry[];
 	readonly revision: string;
+	readonly digest: string;
 	entriesLength: number;
 	pathLength: number;
 	/** The build time of the record the state started from; undefined for a fold from `init()`. */
@@ -348,8 +380,9 @@ interface CachedRead {
 /**
  * Reducer reads over one session that fold each entry once while the session only grows: a read folds the entries
  * appended since the last read of the same reducer, as long as the entry list and the branch view are the arrays the
- * last read folded (the session manager extends both in place on append), and `revision` (the manager's count of
- * in-place changes and reloads) is the same. A read past a record's bound throws {@link SessionHistoryNotLoadedError},
+ * last read folded (the session manager extends both in place on append), `revision` (the manager's count of in-place
+ * changes and reloads) and the current declaration/settings digest are the same. A read past a record's bound throws
+ * {@link SessionHistoryNotLoadedError},
  * unless the caller holds every entry of the session (`holdsEveryEntry`): the read then folds every entry from
  * `init()` and keeps that state. `useRecords` says whether a record's states may start a fold: a record's states are
  * folded from the entries as their stored lines hold them, which equal the entries in memory only while the store
@@ -371,12 +404,14 @@ export class SessionReducerReads {
 		useRecords: () => boolean,
 		sessionId: string,
 	): Answer {
+		const digest = sessionReducersDigest();
 		let cached = this.#reads.get(entries)?.get(reducer);
 		if (
 			!cached ||
 			cached.path !== path ||
 			cached.revision !== revision ||
 			entries.length < cached.entriesLength ||
+			cached.digest !== digest ||
 			path.length < cached.pathLength ||
 			(cached.builtAt !== undefined && now < cached.builtAt)
 		) {
@@ -384,11 +419,11 @@ export class SessionReducerReads {
 			const base = found && servesReducer(found, reducer) ? found : undefined;
 			if (!base && !holdsEveryEntry) throw pastReducerBound(reducer, "no usable resume record");
 			try {
-				cached = this.#fold(reducer, entries, path, revision, base);
+				cached = this.#fold(reducer, entries, path, revision, digest, base);
 			} catch (error) {
 				if (!base) throw error;
 				if (!holdsEveryEntry) throw pastReducerBound(reducer, "the stored state cannot be folded");
-				cached = this.#fold(reducer, entries, path, revision, undefined);
+				cached = this.#fold(reducer, entries, path, revision, digest, undefined);
 			}
 		} else {
 			this.#extend(reducer, entries, cached);
@@ -399,7 +434,7 @@ export class SessionReducerReads {
 			if (!(error instanceof SessionHistoryNotLoadedError) || !holdsEveryEntry || cached.builtAt === undefined) {
 				throw error;
 			}
-			const full = this.#fold(reducer, entries, path, revision, undefined);
+			const full = this.#fold(reducer, entries, path, revision, digest, undefined);
 			return reducer.read(full.state as State, now, query);
 		}
 	}
@@ -409,6 +444,7 @@ export class SessionReducerReads {
 		entries: readonly SessionEntry[],
 		path: readonly SessionEntry[],
 		revision: string,
+		digest: string,
 		base: ReducerResumeBase | undefined,
 	): CachedRead {
 		const cached: CachedRead = {
@@ -418,6 +454,7 @@ export class SessionReducerReads {
 			pathLength: path.length,
 			builtAt: base?.record.builtAt,
 			state: foldSessionReducer(reducer, entries, path, base),
+			digest,
 		};
 		let byReducer = this.#reads.get(entries);
 		if (!byReducer) {

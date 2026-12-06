@@ -40,7 +40,7 @@ const BOUNDED = relayKinds("relay-");
 for (const [name, spec] of relayRules(BOUNDED)) registerCarryRule(name, spec);
 const BOUNDED_REDUCER = relayReducer(BOUNDED);
 registerSessionReducer(BOUNDED_REDUCER);
-registerSessionReducer(branchTimeReducer);
+registerSessionReducer(branchTimeReducer, { owner: `${import.meta.dir}/session-reducers-extension.ts` });
 
 /**
  * The record of `compactionId` plus the entries from its cut on, as a resume reads them, beside the full read; where

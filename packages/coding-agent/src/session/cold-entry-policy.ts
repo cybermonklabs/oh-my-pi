@@ -196,6 +196,36 @@ export interface CarryRuleSpec {
 	readonly version?: number | string;
 }
 
+/** The fields of {@link CarryRuleOptions}: the only options the short form takes. */
+const CARRY_RULE_OPTION_FIELDS: Readonly<Record<keyof CarryRuleOptions, true>> = {
+	key: true,
+	untilField: true,
+	maxAgeMs: true,
+	version: true,
+};
+
+/** The fields of {@link CarryRuleSpec}: the short options, `rule` and `accepts`. */
+const CARRY_RULE_SPEC_FIELDS: Readonly<Record<keyof CarryRuleSpec, true>> = {
+	...CARRY_RULE_OPTION_FIELDS,
+	rule: true,
+	accepts: true,
+};
+
+/**
+ * Throw for each own key of `declared` that `fields` does not name, even one whose value is undefined, so that a
+ * removed option, or a {@link CarryRuleSpec} field among the short options, is never ignored. `form` names the
+ * declaration's type in the error.
+ */
+function rejectUnknownCarryFields(declared: object, fields: Readonly<Record<string, true>>, form: string): void {
+	for (const field of Reflect.ownKeys(declared)) {
+		if (typeof field === "string" && Object.hasOwn(fields, field)) continue;
+		throw new TypeError(
+			`registerCarryRule: unknown option "${String(field)}" (${form} takes ${Object.keys(fields).join(", ")}); ` +
+				"use registerSessionReducer for derived state",
+		);
+	}
+}
+
 /** How a resume record carries one entry ({@link carryOf}). */
 export interface EntryCarry {
 	readonly rule: CarryRule;
@@ -313,7 +343,8 @@ const sessionReadingTools = new Set<string>();
  * replaces an earlier one; a record built under other declarations is not
  * built on ({@link carryRulesDigest}). `moduleHash` identifies the bytes of the declaring extension's module:
  * a record built under another hash is not read, whatever its functions' source text. Throws for a rule
- * that is none of them, for options of another shape, and for a type the core
+ * that is none of them, for an option its form does not declare (`rule` and `accepts` belong to a
+ * {@link CarryRuleSpec}, not to the short options), for options of another shape, and for a type the core
  * writes, which keeps the core's rule.
  */
 export function registerCarryRule(
@@ -322,7 +353,9 @@ export function registerCarryRule(
 	options: CarryRuleOptions = {},
 	moduleHash?: string,
 ): void {
-	const spec: CarryRuleSpec = typeof rule === "string" ? { rule, ...options } : rule;
+	rejectUnknownCarryFields(options, CARRY_RULE_OPTION_FIELDS, "CarryRuleOptions");
+	if (typeof rule !== "string") rejectUnknownCarryFields(rule, CARRY_RULE_SPEC_FIELDS, "CarryRuleSpec");
+	const spec: CarryRuleSpec = typeof rule === "string" ? { ...options, rule } : rule;
 	if (!Object.hasOwn(CARRY_RULES, spec.rule)) {
 		throw new TypeError(`registerCarryRule: "${spec.rule}" is not one of ${Object.keys(CARRY_RULES).join(", ")}`);
 	}

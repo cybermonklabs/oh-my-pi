@@ -103,6 +103,7 @@ if (process.argv[3] === "--prepare") {
 		),
 	);
 	for (const entry of entries) if (entry.type === "compaction") delete entry.resume;
+	const writerIdentities = sessionReducerIdentities();
 	for (const [index, entry] of entries.entries()) {
 		if (entry.type !== "compaction") continue;
 		entry.resume = buildResumeRecord({
@@ -130,10 +131,19 @@ if (process.argv[3] === "--prepare") {
 		[manager.getHeader(), ...body].map(entry => `${JSON.stringify(entry)}\n`).join("");
 	await manager.close();
 	authStorage.close();
-	await Bun.write(file, lines(entries));
+	await Bun.write(
+		file,
+		lines(
+			entries.map(entry => {
+				if (entry.type !== "compaction") return entry;
+				const { resume: _resume, ...plain } = entry;
+				return plain;
+			}),
+		),
+	);
 	await Bun.write(partial, lines([...carried, ...tail]));
 	process.stdout.write(
-		`${JSON.stringify({ identities: sessionReducerIdentities(), digest: sessionReducersDigest(), cutEntryId: compaction.resume.cutEntryId })}\n`,
+		`${JSON.stringify({ identities: writerIdentities, digest: compaction.resume.reducers.digest, cutEntryId: compaction.resume.cutEntryId })}\n`,
 	);
 	process.exit(0);
 }

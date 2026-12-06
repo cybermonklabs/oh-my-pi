@@ -268,6 +268,7 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		private readonly runtime: IExtensionRuntime,
 		private readonly cwd: string,
 		public readonly events: EventBus,
+		private readonly reducerOwner: string,
 	) {
 		// Extensions destructure `pi.on` or forward API methods as callbacks, so every
 		// prototype method must keep its receiver when detached. Walk the prototype
@@ -446,8 +447,17 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		reducer: SessionReducer<State, Answer, Query>,
 		settings?: unknown,
 	): void {
-		if (reducer.id.startsWith("core.")) throw new Error("Extensions cannot replace a core session reducer");
-		registerSessionReducer(reducer, { moduleHash: this.extension.moduleHash, settings });
+		if (reducer.id.startsWith("core.")) {
+			throw new Error(
+				`Extensions cannot replace a core session reducer: "${reducer.id}" belongs to "host", ` +
+					`not "${this.extension.resolvedPath}"`,
+			);
+		}
+		registerSessionReducer(reducer, {
+			owner: this.reducerOwner,
+			moduleHash: this.extension.moduleHash,
+			settings,
+		});
 	}
 
 	agentsList() {
@@ -639,7 +649,10 @@ async function bindExtension(
 	try {
 		const extension = createExtension(extensionPath, imported.resolvedPath);
 		extension.moduleHash = imported.moduleHash;
-		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+		// A host's inline factory has no module path: a child session rebinds it at `inline` scope, under the owner
+		// that factory already has.
+		const owner = imported.scope === "inline" ? inlineReducerOwner(factory, extensionPath) : imported.resolvedPath;
+		const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, owner);
 		await withHostGuard(() => runExtensionFactory(factory, api, runtime));
 
 		return { extension, error: null };
@@ -647,6 +660,23 @@ async function bindExtension(
 		const message = err instanceof Error ? err.message : String(err);
 		return { extension: null, error: `Failed to load extension: ${message}` };
 	}
+}
+
+/** Inline factories have no module path: their ownership lasts for that factory, not for its display name. */
+const inlineReducerOwners = new WeakMap<ExtensionFactory, string>();
+
+/**
+ * The reducer owner of inline factory `factory`: the process-local identity its first binding gave it, kept for every
+ * later binding of the same factory (a child session's included), whatever its display name; another factory under
+ * the same `name` gets its own.
+ */
+function inlineReducerOwner(factory: ExtensionFactory, name: string): string {
+	let owner = inlineReducerOwners.get(factory);
+	if (owner === undefined) {
+		owner = `${name} (${crypto.randomUUID()})`;
+		inlineReducerOwners.set(factory, owner);
+	}
+	return owner;
 }
 
 /**
@@ -660,7 +690,7 @@ export async function loadExtensionFromFactory(
 	name = "<inline>",
 ): Promise<Extension> {
 	const extension = createExtension(name, name);
-	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus);
+	const api = new ConcreteExtensionAPI(extension, runtime, cwd, eventBus, inlineReducerOwner(factory, name));
 	await runExtensionFactory(factory, api, runtime);
 	return extension;
 }

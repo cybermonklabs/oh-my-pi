@@ -2330,12 +2330,18 @@ export interface ExtensionAPI {
 	 * a {@link CarryRuleSpec}: `accepts` selects the entries its readers take and `key` is a field or a function
 	 * giving one key or several. For projections, bounded counts or folds, use {@link registerSessionReducer}.
 	 * Applies to every session of the process; a later declaration for the name replaces an earlier one.
-	 * Throws for any other rule or option, and for a type omp itself writes.
+	 * Throws for any other rule or option (`rule` and `accepts` belong to a {@link CarryRuleSpec}, never to
+	 * `options`), and for a type omp itself writes.
 	 */
 	registerCarryRule(name: string, rule: CarryRule | CarryRuleSpec, options?: CarryRuleOptions): void;
 
 	/**
 	 * Register an open-time reader as a session reducer, whose bounded state each compaction's resume record stores.
+	 * Ids belong to this extension's resolved module path, or for a host's inline factory to that factory's
+	 * process-local identity; another owner cannot replace one. The same prepared extension may rebind it across
+	 * sessions and threads, and a child session in the same process may rebind the same inline factory. The owner
+	 * joins the record digest, so loading the same module from another path, or an inline factory in a new process,
+	 * refuses each earlier record whole: every reducer then reads complete history.
 	 * Read it through `ctx.sessionManager.readReducer(reducer, query)`.
 	 */
 	registerSessionReducer<State, Answer, Query = void>(

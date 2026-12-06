@@ -202,8 +202,12 @@ export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	resume?: ResumeRecord;
 }
 
-/** Format version of the {@link ResumeRecord} this build writes; a reader takes a record of its own version only. */
-export const RESUME_RECORD_VERSION = 1;
+/**
+ * Format version of the {@link ResumeRecord} this build writes; a reader takes a record of its own version only.
+ * Version 1 is retired: its records could have lost rollback state and multi-key expiry boundaries, so a reader
+ * refuses them and reads complete history instead.
+ */
+export const RESUME_RECORD_VERSION = 2;
 
 /**
  * The state a resume derives from the entries before a compaction's cut (the first entry its

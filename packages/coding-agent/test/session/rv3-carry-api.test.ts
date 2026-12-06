@@ -20,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { readFromRecord } from "./reducer-readers";
+import { branchTimeReducer, type BranchTimeState } from "./session-reducers-extension";
 
 const START = Date.parse("2026-12-01T00:00:00.000Z");
 const HOUR = 3_600_000;
@@ -252,15 +253,23 @@ describe("a reducer in place of a fold or a limit: built on the previous record,
 					return Object.entries(ledger).filter(([, time]) => time > now - 72 * HOUR);
 				},
 				reducer: kind =>
-					kindReducer(kind, {
-						retains: "each event's first time",
-						init: () => ({ ledger: [] as [string, number][] }),
-						fold: (state, data) => {
-							if (!state.ledger.some(([event]) => event === data.event)) {
-								state.ledger.push([data.event as string, data.at as number]);
-							}
+					({
+						...branchTimeReducer,
+						id: kind,
+						step(state: BranchTimeState, entry: SessionEntry) {
+							if (entry.type !== "custom" || entry.customType !== kind) return;
+							const data = dataOf(entry);
+							branchTimeReducer.step(
+								state,
+								{
+									...entry,
+									customType: "relay-replay-delivered",
+									data: { event_id: data.event, at: data.at },
+								},
+								{ onPath: true },
+							);
 						},
-						read: (state, now) => state.ledger.filter(([, time]) => time > now - 72 * HOUR),
+						read: (state: BranchTimeState, now: number) => [...branchTimeReducer.read(state, now, undefined)],
 					}) as SessionReducer<unknown, unknown>,
 			},
 		],
@@ -368,6 +377,18 @@ describe("a reducer in place of a fold or a limit: built on the previous record,
 				scenario.reader(entries, now),
 			);
 			expect(ofType(c2.resume, kind)).toEqual([]);
+			if (index === 0) {
+				at(80);
+				s.appendCustomEntry(kind, { event: "fresh", at: START + 80 * HOUR });
+				const c3 = compactAt(s, 80);
+				const fresh = builtAnew(s, c3, c3.resume!.builtAt)!;
+				const state = decodeReducerState(c3.resume!.reducers, kind);
+				if (!branchTimeReducer.validate(state)) throw new Error("Expected the bounded ledger state");
+				expect(state.ledger.order).toEqual(["fresh"]);
+				expect(state.ledger.times).toEqual({ fresh: START + 80 * HOUR });
+				expect(decodeReducerState(fresh.reducers, kind)).toEqual(state);
+				expect(readFromRecord(s, c3.id, reducer, undefined)).toEqual([["fresh", START + 80 * HOUR]]);
+			}
 		});
 	});
 });
@@ -398,6 +419,38 @@ describe("a reducer in place of a fold with an untilField, built on the previous
 		expect(decodeReducerState(anew.reducers, kind)).toEqual({ count: 2, until: START + 100 * HOUR });
 		expect(decodeReducerState(c2.resume!.reducers, kind)).toEqual({ count: 2, until: START + 100 * HOUR });
 		expect(readFromRecord(s, c2.id, reducer, undefined)).toBe(2);
+	});
+
+	it("preserves an expiry whose folded output and stored state have no untilField property", () => {
+		const kind = "rv3.fold-without-until-field";
+		registerCarryRule(kind, "none");
+		const reducer = kindReducer(kind, {
+			retains: "the count and its expiry, not the raw entry's until field",
+			init: () => ({ count: 0, expiresAt: 0 }),
+			fold(state, data) {
+				state.count++;
+				state.expiresAt = data.until as number;
+			},
+			read: (state, now) => (state.expiresAt > now ? state.count : undefined),
+		});
+		registerSessionReducer(reducer);
+		at(0);
+		const session = SessionManager.inMemory();
+		session.appendCustomEntry(kind, { until: START + 3 * HOUR });
+		session.appendCustomEntry(kind, { until: START + 3 * HOUR });
+		const first = compactAt(session, 1);
+		expect(readFromRecord(session, first.id, reducer, undefined)).toBe(2);
+		const second = compactAt(session, 2);
+		expect(decodeReducerState(second.resume!.reducers, kind)).toEqual({ count: 2, expiresAt: START + 3 * HOUR });
+		expect(readFromRecord(session, second.id, reducer, undefined)).toBe(2);
+		const ended = compactAt(session, 4);
+		expect(readFromRecord(session, ended.id, reducer, undefined)).toBeUndefined();
+		expect(
+			fullReadSessionReducer(reducer, session.getEntries(), session.getBranch(), Date.now(), undefined),
+		).toBeUndefined();
+		expect(decodeReducerState(ended.resume!.reducers, kind)).toEqual(
+			decodeReducerState(builtAnew(session, ended, Date.now())!.reducers, kind),
+		);
 	});
 });
 

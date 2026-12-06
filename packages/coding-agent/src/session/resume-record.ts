@@ -21,6 +21,7 @@ import {
 	type ResumeRecord,
 	type SessionEntry,
 } from "./session-entries";
+import { SessionHistoryNotLoadedError } from "./session-history-error";
 import { changesBeforeCut, foldSessionReducers } from "./session-reducers";
 import { type ResumeRecordValidation, validatedResumeRecord } from "./resume-record-validation";
 
@@ -33,6 +34,8 @@ export interface ResumeRecordSource {
 	readonly sessionId: string;
 	/** The session's entries in file order; the compaction is not among them yet. */
 	readonly entries: readonly SessionEntry[];
+	/** False for a caller holding only a record's tail: a refused base requires loading complete history first. */
+	readonly holdsEveryEntry?: boolean;
 	/** The branch the compaction is appended to: from the root to its parent. */
 	readonly path: readonly SessionEntry[];
 	/** The compaction entry being written. */
@@ -69,13 +72,14 @@ interface Candidate {
  * branch, in file order, bounded as each reducer declares; the copies the extensions' carry rules keep of those
  * entries; the session's id, the carry rules' digest, the build time, the entry count, the cut's first entry and the
  * set of every id. Where the newest compaction on the path with a record this build reads, of the same session and
- * built under the same rules and reducers, cuts no later in the file, and no patch or prune after its cut changes an
- * entry before it, this record is built on that one: its states fold the entries between the two cuts, and its copies
- * and id set are carried on. A record whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is written without its id
- * set when that brings it within the cap (and one built on such a record has none either), else not at all; either
- * way a warning names what overflowed. Any error while it is built leaves the record out, with a warning naming its
- * cause: the entry and kind of an entry `copy` could not copy, or the extension rule whose function threw
- * ({@link CarryRuleError}).
+ * built under the same rules and reducers no later than this build's `now`, cuts no later in the file at the entry
+ * its record names as its cut, and no patch or prune after its cut changes an entry before it, this record is built
+ * on that one: its states fold the entries between the two cuts, and its copies and id set are carried on. A record
+ * whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is written without its id set when that brings it within the
+ * cap (and one built on such a record has none either), else not at all; either way a warning names what overflowed.
+ * A partial-history caller without a usable base gets {@link SessionHistoryNotLoadedError} and must load complete
+ * history before retrying. Other errors leave the record out, with a warning naming the entry and kind `copy` could
+ * not copy, or the rule whose function threw ({@link CarryRuleError}).
  */
 export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | undefined {
 	let uncopied: { entryId: string; kind: string } | undefined;
@@ -91,6 +95,7 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 		const record = buildResumeRecordCandidate({ ...source, copy });
 		return record === undefined ? undefined : recordWithinCap(record);
 	} catch (error) {
+		if (error instanceof SessionHistoryNotLoadedError) throw error;
 		const message = "Compaction written without its resume record";
 		if (uncopied) {
 			logger.warn(`${message}: entry ${uncopied.entryId} (${uncopied.kind}) before its cut could not be copied`, {
@@ -117,7 +122,10 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 	const cut = cutOf(entries, path, source.compaction, path.length);
 	if (cut === undefined) return undefined;
 	const rules = carryRulesDigest();
-	const base = previousRecord(entries, path, cut.fileIndex, { sessionId, rules });
+	const base = previousRecord(entries, path, cut.fileIndex, now, { sessionId, rules });
+	if (!base && source.holdsEveryEntry === false) {
+		throw new SessionHistoryNotLoadedError("build a resume record without a usable previous record");
+	}
 	// A previous record without an id set leaves the ids before its cut unknown: this one holds none either.
 	const ids = base === undefined || base.record.ids !== undefined ? new IdSetWriter(base?.record.ids) : undefined;
 	const from = base?.cut.fileIndex ?? 0;
@@ -198,9 +206,11 @@ function inForce(carry: EntryCarry, now: number): boolean {
 /**
  * The candidates the record carries, in file order, by the carry rules ({@link carryOf}): every one in force for an
  * `all` rule; for a newest rule, the newest of each of its keys that its readers take, while that newest is in force
- * (one that a newer entry of its key ended is not carried); a `*-on-path` rule only on the path. A record built on the
- * previous one carries what one built from every entry carries: the previous record's copies are the entries its
- * rules kept, and an entry it dropped is older than, or ended by, one it kept.
+ * (one that a newer entry of its key ended is not carried); a `*-on-path` rule only on the path. If a selected entry
+ * names several keys, keep the newest entry of each of those keys too, even when it ended: without that boundary a
+ * later fold could revive the selected
+ * entry for an ended key. Follow the same rule for those boundaries' keys. Copies stay in file order, and a build on
+ * them selects the same entries as a build from complete history.
  */
 function selectCarried(candidates: readonly Candidate[], context: { sessionId: string; now: number }): Candidate[] {
 	const kept = new Set<Candidate>();
@@ -213,9 +223,20 @@ function selectCarried(candidates: readonly Candidate[], context: { sessionId: s
 			if (inForce(carry, context.now)) kept.add(candidate);
 			continue;
 		}
-		for (const key of carry.keys ?? [carry.key]) newest.set(`${carry.kind}\0${key}`, { candidate, carry });
+		const current = { candidate, carry };
+		for (const key of carry.keys ?? [carry.key]) newest.set(`${carry.kind}\0${key}`, current);
 	}
-	for (const { candidate, carry } of newest.values()) if (inForce(carry, context.now)) kept.add(candidate);
+	const pending: { candidate: Candidate; carry: EntryCarry }[] = [];
+	for (const current of newest.values()) if (inForce(current.carry, context.now)) pending.push(current);
+	for (let index = 0; index < pending.length; index++) {
+		const { candidate, carry } = pending[index]!;
+		if (kept.has(candidate)) continue;
+		kept.add(candidate);
+		for (const key of carry.keys ?? [carry.key]) {
+			const boundary = newest.get(`${carry.kind}\0${key}`)!;
+			if (!kept.has(boundary.candidate)) pending.push(boundary);
+		}
+	}
 	return candidates.filter(candidate => kept.has(candidate));
 }
 
@@ -223,11 +244,12 @@ function selectCarried(candidates: readonly Candidate[], context: { sessionId: s
  * The record `compaction` holds when this build can read it, of session `sessionId` where given, built under the
  * carry rules extensions declare now (by default; `expected` gives others) and under the reducers registered now: one
  * of {@link RESUME_RECORD_VERSION}, of the shape it writes. Undefined for an entry an older build wrote, a record of
- * another version, session, rules or reducer digest (the reducers' ids, versions, retention, module hashes and the
- * settings they read), and one that does not hold that shape: a build time that is no finite number, a state its
- * reducer does not take, a count that is not a whole number of zero or more, an id set whose filters do not hold the
- * bits their capacities give or do not count every entry (an empty set for entries among them), a copy that is no
- * entry. A record may hold no id set (one past its cap): the older entries are then loaded before an id is minted.
+ * another version, session, rules or reducer digest (the reducers' ids, owners, versions, scopes, retention, module
+ * hashes and the settings they read: a change to any reducer's identity refuses the whole record), and one that does
+ * not hold that shape: a build time that is no finite number, a state its reducer does not take, a count that is not
+ * a whole number of zero or more, an id set whose filters do not hold the bits their capacities give or do not count
+ * every entry (an empty set for entries among them), a copy that is no entry. A record may hold no id set (one past
+ * its cap): the older entries are then loaded before an id is minted.
  * `expected.deferDeclarations` admits only the wire shape before extension binding; it never authorizes state reads.
  */
 export function readResumeRecord(
@@ -347,24 +369,27 @@ function cutOf(
 }
 
 /**
- * The newest compaction on `path` with a record this build reads, of the session and rules `expected` names, whose
- * cut lies at or before `fileCut` in the file and after whose cut no patch or prune changes an entry before it (its
- * states were folded from that entry as it was): its record and its cut. Its scope is every entry before its cut, and
- * the path's entries in that scope are those before its cut on the path, the same on this path as on its own.
+ * The newest compaction on `path` with a record this build reads, of the session and rules `expected` names, built
+ * no later than `now`, whose cut lies at or before `fileCut` in the file, whose record names as its cut entry the
+ * entry `entries` holds at that cut, and after whose cut no patch or prune changes an entry before it (its states
+ * were folded from that entry as it was): its record and its cut. Its scope is every entry before its cut, and the
+ * path's entries in that scope are those before its cut on the path, the same on this path as on its own.
  */
 function previousRecord(
 	entries: readonly SessionEntry[],
 	path: readonly SessionEntry[],
 	fileCut: number,
+	now: number,
 	expected: { readonly sessionId: string; readonly rules: string },
 ): { record: ResumeRecord; cut: Cut } | undefined {
 	for (let index = path.length - 1; index >= 0; index--) {
 		const entry = path[index]!;
 		if (entry.type !== "compaction") continue;
 		const record = readResumeRecord(entry, expected.sessionId, expected);
-		if (!record) continue;
+		if (!record || !(now >= record.builtAt)) continue;
 		const cut = cutOf(entries, path, entry, index);
 		if (cut === undefined || cut.fileIndex > fileCut) continue;
+		if (entries[cut.fileIndex]?.id !== record.cutEntryId) continue;
 		if (!changesBeforeCut(entries, cut.fileIndex)) return { record, cut };
 	}
 	return undefined;

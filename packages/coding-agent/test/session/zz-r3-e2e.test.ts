@@ -13,6 +13,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { reducerResumeBase } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { answer, gatewayModelsYml, gatewaySessionOptions, mockGatewayFetch } from "../helpers/anthropic-gateway";
@@ -74,7 +75,16 @@ async function writeFiles(root: string, session: SessionManager, compactionId: s
 	const tail = entries.slice(fileCut).map(entry => (entry.id === cutId ? { ...entry, parentId: lastOnPath } : entry));
 	const full = path.join(root, "full", "session.jsonl");
 	const partial = path.join(root, "partial", "session.jsonl");
-	await Bun.write(full, lines(entries));
+	await Bun.write(
+		full,
+		lines(
+			entries.map(entry => {
+				if (entry.type !== "compaction") return entry;
+				const { resume: _resume, ...plain } = entry;
+				return plain;
+			}),
+		),
+	);
 	await Bun.write(partial, lines([...carried, ...tail]));
 	return { full, partial };
 }
@@ -87,6 +97,13 @@ async function openAndPrompt(tempDir: TempDir, sessionFile: string, text: string
 	const model = modelRegistry.find("anthropic", "claude-opus-5-5");
 	if (!model) throw new Error("Expected the gateway's claude-opus-5-5");
 	const sessionManager = await SessionManager.open(sessionFile);
+	const recordBase =
+		reducerResumeBase(
+			sessionManager.getEntries(),
+			sessionManager.getBranch(),
+			Date.now(),
+			sessionManager.getSessionId(),
+		)?.record.cutEntryId ?? null;
 	const before = sessionManager.getEntries().length;
 	const { session } = await createAgentSession({
 		...gatewaySessionOptions(tempDir),
@@ -111,7 +128,9 @@ async function openAndPrompt(tempDir: TempDir, sessionFile: string, text: string
 					: `${entry.type}:${"customType" in entry ? entry.customType : ""}`,
 			);
 		await session.prompt(text);
-		return { appended, request: requests[0] };
+		const request = requests[0];
+		if (!request) throw new Error("The SDK comparison did not reach the first provider request");
+		return { appended, request, recordBase };
 	} finally {
 		await session.dispose();
 		authStorage.close();
@@ -129,6 +148,11 @@ describe("round 3 review: the real open path", () => {
 		await Bun.write(tempDir.join("models.yml"), gatewayModelsYml());
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-opus-5-5");
+		s.appendThinkingLevelChange("high");
+		s.appendCustomEntry("experimental_context_notes", {
+			version: 1,
+			text: "Preserve the parser checkpoint invariant.",
+		});
 		s.appendMessage(user("go"));
 		s.appendMessage(assistant("", ["call-1", "call-2"]));
 		s.appendMessage(result("call-1"));
@@ -143,10 +167,14 @@ describe("round 3 review: the real open path", () => {
 		const { full, partial } = await writeFiles(tempDir.path(), s, c);
 		const whole = await openAndPrompt(tempDir, full, "what now?");
 		const resumed = await openAndPrompt(tempDir, partial, "what now?");
+		expect(whole.recordBase).toBeNull();
+		expect(resumed.recordBase).toBe((s.getEntry(c) as CompactionEntry).resume!.cutEntryId);
+		expect(JSON.stringify(whole.request.messages)).toContain("Preserve the parser checkpoint invariant.");
 		console.log("full appended", JSON.stringify(whole.appended));
 		console.log("partial appended", JSON.stringify(resumed.appended));
 		console.log("full request messages", JSON.stringify(whole.request?.messages).slice(0, 1500));
 		console.log("partial request messages", JSON.stringify(resumed.request?.messages).slice(0, 1500));
+		expect(resumed.request, "first request payload differs").toEqual(whole.request);
 		expect(resumed.appended).toEqual(whole.appended);
 		expect(JSON.stringify(resumed.request?.messages)).toBe(JSON.stringify(whole.request?.messages));
 	}, 120_000);

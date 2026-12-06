@@ -205,15 +205,13 @@ describe("resume-record equivalence with independent readers", () => {
 			path: s.getBranch(c2.parentId!).map(e => byId.get(e.id)!),
 			compaction: c2,
 			copy: clone,
+			now: c2.resume!.builtAt,
 		});
-		// The copies follow the rule declared now, as a record built from every entry; the reducers' answers are a full
-		// read's (their states hold the time they were built at, so the records differ there).
-		expect(c2.resume!.carried).toEqual(anew!.carried);
+		expect(c2.resume).toEqual(anew);
 		expect(c2.resume!.carried.map(item => (item.entry.type === "custom" ? item.entry.customType : ""))).toEqual([
 			kind,
 			kind,
 		]);
-		expect(c2.resume!.entryCount).toBe(anew!.entryCount);
 		expect(resumedReaderDifferences(s, c2.id).differences).toEqual([]);
 	});
 
@@ -238,6 +236,9 @@ describe("resume-record equivalence with independent readers", () => {
 		expect(readFromRecord(s, v.compactionId, modelContextReducer, undefined)).toEqual(context(v.path));
 		expect(readFromRecord(s, v.compactionId, modelMentionsReducer, undefined)).toEqual(readModelMentions(v.path));
 		expect(getContextNotes(v.path)).toMatchObject({ text: "valid notes" });
+		expect(JSON.stringify(readFromRecord(s, v.compactionId, modelContextReducer, undefined))).toContain(
+			"valid notes",
+		);
 		expect(readFromRecord(s, v.compactionId, todoReducer, undefined).phases).toEqual(
 			getLatestTodoPhasesFromEntries(v.path),
 		);

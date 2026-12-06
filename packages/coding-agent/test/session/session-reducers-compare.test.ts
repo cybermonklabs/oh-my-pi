@@ -35,7 +35,7 @@ import * as r2 from "./resume-record-generated-fixture";
 import { branchTimeReducer } from "./session-reducers-extension";
 import * as r3 from "./resume-record-sequence-fixture";
 
-registerSessionReducer(branchTimeReducer);
+registerSessionReducer(branchTimeReducer, { owner: `${import.meta.dir}/session-reducers-extension.ts` });
 const first = Number(process.env.REDUCER_FIRST ?? 1);
 const last = Number(process.env.REDUCER_LAST ?? 1000);
 /** `dateCwdAnswered`: the compactions where the branch holds a date and cwd reminder placement since its last `/clear`. */

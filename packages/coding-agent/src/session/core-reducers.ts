@@ -12,12 +12,8 @@ import { modelMentionsReducer } from "./model-mentions";
 import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
 import { promptCacheReducer } from "./prompt-cache-observation";
 import { modelContextReducer } from "./session-context";
-import {
-	addSessionReducerLoader,
-	type AnySessionReducer,
-	registerSessionReducer,
-	type SessionReducerOptions,
-} from "./session-reducers";
+import { addSessionReducerLoader } from "./session-reducer-loaders";
+import { type AnySessionReducer, registerSessionReducer, type SessionReducerOptions } from "./session-reducers";
 import { promptRecordsReducer } from "./session-tools";
 import { usageReducer } from "./session-usage";
 

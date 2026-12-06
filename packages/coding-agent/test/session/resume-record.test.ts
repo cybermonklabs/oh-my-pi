@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -293,15 +294,10 @@ function expectResumeMatchesFullRead(session: SessionManager, compactionId: stri
 /**
  * A session with every entry kind, a side branch, a late usage record off the
  * path, and three compactions: two on the main line, one on a branch that
- * leaves the second. Each record is checked as it is written, but for those
- * written after `beforeSecondCompaction` changes the first record. Unless
- * `patchBeforeCut` is false, a patch between the first two compactions changes
- * an entry before the first one's cut, so the second record is built anew.
+ * leaves the second. Every record is checked as it is written. Unless `patchBeforeCut` is false, a patch between the
+ * first two compactions changes an entry before the first cut, so the second record must be built anew.
  */
-async function generatedSession(options?: {
-	beforeSecondCompaction?: (session: SessionManager, firstCompaction: string) => void;
-	patchBeforeCut?: boolean;
-}) {
+async function generatedSession(options?: { patchBeforeCut?: boolean }) {
 	const session = SessionManager.inMemory();
 	session.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read"] });
 	session.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -360,13 +356,8 @@ async function generatedSession(options?: {
 	session.appendMessage(user("kept two", NOW + 9200));
 	const keptSecond = session.getLeafId()!;
 	session.appendMessage(assistant("kept answer two", "anthropic", NOW + 9201));
-	const checked = (compaction: string): ResumeRecord =>
-		options?.beforeSecondCompaction
-			? (session.getEntry(compaction) as CompactionEntry).resume!
-			: expectResumeMatchesFullRead(session, compaction);
-	options?.beforeSecondCompaction?.(session, c1);
 	const c2 = session.appendCompaction("summary two", undefined, keptSecond, 1000);
-	const r2 = checked(c2);
+	const r2 = expectResumeMatchesFullRead(session, c2);
 
 	// A branch that leaves the second compaction, compacted as a context rollover: its record builds on the first.
 	session.branch(branchPoint);
@@ -378,7 +369,7 @@ async function generatedSession(options?: {
 	const c3 = session.appendCompaction("summary three", undefined, keptThird, 1000, {
 		details: { kind: "experimental-context-rollover" },
 	});
-	const r3 = checked(c3);
+	const r3 = expectResumeMatchesFullRead(session, c3);
 	return { session, c1, c2, c3, r1, r2, r3, branchPoint };
 }
 
@@ -642,54 +633,49 @@ describe("compaction resume records", () => {
 		expect(() => registerCarryRule(keyed, "newest", { maxAgeMs: -1 })).toThrow("positive number");
 	});
 
-	it("builds a second compaction's record from the first one's, and anew where a patch after the first cut changed an entry before it", async () => {
-		const marker = "fake0001";
-		/** Only the first record holds this copy: a record built anew could not have it. */
-		const addMarker = (current: SessionManager, c1: string) => {
-			const compaction = current.getEntry(c1) as CompactionEntry;
-			const record = compaction.resume!;
-			const timestamp = new Date(NOW).toISOString();
-			record.carried = [
-				...record.carried,
-				{
-					entry: { type: "custom", customType: EXT_TYPE, id: marker, parentId: null, timestamp, data: {} },
-					onPath: false,
-				},
-			];
-			compaction.resume = record;
-		};
-		const built = await generatedSession({ beforeSecondCompaction: addMarker, patchBeforeCut: false });
-		expect(
-			(built.session.getEntry(built.c2) as CompactionEntry).resume!.carried.map(item => item.entry.id),
-		).toContain(marker);
-		const patched = await generatedSession({ beforeSecondCompaction: addMarker });
-		expect(
-			(patched.session.getEntry(patched.c2) as CompactionEntry).resume!.carried.map(item => item.entry.id),
-		).not.toContain(marker);
-	});
-
-	it("builds the same record from the previous one as from every entry before the cut", async () => {
-		const { session, c2 } = await generatedSession();
-		const compaction = session.getEntry(c2) as CompactionEntry;
-		// The session as the second compaction found it, with no compaction holding a record.
-		const held = session.getEntries();
-		const stripped = held.slice(0, held.indexOf(compaction)).map(entry => {
-			if (entry.type !== "compaction") return entry;
-			const { resume: _resume, ...rest } = entry;
-			return rest;
-		});
-		const byId = new Map(stripped.map(entry => [entry.id, entry]));
-		const path = session.getBranch(compaction.parentId!).map(entry => byId.get(entry.id)!);
-		const anew = buildResumeRecord({
-			sessionId: session.getSessionId(),
-			entries: stripped,
-			path,
-			compaction: { ...compaction, resume: undefined },
-			copy: entry => JSON.parse(JSON.stringify(entry)),
-			now: compaction.resume!.builtAt,
-		});
-		expect(anew).toEqual(compaction.resume);
-	});
+	it.each([false, true])(
+		"builds the full record and composes only from usable prior state (patch before cut: %s)",
+		async patchBeforeCut => {
+			const { session, c1, c2 } = await generatedSession({ patchBeforeCut });
+			const compaction = session.getEntry(c2) as CompactionEntry;
+			// The session as the second compaction found it, with no compaction holding a record.
+			const held = session.getEntries();
+			const stripped = held.slice(0, held.indexOf(compaction)).map(entry => {
+				if (entry.type !== "compaction") return entry;
+				const { resume: _resume, ...rest } = entry;
+				return rest;
+			});
+			const byId = new Map(stripped.map(entry => [entry.id, entry]));
+			const path = session.getBranch(compaction.parentId!).map(entry => byId.get(entry.id)!);
+			const anew = buildResumeRecord({
+				sessionId: session.getSessionId(),
+				entries: stripped,
+				path,
+				compaction: { ...compaction, resume: undefined },
+				copy: entry => JSON.parse(JSON.stringify(entry)),
+				now: compaction.resume!.builtAt,
+			});
+			expect(anew).toEqual(compaction.resume);
+			const firstRecord = (session.getEntry(c1) as CompactionEntry).resume!;
+			const between = held.slice(
+				held.findIndex(entry => entry.id === firstRecord.cutEntryId),
+				held.indexOf(compaction),
+			);
+			const betweenIds = new Set(between.map(entry => entry.id));
+			const fromPreviousTail = () =>
+				buildResumeRecord({
+					sessionId: session.getSessionId(),
+					entries: between,
+					path: session.getBranch(compaction.parentId!).filter(entry => betweenIds.has(entry.id)),
+					compaction,
+					copy: structuredClone,
+					now: compaction.resume!.builtAt,
+					holdsEveryEntry: false,
+				});
+			if (patchBeforeCut) expect(fromPreviousTail).toThrow(SessionHistoryNotLoadedError);
+			else expect(fromPreviousTail()).toEqual(anew);
+		},
+	);
 
 	it("leaves out a record over 256 KiB and names the kinds that overflowed", () => {
 		const warn = vi.spyOn(logger, "warn");
@@ -1006,8 +992,11 @@ describe("the readers a resume runs at open, and extensions' session_start hooks
 		expect(child.digest).toBe(prepared.digest as string);
 		expect(child.storeMasksNothing).toBe(true);
 		expect(child.recordBase).toBe(prepared.cutEntryId as string);
-		// Each reader at open reads its reducer from the record plus the entries from the cut on.
-		expect(resumed).toEqual(whole);
+		const { reducers: fullReducers, ...fullAnswers } = whole;
+		const { reducers: _resumedReducers, ...resumedAnswers } = resumed;
+		expect(fullReducers).toMatchObject({ recordBase: null });
+		// Compare reducer-backed answers with a full open that has no records to consume.
+		expect(resumedAnswers).toEqual(fullAnswers);
 		if (process.env.OMP_TEST_RESUME_EXTENSIONS) {
 			expect(whole.trace).toContainEqual(expect.objectContaining({ loadErrors: [] }));
 			console.log(`session_start hooks traced: ${JSON.stringify(whole.trace).slice(0, 600)}`);
