@@ -31,6 +31,7 @@ import {
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
+	directChildKeyName,
 	FileSessionStorage,
 	isSessionLeaseHeld,
 	type SessionStorage,
@@ -642,6 +643,7 @@ async function scanSessionFile(
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
 ): Promise<SessionInfo | undefined> {
+	await storage.load?.({ type: "path", path: file });
 	let stat: SessionStorageStat;
 	try {
 		stat = knownStat ?? storage.statSync(file);
@@ -849,6 +851,7 @@ function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
  * Exported for testing.
  */
 export async function recoverOrphanedBackups(sessionDir: string, storage: SessionStorage): Promise<void> {
+	await storage.load?.({ type: "directory", path: sessionDir });
 	let backups: string[];
 	try {
 		backups = storage.listFilesSync(sessionDir, "*.bak");
@@ -910,6 +913,7 @@ async function listSessionDirFiles(
 	siblingDirs: readonly string[] = [],
 ): Promise<string[]> {
 	await recoverOrphanedBackups(sessionDir, storage);
+	await Promise.all(siblingDirs.map(dir => storage.load?.({ type: "directory", path: dir })));
 	return [sessionDir, ...siblingDirs].flatMap(dir => storage.listFilesSync(dir, "*.jsonl"));
 }
 
@@ -931,6 +935,7 @@ async function scanSessionDirReadOnly(
 	storage: SessionStorage,
 	withStatus: boolean,
 ): Promise<SessionInfo[]> {
+	await storage.load?.({ type: "directory", path: sessionDir });
 	try {
 		const files = storage.listFilesSync(sessionDir, "*.jsonl");
 		return await collectSessionsFromFiles(files, storage, withStatus);
@@ -968,7 +973,7 @@ async function scanAllSessions(
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
 	try {
-		const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"));
+		const files = await storageBucketFiles(storage, sessionsRoot, "*.jsonl");
 		return await collectSessionsFromFiles(files, storage, true);
 	} catch {
 		return [];
@@ -1059,7 +1064,9 @@ export async function listAllSessionsForPicker(
 ): Promise<PickerListing> {
 	let files: string[];
 	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
+		files = storage.listAllFilesSync
+			? await storageBucketFiles(storage, sessionsRoot, "*.jsonl")
+			: await scanBucketFiles(sessionsRoot, "*.jsonl");
 	} catch {
 		return settledListing([]);
 	}
@@ -1464,13 +1471,14 @@ export async function resolveResumeTarget(
 	cwd: string,
 	sessionDir?: string,
 	options: ResolveResumableSessionOptions = {},
+	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<ResumeTarget | undefined> {
-	const match = await resolveResumableSession(sessionArg, cwd, sessionDir, new FileSessionStorage(), options);
+	const match = await resolveResumableSession(sessionArg, cwd, sessionDir, storage, options);
 	const continuation = match
-		? await findSessionContinuation(match.session.path, undefined, {
+		? await findSessionContinuation(match.session.path, storage, {
 				matchedByFileName: !match.session.id.toLowerCase().startsWith(sessionArg.toLowerCase()),
 			})
-		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, options);
+		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, options, storage);
 	const session = continuation?.session ?? match?.session;
 	return session ? { session, continuation } : undefined;
 }
@@ -1495,9 +1503,12 @@ async function findUnlistedSessionContinuation(
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
 	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const globalToo = !sessionDir || options.allowGlobalFallback === true;
+	await storage.load?.({ type: "directory", path: localDir });
 	for (const scope of globalToo ? ["local", "global"] : ["local"]) {
 		const files =
-			scope === "local" ? storage.listFilesSync(localDir, `*_${prefix}*.jsonl`) : await findSessionFiles(prefix);
+			scope === "local"
+				? storage.listFilesSync(localDir, `*_${prefix}*.jsonl`)
+				: await findSessionFiles(prefix, undefined, storage);
 		for (const file of files) {
 			if (!parseSessionFileName(file)?.id.startsWith(prefix)) continue;
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
@@ -1600,6 +1611,7 @@ async function findSessionInDirectory(
 	id: string,
 	storage: SessionStorage,
 ): Promise<SessionInfo | undefined> {
+	await storage.load?.({ type: "directory", path: dir });
 	const [namedFile] = storage.listFilesSync(dir, `*_${id}.jsonl`);
 	const named = namedFile ? await scanSessionFile(path.resolve(namedFile), storage, false) : undefined;
 	if (named?.id === id) return named;
@@ -1620,6 +1632,7 @@ async function continuationsAfter(
 ): Promise<Map<string, SessionInfo[]>> {
 	const after = Number.isFinite(since) ? since : Number.NEGATIVE_INFINITY;
 	const self = path.resolve(sessionFile);
+	await storage.load?.({ type: "directory", path: path.dirname(self) });
 	const later = storage.listFilesSync(path.dirname(self), "*.jsonl").filter(file => {
 		const name = parseSessionFileName(file);
 		return name !== undefined && name.createdAt >= after && path.resolve(file) !== self;
@@ -1784,6 +1797,30 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 	return buckets.flat();
 }
 
+/** Preserve the managed root's one-bucket-deep discovery rules for metadata and filename-only consumers. */
+async function storageBucketFiles(
+	storage: SessionStorage,
+	root: string,
+	pattern: string,
+	keysOnly = false,
+): Promise<string[]> {
+	let files: string[];
+	if (keysOnly && storage.listAllFiles) files = await storage.listAllFiles();
+	else {
+		if (!storage.listAllFilesSync) return dedupeRealPaths(await scanBucketFiles(root, pattern));
+		await storage.load?.({ type: "all" });
+		files = storage.listAllFilesSync();
+	}
+	const resolvedRoot = path.resolve(root);
+	const glob = new Bun.Glob(pattern);
+	return files.filter(file => {
+		const parent = path.resolve(path.dirname(file));
+		const bucket = path.relative(resolvedRoot, parent);
+		const name = directChildKeyName(parent, file);
+		return bucket !== "" && bucket !== ".." && !bucket.includes(path.sep) && name !== undefined && glob.match(name);
+	});
+}
+
 /** A session file with its stat identity, before any content scan. */
 export interface StatedSessionFile {
 	file: string;
@@ -1806,8 +1843,13 @@ async function newestSessionFiles(
 	const slash = pattern.lastIndexOf("/");
 	let files: string[];
 	try {
-		if (!(storage instanceof FileSessionStorage)) files = storage.listFilesSync(root, pattern);
-		else if (slash >= 0) files = await scanBucketFiles(root, pattern.slice(slash + 1));
+		if (!(storage instanceof FileSessionStorage)) {
+			if (slash >= 0) files = await storageBucketFiles(storage, root, pattern.slice(slash + 1));
+			else {
+				await storage.load?.({ type: "directory", path: root });
+				files = storage.listFilesSync(root, pattern);
+			}
+		} else if (slash >= 0) files = await scanBucketFiles(root, pattern.slice(slash + 1));
 		else {
 			files = await Array.fromAsync(new Bun.Glob(pattern).scan({ cwd: root, followSymlinks: true }), name =>
 				path.join(root, name),
@@ -1829,6 +1871,7 @@ async function statNewestFirst(
 	if (storage && !(storage instanceof FileSessionStorage)) {
 		const stated: StatedSessionFile[] = [];
 		for (const file of dedupeAliases ? await dedupeRealPaths(files) : files) {
+			await storage.load?.({ type: "path", path: file });
 			try {
 				stated.push({ file, stat: storage.statSync(file) });
 			} catch {}
@@ -2008,9 +2051,13 @@ export async function listRecentProjects(
  * `idPrefix`, located by filename without reading content. Prefixes outside
  * `[A-Za-z0-9_-]` match nothing, so the prefix is never interpreted as a glob.
  */
-export async function findSessionFiles(idPrefix: string, sessionsRoot: string = getSessionsDir()): Promise<string[]> {
+export async function findSessionFiles(
+	idPrefix: string,
+	sessionsRoot: string = getSessionsDir(),
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<string[]> {
 	if (!/^[\w-]+$/.test(idPrefix)) return [];
-	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`));
+	const files = await storageBucketFiles(storage, sessionsRoot, `*_${idPrefix}*.jsonl`, true);
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
 }
@@ -2049,9 +2096,12 @@ export async function resolveExplicitSessionId(
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
 	const { sessionDir, resume } = options;
+	if (sessionDir !== undefined) await storage.load?.({ type: "directory", path: sessionDir });
 	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
 		if (resume !== "never") return "resume";
-	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+	} else if (
+		(await findSessionFiles(sessionId, undefined, storage)).some(file => sessionIdFromSessionPath(file) === sessionId)
+	) {
 		if (resume === "global") return "resume";
 	} else if (isSessionLeaseHeld(sessionId) !== true) {
 		return "create";

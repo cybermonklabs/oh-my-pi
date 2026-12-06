@@ -30,7 +30,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
-import { sessionHeaderFromPrefix } from "./session-header-id";
+import { sessionHeaderFromPrefix, sessionIdFromContent } from "./session-header-id";
 import { type AiuCall, callAiu, sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -2777,6 +2777,10 @@ export class SessionManager {
 		this.#sessionClaim = undefined;
 
 		const resolvedSessionFile = path.resolve(sessionFile);
+		await Promise.all([
+			this.#storage.load?.({ type: "directory", path: path.dirname(resolvedSessionFile) }),
+			this.#storage.load?.({ type: "directory", path: this.#sessionDir }),
+		]);
 		const loaded = loadedSession ?? (await loadSessionFile(resolvedSessionFile, this.#storage));
 		const sourceSize =
 			loaded.sourceSize !== undefined
@@ -2837,6 +2841,12 @@ export class SessionManager {
 		} else {
 			this.#fallbackRuntimeOnly = false;
 		}
+		if (this.#fallbackRuntimeOnly) {
+			await this.#storage.load?.({
+				type: "directory",
+				path: computeDefaultSessionDir(this.#cwd, this.#storage),
+			});
+		}
 
 		this.#applyEntries(header, fileEntries.slice(1) as SessionEntry[]);
 		this.#expectedDiskSize = sourceSize;
@@ -2873,6 +2883,10 @@ export class SessionManager {
 				? await this.resolveBranchOrigin(null)
 				: undefined;
 		await this.#drainAndCloseWriter();
+		const directory =
+			options?.sessionDir ??
+			(this.#fallbackRuntimeOnly ? computeDefaultSessionDir(this.#cwd, this.#storage) : this.#sessionDir);
+		await this.#storage.load?.({ type: "directory", path: directory });
 		const sessionFile = this.#resetToNewSession(options, undefined, origin);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
@@ -2934,6 +2948,7 @@ export class SessionManager {
 	 */
 	async #readSessionHeader(id: string): Promise<SessionHeader | undefined> {
 		if (!this.#persist) return undefined;
+		await this.#storage.load?.({ type: "directory", path: this.#sessionDir });
 		const files = this.#storage.listFilesSync(this.#sessionDir, "*.jsonl");
 		const named = files.filter(file => parseSessionFileName(file)?.id === id);
 		const others = files.filter(file => !parseSessionFileName(file));
@@ -2964,6 +2979,7 @@ export class SessionManager {
 		await this.#drainAndCloseWriter();
 		this.#clearDiskError();
 		this.#reconcileSessionDirForFallback();
+		await this.#storage.load?.({ type: "directory", path: this.#sessionDir });
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -3003,6 +3019,40 @@ export class SessionManager {
 		return { oldSessionFile, newSessionFile: this.#sessionFile };
 	}
 
+	/**
+	 * The session id in `file`'s header, read through this manager's storage, or
+	 * `undefined` when the storage holds no readable session there. File storage
+	 * keeps the filesystem reader and its larger header window.
+	 */
+	async #readStoredSessionHeaderId(file: string): Promise<string | undefined> {
+		if (this.#storage instanceof FileSessionStorage) return readSessionHeaderId(file);
+		try {
+			const [prefix] = await this.#storage.readTextSlices(file, SESSION_HEADER_PEEK_BYTES, 0);
+			return sessionIdFromContent(prefix);
+		} catch (err) {
+			if (isEnoent(err) || isEnotdir(err)) return undefined;
+			throw err;
+		}
+	}
+
+	/**
+	 * Move the transcript at `from` to `to` in this manager's storage. On File
+	 * storage a rename across devices falls back to a copy, after `onCopy` runs.
+	 */
+	async #moveStoredSessionFile(from: string, to: string, onCopy?: () => void): Promise<void> {
+		if (!(this.#storage instanceof FileSessionStorage)) {
+			await this.#storage.rename(from, to);
+			return;
+		}
+		try {
+			await fs.promises.rename(from, to);
+		} catch (error) {
+			if (!isFsError(error) || error.code !== "EXDEV") throw error;
+			onCopy?.();
+			await moveFileAcrossDevices(from, to);
+		}
+	}
+
 	/** Move the session to a new working directory. */
 	async moveTo(newCwd: string, targetSessionDir?: string): Promise<void> {
 		const resolvedCwd = path.resolve(newCwd);
@@ -3035,7 +3085,7 @@ export class SessionManager {
 		// settles, so its owner cannot start writing mid-move. Our own id is
 		// refcounted, never contended.
 		const claimDestination = async (file: string): Promise<void> => {
-			const id = await readSessionHeaderId(file);
+			const id = await this.#readStoredSessionHeaderId(file);
 			if (id === undefined || id === destination?.id) return;
 			const release = this.#storage.claimSession?.(id, file);
 			if (release === null) {
@@ -3050,7 +3100,7 @@ export class SessionManager {
 		// session replaced it, moving it would carry that session away from its
 		// writer, whose lease our id never covered.
 		const assertSourceIsOurs = async (file: string): Promise<void> => {
-			const id = await readSessionHeaderId(file);
+			const id = await this.#readStoredSessionHeaderId(file);
 			if (id !== undefined && id !== this.#sessionId) {
 				throw new SessionMoveRefusedError(
 					`Cannot move session "${file}": the file now holds a different session. Nothing was moved.`,
@@ -3081,6 +3131,7 @@ export class SessionManager {
 		if (this.#persist && this.#sessionFile) {
 			const source = this.#sessionFile;
 			const dest = path.join(nextSessionDir, path.basename(source));
+			await this.#storage.load?.({ type: "directory", path: nextSessionDir });
 			this.#sessionFileRelocating = { source, dest };
 		}
 
@@ -3109,13 +3160,9 @@ export class SessionManager {
 						// sessions we checked.
 						await assertSourceIsOurs(oldSessionFile);
 						await claimDestination(newSessionFile);
-						try {
-							await fs.promises.rename(oldSessionFile, newSessionFile);
-						} catch (error) {
-							if (!isFsError(error) || error.code !== "EXDEV") throw error;
+						await this.#moveStoredSessionFile(oldSessionFile, newSessionFile, () => {
 							if (this.#sessionFileRelocating) this.#sessionFileRelocating.copying = true;
-							await moveFileAcrossDevices(oldSessionFile, newSessionFile);
-						}
+						});
 						sessionMoved = true;
 					}
 
@@ -3146,12 +3193,7 @@ export class SessionManager {
 
 					if (sessionMoved) {
 						try {
-							try {
-								await fs.promises.rename(newSessionFile, oldSessionFile);
-							} catch (error) {
-								if (!isFsError(error) || error.code !== "EXDEV") throw error;
-								await moveFileAcrossDevices(newSessionFile, oldSessionFile);
-							}
+							await this.#moveStoredSessionFile(newSessionFile, oldSessionFile);
 						} catch (rollbackErr) {
 							throw new Error(
 								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
@@ -3248,6 +3290,7 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const sessionDir = options?.sessionDir ?? SessionManager.getDefaultSessionDir(this.#cwd, undefined, storage);
 		const manager = new SessionManager(this.#cwd, sessionDir, true, storage, this.#sessionStorageDirs);
+		await storage.load?.({ type: "directory", path: sessionDir });
 		manager.#rememberSessionStorageDir(manager.#sessionDir);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		manager.#resetToNewSession({ taskPromptCacheKey: this.#header.taskPromptCacheKey });
@@ -3575,6 +3618,18 @@ export class SessionManager {
 		}
 		this.#notifyLocationListeners();
 	}
+
+	/** Prepare the fallback bucket before later synchronous new/branch persistence uses it. */
+	async setCwdWithoutRelocationAsync(newCwd: string): Promise<void> {
+		if (this.#storage.load) {
+			await this.#storage.load({
+				type: "directory",
+				path: computeDefaultSessionDir(newCwd, this.#storage),
+			});
+		}
+		this.setCwdWithoutRelocation(newCwd);
+	}
+
 	adoptRecordedCwd(): void {
 		const recordedCwd = this.#header.cwd;
 		if (!recordedCwd) return;
@@ -4854,6 +4909,21 @@ export class SessionManager {
 	}
 
 	/**
+	 * Create a session after loading its directory for synchronous persistence,
+	 * branching and draft operations. Prefer this factory with SQL/Redis storage.
+	 */
+	static async createAsync(
+		cwd: string,
+		sessionDir?: string,
+		storage: SessionStorage = new FileSessionStorage(),
+		options?: Pick<NewSessionOptions, "sessionId">,
+	): Promise<SessionManager> {
+		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
+		await storage.load?.({ type: "directory", path: dir });
+		return SessionManager.create(cwd, dir, storage, options);
+	}
+
+	/**
 	 * Create a fresh empty session file in the default session directory for
 	 * `cwd`, writing only the session header. The returned path can be passed to
 	 * `setSessionFile` / `AgentSession.switchSession` when a caller explicitly
@@ -4902,6 +4972,7 @@ export class SessionManager {
 		},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
+		await storage.load?.({ type: "directory", path: dir });
 		const manager = new SessionManager(cwd, dir, true, storage);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 
@@ -5180,6 +5251,7 @@ export class SessionManager {
 		options: { onSessionContinuation?: (continuation: SessionContinuation) => void } = {},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd, undefined, storage));
+		await storage.load?.({ type: "directory", path: dir });
 		const resolvedCwd = path.resolve(cwd);
 		const breadcrumb = await readTerminalBreadcrumbEntry();
 		let chosenSession: string | null | undefined;

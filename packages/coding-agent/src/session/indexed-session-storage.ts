@@ -2,6 +2,9 @@ import * as path from "node:path";
 import { toError } from "@oh-my-pi/pi-utils";
 import {
 	directChildKeyName,
+	SessionIndexScopeError,
+	sessionScopeContains,
+	type SessionStorageScope,
 	SessionWriteConflictError,
 	type SessionStorage,
 	type SessionStorageStat,
@@ -31,6 +34,13 @@ export interface SessionStorageIndexEntry {
 export interface SessionStorageBackend {
 	init(): Promise<void>;
 	loadIndex(): Promise<Iterable<SessionStorageIndexEntry>>;
+	/**
+	 * Optional scoped-read capability. Its result is complete for exactly `scope`,
+	 * including an empty result. Backends without it keep the eager whole-index contract.
+	 */
+	loadIndexScope?(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<Iterable<SessionStorageIndexEntry>>;
+	/** Discover raw key names in loadIndex order, without reading size/title metadata. */
+	listPaths?(): Promise<Iterable<string>>;
 	readFull(path: string): Promise<string | null>;
 	readSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
 	/**
@@ -87,12 +97,6 @@ interface IndexAppend {
 
 const RESOLVED = Promise.resolve();
 
-function matchesGlob(name: string, pattern: string): boolean {
-	if (pattern === "*") return true;
-	if (pattern.startsWith("*.")) return name.endsWith(pattern.slice(1));
-	return name === pattern;
-}
-
 function byteLength(text: string): number {
 	return Buffer.byteLength(text, "utf-8");
 }
@@ -139,6 +143,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * unreachable CAS token (rJDg).
 	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
+	#allLoaded = false;
+	readonly #loadedPaths = new Set<string>();
+	readonly #loadedDirectories = new Map<string, { path: string; cwd: string }>();
+	readonly #loads = new Map<string, { scope: SessionStorageScope; promise: Promise<void> }>();
+	#indexReadTail: Promise<void> = RESOLVED;
+	/** Reads are serialized; only mutations during the current read need retention. */
+	#readMutations: Set<string> | undefined;
 	#nextMtimeMs = 0;
 	#firstDrainError: Error | undefined;
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
@@ -155,18 +166,122 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async initialize(): Promise<void> {
 		await this.#backend.init();
-		await this.refresh();
+		// A legacy backend cannot promise scoped completeness. Load it once, as before,
+		// instead of passing an argument an old implementation may silently ignore.
+		if (!this.#backend.loadIndexScope) await this.load();
 	}
 
-	async refresh(): Promise<void> {
-		await this.drain();
-		const rows = await this.#backend.loadIndex();
-		this.#index.clear();
-		for (const row of rows) {
-			const title = row.titleUpdatedAt
-				? { title: row.title, source: row.titleSource, updatedAt: row.titleUpdatedAt }
-				: null;
-			this.#setIndex(row.path, row.size, row.mtimeMs, title);
+	/** Ensure completeness without refreshing an already-known scope. */
+	load(scope: SessionStorageScope = { type: "all" }): Promise<void> {
+		const requested = this.#normalizeScope(scope);
+		if (this.#scopeLoaded(requested)) return RESOLVED;
+		for (const pending of this.#loads.values()) {
+			if (this.#scopeCovers(pending.scope, requested)) return pending.promise.then(() => this.load(requested));
+		}
+		const key = JSON.stringify(requested);
+		const promise = this.#queueIndexRead(requested, mutations => this.#readIndex(requested, mutations));
+		this.#loads.set(key, { scope: requested, promise });
+		void promise
+			.finally(() => {
+				if (this.#loads.get(key)?.promise === promise) this.#loads.delete(key);
+			})
+			.catch(() => {});
+		return promise;
+	}
+
+	/**
+	 * Always read again, even if a load/refresh is already in flight: its snapshot
+	 * may precede the other writer whose change prompted this refresh.
+	 */
+	refresh(scope: SessionStorageScope = { type: "all" }): Promise<void> {
+		const requested = this.#normalizeScope(scope);
+		return this.#queueIndexRead(requested, mutations => this.#readIndex(requested, mutations));
+	}
+
+	#normalizeScope(scope: SessionStorageScope): SessionStorageScope {
+		if (!this.#backend.loadIndexScope) return { type: "all" };
+		return scope.type === "directory" ? { type: "directory", path: path.resolve(scope.path) } : { ...scope };
+	}
+
+	#scopeCovers(outer: SessionStorageScope, inner: SessionStorageScope, cwd = process.cwd()): boolean {
+		if (outer.type === "all") return true;
+		if (inner.type === "all") return false;
+		if (outer.type === "path") return inner.type === "path" && outer.path === inner.path;
+		return (inner.type === "directory" && outer.path === inner.path) || sessionScopeContains(outer, inner.path, cwd);
+	}
+
+	#scopeLoaded(scope: SessionStorageScope): boolean {
+		if (this.#allLoaded) return true;
+		if (scope.type === "all") return false;
+		if (scope.type === "path" && (this.#loadedPaths.has(scope.path) || this.#index.has(scope.path))) return true;
+		const cwd = process.cwd();
+		for (const directory of this.#loadedDirectories.values()) {
+			// Relative keys change directory membership after chdir, but their raw
+			// exact-key metadata remains valid wherever they were originally observed.
+			if (scope.type === "directory" && directory.cwd !== cwd) continue;
+			if (this.#scopeCovers({ type: "directory", path: directory.path }, scope, directory.cwd)) return true;
+		}
+		return false;
+	}
+
+	#assertScope(scope: SessionStorageScope): void {
+		if (!this.#scopeLoaded(scope)) throw new SessionIndexScopeError(scope);
+	}
+
+	#queueIndexRead<T>(scope: SessionStorageScope, read: (mutations: ReadonlySet<string>) => Promise<T>): Promise<T> {
+		const pending = this.#indexReadTail.then(async () => {
+			// The caught path tails track settlement without taking the error that
+			// drain/flush/close must report. Failed writes roll back before the read.
+			for (;;) {
+				const operations = [...this.#pathTails]
+					.filter(([key]) => sessionScopeContains(scope, key))
+					.map(([, operation]) => operation);
+				if (operations.length === 0) break;
+				await Promise.all(operations);
+			}
+			const mutations = new Set(this.#pendingFrames.keys());
+			this.#readMutations = mutations;
+			try {
+				return await read(mutations);
+			} finally {
+				this.#readMutations = undefined;
+			}
+		});
+		this.#indexReadTail = pending.then(
+			() => {},
+			() => {},
+		);
+		return pending;
+	}
+
+	async #readIndex(scope: SessionStorageScope, mutations: ReadonlySet<string>): Promise<void> {
+		for (;;) {
+			const cwd = process.cwd();
+			const rows =
+				scope.type === "all" ? await this.#backend.loadIndex() : await this.#backend.loadIndexScope!(scope);
+			// The backend resolved legacy relative keys against this cwd. Do not
+			// certify a directory using a snapshot of a different cwd's membership.
+			if (scope.type === "directory" && process.cwd() !== cwd) continue;
+			const seen = new Set<string>();
+			const changed = (key: string): boolean => mutations.has(key) || this.#pendingFrames.has(key);
+			for (const row of rows) {
+				if (!sessionScopeContains(scope, row.path, cwd)) continue;
+				seen.add(row.path);
+				if (changed(row.path)) continue;
+				this.#setIndex(row.path, row.size, row.mtimeMs, titleUpdateForIndex(row) ?? null);
+			}
+			const keys = scope.type === "path" ? [scope.path] : this.#index.keys();
+			for (const key of keys) {
+				if (!seen.has(key) && sessionScopeContains(scope, key, cwd) && !changed(key)) this.#index.delete(key);
+			}
+			if (scope.type === "all") {
+				this.#allLoaded = true;
+				this.#loadedPaths.clear();
+				this.#loadedDirectories.clear();
+			} else if (scope.type === "directory") {
+				this.#loadedDirectories.set(JSON.stringify([scope.path, cwd]), { path: scope.path, cwd });
+			} else this.#loadedPaths.add(scope.path);
+			return;
 		}
 	}
 
@@ -189,10 +304,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	existsSync(path: string): boolean {
+		this.#assertScope({ type: "path", path });
 		return this.#index.has(path);
 	}
 
 	existsConfirmedSync(path: string): boolean {
+		this.#assertScope({ type: "path", path });
 		const frames = this.#pendingFrames.get(path);
 		if (!frames) {
 			const entry = this.#index.get(path);
@@ -217,6 +334,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void {
+		this.#assertScope({ type: "path", path });
 		this.#assertExpectedSize(path, options?.expectedSize);
 		const { mtimeMs, title } = this.#indexWrite(path, content);
 		const write = this.#enqueuePath(
@@ -228,6 +346,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async updateSessionTitle(path: string, title: SessionTitleUpdate): Promise<void> {
+		if (!this.#scopeLoaded({ type: "path", path })) await this.load({ type: "path", path });
 		await this.#awaitPath(path);
 		const previous = this.#index.get(path);
 		if (!previous) throw enoent(path);
@@ -253,6 +372,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	statSync(path: string): SessionStorageStat {
+		this.#assertScope({ type: "path", path });
 		const entry = this.#index.get(path);
 		if (!entry) throw enoent(path);
 		return {
@@ -264,23 +384,55 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	listFilesSync(dir: string, pattern: string): string[] {
 		const resolvedDir = path.resolve(dir);
+		this.#assertScope({ type: "directory", path: resolvedDir });
+		const glob = new Bun.Glob(pattern);
 		const out: string[] = [];
 		for (const key of this.#index.keys()) {
 			const name = directChildKeyName(resolvedDir, key);
-			if (name === undefined || !matchesGlob(name, pattern)) continue;
+			if (name === undefined || !glob.match(name)) continue;
 			out.push(key);
 		}
 		return out;
 	}
 
-	exists(path: string): Promise<boolean> {
-		return Promise.resolve(this.existsSync(path));
+	listAllFilesSync(): string[] {
+		this.#assertScope({ type: "all" });
+		return [...this.#index.keys()];
+	}
+
+	async listAllFiles(): Promise<string[]> {
+		if (this.#allLoaded) return this.listAllFilesSync();
+		if (!this.#backend.listPaths) {
+			await this.load();
+			return this.listAllFilesSync();
+		}
+		return this.#queueIndexRead({ type: "all" }, async mutations => {
+			if (this.#allLoaded) return this.listAllFilesSync();
+			const keys = new Set(await this.#backend.listPaths!());
+			const files: string[] = [];
+			const changed = (key: string): boolean => mutations.has(key) || this.#pendingFrames.has(key);
+			// A whole metadata load retains observed keys' insertion order. Keep
+			// that order here too, including writes/removals made during discovery.
+			for (const key of this.#index.keys()) {
+				if (keys.delete(key) || changed(key)) files.push(key);
+			}
+			for (const key of keys) {
+				if (!changed(key)) files.push(key);
+			}
+			return files;
+		});
+	}
+
+	async exists(path: string): Promise<boolean> {
+		if (!this.#scopeLoaded({ type: "path", path })) await this.load({ type: "path", path });
+		return this.existsSync(path);
 	}
 
 	async readText(path: string): Promise<string> {
+		if (!this.#scopeLoaded({ type: "path", path })) await this.load({ type: "path", path });
+		await this.#awaitPath(path);
 		const entry = this.#index.get(path);
 		if (!entry) throw enoent(path);
-		await this.#awaitPath(path);
 		const content = await this.#backend.readFull(path);
 		if (content === null) throw enoent(path);
 		const title = titleUpdateForIndex(entry);
@@ -288,12 +440,16 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
-		const entry = this.#index.get(path);
-		if (!entry) throw enoent(path);
+		if (!this.#scopeLoaded({ type: "path", path })) await this.load({ type: "path", path });
 		const prefixLimit = normalizeByteLimit(prefixBytes);
 		const suffixLimit = normalizeByteLimit(suffixBytes);
-		if (prefixLimit === 0 && suffixLimit === 0) return ["", ""];
+		if (prefixLimit === 0 && suffixLimit === 0) {
+			if (!this.#index.has(path)) throw enoent(path);
+			return ["", ""];
+		}
 		await this.#awaitPath(path);
+		const entry = this.#index.get(path);
+		if (!entry) throw enoent(path);
 		const [prefix, suffix] = await this.#backend.readSlices(path, prefixLimit, suffixLimit);
 		const title = titleUpdateForIndex(entry);
 		return [title ? overlayTitleSlotPrefix(prefix, prefixLimit, title) : prefix, suffix];
@@ -306,6 +462,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async writeText(path: string, content: string): Promise<void> {
+		if (!this.#scopeLoaded({ type: "path", path })) await this.load({ type: "path", path });
 		await this.#awaitPath(path);
 		const { mtimeMs, title } = this.#indexWrite(path, content);
 		const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
@@ -318,6 +475,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	async writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void> {
 		const commitGuard = options?.commitGuard;
 		if (commitGuard && !commitGuard()) return;
+		if (!this.#scopeLoaded({ type: "path", path })) await this.load({ type: "path", path });
 		await this.#awaitPath(path);
 		// A concurrent flushSync (writeTextSync) may have taken over during the
 		// awaitPath yield and bumped the epoch. Re-check before touching the
@@ -361,6 +519,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async rename(src: string, dst: string): Promise<void> {
+		await Promise.all([this.load({ type: "path", path: src }), this.load({ type: "path", path: dst })]);
 		await this.#awaitPath(src);
 		await this.#awaitPath(dst);
 		const entry = this.#index.get(src);
@@ -386,6 +545,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	async unlink(path: string): Promise<void> {
+		if (!this.#scopeLoaded({ type: "path", path })) await this.load({ type: "path", path });
 		await this.#awaitPath(path);
 		const previous = this.#index.get(path);
 		if (!previous) throw enoent(path);
@@ -404,6 +564,9 @@ export class IndexedSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options?: { historyDbPath?: string; statsDbPath?: string },
 	): Promise<void> {
+		// Collection retains the existing raw-prefix deletion contract, including
+		// aliases whose normalized parent lies outside the artifact directory.
+		await this.load({ type: "all" });
 		await this.#awaitPath(sessionPath);
 		const sessionEntry = this.#index.get(sessionPath);
 		if (!sessionEntry) throw enoent(sessionPath);
@@ -454,6 +617,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {
+		this.#assertScope({ type: "path", path });
 		const writer = new IndexedSessionStorageWriter(this, path, options);
 		this.#writers.add(writer);
 		return writer;
@@ -563,6 +727,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#pushFrame(path: string, frame: IndexAppend): void {
+		this.#readMutations?.add(path);
 		const frames = this.#pendingFrames.get(path);
 		if (frames) frames.push(frame);
 		else this.#pendingFrames.set(path, [frame]);

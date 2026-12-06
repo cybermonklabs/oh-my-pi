@@ -2732,8 +2732,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			await rescope(newCwd, options.restore === true);
 		} catch (error) {
 			// Undo the whole transition so `false` reliably means nothing was committed.
-			this.sessionManager.setCwdWithoutRelocation(previousCwd);
 			try {
+				await this.sessionManager.setCwdWithoutRelocationAsync(previousCwd);
 				setProjectDir(previousCwd);
 				await rescope(previousCwd, true);
 			} catch (restoreError) {

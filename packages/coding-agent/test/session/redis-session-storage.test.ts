@@ -1,6 +1,8 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { findMostRecentSession, findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createFakeRedis, type FakeRedis } from "../helpers/session-dirs-2";
 
 const fileKey = (path: string) => `omp:sessions:file:${path}`;
@@ -38,6 +40,7 @@ describe("RedisSessionStorage", () => {
 		expect(redis.hashes.get("omp:sessions:meta")?.get(sessionPath)).toBe(oldMtime);
 		expect(storage.statSync(sessionPath).size).toBe(4);
 
+		await storage.load({ type: "path", path: "/sessions/p/fail.jsonl" });
 		const writer = storage.openWriter("/sessions/p/fail.jsonl");
 		redis.failNext("send", new Error("redis exploded"));
 		void writer.append("doomed\n").catch(() => {});
@@ -45,19 +48,70 @@ describe("RedisSessionStorage", () => {
 		expect(writer.getError()?.message).toBe("redis exploded");
 	});
 
-	it("create() warms the index with STRLEN (never GET) and refresh() picks up out-of-band writes", async () => {
+	it("create() reads no metadata; a path load avoids SCAN and refresh() picks up out-of-band writes", async () => {
 		redis.strings.set(fileKey("/p/huge.jsonl"), "0123456789");
 		redis.hashes.set("omp:sessions:meta", new Map([["/p/huge.jsonl", String(Date.now())]]));
+		redis.calls.length = 0;
 		const warmed = await RedisSessionStorage.create({ client: redis });
+		expect(redis.calls).toEqual([]);
+		expect(() => warmed.statSync("/p/huge.jsonl")).toThrow(SessionIndexScopeError);
+		await warmed.load({ type: "path", path: "/p/huge.jsonl" });
 		expect(warmed.statSync("/p/huge.jsonl").size).toBe(10);
 		expect(redis.calls.some(call => call.method === "get")).toBe(false);
-		expect(redis.calls.some(call => call.method === "strlen")).toBe(true);
+		expect(redis.calls.some(call => call.method === "scan" || call.method === "hgetall")).toBe(false);
 
 		redis.strings.set(fileKey("/peer/x.jsonl"), "from peer\n");
 		redis.hashes.get("omp:sessions:meta")?.set("/peer/x.jsonl", String(Date.now() + 5_000));
-		expect(warmed.existsSync("/peer/x.jsonl")).toBe(false);
+		expect(() => warmed.existsSync("/peer/x.jsonl")).toThrow(SessionIndexScopeError);
 		await warmed.refresh();
 		expect(await warmed.readText("/peer/x.jsonl")).toBe("from peer\n");
+	});
+
+	it("keeps legacy missing-mtime sessions tied within one directory load", async () => {
+		for (const name of ["z", "a"]) {
+			redis.strings.set(
+				fileKey(`/legacy/${name}.jsonl`),
+				`${JSON.stringify({
+					type: "session",
+					version: 3,
+					id: name,
+					timestamp: "2026-12-01T00:00:00.000Z",
+					cwd: "/repo",
+				})}\n`,
+			);
+		}
+		let clock = Date.now();
+		const now = vi.spyOn(Date, "now").mockImplementation(() => ++clock);
+		try {
+			await storage.load({ type: "directory", path: "/legacy" });
+			expect(storage.statSync("/legacy/z.jsonl").mtimeMs).toBe(storage.statSync("/legacy/a.jsonl").mtimeMs);
+			expect(await findMostRecentSession("/legacy", storage)).toBe("/legacy/z.jsonl");
+		} finally {
+			now.mockRestore();
+		}
+	});
+
+	it("discovers collision filenames without size/title reads and keeps the whole-load filename order", async () => {
+		const id = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
+		const first = `/sessions/project/z_${id}.jsonl`;
+		const observed = `/sessions/project/a_${id}.jsonl`;
+		const dotted = `/sessions/project/child/../b_${id}.jsonl`;
+		const notAFile = `/sessions/project/fake_${id}.jsonl/.`;
+		const nested = `/sessions/project/child/nested_${id}.jsonl`;
+		for (const file of [first, observed, dotted, notAFile, nested, "/unrelated/large.jsonl"])
+			redis.strings.set(fileKey(file), `body:${file}\n`);
+		await storage.load({ type: "path", path: observed });
+		redis.calls.length = 0;
+		const files = await findSessionFiles(id, "/sessions", storage);
+		expect(files).toEqual([observed, first, dotted]);
+		expect(redis.calls.some(call => call.method === "scan")).toBe(true);
+		expect(redis.calls.every(call => call.method === "scan")).toBe(true);
+		expect(() => storage.statSync(first)).toThrow(SessionIndexScopeError);
+		expect(() => storage.listAllFilesSync()).toThrow(SessionIndexScopeError);
+		expect(await storage.readText(first)).toBe(`body:${first}\n`);
+		expect(() => storage.statSync("/unrelated/large.jsonl")).toThrow(SessionIndexScopeError);
+		await storage.load();
+		expect(await findSessionFiles(id, "/sessions", storage)).toEqual(files);
 	});
 
 	it("persists title updates as indexed fields across storage reloads", async () => {
@@ -77,6 +131,7 @@ describe("RedisSessionStorage", () => {
 	});
 
 	it("writer.append reaches Redis after drain; flags='w' truncates first", async () => {
+		await storage.load({ type: "path", path: "/p/session.jsonl" });
 		const appended = storage.openWriter("/p/session.jsonl");
 		await appended.append("one\n");
 		await appended.append("two\n");
@@ -95,6 +150,7 @@ describe("RedisSessionStorage", () => {
 	it("listFilesSync matches direct children by glob; deleteSessionWithArtifacts removes JSONL plus sidecars", async () => {
 		const removed = ["/p/s1.jsonl", "/p/s1/draft.txt", "/p/s1/sub/notes"];
 		for (const p of [...removed, "/p/other.jsonl", "/p/note.bak"]) await storage.writeText(p, "x");
+		await storage.load({ type: "directory", path: "/p" });
 		expect(storage.listFilesSync("/p", "*.jsonl").sort()).toEqual(["/p/other.jsonl", "/p/s1.jsonl"]);
 		expect(storage.listFilesSync("/p", "*.bak")).toEqual(["/p/note.bak"]);
 
