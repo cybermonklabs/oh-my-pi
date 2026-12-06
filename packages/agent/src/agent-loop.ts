@@ -2003,6 +2003,7 @@ async function runLoopBody(
 						toolFreeTurn = choice === "none" && isAnthropicMessagesModel(config.getModel?.() ?? config.model);
 						turnToolChoice = choice;
 						toolFreeContinuation = false;
+						config.onToolFreeTurn?.(toolFreeTurn);
 						if (toolFreeTurn && !asksForNoToolCall(currentContext.messages)) {
 							toolFreeReminder = createAdditionalContextMessage(toolFreeTurnPrompt);
 							currentContext.messages.push(toolFreeReminder);

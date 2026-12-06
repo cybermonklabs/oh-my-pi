@@ -7011,12 +7011,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (deferred.words >= DEFERRED_TITLE_MIN_WORDS) this.#advanceDeferredTitle("replied");
 			}
 		}
-		// Spawning tool calls are streaming: boot a subagent worker they will need while their arguments stream.
+		// Spawning tool calls are streaming: boot a subagent worker they will need while their arguments stream. A turn
+		// that takes no tool call runs none of its calls, so it boots none.
 		// The loop emits a message's first `start` as `message_start`, not as an update: each assistant
 		// message's count starts from zero there.
 		if (event.type === "message_start" && event.message.role === "assistant") this.#spawnSignal?.reset();
 		const expectedSpawns =
-			event.type === "message_update" ? this.#spawnSignal?.observe(event.assistantMessageEvent) : undefined;
+			event.type === "message_update" && !this.agent.toolFreeTurn
+				? this.#spawnSignal?.observe(event.assistantMessageEvent)
+				: undefined;
 		if (expectedSpawns) prewarmSubagentWorker(this.settings, this.#modelRegistry, expectedSpawns);
 		// Title the session once the reply to the operator's latest message starts
 		// a non-thinking block, synchronously: a title fork snapshots the streaming

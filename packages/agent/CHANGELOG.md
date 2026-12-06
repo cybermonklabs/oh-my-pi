@@ -31,6 +31,7 @@
 - Added `kimiApiFormatResolver` to the `Agent` options: the Kimi Code API format read at each main request, which the request goes out in and `declaredToolsFingerprint()` and `declaredTools()` read the model it goes out as in, so a host setting changed mid-session reaches the next request
 - Added `Agent.sentToolDefinition()` and `Agent.restoreSentToolDefinitions()`, with `SentToolDefinitions.get()`: a host reads the definition the agent last sent for a tool, and a resumed host gives back the definitions its transcript stores, so a withdrawn tool the conversation still declares goes out in the bytes the transcript's requests sent it in
 - Added `Agent.lastTurnToolChoice`, the hard tool choice the latest turn's request went out with, and `AgentContinueOptions.toolChoice` (`Agent.continue(signal, { toolChoice })`), which the run's first turn takes ahead of any queued directive, so a host's retry of a turn that ended with nothing to keep goes out with that turn's choice
+- Added `AgentLoopConfig.onToolFreeTurn` and `Agent.toolFreeTurn`, which tell a host whether the running turn takes no tool call, so it can skip work it would start from a tool call the reply streams
 
 ### Changed
 

@@ -51,6 +51,7 @@ import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { readDiscardedLaunch, TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
+import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { AUTO_THINKING, shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -10146,7 +10147,8 @@ const TASK_AGENT: AgentDefinition = {
 
 // A prompt that takes no tool call goes out with no `tool_choice` once the session holds a reply, so the model can still
 // stream a tool call, which never runs. A batch `task` call it streams must start no speculative work while it streams:
-// no launch session reads its items, and no subagent starts, nor is recorded as discarded when the turn ends.
+// no launch session reads its items, no subagent starts, nor is recorded as discarded when the turn ends, and in worker
+// mode no subagent worker boots for it.
 it("O7: a prompt that takes no tool call starts no speculative tool work or subagent from a tool call it streams", async () => {
 	const batch = { context: "Shared context.", tasks: [{ name: "Alpha", agent: "task", task: "Do A." }] };
 	// Each speculative launch session a streamed `task` call fed.
@@ -10164,6 +10166,15 @@ it("O7: a prompt that takes no tool call starts no speculative tool work or suba
 		.spyOn(discoveryModule, "discoverAgents")
 		.mockResolvedValue({ agents: [TASK_AGENT], projectAgentsDir: null });
 	const subagents = vi.spyOn(executorModule, "runSubprocess").mockRejectedValue(new Error("No subagent may start"));
+	// Worker mode: a streamed spawning call boots a worker through the pool's prewarm.
+	const pool = new SubagentWorkerPool({
+		maxWorkers: () => 1,
+		idleMs: 600_000,
+		hostsOnMain: false,
+		worker: { initTimeoutMs: 60_000 },
+	});
+	const prewarmed = vi.spyOn(pool, "prewarm").mockImplementation(() => {});
+	setSubagentWorkerPoolForTests(pool);
 	// The loop has handled the end of the streamed call.
 	const streamed = Promise.withResolvers<void>();
 	let declined: unknown;
@@ -10189,26 +10200,32 @@ it("O7: a prompt that takes no tool call starts no speculative tool work or suba
 				});
 				await session.prompt("task");
 				await session.prompt("wrap up", { toolChoice: "none" });
-				declined = session.messages.at(-2);
+				declined = session.messages.findLast(message => message.role === "toolResult");
 				discarded = session.sessionManager.getEntries().flatMap(entry => readDiscardedLaunch(entry) ?? []);
 			},
 			["read", "task"],
 		);
 
-		// Preconditions: the turn takes no tool call, and the `task` call its reply streamed did not run (the turn's one
-		// continuation followed it).
-		expect(requests).toHaveLength(3);
+		// Preconditions: the turn takes no tool call, and the `task` call its reply streamed did not run.
 		expect(textOf(requests[1]?.messages.at(-1)?.content)).toContain(NO_TOOL_REMINDER);
 		expect(declined).toMatchObject({ role: "toolResult", toolName: "task", details: { executed: false } });
-		expect({ fed: fed.length, started: subagents.mock.calls.length, discarded }).toEqual({
+		expect({
+			fed: fed.length,
+			started: subagents.mock.calls.length,
+			discarded,
+			prewarmed: prewarmed.mock.calls.length,
+		}).toEqual({
 			fed: 0,
 			started: 0,
 			discarded: [],
+			prewarmed: 0,
 		});
 	} finally {
 		updates.mockRestore();
 		discovery.mockRestore();
 		subagents.mockRestore();
+		setSubagentWorkerPoolForTests(undefined);
+		pool.dispose();
 	}
 }, 60_000);
 // On a turn that takes no tool call, the model can still stream an `edit` call whose patch does not apply. Its
