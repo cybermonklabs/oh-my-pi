@@ -57,6 +57,7 @@ import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-ma
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { TodoTracker } from "@oh-my-pi/pi-coding-agent/session/todo-tracker";
 import { type AgentClaimGate, TurnRecovery } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -741,6 +742,53 @@ function holdAbortCleanup(session: AgentSession) {
 		await finishCleanup.promise;
 	});
 	return { reached: atCleanup.promise, release: finishCleanup.resolve };
+}
+
+/** Resolves after a successful todo result reaches the session; reminder supersession runs in that same step. */
+function todoResultHandled(): Promise<void> {
+	const handled = Promise.withResolvers<void>();
+	const onTodoResultDetails = TodoTracker.prototype.onTodoResultDetails;
+	vi.spyOn(TodoTracker.prototype, "onTodoResultDetails").mockImplementationOnce(function (
+		this: TodoTracker,
+		details: Record<string, unknown>,
+		toolCallId: string | undefined,
+	) {
+		const replanned = onTodoResultDetails.call(this, details, toolCallId);
+		handled.resolve();
+		return replanned;
+	});
+	return handled.promise;
+}
+
+/** A session whose first model request calls todo with `retryArgs`; later requests answer. */
+function todoRetrySession(manager: SessionManager, window: CommitWindow, retryArgs: Record<string, unknown>) {
+	const model = recordingModel(window);
+	const settings = { "retry.modelFallback": false, "todo.reminders": false, "tools.xdev": false };
+	const todo = new TodoTool({
+		cwd: manager.getCwd(),
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated(settings),
+		getTodoPhases: () => session.getTodoPhases(),
+		setTodoPhases: next => session.setTodoPhases(next),
+	});
+	const { session, modelRegistry } = createTestSession({
+		sessionManager: manager,
+		agent: { convertToLlm },
+		settings,
+		tools: [todo as unknown as AgentTool],
+		mock: {
+			handler: context => {
+				const answer = model.answer(context);
+				return model.requests.length === 1
+					? { content: [{ type: "toolCall", name: "todo", arguments: retryArgs, id: "held-reminder-retry" }] }
+					: answer;
+			},
+		},
+	});
+	session.setTodoPhases([{ name: "Build", tasks: [{ content: "Write code", status: "in_progress" }] }]);
+	return { session, modelRegistry, model };
 }
 
 /** Lets one missing-key failure unwind while the other drains are still held at their lookups. */
@@ -2604,6 +2652,104 @@ describe("AgentSession: interleavings at the branch window", () => {
 		},
 		30_000,
 	);
+
+	it.each(["fails", "is dropped"] as const)(
+		"filter put-back: an exact todo retry supersedes the reminder a hidden take holds when the take %s",
+		async outcome => {
+			const { manager, abandoned } = await seededSessionFile();
+			const dropped = outcome === "is dropped";
+			const window = dropped ? holdDrainWindow() : noWindow;
+			const retryArgs = { op: "append", phase: "Build", items: ["Add tests"] };
+			const { session, modelRegistry, model } = todoRetrySession(manager, window, retryArgs);
+			const reminderText = "The same todo append failed before";
+			const branched = dropped ? rejection(session.branch(abandoned)) : undefined;
+			if (branched) await reached(window.reached, "the branch to stop at its recorder drain");
+			const key = dropped ? holdNextKeyLookup(modelRegistry) : holdMissingKey(modelRegistry);
+			session.queueDeferredMessage({
+				role: "custom",
+				customType: "todo-error-reminder",
+				content: reminderText,
+				display: false,
+				details: { toolName: "todo", attemptedOp: "append", attemptedArgs: retryArgs },
+				timestamp: Date.now(),
+			});
+			await reached(key.reached, "the hidden drain to take the todo reminder");
+			if (branched) {
+				expectNoRunInWindow(session, model);
+				window.release();
+				await reached(branched, "the branch to replace the drain's transcript while it holds the reminder");
+				expect(await branched).toBeUndefined();
+			}
+
+			const handled = todoResultHandled();
+			// The retry runs as its own Agent run while the drain still holds the reminder.
+			const retried = rejection(session.agent.prompt(userAgentMessage("Call todo again with the same append")));
+			await reached(handled, "the exact todo retry to reach reminder supersession");
+			await reached(retried, "the retry run to finish while the drain holds the reminder");
+			expect(await retried).toBeUndefined();
+			if ("fail" in key) key.fail();
+			else key.release();
+			await reached(session.waitForIdle(), "the hidden drain to settle after the retry");
+			expect(session.queuedMessageCount).toBe(0);
+
+			await reached(session.prompt(AFTER), "the next explicit prompt after the superseded reminder");
+			await reached(session.waitForIdle(), "the next explicit turn to settle");
+			expectNoClaimsInWindow(model);
+			expect(model.requests).toHaveLength(3);
+			expect(model.texts()[2]).toContain(AFTER);
+			expect(model.texts()[2]).not.toContain(reminderText);
+		},
+		30_000,
+	);
+
+	it("filter put-back: a corrected todo retry supersedes the older held reminder, not a newer queued one", async () => {
+		const { manager } = await seededSessionFile();
+		const retryArgs = { op: "append", phase: "Build", items: ["Add tests"] };
+		const { session, modelRegistry, model } = todoRetrySession(manager, noWindow, retryArgs);
+		const olderText = "The older todo append failed without items";
+		const newerText = "The newer todo append failed with an empty item";
+		const key = holdMissingKey(modelRegistry);
+		session.queueDeferredMessage({
+			role: "custom",
+			customType: "todo-error-reminder",
+			content: olderText,
+			display: false,
+			details: { toolName: "todo", attemptedOp: "append", attemptedArgs: { op: "append", phase: "Build" } },
+			timestamp: Date.now(),
+		});
+		await reached(key.reached, "the hidden drain to take the older reminder");
+		// Queued while the drain sets up, so it stays queued and starts no second drain.
+		const queued = session.sendCustomMessage(
+			{
+				customType: "todo-error-reminder",
+				content: newerText,
+				display: false,
+				details: {
+					toolName: "todo",
+					attemptedOp: "append",
+					attemptedArgs: { op: "append", phase: "Build", items: [""] },
+				},
+			},
+			{ deliverAs: "nextTurn" },
+		);
+		expect(await queued).toBe(false);
+
+		const handled = todoResultHandled();
+		const retried = rejection(session.agent.prompt(userAgentMessage("Call todo with the corrected append")));
+		await reached(handled, "the corrected todo retry to reach reminder supersession");
+		await reached(retried, "the retry run to finish while the drain holds the older reminder");
+		expect(await retried).toBeUndefined();
+		key.fail();
+		await reached(session.waitForIdle(), "the hidden drain to fail after the corrected retry");
+
+		await reached(session.prompt(AFTER), "the next explicit prompt to take the remaining reminder");
+		await reached(session.waitForIdle(), "the next explicit turn to settle");
+		expect(model.requests).toHaveLength(3);
+		const request = model.texts()[2] ?? [];
+		expect(request).toContain(AFTER);
+		expect(request.filter(text => text === newerText)).toHaveLength(1);
+		expect(request).not.toContain(olderText);
+	}, 30_000);
 
 	it("branch: two failed hidden batches are restored in reverse failure order when the branch throws", async () => {
 		const { manager, abandoned } = await seededSessionFile();
