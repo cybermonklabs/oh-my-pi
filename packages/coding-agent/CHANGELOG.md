@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Fixed whole-id `--resume` scanning unrelated session histories, and `--session-id` creating a second session under an id a local saved session already carries: one with a custom filename such as `current.jsonl`, one whose generated filename records another id, or one still in the project's legacy session directory
 - Fixed `/tree`'s Branches graph and the rewind page's branch map counting usage records, sampling changes and extension state (subagent spend, session exits) as branches, which buried a session's real branches under dozens of empty "nothing new yet" lanes
 - Fixed the rewind page's sibling column stopping at a prompt when a usage record was journaled under it after the reply
 

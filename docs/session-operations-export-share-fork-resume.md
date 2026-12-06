@@ -445,10 +445,32 @@ With an argument:
 
 1. If value looks like path (`/`, `\`, or `.jsonl`), open directly. A path that does not exist fails with `Session "<path>" not found.` rather than creating a session there.
 2. Else `resolveResumableSession(...)` searches:
-   - current scope (`SessionManager.list(cwd, sessionDir)`)
-   - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
+   - the active session directory, or the current project's default directory
+   - global sessions only when no explicit `sessionDir` was provided
 3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`.
 4. When nothing matches, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
+
+`--session-id <uuid>` uses the same local-first resume selection for a saved id.
+In the local session directory, a file counts as a saved session of the id when
+its name records the id, or when its header carries exactly that id under any
+name: `current.jsonl`, or a generated name that records another id. A header id
+that only begins with the UUID is another session. A saved id is reopened rather
+than creating a second session under it, and `--fork`, `--no-session` and RPC
+`new_session` refuse it. A local match takes precedence over a generated-name
+copy in another project; other projects are still checked by filename only.
+Without `--session-dir`, a launch that writes migrates the project's legacy
+session directory before this check, so a session still saved there is found.
+`--no-session` checks the current directory name and moves nothing.
+
+For a whole UUID, lookup reads headers newest-modified first and reads the
+transcript only after selecting a match. Modification times equal to the
+millisecond are ordered by the header's creation time, then by path, as in
+session listings. Such an equal-time group needs all its headers before
+selection; older groups are
+skipped after a match. Header ids and filename matches both count, including a
+header whose id differs from its generated filename. A local match prevents a
+global lookup. The existing one-time session-directory migration still runs
+before default-directory lookup.
 
 Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 4. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
 
