@@ -760,8 +760,15 @@ function todoResultHandled(): Promise<void> {
 	return handled.promise;
 }
 
-/** A session whose first model request calls todo with `retryArgs`; later requests answer. */
-function todoRetrySession(manager: SessionManager, window: CommitWindow, retryArgs: Record<string, unknown>) {
+/**
+ * A session whose first model requests call todo with each of `todoCalls` in turn, a pending call once its arguments
+ * arrive; later requests answer.
+ */
+function todoRetrySession(
+	manager: SessionManager,
+	window: CommitWindow,
+	...todoCalls: Array<Record<string, unknown> | Promise<Record<string, unknown>>>
+) {
 	const model = recordingModel(window);
 	const settings = { "retry.modelFallback": false, "todo.reminders": false, "tools.xdev": false };
 	const todo = new TodoTool({
@@ -779,10 +786,12 @@ function todoRetrySession(manager: SessionManager, window: CommitWindow, retryAr
 		settings,
 		tools: [todo as unknown as AgentTool],
 		mock: {
-			handler: context => {
+			handler: async context => {
 				const answer = model.answer(context);
-				return model.requests.length === 1
-					? { content: [{ type: "toolCall", name: "todo", arguments: retryArgs, id: "held-reminder-retry" }] }
+				const request = model.requests.length;
+				const call = todoCalls[request - 1];
+				return call
+					? { content: [{ type: "toolCall", name: "todo", arguments: await call, id: `todo-call-${request}` }] }
 					: answer;
 			},
 		},
@@ -2583,7 +2592,7 @@ describe("AgentSession: interleavings at the branch window", () => {
 		30_000,
 	);
 
-	it.each(["fails", "succeeds"] as const)(
+	it.each(["fails", "finishes setup"] as const)(
 		"filter put-back: abort preserves a held advisor card exactly once when its late drain %s",
 		async outcome => {
 			const { manager } = await seededSessionFile();
@@ -2624,8 +2633,8 @@ describe("AgentSession: interleavings at the branch window", () => {
 			if ("fail" in key) key.fail();
 			else key.release();
 			await reached(session.waitForIdle(), "the late drain and advice persistence to settle");
-			expect(claims).toEqual(outcome === "fails" ? [] : ["prompt"]);
-			expect(model.requests).toHaveLength(outcome === "fails" ? 0 : 1);
+			expect(claims).toEqual([]);
+			expect(model.requests).toHaveLength(0);
 			expect(displayed).toEqual([expect.objectContaining({ display: true, attribution: "agent" })]);
 			expect(session.queuedMessageCount).toBe(0);
 			await reached(manager.flush(), "the advisor card's transcript entry to reach disk");
@@ -2633,11 +2642,10 @@ describe("AgentSession: interleavings at the branch window", () => {
 				.split("\n")
 				.filter(line => line.includes(advice));
 			expect(persisted).toHaveLength(1);
-			if (outcome === "succeeds") expect(model.texts()[0]?.filter(text => text === advice)).toHaveLength(1);
 
 			await reached(session.prompt(AFTER), "the next explicit prompt to use the advice once");
 			await reached(session.waitForIdle(), "the next explicit turn and its transcript to settle");
-			expect(model.requests).toHaveLength(outcome === "fails" ? 1 : 2);
+			expect(model.requests).toHaveLength(1);
 			expect(
 				model
 					.texts()
@@ -2749,6 +2757,295 @@ describe("AgentSession: interleavings at the branch window", () => {
 		expect(request).toContain(AFTER);
 		expect(request.filter(text => text === newerText)).toHaveLength(1);
 		expect(request).not.toContain(olderText);
+	}, 30_000);
+
+	it("filter put-back: a todo retry in a claimed hidden turn supersedes the reminder its run queued, not the one it delivered", async () => {
+		const { manager } = await seededSessionFile();
+		const failedArgs = { op: "append", phase: "Build" };
+		const correctedArgs = { ...failedArgs, items: ["Add tests"] };
+		const queuedAgain = Promise.withResolvers<void>();
+		const corrected = queuedAgain.promise.then(() => correctedArgs);
+		const { session, model } = todoRetrySession(manager, noWindow, failedArgs, corrected);
+		const sendCustomMessage = session.sendCustomMessage.bind(session);
+		vi.spyOn(session, "sendCustomMessage").mockImplementation(async (message, options) => {
+			const sent = await sendCustomMessage(message, options);
+			// The failed append's reminder is queued before the model makes the corrected append.
+			if (typeof message !== "string" && message.customType === "todo-error-reminder") queuedAgain.resolve();
+			return sent;
+		});
+		const deliveredText = "The todo append failed without items";
+		session.queueDeferredMessage({
+			role: "custom",
+			customType: "todo-error-reminder",
+			content: deliveredText,
+			display: false,
+			details: { toolName: "todo", attemptedOp: "append", attemptedArgs: failedArgs },
+			timestamp: Date.now(),
+		});
+		await reached(session.waitForIdle(), "the hidden turn to deliver the reminder, fail again and then succeed");
+		expect(claims).toEqual(["prompt"]);
+		expect(model.requests).toHaveLength(3);
+		expect(model.texts()[0]).toContain(deliveredText);
+
+		await reached(session.prompt(AFTER), "the next explicit prompt after the corrected append");
+		await reached(session.waitForIdle(), "the next explicit turn to settle");
+		expect(model.requests).toHaveLength(4);
+		const request = model.texts()[3] ?? [];
+		expect(request).toContain(AFTER);
+		expect(request.filter(text => text.includes("Fix the todo payload and call todo again"))).toHaveLength(0);
+	}, 30_000);
+
+	it("filter put-back: a hidden take that claims after a corrected todo retry sends the newer reminder, not the superseded one", async () => {
+		const { manager } = await seededSessionFile();
+		const retryArgs = { op: "append", phase: "Build", items: ["Add tests"] };
+		const { session, modelRegistry, model } = todoRetrySession(manager, noWindow, retryArgs);
+		const olderText = "The older todo append failed without items";
+		const newerText = "The newer todo append failed with an empty item";
+		const key = holdNextKeyLookup(modelRegistry);
+		session.queueDeferredMessage({
+			role: "custom",
+			customType: "todo-error-reminder",
+			content: olderText,
+			display: false,
+			details: { toolName: "todo", attemptedOp: "append", attemptedArgs: { op: "append", phase: "Build" } },
+			timestamp: Date.now(),
+		});
+		await reached(key.reached, "the hidden drain to take the older reminder and wait in setup");
+		// Queued after the take, so the drain's prompt takes it from the queue when its setup goes on.
+		const queued = session.sendCustomMessage(
+			{
+				customType: "todo-error-reminder",
+				content: newerText,
+				display: false,
+				details: {
+					toolName: "todo",
+					attemptedOp: "append",
+					attemptedArgs: { op: "append", phase: "Build", items: [""] },
+				},
+			},
+			{ deliverAs: "nextTurn" },
+		);
+		expect(await queued).toBe(false);
+
+		const handled = todoResultHandled();
+		const retried = rejection(session.agent.prompt(userAgentMessage("Call todo with the corrected append")));
+		await reached(handled, "the corrected todo retry to supersede the older held reminder");
+		await reached(retried, "the retry run to finish while the drain is still in setup");
+		expect(await retried).toBeUndefined();
+		key.release();
+		await reached(session.waitForIdle(), "the hidden drain to claim with what its take may still send");
+		expect(claims).toEqual(["prompt", "prompt"]);
+		expect(model.requests).toHaveLength(3);
+		const claimed = model.texts()[2] ?? [];
+		expect(claimed).not.toContain(olderText);
+		expect(claimed.filter(text => text === newerText)).toHaveLength(1);
+	}, 30_000);
+
+	it("filter put-back: a late hidden take whose only stop continuation abort removed claims no run", async () => {
+		const model = recordingModel(noWindow);
+		const { session, modelRegistry } = createTestSession({
+			agent: { convertToLlm },
+			settings: { "retry.modelFallback": false },
+			...model.options,
+		});
+		const cleanup = holdAbortCleanup(session);
+		const aborted = session.abort();
+		await reached(cleanup.reached, "abort to finish cancelling tasks before its stop-continuation filter");
+		const continuation = "A stop continuation a late take holds when abort removes it";
+		const key = holdNextKeyLookup(modelRegistry);
+		session.queueDeferredMessage({
+			role: "custom",
+			customType: "session-stop-continuation",
+			content: continuation,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		await reached(key.reached, "the late hidden drain to take the stop continuation and wait in setup");
+		cleanup.release();
+		await reached(aborted, "abort's stop-continuation filter to run while the take waits in setup");
+		key.release();
+		await reached(session.waitForIdle(), "the late take to reach its claim with nothing left to send");
+		expect(claims).toEqual([]);
+		expect(model.requests).toHaveLength(0);
+
+		await reached(session.prompt(AFTER), "the next explicit prompt after the dropped take");
+		await reached(session.waitForIdle(), "the next explicit turn to settle");
+		expect(model.texts()).toEqual([[AFTER]]);
+	}, 30_000);
+
+	it("filter put-back: a filtered take that claims first cannot discard a fresh use of its object", async () => {
+		const model = recordingModel(noWindow);
+		const { session, modelRegistry } = createTestSession({
+			agent: { convertToLlm },
+			settings: { "retry.modelFallback": false },
+			...model.options,
+		});
+		const cleanup = holdAbortCleanup(session);
+		const aborted = session.abort();
+		await reached(cleanup.reached, "abort to finish cancellation before the stop-continuation filter");
+		const continuation = {
+			role: "custom" as const,
+			customType: "session-stop-continuation",
+			content: "A stop continuation reused after abort filtered its earlier occurrence",
+			display: false,
+			attribution: "agent" as const,
+			timestamp: Date.now(),
+		};
+		const oldKey = holdNextKeyLookup(modelRegistry);
+		session.queueDeferredMessage(continuation);
+		await reached(oldKey.reached, "the old take to hold its occurrence before the filter");
+		cleanup.release();
+		await reached(aborted, "abort to filter only the occurrence already held");
+		const freshKey = holdNextKeyLookup(modelRegistry);
+		session.queueDeferredMessage(continuation);
+		await reached(freshKey.reached, "the fresh take to hold a later occurrence of the exact same object");
+		const oldClaim = Promise.withResolvers<boolean>();
+		const prompt = TurnRecovery.prototype.promptAgentWithIdleRetry;
+		vi.spyOn(TurnRecovery.prototype, "promptAgentWithIdleRetry").mockImplementationOnce(async function (
+			this: TurnRecovery,
+			...args
+		) {
+			const sent = await prompt.call(this, ...args);
+			oldClaim.resolve(sent);
+			return sent;
+		});
+		oldKey.release();
+		await reached(oldClaim.promise, "the old take's claim to drop its filtered occurrence");
+		expect(await oldClaim.promise).toBe(false);
+		expect(claims).toEqual([]);
+		freshKey.release();
+		await reached(session.waitForIdle(), "the fresh take to deliver its occurrence");
+		expect(claims).toEqual(["prompt"]);
+		expect(model.texts()).toEqual([[continuation.content]]);
+	}, 30_000);
+
+	it("filter put-back: abort preserves a held advisor card once while the mixed take claims only its other input", async () => {
+		const { manager } = await seededSessionFile();
+		const model = recordingModel(noWindow);
+		const { session, modelRegistry } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			settings: { "retry.modelFallback": false },
+			...model.options,
+		});
+		const advice = "Advice abort moves out of a mixed hidden take";
+		const other = "The other input of the mixed hidden take";
+		const displayed: AgentMessage[] = [];
+		session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "custom" &&
+				event.message.customType === "advisor" &&
+				event.message.content === advice
+			) {
+				displayed.push(event.message);
+			}
+		});
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		expect(
+			await session.sendCustomMessage(
+				{ customType: "advisor", content: advice, display: true, attribution: "agent" },
+				{ deliverAs: "nextTurn", triggerTurn: true },
+			),
+		).toBe(false);
+		expect(displayed).toEqual([]);
+		const cleanup = holdAbortCleanup(session);
+		const aborted = session.abort();
+		await reached(cleanup.reached, "abort to finish task cancellation before moving advisor cards");
+		const key = holdNextKeyLookup(modelRegistry);
+		queueDeferredProbe(session, other);
+		await reached(key.reached, "the hidden drain to hold the queued advisor and its other input together");
+		cleanup.release();
+		await reached(aborted, "abort to move the held advisor card out of the mixed take");
+		key.release();
+		await reached(session.waitForIdle(), "the mixed take to claim and advice preservation to settle");
+		expect(claims).toEqual(["prompt"]);
+		expect(model.requests).toHaveLength(1);
+		expect(model.texts()[0]).toContain(other);
+		expect(model.texts()[0]).not.toContain(advice);
+		expect(displayed).toEqual([expect.objectContaining({ display: true, attribution: "agent" })]);
+		expect(session.queuedMessageCount).toBe(0);
+		await reached(manager.flush(), "the preserved advisor card to reach disk");
+		expect(
+			(await sessionFileText(session.sessionFile)).split("\n").filter(line => line.includes(advice)),
+		).toHaveLength(1);
+
+		await reached(session.prompt(AFTER), "the next explicit prompt to use the preserved advice once");
+		await reached(session.waitForIdle(), "the next explicit turn to settle");
+		expect(model.requests).toHaveLength(2);
+		expect(model.texts()[1]?.filter(text => text === advice)).toHaveLength(1);
+		expect(displayed).toHaveLength(1);
+		await reached(manager.flush(), "the next turn's transcript to reach disk");
+		expect(
+			(await sessionFileText(session.sessionFile)).split("\n").filter(line => line.includes(advice)),
+		).toHaveLength(1);
+	}, 30_000);
+
+	it("filter put-back: abort's advisor move leaves a late turn's already claimed card in its request only", async () => {
+		const { manager } = await seededSessionFile();
+		const model = recordingModel(noWindow);
+		const advice = "Advice delivered before abort reaches its advisor move";
+		const reply = holdReply(model, advice);
+		const { session } = createTestSession({
+			sessionManager: manager,
+			agent: { convertToLlm },
+			settings: { "retry.modelFallback": false },
+			mock: reply.mock,
+		});
+		const external = vi.spyOn(session.agent, "emitExternalEvent");
+		const displayed: AgentMessage[] = [];
+		session.subscribe(event => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "custom" &&
+				event.message.customType === "advisor" &&
+				event.message.content === advice
+			) {
+				displayed.push(event.message);
+			}
+		});
+		const cleanup = holdAbortCleanup(session);
+		const aborted = session.abort();
+		await reached(cleanup.reached, "abort to finish cancellation before a late hidden turn claims");
+		session.queueDeferredMessage({
+			role: "custom",
+			customType: "advisor",
+			content: advice,
+			display: true,
+			attribution: "agent",
+			timestamp: Date.now(),
+		});
+		await reached(reply.reached, "the hidden turn to claim its advisor card and reach the provider");
+		expect(claims).toEqual(["prompt"]);
+		expect(model.texts()[0]?.filter(text => text === advice)).toHaveLength(1);
+		cleanup.release();
+		await reached(aborted, "abort's advisor-card move to run after the hidden turn has claimed");
+		expect(session.agent.state.isStreaming).toBe(true);
+		reply.release();
+		await reached(session.waitForIdle(), "the claimed hidden turn to settle after the advisor-card move");
+		expect(model.requests).toHaveLength(1);
+		expect(displayed).toEqual([expect.objectContaining({ display: true, attribution: "agent" })]);
+		// The claim emits its own message event. Preserved advice would emit a separate external message event.
+		expect(
+			external.mock.calls.filter(
+				([event]) =>
+					event.type === "message_end" &&
+					event.message.role === "custom" &&
+					event.message.customType === "advisor" &&
+					event.message.content === advice,
+			),
+		).toHaveLength(0);
+		await reached(manager.flush(), "the claimed advisor card to reach disk");
+		expect(
+			(await sessionFileText(session.sessionFile)).split("\n").filter(line => line.includes(advice)),
+		).toHaveLength(1);
+
+		await reached(session.prompt(AFTER), "the next explicit prompt to use the delivered advice once");
+		await reached(session.waitForIdle(), "the next explicit turn to settle");
+		expect(model.requests).toHaveLength(2);
+		expect(model.texts()[1]?.filter(text => text === advice)).toHaveLength(1);
+		expect(displayed).toHaveLength(1);
 	}, 30_000);
 
 	it("branch: two failed hidden batches are restored in reverse failure order when the branch throws", async () => {
