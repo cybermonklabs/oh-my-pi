@@ -10297,13 +10297,17 @@ const HIDDEN_NOTICE = "The workspace was recreated: files outside the repository
 
 /**
  * Runs a session on the gateway's claude-opus-5-5 whose extension adds {@link HIDDEN_NOTICE} to the first prompt's run
- * and to no later one. `failFirst` makes the first prompt, whose reply ends empty; the session prompts again, and a
- * process that reopens its session file prompts once more. The gateway answers with `reply` of each request's number.
+ * and to no later one. `failFirst` makes the first prompt, whose reply ends empty, leaving the live context ending on
+ * `liveTail` (that empty reply unless given); the session prompts again, and a process that reopens its session file
+ * prompts once more. The gateway answers with `reply` of each request's number; `settings` add to the processes'
+ * settings.
  */
 async function promptsAfterEmptyReply(
 	reply: (turn: number) => Response,
 	failFirst: (session: AgentSession) => Promise<void>,
 	next: (session: AgentSession) => Promise<unknown> = session => session.prompt("next task"),
+	settings: Record<string, unknown> = {},
+	liveTail: Record<string, unknown> = { role: "assistant", content: [] },
 ): Promise<MessagesRequest[]> {
 	using dir = TempDir.createSync("@pi-prefix-causes-hidden-role-");
 	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
@@ -10329,7 +10333,7 @@ async function promptsAfterEmptyReply(
 				sessionManager,
 				authStorage,
 				modelRegistry,
-				settings: Settings.isolated({ "providers.cacheRetention": "long", "retry.enabled": false }),
+				settings: Settings.isolated({ "providers.cacheRetention": "long", "retry.enabled": false, ...settings }),
 				model,
 				toolNames: ["read"],
 				contextFiles: [],
@@ -10345,7 +10349,7 @@ async function promptsAfterEmptyReply(
 		const manager = SessionManager.create(dir.path(), dir.join("sessions"));
 		await openProcess(manager, async session => {
 			await failFirst(session);
-			expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", content: [] });
+			expect(session.agent.state.messages.at(-1)).toMatchObject(liveTail);
 			await next(session);
 		});
 		const sessionFile = manager.getSessionFile();
@@ -10433,6 +10437,43 @@ it("O10: a hidden message keeps its role when another hidden message starts the 
 	);
 	expectNoticeKeepsRole(requests);
 }, 60_000);
+
+// With context promotion and compaction off, a reply that only thought and stopped at its output limit has no recovery:
+// the live context drops it, while the session file keeps it, and a resumed process's request leaves it out with a
+// stand-in turn after the notice. The next live request must send the notice and that stand-in as the resumed one
+// does, as the request that cached the notice sent it, with the append-only layout (whose log holds the notice as the
+// first request sent it) and without it.
+it.each([
+	["in the append-only layout", { "provider.appendOnlyContext": "on" }],
+	["without the append-only layout", { "provider.appendOnlyContext": "off" }],
+] as const)(
+	"O10: a hidden message keeps its role after a reply that only thought and stopped at its output limit, %s",
+	async (_layout, layoutSettings) => {
+		const requests = await promptsAfterEmptyReply(
+			turn =>
+				turn === 1
+					? streamedAnswer(
+							turn,
+							{ type: "thinking", thinking: "" },
+							[
+								{ type: "thinking_delta", thinking: "Planning the whole task." },
+								{ type: "signature_delta", signature: "sig_length_stop" },
+							],
+							"max_tokens",
+						)
+					: answer(turn, { cacheWriteTokens: 100 }),
+			async session => {
+				await session.prompt("task");
+			},
+			undefined,
+			{ "compaction.enabled": false, "contextPromotion.enabled": false, ...layoutSettings },
+			// Precondition: the live context dropped the cut-off reply.
+			{ role: "custom", customType: "workspace-notice" },
+		);
+		expectNoticeKeepsRole(requests);
+	},
+	60_000,
+);
 
 // The user stops the first turn after its reply wrote text. A resumed process's rebuild leaves that reply out of the
 // conversation, but the reply was not empty: neither a resumed main turn nor a resumed side request (whose trailing
