@@ -66,6 +66,89 @@ pub use crate::sys::{
 	},
 };
 
+/// The error that ends `execvp`'s `PATH` search at a candidate whose `stat`
+/// failed with it: glibc goes on to the next entry after a missing file
+/// (`ENOENT`, `ENOTDIR`, `ESTALE`, `ENODEV`, `ETIMEDOUT`) or `EACCES`, and
+/// stops at any other (`ELOOP`, `ENAMETOOLONG`), which `execvp` returns.
+#[cfg(unix)]
+pub(crate) fn execvp_fatal(err: &std::io::Error) -> Option<i32> {
+	err.raw_os_error().filter(|&errno| {
+		!matches!(
+			errno,
+			libc::ENOENT
+				| libc::ENOTDIR
+				| libc::ESTALE
+				| libc::ENODEV
+				| libc::ETIMEDOUT
+				| libc::EACCES
+		)
+	})
+}
+
+/// No search stands for `execvp`'s off Unix.
+#[cfg(not(unix))]
+#[allow(dead_code, reason = "stub for target-independent callers; unused without one")]
+pub(crate) const fn execvp_fatal(_err: &std::io::Error) -> Option<i32> {
+	None
+}
+
+/// What `execvp` fails with when no `PATH` candidate runs, as glibc ends
+/// its search: `EACCES` once a candidate was `denied`, else the `last`
+/// candidate's error (one it passed over, such as `ENOTDIR`), else `ENOENT`,
+/// as when nothing has the name. `EACCES` and `ENOENT` come as their kinds
+/// alone ([`PermissionDenied`](std::io::ErrorKind::PermissionDenied),
+/// [`NotFound`](std::io::ErrorKind::NotFound)), with no OS error number.
+pub(crate) fn execvp_end(denied: bool, last: Option<i32>) -> std::io::Error {
+	match (denied, last) {
+		(true, _) => std::io::ErrorKind::PermissionDenied.into(),
+		(false, Some(errno)) => std::io::Error::from_raw_os_error(errno),
+		(false, None) => std::io::ErrorKind::NotFound.into(),
+	}
+}
+
+/// Whether `execvp`'s `PATH` search passes over the entry `dir`: one of
+/// [`PATH_MAX`] bytes or more, which the C library's buffer for a candidate
+/// cannot hold. musl's `execvp` skips it and goes on to the next entry.
+/// glibc's passes over it too when another entry follows, but then tries the
+/// current directory in its place (its `continue` leaves the search on the
+/// `:`); the searches here skip it as musl's does. After the last entry the
+/// search ends as after any other ([`execvp_end`]): the error the earlier
+/// entries left. Off Unix no search stands for `execvp`'s, and none is
+/// passed over.
+pub(crate) const fn execvp_skips(dir: &[u8]) -> bool {
+	cfg!(unix) && dir.len() >= PATH_MAX
+}
+
+/// Whether the path `dir/name` (with no `/` added where `dir` is empty or ends
+/// in one), `joined_len` bytes long as this engine joins it to the shell's
+/// working directory, is too long only because of that join: `joined_len` is
+/// [`PATH_MAX`] bytes or more, while `dir/name` itself, the relative path
+/// `execve` gets and resolves from the working directory, is shorter, with no
+/// component over `NAME_MAX` (255 bytes). `dir` is a `PATH` entry and `name`
+/// the command's name, or `dir` is a name with a slash up to its last `/` and
+/// `name` the rest. A `stat` of the joined path fails with an `ENAMETOOLONG`
+/// that `execve` never meets, so the caller takes the path as a missing file.
+/// Where the caller does not join the path (an absolute one, or a URL path it
+/// keeps as it is), `joined_len` is no more than the length of `dir/name`, so
+/// the answer is no: that path keeps its `ENAMETOOLONG`, as does a relative
+/// one that is itself too long, as in `execve`. Off Unix the answer is no.
+pub(crate) fn cwd_overlong(dir: &[u8], name: &[u8], joined_len: usize) -> bool {
+	// Linux's and macOS's `NAME_MAX`.
+	const NAME_MAX: usize = 255;
+
+	if !cfg!(unix) || joined_len < PATH_MAX {
+		return false;
+	}
+	let relative_len = match dir {
+		[] => name.len(),
+		[.., b'/'] => dir.len() + name.len(),
+		_ => dir.len() + 1 + name.len(),
+	};
+	relative_len < PATH_MAX
+		&& name.len() <= NAME_MAX
+		&& dir.split(|&b| b == b'/').all(|part| part.len() <= NAME_MAX)
+}
+
 /// The C library's `PATH_MAX`, which zsh sizes path buffers by. Windows has
 /// no such limit for the engine's paths, so it takes Linux's.
 #[cfg(unix)]
