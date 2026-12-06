@@ -292,9 +292,15 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e)
 			const output = capturePrintOutput();
 			const sessionManager = SessionManager.inMemory();
 			seedTurns(sessionManager, rows.sol, 1);
-			const { live, requests } = await rows.start({ model: rows.sol, sessionManager }, {}, (_model, _attempt, context) => ({
-				content: [JSON.stringify(context.messages.at(-1)).includes(SECOND) ? "the second prompt's answer" : "an answer"],
-			}));
+			const { live, requests } = await rows.start(
+				{ model: rows.sol, sessionManager },
+				{},
+				(_model, _attempt, context) => ({
+					content: [
+						JSON.stringify(context.messages.at(-1)).includes(SECOND) ? "the second prompt's answer" : "an answer",
+					],
+				}),
+			);
 			const cooldownEnd = Date.now() + HOUR_MS;
 			rows.registry.suppressSelector(SOL_ROUTE, cooldownEnd);
 			// The cooldown ends as the first prompt's run is stopped.

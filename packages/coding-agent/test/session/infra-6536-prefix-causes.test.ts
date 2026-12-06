@@ -45,6 +45,7 @@ import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "@oh-my-pi/pi-codin
 import { cfgCompactionThresholdTokens } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { buildSessionContextView } from "@oh-my-pi/pi-coding-agent/session/context-view";
 import { isEmptyErrorTurn } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { ModelCooldownError } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryEnabled } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -4384,6 +4385,7 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				await Bun.write(dir.join("models.yml"), gatewayModelsYml());
 				const health = { reserve: false };
 				const events: string[] = [];
+				const endStops: unknown[] = [];
 				const warnings: string[] = [];
 				const warn = vi.spyOn(logger, "warn").mockImplementation((message: string) => {
 					warnings.push(message);
@@ -4392,8 +4394,14 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 				let stateRefusals = -1;
 				let entryRefusals = -1;
 				let hadBuiltIn = false;
+				let resumeError: unknown;
+				// What queueForCell queued, and where it was once the stopped run settled.
+				const queuedText = queue === "steer" ? "queued user steer" : "queued user follow-up";
+				const holdsQueued = (message: AgentMessage) => JSON.stringify(message).includes(queuedText);
+				let queuedInState = false;
+				let queuedStillQueued = false;
 
-				const { requests } = await runProcess(
+				const { requests, sessionFile } = await runProcess(
 					dir,
 					undefined,
 					async session => {
@@ -4411,12 +4419,19 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 							if (event.type === "agent_start" || event.type === "turn_start" || event.type === "agent_end") {
 								events.push(event.type);
 							}
+							if (event.type === "agent_end") endStops.push(event.stop);
 						});
-						await session.resume();
+						resumeError = await session.resume().then(
+							() => undefined,
+							(error: unknown) => error,
+						);
 						await session.waitForIdle();
 						stateRefusals = refusalTurnsIn(session.messages);
 						entryRefusals = persistedRefusalTurns(session);
-						assertQueuePreserved(session, queue);
+						queuedInState = session.messages.some(holdsQueued);
+						queuedStillQueued = [...session.agent.peekSteeringQueue(), ...session.agent.peekFollowUpQueue()].some(
+							holdsQueued,
+						);
 					},
 					{
 						extensions: [],
@@ -4429,10 +4444,29 @@ describe("an extension's before_agent_start system prompt at every kind of run s
 
 				expect(hadBuiltIn).toBe(true);
 				expect(requests).toHaveLength(1);
-				expect(events).toEqual([]);
-				expect(warnings).toContain("agent.continue failed after scheduling");
+				// The base's 4fedb9d5 ("one result for a no_route refusal before a run") made a resume's refused
+				// continuation the run's: the run starts, its route hook ends it with the usage check's `no_route` stop
+				// before any request, and resume() rejects with that stop. Before it, the check threw before any run
+				// started ("agent.continue failed after scheduling") and resume() resolved.
+				const stop = resumeError instanceof ModelCooldownError ? resumeError.stop : undefined;
+				expect(resumeError).toBeInstanceOf(ModelCooldownError);
+				expect(stop).toMatchObject({ code: "no_route", retryable: false, route: "anthropic/claude-opus-5-5" });
+				expect(stop?.reason).toStartWith("Usage preflight blocked: reserve reached for anthropic/claude-opus-5-5");
+				expect(events).toEqual(["agent_start", "agent_end"]);
+				// The run's `agent_end` carries the stop resume() rejects with.
+				expect(endStops).toEqual([stop]);
+				expect(warnings).not.toContain("agent.continue failed after scheduling");
 				expect(stateRefusals).toBe(0);
 				expect(entryRefusals).toBe(0);
+				// The stopped run records the queued user input in the state and the session file, as a route stop does.
+				if (queue !== "empty") {
+					const stored = (await SessionManager.open(sessionFile)).buildSessionContext().messages;
+					expect({ queuedInState, queuedStillQueued, queuedInFile: stored.some(holdsQueued) }).toEqual({
+						queuedInState: true,
+						queuedStillQueued: false,
+						queuedInFile: true,
+					});
+				}
 			},
 			60_000,
 		);

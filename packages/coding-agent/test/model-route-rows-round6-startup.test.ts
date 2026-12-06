@@ -186,8 +186,8 @@ describe("c-member-tests rows: review round 6, startup", () => {
 			tasks: [{ agent: "task", name: "Child", task: "Inspect the target." }],
 		});
 
-		expect(dispatched.map(options => ({ parent: options.parentActiveModelPattern, model: options.modelOverride }))).toEqual([
-			{ parent: cerebras, model: [cerebras] },
-		]);
+		expect(
+			dispatched.map(options => ({ parent: options.parentActiveModelPattern, model: options.modelOverride })),
+		).toEqual([{ parent: cerebras, model: [cerebras] }]);
 	});
 });

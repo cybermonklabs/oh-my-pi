@@ -1847,7 +1847,8 @@ export async function buildSessionOptions(
 					)
 				: scopedModels.find(scopedModel => scopedModel.model.id.toLowerCase() === remembered.toLowerCase());
 			if (rememberedModel) {
-				options.model = rememberedModel.model;
+				// The role's own model: a role naming an `@upstream` pin of a scoped model starts on that route.
+				options.model = rememberedResolvedModel ?? rememberedModel.model;
 				options.rebindModelAfterDiscovery = true;
 				// Apply explicit thinking level from remembered role value
 				if (!parsed.thinking && rememberedSpec.explicitThinkingLevel && rememberedSpec.thinkingLevel) {
