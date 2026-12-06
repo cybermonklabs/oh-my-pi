@@ -156,6 +156,7 @@ async function setup(responses: MockHandler[], answer: Answer, options: Options 
 	const eventBus = new EventBus();
 	const first = await loadExtensionFromFactory(
 		pi => {
+			// turn_id counts turns only while a turn_end handler is registered.
 			if (options.listenTurnEnd) pi.on("turn_end", () => {});
 			pi.on("session_stop", async event => {
 				// Record completion, not entry, so the order assertion verifies that the host awaits the handler.
@@ -909,6 +910,25 @@ function register(row: Case, control = false): void {
 
 for (const [route, row] of Object.entries(routes))
 	register(row, route === "normal" || route === "no-assistant-message");
+register({
+	name: "stop before the first model request refuses continuation but notifies",
+	continuation: "refused",
+	async drive(answer) {
+		const f = await setup([reply(NEXT)], answer);
+		let stopped = false;
+		cleanups.push(
+			f.session.agent.addBeforeModelCall(() => {
+				if (stopped) return;
+				stopped = true;
+				return { stop: true, reason: "Stop before the first request." };
+			}),
+		);
+		// The handler answers the end that has no reply.
+		f.arm("");
+		await prompt(f);
+		await verifyRefused(f, answer, 0, "");
+	},
+});
 for (const family of ["openai-responses", "anthropic-messages"] as const) {
 	register({
 		name: `${family} notifies while speculative handoff is pending`,
@@ -1044,19 +1064,64 @@ it.each(settleCompactionStops)("passes the compacted history after %s", async ro
 	const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
 	expect(f.session.messages).toContainEqual(summary);
 	expect(messagesAtStop).toHaveLength(1);
-	expect(messagesAtStop[0]?.map(message => message.role)).toContain("compactionSummary");
 	expect(messagesAtStop[0]).toContainEqual(summary);
 	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
 });
 
+it("passes the compacted history after a successful yield whose compaction resumes the goal", async () => {
+	const messagesAtStop: AgentMessage[][] = [];
+	const f = await setup(
+		[
+			reply(SEED),
+			{ ...reply(TARGET, GRACE_BAND), content: [TARGET, toolCall], stopReason: "toolUse" },
+			reply(FOLLOW_UP),
+		],
+		"observe",
+		{
+			family: "anthropic-messages",
+			settings: {
+				"compaction.methodOrder": ["soft"],
+				"compaction.asyncEnabled": false,
+				"compaction.autoContinue": true,
+			},
+			tools: [yieldTool],
+			onStop: event => {
+				// Copy at the hook: the continuation's run appends to the live history afterwards.
+				if (assistantText(event.last_assistant_message) === TARGET) messagesAtStop.push([...event.messages]);
+			},
+		},
+	);
+	const removed = "Earlier context to summarize.";
+	await prompt(f, `${removed} `.repeat(400));
+	// An active goal lets the compaction resume a finished answer.
+	activateGoal(f);
+
+	const compact = holdSoftCompaction();
+	const turn = prompt(f);
+	try {
+		await reached(compact.started.promise, "the settle-time compaction request");
+	} finally {
+		compact.finish.resolve();
+		await turn;
+	}
+	await idle(f);
+
+	// The compaction's own continuation ran after the yield stop.
+	expect(f.mock.calls).toHaveLength(3);
+	expect(messagesAtStop).toHaveLength(1);
+	expect(messagesAtStop[0]).toContainEqual(expect.objectContaining({ role: "compactionSummary", summary: SUMMARY }));
+	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
+});
+
 /**
- * Holds the older yield stop's compaction check while something newer takes the session: a prompt's whole run,
+ * Holds the older stop's compaction check while something newer takes the session: a prompt's whole run,
  * a run started at the core without a prompt, or a prompt still preparing its run after it flushed a bash result.
+ * The older run ends on a successful yield, or on a normal stop whose handler answers `continue`.
  */
-async function overtakenYieldStop(
+async function overtakenStop(
 	newer: "prompt run" | "core run" | "prompt setup",
-	checkFails = false,
-): Promise<{ olderMessages: AgentMessage[]; events: Observation[] }> {
+	{ checkFails = false, older = "yield" }: { checkFails?: boolean; older?: "yield" | "normal stop" } = {},
+): Promise<{ olderMessages: AgentMessage[]; f: Fixture }> {
 	const olderMessages = Promise.withResolvers<AgentMessage[]>();
 	const newerStop = Promise.withResolvers<void>();
 	const f = await setup(
@@ -1064,11 +1129,12 @@ async function overtakenYieldStop(
 			() => {
 				// A user's bash result recorded while the run streams waits for the next prompt.
 				if (newer === "prompt setup") f.session.recordBashResult("echo note", bashNote);
-				return { content: [TARGET, toolCall], stopReason: "toolUse" };
+				return older === "yield" ? { content: [TARGET, toolCall], stopReason: "toolUse" } : reply(TARGET);
 			},
 			reply(NEXT),
+			reply(FOLLOW_UP),
 		],
-		"observe",
+		older === "yield" ? "observe" : "continue",
 		{
 			tools: [yieldTool],
 			onStop: event => {
@@ -1078,7 +1144,8 @@ async function overtakenYieldStop(
 			},
 		},
 	);
-	activateGoal(f);
+	// A yield stop checks compaction only for an active goal; a normal stop always does.
+	if (older === "yield") activateGoal(f);
 	const checkEntered = Promise.withResolvers<void>();
 	const checkRelease = gate<void>(undefined);
 	vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementationOnce(async () => {
@@ -1123,7 +1190,7 @@ async function overtakenYieldStop(
 		await Promise.all([turn, next]);
 	}
 	await idle(f);
-	return { olderMessages: messages, events: f.events };
+	return { olderMessages: messages, f };
 }
 
 const bashNote = {
@@ -1142,28 +1209,37 @@ function replies(messages: AgentMessage[]): string[] {
 }
 
 it("keeps a superseded yield stop's history separate from the newer reply", async () => {
-	const { olderMessages, events } = await overtakenYieldStop("prompt run");
+	const { olderMessages, f } = await overtakenStop("prompt run");
 	expect(replies(olderMessages)).toEqual([TARGET]);
-	expect(events).toContainEqual(end(TARGET));
+	expect(f.events).toContainEqual(end(TARGET));
 });
 
 it("keeps a superseded yield stop's history when its compaction check fails", async () => {
-	const { olderMessages, events } = await overtakenYieldStop("prompt run", true);
+	const { olderMessages, f } = await overtakenStop("prompt run", { checkFails: true });
 	expect(replies(olderMessages)).toEqual([TARGET]);
-	expect(events).toContainEqual(end(TARGET));
+	expect(f.events).toContainEqual(end(TARGET));
 });
 
 it("keeps a superseded yield stop's history when the newer run starts without a prompt", async () => {
-	const { olderMessages, events } = await overtakenYieldStop("core run");
+	const { olderMessages, f } = await overtakenStop("core run");
 	expect(replies(olderMessages)).toEqual([TARGET]);
-	expect(events).toContainEqual(end(TARGET));
+	expect(f.events).toContainEqual(end(TARGET));
 });
 
 it("keeps a yield stop off the history a newer prompt's setup writes", async () => {
-	const { olderMessages, events } = await overtakenYieldStop("prompt setup");
+	const { olderMessages, f } = await overtakenStop("prompt setup");
 	expect(olderMessages.map(message => message.role)).not.toContain("bashExecution");
 	expect(replies(olderMessages)).toEqual([TARGET]);
-	expect(events).toContainEqual(end(TARGET));
+	expect(f.events).toContainEqual(end(TARGET));
+});
+
+it("refuses a superseded normal stop's continuation when the newer run starts without a prompt", async () => {
+	const { f } = await overtakenStop("core run", { older: "normal stop" });
+	// The handler answered continue after the newer run took the session.
+	expect(f.mock.calls).toHaveLength(2);
+	expect(f.mock.calls.some((_, index) => requestContains(f, index, HIDDEN))).toBe(false);
+	expect(f.sessionEvents.filter(event => event.type === "agent_start")).toHaveLength(2);
+	expect(f.events).toContainEqual(end(TARGET));
 });
 
 it("drops deferred stop feedback when a new prompt is admitted during the hook", async () => {
@@ -1177,13 +1253,13 @@ it("drops deferred stop feedback when a new prompt is admitted during the hook",
 	const hookEntered = Promise.withResolvers<void>();
 	const hookRelease = gate<void>(undefined);
 	const emit = ExtensionRunner.prototype.emitSessionStop;
-	vi.spyOn(ExtensionRunner.prototype, "emitSessionStop").mockImplementationOnce(
-		async function (this: ExtensionRunner, event, options) {
+	const stopHook = vi
+		.spyOn(ExtensionRunner.prototype, "emitSessionStop")
+		.mockImplementationOnce(async function (this: ExtensionRunner, event, options) {
 			hookEntered.resolve();
 			await hookRelease.promise;
 			return emit.call(this, event, options);
-		},
-	);
+		});
 	const preflightEntered = Promise.withResolvers<void>();
 	const preflightRelease = gate<void>(undefined);
 	const restore = TurnRecovery.prototype.maybeRestoreRetryFallbackPrimary;
@@ -1204,8 +1280,8 @@ it("drops deferred stop feedback when a new prompt is admitted during the hook",
 	try {
 		await reached(preflightEntered.promise, "the new prompt's preflight");
 		hookRelease.resolve();
-		// The obsolete hook can enqueue a hidden prompt before client setup resumes.
-		await scheduler.wait(20);
+		// Let the obsolete hook finish, and enqueue any hidden prompt, before client setup resumes.
+		await stopHook.mock.results[0]?.value;
 	} finally {
 		preflightRelease.resolve();
 	}
@@ -1397,7 +1473,6 @@ it("passes the compacted history when the compaction's own continuation is dropp
 	expect(f.sessionEvents.findLast(event => event.type === "agent_end")).toMatchObject({ isTerminal: true });
 	const summary = expect.objectContaining({ role: "compactionSummary", summary: SUMMARY });
 	expect(messagesAtStop).toHaveLength(1);
-	expect(messagesAtStop[0]?.map(message => message.role)).toContain("compactionSummary");
 	expect(messagesAtStop[0]).toContainEqual(summary);
 	expect(JSON.stringify(messagesAtStop[0])).not.toContain(removed);
 });

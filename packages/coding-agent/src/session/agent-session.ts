@@ -5277,10 +5277,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.emitNotice("warning", `Post-turn maintenance failed: ${message}`, "agent-end");
 			if (!this.#settledAgentEnds.has(event)) {
 				// A superseded end keeps its own copy; the live array may hold the newer run's messages.
-				const messages =
-					stopState === this.#agentRunStopState && promptSequence === this.#promptSequence
-						? [...this.agent.state.messages]
-						: endSnapshot.messages;
+				const messages = this.#ownsLiveHistory(stopState, promptSequence)
+					? [...this.agent.state.messages]
+					: endSnapshot.messages;
 				if (!this.#sessionStopPasses.has(event)) {
 					const lastAssistantMessage = event.messages.findLast(
 						(message): message is AssistantMessage => message.role === "assistant",
@@ -6906,7 +6905,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#scheduleAutoContinuePrompt(generation: number): boolean {
-		// The continuation belongs to the run whose maintenance scheduled it.
+		// Capture the run that is current when this continuation is scheduled.
 		const stopState = this.#agentRunStopState;
 		const continuePrompt = async (): Promise<boolean> => {
 			// Compaction summarizes away the first-message eager preludes, so re-assert the
@@ -7296,6 +7295,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#settleAgentEnd(end.event, end.messages, options);
 	}
 
+	/** The current run owns live history until a newer prompt, except its own next-sequence compaction continuation. */
+	#ownsLiveHistory(stopState: AgentRunStopState, promptSequence: number): boolean {
+		if (stopState !== this.#agentRunStopState) return false;
+		if (promptSequence === this.#promptSequence) return true;
+		return (
+			stopState.ownContinuationSequence === this.#promptSequence &&
+			stopState.ownContinuationSequence === promptSequence + 1
+		);
+	}
+
 	/** The run's own compaction continuation took the next prompt sequence when admitted; the run's end keeps it. */
 	#adoptOwnContinuationSequence(stopState: AgentRunStopState, end: DeferredAgentEnd | undefined): void {
 		const sequence = stopState.ownContinuationSequence;
@@ -7387,7 +7396,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#sessionStopPasses.add(event);
 		// A stop that still owns the run reads the history as its settle left it, a compaction included.
 		// A superseded stop keeps the copy taken at its agent_end: a newer run appends to the live array.
-		const ownsLiveHistory = stopState === this.#agentRunStopState && promptSequence === this.#promptSequence;
+		const ownsLiveHistory = this.#ownsLiveHistory(stopState, promptSequence);
 		const result = await this.#extensionRunner.emitSessionStop(
 			{
 				messages: ownsLiveHistory ? this.agent.state.messages : messages,
@@ -7406,6 +7415,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return false;
 		}
 		if (
+			stopState !== this.#agentRunStopState ||
 			this.#promptGeneration !== generation ||
 			this.#promptSequence !== promptSequence ||
 			this.#abortInProgress ||
@@ -7429,9 +7439,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (result?.decision !== "block") this.#sessionStopContinuationCount++;
 		this.#sessionStopHookActive = true;
-		if (stopState === this.#agentRunStopState) {
-			stopState.hiddenContinuationEnd = { event, messages: [...messages], generation, promptSequence };
-		}
+		stopState.hiddenContinuationEnd = { event, messages, generation, promptSequence };
 		this.#queueHiddenNextTurnMessage(
 			{
 				role: "custom",
