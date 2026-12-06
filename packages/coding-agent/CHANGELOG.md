@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build
+- Fixed an answer from a retry fallback being credited to a model picked while that answer streamed: the session's serving model and a task's reported model now name the fallback that answered, as a fallback, and `retry_fallback_succeeded` fires for it
 
 ## [19.4.5] - 2026-12-05
 

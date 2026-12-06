@@ -2842,6 +2842,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
+		this.agent.onRequestModel = this.#recordRequest;
+		this.agent.onRequestReasoning = this.#recordRequestReasoning;
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
 			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
@@ -7557,6 +7559,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.agent.prepareQueuedMessages === this.#prepareQueuedUserMessages) {
 			this.agent.prepareQueuedMessages = undefined;
 		}
+		if (this.agent.onRequestModel === this.#recordRequest) {
+			this.agent.onRequestModel = undefined;
+		}
+		if (this.agent.onRequestReasoning === this.#recordRequestReasoning) {
+			this.agent.onRequestReasoning = undefined;
+		}
 		this.#memory.cancelLocalMemoryStartup();
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
@@ -10443,6 +10451,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!outcome.sessionClaimed) this.#reportDroppedCustomPrompt(message, options, followUps);
 		return outcome.sessionClaimed;
 	}
+
+	/** Each request's answer is credited to what its request was sent to ({@link TurnRecovery.recordRequest}). */
+	#recordRequest = (model: Model) => this.#recovery.recordRequest(model);
+	#recordRequestReasoning: NonNullable<Agent["onRequestReasoning"]> = (tag, reasoning, disableReasoning) =>
+		this.#recovery.recordRequestReasoning(tag, reasoning, disableReasoning);
 
 	/** Queue ownership belongs to Agent; only actual user deliveries refresh submission policy. */
 	#prepareQueuedUserMessages = (

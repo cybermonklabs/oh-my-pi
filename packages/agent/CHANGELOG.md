@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Optional `AgentLoopConfig.onRequestModel` and `onRequestReasoning` hooks (also on `Agent`) let a host tag each provider request and read the tag back from its answer
+
 ## [19.4.4] - 2026-12-04
 
 ### Added
