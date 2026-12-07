@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed fresh interactive sessions losing every skill, prompt and theme directory an extension contributes through `resources_discover` from the second launch on, when startup deferral bound that extension after the startup pass; such an extension now always loads before the session starts ([#9379](https://github.com/can1357/oh-my-pi/pull/9379) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
