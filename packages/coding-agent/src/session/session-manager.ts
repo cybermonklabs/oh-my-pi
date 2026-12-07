@@ -5273,7 +5273,11 @@ export class SessionManager {
 			 * and launch cwd it chose from. A transcript replaced since records its own, which then chooses.
 			 */
 			opened?: { probedCwd: string | undefined; sessionDir: string | undefined; initialCwd: string | undefined };
-			/** The header and title slot {@link open} read from the first 4 KiB, for the partial read to start from. */
+			/**
+			 * The header and title slot {@link open} read from the first 4 KiB, for the partial read to start from. A
+			 * fail-closed open read it before it waited for the recorded cwd: its partial read reads it again (see
+			 * {@link #loadTranscriptTail}).
+			 */
 			head?: SessionHead;
 		},
 	): Promise<void> {
@@ -5334,7 +5338,7 @@ export class SessionManager {
 			loaded =
 				(options?.preloaded || resolvedSessionFile !== key
 					? undefined
-					: await this.#loadTranscriptTail(resolvedSessionFile, options?.head)) ??
+					: await this.#loadTranscriptTail(resolvedSessionFile, options?.head, options?.throwIfMissing)) ??
 				(await this.#loadTranscript(resolvedSessionFile, {
 					throwIfMissing: options?.throwIfMissing,
 					preloaded: options?.preloaded,
@@ -5534,17 +5538,26 @@ export class SessionManager {
 
 	/**
 	 * Read the session at `filePath` from the cut of its newest compaction on, as a resume reads it, in place of
-	 * {@link #loadTranscript}: the header its load adopts, from its first 4 KiB as stored (`head`, when the caller read
-	 * it; {@link readSessionHead}), then windows read
+	 * {@link #loadTranscript}: the header its load adopts, from its first 4 KiB as stored (`probed`, when the caller
+	 * read it; {@link readSessionHead}), then windows read
 	 * back from its end ({@link #readTranscriptTail}), and the entries from the cut's first entry on loaded as
 	 * {@link #streamTranscript} loads a transcript. The entries before the cut are fenced off until
-	 * {@link loadHistory} reads them ({@link SessionHistory}). Undefined, having kept nothing, where the session is read
+	 * {@link loadHistory} reads them ({@link SessionHistory}). With `failClosed`, a `probed` head, read before the
+	 * caller waited for the recorded cwd and the switch's drains, is read again once the windows hold a cut, and when
+	 * the head stored now differs the windows are read again from it: the header adopted is the one stored after
+	 * those waits, as a whole read's fingerprint is taken again after them ({@link sessionSnapshotIsCurrent}), and a
+	 * session read whole reads no head again. Undefined, having kept nothing, where the session is read
 	 * whole as before: a storage that cannot read from an offset (memory storage), an archived copy, a session under
 	 * twice the first window, a header of another version, no usable compaction (see {@link #readTranscriptTail}), or
 	 * an entry a load would migrate or sanitize, which a full rewrite then writes.
 	 */
-	async #loadTranscriptTail(filePath: string, head: SessionHead | undefined): Promise<LoadedTranscript | undefined> {
+	async #loadTranscriptTail(
+		filePath: string,
+		probed: SessionHead | undefined,
+		failClosed: boolean | undefined,
+	): Promise<LoadedTranscript | undefined> {
 		const storage = this.#storage;
+		let head = probed;
 		try {
 			const { size } = storage.statSync(filePath);
 			if (!canReadSessionTail(storage, filePath, size)) return undefined;
@@ -5555,7 +5568,15 @@ export class SessionManager {
 		}
 		if (!head || head.header.version !== CURRENT_SESSION_VERSION) return undefined;
 		const { header, titleSlot } = head;
-		const tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, header, titleSlot));
+		let tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, header, titleSlot));
+		if (tail && failClosed && probed) {
+			// A path removed or unreadable since: the full load applies the missing-file rules.
+			const stored = await readSessionHead(filePath, storage, tail.size).catch(() => undefined);
+			if (!stored || stored.header.version !== CURRENT_SESSION_VERSION) return undefined;
+			if (!Bun.deepEquals(stored, probed, true)) {
+				tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, stored.header, stored.titleSlot));
+			}
+		}
 		if (!tail) return undefined;
 		const loaded = await this.#streamTranscript(filePath, {}, undefined, tail);
 		if (!loaded?.header || loaded.migrated || loaded.sanitized) {
@@ -5743,9 +5764,7 @@ export class SessionManager {
 				}
 			},
 			{
-				chunks: storage.readChunks
-					? storage.readChunks(file, 0, "stored", history.cutOffset)
-					: storedTranscriptChunks(file, storage),
+				chunks: storedTranscriptChunks(file, storage, history.cutOffset),
 				maxBytes: history.cutOffset,
 				throwIfMissing: true,
 				onMalformedRecord: () => {
@@ -9496,7 +9515,8 @@ export class SessionManager {
 		// The probe, the freshness check and the load all read the key the switch would load (#setSessionFile).
 		const key = await SessionManager.#sessionKey(filePath, storage);
 		// A streamed transcript, and one the load may read from its newest compaction on, yields only its header here
-		// (its first 4 KiB); its entries are read below.
+		// (its first 4 KiB); its entries are read below. Such a transcript under 8 MiB whose header those bytes do not
+		// give is read whole here instead, once (probeSessionFile).
 		const probed = await probeSessionFile(key, storage, {
 			throwIfMissing: options?.throwIfMissing,
 			digest: options?.throwIfMissing,
@@ -9520,6 +9540,8 @@ export class SessionManager {
 		// under a title slot that shows the same display bytes, then still fails
 		// closed, and a stable session is read once more but parsed only once. A
 		// streamed transcript was not parsed above: it streams in after the probe.
+		// A transcript read from its newest compaction on reads its stored head
+		// again once its windows hold the cut, and adopts the header stored then.
 		const preloaded =
 			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, key, probed.loaded))
 				? undefined

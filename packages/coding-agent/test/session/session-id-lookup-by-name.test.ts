@@ -5,7 +5,8 @@
  * store's index once, or not at all when the caller says the index it holds is fresh. Only a
  * session whose header holds the id matches, and the launch directory is looked in before every
  * other project's. Of each candidate file in a project session directory it reads only the first
- * 4 KiB, which hold the header; the archive and continuation checks after it can read more.
+ * 4 KiB, which hold the header, or its stored header window when the header line runs past them;
+ * the archive and continuation checks after it can read more.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";

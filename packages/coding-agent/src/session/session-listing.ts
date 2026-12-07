@@ -2162,17 +2162,18 @@ async function resolveWholeSessionId(
  * A whole session id ({@link WHOLE_SESSION_ID_RE}, or any key under
  * `exactId`) is found in the project directories by the file name that
  * records it, or by the store's id table, reading no other session and of
- * that one only the 4 KB that hold its header ({@link resolveWholeSessionId}),
- * so a match there has no `status`. There and among the archive copies only
- * the session whose id is that id matches it, with or without `exactId`: the
- * newest archive named for the id
- * whose header holds it. When none does, the newest of them that does not
- * read as a session is handed back by its name. Any other key is matched
- * against every session a scope lists, and takes the newest archive it
- * names. Each file a scope or the archive search reads is read again, never
- * taken from the listing's scan cache, so a match is judged by the header
- * of the bytes stored now. `storageOrOptions` is the storage to read (default
- * {@link defaultSessionStorage}) or, in its place, the options.
+ * that one only the 4 KB that hold its header, or its stored header window
+ * when the header line runs past them ({@link resolveWholeSessionId}), so a
+ * match there has no `status`. There and among the archive copies only the
+ * session whose id is that id matches it, with or without `exactId`: the
+ * newest archive named for the id whose header holds it. When none does, the
+ * newest of them that does not read as a session is handed back by its name.
+ * Any other key is matched against every session a scope lists, and takes
+ * the newest archive it names. Each file a scope or the archive search reads
+ * is read again, never taken from the listing's scan cache, so a match is
+ * judged by the header of the bytes stored now. `storageOrOptions` is the
+ * storage to read (default {@link defaultSessionStorage}) or, in its place,
+ * the options.
  */
 export async function resolveResumableSession(
 	sessionArg: string,

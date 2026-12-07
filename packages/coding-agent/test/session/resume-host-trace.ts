@@ -184,6 +184,17 @@ function startRead(storage: SessionStorage, file: string, operation: Operation, 
 }
 
 /**
+ * The operation of a read from `offset` of at most `maxBytes` bytes, as `readTextFrom` gives its windows and
+ * `readChunks` its views: one that asks for no bytes is metadata, one from an offset a suffix, and one from the start
+ * the whole file or, with a limit, its head.
+ */
+function windowOperation(offset: number, maxBytes: number | undefined): Operation {
+	if (maxBytes === 0) return "metadata";
+	if (offset > 0) return "suffix";
+	return maxBytes === undefined ? "full" : "head";
+}
+
+/**
  * Invoked only after a real SQL result array has returned, with its part-body rows and their actual returned byte
  * buffers (metadata rows excluded). File backends leave rows and part bytes absent.
  */
@@ -410,9 +421,7 @@ export function instrumentResumeHostStorage(storage: SessionStorage): () => void
 	if (from && !wrappedReads.has(from))
 		replace("readTextFrom", async function (this: SessionStorage, file, offset, maxBytes) {
 			if (!enabled() || reads.getStore()?.storage === this) return from.call(this, file, offset, maxBytes);
-			const operation =
-				maxBytes === 0 ? "metadata" : offset > 0 ? "suffix" : maxBytes === undefined ? "full" : "head";
-			const scope = startRead(this, file, operation, offset);
+			const scope = startRead(this, file, windowOperation(offset, maxBytes), offset);
 			let bytes = 0;
 			try {
 				const result = await reads.run(scope, () => from.call(this, file, offset, maxBytes));
@@ -445,9 +454,7 @@ export function instrumentResumeHostStorage(storage: SessionStorage): () => void
 			if (!enabled() || reads.getStore()?.storage === this) return read();
 			const [offset = 0, , maxBytes] = rest;
 			// Classified as `readTextFrom` classifies its windows; inside a history load a read of its file is the prefix.
-			const operation =
-				maxBytes === 0 ? "metadata" : offset > 0 ? "suffix" : maxBytes === undefined ? "full" : "head";
-			const scope = startRead(this, file, operation, offset);
+			const scope = startRead(this, file, windowOperation(offset, maxBytes), offset);
 			try {
 				return observedChunks(scope, reads.run(scope, read), offset);
 			} catch (error) {

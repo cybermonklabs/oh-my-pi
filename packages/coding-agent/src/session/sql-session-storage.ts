@@ -5182,7 +5182,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * when it is sooner, and fetches no byte past its stop: the first query
 	 * takes at most that many of the row's own bytes, no page asks for a part
 	 * that starts at or after the stop, and the part that holds the stop comes
-	 * back only up to it (`DialectQueries.readParts`). A read whose stop comes
+	 * back only up to it (`DialectQueries.readPartsTo`). A read whose stop comes
 	 * before the size fetches nothing of the session's end, so only the checks
 	 * of the session's end that a read to the size makes (its parts reach the
 	 * size; on MySQL, it fetched the last part the first query saw) do not
@@ -5472,8 +5472,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * ends when that is sooner, and then fetches no byte past its end: no page
 	 * asks for a part that starts there or later, and the part that holds it
 	 * comes back only up to it. Only a pass that ends at the size checks the
-	 * session's end: that its parts reach the size, and on MySQL that it
-	 * fetched the last part the first query saw.
+	 * session's end: that its parts reach the size, which a pass with `length`
+	 * reaches by construction (the part that holds its end comes back cut
+	 * there), and on MySQL that it fetched the last part the first query saw.
 	 */
 	async *#passBytes(
 		path: string,
