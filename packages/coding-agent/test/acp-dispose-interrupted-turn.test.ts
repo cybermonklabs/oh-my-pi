@@ -13,22 +13,13 @@ import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import { type Client, ClientSideConnection } from "@oh-my-pi/pi-utils/acp";
+import { closeTransport } from "./helpers/protocol-session";
 
 const testClient: Client = {
 	requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
 	sessionUpdate: async () => {},
 	createTerminal: async () => ({ terminalId: "test-terminal" }),
 };
-
-/** Wait (bounded) for `RpcConnection`'s writer lock to clear before closing; closing while held rejects. */
-async function closeTransport(writable: WritableStream<unknown>): Promise<void> {
-	for (let i = 0; i < 100 && writable.locked; i++) {
-		const { promise, resolve } = Promise.withResolvers<void>();
-		setImmediate(resolve);
-		await promise;
-	}
-	await Promise.allSettled([writable.close()]);
-}
 
 describe("AcpAgent.dispose under a running turn", () => {
 	let tempDir: TempDir;

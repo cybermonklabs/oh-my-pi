@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { toError } from "@oh-my-pi/pi-utils";
 import {
+	bucketChildKeys,
 	directChildKeyName,
 	SessionWriteConflictError,
 	type SessionStorage,
@@ -139,6 +140,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * unreachable CAS token (rJDg).
 	 */
 	readonly #pendingFrames = new Map<string, IndexAppend[]>();
+	#reloadTail: Promise<void> = RESOLVED;
+	#reloadLocalChanges: Set<string> | undefined;
 	#nextMtimeMs = 0;
 	#firstDrainError: Error | undefined;
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
@@ -162,12 +165,43 @@ export class IndexedSessionStorage implements SessionStorage {
 		await this.drain();
 		const rows = await this.#backend.loadIndex();
 		this.#index.clear();
-		for (const row of rows) {
-			const title = row.titleUpdatedAt
-				? { title: row.title, source: row.titleSource, updatedAt: row.titleUpdatedAt }
-				: null;
-			this.#setIndex(row.path, row.size, row.mtimeMs, title);
-		}
+		for (const row of rows) this.#indexRow(row);
+	}
+
+	#indexRow(row: SessionStorageIndexEntry): void {
+		this.#setIndex(row.path, row.size, row.mtimeMs, titleUpdateForIndex(row) ?? null);
+	}
+
+	/**
+	 * Bring the index to the backend's current rows without draining or settling queued publishes. Reloads read
+	 * and apply in order, so one reload cannot mistake another's rows for local writes. Only optimistic frames
+	 * mark paths changed during a read, including operations that commit before the read returns. Paths queued
+	 * as the read began or still queued also keep their local state; every other path takes the backend's state.
+	 */
+	reconcile(): Promise<void> {
+		const reload = this.#reloadTail.then(async () => {
+			const local = new Set([...this.#pathPending.keys(), ...this.#pendingFrames.keys()]);
+			this.#reloadLocalChanges = local;
+			try {
+				const rows = await this.#backend.loadIndex();
+				// Every frame pushed during the read added its path to `local` (#pushFrame), so `local` holds every path
+				// #pendingFrames holds now; a queued path need not have a frame, so the queue is checked too.
+				const keepsLocal = (path: string): boolean => local.has(path) || this.#pathPending.has(path);
+				const stored = new Set<string>();
+				for (const row of rows) {
+					stored.add(row.path);
+					if (!keepsLocal(row.path)) this.#indexRow(row);
+				}
+				for (const path of this.#index.keys()) {
+					if (!stored.has(path) && !keepsLocal(path)) this.#index.delete(path);
+				}
+			} finally {
+				this.#reloadLocalChanges = undefined;
+			}
+		});
+		// A failed listing rejects its caller without poisoning the next listing or consuming a drain error.
+		this.#reloadTail = reload.catch(() => {});
+		return reload;
 	}
 
 	async drain(): Promise<void> {
@@ -271,6 +305,20 @@ export class IndexedSessionStorage implements SessionStorage {
 			out.push(key);
 		}
 		return out;
+	}
+
+	/**
+	 * Lists the backend's current files ({@link reconcile}), so the sessions another process created, renamed or
+	 * deleted since {@link initialize} or the last {@link refresh} list as they are now. This storage's own writes
+	 * list as {@link listFilesSync} lists them, queued ones included. Each call reads every row's metadata.
+	 */
+	async listBucketFiles(root: string, pattern: string): Promise<string[]> {
+		await this.reconcile();
+		return this.listBucketFilesSync(root, pattern);
+	}
+
+	listBucketFilesSync(root: string, pattern: string): string[] {
+		return bucketChildKeys(this.#index.keys(), root, pattern);
 	}
 
 	exists(path: string): Promise<boolean> {
@@ -577,6 +625,7 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	#pushFrame(path: string, frame: IndexAppend): void {
+		this.#reloadLocalChanges?.add(path);
 		const frames = this.#pendingFrames.get(path);
 		if (frames) frames.push(frame);
 		else this.#pendingFrames.set(path, [frame]);

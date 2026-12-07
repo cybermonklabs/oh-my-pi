@@ -688,13 +688,15 @@ These projections leave the live entries unchanged. On load, ordinary persisted 
 
 ## Storage Abstractions
 
-`SessionStorage` owns filesystem-like operations used by `SessionManager`: synchronous directory/existence/write/stat/list operations; async read, sliced read, write, guarded atomic write, rename, unlink, artifact-aware deletion, title update, writer creation, and backend drain. Optional capabilities include synchronous reads, confirmed remote writes, assistant-turn scans, file locking, session ownership claims, and conditional artifact-aware deletion.
+`SessionStorage` owns filesystem-like operations used by `SessionManager`: synchronous directory/existence/write/stat/list operations; async read, sliced read, write, guarded atomic write, rename, unlink, artifact-aware deletion, title update, writer creation, and backend drain. Optional capabilities include synchronous reads, confirmed remote writes, assistant-turn scans, file locking, session ownership claims, conditional artifact-aware deletion, `listBucketFiles(root, pattern)`, which lists the storage's own files one directory below a sessions root, its synchronous form `listBucketFilesSync`, and `reconcile()`, which brings the synchronous metadata view up to date with the store.
 
 Implementations and adapters:
 
 - `FileSessionStorage`: real local files
 - `MemorySessionStorage`: map/chunk-backed in-memory storage for non-persistent sessions and tests
 - `IndexedSessionStorage`: shared local index plus ordered remote publication used by Redis/SQL-backed storage
+
+`MemorySessionStorage` and `IndexedSessionStorage` implement `listBucketFiles` and `listBucketFilesSync` from the keys they hold, through the exported `bucketChildKeys(keys, root, pattern)`: a key lists in the same bucket that `listFilesSync` lists it in, raw spellings such as `bucket/sub/../x.jsonl` included, in the order the storage holds its keys, and names match by the same literal-or-suffix rule. `IndexedSessionStorage.listBucketFiles` first calls its `reconcile()`, which reads every row's metadata from the backend, so sessions another process created, renamed or deleted since `create()` or the last `refresh()` list as they are now; unlike `refresh()` it does not drain, so this storage's queued writes keep their order, list as `listFilesSync` lists them, and a failed one is still reported by the next `drain()`/`flush()`. Overlapping `reconcile()` calls serialize their metadata reads and applications. Each read preserves local writes and removals made while it runs, even when they commit before it returns. Synchronous calls (`existsSync`, `statSync`, `listFilesSync`, `listBucketFilesSync`) keep answering from the local index, which that read updates. A storage without `listBucketFiles` (`FileSessionStorage`, or a custom one) leaves the cross-project listings to scan the local filesystem.
 
 `SessionStorageWriter` exposes `append`, optional `appendSync`, `flush`, optional `flushSync`, `isOpen`, `close`, and `getError`.
 
@@ -730,9 +732,28 @@ Discovery helpers live in `session-listing.ts`; `SessionManager` exposes project
 - `findMostRecentNonEmptySession(sessionDir)` -> newest resumable content, used by `continueRecent`
 - `listSessions(sessionDir, storage)` / `SessionManager.list(...)` -> project scope with lifecycle status
 - `listSessionsReadOnly(...)` -> same metadata without backup recovery
-- `listAllSessions(storage)` / `SessionManager.listAll()` -> project buckets under the managed sessions root, not arbitrary custom directories
-- `SessionManager.listForPicker(...)` / `listAllForPicker()` -> pinned-first lists with untitled, prompt-less zero-turn stubs removed; pinned stubs remain selectable
+- `listAllSessions(storage, sessionsRoot?, options?)` / `SessionManager.listAll(storage?, options?)` -> project buckets under the managed sessions root, not arbitrary custom directories, read through `storage`
+- `SessionManager.listForPicker(...)` / `listAllForPicker(storage?)` -> pinned-first lists with untitled, prompt-less zero-turn stubs removed; pinned stubs remain selectable
 - `resolveResumableSession(...)` -> local lookup then optional global fallback
+- `resolveResumeTarget(..., storage?)` -> `resolveResumableSession`, then the copy of that conversation to resume
+- `findSessionFiles(idPrefix, sessionsRoot?, storage?, options?)` / `resolveExplicitSessionId(id, options, storage?)` -> filename-id lookup across project buckets; the explicit id must equal the id a file name records, so a longer id that starts with it does not count
+
+The cross-project helpers (`listAllSessions`, `listAllSessionsForPicker`, the global fallback of `resolveResumableSession` and `resolveResumeTarget`, `findSessionFiles`, and the cross-project check of `resolveExplicitSessionId`) read the buckets through the storage they are given. With a storage that implements `listBucketFiles` (memory, SQL, Redis), they find the sessions it holds and read no local session file; otherwise they scan the local filesystem, following a transcript symlink inside a bucket and skipping a bucket that is itself a symlink. Lookups by id inside one directory (`resolveExplicitSessionId`, the unlisted-continuation search of `resolveResumeTarget`, and the parent search of `findRecentSessionContinuation`) list it by `*.jsonl`, the pattern every storage matches, and pick the `*_<id>` names themselves. `SessionManager.getLookupStorage()` names the storage a manager finds saved sessions in: its own when it persists sessions, else the session files; `assertSessionIdAvailable()`, RPC `switch_session`/`open_session`, and `/pin`, `/unpin` and `/resume` use it. An `AcpAgent` lists and finds stored sessions through the `sessionStorage` of its `AcpAgentOptions`, which `createAcpConnection` and `runAcpMode` take as their last argument (default: local files). When it loads a stored session, it replays a saved user turn whose text is a plain string as a user message, as it replays one saved as content blocks.
+
+Stored-session lookup chains share one metadata reconciliation.
+This covers ACP listings, load, resume, and fork lookups, plus RPC directory selection and by-id target resolution.
+Directory scans first call `reconcile()`.
+Global listings reconcile through `listBucketFiles`.
+Nested lookups pass `reconciled: true` through `ResolveResumableSessionOptions`, `listAllSessions`, `findSessionFiles`, `resolveExplicitSessionId`, and `SessionManager.listAll`.
+`findRpcOpenSessionTarget` shares its view across the local match, project search, continuation search, and availability check.
+It passes the reconciled storage to `SessionManager.assertSessionIdAvailable`.
+Creation still runs the fresh check in `AgentSession.newSession`, because a peer can create the id after target resolution.
+Independent lookups reconcile before enumerating projects.
+These calls do not drain queued writes or consume unreported writer errors.
+Reconciliation reads every metadata row, rather than one directory.
+Direct SDK calls to `SessionManager.list`, `listForPicker`, and `continueRecent` are unchanged.
+`findRpcOpenSessionTarget(session, params, storage?)` defaults to local files for existing embedders.
+The RPC server supplies the manager's lookup storage.
 
 `getRecentSessions()` sorts file stats and first looks up titles in `history.db`'s `session_titles` index; unindexed files fall back to content scanning and backfill their title. `findMostRecentSession()` reads a 4 KiB prefix. Status-enabled full/non-empty scans read that prefix plus a bounded 32 KiB tail. Scans are stat-keyed and cached; large full lists use bounded parallel workers. Normal per-directory scans also recover the newest orphaned EPERM backup when its primary JSONL is missing.
 
