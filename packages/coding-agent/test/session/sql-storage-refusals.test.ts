@@ -204,7 +204,7 @@ for (const kind of ["file", "sql"] as const) {
 					fetchUsageReports: async () => null,
 					modelRegistry: {
 						authStorage: {
-							credentials: { snapshot: () => ({ credentials: [] }) },
+							credentials: { snapshot: () => ({ generation: 0, generatedAt: 0, credentials: [] }) },
 							usage: { providerFor: () => undefined },
 							oauth: { identity: () => undefined },
 						},
