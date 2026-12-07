@@ -92,6 +92,9 @@ interface RelayFixture extends RelayBrowser {
  * Headless Chromium running the real relay extension, and any `extensions` beside it, against a relay on a free
  * port, plus a loopback site. A test-only message listener controls its service worker: a programmatic debugger
  * detach does not fire `onDetach`, and `testRefuseRemoves` makes that many `chrome.tabs.remove` calls reject first.
+ * A row arms a gate (`arm`) to hold the worker's next hello, once it has read its tab list, or its next debugger attach;
+ * `held` waits until the step reaches the gate, and `release` lets it go and returns once the relay has read whatever it
+ * sent. `sent` waits until the worker has sent a message containing `text` since a gate was armed.
  */
 async function launchRelayFixture(
 	log?: (message: string, data?: Record<string, unknown>) => void,
@@ -240,6 +243,69 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 			globalThis.testDebuggerDetach({ tabId: message.tabId }, "canceled_by_user");
 			respond({});
 		}, error => respond({ error: String(error) }));
+		return true;
+	}
+});
+// Gates a row arms by name: the next pass through the hooked step waits until the row releases it.
+const testGates = new Map();
+async function testPass(name) {
+	const gate = testGates.get(name);
+	if (!gate || gate.passed) return;
+	gate.passed = true;
+	gate.held.resolve();
+	await gate.release.promise;
+}
+const testBuildHello = buildHello;
+buildHello = async () => {
+	const hello = await testBuildHello();
+	await testPass("hello");
+	return hello;
+};
+const testAttach = chrome.debugger.attach.bind(chrome.debugger);
+chrome.debugger.attach = async (target, version) => {
+	await testPass("attach");
+	return await testAttach(target, version);
+};
+// The socket the worker opened last, and what its sockets sent once a gate was armed.
+let testSocket = null;
+const testSent = [];
+const testSentWaiters = [];
+const TestWebSocket = WebSocket;
+WebSocket = class extends TestWebSocket {
+	constructor(url) {
+		super(url);
+		testSocket = this;
+	}
+	send(data) {
+		super.send(data);
+		if (testGates.size === 0) return;
+		testSent.push(data);
+		for (const waiter of testSentWaiters) if (data.includes(waiter.text)) waiter.resolve();
+	}
+};
+chrome.runtime.onMessage.addListener((message, _sender, respond) => {
+	if (message.op === "arm") {
+		testGates.set(message.gate, { passed: false, held: Promise.withResolvers(), release: Promise.withResolvers() });
+		respond({});
+	} else if (message.op === "held") {
+		testGates.get(message.gate).held.promise.then(() => respond({}));
+		return true;
+	} else if (message.op === "sent") {
+		if (testSent.some(data => data.includes(message.text))) respond({});
+		else testSentWaiters.push({ text: message.text, resolve: () => respond({}) });
+		return true;
+	} else if (message.op === "release") {
+		testGates.get(message.gate).release.resolve();
+		// The released step sends what it sends within this task; the relay answers this ping only after reading that.
+		setTimeout(() => {
+			const socket = testSocket;
+			socket.addEventListener("message", function pong(event) {
+				if (!String(event.data).includes('"pong"')) return;
+				socket.removeEventListener("message", pong);
+				respond({});
+			});
+			socket.send(JSON.stringify({ t: "ping" }));
+		});
 		return true;
 	}
 });
@@ -717,4 +783,105 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("owned tab recovery", () => {
 			await releaseBrowser(launched, { kill: true });
 		}
 	}, 30_000);
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
+	/** Sends a test-only op to the fixture's service worker and waits for its answer. */
+	const workerOp = (fixture: RelayFixture, message: Record<string, unknown>) =>
+		fixture.inExtension(`chrome.runtime.sendMessage(${JSON.stringify(message)})`);
+	/** Changes a relay setting, which makes the extension drop its socket and dial again. */
+	const redial = (fixture: RelayFixture, token: string) =>
+		fixture.inExtension(`chrome.storage.local.set({ token: ${JSON.stringify(token)} })`);
+	/** Chrome's id of the fixture browser's tab at `/second`. */
+	const secondTabId = (fixture: RelayFixture) =>
+		fixture.inExtension(`chrome.tabs.query({}).then(tabs => tabs.find(tab => tab.url.endsWith("/second")).id)`);
+	/** The relay's hellos: `next()` resolves at the first hello after the call. */
+	function helloWatch() {
+		let hello = Promise.withResolvers<void>();
+		return {
+			log(message: string) {
+				if (message === "extension connected") hello.resolve();
+			},
+			next(): Promise<void> {
+				hello = Promise.withResolvers<void>();
+				return hello.promise;
+			},
+		};
+	}
+
+	// Predicted: fails at 9058ab9d and at 072a8e88; passes at the fix head. The extension sends the tab's close on its
+	// new socket before that socket's hello, and the relay drops it; the hello, whose tab list was read before the
+	// close, lists the tab, so the relay keeps listing a tab that is closed.
+	it("forgets a tab closed while the extension's hello is on its way", async () => {
+		const hellos = helloWatch();
+		const fixture = await launchRelayFixture(hellos.log);
+		try {
+			const page = await fixture.browser.newPage();
+			await page.goto(`${fixture.origin}/second`);
+			const tabId = await secondTabId(fixture);
+			await workerOp(fixture, { op: "arm", gate: "hello" });
+			await redial(fixture, "closed-tab");
+			await workerOp(fixture, { op: "held", gate: "hello" });
+			await page.close();
+			await workerOp(fixture, { op: "sent", text: JSON.stringify({ t: "tabRemoved", tabId }) });
+			const helloed = hellos.next();
+			await workerOp(fixture, { op: "release", gate: "hello" });
+			await helloed;
+			expect(fixture.server.bridge.listTargets().map(target => target.url)).not.toContain(
+				`${fixture.origin}/second`,
+			);
+		} finally {
+			await fixture.close();
+		}
+	}, 60_000);
+
+	// Predicted: fails at 9058ab9d and at 072a8e88; passes at the fix head. The held hello belongs to a socket the
+	// extension has replaced since; it goes out on the new socket after that socket's own hello, and its older tab list
+	// drops the tab opened in between.
+	it("keeps the tabs of the newest hello when a replaced socket's hello comes late", async () => {
+		const hellos = helloWatch();
+		const fixture = await launchRelayFixture(hellos.log);
+		const listed = () => fixture.server.bridge.listTargets().map(target => target.url);
+		try {
+			await workerOp(fixture, { op: "arm", gate: "hello" });
+			await redial(fixture, "replaced");
+			await workerOp(fixture, { op: "held", gate: "hello" });
+			// Opened after the held hello read its tab list.
+			await (await fixture.browser.newPage()).goto(`${fixture.origin}/second`);
+			const helloed = hellos.next();
+			await redial(fixture, "replacing");
+			await helloed;
+			expect(listed()).toContain(`${fixture.origin}/second`);
+			await workerOp(fixture, { op: "release", gate: "hello" });
+			expect(listed()).toContain(`${fixture.origin}/second`);
+		} finally {
+			await fixture.close();
+		}
+	}, 60_000);
+
+	// Predicted: fails at 9058ab9d and at 072a8e88; passes at the fix head. The relay's attach of the new tab dies with
+	// the socket the extension drops. The relay takes the lost answer for Chrome's refusal and hides the tab, or, when
+	// the new socket's hello comes first, leaves it announced and unattached; no later hello attaches it.
+	it("attaches a tab whose attach was cut off by the extension's redial", async () => {
+		const hellos = helloWatch();
+		const fixture = await launchRelayFixture(hellos.log);
+		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		const name = `relay-redial-attach-${process.pid}`;
+		try {
+			// The relay attaches each tab it announces for its auto-attaching client; the worker holds this one's attach.
+			await workerOp(fixture, { op: "arm", gate: "attach" });
+			await (await fixture.browser.newPage()).goto(`${fixture.origin}/second`);
+			await workerOp(fixture, { op: "held", gate: "attach" });
+			const helloed = hellos.next();
+			await redial(fixture, "cut-off");
+			await helloed;
+			const { tab } = await acquireTab(name, relay, { target: "Second", timeoutMs: 15_000 });
+			expect(chromeTabId(tab.targetId)).toBe((await secondTabId(fixture)) as number);
+		} finally {
+			await workerOp(fixture, { op: "release", gate: "attach" }).catch(() => undefined);
+			await releaseTab(name).catch(() => undefined);
+			await releaseBrowser(relay, { kill: false });
+			await fixture.close();
+		}
+	}, 60_000);
 });
