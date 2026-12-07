@@ -423,6 +423,87 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(false);
 	});
 
+	test("refreshIfStale keeps the last models config that parsed while the file is broken", async () => {
+		const gateway = (modelId: string, apiKey: string) => ({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9991",
+				api: "openai-completions",
+				apiKey,
+				models: [{ id: modelId, reasoning: false, input: ["text"] }],
+			},
+		});
+		writeRawModelsJson(gateway("first-model", "first-key"));
+		const registry = newRegistry();
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+
+		// A half-saved edit: the file no longer parses.
+		const next = new Date(fs.statSync(modelsJsonPath).mtimeMs + 1_000);
+		fs.writeFileSync(modelsJsonPath, '{"providers": {"gateway": {"baseUrl": ');
+		fs.utimesSync(modelsJsonPath, next, next);
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()?.message).toContain("Failed to load config file models");
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBe("first-key");
+
+		// Fixing the file applies the new config in full, including removals.
+		rewriteModelsJson(gateway("second-model", "second-key"));
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()).toBeUndefined();
+		expect(registry.find("gateway", "second-model")).toBeDefined();
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBe("second-key");
+	});
+
+	test("refreshIfStale drops a provider that a valid models config edit removes", async () => {
+		const keyedProvider = (baseUrl: string, apiKey: string, modelId: string) => ({
+			baseUrl,
+			api: "openai-completions",
+			apiKey,
+			models: [{ id: modelId, reasoning: false, input: ["text"] }],
+		});
+		writeRawModelsJson({
+			gateway: keyedProvider("http://127.0.0.1:9991", "gateway-key", "gateway-model"),
+			other: keyedProvider("http://127.0.0.1:9992", "other-key", "other-model"),
+		});
+		const registry = newRegistry();
+		expect(registry.find("other", "other-model")).toBeDefined();
+
+		rewriteModelsJson({ gateway: keyedProvider("http://127.0.0.1:9991", "gateway-key", "gateway-model") });
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.find("other", "other-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("other")).toBeUndefined();
+		expect(registry.find("gateway", "gateway-model")).toBeDefined();
+	});
+
+	test("refreshIfStale does not bring back a deleted models config when a broken one replaces it", async () => {
+		writeRawModelsJson({
+			gateway: {
+				baseUrl: "http://127.0.0.1:9991",
+				api: "openai-completions",
+				apiKey: "first-key",
+				models: [{ id: "first-model", reasoning: false, input: ["text"] }],
+			},
+		});
+		const registry = newRegistry();
+		expect(registry.find("gateway", "first-model")).toBeDefined();
+
+		fs.rmSync(modelsJsonPath);
+		expect(await registry.refreshIfStale()).toBe(true);
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+
+		fs.writeFileSync(modelsJsonPath, '{"providers": {"gateway": {"baseUrl": ');
+		const next = new Date(fs.statSync(modelsJsonPath).mtimeMs + 1_000);
+		fs.utimesSync(modelsJsonPath, next, next);
+		expect(await registry.refreshIfStale()).toBe(true);
+
+		expect(registry.getError()?.message).toContain("Failed to load config file models");
+		expect(registry.find("gateway", "first-model")).toBeUndefined();
+		expect(await registry.getApiKeyForProvider("gateway")).toBeUndefined();
+	});
+
 	test("refreshIfStale picks up models another process discovered once the catalog is a TTL old", async () => {
 		writeRawModelsJson({ gw: provider(GW, "openai-models-list") });
 		let served = ["old-model"];
