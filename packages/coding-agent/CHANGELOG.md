@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Fixed a hashline edit under the tag a `write` returned applying at any guessed line number without the lines ever being shown; the first line-anchored edit now shows the anchored lines (the identical retry then applies, unless there were more than 40 lines or a line over 512 columns, which need a `read` first), while head and tail inserts still apply at once ([#15666](https://github.com/can1357/oh-my-pi/issues/15666))
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

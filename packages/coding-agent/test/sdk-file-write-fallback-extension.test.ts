@@ -169,8 +169,9 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 			expect(headerLine).toMatch(HASHLINE_HEADER_LINE);
 
 			// The edit only works if the snapshot was recorded under the real path.
-			await run("edit", { input: `${headerLine}\nPUT 1-1:\n+export const value = 43;\n` });
-			expect(fs.readFileSync(targetPath, "utf8")).toBe("export const value = 43;\n");
+			// A head insert anchors no line, so a write tag takes it without a reveal first.
+			await run("edit", { input: `${headerLine}\nPUT <1:\n+// value\n` });
+			expect(fs.readFileSync(targetPath, "utf8")).toBe("// value\nexport const value = 42;\n");
 		},
 	);
 
