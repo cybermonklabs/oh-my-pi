@@ -41,7 +41,6 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { liveAfterGc } from "../helpers/gc";
 
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
@@ -563,55 +562,58 @@ describe("structured subagent dispatch", () => {
 		expect(options[1]?.allowRestrictedExtensionTools).toBeFalsy();
 	});
 
-	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
-		// A parked child keeps its spawn options (its revive capture) while revivable. Nothing in them may
-		// hold the spawning session: a lead whose lanes spawn reviewers would keep every finished lane alive.
-		mockDiscovery();
-		const roots = { explicit: [], mode: "merge" as const, configured: [], configuredLevel: "user" as const };
-		const extensionRoots = () => roots;
-		// createAgentSession gives every tool session its own protocol options; the fallback built from a
-		// bare test session would close over that session.
-		const localProtocolOptions = { getArtifactsDir: () => null, getSessionId: () => null };
-		const parameters = { type: "object", properties: {} };
-		const descriptor = {
-			name: "review_echo",
-			description: "Echo a review note.",
-			parameters,
-			language: "python" as const,
-		};
-		// What the executor carries past the run; these four end with it.
-		const runScoped = new Set(["onProgress", "onToolResult", "onCleanupDeferred", "signal"]);
-		const kept: Array<Partial<executorModule.ExecutorOptions>> = [];
-		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async executorOptions => {
-			kept.push(Object.fromEntries(Object.entries(executorOptions).filter(([key]) => !runScoped.has(key))));
-			return result();
-		});
-		const spawners: WeakRef<ToolSession>[] = [];
-		for (let i = 0; i < 3; i++) {
-			const parent = session();
-			cfgEvalToolsEnabled.set(parent.settings, true);
-			Object.assign(parent, { effectiveExtensionRoots: extensionRoots, localProtocolOptions });
-			spawners.push(new WeakRef(parent));
-			await settle({ session: parent, customTools: createEvalCustomTools(parent, [descriptor]) });
-		}
-		// The spy's call log holds each run's whole options; keep only `kept`.
-		vi.restoreAllMocks();
-
-		expect(await liveAfterGc(spawners)).toBe(0);
-		expect(kept).toHaveLength(3);
-		for (const options of kept) {
-			expect(options.extensionRoots?.()).toBe(roots);
-			expect(options.customTools?.map(tool => tool.name)).toEqual(["review_echo"]);
-		}
-		// With its spawner gone, the child's kernel-defined tool reports itself unavailable.
-		const outcome = await kept[0]!.customTools![0]!.execute("call-1", {}, undefined, undefined as never, undefined);
-		expect(outcome.content).toEqual([
+	/**
+	 * A parked child keeps its spawn options (its revive capture) for as long as it can be revived.
+	 * Nothing in them may hold the session that spawned it: a lead whose lanes spawn reviewers would
+	 * otherwise keep every finished lane in memory. The check runs in a process of its own with concurrent
+	 * JIT compilation off: in a process that has warmed the subagent code, an optimizing-JIT plan on a
+	 * background thread can keep a parent session reachable, so a collection there says little about what
+	 * the kept options hold.
+	 */
+	async function probeSpawners(reference: "dropped" | "held"): Promise<{
+		kept: number;
+		extensionRootsKept: boolean;
+		customToolNames: (string[] | undefined)[];
+		remaining: number;
+		toolText?: string;
+	}> {
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				path.join(import.meta.dir, "../fixtures/structured-subagent-spawner-release-probe.ts"),
+				reference,
+			],
 			{
-				type: "text",
-				text: expect.stringContaining('The session whose python kernel defined "review_echo" has ended.'),
+				cwd: path.join(import.meta.dir, "../../../.."),
+				env: { ...process.env, BUN_JSC_useConcurrentJIT: "0" },
+				stdout: "pipe",
+				stderr: "pipe",
 			},
+		);
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
 		]);
-	});
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout);
+	}
+
+	it("keeps nothing of the spawning session alive in what a parked child retains", async () => {
+		const outcome = await probeSpawners("dropped");
+		expect(outcome.kept).toBe(3);
+		expect(outcome.extensionRootsKept).toBe(true);
+		expect(outcome.customToolNames).toEqual([["review_echo"], ["review_echo"], ["review_echo"]]);
+		expect(outcome.remaining).toBe(0);
+		// With its spawner gone, the child's kernel-defined tool reports itself unavailable.
+		expect(outcome.toolText).toContain('The session whose python kernel defined "review_echo" has ended.');
+	}, 30_000);
+
+	it("keeps a spawning session something else still holds (control)", async () => {
+		const outcome = await probeSpawners("held");
+		expect(outcome.kept).toBe(3);
+		expect(outcome.remaining).toBe(3);
+	}, 30_000);
 });
 
 describe("structured subagent artifacts and results", () => {
