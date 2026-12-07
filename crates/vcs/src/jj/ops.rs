@@ -1280,4 +1280,50 @@ mod tests {
 		assert_eq!(details.sha, workspace.head_id().unwrap().unwrap());
 		assert_eq!(details.parents.len(), 1);
 	}
+
+	/// A read opens the repo at head, which merges divergent operation heads
+	/// and writes the merged view. Since 0.46, `jj` colocates secondary
+	/// workspaces through Git worktrees and records each one's Git HEAD in that
+	/// view; a jj-lib older than that field dropped it on the write, and the
+	/// workspace's next `jj` command re-imported HEAD and replaced its
+	/// working-copy commit with a new empty one.
+	#[test]
+	fn reading_over_divergent_op_heads_keeps_colocated_workspace_working_copy() {
+		if !jj_available() {
+			return;
+		}
+		let temp = tempfile::tempdir().unwrap();
+		let quiet = ["--config", "fsmonitor.backend=none"];
+		let jj = |root: &Path, args: &[&str]| run_jj(root, &[&quiet[..], args].concat());
+		jj(temp.path(), &["git", "init", "--colocate", "main"]);
+		let main = temp.path().join("main");
+		fs::write(main.join("a.txt"), "a\n").unwrap();
+		jj(&main, &["commit", "-m", "base"]);
+		jj(&main, &["--config", "git.colocate=true", "workspace", "add", "../colocated"]);
+		let colocated = temp.path().join("colocated");
+		if !colocated.join(".git").exists() {
+			// This `jj` predates colocated secondary workspaces, so it records no
+			// Git HEAD for one and the read has nothing to drop.
+			return;
+		}
+		jj(&colocated, &["describe", "-m", "work in colocated"]);
+		// A pure-jj workspace for the reader: with no `.git` beside it,
+		// detection takes the jj path.
+		jj(&main, &["--config", "git.colocate=false", "workspace", "add", "../reader"]);
+
+		// Two operations forked from the same parent: divergent op heads.
+		let op = jj(&main, &["op", "log", "--limit", "1", "--no-graph", "-T", "id"]);
+		jj(&main, &["--at-op", op.trim(), "describe", "-m", "side one"]);
+		jj(&main, &["--at-op", op.trim(), "bookmark", "create", "side", "-r", "@-"]);
+
+		let repo = crate::detect(&temp.path().join("reader")).unwrap().unwrap();
+		assert_eq!(repo.kind(), crate::VcsKind::Jj);
+		repo.head_id().unwrap();
+
+		let description = jj(&colocated, &["log", "-r", "@", "--no-graph", "-T", "description"]);
+		assert_eq!(
+			description, "work in colocated\n",
+			"the colocated workspace moved off its working-copy change"
+		);
+	}
 }
