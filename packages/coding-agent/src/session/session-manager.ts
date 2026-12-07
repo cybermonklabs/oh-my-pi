@@ -37,6 +37,8 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
+import { HINDSIGHT_APPEND_PENDING_ENTRY_TYPE } from "../hindsight/append-entry";
+import { carryRetainPosition, HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE } from "../hindsight/retain-entry";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
@@ -609,6 +611,19 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		default:
 			return false;
 	}
+}
+
+/**
+ * Whether {@link SessionManager.createBranchedSession} leaves `entry` out of its copy: a label, which the copy
+ * re-creates under a new id, or a pending Hindsight record of either retain mode, which stays with the source.
+ */
+function isLeftOutOfBranchCopy(entry: SessionEntry): boolean {
+	return (
+		entry.type === "label" ||
+		(entry.type === "custom" &&
+			(entry.customType === HINDSIGHT_RETAIN_PENDING_ENTRY_TYPE ||
+				entry.customType === HINDSIGHT_APPEND_PENDING_ENTRY_TYPE))
+	);
 }
 
 function orderedByTimestamp(a: SessionTreeNode, b: SessionTreeNode): number {
@@ -4884,6 +4899,9 @@ export class SessionManager {
 
 	/**
 	 * Create a new session file containing only the path from root to `leafId`.
+	 * The retain position of each Hindsight scope is carried after the path, as the labels are,
+	 * and so is a window the bank refused that the path holds part of.
+	 * Pending Hindsight records stay with the parent, and their positions are carried.
 	 * With `copyArtifacts`, the source artifact directory is copied in the background;
 	 * the new spill manager waits for it before allocating ids or resolving
 	 * spills, so kept references stay valid and new ids cannot collide.
@@ -4902,17 +4920,34 @@ export class SessionManager {
 	): string | undefined {
 		const trigger = options?.trigger;
 		const sourceSessionFile = this.#sessionFile;
+		const sourceEntries = this.getEntries();
 		const branchPath = this.getBranch(leafId);
 		const samplingChange = this.#latestSamplingChange();
 		if (branchPath.length === 0) throw new Error(`Entry ${leafId} not found`);
 
 		// Drop label entries from the path; recreate them fresh from the resolved map.
+		// Pending Hindsight records stay with the parent; carryRetainPosition writes
+		// their positions below. Re-parent kept entries past any dropped ancestor so
+		// the copied branch stays linked.
 		// Every kept entry lies on the forked path, so a late-usage or off-branch leaf
 		// marker no longer applies.
 		const entriesToKeep: SessionEntry[] = [];
+		const droppedEntryParents = new Map<string, string | null>();
 		for (const entry of branchPath) {
-			if (entry.type === "label") continue;
-			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
+			const parentId =
+				entry.parentId !== null && droppedEntryParents.has(entry.parentId)
+					? (droppedEntryParents.get(entry.parentId) ?? null)
+					: entry.parentId;
+			if (isLeftOutOfBranchCopy(entry)) {
+				droppedEntryParents.set(entry.id, parentId);
+				continue;
+			}
+			const needsClone = entry.activeLeafId !== undefined || parentId !== entry.parentId;
+			entriesToKeep.push(
+				needsClone
+					? { ...entry, parentId, ...(entry.activeLeafId !== undefined ? { activeLeafId: undefined } : {}) }
+					: entry,
+			);
 		}
 		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
@@ -4990,6 +5025,7 @@ export class SessionManager {
 			this.#sessionFile = undefined;
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = false;
+			carryRetainPosition(this, sourceEntries);
 			return undefined;
 		}
 
@@ -5002,6 +5038,7 @@ export class SessionManager {
 		}
 		this.#expectedDiskSize = null;
 		this.#rewriteSynchronously();
+		carryRetainPosition(this, sourceEntries);
 		this.#rememberBreadcrumb(this.#cwd, newSessionFile);
 		return newSessionFile;
 	}

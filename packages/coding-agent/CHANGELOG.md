@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added `hindsight.retainMode: append`: one Hindsight document per session, appended to, with tool actions as turns, configurable metadata, entities and cut texts, and references in the recall output
+
 - Auto-charts show daily counts spanning several weeks as a calendar heatmap, highlighting the busiest day and distinguishing missing days from zeroes.
 - Mixed-unit comparison tables now draw as scorecards, with the original figures, separately scaled bars, and the best result marked for each measure with a known direction.
 - Markdown tables that split a total across many categories can now draw a treemap, with tile area showing each category's share.
@@ -21,6 +23,12 @@
 - Print mode (`-p`, `--mode json`) no longer sends the TUI color/LaTeX guidance or the personality section in the system prompt ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
 
 ### Fixed
+
+- Hindsight `last-turn` auto-retain keeps the position of its last retain in the session as a custom entry, so a session resumed in a new process, cleared with `/clear`, forked or switched to no longer sends again what an earlier retain sent, and the reply to a turn that a custom message starts (no user message) goes in the next retain instead of being skipped. Transcript retains are single-flight per session, and `/memory enqueue` sends from the earlier of its own window and the first message no retain sent
+- Fixed Hindsight sending a transcript window again in a new document when the process stopped between the retain's send and its record
+- Fixed Hindsight sending already retained messages again after a fork at a message
+- Fixed Hindsight cutting a stored retain window over 500,000 characters, stalling on a refused window, and copying a parent's unsent window into a fork; a window the bank refused is passed over, and no later window sends it again, neither as overlap turns, nor from `/memory enqueue`, nor in a fork's copy
+
 
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
