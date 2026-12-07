@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in Redis session path and size index, off by default. Before enabling, upgrade every writer, grant its index keys, and restart it or drain pre-grant operations. Before taking those keys back, disable the index and restart every writer.
+
 ## [19.4.8] - 2026-12-07
 
 ### Added
