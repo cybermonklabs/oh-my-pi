@@ -349,7 +349,7 @@ function hold() {
 	};
 }
 
-function startWatchedPrompt(session: AgentSession, images?: ImageContent[]) {
+function startWatchedPrompt(session: AgentSession, images?: ImageContent[], streamingBehavior?: "steer") {
 	const frames: object[] = [];
 	const timeline: string[] = [];
 	const reported = Promise.withResolvers<void>();
@@ -369,7 +369,8 @@ function startWatchedPrompt(session: AgentSession, images?: ImageContent[]) {
 	);
 	const ack = watchAndReportPromptResult({
 		ticket: results.begin("P"),
-		startPrompt: onPromptAdmitted => session.prompt("racing", { images, onPromptAdmitted, throwOnDrop: true }),
+		startPrompt: onPromptAdmitted =>
+			session.prompt("racing", { images, streamingBehavior, onPromptAdmitted, throwOnDrop: true }),
 		results,
 		onError: () => {},
 		extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
@@ -442,6 +443,49 @@ describe("reportPromptResult with a real AgentSession", () => {
 		]);
 	}, 30_000);
 
+	test("reports aborted when a queued steer is dropped while preparing its images", async () => {
+		const firstCall = Promise.withResolvers<void>();
+		const normalize = hold();
+		const laterTurn = hold();
+		const { session, mock } = createTestSession({
+			responses: [
+				() => {
+					firstCall.resolve();
+					return { content: ["Held"], delayMs: 600_000 };
+				},
+				async () => {
+					await laterTurn.wait();
+					return { content: ["Later"] };
+				},
+			],
+		});
+		vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			if (images?.length) await normalize.wait();
+			return images;
+		});
+		const running = session.prompt("first");
+		await withTimeout(Promise.race([firstCall.promise, running]), WAIT_MS, "The first run never reached its model");
+		expect(session.isStreaming).toBe(true);
+		const watched = startWatchedPrompt(session, [image], "steer");
+		await withTimeout(normalize.reached, WAIT_MS, "P never reached image normalization");
+		await withTimeout(session.abort(interrupt), WAIT_MS, "Abort did not finish");
+		await withTimeout(running, WAIT_MS, "The first run did not finish");
+		const later = await startLater(session);
+		normalize.release();
+		laterTurn.release();
+		await withTimeout(later.done, WAIT_MS, "Q did not finish");
+		await withTimeout(watched.ack, WAIT_MS, "P was not acknowledged after the drop");
+		await watched.reported();
+		await flushFrames();
+
+		expect(mock.calls).toHaveLength(2);
+		expect(session.queuedMessageCount).toBe(0);
+		expect(watched.frames).toEqual([
+			{ type: "response", id: "P" },
+			expect.objectContaining({ type: "prompt_result", id: "P", status: "aborted", agentInvoked: true }),
+		]);
+	}, 30_000);
+
 	test("reports aborted when a waiting prompt outlasts the agent-started run and a later prompt", async () => {
 		const firstTurn = Promise.withResolvers<void>();
 		const laterTurn = hold();
@@ -492,6 +536,7 @@ describe("reportPromptResult with a real AgentSession", () => {
 	}, 45_000);
 
 	test("reports completion only at the retried run's yield", async () => {
+		const retry = hold();
 		const { session, mock } = createTestSession({
 			settings: {
 				"retry.enabled": true,
@@ -499,10 +544,21 @@ describe("reportPromptResult with a real AgentSession", () => {
 				"retry.maxRetries": 1,
 				"retry.modelFallback": false,
 			},
-			responses: [{ throw: "529 overloaded_error: Overloaded" }, { content: ["Recovered"] }],
+			responses: [
+				{ throw: "529 overloaded_error: Overloaded" },
+				async () => {
+					await retry.wait();
+					return { content: ["Recovered"] };
+				},
+			],
 		});
 		const watched = startWatchedPrompt(session);
 		await withTimeout(watched.ack, WAIT_MS, "Retrying prompt was not acknowledged");
+		await withTimeout(retry.reached, WAIT_MS, "The retried model call did not start");
+		await flushFrames();
+		expect(watched.timeline).toContain("auto_retry_start");
+		expect(watched.frames).toEqual([{ type: "response", id: "P" }]);
+		retry.release();
 		await watched.reported();
 		await withTimeout(session.waitForIdle(), WAIT_MS, "The retry did not finish");
 		await flushFrames();
