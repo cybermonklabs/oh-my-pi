@@ -232,7 +232,7 @@ const rewriteCases: RewriteCase[] = [
 			].join("\n"),
 	},
 	{
-		name: "createRequire factory invocation pins its bare dependency, leaving relative and non-createRequire calls alone",
+		name: "a createRequire of the module's own base pins its bare dependency, and one of another base is bound and left unpinned; relative and non-createRequire calls stay as written",
 		source: [
 			'import { createRequire as makeNodeRequire } from "node:module";',
 			'import * as nodeModule from "node:module";',
