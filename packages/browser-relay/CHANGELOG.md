@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the extension opening several connections to the relay when it first starts and then reconnecting once more after saving its browser id, which could make omp miss a tab opened in those first moments
+- Fixed the relay dropping the tab changes the extension sends while its hello is on its way, which left a tab closed in that moment listed or a tab opened in it missing
+- Fixed a hello from a connection the extension had already replaced arriving on the new connection after that connection's own hello, which made the relay drop the tabs opened in between
+- Fixed a tab whose attach was cut off by the extension reconnecting staying hidden as if Chrome had refused it, or listed but never attached; the relay now attaches it again at the next hello
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

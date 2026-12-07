@@ -128,8 +128,11 @@ class CdpConnection {
 	}
 }
 
-/** Transport replacement is retryable and must not permanently ban a tab. */
-class ExtensionReplacedError extends Error {}
+/**
+ * An RPC still waiting when its extension socket closed or was replaced. The relay makes this error itself, never from
+ * an extension's answer, so it is retryable and never taken for Chrome refusing a tab.
+ */
+class ExtensionSocketLostError extends Error {}
 
 /**
  * Rewrites the files of the extension Chrome knows as `extensionId` to this omp's, when that is the copy this relay
@@ -159,6 +162,8 @@ interface ExtInstance {
 	goneSince: number | null;
 	/** Settles at its next hello; created by the first caller that waits for one. */
 	reconnected: PromiseWithResolvers<void> | null;
+	/** Tabs whose attach was in flight when this instance's socket closed or was replaced; retried at its next hello. */
+	attachesCutOff: Set<string>;
 }
 
 /**
@@ -285,6 +290,13 @@ const LATE_RPC_KEEP_MS = 60_000;
 const CDP_ERROR_METHOD_NOT_FOUND = -32601;
 const CDP_ERROR_SERVER = -32000;
 /**
+ * Tab events one extension socket may send before its hello. The extension streams them from the moment its socket
+ * opens, while it still reads tabs and storage for the hello, which takes milliseconds: a page load is a handful of
+ * events, so this holds a burst of a few hundred loads. A socket that sends more and still no hello is closed; the
+ * extension dials again and its next hello lists the tabs as they are.
+ */
+const EARLY_TAB_EVENTS_MAX = 1_000;
+/**
  * How long a new tab waits for the browser it belongs in (that of `nearTargetId` or of a tab the client drives) to
  * reconnect after its socket closed: the extension's longest reconnect backoff (10 s) plus its hello.
  */
@@ -347,6 +359,8 @@ export class RelayBridge {
 	/** Connected extension browser instances, keyed by stable instance id. */
 	#instances = new Map<string, ExtInstance>();
 	#socketInstance = new Map<RelaySocket, string>();
+	/** Tab events each extension socket sent before its hello, applied right after it ({@link EARLY_TAB_EVENTS_MAX}). */
+	#earlyTabEvents = new Map<RelaySocket, string[]>();
 	/** Chrome extension id each extension socket's upgrade named in its `Origin`. */
 	#socketExtensionId = new Map<RelaySocket, string>();
 	/** Rewrites the files of the extension with this id to this omp's; resolves whether it did (see {@link RelayBridgeExtensionUpdater}). */
@@ -563,6 +577,7 @@ export class RelayBridge {
 	}
 
 	extClosed(socket: RelaySocket): void {
+		this.#earlyTabEvents.delete(socket);
 		this.#socketExtensionId.delete(socket);
 		const instanceId = this.#socketInstance.get(socket);
 		if (instanceId === undefined) return;
@@ -572,11 +587,12 @@ export class RelayBridge {
 		inst.socket = null;
 		inst.goneSince = Date.now();
 		inst.updating = false;
-		this.#rejectPendingExtensionRpcs(instanceId, new Error("relay extension disconnected"));
+		this.#rejectPendingExtensionRpcs(instanceId, new ExtensionSocketLostError("relay extension disconnected"));
 		// Keep the instance's tabs listed (the browser may reconnect), but drop
 		// debugger state: the attachment died with the service worker.
 		for (const tab of this.#tabs.values()) {
 			if (tab.instanceId !== instanceId) continue;
+			if (tab.attaching) inst.attachesCutOff.add(tab.tabKey);
 			tab.attached = false;
 			tab.attaching = null;
 			this.#resetRuntime(tab);
@@ -600,10 +616,20 @@ export class RelayBridge {
 		}
 		if (msg.t === "hello") {
 			this.#onHello(socket, msg);
+			// The extension sends tab events from the moment its socket opens, while it still builds the hello, so some
+			// describe changes made after the hello read its tab list: apply them now, in the order they came.
+			const early = this.#earlyTabEvents.get(socket) ?? [];
+			this.#earlyTabEvents.delete(socket);
+			for (const event of early) this.extMessage(socket, event);
 			return;
 		}
 		const instanceId = this.#socketInstance.get(socket);
-		if (instanceId === undefined) return;
+		if (instanceId === undefined) {
+			if (msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved") {
+				this.#keepEarlyTabEvent(socket, raw);
+			}
+			return;
+		}
 		const inst = this.#instances.get(instanceId);
 		if (!inst || inst.socket !== socket) return;
 		switch (msg.t) {
@@ -646,6 +672,19 @@ export class RelayBridge {
 		}
 	}
 
+	/** Keep a tab event `socket` sent before its hello; close the socket once it has sent too many. */
+	#keepEarlyTabEvent(socket: RelaySocket, raw: string): void {
+		const early = this.#earlyTabEvents.get(socket) ?? [];
+		if (early.length >= EARLY_TAB_EVENTS_MAX) {
+			this.#earlyTabEvents.delete(socket);
+			this.#log("closing extension socket", { reason: `${EARLY_TAB_EVENTS_MAX} tab events and no hello` });
+			socket.close();
+			return;
+		}
+		early.push(raw);
+		this.#earlyTabEvents.set(socket, early);
+	}
+
 	#onHello(socket: RelaySocket, msg: Extract<ExtToRelayMessage, { t: "hello" }>): void {
 		// Hellos without an instance id (legacy extension builds) share one anon
 		// instance and keep the historical latest-wins replacement semantics.
@@ -662,6 +701,7 @@ export class RelayBridge {
 				reconnected: null,
 				extensionId: null,
 				updating: false,
+				attachesCutOff: new Set(),
 			};
 			this.#instances.set(instanceId, inst);
 		} else if (inst.socket && inst.socket !== socket) {
@@ -670,9 +710,11 @@ export class RelayBridge {
 			// reset runtime state exactly like the old single-slot replace did;
 			// the hello's attachedTabIds reconciliation runs right after.
 			for (const tab of this.#tabs.values()) {
-				if (tab.instanceId === instanceId) this.#resetRuntime(tab);
+				if (tab.instanceId !== instanceId) continue;
+				if (tab.attaching) inst.attachesCutOff.add(tab.tabKey);
+				this.#resetRuntime(tab);
 			}
-			this.#rejectPendingExtensionRpcs(instanceId, new ExtensionReplacedError());
+			this.#rejectPendingExtensionRpcs(instanceId, new ExtensionSocketLostError("relay extension socket replaced"));
 			this.#socketInstance.delete(inst.socket);
 			inst.socket.close();
 		}
@@ -768,6 +810,13 @@ export class RelayBridge {
 			// extension connected, is announced now: no later change has to happen for Puppeteer to see it.
 			if (!tab.announced && this.#eligible(tab)) this.#announceTab(tab);
 		}
+		// An attach in flight when the old socket went away lost Chrome's answer, and no auto-attaching client heard of
+		// it: attach those tabs again, or, where Chrome attached before its answer was lost, announce that attachment.
+		for (const tabKey of inst.attachesCutOff) {
+			const tab = this.#tabs.get(tabKey);
+			if (tab?.announced && !tab.discarded && this.#eligible(tab)) this.#attachForAutoAttach(tab);
+		}
+		inst.attachesCutOff.clear();
 		this.#syncGrouping();
 		this.#log("extension connected", {
 			instanceId,
@@ -1672,6 +1721,7 @@ export class RelayBridge {
 		if (!tab) return;
 		this.#retractTab(tab);
 		this.#tabs.delete(tabKey);
+		this.#instances.get(tab.instanceId)?.attachesCutOff.delete(tabKey);
 		for (const conn of this.#conns.values()) conn.claims.delete(tabKey);
 	}
 
@@ -2077,7 +2127,7 @@ export class RelayBridge {
 			.catch(err => {
 				const error = err instanceof Error ? err.message : String(err);
 				this.#log("attach failed", { tabKey: tab.tabKey, url: tab.url, error });
-				if (!(err instanceof ExtensionReplacedError) && generation === tab.attachGeneration) {
+				if (!(err instanceof ExtensionSocketLostError) && generation === tab.attachGeneration) {
 					tab.refusal = error || "Chrome refused the attach";
 				}
 				return false;
