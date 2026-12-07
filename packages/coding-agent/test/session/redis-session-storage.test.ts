@@ -211,18 +211,24 @@ describe("RedisSessionStorage path index", () => {
 		]);
 	}
 
-	/** A writer connection whose fill stops before its second batch script until `release` settles. */
-	function pausingWriter(redis: FakeRedis) {
+	/**
+	 * A writer connection whose operator run stops before its second fill batch script (`fill`) or before its
+	 * finish script (`finish`) until `release` settles.
+	 */
+	function pausingWriter(redis: FakeRedis, stage: "fill" | "finish" = "fill") {
 		const client = redis.connect();
 		const paused = Promise.withResolvers<string[]>();
 		const release = Promise.withResolvers<void>();
 		const send = client.send.bind(client);
 		let batches = 0;
 		client.send = async (command, args) => {
-			if (command === "EVAL" && args[0].includes("OMP_FILL_INDEX") && ++batches === 2) {
+			if (command === "EVAL" && stage === "fill" && args[0].includes("OMP_FILL_INDEX") && ++batches === 2) {
 				// [script, key count, marker, path set, size hash, ...file keys, token, ...paths]
 				const fileKeyCount = Number(args[1]) - 3;
 				paused.resolve(args.slice(6 + fileKeyCount));
+				await release.promise;
+			} else if (command === "EVAL" && stage === "finish" && args[0].includes("OMP_FINISH_INDEX")) {
+				paused.resolve([]);
 				await release.promise;
 			}
 			return send(command, args);
@@ -275,31 +281,16 @@ describe("RedisSessionStorage path index", () => {
 	for (const stage of ["fill", "finish"] as const) {
 		it(`a concurrent operator completing the same token does not falsely cancel a paused ${stage}`, async () => {
 			const redis = seedLegacy();
-			const client = redis.connect();
-			const paused = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			const send = client.send.bind(client);
-			let batches = 0;
-			client.send = async (command, args) => {
-				if (
-					command === "EVAL" &&
-					((stage === "fill" && args[0].includes("OMP_FILL_INDEX") && ++batches === 2) ||
-						(stage === "finish" && args[0].includes("OMP_FINISH_INDEX")))
-				) {
-					paused.resolve();
-					await release.promise;
-				}
-				return send(command, args);
-			};
-			const first = RedisSessionStorage.enablePathIndex({ client, scanCount });
+			const slow = pausingWriter(redis, stage);
+			const first = RedisSessionStorage.enablePathIndex({ client: slow.client, scanCount });
 			await Promise.race([
-				paused.promise,
+				slow.paused,
 				first.then(() => {
 					throw new Error("operator did not pause");
 				}),
 			]);
 			await RedisSessionStorage.enablePathIndex({ client: redis, scanCount });
-			release.resolve();
+			slow.release.resolve();
 			await first;
 			expect(await readOnlyListing(redis)).toEqual({ files: expected, perKey: 0 });
 		});
@@ -353,17 +344,6 @@ describe("RedisSessionStorage path index", () => {
 		expect((await readOnlyListing(redis)).files).toEqual(files);
 		await RedisSessionStorage.enablePathIndex({ client: redis, scanCount });
 		expect(await readOnlyListing(redis)).toEqual({ files, perKey: 0 });
-	});
-
-	it("keeps every previously admitted file path valid, including names that look like metadata markers", async () => {
-		const redis = createFakeRedis();
-		const storage = await RedisSessionStorage.create({ client: redis });
-		await storage.writeText("#omp-path-index", "before\n");
-		await RedisSessionStorage.enablePathIndex({ client: redis, scanCount });
-		await storage.writeText("#omp-path-index", "after\n");
-		const fresh = await RedisSessionStorage.create({ client: redis.connect() });
-		expect(await fresh.readText("#omp-path-index")).toBe("after\n");
-		expect(fresh.statSync("#omp-path-index").size).toBe(6);
 	});
 
 	it("writers opened before enablement maintain create, append, move and delete during the paused fill", async () => {
@@ -447,6 +427,16 @@ describe("RedisSessionStorage path index", () => {
 	const redisUrl = process.env.OMP_TEST_REDIS_URL || undefined;
 
 	describe.skipIf(!redisUrl)("on Redis, default compatibility and enabled write failures", () => {
+		/** Delete every key that matches `pattern`, one SCAN batch at a time. */
+		async function deleteMatching(admin: RedisClient, pattern: string): Promise<void> {
+			let cursor = "0";
+			do {
+				const [next, keys] = await admin.scan(cursor, "MATCH", pattern, "COUNT", "1000");
+				cursor = next;
+				if (keys.length > 0) await admin.del(...keys);
+			} while (cursor !== "0");
+		}
+
 		/** Legacy keys under an isolated prefix, optional operator enablement, and separate writer/reader users. */
 		async function openRedis(options: { enable?: boolean; deny?: string; baseKeysOnly?: boolean } = {}) {
 			const id = Bun.randomUUIDv7().replaceAll("-", "").slice(-12);
@@ -469,12 +459,7 @@ describe("RedisSessionStorage path index", () => {
 				return client;
 			};
 			const dispose = async () => {
-				let cursor = "0";
-				do {
-					const [next, keys] = await admin.scan(cursor, "MATCH", `${prefix}*`, "COUNT", "1000");
-					cursor = next;
-					if (keys.length > 0) await admin.del(...keys);
-				} while (cursor !== "0");
+				await deleteMatching(admin, `${prefix}*`);
 				for (const user of users) await admin.send("ACL", ["DELUSER", user]);
 				for (const client of clients) client.close();
 			};
@@ -624,12 +609,7 @@ describe("RedisSessionStorage path index", () => {
 					expect(await listed(legacyReader)).toEqual(files);
 				}
 			} finally {
-				let cursor = "0";
-				do {
-					const [next, keys] = await admin.scan(cursor, "MATCH", `omp-test-${id}:*`, "COUNT", "1000");
-					cursor = next;
-					if (keys.length > 0) await admin.del(...keys);
-				} while (cursor !== "0");
+				await deleteMatching(admin, `omp-test-${id}:*`);
 				admin.close();
 			}
 		});

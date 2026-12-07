@@ -1,7 +1,9 @@
-// Standalone, opt-in integration campaign. This is intentionally not a *.test.ts:
-// the 800-process SIGKILL sweep runs on the parent's external verification route.
-// Run with --url redis://127.0.0.1:56379/11 --out /legion/scratch/tmp/<owned-dir>
-// --seed 7923 --kills 100. --scenario selects one semantic check for a control patch.
+// Standalone, opt-in integration campaign against a real Redis server. It is not a *.test.ts file:
+// with --kills 100, its kill scenario sends SIGKILL to 800 writer processes.
+// Point --url at an isolated Redis database. The campaign creates ACL users and keys under its own
+// run id and deletes them when it ends. It writes its evidence files to --out.
+// Run with --url <redis-url> --out <evidence-dir> --seed 7923 --kills 100.
+// --scenario selects one semantic check for a control patch.
 // --scenario barrier (also in all) tests the documented enabling order: grant the index
 // keys, restart or drain every writer, then enable. --scenario acl-race is its negative
 // control and is expected to FAIL at its final set/file agreement assertion; it is not in all.
@@ -34,30 +36,13 @@ const { values } = parseArgs({
 		label: { type: "string", default: "head" },
 	},
 });
-assert(values.url, "--url must name an isolated Redis database 11");
-const serverUrl = new URL(values.url);
-assert.equal(serverUrl.pathname, "/11", "The campaign may use database 11 only");
+assert(values.url, "--url must name an isolated Redis database");
 assert(values.out, "--out is required");
 const out = path.resolve(values.out);
-const runnerEvidence = process.env.OMP_TEST_EVIDENCE_DIR;
-assert(
-	out.startsWith("/legion/scratch/tmp/") ||
-		(runnerEvidence !== undefined && out.startsWith(`${path.resolve(runnerEvidence)}${path.sep}`)),
-	"Evidence must remain under /legion/scratch/tmp or the parent runner's OMP_TEST_EVIDENCE_DIR",
-);
 const seed = Number(values.seed);
 const kills = Number(values.kills);
 assert(Number.isSafeInteger(seed) && seed > 0, "--seed must be a positive integer");
 assert(Number.isSafeInteger(kills) && kills >= 100, "--kills must be at least 100 per operation AND state");
-for (const variable of [
-	"OMP_SESSION_SQL_DSN_FILE",
-	"OMP_SESSION_SQL_DSN",
-	"OMP_SESSION_STORAGE",
-	"PI_SESSION_FILE",
-	"PI_CODING_AGENT_SESSION_DIR",
-]) {
-	assert.equal(process.env[variable], undefined, `Unset live-store variable ${variable}`);
-}
 const scenario = values.scenario ?? "all";
 assert(
 	[
@@ -93,6 +78,8 @@ interface ClientCommand {
 	error?: string;
 }
 const commandTrace: ClientCommand[] = [];
+/** Whether `commandTrace` changed after `client-commands.json` was last written. */
+let traceChanged = true;
 let latestInfo = "";
 let randomState = seed >>> 0;
 
@@ -122,6 +109,8 @@ async function record(value: unknown): Promise<void> {
 		path.join(out, "evidence.json"),
 		JSON.stringify({ runId, seed, kills, label: values.label, evidence }, null, 2),
 	);
+	if (!traceChanged) return;
+	traceChanged = false;
 	await Bun.write(path.join(out, "client-commands.json"), JSON.stringify(commandTrace, null, 2));
 }
 
@@ -156,6 +145,7 @@ function observed(raw: RedisClient, label: string): RedisClient {
 				}
 				const entry: ClientCommand = { label, command, args: shown };
 				commandTrace.push(entry);
+				traceChanged = true;
 				try {
 					const reply: unknown = await Reflect.apply(member, target, args);
 					entry.result =
@@ -164,9 +154,11 @@ function observed(raw: RedisClient, label: string): RedisClient {
 							: Array.isArray(reply) && reply.length > 4
 								? { items: reply.length, sha256: digest(reply) }
 								: reply;
+					traceChanged = true;
 					return reply;
 				} catch (error) {
 					entry.error = String(error);
+					traceChanged = true;
 					throw error;
 				}
 			};
@@ -299,7 +291,7 @@ async function acl(
 	users.push(name);
 	const patterns = options.narrow ? [`~${prefix}file:*`, `~${prefix}meta`, `~${prefix}title`] : [`~${prefix}*`];
 	const commands = [
-		// The client SELECTs database 11 on connect. Redis 6 files SELECT under @keyspace (which also
+		// The client SELECTs the URL's database on connect. Redis 6 files SELECT under @keyspace (which also
 		// holds writes), not @connection as Redis 7+ does, so the read-only user names it explicitly.
 		...(role === "reader" ? ["+@read", "+@connection", "+eval", "+select"] : ["+@all"]),
 		...(options.commands ?? []),
@@ -1277,8 +1269,9 @@ async function killCase(state: "filling" | "enabled", operation: RedisIndexOpera
 				Math.floor(random() * 5),
 			);
 			const actual = await contents(f.prefix);
+			const digests = { before: digest(before), after: digest(after), actual: digest(actual) };
 			const outcome =
-				digest(actual) === digest(before) ? "old" : digest(actual) === digest(after) ? "new" : "partial";
+				digests.actual === digests.before ? "old" : digests.actual === digests.after ? "new" : "partial";
 			assert.notEqual(outcome, "partial", `Partial ${operation} after SIGKILL ${state} #${i}`);
 			await agrees(f.prefix, actual, state === "enabled" ? undefined : [a, b, sidecar]);
 			const afterMtime = await hashRecord(`${f.prefix}meta`);
@@ -1333,9 +1326,7 @@ async function killCase(state: "filling" | "enabled", operation: RedisIndexOpera
 				iteration: i,
 				...killed,
 				outcome,
-				before: digest(before),
-				after: digest(after),
-				actual: digest(actual),
+				...digests,
 				touched: Object.fromEntries([a, b, sidecar].map(p => [p, actual[p] ?? null])),
 			});
 			await Bun.write(

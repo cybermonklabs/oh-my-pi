@@ -64,7 +64,7 @@ async function runWriter(request: RedisIndexWriterRequest): Promise<void> {
 			case "delete":
 				return typeof reply === "number" && reply > 0;
 			case "move":
-				return reply === "OK" || reply === 1;
+				return reply === 1;
 		}
 	}
 
