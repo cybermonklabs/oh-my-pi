@@ -2308,6 +2308,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		(await logger.time("sessionManager", async () =>
 			SessionManager.create(cwd, await SessionManager.getDefaultSessionDirAsync(cwd, agentDir)),
 		));
+	const preparingSessionStorage = sessionManager.prepareStorage();
+	if (preparingSessionStorage) await preparingSessionStorage;
 	const configuredDirs = options.additionalDirectories
 		? options.additionalDirectories
 		: cfgWorkspaceAdditionalDirectories.get(settings);

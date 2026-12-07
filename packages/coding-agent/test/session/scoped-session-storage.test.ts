@@ -10,14 +10,7 @@ import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
-import {
-	findSessionFiles,
-	listAllSessions,
-	listAllSessionsForPicker,
-	resolveExplicitSessionId,
-	resolveResumeTarget,
-	resolveResumableSession,
-} from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	MemorySessionStorage,
@@ -29,7 +22,7 @@ import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-co
 import { getProjectDir, getSessionsDir, isEnoent, setProjectDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { bareSessionOptions } from "../helpers/sdk-bare-session";
-import { useTempAgentDir } from "../helpers/session-dirs-3";
+import { assistant, useTempAgentDir } from "../helpers/session-dirs-3";
 
 const dirs = useTempAgentDir("omp-scoped-storage-");
 const clients: SQL[] = [];
@@ -118,7 +111,7 @@ async function fixture() {
 		raw,
 		observations,
 		statements,
-		open: () => SqlSessionStorage.create({ client, createTable: false }),
+		open: (scopedMetadata = true) => SqlSessionStorage.create({ client, createTable: false, scopedMetadata }),
 		async seed(file: string, content: string, mtimeMs = 1) {
 			await raw.unsafe("INSERT OR REPLACE INTO omp_session_files(path, content, mtime_ms) VALUES (?, ?, ?)", [
 				file,
@@ -148,7 +141,72 @@ async function fixture() {
 }
 
 describe("scoped session storage", () => {
-	it("opens and appends through the SDK without loading another project's metadata; global listings stay complete", async () => {
+	it.each([false, true])("preserves the refresh/drain error contract with scopedMetadata=%s", async scopedMetadata => {
+		const db = await fixture();
+		const file = path.join(dirs.dir, "refresh-error", "session.jsonl");
+		await db.seed(file, "original durable body\n");
+		const storage = await db.open(scopedMetadata);
+		await storage.load({ type: "path", path: file });
+		await db.raw.unsafe(
+			"CREATE TRIGGER reject_session_publish BEFORE INSERT ON omp_session_files BEGIN SELECT RAISE(ABORT, 'real SQL publish rejection'); END",
+		);
+		const gate = db.holdNextPublish();
+		storage.writeTextSync(file, "rejected replacement\n");
+		try {
+			await gate.started.promise;
+			const publication = storage.confirmWrites(file).catch((error: unknown) => error);
+			const refresh = storage.refresh().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			gate.release.resolve();
+			const failure = await publication;
+			expect(failure).toMatchObject({ message: expect.stringContaining("real SQL publish rejection") });
+			if (scopedMetadata) {
+				expect(await refresh).toBeUndefined();
+				await expect(storage.drain()).rejects.toBe(failure);
+			} else {
+				expect(await refresh).toBe(failure);
+				await storage.drain();
+			}
+			expect(await storage.readText(file)).toBe("original durable body\n");
+		} finally {
+			gate.release.resolve();
+		}
+	});
+
+	it("retains captured source and branch bodies across a held directory load and snapshot restore", async () => {
+		const db = await fixture();
+		const storage = await db.open();
+		const manager = SessionManager.create(dirs.cwd, path.join(dirs.dir, "queued"), storage);
+		const gate = db.holdNextKeyRead();
+		try {
+			manager.appendMessage(assistant([{ type: "text", text: "queued source body" }]));
+			await gate.started.promise;
+			const snapshot = manager.captureState();
+			const branch = manager.createBranchedSession(manager.getLeafId()!)!;
+			const branchId = manager.getSessionId();
+			manager.restoreState(snapshot);
+			expect(await db.raw.unsafe("SELECT path FROM omp_session_files")).toHaveLength(0);
+			gate.release.resolve();
+			await manager.flush();
+			const rows = (await db.raw.unsafe("SELECT path, content FROM omp_session_files")) as Array<{
+				path: string;
+				content: string;
+			}>;
+			expect(rows.map(row => row.path).sort()).toEqual([snapshot.sessionFile!, branch].sort());
+			for (const row of rows) {
+				const header = JSON.parse(row.content.split("\n")[1]) as { id: string };
+				expect(header.id).toBe(row.path === branch ? branchId : snapshot.sessionId);
+				expect(row.content).toContain("queued source body");
+			}
+		} finally {
+			gate.release.resolve();
+			await manager.close();
+		}
+	});
+
+	it("opens and appends through the SDK without loading another project's sizes or titles", async () => {
 		const db = await fixture();
 		const root = getSessionsDir();
 		const localDir = path.join(root, "project");
@@ -187,7 +245,12 @@ describe("scoped session storage", () => {
 				expect(manager.getEntries()).toContainEqual(
 					expect.objectContaining({ message: expect.objectContaining({ content: "local conversation" }) }),
 				);
-				expect(db.observations.flatMap(read => read.paths).every(file => file === local)).toBe(true);
+				expect(
+					db.observations
+						.filter(read => read.kind === "metadata")
+						.flatMap(read => read.paths)
+						.every(file => file === local),
+				).toBe(true);
 				expect(() => storage.statSync(foreign)).toThrow(SessionIndexScopeError);
 				manager.appendMessage({ role: "user", content: "SDK appended turn", timestamp: 2 });
 				await manager.flush();
@@ -204,16 +267,9 @@ describe("scoped session storage", () => {
 			await manager.close();
 			authStorage.close();
 		}
-
-		expect((await SessionManager.listAll(storage)).map(session => session.id).sort()).toEqual(
-			[localId, peerId].sort(),
-		);
-		const picker = await listAllSessionsForPicker(storage, new Set(), root);
-		expect((await picker.complete).map(session => session.id).sort()).toEqual([localId, peerId].sort());
-		expect(await storage.readText(foreign)).toContain("foreign conversation");
 	});
 
-	it("keeps drafts and synchronous branches usable across scoped open, runtime fallback, new sessions and moves", async () => {
+	it("keeps drafts and synchronous branches usable across scoped open, runtime fallback and new sessions", async () => {
 		const db = await fixture();
 		const source = path.join(dirs.dir, "custom-source", "current.jsonl");
 		const neighbor = path.join(dirs.dir, "unrelated", "other.jsonl");
@@ -225,7 +281,7 @@ describe("scoped session storage", () => {
 		try {
 			await manager.saveDraft("draft on scoped storage");
 			expect(await manager.consumeDraft()).toBe("draft on scoped storage");
-			await manager.setCwdWithoutRelocationAsync(dirs.cwd);
+			manager.setCwdWithoutRelocation(dirs.cwd);
 			const branch = manager.createBranchedSession("user");
 			await manager.flush();
 			expect(branch).not.toBe(source);
@@ -236,9 +292,7 @@ describe("scoped session storage", () => {
 			expect(manager.isSessionConfirmedOnDisk()).toBe(true);
 			manager.appendMessage({ role: "user", content: "new bucket turn", timestamp: 3 });
 			await manager.flush();
-			await manager.moveTo(dirs.cwd, path.join(dirs.dir, "moved-bucket"));
-			expect(await storage.exists(next!)).toBe(false);
-			expect(await storage.readText(manager.getSessionFile()!)).toContain("new bucket turn");
+			expect(await storage.readText(next!)).toContain("new bucket turn");
 			expect(() => storage.statSync(neighbor)).toThrow(SessionIndexScopeError);
 			expect(await storage.readText(neighbor)).toBe("unrelated durable content\n");
 		} finally {
@@ -246,7 +300,7 @@ describe("scoped session storage", () => {
 		}
 	});
 
-	it("throws for unknown synchronous reads and writes instead of reporting absence or replacing an unseen session", async () => {
+	it("throws for unknown synchronous reads and writers instead of reporting absence", async () => {
 		const db = await fixture();
 		const file = path.join(dirs.dir, "scope", "existing.jsonl");
 		const missing = path.join(dirs.dir, "scope", "missing.jsonl");
@@ -257,7 +311,6 @@ describe("scoped session storage", () => {
 			() => storage.existsConfirmedSync(file),
 			() => storage.statSync(file),
 			() => storage.listFilesSync(path.dirname(file), "*.jsonl"),
-			() => storage.writeTextSync(file, "would erase unseen content\n"),
 			() => storage.openWriter(file, { flags: "w" }),
 		])
 			expect(operation).toThrow(SessionIndexScopeError);
@@ -421,17 +474,14 @@ describe("scoped session storage", () => {
 		expect(await storage.readText(file)).toBe("original durable body\n");
 	});
 
-	it.each(["load", "refresh", "listing"] as const)(
+	it.each(["load", "refresh"] as const)(
 		"preserves the original queued publish failure for manager flush after %s",
 		async operation => {
 			const db = await fixture();
-			const root = getSessionsDir();
-			const directory = path.join(root, "local");
+			const directory = path.join(dirs.dir, "local");
 			const file = path.join(directory, "current.jsonl");
-			const foreign = path.join(root, "foreign", `foreign_${peerId}.jsonl`);
 			const original = sessionBody(localId, "durable local session");
 			await db.seed(file, original);
-			await db.seed(foreign, sessionBody(peerId, "durable foreign session"));
 			const storage = await db.open();
 			const manager = await SessionManager.open(file, directory, storage, { suppressBreadcrumb: true });
 			try {
@@ -446,26 +496,13 @@ describe("scoped session storage", () => {
 					(error: unknown) => error,
 				);
 				const readGate = db.holdNextIndexRead();
-				const read =
-					operation === "listing"
-						? listAllSessions(storage, root)
-						: operation === "refresh"
-							? storage.refresh()
-							: storage.load();
+				const read = operation === "refresh" ? storage.refresh() : storage.load();
 				publishGate.release.resolve();
 				await readGate.started.promise;
 				readGate.release.resolve();
-				const result = await read;
+				await read;
 				const failure = await failedPublish;
 				expect(failure).toMatchObject({ message: expect.stringContaining("real SQL publish rejection") });
-				if (operation === "listing") {
-					expect(result).toEqual(
-						expect.arrayContaining([
-							expect.objectContaining({ id: localId }),
-							expect.objectContaining({ id: peerId }),
-						]),
-					);
-				}
 				expect(await storage.readText(file)).toBe(original);
 				expect(storage.statSync(file).size).toBe(Buffer.byteLength(original));
 				await expect(manager.flush()).rejects.toBe(failure);
@@ -544,7 +581,7 @@ describe("scoped session storage", () => {
 		const storage = await db.open();
 		await db.raw.unsafe("DROP TABLE omp_session_files");
 		await expect(storage.load()).rejects.toThrow("no such table");
-		expect(() => storage.listAllFilesSync()).toThrow(SessionIndexScopeError);
+		expect(() => storage.listFilesSync(dirs.dir, "*")).toThrow(SessionIndexScopeError);
 		await db.raw.unsafe(
 			"CREATE TABLE omp_session_files (path TEXT PRIMARY KEY, content TEXT NOT NULL, mtime_ms INTEGER NOT NULL, title TEXT, title_source TEXT, title_updated_at TEXT)",
 		);
@@ -569,7 +606,12 @@ describe("scoped session storage", () => {
 		expect(storage.existsSync(path.join(directory, "missing.jsonl"))).toBe(false);
 		expect(() => storage.existsSync(neighbor)).toThrow(SessionIndexScopeError);
 		expect(() => storage.existsSync(lookalike)).toThrow(SessionIndexScopeError);
-		expect(db.observations.flatMap(read => read.paths).sort()).toEqual([own, nested].sort());
+		expect(
+			db.observations
+				.filter(read => read.kind === "metadata")
+				.flatMap(read => read.paths)
+				.sort(),
+		).toEqual([own, nested].sort());
 	});
 
 	it("scoped refresh removes covered stale rows, keeps other scopes, and preserves writes committed during its read", async () => {
@@ -649,104 +691,7 @@ describe("scoped session storage", () => {
 		expect(await storage.readText(neighbor)).toBe(neighbor);
 	});
 
-	it("global discovery keeps raw basenames when legacy aliases normalize to transcript-looking paths", async () => {
-		const db = await fixture();
-		const root = getSessionsDir();
-		const bucket = path.join(root, "project");
-		const canonical = path.join(bucket, `a_${localId}.jsonl`);
-		const dotted = `${bucket}${path.sep}child${path.sep}..${path.sep}b_${peerId}.jsonl`;
-		const thirdId = "019e84ed-b4cc-7000-9c87-5afe6df992c3";
-		const trailing = `${bucket}${path.sep}c_${thirdId}.jsonl${path.sep}`;
-		const notAFile = `${bucket}${path.sep}not-a-transcript.jsonl${path.sep}.`;
-		await db.seed(canonical, sessionBody(localId, "canonical session"));
-		await db.seed(dotted, sessionBody(peerId, "dotted alias"));
-		await db.seed(trailing, sessionBody(thirdId, "trailing alias"));
-		await db.seed(notAFile, sessionBody("not-a-file", "must not become a global transcript"));
-		const storage = await db.open();
-		expect((await listAllSessions(storage, root)).map(session => session.id).sort()).toEqual(
-			[localId, peerId, thirdId].sort(),
-		);
-	});
-
-	it("checks global filename collisions without loading unrelated metadata and preserves whole-load filename order", async () => {
-		const db = await fixture();
-		const root = getSessionsDir();
-		const bucket = path.join(root, "project");
-		const first = path.join(bucket, `z_${localId}.jsonl`);
-		const observed = path.join(bucket, `a_${localId}.jsonl`);
-		const dotted = `${bucket}${path.sep}child${path.sep}..${path.sep}b_${localId}.jsonl`;
-		const trailing = `${bucket}${path.sep}c_${localId}.jsonl${path.sep}`;
-		const nested = path.join(bucket, "child", `nested_${localId}.jsonl`);
-		const outside = path.join(dirs.dir, "custom", `outside_${localId}.jsonl`);
-		const notAFile = `${bucket}${path.sep}fake_${localId}.jsonl${path.sep}.`;
-		const foreign = path.join(root, "foreign", `foreign_${peerId}.jsonl`);
-		for (const file of [first, observed, dotted, trailing, nested, outside, notAFile, foreign])
-			await db.seed(file, sessionBody(file === foreign ? peerId : localId, `body:${file}`));
-		const storage = await db.open();
-		await storage.load({ type: "path", path: observed });
-		db.observations.length = 0;
-		const files = await findSessionFiles(localId, root, storage);
-		expect(files).toEqual([observed, first, dotted, trailing]);
-		expect(db.observations.every(read => read.kind === "keys")).toBe(true);
-		expect(() => storage.statSync(first)).toThrow(SessionIndexScopeError);
-		expect(() => storage.listAllFilesSync()).toThrow(SessionIndexScopeError);
-		const localDir = path.join(root, "empty");
-		expect(await resolveExplicitSessionId(localId, { sessionDir: localDir, resume: "global" }, storage)).toBe(
-			"resume",
-		);
-		await expect(
-			resolveExplicitSessionId(localId, { sessionDir: localDir, resume: "local" }, storage),
-		).rejects.toThrow("already in use");
-		await expect(resolveExplicitSessionId(localId, { sessionDir: bucket, resume: "never" }, storage)).rejects.toThrow(
-			"already in use",
-		);
-		expect(await resolveExplicitSessionId(peerId, { sessionDir: localDir, resume: "global" }, storage)).toBe(
-			"resume",
-		);
-		expect(() => storage.statSync(foreign)).toThrow(SessionIndexScopeError);
-		expect(await resolveExplicitSessionId("019e84ed-b4cc-7000-9c87-5afe6df992c9", { resume: "never" }, storage)).toBe(
-			"create",
-		);
-		const eager = await db.open();
-		await eager.load({ type: "path", path: observed });
-		await eager.load();
-		expect(await findSessionFiles(localId, root, eager)).toEqual(files);
-	});
-
-	it("keeps filename collision discovery ordered behind pending writes and reconciles mutations during its snapshot", async () => {
-		const db = await fixture();
-		const root = getSessionsDir();
-		const bucket = path.join(root, "project");
-		const existing = path.join(bucket, `existing_${localId}.jsonl`);
-		const removed = path.join(bucket, `removed_${localId}.jsonl`);
-		const created = path.join(bucket, `created_${localId}.jsonl`);
-		await db.seed(removed, sessionBody(localId, "removed copy"));
-		const storage = await db.open();
-		await storage.load({ type: "path", path: existing });
-		await storage.load({ type: "path", path: removed });
-		await storage.load({ type: "path", path: created });
-		const publishGate = db.holdNextPublish();
-		storage.writeTextSync(existing, sessionBody(localId, "pending durable copy"));
-		await publishGate.started.promise;
-		const keyGate = db.holdNextKeyRead();
-		const discovery = findSessionFiles(localId, root, storage);
-		publishGate.release.resolve();
-		await keyGate.started.promise;
-		await storage.unlink(removed);
-		storage.writeTextSync(created, sessionBody(localId, "created during discovery"));
-		await storage.drain();
-		keyGate.release.resolve();
-		expect(await discovery).toEqual([existing, created]);
-		const rows = (await db.raw.unsafe("SELECT path, content FROM omp_session_files")) as Array<{
-			path: string;
-			content: string;
-		}>;
-		expect(rows.map(row => row.path).sort()).toEqual([existing, created].sort());
-		expect(rows.find(row => row.path === existing)?.content).toContain("pending durable copy");
-		expect(rows.find(row => row.path === created)?.content).toContain("created during discovery");
-	});
-
-	it("keeps local-first id/prefix/current.jsonl and continuation selection on the scoped SDK lookup path", async () => {
+	it("keeps local-first id/prefix/current.jsonl and recent continuation selection on scoped SDK storage", async () => {
 		const db = await fixture();
 		const root = getSessionsDir();
 		const localDir = path.join(root, "local");
@@ -755,16 +700,20 @@ describe("scoped session storage", () => {
 		await db.seed(local, sessionBody(localId, "local current wins"));
 		await db.seed(foreign, sessionBody(localId, "foreign named copy"), 2);
 		const storage = await db.open();
-		const found = await resolveResumeTarget(localId.slice(0, 12), dirs.cwd, localDir, undefined, storage);
+		const found = await resolveResumableSession(localId.slice(0, 12), dirs.cwd, localDir, storage);
 		expect(found?.session.path).toBe(local);
 		expect(found?.session.firstMessage).toBe("local current wins");
-		expect(db.observations.flatMap(read => read.paths).every(file => file === local)).toBe(true);
+		expect(
+			db.observations
+				.filter(read => read.kind === "metadata")
+				.flatMap(read => read.paths)
+				.every(file => file === local),
+		).toBe(true);
 		expect((await resolveResumableSession("foreign", dirs.cwd, localDir, storage))?.session).toBeUndefined();
 		const global = await resolveResumableSession(localId, dirs.cwd, path.join(root, "empty"), storage, {
 			allowGlobalFallback: true,
 		});
-		expect(global?.scope).toBe("global");
-		expect(global?.session.path).toBe(foreign);
+		expect(global).toBeUndefined();
 
 		const continuation = path.join(localDir, `2026-12-02T00-00-00-000Z_${peerId}.jsonl`);
 		await db.seed(
@@ -779,9 +728,12 @@ describe("scoped session storage", () => {
 			3,
 		);
 		await storage.refresh({ type: "directory", path: localDir });
-		const continued = await resolveResumeTarget(localId, dirs.cwd, localDir, undefined, storage);
-		expect(continued?.session.path).toBe(continuation);
-		expect(continued?.continuation?.from).toBe(local);
+		const continued = await SessionManager.continueRecent(dirs.cwd, localDir, storage);
+		try {
+			expect(continued.getSessionFile()).toBe(continuation);
+		} finally {
+			await continued.close();
+		}
 	});
 });
 
@@ -795,7 +747,9 @@ describe("legacy SessionStorageBackend compatibility", () => {
 			init: async () => {},
 			async loadIndex() {
 				loads++;
-				return memory.listAllFilesSync().map(file => ({ path: file, ...memory.statSync(file) }));
+				// Every file this fixture stores is a direct child of the one legacy directory.
+				const files = memory.listFilesSync(path.dirname(existing), "*");
+				return files.map(file => ({ path: file, ...memory.statSync(file) }));
 			},
 			readFull: file =>
 				memory.readText(file).catch((error: unknown) => {
@@ -819,7 +773,7 @@ describe("legacy SessionStorageBackend compatibility", () => {
 			},
 			move: (source, destination) => memory.rename(source, destination),
 		};
-		const storage = new IndexedSessionStorage(backend);
+		const storage = new IndexedSessionStorage(backend, { scopedMetadata: true });
 		await storage.initialize();
 		expect(storage.statSync(existing).size).toBe(Buffer.byteLength("existing legacy session\n"));
 		await storage.load({ type: "path", path: path.join(dirs.dir, "other", "missing") });

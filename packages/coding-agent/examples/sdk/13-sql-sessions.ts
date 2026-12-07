@@ -30,18 +30,19 @@ import { SQL } from "bun";
 const client = new SQL(process.env.SESSIONS_DB_URL ?? "sqlite::memory:");
 
 // `create()` runs `CREATE TABLE IF NOT EXISTS` (with the right DDL for the
-// dialect). Metadata stays unloaded until an async factory or `load(scope)` needs it.
+// dialect) and warms the in-memory mirror with every existing row by default.
 const storage = await SqlSessionStorage.create({
 	client,
 	table: "omp_session_files", // optional, this is the default
 	// createTable: false,       // set if migrations are owned elsewhere
+	// scopedMetadata: true,     // opt in to lazy metadata; directory discovery still scans key identifiers
 });
 
 const sessionDir = "/sessions/my-project";
 
 // 1) Fresh persistent session, JSONL backed by SQL.
 const { session } = await createAgentSession({
-	sessionManager: await SessionManager.createAsync(process.cwd(), sessionDir, storage),
+	sessionManager: SessionManager.create(process.cwd(), sessionDir, storage),
 });
 console.log(`New SQL session (${storage.adapter}):`, session.sessionFile);
 

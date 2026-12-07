@@ -4,7 +4,6 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
-import { SessionIndexScopeError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
@@ -67,7 +66,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		expect(storage.statSync("/sessions/p/a.jsonl").size).toBe(12);
 	});
 
-	it("createTable: false skips DDL and loads only requested metadata without selecting full content", async () => {
+	it("createTable: false skips DDL and warms the metadata index without selecting full content", async () => {
 		const client = newClient();
 		await client.unsafe(SCHEMA);
 		await client.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms) VALUES (?, ?, ?)`, [
@@ -78,14 +77,11 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const { client: wrapped, queries } = capturingClient("sqlite", client);
 
 		const storage = await SqlSessionStorage.create({ client: wrapped, createTable: false });
-		expect(() => storage.statSync("/sessions/p/huge.jsonl")).toThrow(SessionIndexScopeError);
-		expect(queries).toEqual([]);
-		await storage.load({ type: "path", path: "/sessions/p/huge.jsonl" });
 		expect(storage.statSync("/sessions/p/huge.jsonl").size).toBe(10);
 		expect(queries.some(q => q.sql.startsWith("CREATE TABLE"))).toBe(false);
-		const scopedRead = queries.find(q => q.sql.startsWith("SELECT path"))?.sql;
-		expect(scopedRead).toContain("length(cast(content AS blob))");
-		expect(scopedRead).not.toMatch(/SELECT\s+path,\s*content\b/i);
+		const warmup = queries.find(q => q.sql.startsWith("SELECT path"))?.sql;
+		expect(warmup).toContain("length(cast(content AS blob))");
+		expect(warmup).not.toMatch(/SELECT\s+path,\s*content\b/i);
 		expect(queries.some(q => NO_FULL_CONTENT_SELECT.test(q.sql))).toBe(false);
 
 		await storage.writeText("/s/x.jsonl", "ok");
@@ -97,7 +93,6 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		for (const path of ["/dir/a.jsonl", "/dir/b.jsonl", "/dir/sub/c.jsonl", "/dir/note.bak"]) {
 			await storage.writeText(path, "x");
 		}
-		await storage.load({ type: "directory", path: "/dir" });
 		expect(storage.listFilesSync("/dir", "*.jsonl").sort()).toEqual(["/dir/a.jsonl", "/dir/b.jsonl"]);
 		expect(storage.listFilesSync("/dir", "*.bak")).toEqual(["/dir/note.bak"]);
 	});
@@ -107,7 +102,6 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const contentOf = async (path: string) =>
 			selectRows(client, `SELECT content FROM omp_session_files WHERE path = ?`, [path]);
 
-		await storage.load({ type: "path", path: "/sessions/p/session.jsonl" });
 		const writer = storage.openWriter("/sessions/p/session.jsonl");
 		await writer.append('{"type":"session"}\n');
 		await writer.append('{"type":"message"}\n');
@@ -136,7 +130,6 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 
 	it("drain() surfaces writer errors so background failures are observable", async () => {
 		const { client, storage } = await createSqlite();
-		await storage.load({ type: "path", path: "/sessions/p/fail.jsonl" });
 		const writer = storage.openWriter("/sessions/p/fail.jsonl");
 		await client.unsafe("DROP TABLE omp_session_files");
 		void writer.append("doomed\n").catch(() => {});
@@ -212,7 +205,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			"from peer\n",
 			Date.now() + 5_000,
 		]);
-		expect(() => storage.existsSync("/peer/x.jsonl")).toThrow(SessionIndexScopeError);
+		expect(storage.existsSync("/peer/x.jsonl")).toBe(false);
 
 		await storage.refresh();
 		expect(await storage.readText("/peer/x.jsonl")).toBe("from peer\n");
@@ -271,7 +264,6 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 	it("PostgreSQL uses numbered placeholders and `||` concat", async () => {
 		const { client, queries } = capturingClient("postgres");
 		const storage = await SqlSessionStorage.create({ client });
-		await storage.load({ type: "path", path: "/s/p.jsonl" });
 		const writer = storage.openWriter("/s/p.jsonl");
 		await writer.append("chunk\n");
 		await writer.close();
@@ -293,7 +285,6 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 	it("MySQL uses bound update values with `ON DUPLICATE KEY UPDATE` and `CONCAT()`", async () => {
 		const { client, queries } = capturingClient("mysql");
 		const storage = await SqlSessionStorage.create({ client });
-		await storage.load({ type: "path", path: "/s/m.jsonl" });
 		await storage.writeText("/s/replace.jsonl", "body\n");
 		const writer = storage.openWriter("/s/m.jsonl");
 		await writer.append("chunk\n");

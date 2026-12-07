@@ -202,24 +202,15 @@ export interface SessionStorage {
 	 * it.
 	 */
 	confirmWrites?(path: string): Promise<void>;
-	/**
-	 * Load metadata before synchronous access; omitted scope means the whole index.
-	 * Indexed stores reuse complete scopes and throw SessionIndexScopeError for
-	 * unknown synchronous access. File/memory stores omit this capability.
-	 * Use refresh instead when another process may have changed an already-loaded scope.
-	 */
+	/** Ensure metadata completeness explicitly. Default eager stores already have a whole view. */
 	load?(scope?: SessionStorageScope): Promise<void>;
-	/** Replace metadata in this scope with a fresh backend read; omitted scope means the whole index. */
-	refresh?(scope?: SessionStorageScope): Promise<void>;
-	/** Enumerate every key; indexed stores throw SessionIndexScopeError until the whole index is loaded. */
-	listAllFilesSync?(): string[];
 	/**
-	 * Discover every raw key without requiring or certifying metadata completeness.
-	 * Optional key-only alternative for filename lookups; consumers load metadata
-	 * only for matching keys. Without it, discovery uses listAllFilesSync after
-	 * load(all), or the existing filesystem scan when neither capability exists.
+	 * Only opt-in scoped stores expose readiness work. Undefined means the scope
+	 * is already complete, so eager/file/memory consumers need no extra await.
 	 */
-	listAllFiles?(): Promise<string[]>;
+	prepare?(scope: SessionStorageScope): Promise<void> | undefined;
+	/** Default eager refresh keeps upstream's whole-index behavior; scoped stores accept a scope. */
+	refresh?(scope?: SessionStorageScope): Promise<void>;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
 	/**
@@ -1919,10 +1910,6 @@ export class MemorySessionStorage implements SessionStorage {
 			files.push(key);
 		}
 		return files;
-	}
-
-	listAllFilesSync(): string[] {
-		return [...this.#files.keys()];
 	}
 
 	exists(path: string): Promise<boolean> {

@@ -511,7 +511,8 @@ export async function loadSessionFile(
 	storage: SessionStorage = new FileSessionStorage(),
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
-	await storage.load?.({ type: "path", path: filePath });
+	const preparing = storage.prepare?.({ type: "path", path: filePath });
+	if (preparing) await preparing;
 	try {
 		const statSize = storage.statSync(filePath).size;
 		const { loaded, sourceSize } = await loadWithKnownSize(filePath, storage, statSize, options);
@@ -564,7 +565,8 @@ export async function visitEntriesFromFile(
 	visit: (entry: FileEntry) => void | boolean,
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<void> {
-	await storage.load?.({ type: "path", path: filePath });
+	const preparing = storage.prepare?.({ type: "path", path: filePath });
+	if (preparing) await preparing;
 	const size = storage.statSync(filePath).size;
 	if (shouldStreamEntries(storage, size)) {
 		let sawFirstEntry = false;

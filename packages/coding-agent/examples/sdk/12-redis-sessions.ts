@@ -5,9 +5,9 @@
  * Useful when the agent runs in an ephemeral container, behind a load
  * balancer, or anywhere a shared session store beats per-host disk state.
  *
- * Use async SessionManager factories to load metadata before synchronous
- * persistence or branching. Extensions, hooks, custom tools and slash commands
- * use the resulting session as usual; direct synchronous storage calls need a loaded scope.
+ * The storage substrate is the only thing that changes — every other SDK
+ * surface (extensions, hooks, custom tools, slash commands, branching,
+ * `SessionManager.list`, …) continues to work unmodified.
  *
  * Tool artifacts and image blobs are out of scope: `ArtifactManager` /
  * `BlobStore` keep writing to `~/.omp/agent/...`. Reach for an object store
@@ -22,18 +22,20 @@ import { RedisClient } from "bun";
 const redis = new RedisClient();
 await redis.ping();
 
-// `create()` initializes the store without scanning session metadata.
-// Async SessionManager factories load the directory or path they need.
+// `create()` warms the whole metadata index by default, preserving synchronous usage.
+// To opt into scoped loading instead, enable the option below. Directory loads
+// still scan key identifiers; manager writes await readiness in either case.
 const storage = await RedisSessionStorage.create({
 	client: redis,
 	prefix: "omp:sessions:", // optional, this is the default
+	// scopedMetadata: true,
 });
 
 const sessionDir = "/sessions/my-project";
 
 // 1) Fresh persistent session, JSONL backed by Redis.
 const { session } = await createAgentSession({
-	sessionManager: await SessionManager.createAsync(process.cwd(), sessionDir, storage),
+	sessionManager: SessionManager.create(process.cwd(), sessionDir, storage),
 });
 console.log("New Redis session:", session.sessionFile);
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import type { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import {
@@ -77,7 +77,7 @@ async function scopedRoundTrip(
 	// Artifact collection is deliberately whole: it preserves raw-prefix deletion.
 	await reader.deleteSessionWithArtifacts(file);
 	await reader.refresh();
-	expect(reader.listAllFilesSync().sort()).toEqual(keys.all.filter(key => key !== file && key !== nested).sort());
+	for (const key of keys.all) expect(reader.existsSync(key)).toBe(key !== file && key !== nested);
 	expect(await reader.readText(neighbor)).toBe("untouched neighbor\n");
 	expect(await reader.readText(outsideAlias)).toBe("outside aliased session\n");
 	await reader.drain();
@@ -114,7 +114,7 @@ for (const { adapter, url } of sqlBackends) {
 					transaction: callback => raw.transaction(transaction => callback(transaction)),
 				};
 				try {
-					const writer = await SqlSessionStorage.create({ client, adapter, table });
+					const writer = await SqlSessionStorage.create({ client, adapter, table, scopedMetadata: true });
 					expect(metadata).toEqual([]);
 					expect(identifierQueries).toBe(0);
 					await scopedRoundTrip(
@@ -124,7 +124,13 @@ for (const { adapter, url } of sqlBackends) {
 							identifiers.length = 0;
 							contentReads.length = 0;
 							identifierQueries = 0;
-							return SqlSessionStorage.create({ client, adapter, table, createTable: false });
+							return SqlSessionStorage.create({
+								client,
+								adapter,
+								table,
+								createTable: false,
+								scopedMetadata: true,
+							});
 						},
 						(stage, covered) => {
 							expect([...new Set(metadata)].sort()).toEqual([...covered].sort());
@@ -150,6 +156,31 @@ for (const { adapter, url } of sqlBackends) {
 
 describe("scoped storage on real Redis", () => {
 	const url = process.env.OMP_TEST_REDIS_URL;
+	it.skipIf(!url)("keeps missing-mtime keys tied rather than making later reads appear newer", async () => {
+		const redis = new RedisClient(url!);
+		const prefix = `omp:scope:legacy:${Bun.randomUUIDv7()}:`;
+		const first = "/legacy/z.jsonl";
+		const second = "/legacy/a.jsonl";
+		let tick = Date.now();
+		const clock = spyOn(Date, "now").mockImplementation(() => ++tick);
+		try {
+			await redis.set(`${prefix}file:${first}`, "legacy z\n");
+			await redis.set(`${prefix}file:${second}`, "legacy a\n");
+			const storage = await RedisSessionStorage.create({ client: redis, prefix, scopedMetadata: true });
+			await storage.load({ type: "directory", path: "/legacy" });
+			expect(storage.statSync(first).mtimeMs).toBe(storage.statSync(second).mtimeMs);
+			expect(await storage.readText(first)).toBe("legacy z\n");
+			expect(await storage.readText(second)).toBe("legacy a\n");
+		} finally {
+			clock.mockRestore();
+			try {
+				await redis.del(`${prefix}file:${first}`, `${prefix}file:${second}`, `${prefix}meta`, `${prefix}title`);
+			} finally {
+				redis.close();
+			}
+		}
+	});
+
 	it.skipIf(!url)(
 		"preserves legacy aliases while scanning identifiers but reading only covered key metadata",
 		async () => {
@@ -197,7 +228,7 @@ describe("scoped storage on real Redis", () => {
 			};
 			try {
 				await redis.ping();
-				const writer = await RedisSessionStorage.create({ client, prefix });
+				const writer = await RedisSessionStorage.create({ client, prefix, scopedMetadata: true });
 				expect(metadata).toEqual([]);
 				expect(scans).toBe(0);
 				await scopedRoundTrip(
@@ -208,7 +239,7 @@ describe("scoped storage on real Redis", () => {
 						contentReads.length = 0;
 						wholeReads.length = 0;
 						scans = 0;
-						return RedisSessionStorage.create({ client, prefix });
+						return RedisSessionStorage.create({ client, prefix, scopedMetadata: true });
 					},
 					(stage, covered) => {
 						expect([...new Set(metadata)].sort()).toEqual([...covered].sort());

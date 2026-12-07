@@ -17,7 +17,7 @@ async function setup(dir: string, redis = createFakeRedis()) {
 }
 
 async function createOnDisk(storage: RedisSessionStorage, sessionDir: string) {
-	const manager = await SessionManager.createAsync("/cwd", sessionDir, storage);
+	const manager = SessionManager.create("/cwd", sessionDir, storage);
 	await manager.ensureOnDisk();
 	const sessionFile = manager.getSessionFile();
 	if (!sessionFile) throw new Error("Expected session file");
@@ -29,7 +29,7 @@ describe("SessionManager + RedisSessionStorage", () => {
 		const { redis, storage, sessionDir } = await setup("proj");
 		const files: string[] = [];
 		for (const text of ["alpha", "beta"]) {
-			const manager = await SessionManager.createAsync("/cwd", sessionDir, storage);
+			const manager = SessionManager.create("/cwd", sessionDir, storage);
 			manager.appendMessage({
 				role: "assistant",
 				provider: "anthropic",

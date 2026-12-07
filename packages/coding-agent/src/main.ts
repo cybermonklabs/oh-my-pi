@@ -1103,7 +1103,7 @@ async function switchToResumedProject(
 		setProjectDir(resumedCwd);
 	} catch (error) {
 		logger.warn("Could not switch to resumed project directory", { cwd: resumedCwd, error: String(error) });
-		await sessionManager.setCwdWithoutRelocationAsync(launchCwd);
+		sessionManager.setCwdWithoutRelocation(launchCwd);
 		return { cwd: launchCwd, chdirFailed: resumedCwd };
 	}
 	clearPluginRootsAndCaches();
@@ -1123,7 +1123,7 @@ async function switchToResumedProject(
 		logger.warn("Could not rescope to resumed project directory", { cwd, error: String(error) });
 		try {
 			setProjectDir(launchCwd);
-			await sessionManager.setCwdWithoutRelocationAsync(launchCwd);
+			sessionManager.setCwdWithoutRelocation(launchCwd);
 			clearPluginRootsAndCaches();
 			await preloadPluginRoots(os.homedir(), launchCwd);
 			await activeSettings.reloadForCwd(launchCwd);

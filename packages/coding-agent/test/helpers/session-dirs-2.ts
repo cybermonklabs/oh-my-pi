@@ -43,16 +43,6 @@ export function createFakeRedis(): FakeRedis {
 			const [script, keyCount] = args;
 			const keys = args.slice(2, 2 + Number(keyCount));
 			const argv = args.slice(2 + Number(keyCount));
-			if (script.includes("OMP_READ_INDEX")) {
-				const content = strings.get(keys[0]);
-				return content === undefined
-					? []
-					: [
-							Buffer.byteLength(content, "utf-8"),
-							hashes.get(keys[1])?.get(argv[0]) ?? null,
-							hashes.get(keys[2])?.get(argv[0]) ?? null,
-						];
-			}
 			if (script.includes("OMP_WRITE_FULL")) {
 				const [content, filePath, mtimeMs, hasTitle, title, expectedSize] = argv;
 				const current = strings.get(keys[0]);
@@ -91,11 +81,8 @@ export function createFakeRedis(): FakeRedis {
 			strings.delete(src);
 		}),
 		scan: op("scan", (_cursor: string, ...rest: string[]): [string, string[]] => {
-			// Redis '*' crosses '/' boundaries, unlike a filesystem glob. Storage
-			// issues an escaped literal prefix followed by one wildcard.
-			const pattern = rest[rest.indexOf("MATCH") + 1];
-			const prefix = pattern.slice(0, -1).replace(/\\(.)/g, "$1");
-			return ["0", [...strings.keys()].filter(key => key.startsWith(prefix))];
+			const prefix = rest[rest.indexOf("MATCH") + 1].replace(/\*$/, "");
+			return ["0", [...strings.keys()].filter(k => k.startsWith(prefix))];
 		}),
 		hset: op("hset", (key: string, field: string, value: string) => void getHash(key).set(field, value)),
 		hgetall: op("hgetall", (key: string) => Object.fromEntries(hashes.get(key) ?? [])),

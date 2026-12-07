@@ -1,6 +1,7 @@
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import {
 	IndexedSessionStorage,
+	type IndexedSessionStorageOptions,
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "./indexed-session-storage";
@@ -28,7 +29,7 @@ export interface RedisSessionStorageClient {
 	hdel(key: string, ...fields: string[]): Promise<unknown>;
 }
 
-export interface RedisSessionStorageOptions {
+export interface RedisSessionStorageOptions extends IndexedSessionStorageOptions {
 	/** A connected `bun:redis` RedisClient (or any compatible adapter). */
 	client: RedisSessionStorageClient;
 	/**
@@ -112,12 +113,11 @@ function decodeTitleMeta(raw: string | undefined): SessionTitleUpdate | undefine
  */
 export class RedisSessionStorage extends IndexedSessionStorage {
 	/**
-	 * Return initialized storage without scanning the session keyspace.
-	 * Await `load(scope)` before synchronous storage calls, or use the async
-	 * SessionManager factories.
+	 * Eagerly load the metadata index, preserving upstream synchronous usage.
+	 * Set `scopedMetadata: true` to opt into on-demand metadata instead.
 	 */
 	static async create(options: RedisSessionStorageOptions): Promise<RedisSessionStorage> {
-		const storage = new RedisSessionStorage(new RedisSessionStorageBackend(options));
+		const storage = new RedisSessionStorage(new RedisSessionStorageBackend(options), options);
 		await storage.initialize();
 		return storage;
 	}
@@ -127,11 +127,13 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	readonly #client: RedisSessionStorageClient;
 	readonly #prefix: string;
 	readonly #scanCount: number;
+	readonly #scopedMetadata: boolean;
 
 	constructor(options: RedisSessionStorageOptions) {
 		this.#client = options.client;
 		this.#prefix = options.prefix ?? DEFAULT_PREFIX;
 		this.#scanCount = options.scanCount ?? DEFAULT_SCAN_COUNT;
+		this.#scopedMetadata = options.scopedMetadata === true;
 	}
 
 	init(): Promise<void> {
@@ -140,14 +142,18 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
 		const filePrefix = this.#fileKey("");
-		const seen = new Set<string>();
+		const pattern = this.#scopedMetadata ? `${filePrefix.replace(/[\\*?[\]]/g, "\\$&")}*` : `${filePrefix}*`;
 		const metaRaw = await this.#client.hgetall(this.#metaKey());
 		const titleRaw = await this.#client.hgetall(this.#titleMetaKey());
 		const meta: Record<string, string> = metaRaw ?? {};
 		const titles: Record<string, string> = titleRaw ?? {};
-		for await (const keys of this.#scanFileKeys()) {
-			for (const key of keys) seen.add(key);
-		}
+		const seen = new Set<string>();
+		let cursor = "0";
+		do {
+			const [next, batch] = await this.#client.scan(cursor, "MATCH", pattern, "COUNT", String(this.#scanCount));
+			cursor = next;
+			for (const key of batch) seen.add(key);
+		} while (cursor !== "0");
 
 		const fallbackMtimeMs = Date.now();
 		return Promise.all(
@@ -167,15 +173,6 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				};
 			}),
 		);
-	}
-
-	async listPaths(): Promise<string[]> {
-		const filePrefix = this.#fileKey("");
-		const paths = new Set<string>();
-		for await (const keys of this.#scanFileKeys()) {
-			for (const key of keys) paths.add(key.slice(filePrefix.length));
-		}
-		return [...paths];
 	}
 
 	async *#scanFileKeys(): AsyncGenerator<string[]> {

@@ -64,7 +64,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		const sessionDir = virtualDir("/sessions/proj");
 		const files: string[] = [];
 		for (const text of ["alpha", "beta"]) {
-			const manager = await SessionManager.createAsync("/cwd", sessionDir, storage);
+			const manager = SessionManager.create("/cwd", sessionDir, storage);
 			manager.appendMessage(assistant(text));
 			await manager.flush();
 			await storage.drain();
@@ -96,7 +96,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 	it("rejects a stale rewrite after another SQL storage appends", async () => {
 		const client = new SQL("sqlite::memory:");
 		const sessionDir = virtualDir("/sessions/shared");
-		const first = await SessionManager.createAsync("/cwd", sessionDir, await SqlSessionStorage.create({ client }));
+		const first = SessionManager.create("/cwd", sessionDir, await SqlSessionStorage.create({ client }));
 		await first.ensureOnDisk();
 		const sessionFile = first.getSessionFile() as string;
 
@@ -115,7 +115,7 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		// resume hint read in that window would advertise a session the exit then loses.
 		const client = new SQL("sqlite::memory:");
 		const heldClient = new HeldSqlClient(client);
-		const manager = await SessionManager.createAsync(
+		const manager = SessionManager.create(
 			"/cwd",
 			virtualDir("/sessions/unconfirmed"),
 			await SqlSessionStorage.create({ client: heldClient }),
@@ -141,7 +141,6 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 		const heldClient = new HeldSqlClient(client);
 		const storage = await SqlSessionStorage.create({ client: heldClient });
 		const sessionFile = path.join(virtualDir("/sessions/superseded"), "s.jsonl");
-		await storage.load({ type: "path", path: sessionFile });
 		let atomicStillCurrent = true;
 
 		const atomic = storage.writeTextAtomic(sessionFile, "atomic\n", { commitGuard: () => atomicStillCurrent });
@@ -184,7 +183,7 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 	};
 	try {
 		const storage = await SqlSessionStorage.create({ client, adapter, table });
-		const manager = await SessionManager.createAsync("/cwd", virtualDir(`/sessions/${table}`), storage);
+		const manager = SessionManager.create("/cwd", virtualDir(`/sessions/${table}`), storage);
 		const failures: string[] = [];
 		manager.onPersistenceError(error => failures.push(error.message));
 		await manager.ensureOnDisk();
