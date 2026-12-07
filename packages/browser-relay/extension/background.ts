@@ -15,10 +15,11 @@ import {
 	EXTENSION_RELOAD_PROTOCOL_VERSION,
 	type ExtToRelayMessage,
 	type FoundDownload,
+	isTabEvent,
 	type RelayToExtMessage,
 	type TabSnapshot,
 } from "../../coding-agent/src/tools/browser/relay/protocol";
-import { ownedDebuggerTabs } from "./debugger-ownership";
+import { ownedDebuggerTabs, ownsDebugger } from "./debugger-ownership";
 import { DownloadPairing } from "./download-pairing";
 import { pastForeignFrames } from "./foreign-frames";
 
@@ -180,19 +181,23 @@ async function restoreGroups(): Promise<void> {
 /** How many tab events each socket has sent; its hello says how many of them came before it read the tabs. */
 const tabEventsSent = new WeakMap<WebSocket, number>();
 /**
- * Orders moments that run in different tasks: an activation firing, and a socket's tab query answering. Each takes the
- * next number where it runs, and the worker runs one task or reaction at a time, so the smaller number came first.
+ * Orders moments that run in different tasks: a tab event or activation firing, and a socket's tab query answering. Each
+ * takes the next number where it runs, and the worker runs one task or reaction at a time, so the smaller number came
+ * first.
  */
 let moment = 0;
 /** The moment each socket's tab query answered (see {@link buildHello}). */
 const tabsReadAt = new WeakMap<WebSocket, number>();
+/** The moment of each open tab's newest event: an activation's report is current only while that event is its own. */
+const tabRevision = new Map<number, number>();
+/** The moment of the newest activation in each window whose activation report still waits on Chrome's answer. */
+const windowActivation = new Map<number, number>();
 
-function post(msg: ExtToRelayMessage): void {
-	if (ws?.readyState !== WebSocket.OPEN) return;
-	ws.send(JSON.stringify(msg));
-	if (msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved") {
-		tabEventsSent.set(ws, (tabEventsSent.get(ws) ?? 0) + 1);
-	}
+/** Send `msg` on `socket`, the one in use unless named, if it is open; a tab event counts toward that socket's hello. */
+function post(msg: ExtToRelayMessage, socket = ws): void {
+	if (socket?.readyState !== WebSocket.OPEN) return;
+	socket.send(JSON.stringify(msg));
+	if (isTabEvent(msg)) tabEventsSent.set(socket, (tabEventsSent.get(socket) ?? 0) + 1);
 }
 
 /** Answers only on this extension's own attachment: `getTargets` reports DevTools' and other extensions' too. */
@@ -276,10 +281,7 @@ async function runRpc(msg: Extract<RelayToExtMessage, { t: "rpc" }>, origin: Web
 				// shows it is this extension's. Every other refusal stands, one by policy among them, and so does this one
 				// where the probe fails, as on a tab only another debugger holds.
 				if (!ALREADY_ATTACHED.test(String(error))) throw error;
-				const ours = await probeDebugger(msg.tabId).then(
-					() => true,
-					() => false,
-				);
+				const ours = await ownsDebugger(msg.tabId, probeDebugger);
 				if (!ours) throw error;
 			}
 			return {};
@@ -349,13 +351,10 @@ function handleRelayMessage(socket: WebSocket, raw: string): void {
 	}
 	// Answer only on the socket the RPC came in on: RPC ids are local to that connection, and the relay already
 	// failed the call when it closed.
-	const answer = (reply: ExtToRelayMessage): void => {
-		if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(reply));
-	};
 	void runRpc(msg, socket)
-		.then(result => answer({ t: "rpcResult", id: msg.id, ok: true, result }))
+		.then(result => post({ t: "rpcResult", id: msg.id, ok: true, result }, socket))
 		.catch((err: unknown) => {
-			answer({ t: "rpcResult", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+			post({ t: "rpcResult", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) }, socket);
 		});
 }
 
@@ -387,9 +386,7 @@ async function dial(): Promise<void> {
 		void setBadge(true);
 		// The hello describes this connection as it opened: send it on this socket only, never on one dialed since, where
 		// it would arrive after that socket's own, newer hello.
-		void buildHello(socket).then(hello => {
-			if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(hello));
-		});
+		void buildHello(socket).then(hello => post(hello, socket));
 		clearInterval(pingTimer ?? undefined);
 		pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
 	};
@@ -444,27 +441,45 @@ chrome.tabs.onCreated.addListener(tab => {
 	if (snap) post({ t: "tabCreated", tab: snap });
 });
 
-chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
+	tabRevision.set(tabId, ++moment);
 	const snap = snapshot(tab);
 	if (snap) post({ t: "tabUpdated", tab: snap });
 });
 
-chrome.tabs.onActivated.addListener(({ tabId }) => {
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 	const activatedAt = ++moment;
-	void chrome.tabs.get(tabId).then(tab => {
+	tabRevision.set(tabId, activatedAt);
+	// The activation's own window, which the tab may leave before Chrome answers.
+	windowActivation.set(windowId, activatedAt);
+	void reportActivation(tabId, windowId, activatedAt);
+});
+
+/** Report an activation from Chrome's answer about its tab, unless a newer event already shows what it would. */
+async function reportActivation(tabId: number, windowId: number, activatedAt: number): Promise<void> {
+	try {
+		const tab = await chrome.tabs.get(tabId);
 		// The report goes out after Chrome answers, which can be after the socket's hello read the tabs and after events
 		// newer than that list. A list read after the activation already shows it: the report would only bring back
 		// what Chrome read when it answered. Sent before the list is read, it counts toward the hello like any event.
 		const readAt = ws ? tabsReadAt.get(ws) : undefined;
 		if (readAt !== undefined && readAt > activatedAt) return;
+		// The tab changed or closed, or another tab of the window became active, while Chrome answered: the event that
+		// said so is newer than this answer's URL, title and selection.
+		if (tabRevision.get(tabId) !== activatedAt || windowActivation.get(windowId) !== activatedAt) return;
 		const snap = snapshot(tab);
 		if (snap) post({ t: "tabUpdated", tab: snap });
-	}).catch(() => {
+	} catch {
 		// The tab may have closed before Chrome answered.
-	});
-});
+	} finally {
+		// Any report still waiting in this window is older than this one, so it is stale already.
+		if (windowActivation.get(windowId) === activatedAt) windowActivation.delete(windowId);
+	}
+}
 
 chrome.tabs.onRemoved.addListener(tabId => {
+	// A waiting report of the tab then finds no moment of its own, and none comes back: moments only grow.
+	tabRevision.delete(tabId);
 	post({ t: "tabRemoved", tabId });
 });
 

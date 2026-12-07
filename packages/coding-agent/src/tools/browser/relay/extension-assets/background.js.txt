@@ -3,20 +3,26 @@ var EXTENSION_RELOAD_PROTOCOL_VERSION = 1;
 var FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different extension/i;
 var ALREADY_ATTACHED = /Another debugger is already attached/i;
 var DOWNLOADS_PROTOCOL_VERSION = 1;
+function isTabEvent(msg) {
+  return msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved";
+}
 
 // packages/browser-relay/extension/debugger-ownership.ts
 async function ownedDebuggerTabs(targets, probe) {
   const owned = await Promise.all(targets.map(async (target) => {
     if (!target.attached || target.tabId === undefined)
       return;
-    try {
-      await probe(target.tabId);
-      return target.tabId;
-    } catch {
-      return;
-    }
+    return await ownsDebugger(target.tabId, probe) ? target.tabId : undefined;
   }));
   return owned.filter((tabId) => tabId !== undefined);
+}
+async function ownsDebugger(tabId, probe) {
+  try {
+    await probe(tabId);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // packages/browser-relay/extension/download-pairing.ts
@@ -252,13 +258,14 @@ async function restoreGroups() {
 var tabEventsSent = new WeakMap;
 var moment = 0;
 var tabsReadAt = new WeakMap;
-function post(msg) {
-  if (ws?.readyState !== WebSocket.OPEN)
+var tabRevision = new Map;
+var windowActivation = new Map;
+function post(msg, socket = ws) {
+  if (socket?.readyState !== WebSocket.OPEN)
     return;
-  ws.send(JSON.stringify(msg));
-  if (msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved") {
-    tabEventsSent.set(ws, (tabEventsSent.get(ws) ?? 0) + 1);
-  }
+  socket.send(JSON.stringify(msg));
+  if (isTabEvent(msg))
+    tabEventsSent.set(socket, (tabEventsSent.get(socket) ?? 0) + 1);
 }
 function probeDebugger(tabId) {
   return chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo");
@@ -327,7 +334,7 @@ async function runRpc(msg, origin) {
       } catch (error) {
         if (!ALREADY_ATTACHED.test(String(error)))
           throw error;
-        const ours = await probeDebugger(msg.tabId).then(() => true, () => false);
+        const ours = await ownsDebugger(msg.tabId, probeDebugger);
         if (!ours)
           throw error;
       }
@@ -392,12 +399,8 @@ function handleRelayMessage(socket, raw) {
     chrome.runtime.reload();
     return;
   }
-  const answer = (reply) => {
-    if (socket.readyState === WebSocket.OPEN)
-      socket.send(JSON.stringify(reply));
-  };
-  runRpc(msg, socket).then((result) => answer({ t: "rpcResult", id: msg.id, ok: true, result })).catch((err) => {
-    answer({ t: "rpcResult", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+  runRpc(msg, socket).then((result) => post({ t: "rpcResult", id: msg.id, ok: true, result }, socket)).catch((err) => {
+    post({ t: "rpcResult", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) }, socket);
   });
 }
 function scheduleReconnect() {
@@ -421,10 +424,7 @@ async function dial() {
   socket.onopen = () => {
     reconnectDelay = RECONNECT_MIN_MS;
     setBadge(true);
-    buildHello(socket).then((hello) => {
-      if (socket.readyState === WebSocket.OPEN)
-        socket.send(JSON.stringify(hello));
-    });
+    buildHello(socket).then((hello) => post(hello, socket));
     clearInterval(pingTimer ?? undefined);
     pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
   };
@@ -474,23 +474,36 @@ chrome.tabs.onCreated.addListener((tab) => {
   if (snap)
     post({ t: "tabCreated", tab: snap });
 });
-chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
+chrome.tabs.onUpdated.addListener((tabId, _changeInfo, tab) => {
+  tabRevision.set(tabId, ++moment);
   const snap = snapshot(tab);
   if (snap)
     post({ t: "tabUpdated", tab: snap });
 });
-chrome.tabs.onActivated.addListener(({ tabId }) => {
+chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   const activatedAt = ++moment;
-  chrome.tabs.get(tabId).then((tab) => {
+  tabRevision.set(tabId, activatedAt);
+  windowActivation.set(windowId, activatedAt);
+  reportActivation(tabId, windowId, activatedAt);
+});
+async function reportActivation(tabId, windowId, activatedAt) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
     const readAt = ws ? tabsReadAt.get(ws) : undefined;
     if (readAt !== undefined && readAt > activatedAt)
+      return;
+    if (tabRevision.get(tabId) !== activatedAt || windowActivation.get(windowId) !== activatedAt)
       return;
     const snap = snapshot(tab);
     if (snap)
       post({ t: "tabUpdated", tab: snap });
-  }).catch(() => {});
-});
+  } catch {} finally {
+    if (windowActivation.get(windowId) === activatedAt)
+      windowActivation.delete(windowId);
+  }
+}
 chrome.tabs.onRemoved.addListener((tabId) => {
+  tabRevision.delete(tabId);
   post({ t: "tabRemoved", tabId });
 });
 chrome.alarms.create("omp-relay-keepalive", { periodInMinutes: 0.5 });

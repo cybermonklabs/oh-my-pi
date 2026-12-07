@@ -5,13 +5,15 @@
 ### Fixed
 
 - Fixed the extension opening several connections to the relay when it first starts and then reconnecting once more after saving its browser id, which could make omp miss a tab opened in those first moments
-- Fixed the relay dropping the tab changes the extension sends while its hello is on its way, which left a tab closed in that moment listed or a tab opened in it missing
+- Fixed the relay dropping the tab changes the extension sends while its hello is on its way, which left a tab closed in that moment listed or a tab opened in it missing; the hello now says how many of those changes its tab list already shows, and the relay applies only the later ones
 - Fixed a hello from a connection the extension had already replaced arriving on the new connection after that connection's own hello, which made the relay drop the tabs opened in between
-- Fixed a tab whose attach was cut off by the extension reconnecting staying hidden as if Chrome had refused it, or listed but never attached; the relay now attaches it again at the next hello
-- Fixed the relay applying a tab change the extension sent before its hello read the tabs on top of that newer list, which could list and announce a tab closed since, or bring back an old URL; the hello now says how many of its connection's tab changes came before it read the tabs, and the relay applies only the later ones, while the extension drops its report of a tab activation that list already shows when Chrome's answer about the tab comes after it
+- Fixed a tab whose attach was cut off by the extension reconnecting staying hidden as if Chrome had refused it, or listed but never attached; the relay now attaches it again at the next hello, and the extension takes over its own attachment when the cut-off attach went through after all
 - Fixed lost page and frame debugger events and detaches during an extension reconnect. The relay delivers buffered events before it retires sessions for tabs that closed, were discarded or lost their debugger.
 - Fixed an attach cut off by a lost extension connection failing with a bare "Cannot attach to tab"; the error now says the relay lost the extension's socket, apart from Chrome refusing the tab
-- Fixed a tab hidden as refused when an attach cut off by the extension reconnecting still attached it after the new hello, and the relay's retry then met that attachment; the extension now takes its own attachment when Chrome refuses the retry as already attached, and any other refusal still stands
+- Fixed a tab closed in the browser coming back in omp's tab list when a late report about it arrived, such as Chrome's answer about its activation; opening a tab that closes before Chrome answers now fails with an error instead of returning the closed tab
+- Fixed a tab's URL, title or selection going back to an older state when Chrome's answer about an activation, or about a tab omp opened, arrived after a newer change
+- Fixed a tab taken as attached after the user cancelled Chrome's debugging bar while omp was attaching it, so that once the tab navigated, omp's commands on it failed with "Debugger is not attached"
+- Fixed the relay putting a tab back in the omp group after the user dragged it out while omp was still grouping it
 
 ## [18.18.2] - 2026-11-08
 

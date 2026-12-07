@@ -31,8 +31,9 @@ import {
 	FOREIGN_FRAME_REFUSAL,
 	isOlderOmpVersion,
 	isOmpVersion,
+	isTabEvent,
 } from "./protocol";
-import type { ExtToRelayMessage, RelayRpcRequest, RelayToExtMessage, TabSnapshot } from "./protocol";
+import type { ExtToRelayMessage, RelayRpcRequest, RelayToExtMessage, TabEvent, TabSnapshot } from "./protocol";
 
 /** Transport-agnostic websocket surface the bridge writes to. */
 export interface RelaySocket {
@@ -132,25 +133,23 @@ class CdpConnection {
  * An RPC still waiting when its extension socket closed or was replaced. The relay makes this error itself, never from
  * an extension's answer, so it is retryable and never taken for Chrome refusing a tab.
  */
-class ExtensionSocketLostError extends Error {}
+class ExtensionSocketLostError extends Error {
+	constructor(reason: string) {
+		super(`relay extension socket lost: ${reason}`);
+	}
+}
 
-/** How an attach came out; `cause` says why one failed: Chrome's refusal, or the extension's socket lost meanwhile. */
+/**
+ * How an attach came out; `cause` says why one failed: Chrome's refusal, the extension's socket lost meanwhile, or
+ * Chrome ending the attachment while the call was in flight.
+ */
 type AttachOutcome = { attached: true } | { attached: false; cause?: string };
 
 /** Extension messages the relay keeps when a socket sends them before its hello (see {@link EARLY_EVENTS_MAX}). */
-type EarlyEvent = Extract<
-	ExtToRelayMessage,
-	{ t: "tabCreated" | "tabUpdated" | "tabRemoved" | "cdpEvent" | "detached" }
->;
+type EarlyEvent = TabEvent | Extract<ExtToRelayMessage, { t: "cdpEvent" | "detached" }>;
 
 function isEarlyEvent(msg: ExtToRelayMessage): msg is EarlyEvent {
-	return (
-		msg.t === "tabCreated" ||
-		msg.t === "tabUpdated" ||
-		msg.t === "tabRemoved" ||
-		msg.t === "cdpEvent" ||
-		msg.t === "detached"
-	);
+	return isTabEvent(msg) || msg.t === "cdpEvent" || msg.t === "detached";
 }
 
 /**
@@ -183,6 +182,11 @@ interface ExtInstance {
 	reconnected: PromiseWithResolvers<void> | null;
 	/** Tabs whose attach was in flight when this instance's socket closed or was replaced; retried at its next hello. */
 	attachesCutOff: Set<string>;
+	/**
+	 * Tab ids this browser removed in its current run, which Chrome gives no other tab in that run: a later report about
+	 * one of them is stale. Forgotten when the browser restarts, and at each new socket of a hello that names no run.
+	 */
+	removedTabIds: Set<number>;
 }
 
 /**
@@ -238,6 +242,8 @@ class TabState {
 	/** Discard cancels the waiter but keeps the extension RPC alive for late cleanup. */
 	attachCancelled = false;
 	attachGeneration = 0;
+	/** Detaches Chrome reported for this tab: an attach answered after one that came while in flight is stale. */
+	detaches = 0;
 	cancelAttach: (() => void) | null = null;
 	/** Retry when a revived tab's canceled attach request finally settles. */
 	retryAttachAfterDiscard = false;
@@ -256,6 +262,8 @@ class TabState {
 	grouped = false;
 	/** Group RPC in flight — suppresses duplicate requests from load-time tabUpdated bursts. */
 	grouping = false;
+	/** Advances whenever an applied update changes `groupId`; a group answer compares it with its value at the call. */
+	groupRevision = 0;
 	ompGroupId: number | undefined;
 	/** User pulled the tab out of the omp group — never re-group it. */
 	groupOptOut = false;
@@ -613,10 +621,7 @@ export class RelayBridge {
 		inst.socket = null;
 		inst.goneSince = Date.now();
 		inst.updating = false;
-		this.#rejectPendingExtensionRpcs(
-			instanceId,
-			new ExtensionSocketLostError("relay extension socket lost: it closed"),
-		);
+		this.#rejectPendingExtensionRpcs(instanceId, new ExtensionSocketLostError("it closed"));
 		// Keep the instance's tabs listed (the browser may reconnect), but drop
 		// debugger state: the attachment died with the service worker.
 		for (const tab of this.#tabs.values()) {
@@ -685,12 +690,11 @@ export class RelayBridge {
 				this.#onTabDetached(tabKeyOf(inst.code, msg.tabId), msg.reason, msg.relayInitiated === true);
 				return;
 			case "tabCreated":
-				this.#onTabUpsert(msg.tab, instanceId);
-				return;
 			case "tabUpdated":
 				this.#onTabUpsert(msg.tab, instanceId);
 				return;
 			case "tabRemoved":
+				inst.removedTabIds.add(msg.tabId);
 				this.#onTabRemoved(tabKeyOf(inst.code, msg.tabId));
 				return;
 			case "ping":
@@ -728,7 +732,7 @@ export class RelayBridge {
 		if (!early || instanceId === undefined) return;
 		let skip = superseded;
 		for (const event of early) {
-			if (skip > 0 && (event.t === "tabCreated" || event.t === "tabUpdated" || event.t === "tabRemoved")) {
+			if (skip > 0 && isTabEvent(event)) {
 				skip--;
 				continue;
 			}
@@ -740,7 +744,8 @@ export class RelayBridge {
 		// Hellos without an instance id (legacy extension builds) share one anon
 		// instance and keep the historical latest-wins replacement semantics.
 		const instanceId = typeof msg.instanceId === "string" && msg.instanceId.length > 0 ? msg.instanceId : "anon";
-		const code = instanceCode(instanceId, typeof msg.browserSession === "string" ? msg.browserSession : "");
+		const browserSession = typeof msg.browserSession === "string" ? msg.browserSession : "";
+		const code = instanceCode(instanceId, browserSession);
 		let inst = this.#instances.get(instanceId);
 		if (!inst) {
 			inst = {
@@ -753,6 +758,7 @@ export class RelayBridge {
 				extensionId: null,
 				updating: false,
 				attachesCutOff: new Set(),
+				removedTabIds: new Set(),
 			};
 			this.#instances.set(instanceId, inst);
 		} else if (inst.socket && inst.socket !== socket) {
@@ -765,24 +771,25 @@ export class RelayBridge {
 				if (tab.attaching) inst.attachesCutOff.add(tab.tabKey);
 				this.#resetRuntime(tab);
 			}
-			this.#rejectPendingExtensionRpcs(
-				instanceId,
-				new ExtensionSocketLostError("relay extension socket lost: a new socket replaced it"),
-			);
+			this.#rejectPendingExtensionRpcs(instanceId, new ExtensionSocketLostError("a new socket replaced it"));
 			this.#socketInstance.delete(inst.socket);
 			inst.socket.close();
 		}
 		if (inst.code !== code) {
 			// The browser restarted, and Chrome reuses tab ids: retire the previous run's targets, and the closes
-			// queued for them, so an old target id cannot name a tab the user opened since.
+			// queued for them, so an old target id cannot name a tab the user opened since; forget its removed ids.
 			for (const [key, tab] of this.#tabs) {
 				if (tab.instanceId === instanceId) this.#onTabRemoved(key);
 			}
 			for (const key of this.#closeOnHello.keys()) {
 				if (key.startsWith(`${inst.code}:`)) this.#closeOnHello.delete(key);
 			}
+			inst.removedTabIds.clear();
 			inst.code = code;
 		}
+		// A hello that names no browser run cannot tell a restart from a reconnect: a removal it reported holds for its
+		// own socket only, since a later socket's browser may give a new tab the same id.
+		if (!browserSession && inst.socket !== socket) inst.removedTabIds.clear();
 		inst.socket = socket;
 		inst.goneSince = null;
 		inst.reconnected?.resolve();
@@ -867,7 +874,12 @@ export class RelayBridge {
 				});
 			}
 		}
-		for (const key of omitted) this.#onTabRemoved(key);
+		for (const key of omitted) {
+			const tab = this.#tabs.get(key);
+			if (!tab) continue;
+			inst.removedTabIds.add(tab.tabId);
+			this.#onTabRemoved(key);
+		}
 		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile or
 		// the id now names another page.
 		for (const [key, url] of this.#closeOnHello) {
@@ -1567,15 +1579,23 @@ export class RelayBridge {
 						});
 					});
 				})) as { tab: TabSnapshot };
-				this.#onTabUpsert(result.tab, inst.instanceId);
+				const createdKey = tabKeyOf(inst.code, result.tab.tabId);
+				if (inst.removedTabIds.has(result.tab.tabId)) {
+					// The tab closed before Chrome's answer about opening it came: no target is left to return.
+					if (this.#conns.get(conn.id) === conn) {
+						this.#replyError(conn, msg, `The new tab ${createdKey} closed before Chrome finished opening it`);
+					}
+					return;
+				}
+				// The tab's own events may have come first, and they are newer than Chrome's answer about opening it.
+				if (!this.#tabs.has(createdKey)) this.#onTabUpsert(result.tab, inst.instanceId);
 				// The client left while Chrome created the tab (omp gave up on a slow open), so nobody
 				// can learn its id to close it later: close it now instead of leaving it in the user's browser.
 				if (this.#conns.get(conn.id) !== conn) {
-					await this.#closeTab(tabKeyOf(inst.code, result.tab.tabId), result.tab.tabId, inst);
+					await this.#closeTab(createdKey, result.tab.tabId, inst);
 					return;
 				}
 				// Creating a tab is an explicit act of driving it.
-				const createdKey = tabKeyOf(inst.code, result.tab.tabId);
 				this.#claimTab(conn, createdKey);
 				// Puppeteer waits for the new page's auto-attach. Answer once it settled: a tab Chrome refuses (an
 				// extension debugger policy refuses every tab) would otherwise hold the open for its whole timeout.
@@ -1769,6 +1789,8 @@ export class RelayBridge {
 			return;
 		}
 		this.#log("tab detached", { tabKey, reason });
+		// Chrome holds no attachment of this tab now, whatever an attach in flight answers (#attach).
+		tab.detaches++;
 		tab.attached = false;
 		tab.attaching = null;
 		this.#resetRuntime(tab);
@@ -1808,6 +1830,9 @@ export class RelayBridge {
 	#onTabUpsert(snap: TabSnapshot, instanceId: string, opts: { silent?: boolean } = {}): void {
 		const inst = this.#instances.get(instanceId);
 		if (!inst) return;
+		// A report about a tab removed in this browser run, such as Chrome's late answer about its activation or a hello
+		// whose list was read before the close, would bring it back.
+		if (inst.removedTabIds.has(snap.tabId)) return;
 		const key = tabKeyOf(inst.code, snap.tabId);
 		let tab = this.#tabs.get(key);
 		const becameActive = snap.active && (!tab || !tab.active || tab.windowId !== snap.windowId);
@@ -1822,6 +1847,7 @@ export class RelayBridge {
 				tab.grouped = false;
 				tab.groupOptOut = true;
 			}
+			if (snap.groupId !== tab.groupId) tab.groupRevision++;
 			tab.update(snap);
 			if (tab.discarded && tab.attaching && !tab.attachCancelled) {
 				tab.attachGeneration++;
@@ -1960,6 +1986,8 @@ export class RelayBridge {
 						continue;
 					}
 					const tabIds = tabs.map(tab => tab.tabId);
+					// Each tab's group revision as the call goes out: a later group change is newer than the answer.
+					const revisions = tabs.map(tab => tab.groupRevision);
 					try {
 						const result = await this.#rpc({ op: "group", tabIds, title: group.title, color: group.color }, inst);
 						// Extension replies { grouped: { [tabId]: groupId } }; validate per entry.
@@ -1971,9 +1999,15 @@ export class RelayBridge {
 							typeof result.grouped === "object"
 								? (result.grouped as Record<string, unknown>)
 								: {};
-						for (const tab of tabs) {
+						for (const [index, tab] of tabs.entries()) {
 							const groupId = grouped[String(tab.tabId)];
 							if (typeof groupId !== "number") continue;
+							// The tab's group changed since the call went out, and not to the answer's: the user moved it,
+							// and their opt-out stands. An answer that comes before the call's own update changed nothing.
+							if (tab.groupRevision !== revisions[index] && tab.groupId !== groupId) {
+								tab.groupOptOut = true;
+								continue;
+							}
 							tab.grouped = true;
 							tab.ompGroupId = groupId;
 						}
@@ -2205,9 +2239,15 @@ export class RelayBridge {
 			return await tab.attaching;
 		}
 		const generation = tab.attachGeneration;
+		const detaches = tab.detaches;
 		const cancelled = Promise.withResolvers<AttachOutcome>();
 		const request = this.#rpc({ op: "attach", tabId: tab.tabId }, inst)
 			.then((): AttachOutcome => {
+				// Chrome reported a detach, the user's cancel among them, after this call went out: it holds no
+				// attachment this answer could stand for.
+				if (tab.detaches !== detaches) {
+					return { attached: false, cause: tab.refusal ?? "Chrome detached the tab during the attach" };
+				}
 				tab.attached = true;
 				tab.reattachedAfterDetach = true;
 				if (tab.discarded) this.#detachIfUnheld(tab.tabKey);

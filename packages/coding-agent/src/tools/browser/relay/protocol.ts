@@ -150,3 +150,10 @@ export type ExtToRelayMessage =
 	| { t: "tabRemoved"; tabId: number }
 	| { t: "rpcResult"; id: number; ok: boolean; result?: unknown; error?: string }
 	| { t: "ping" };
+
+/** The tab events a hello's `tabEventsBeforeSnapshot` counts. */
+export type TabEvent = Extract<ExtToRelayMessage, { t: "tabCreated" | "tabUpdated" | "tabRemoved" }>;
+
+export function isTabEvent(msg: ExtToRelayMessage): msg is TabEvent {
+	return msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved";
+}
