@@ -172,6 +172,7 @@ const probe: AgentsProbe = {
 			attachIrcWakeTurnMonitor(session, {
 				id,
 				agent: { name: id, description: "test", systemPrompt: "test", source: "bundled" },
+				storeMaskCwd: session.sessionManager.getCwd(),
 			});
 		}
 		return session.instanceKey;

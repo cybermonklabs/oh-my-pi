@@ -494,6 +494,7 @@ describe("runSubprocess soft request budget", () => {
 			softRequestBudget: 2,
 			softRequestBudgetNotice: true,
 			eventBus,
+			storeMaskCwd: "/tmp",
 		});
 		const finishTurn = fake.wakeObserver()?.([ircRecord("PeerAgent", "wake up and work", "msg-1")]);
 		if (!finishTurn) throw new Error("wake turn was not observed");
