@@ -7315,7 +7315,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (skipPostTurnMaintenance || handoffSpeculation?.timestamp === msg.timestamp) {
 				this.#lastSuccessfulYieldToolCallId = undefined;
 			}
-			if (runContinueSource && !this.#abortInProgress && !this.#isDisposed && eventPromptGeneration === this.#promptGeneration) {
+			if (
+				runContinueSource &&
+				!this.#abortInProgress &&
+				!this.#isDisposed &&
+				eventPromptGeneration === this.#promptGeneration
+			) {
 				maintenanceRoute("continue-in-new-run", { source: runContinueSource });
 				this.#scheduleAgentContinue({ source: runContinueSource, generation: eventPromptGeneration });
 				await settleContinuing({ willContinue: true });
@@ -11115,7 +11120,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.model): Promise<Message[]> {
 		const readable = model ? await this.#maintenance.messagesForModel(messages, model) : messages;
-		return filterAppendOnlyMessages(await this.#providerBoundary.convertMessagesToLlm(readable, signal, model), model);
+		return filterAppendOnlyMessages(
+			await this.#providerBoundary.convertMessagesToLlm(readable, signal, model),
+			model,
+		);
 	}
 
 	/**
@@ -12900,13 +12908,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					.trackModelSwitch(async () => {
 						const editMode = this.#tools.resolveActiveEditMode();
 						const effortChanged = this.thinkingLevel !== level || this.configuredThinkingLevel() !== configured;
-						const { revision: restoredRevision, route: restoredRoute } = this.#selectModelWithProviderSessionReset(
-							previousModel,
-							() => {
+						const { revision: restoredRevision, route: restoredRoute } =
+							this.#selectModelWithProviderSessionReset(previousModel, () => {
 								// Restore effort before synchronous model_changed subscribers see the model.
 								this.#models.restoreThinkingSnapshot(level, auto, resolved);
-							},
-						);
+							});
 						const stillRestoring = () =>
 							this.#modelSelectionRevision === restoredRevision &&
 							this.#sessionGeneration === generation &&
@@ -17940,7 +17946,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#refitModelMetadata(model: Model): Model {
 		const found = this.#modelRegistry.find(model.provider, model.id);
-		const source = found && formatModelStringWithRouting(found) === formatModelStringWithRouting(model) ? found : model;
+		const source =
+			found && formatModelStringWithRouting(found) === formatModelStringWithRouting(model) ? found : model;
 		return this.#modelRegistry.fitContextWindow(source, this.settings);
 	}
 
@@ -18033,11 +18040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A model that cannot replay the latest provider-native compaction reads
 		// the history behind it instead (see `BuildSessionContextOptions.model`):
 		// rebuild the context whenever the two models stand on different boundaries.
-		if (
-			isCurrent?.() !== false &&
-			isChanging &&
-			this.#providerBoundary.readsOtherCompaction(currentModel, model)
-		) {
+		if (isCurrent?.() !== false && isChanging && this.#providerBoundary.readsOtherCompaction(currentModel, model)) {
 			this.agent.replaceMessages(this.buildDisplaySessionContext(model).messages);
 		}
 
@@ -18534,7 +18537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("No active model on session");
 		}
 		// The requested model the turn's route was chosen for: one requested after the choice supersedes the choice.
-		let requested: Model | undefined;
+		let requested: Model | undefined = undefined;
 		const assertEphemeralTurnReady = () => {
 			args.signal?.throwIfAborted();
 			// A hold ends on disposal as well as on the caller's signal, and the
@@ -21307,7 +21310,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 		const current = this.model;
-		if (!boundAtStartup || !current || formatModelStringWithRouting(current) !== formatModelStringWithRouting(boundAtStartup)) {
+		if (
+			!boundAtStartup ||
+			!current ||
+			formatModelStringWithRouting(current) !== formatModelStringWithRouting(boundAtStartup)
+		) {
 			return;
 		}
 		const refreshed = this.#refitModelMetadata(current);

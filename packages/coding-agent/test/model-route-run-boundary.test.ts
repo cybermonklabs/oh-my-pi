@@ -142,7 +142,9 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		const claude = modelRegistry.find(CLAUDE.provider, CLAUDE.id);
 		if (!gpt || !claude) {
 			const error = modelRegistry.getError();
-			throw new Error(`Expected both routes in the registry: gpt ${!!gpt}, claude ${!!claude}. ${error ? String(error) : ""}`);
+			throw new Error(
+				`Expected both routes in the registry: gpt ${!!gpt}, claude ${!!claude}. ${error ? String(error) : ""}`,
+			);
 		}
 		expect(gpt.identity.class).toBe("openai");
 		expect(claude.identity.class).toBe("anthropic");

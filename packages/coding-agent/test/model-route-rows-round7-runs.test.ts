@@ -57,7 +57,7 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice
 	it("round 7, finding 7 (end the planner run when plan-yolo hands off): a plan Sol proposes and plan-yolo approves is implemented by the executor: every request that carries the implementation instructions goes to Opus", async () => {
 		// A line of the plan-yolo hand-off (`prompts/system/plan-yolo-handoff.md`): the implementation instructions.
 		const HANDOFF = "Implement plan now, exactly as written";
-		let live: AgentSession | undefined;
+		let live: AgentSession | undefined = undefined;
 		const read = tool("read", "nothing to read");
 		const writeParameters = type({ path: "string", content: "string" });
 		// The write tool's `xd://propose` hands the plan's title to the session's plan-proposal handler
@@ -87,7 +87,11 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142), a choice
 			},
 			answer: (model, attempt) =>
 				routeOf(model) === SOL_ROUTE && attempt === 1
-					? { content: [{ type: "toolCall", name: "write", arguments: { path: "xd://propose", content: "demo" } }] }
+					? {
+							content: [
+								{ type: "toolCall", name: "write", arguments: { path: "xd://propose", content: "demo" } },
+							],
+						}
 					: OK,
 		});
 		live = session.live;
