@@ -1759,22 +1759,179 @@ describe("AgentSession retry fallback", () => {
 		expect(events("retry_fallback_applied")).toEqual([applied(model, to, role, "")]);
 	});
 
-	it("falls back to the chain when credential rotation exhausts the retry budget", async () => {
-		// Rotation always claims a sibling is available while every request keeps failing.
+	// Rotation always claims a sibling credential is available; `servedBy`
+	// names the stored credential row that served the n-th failed request.
+	it.each([
+		{
+			// Rotation spends the whole budget, then the exhausted attempt consults
+			// the chain instead of giving up, and the fallback model gets a fresh
+			// retry budget (attempt resets to 1).
+			switches: "every switch reaches a new account",
+			servedBy: (request: number) => request,
+			primaryRequests: 3,
+			expectedAttempts: [1, 2, 1],
+		},
+		{
+			// As when selection refuses the sibling the rotation check called free:
+			// the repeat goes to the chain instead of spending the rest of the
+			// budget on that account.
+			switches: "the switch lands on the capped account again",
+			servedBy: () => 1,
+			primaryRequests: 2,
+			expectedAttempts: [1, 2],
+		},
+	])(
+		"spends the retry budget only on credential switches that reach a new account: $switches",
+		async ({ servedBy, primaryRequests: expectedPrimaryRequests, expectedAttempts }) => {
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const { session, requested, events } = h.fallback({
+				chains: { [SONNET]: [MINI] },
+				roles: {},
+				settings: { "retry.maxRetries": 2 },
+				respond: (model, { attempt }) =>
+					sel(model) === SONNET
+						? errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: servedBy(attempt + 1) })
+						: { content: [`ok:${sel(model)}`] },
+			});
+
+			await turn(session, "Exhaust rotation, then fail over");
+
+			expect(requested).toEqual([...Array<string>(expectedPrimaryRequests).fill(SONNET), MINI]);
+			expect(sel(session.model!)).toBe(MINI);
+			expect(events("auto_retry_start").map(event => event.attempt)).toEqual([...expectedAttempts]);
+			expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+		},
+	);
+
+	// A retry turn that ends aborted leaves the saga's attempt counter running,
+	// so the next turn's first failure would otherwise count as a repeat of the
+	// aborted saga's account and skip a genuine switch. After a user abort
+	// followed by an agent-initiated turn only the `abortRetry()` clear runs;
+	// after an aborted settle the user never cancelled, only the
+	// `resetForNewPrompt()` clear runs.
+	it.each([
+		{
+			ending: "the user aborts the retried request, then prompts again",
+			retriedResponse: { content: ["never finishes"], delayMs: 60_000 } satisfies MockResponse,
+			userAborts: true,
+			nextTurn: (next: AgentSession): Promise<unknown> => next.prompt("Hit the limit again"),
+		},
+		{
+			ending: "the user aborts the retried request, then an agent-initiated turn runs",
+			retriedResponse: { content: ["never finishes"], delayMs: 60_000 } satisfies MockResponse,
+			userAborts: true,
+			nextTurn: (next: AgentSession): Promise<unknown> =>
+				next.sendCustomMessage(
+					{ customType: "background-result", content: "background result", display: false },
+					{ triggerTurn: true },
+				),
+		},
+		{
+			ending: "the retried request settles aborted with partial content, then the user prompts again",
+			retriedResponse: { content: ["partial"], stopReason: "aborted" } satisfies MockResponse,
+			userAborts: false,
+			nextTurn: (next: AgentSession): Promise<unknown> => next.prompt("Hit the limit again"),
+		},
+	])(
+		"trusts a credential switch in the next turn after $ending",
+		async ({ retriedResponse, userAborts, nextTurn }) => {
+			vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const retryStreamStarted = Promise.withResolvers<void>();
+			const { session, requested } = h.fallback({
+				chains: { [SONNET]: [MINI] },
+				roles: {},
+				respond: (model, { attempt }) => {
+					if (sel(model) !== SONNET || attempt === 3) return { content: [`ok:${sel(model)}`] };
+					if (attempt === 1) {
+						retryStreamStarted.resolve();
+						return retriedResponse;
+					}
+					return errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: 1 });
+				},
+			});
+
+			const firstPrompt = session.prompt("Hit the limit, then end the retry aborted");
+			if (userAborts) {
+				await retryStreamStarted.promise;
+				await session.abort();
+			}
+			await firstPrompt;
+			await session.waitForIdle();
+			await nextTurn(session);
+			await session.waitForIdle();
+
+			// The next turn's failure on row 1 starts a new saga: its claimed switch
+			// is trusted and the retry stays on the primary.
+			expect(requested).toEqual([SONNET, SONNET, SONNET, SONNET]);
+			expect(sel(session.model!)).toBe(SONNET);
+		},
+	);
+
+	it("trusts a credential switch on a same-provider fallback the usage preflight applies mid-saga", async () => {
 		vi.spyOn(h.registry.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+		let primaryDepleted = false;
+		// After the primary's first failure the preflight reports it depleted and
+		// moves to the fallback, which serves from the same credential rows.
+		vi.spyOn(h.registry.authStorage.health, "model").mockImplementation(async (_provider, options) =>
+			options.modelId === bundled(SONNET).id && primaryDepleted
+				? { state: "depleted", accounts: [account(1, "depleted", { selected: true })] }
+				: { state: "healthy", accounts: [] },
+		);
 		const { session, requested, events } = h.fallback({
-			chains: { [SONNET]: [MINI] },
+			chains: { [SONNET]: [HAIKU] },
 			roles: {},
-			settings: { "retry.maxRetries": 2 },
-			respond: { [SONNET]: { throw: USAGE_LIMIT } },
+			settings: { "retry.usageAwareFallback": true },
+			respond: (model, { attempt }) => {
+				if (sel(model) === SONNET) {
+					primaryDepleted = true;
+					return errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: 1 });
+				}
+				if (attempt > 0) return { content: [`ok:${sel(model)}`] };
+				return errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: 1 });
+			},
 		});
 
-		await turn(session);
+		await turn(session, "Fail over mid-saga");
 
-		expect(requested).toEqual([SONNET, SONNET, SONNET, MINI]);
-		expect(sel(session.model!)).toBe(MINI);
-		// The fallback model gets a fresh retry budget.
-		expect(events("auto_retry_start").map(event => event.attempt)).toEqual([1, 2, 1]);
+		// Row 1's failure on the fallback is that model's first: the claimed
+		// switch is trusted instead of failing fast on the primary's record.
+		expect(requested).toEqual([SONNET, HAIKU, HAIKU]);
+		expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
+	});
+
+	// An automatic retry never restores the primary; the cooldown-expiry revert
+	// runs on the next turn. After a retry turn that settles aborted the saga's
+	// attempt counter is still running, and a queued follow-up drains without
+	// a prompt reset, so only the restore's own clear keeps the fallback's
+	// record off the restored primary.
+	it("trusts a credential switch on the primary a queued follow-up restores after its cooldown", async () => {
+		// The primary's first failure finds no free sibling and falls back; every
+		// later failure claims a switch to a free sibling.
+		vi.spyOn(h.registry.authStorage.limits, "markReached")
+			.mockResolvedValueOnce({ switched: false })
+			.mockResolvedValue({ switched: true });
+		const { session, requested, events } = h.fallback({
+			chains: { [SONNET]: [HAIKU] },
+			roles: {},
+			respond: (model, { attempt }) => {
+				if (attempt >= 2) return { content: [`ok:${sel(model)}`] };
+				if (sel(model) === HAIKU && attempt === 1) return { content: ["partial"], stopReason: "aborted" };
+				return errorStream(model, { errorMessage: USAGE_LIMIT, credentialId: 1 });
+			},
+		});
+
+		await turn(session, "Fall back, then end the retry aborted");
+		expect(requested).toEqual([SONNET, HAIKU, HAIKU]);
+
+		// The primary's cooldown runs out, so the follow-up's turn restores it.
+		h.registry.clearSuppressedSelectors();
+		await session.followUp("Continue on the restored primary");
+		await session.waitForIdle();
+
+		// Row 1's failure on the restored primary is new for that model: the
+		// claimed switch is trusted and the retry stays on the primary.
+		expect(requested).toEqual([SONNET, HAIKU, HAIKU, SONNET, SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
 		expect(events("auto_retry_end")).toMatchObject([{ success: true }]);
 	});
 
