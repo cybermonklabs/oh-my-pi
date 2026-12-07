@@ -441,6 +441,9 @@ export class IndexedSessionStorage implements SessionStorage {
 			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
 			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 		} catch (err) {
+			// Restore the index even if removal reached the backend before its
+			// acknowledgement failed. A manager must re-establish the row with
+			// a size-checked full publish before appending again.
 			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
 			removeError = toError(err);
 			// A backend that removes the transcript before artifacts or metadata

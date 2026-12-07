@@ -112,7 +112,9 @@ describe("headless persistence failure (#11493)", () => {
 		expect(stderr.text()).not.toContain("\x1b");
 		if (broken) expect(stderr.attempted).toHaveLength(2);
 		failure.mockRestore();
-		expect(() => manager.flushSync()).toThrow("ENOSPC");
+		// A later flush can append the failed entry once storage accepts writes again.
+		expect(() => manager.flushSync()).not.toThrow();
+		expect(fs.readFileSync(manager.getSessionFile() as string, "utf8")).toContain("failed user message");
 	});
 
 	it("reports a recovered write failure as retryable and persists both messages", async () => {
