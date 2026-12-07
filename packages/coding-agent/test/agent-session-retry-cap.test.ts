@@ -841,7 +841,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: `ok:${GO_FLASH}` });
 	});
 
-	it("switches a long OpenCode Go usage limit to an earlier cross-provider fallback", async () => {
+	it("ends a long OpenCode Go usage limit on the spent budget when its only earlier cross-provider fallback refused in the turn", async () => {
 		authStorage.keys.setRuntime("opencode-go", "opencode-go-test-key");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		const refusal: MockResponse = {
@@ -856,7 +856,6 @@ describe("AgentSession retry delay cap", () => {
 				refusal,
 				refusal,
 				{ throw: "429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000" },
-				{ content: ["recovered on cross-provider fallback"] },
 			],
 			settings: {
 				"retry.maxDelayMs": 300_000,
@@ -865,12 +864,38 @@ describe("AgentSession retry delay cap", () => {
 				"retry.fallbackChains": { default: [GO_PRO, GPT55, GO_FLASH] },
 			},
 		});
-
-		expect(requested).toEqual([SONNET, GO_PRO, GPT55, GO_FLASH, GPT55]);
-		expect(events("retry_fallback_applied")).toContainEqual(
-			applied(GO_FLASH, GPT55, "default", "429 Weekly usage limit reached"),
-		);
+		expect(requested).toEqual([SONNET, GO_PRO, GPT55, GO_FLASH]);
+		expect(events("retry_fallback_applied").map(event => event.to)).toEqual([GO_PRO, GPT55, GO_FLASH]);
 		expect(Math.max(0, ...waits())).toBeLessThan(300_000);
+		const last = lastAssistant(session);
+		expect(last.stopReason).toBe("error");
+		expect(last.errorMessage).toStartWith("Retry budget exhausted after 3 retries: ");
+		expect(last.errorMessage).toContain("429 Weekly usage limit reached");
+	});
+
+	it("switches a long OpenCode Go usage limit to an earlier cross-provider fallback that did not refuse", async () => {
+		authStorage.keys.setRuntime("opencode-go", "opencode-go-test-key");
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+		const { session, requested, events, waits } = await run({
+			model: GO_FLASH,
+			roles: { default: GO_PRO },
+			replies: [
+				{ throw: "429 Weekly usage limit reached. Resets in 55min. type=GoUsageLimitError retry-after-ms=3242000" },
+				{ content: ["recovered on cross-provider fallback"], stopReason: "stop" },
+			],
+			settings: {
+				"retry.maxDelayMs": 300_000,
+				"retry.maxRetries": 3,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [GPT55, GO_FLASH] },
+			},
+		});
+		expect(requested).toEqual([GO_FLASH, GPT55]);
+		expect(events("retry_fallback_applied")).toEqual([
+			applied(GO_FLASH, GPT55, "default", "429 Weekly usage limit reached"),
+		]);
+		expect(Math.max(0, ...waits())).toBeLessThan(300_000);
+		expect(sel(session.model!)).toBe(GPT55);
 		expect(lastAssistant(session).content).toContainEqual({
 			type: "text",
 			text: "recovered on cross-provider fallback",

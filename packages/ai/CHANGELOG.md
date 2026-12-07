@@ -4,6 +4,7 @@
 
 ### Added
 
+- Model usage health now names why an account is depleted (`depletedBy`: `usage`, `account-policy` or `auth`).
 - Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
 
 ### Changed
