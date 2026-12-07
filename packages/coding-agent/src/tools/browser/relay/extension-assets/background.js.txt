@@ -139,6 +139,7 @@ var RECONNECT_MAX_MS = 1e4;
 var REMOVE_TAB_ATTEMPTS = 3;
 var REMOVE_TAB_RETRY_MS = 500;
 var ws = null;
+var dialing = null;
 var reconnectDelay = RECONNECT_MIN_MS;
 var pingTimer = null;
 var relayInitiatedDetachTabs = new Set;
@@ -376,9 +377,15 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
   setTimeout(() => void connect(), delay);
 }
-async function connect() {
+function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))
-    return;
+    return Promise.resolve();
+  dialing ??= dial().finally(() => {
+    dialing = null;
+  });
+  return dialing;
+}
+async function dial() {
   const settings = await loadSettings();
   const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
   const socket = new WebSocket(url);
@@ -456,11 +463,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "omp-relay-keepalive")
     connect();
 });
-chrome.storage.onChanged.addListener((_changes, areaName) => {
-  if (areaName !== "local")
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local" || !(("port" in changes) || ("token" in changes)))
     return;
-  ws?.close();
-  connect();
+  Promise.resolve(dialing).catch(() => {}).then(() => {
+    ws?.close();
+    return connect();
+  });
 });
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
 chrome.runtime.onInstalled.addListener(() => void connect());
