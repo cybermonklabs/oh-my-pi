@@ -1234,7 +1234,11 @@ async fn timeout_and_nohup_quote_in_c_when_a_category_does_not_load() {
 /// name the shell's hash table holds runs from it (where coreutils, which
 /// sees no hash table, finds nothing). bash 5.2's `timeout` and `nohup`
 /// are programs, so `PATH` is coreutils' reference here; the hash table is
-/// the shell's.
+/// the shell's. Whether `a/foo` (mode 0614: no execute bit for its owner,
+/// one for its group) can be run depends on who runs the test, as `execve`
+/// decides: its owner cannot, so `b/foo` runs; root, which may run any file
+/// with an execute bit, can. The shell's `access(X_OK)` lookup and
+/// coreutils' `execvp` both follow the kernel.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_and_nohup_find_a_command_as_the_shell_does() {
@@ -1248,6 +1252,20 @@ async fn timeout_and_nohup_find_a_command_as_the_shell_does() {
 		std::fs::write(&file, format!("#!/bin/sh\necho {}\n", sub.to_uppercase())).unwrap();
 		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
 	}
+	// The kernel's answer for this process, which the wrappers must match: the
+	// owner is refused `a/foo` (`EACCES`, so `b/foo` runs), root runs it.
+	let found = match std::process::Command::new(p.join("a").join("foo")).output() {
+		Ok(ran) => {
+			assert_eq!(
+				(ran.status.code(), ran.stdout.as_slice(), ran.stderr.as_slice()),
+				(Some(0), &b"A\n"[..], &b""[..]),
+				"a/foo ran, but not as the fixture"
+			);
+			"A\n"
+		},
+		Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => "B\n",
+		Err(error) => panic!("running a/foo: {error}"),
+	};
 	let path = format!(
 		"{}:{}:{}",
 		p.join("a").display(),
@@ -1257,7 +1275,7 @@ async fn timeout_and_nohup_find_a_command_as_the_shell_does() {
 	let echo = crate::testkit::child::on_path("echo");
 	for wrapper in ["timeout 5", "nohup"] {
 		let path = [("PATH", path.as_str())];
-		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path, (0, "B\n", "")).await;
+		assert_wrapper_as_coreutils(p, wrapper, "foo", "C", &path, (0, found, "")).await;
 		let ran =
 			run(&mut session_in(p, &[]), &format!("hash -p {echo} myecho; {wrapper} myecho hi")).await;
 		assert_eq!(

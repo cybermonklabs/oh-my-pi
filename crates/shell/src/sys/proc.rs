@@ -221,7 +221,8 @@ pub(crate) fn signal_all(mut procs: Vec<ProcInfo>, sig: Signal) -> (Vec<ProcInfo
 		match signal_pinned(&p, sig) {
 			Ok(true) => {
 				if p.state == ProcState::Stopped {
-					outcome = outcome.and(sys::signal_pinned(&p, libc::SIGCONT).map(drop));
+					let continued = sys::signal_pinned(&p, libc::SIGCONT).map(drop);
+					outcome = outcome.and(continued);
 				}
 				sent.push(p);
 			},
@@ -320,7 +321,8 @@ pub fn signal_each<'a>(
 			Ok(true) => {
 				sent += 1;
 				if p.state == ProcState::Stopped {
-					complete = complete.and(sys::signal_pinned(p, libc::SIGCONT).map(drop));
+					let continued = sys::signal_pinned(p, libc::SIGCONT).map(drop);
+					complete = complete.and(continued);
 				}
 			},
 			Ok(false) => {},

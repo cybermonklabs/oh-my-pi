@@ -226,7 +226,7 @@ mod platform {
 						}
 					},
 					Err(error) => {
-						self.note(&mut walk, &error, "scan the process table for the children of")
+						self.note(&mut walk, &error, "scan the process table for the children of");
 					},
 				}
 			}
@@ -1675,13 +1675,12 @@ impl TerminationTargets {
 		}
 		#[cfg(unix)]
 		{
-			complete = complete.and(
-				crate::sys::proc::signal_each(
-					self.family.iter().filter(|p| !self.pgids.contains(&p.pgid)),
-					signal,
-				)
-				.map(drop),
-			);
+			let signalled = crate::sys::proc::signal_each(
+				self.family.iter().filter(|p| !self.pgids.contains(&p.pgid)),
+				signal,
+			)
+			.map(drop);
+			complete = complete.and(signalled);
 		}
 		#[cfg(not(unix))]
 		for process in &self.processes {
