@@ -406,6 +406,7 @@ fn scratch_image(
 			| Live::Path(_)
 			| Live::Open(_)
 			| Live::File(_)
+			| Live::HistWrite(_)
 			| Live::OpenDir(_)
 			| Live::Dir(_)
 			| Live::Spawn(_)
@@ -426,6 +427,12 @@ fn scratch_image(
 	match &sc.live {
 		live if live.is_idempotent_fs() => report.reissued_fs += 1,
 		Live::File(file) => report.lost.push(Lost::Pending { vpid, kind: file.kind() }),
+		// The write already handed off bytes, so replay could duplicate them.
+		Live::HistWrite(write) => {
+			report
+				.lost
+				.push(Lost::Pending { vpid, kind: write.file.kind() });
+		},
 		Live::Open(_) => report
 			.lost
 			.push(Lost::Pending { vpid, kind: FileKind::Pipe }),
@@ -994,7 +1001,6 @@ impl Shell {
 								probing: img.probing,
 								search: None,
 								input: img.input,
-								write_mark: None,
 								walk: None,
 								zsh: (!img.redir_more.is_empty()).then(|| {
 									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })

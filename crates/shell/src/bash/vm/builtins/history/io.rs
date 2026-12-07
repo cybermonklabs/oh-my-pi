@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bash::{
 	diag,
-	fs::{FsPoll, OpenFlags, SeekFrom, Stat},
+	fs::{File, FsPoll, Mark, OpenFlags, SeekFrom, Stat},
 	host::Deadline,
 	vm::{
 		Cx,
@@ -393,6 +393,15 @@ fn read(
 	}
 }
 
+/// A history file's in-flight marked write, owned by [`Live::HistWrite`].
+/// Ordinary inline writes keep using [`Live::File`] without this allocation.
+pub struct WriteState {
+	/// The opened file that accepted the chunk.
+	pub file: Box<dyn File>,
+	/// The chunk to settle before the next write or flush.
+	mark:     Option<Mark>,
+}
+
 /// [`HistOp::Write`]: open, then write `data` from where the file stood
 /// once opened (kept, as 8 bytes, in the scratch's input buffer: the
 /// file's position tells how much was written).
@@ -411,68 +420,242 @@ fn write(
 		WriteHow::Excl => OpenFlags::EXCL,
 	});
 	// The file's position once opened, beside `sc.live` (the file).
-	let progress = sc.io.get_or_insert_with(Box::default);
-	let input = &mut progress.input;
-	let write_mark = &mut progress.write_mark;
+	let input = &mut sc.io.get_or_insert_with(Box::default).input;
 	loop {
-		match &mut sc.live {
-			Live::None => match cx.host.fs().open(BStr::new(path), flags, mode) {
-				FsPoll::Ready(Ok(f)) => sc.live = Live::File(f),
-				FsPoll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
-				FsPoll::Pending(f) => sc.live = Live::Open(f),
+		let f = match &mut sc.live {
+			Live::None => {
+				match cx.host.fs().open(BStr::new(path), flags, mode) {
+					FsPoll::Ready(Ok(f)) => sc.live = Live::File(f),
+					FsPoll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
+					FsPoll::Pending(f) => sc.live = Live::Open(f),
+				}
+				continue;
 			},
-			Live::Open(f) => match f.poll(tcx) {
-				Poll::Ready(Ok(file)) => sc.live = Live::File(file),
-				Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
-				Poll::Pending => return Poll::Pending,
+			Live::Open(f) => {
+				match f.poll(tcx) {
+					Poll::Ready(Ok(file)) => sc.live = Live::File(file),
+					Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
+					Poll::Pending => return Poll::Pending,
+				}
+				continue;
 			},
-			Live::File(f) => {
-				if let Some(mark) = write_mark.as_ref() {
-					let settled =
-						std::task::ready!(f.poll_settle_marked(tcx, std::slice::from_ref(mark)));
-					*write_mark = None;
+			Live::File(f) => f,
+			Live::HistWrite(write) => {
+				if let Some(mark) = &write.mark {
+					let settled = std::task::ready!(
+						write
+							.file
+							.poll_settle_marked(tcx, std::slice::from_ref(mark))
+					);
+					write.mark = None;
 					if let Err(e) = settled {
 						return Poll::Ready(Err(HistErr::of(&e)));
 					}
 				}
-				let known = input
-					.get(..8)
-					.map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
-				let start = if let Some(s) = known {
-					s
-				} else {
-					let at = if how == WriteHow::Append {
-						f.seek(SeekFrom::End(0))
-					} else {
-						f.seek(SeekFrom::Current(0))
-					};
-					let at = at.unwrap_or(0);
-					input.clear();
-					input.extend_from_slice(&at.to_le_bytes());
-					at
-				};
-				let done = f
-					.seek(SeekFrom::Current(0))
-					.map_or(0, |p| usize::try_from(p.saturating_sub(start)).unwrap_or(0));
-				let rest = data.get(done..).unwrap_or_default();
-				if rest.is_empty() {
-					return match f.poll_flush(tcx) {
-						Poll::Ready(Ok(())) => Poll::Ready(Ok(HistOut::Done)),
-						Poll::Ready(Err(e)) => Poll::Ready(Err(HistErr::of(&e))),
-						Poll::Pending => Poll::Pending,
-					};
-				}
-				match f.poll_write_marked(tcx, rest) {
-					Poll::Ready(Ok((0, _))) => {
-						let e = io::Error::from(io::ErrorKind::WriteZero);
-						return Poll::Ready(Err(HistErr::of(&e)));
-					},
-					Poll::Ready(Ok((_, mark))) => *write_mark = mark,
-					Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
-					Poll::Pending => return Poll::Pending,
-				}
+				&mut write.file
 			},
-			_ => sc.live = Live::None,
+			_ => {
+				sc.live = Live::None;
+				continue;
+			},
+		};
+		let known = input
+			.get(..8)
+			.map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+		let start = if let Some(s) = known {
+			s
+		} else {
+			let at = if how == WriteHow::Append {
+				f.seek(SeekFrom::End(0))
+			} else {
+				f.seek(SeekFrom::Current(0))
+			};
+			let at = at.unwrap_or(0);
+			input.clear();
+			input.extend_from_slice(&at.to_le_bytes());
+			at
+		};
+		let done = f
+			.seek(SeekFrom::Current(0))
+			.map_or(0, |p| usize::try_from(p.saturating_sub(start)).unwrap_or(0));
+		let rest = data.get(done..).unwrap_or_default();
+		if rest.is_empty() {
+			return match f.poll_flush(tcx) {
+				Poll::Ready(Ok(())) => Poll::Ready(Ok(HistOut::Done)),
+				Poll::Ready(Err(e)) => Poll::Ready(Err(HistErr::of(&e))),
+				Poll::Pending => Poll::Pending,
+			};
 		}
+		let mark = match f.poll_write_marked(tcx, rest) {
+			Poll::Ready(Ok((0, _))) => {
+				let e = io::Error::from(io::ErrorKind::WriteZero);
+				return Poll::Ready(Err(HistErr::of(&e)));
+			},
+			Poll::Ready(Ok((_, Some(mark)))) => mark,
+			Poll::Ready(Ok((_, None))) => continue,
+			Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
+			Poll::Pending => return Poll::Pending,
+		};
+		match f.poll_settle_marked(tcx, std::slice::from_ref(&mark)) {
+			Poll::Ready(Ok(())) => continue,
+			Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
+			Poll::Pending => {},
+		}
+		match &mut sc.live {
+			Live::HistWrite(write) => write.mark = Some(mark),
+			live => {
+				let Live::File(file) = std::mem::take(live) else {
+					unreachable!("a history write holds its opened file");
+				};
+				*live = Live::HistWrite(Box::new(WriteState { file, mark: Some(mark) }));
+			},
+		}
+		return Poll::Pending;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use parking_lot::Mutex;
+
+	use super::*;
+	use crate::{
+		bash::{FileKind, MemStore, OsHandle},
+		testkit::FakeHost,
+	};
+
+	#[derive(Default)]
+	struct Writes {
+		mark:    Option<Mark>,
+		chunks:  usize,
+		flushes: usize,
+	}
+
+	/// A seekable file whose accepted chunk completes under the test's control.
+	struct MarkedFile {
+		writes: Arc<Mutex<Writes>>,
+		pos:    u64,
+	}
+
+	impl File for MarkedFile {
+		fn poll_read(&mut self, _: &mut Context<'_>, _: &mut [u8]) -> Poll<io::Result<usize>> {
+			Poll::Ready(Err(io::ErrorKind::Unsupported.into()))
+		}
+
+		fn poll_write(&mut self, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+			panic!("history writes must retain their chunk's mark");
+		}
+
+		fn poll_write_marked(
+			&mut self,
+			_: &mut Context<'_>,
+			bytes: &[u8],
+		) -> Poll<io::Result<(usize, Option<Mark>)>> {
+			let mark = Mark::new(bytes.to_vec());
+			let mut writes = self.writes.lock();
+			writes.chunks += 1;
+			writes.mark = Some(mark.clone());
+			self.pos += bytes.len() as u64;
+			Poll::Ready(Ok((bytes.len(), Some(mark))))
+		}
+
+		fn poll_settle_marked(
+			&mut self,
+			_: &mut Context<'_>,
+			marks: &[Mark],
+		) -> Poll<io::Result<()>> {
+			if marks.iter().any(|mark| !mark.is_done()) {
+				return Poll::Pending;
+			}
+			for mark in marks {
+				if let Err(err) = mark.take_error() {
+					return Poll::Ready(Err(err));
+				}
+			}
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_flush(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+			self.writes.lock().flushes += 1;
+			Poll::Ready(Ok(()))
+		}
+
+		fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+			match pos {
+				SeekFrom::Current(0) | SeekFrom::End(0) => Ok(self.pos),
+				_ => Err(io::ErrorKind::Unsupported.into()),
+			}
+		}
+
+		fn kind(&self) -> FileKind {
+			FileKind::Regular
+		}
+
+		fn os_handle(&self) -> Option<OsHandle> {
+			None
+		}
+
+		fn dup(&self) -> io::Result<Box<dyn File>> {
+			Err(io::ErrorKind::Unsupported.into())
+		}
+	}
+
+	#[test]
+	fn a_pending_history_write_keeps_its_own_mark_until_completion() {
+		for failed in [false, true] {
+			let writes = Arc::new(Mutex::new(Writes::default()));
+			let file = MarkedFile { writes: Arc::clone(&writes), pos: 0 };
+			let mut sc = Scratch { live: Live::File(Box::new(file)), ..Scratch::default() };
+			let mut host = FakeHost::new();
+			let mut store = MemStore::new();
+			let mut cx = Cx { host: &mut host, store: &mut store };
+			let mut tcx = Context::from_waker(std::task::Waker::noop());
+			let (path, data) = (BString::from("/history"), BString::from("echo one\n"));
+			let mut poll =
+				|sc: &mut Scratch| write(&mut tcx, &mut cx, sc, &path, &data, WriteHow::Trunc, 0o600);
+			assert!(poll(&mut sc).is_pending());
+			assert!(matches!(sc.live, Live::HistWrite(_)));
+			assert!(!sc.live.is_idempotent_fs(), "an accepted write must not be replayed");
+			assert!(poll(&mut sc).is_pending());
+			assert_eq!(writes.lock().chunks, 1, "waiting must not write the chunk twice");
+			assert_eq!(writes.lock().flushes, 0, "flush must follow the accepted chunk");
+			let mark = writes.lock().mark.as_ref().unwrap().clone();
+			mark.finish(if failed {
+				Err(io::ErrorKind::BrokenPipe.into())
+			} else {
+				Ok(())
+			});
+			let result = poll(&mut sc);
+			if failed {
+				assert!(matches!(result, Poll::Ready(Err(HistErr { kind: ErrKind::Other, .. }))));
+			} else {
+				assert!(matches!(result, Poll::Ready(Ok(HistOut::Done))));
+			}
+			assert_eq!(writes.lock().chunks, 1);
+			assert_eq!(writes.lock().flushes, usize::from(!failed));
+		}
+	}
+
+	#[test]
+	fn an_inline_history_write_needs_no_boxed_write_state() {
+		let file = crate::sys::StdFile::new(tempfile::tempfile().unwrap());
+		let mut sc = Scratch { live: Live::File(Box::new(file)), ..Scratch::default() };
+		let mut host = FakeHost::new();
+		let mut store = MemStore::new();
+		let mut cx = Cx { host: &mut host, store: &mut store };
+		let mut tcx = Context::from_waker(std::task::Waker::noop());
+		let result = write(
+			&mut tcx,
+			&mut cx,
+			&mut sc,
+			&BString::from("/history"),
+			&BString::from("echo one\n"),
+			WriteHow::Trunc,
+			0o600,
+		);
+		assert!(matches!(result, Poll::Ready(Ok(HistOut::Done))));
+		assert!(matches!(sc.live, Live::File(_)));
 	}
 }

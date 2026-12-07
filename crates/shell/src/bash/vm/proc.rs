@@ -1307,38 +1307,35 @@ impl Scratch {
 #[derive(Default)]
 pub struct ScratchIo {
 	/// Progress of a `Redir` op or the redirection stage of an `Exec`.
-	pub redir:      RedirProgress,
+	pub redir:   RedirProgress,
 	/// fds saved by the `Exec`'s own redirections.
-	pub saved:      Vec<Saved>,
+	pub saved:   Vec<Saved>,
 	/// Results of file probes and lookups (pollable builtins, `[[ -f ]]`).
-	pub probes:     Vec<(Probe, ProbeResult)>,
+	pub probes:  Vec<(Probe, ProbeResult)>,
 	/// The probe whose fs operation is in flight (`Scratch::live`), with its
 	/// partial progress.
-	pub probing:    Option<Probe>,
+	pub probing: Option<Probe>,
 	/// PATH search of the probe in flight.
-	pub search:     Option<PathSearch>,
+	pub search:  Option<PathSearch>,
 	/// Bytes read so far by an `Input`/`Read` probe.
-	pub input:      Vec<u8>,
-	/// Last chunk of a history file write; live host state, not imaged.
-	pub write_mark: Option<crate::bash::Mark>,
+	pub input:   Vec<u8>,
 	/// The pathname-expansion walk of the `Glob` probe in flight.
-	pub walk:       Option<Box<super::glob::Walk>>,
+	pub walk:    Option<Box<super::glob::Walk>>,
 	/// The zsh part ([`ScratchZsh`]), created by zsh code on first use
 	/// ([`Self::zsh()`]): a bash op's progress neither carries nor clears it.
-	pub zsh:        Option<Box<ScratchZsh>>,
+	pub zsh:     Option<Box<ScratchZsh>>,
 }
 
 impl ScratchIo {
 	/// Clear for the next op, keeping the vectors' allocations.
 	fn clear(&mut self) {
-		let Self { redir, saved, probes, probing, search, input, write_mark, walk, zsh } = self;
+		let Self { redir, saved, probes, probing, search, input, walk, zsh } = self;
 		*redir = RedirProgress::default();
 		saved.clear();
 		probes.clear();
 		*probing = None;
 		*search = None;
 		input.clear();
-		*write_mark = None;
 		*walk = None;
 		if let Some(z) = zsh {
 			z.clear();
@@ -1806,6 +1803,9 @@ pub enum Live {
 	Open(Box<dyn FsPending<Box<dyn crate::bash::fs::File>>>),
 	/// The opened file of a `Read` probe.
 	File(Box<dyn crate::bash::fs::File>),
+	/// A history file write with a chunk handed off but not settled yet.
+	/// Boxed only when a marked write actually waits, not for regular files.
+	HistWrite(Box<super::builtins::history::io::WriteState>),
 	Task(Box<dyn Task>),
 	Ext(Box<dyn ExtProc>),
 	/// [`Host::spawn`](crate::bash::Host::spawn) of the external of a
@@ -1851,13 +1851,14 @@ impl Live {
 			Self::Fd(live) => live.is_idempotent(),
 			Self::Fs(live) => live.idempotent,
 			Self::File(file) => file.kind() == crate::bash::fs::FileKind::Regular,
-			// Network traffic is not asked twice.
+			// A handed-off write and network traffic are not asked twice.
 			Self::Task(_)
 			| Self::Ext(_)
 			| Self::Timer(_)
 			| Self::ReadDeadline(_)
 			| Self::ReadTimer(_)
 			| Self::Zftp(_)
+			| Self::HistWrite(_)
 			| Self::None => false,
 		}
 	}

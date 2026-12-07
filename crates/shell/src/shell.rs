@@ -1181,9 +1181,10 @@ async fn run_process_command(
 			session.track(outcome);
 		}
 		if let Err(err) = drain_dropped_files(&session.slot, &cancel_token).await
-			&& let Some(mut stderr) = process_stdio().stderr
+			&& let Some(stderr) = process_stdio().stderr
 		{
-			report_close_failure(&mut stderr, &err, &mut result);
+			let mut stderr = crate::sys::StdFile::new(stderr);
+			report_close_failure(&mut stderr, &err, &mut result, &cancel_token).await;
 		}
 		let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
 		Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))

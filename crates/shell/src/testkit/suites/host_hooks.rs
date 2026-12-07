@@ -18,8 +18,8 @@ use parking_lot::Mutex;
 
 use crate::{
 	bash::{
-		Budget, CallOutcome, Cx, ExitStatus, ExtProc, PipeMirror, PipeTap, Script, ShellApi, Signal,
-		SpawnFuture, SpawnSpec, Step, TapSite,
+		Budget, CallOutcome, Cx, ExitStatus, ExtProc, ModeId, PipeMirror, PipeTap, Script, ShellApi,
+		Signal, SpawnFuture, SpawnSpec, Step, TapSite,
 	},
 	testkit::{
 		FakeHost, Rig,
@@ -433,7 +433,7 @@ fn an_external_starts_only_after_the_output_before_it_is_flushed() {
 
 /// What fds 1 and 2, one pipe with a writer each, hold when the external
 /// `/x/ext` that `script` runs starts, and when the run ends.
-fn one_pipe_at_spawn(script: &str) -> (String, String) {
+fn one_pipe_at_spawn(script: &str, mode: ModeId) -> (String, String) {
 	let host = FakeHost::new().with_buffered_output();
 	let pipe = host.stdout.clone();
 	let at_spawn = Arc::new(Mutex::new(Vec::new()));
@@ -443,7 +443,8 @@ fn one_pipe_at_spawn(script: &str) -> (String, String) {
 		Ok(Box::new(Exited(0)) as Box<dyn ExtProc>)
 	}));
 	let all = host.stdout.clone();
-	let mut r = Rig::new(host, skeleton_init(&[]));
+	let init = crate::bash::ShellInit { mode, ..skeleton_init(&[]) };
+	let mut r = Rig::new(host, init);
 	let _ = run(&mut r, script);
 	drop(r);
 	let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
@@ -455,7 +456,7 @@ fn one_pipe_at_spawn(script: &str) -> (String, String) {
 // before the error). A queued diagnostic is done only once settled.
 #[test]
 fn a_diagnostic_is_out_before_an_external_on_the_same_pipe_starts() {
-	let (at_spawn, _) = one_pipe_at_spawn("nosuchcmd; /x/ext");
+	let (at_spawn, _) = one_pipe_at_spawn("nosuchcmd; /x/ext", ModeId::Bash);
 	assert!(
 		at_spawn.contains("not found"),
 		"the external started before the diagnostic: {at_spawn:?}"
@@ -466,7 +467,7 @@ fn a_diagnostic_is_out_before_an_external_on_the_same_pipe_starts() {
 // the external it traces starts (`set -x; /bin/echo hi` printed `hi` first).
 #[test]
 fn an_xtrace_line_is_out_before_the_external_it_traces_starts() {
-	let (at_spawn, _) = one_pipe_at_spawn("set -x; /x/ext");
+	let (at_spawn, _) = one_pipe_at_spawn("set -x; /x/ext", ModeId::Bash);
 	assert!(
 		at_spawn.contains("+ /x/ext"),
 		"the external started before its trace line: {at_spawn:?}"
@@ -478,8 +479,23 @@ fn an_xtrace_line_is_out_before_the_external_it_traces_starts() {
 // echo done` gave `done` before the error, which bash always writes first).
 #[test]
 fn a_diagnostic_comes_before_the_next_builtins_line_on_the_same_pipe() {
-	let (_, all) = one_pipe_at_spawn("nosuchcmd; echo done");
+	let (_, all) = one_pipe_at_spawn("nosuchcmd; echo done", ModeId::Bash);
 	let (error, done) = (all.find("not found"), all.find("done"));
 	assert!(error.is_some() && done.is_some(), "{all:?}");
 	assert!(error < done, "the next builtin's line came before the diagnostic: {all:?}");
+}
+
+/// bash echoes the edited `fc` script before any command in it starts.
+#[test]
+fn a_bash_fc_editor_echo_is_out_before_its_external_starts() {
+	let (at_spawn, _) = one_pipe_at_spawn("TMPDIR=/tmp; history -s '/x/ext'; fc -e :", ModeId::Bash);
+	assert_eq!(at_spawn, "/x/ext\n", "the edited command started before its echo was out");
+}
+
+/// zsh's `stuff` must settle the file's echo even when no editor runs.
+#[test]
+fn a_zsh_fc_editor_echo_is_out_before_its_external_starts() {
+	let (at_spawn, _) =
+		one_pipe_at_spawn("TMPPREFIX=/tmp/zsh; print -s /x/ext; fc -e - 1", ModeId::Zsh);
+	assert_eq!(at_spawn, "/x/ext\n", "the history event started before its echo was out");
 }

@@ -16,7 +16,6 @@ use super::{
 	model::{Entry, HA_ACTIVE, Hist},
 	scalar,
 	words::lex_words,
-	write_now,
 	zsh::in_builtin,
 };
 use crate::bash::{
@@ -27,7 +26,7 @@ use crate::bash::{
 		builtins::{Control, Ctx, Outcome, R, done},
 		exec::push_script,
 		locale,
-		proc::{ScriptKind, Vproc},
+		proc::{PendingWrite, ScriptKind, Vproc},
 		state::{self, Root},
 	},
 };
@@ -509,10 +508,9 @@ pub(super) fn edit(
 	let Some(contents) = contents else {
 		return done(1);
 	};
-	let unwritten = write_now(&*ctx, 2, &contents).to_vec();
-	if !unwritten.is_empty() {
-		ctx.out_fd(2, &unwritten);
-	}
+	// The echo must be written and settled before the edited script runs,
+	// like `fc -s`'s echo, not queued as the builtin's post-frame output.
+	ctx.vp.out.push_back(PendingWrite::new(2, contents.clone()));
 	// bash's `fc_replhist`: the edited lines take the `fc` line's place.
 	if list.pending {
 		list.pop();
