@@ -36,6 +36,8 @@ mod canonicalize;
 mod changes;
 mod dir;
 mod error;
+#[cfg(unix)]
+mod fifo;
 mod file;
 mod fs;
 mod metadata;
@@ -61,6 +63,8 @@ pub use error::{
 	cancelled, crosses_devices, invalid_argument, is_a_directory, is_cancelled, no_provider,
 	not_a_directory, permission_denied, read_only_filesystem, unsupported,
 };
+#[cfg(unix)]
+pub use fifo::FifoOpen;
 #[cfg(windows)]
 pub use file::wait_pipe_readable;
 pub use file::{File, FileHandle, POLL_SLICE};

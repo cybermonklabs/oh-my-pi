@@ -758,42 +758,26 @@ const fn custom_flags(flags: OpenFlags) -> libc::c_int {
 }
 
 /// Opening a FIFO in one direction blocks until the other end opens; it runs
-/// on a helper thread and completes as a pending fs op.
+/// on a helper thread ([`omp_vfs::FifoOpen`], which also says what a dropped
+/// open leaves) and completes as a pending fs op.
 #[cfg(unix)]
 mod fifo {
 	use std::{
-		fs::{self, OpenOptions},
-		io,
+		fs, io,
 		os::unix::fs::{FileTypeExt, OpenOptionsExt},
-		path::PathBuf,
-		sync::Arc,
-		task::{Context, Poll, Waker},
-		thread,
+		task::{Context, Poll},
 	};
+	#[cfg(test)]
+	use std::{fs::OpenOptions, path::Path};
 
 	use bstr::BStr;
-	use parking_lot::Mutex;
+	use omp_vfs::FifoOpen;
 
-	use super::{StdFile, host_path, options};
+	use super::{StdFile, custom_flags, host_path, options};
 	use crate::bash::{File, FsPending, OpenFlags};
 
-	/// Result slot shared with the helper thread.
-	#[derive(Default)]
-	struct Slot {
-		result:    Option<io::Result<fs::File>>,
-		waker:     Option<Waker>,
-		/// The result was handed to the engine.
-		finished:  bool,
-		/// The engine dropped the open: the helper closes what it gets.
-		cancelled: bool,
-	}
-
 	/// A FIFO open in flight.
-	struct FifoOpen {
-		slot:  Arc<Mutex<Slot>>,
-		path:  PathBuf,
-		write: bool,
-	}
+	struct Pending(FifoOpen<fs::File>);
 
 	/// `Some` when `path` is a FIFO opened for reading only or writing only
 	/// (`O_RDWR` never blocks on a FIFO).
@@ -807,73 +791,127 @@ mod fifo {
 			return None;
 		}
 		let host = host_path(path).ok()?;
-		if !fs::metadata(&host).ok()?.file_type().is_fifo() {
+		let meta = fs::metadata(&host).ok()?;
+		if !meta.file_type().is_fifo() {
 			return None;
 		}
-		let slot = Arc::new(Mutex::new(Slot::default()));
-		let (opts, target, helper) = (options(flags, mode), host.to_path_buf(), Arc::clone(&slot));
-		let spawned = thread::Builder::new()
-			.name("obash-fifo".into())
-			.stack_size(64 << 10)
-			.spawn(move || {
-				let opened = opts.open(&target);
-				let mut s = helper.lock();
-				if s.cancelled {
-					return;
-				}
-				s.result = Some(opened);
-				let waker = s.waker.take();
-				drop(s);
-				if let Some(w) = waker {
-					w.wake();
-				}
-			});
-		if let Err(e) = spawned {
-			slot.lock().result = Some(Err(e));
-		}
-		Some(Box::new(FifoOpen { slot, path: host.to_path_buf(), write }))
+		let mut opts = options(flags, mode);
+		let nofollow = flags.contains(OpenFlags::NOFOLLOW);
+		let open = FifoOpen::start(&host, &meta, nofollow, move |path, pinned| {
+			// A pin is checked not to be a symbolic link already, and its
+			// `/proc/self/fd/N` always is one.
+			if pinned {
+				opts.custom_flags(custom_flags(flags) & !libc::O_NOFOLLOW);
+			}
+			opts.open(path)
+		});
+		Some(Box::new(Pending(open)))
 	}
 
-	impl FsPending<Box<dyn File>> for FifoOpen {
+	impl FsPending<Box<dyn File>> for Pending {
 		fn poll(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Box<dyn File>>> {
-			let mut s = self.slot.lock();
-			if let Some(r) = s.result.take() {
-				s.finished = true;
-				return Poll::Ready(r.map(|f| Box::new(StdFile::new(f)) as Box<dyn File>));
-			}
-			if !s.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-				s.waker = Some(cx.waker().clone());
-			}
-			Poll::Pending
+			self
+				.0
+				.poll(cx)
+				.map(|r| r.map(|f| Box::new(StdFile::new(f)) as Box<dyn File>))
 		}
 
-		/// Cancelling releases the helper by briefly opening the other end,
-		/// which the real other end can observe (a writer that comes and
-		/// goes reads as end of file).
+		/// Cancelling releases the helper by briefly holding both ends of the
+		/// FIFO, which the real other end can observe (a writer that comes
+		/// and goes reads as end of file).
 		fn reissuable(&self) -> bool {
 			false
 		}
 	}
 
-	impl Drop for FifoOpen {
-		fn drop(&mut self) {
-			{
-				let mut s = self.slot.lock();
-				if s.finished || s.result.is_some() {
-					return;
+	/// Whether the FIFO at `path` has a reader: a write-only open that does
+	/// not wait fails with ENXIO when it has none.
+	#[cfg(test)]
+	pub(super) fn has_reader(path: &Path) -> bool {
+		match OpenOptions::new()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(path)
+		{
+			Ok(_) => true,
+			Err(e) if e.raw_os_error() == Some(libc::ENXIO) => false,
+			Err(e) => panic!("{e}"),
+		}
+	}
+
+	/// Whether the FIFO at `path` has a writer: a reader that does not wait
+	/// reads end of file when it has none, and would block when it has one.
+	#[cfg(test)]
+	pub(super) fn has_writer(path: &Path) -> bool {
+		use std::io::Read;
+		let mut reader = OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(path)
+			.unwrap();
+		match reader.read(&mut [0; 1]) {
+			Ok(0) => false,
+			Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+			other => panic!("{other:?}"),
+		}
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::{os::unix::ffi::OsStrExt, task::Waker, thread};
+
+		use super::*;
+
+		/// The open's result, polling it as the engine does; while it has
+		/// none, `connect` runs.
+		fn result(
+			open: &mut dyn FsPending<Box<dyn File>>,
+			mut connect: impl FnMut(),
+		) -> io::Result<Box<dyn File>> {
+			loop {
+				if let Poll::Ready(r) = open.poll(&mut Context::from_waker(Waker::noop())) {
+					return r;
 				}
-				s.cancelled = true;
+				connect();
+				thread::yield_now();
 			}
-			// Release the helper blocked in open(2): be the other end for a
-			// moment, without blocking ourselves.
-			let mut other = OpenOptions::new();
-			if self.write {
-				other.read(true);
-			} else {
-				other.write(true);
+		}
+
+		/// With NOFOLLOW, a FIFO opens (on Linux its pin is checked not to be
+		/// a symbolic link, and the pin's `/proc/self/fd/N`, which is one, is
+		/// opened without the flag), and a symbolic link to a FIFO is refused
+		/// with ELOOP, as `open(2)` refuses it.
+		#[test]
+		fn nofollow_opens_a_fifo_and_refuses_a_symbolic_link_to_one() {
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("f");
+			let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+			// SAFETY: `c` is a NUL-terminated string that outlives the call.
+			assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+			let flags = OpenFlags::READ.with(OpenFlags::NOFOLLOW);
+			let start = |p: &Path| pending(BStr::new(p.as_os_str().as_bytes()), flags, 0).unwrap();
+
+			let mut open = start(&path);
+			// Be the writer the helper waits for, once it waits.
+			let mut writer = None;
+			let opened = result(&mut *open, || {
+				if writer.is_none() {
+					writer = OpenOptions::new()
+						.write(true)
+						.custom_flags(libc::O_NONBLOCK)
+						.open(&path)
+						.ok();
+				}
+			});
+			assert!(opened.is_ok(), "the FIFO did not open: {:?}", opened.err());
+
+			let link = dir.path().join("l");
+			std::os::unix::fs::symlink(&path, &link).unwrap();
+			let mut open = start(&link);
+			match result(&mut *open, || {}) {
+				Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}"),
+				Ok(_) => panic!("the symbolic link was followed"),
 			}
-			other.custom_flags(libc::O_NONBLOCK);
-			let _ = other.open(&self.path);
 		}
 	}
 }
@@ -1765,25 +1803,23 @@ mod tests {
 			}
 		}
 
+		/// Dropped opens leave no end of the FIFO behind, through
+		/// `StdFs::open` as the engine opens them: each round drops a read
+		/// and a write as soon as they start (in most rounds before their
+		/// helpers run), and a helper any round leaves behind fails a later
+		/// check, or makes a later write open complete at once. A helper the
+		/// drop came before used to enter `open(2)` afterwards and stay on the
+		/// FIFO, so the next writer's data went to it. The tests in `fifo`
+		/// hold each point of the helper's start in turn.
 		#[test]
 		fn dropping_a_pending_fifo_open_releases_the_helper() {
 			let path = fifo();
 			let host = host_path(&path).unwrap().to_path_buf();
-			let p = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
-			drop(p);
-			// Once the helper's read end is closed, no reader is left: a
-			// non-blocking write open fails with ENXIO.
-			let deadline = Instant::now() + Duration::from_secs(10);
-			loop {
-				let r = fs::OpenOptions::new()
-					.write(true)
-					.custom_flags(libc::O_NONBLOCK)
-					.open(&host);
-				if r.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::ENXIO) {
-					break;
-				}
-				assert!(Instant::now() < deadline, "helper still holds the FIFO");
-				thread::sleep(Duration::from_millis(10));
+			for round in 0..200 {
+				drop(pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0)));
+				assert!(!fifo::has_reader(&host), "round {round}: a reader is left on the FIFO");
+				drop(pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0)));
+				assert!(!fifo::has_writer(&host), "round {round}: a writer is left on the FIFO");
 			}
 			fs::remove_file(&host).unwrap();
 		}
