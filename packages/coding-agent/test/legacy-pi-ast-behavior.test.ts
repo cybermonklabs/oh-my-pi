@@ -232,7 +232,7 @@ const rewriteCases: RewriteCase[] = [
 			].join("\n"),
 	},
 	{
-		name: "createRequire factory invocation pins its bare dependency, leaving relative and non-createRequire calls alone",
+		name: "a createRequire of the module's own base pins its bare dependency, and one of another base is bound and left unpinned; relative and non-createRequire calls stay as written",
 		source: [
 			'import { createRequire as makeNodeRequire } from "node:module";',
 			'import * as nodeModule from "node:module";',
@@ -249,7 +249,7 @@ const rewriteCases: RewriteCase[] = [
 				'import { createRequire as makeNodeRequire } from "node:module";',
 				'import * as nodeModule from "node:module";',
 				`const direct = makeNodeRequire(import.meta.url)(${JSON.stringify(requirePath)});`,
-				`const viaModule = nodeModule.createRequire("./anchor")(${JSON.stringify(requirePath)});`,
+				'const viaModule = globalThis.__ompLegacyPiBindCreateRequire(nodeModule.createRequire)("./anchor")("tracked-dep");',
 				'const relative = makeNodeRequire(import.meta.url)("./sibling");',
 				"const createRequire = () => makeRequire;",
 				'const shadowed = createRequire(import.meta.url)("tracked-dep");',
