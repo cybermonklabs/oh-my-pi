@@ -14,6 +14,7 @@
 
 ### Changed
 
+- `async.maxJobs` now sets the cap on background jobs running at once in a session and its subagents without the fixed 100 ceiling, and `0` means no limit; the default stays 100
 - Subagents that finish while a background bash job they started is still running no longer wait for it before returning their result; the job continues under the parent (see `task.pendingJobs`).
 - `read` now refuses `offset`, `limit`, `start_line`, `end_line`, `view_range` and `range` arguments with an error naming the `path:A-B` selector to use, instead of ignoring them and returning the whole file
 - Refined the `pragmatic` personality preset to lead with verdicts and recommendations, keep post-action reports compact, treat questions as requests for answers, and discourage emotional statements ([#21780](https://github.com/can1357/oh-my-pi/pull/21780) by [@asuffield](https://github.com/asuffield))
