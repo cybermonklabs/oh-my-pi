@@ -2410,6 +2410,60 @@ function heldSplitKindOwnFiles(fixtureId: string): Record<string, string> {
 	};
 }
 
+/** The CommonJS `module.exports` of the shared.js of {@link primitiveSplitKindOwnFiles}, a primitive. */
+const PRIMITIVE_MODULE_EXPORTS = "shared.js primitive";
+
+/**
+ * The files of {@link splitKindOwnFiles}, with a shared.js whose CommonJS
+ * `module.exports` is {@link PRIMITIVE_MODULE_EXPORTS}, a string: in a
+ * CommonJS context, whose wrapper passes `module` as its third argument, the
+ * file assigns it to `arguments[2].exports`; as an ES record, where no
+ * `arguments` is defined, it assigns nothing and exports nothing. The
+ * assignment is neither an `exports` nor a `module.exports` reference, so a
+ * walk still classes the file by the edge that reaches it, as it classes the
+ * shared.js of {@link splitKindFiles}, and the file logs each evaluation as
+ * that one does.
+ */
+function primitiveSplitKindOwnFiles(fixtureId: string): Record<string, string> {
+	return {
+		...splitKindOwnFiles(fixtureId),
+		"node_modules/dual/shared.js": [
+			recordEvaluation(fixtureId, 'typeof arguments === "object" ? "commonjs context" : "es record"'),
+			`if (typeof arguments === "object") arguments[2].exports = ${JSON.stringify(PRIMITIVE_MODULE_EXPORTS)};`,
+		].join("\n"),
+	};
+}
+
+/**
+ * The files of {@link heldSplitKindOwnFiles}, and esm-package-user.ts, an
+ * extension's entry that imports shared.js by the package path
+ * "dual/shared.js" and exports its module as that import got it, as
+ * `imported`, and importShared and requireShared, its `import()` and its own
+ * `require` of "dual/shared.js". It also exports importDual, an `import("dual")`
+ * that no row calls: its walk reaches dual's esm.js through it, on the
+ * package's ESM branch, whose import of "./shared.js" carries the ES module
+ * kind. The import of "dual/shared.js" alone would class shared.js as
+ * CommonJS, as it is not the package's "module" entry, but a walk that meets
+ * both kinds keeps the ES module kind of a file on a package's ESM branch, as
+ * esm-own-user.ts's walk does. Every edge of the walk to shared.js names a
+ * package, so the walk counts the file as a package dependency, and a
+ * `reload: false` load's rewrite writes the file's plain path in its import.
+ * The load reaches no file of dual but shared.js, as no row calls importDual.
+ */
+function heldSplitKindPackagePathFiles(fixtureId: string): Record<string, string> {
+	return {
+		...heldSplitKindOwnFiles(fixtureId),
+		"esm-package-user.ts": [
+			'import * as shared from "dual/shared.js";',
+			"export const imported = shared;",
+			'export function importDual() { return import("dual"); }',
+			'export function importShared() { return import("dual/shared.js"); }',
+			'export function requireShared() { return require("dual/shared.js"); }',
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n"),
+	};
+}
+
 describe("one legacy extension load evaluates each source file once", () => {
 	describe("a file two imports reach", () => {
 		it("evaluates once a file that a relative import and a package-name import reach", async () => {
@@ -7553,6 +7607,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// load held to be that load's when it is an ES record, the kind that
 		// held.ts's walk gives the file, when no reach got it before the load
 		// started, and when the require evaluated nothing.
+		// Once the load settles, no reach may evaluate the file, and host code's
+		// require and import() may each get one of two records and no other: its
+		// first record, the untagged CommonJS one, which the loader may restore,
+		// or held.ts's load's record.
 		// Predicted at e9debaa74e1d: fails at the check that host code's require
 		// while held.ts's load holds gets no record that a reach got before the
 		// load started: it gets the record that its require got after
@@ -7562,6 +7620,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// the hook's re-export of esm-own-user.ts's record under the untagged
 		// marker, which Bun keeps under the plain path. Every check before it
 		// passes.
+		// Predicted at c9923f5ddb15, whose loader is e9debaa74e1d's: fails at the
+		// same check, the same way; the checks of host code's reaches after
+		// held.ts's load settles do not run.
 		// Predicted at d23523483a7a: fails before its first check: held.ts's load
 		// rejects with "Missing graph-owned CommonJS definition:
 		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
@@ -7610,9 +7671,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 				held.release();
 			}
 			const heldSettled = await held.settled;
+			const settledAt = evaluations("I109").length;
 			const { result: heldAfter, added: byHeldAfter } = await reachAgain(heldSettled);
 			// Host code requires the plain path once more after held.ts's load settled.
 			const { result: hostAfter, added: byHostAfter } = await counting("I109", async () => hostRequire(shared));
+			// Host code imports the plain path once more after held.ts's load settled.
+			const hostImportAfter = await hostImport(shared);
+			const bySettled = evaluations("I109").slice(settledAt);
 
 			const all = evaluations("I109").slice(start);
 			const heldRecord = held.pending.imported;
@@ -7694,6 +7759,25 @@ describe("one legacy extension load evaluates each source file once", () => {
 				sharedRecord(hostAfter) === hostRecord || hostAfter === hostDuring,
 				`${noThirdRecord}: host code's require of shared.js's plain path after held.ts's load settled got neither host code's first record nor the record that it got while the load held; ${observed}`,
 			).toBe(true);
+			// The two records that host code may hold once held.ts's load settled: its first record, which the loader may restore, and held.ts's load's record, directly or as its require got it while the load held.
+			const hostRecords = {
+				"host code's first record, the untagged CommonJS one": hostRecord,
+				"held.ts's load's record": heldRecord,
+				"held.ts's load's record, as host code's require got it while the load held": sharedRecord(hostDuring),
+			};
+			expect(
+				bySettled,
+				`${noThirdRecord}: after held.ts's load settled, a reach evaluated shared.js; ${observed}`,
+			).toEqual([]);
+			for (const [reach, got] of [
+				["require", hostAfter],
+				["import()", hostImportAfter],
+			] as const) {
+				expect(
+					Object.values(hostRecords).includes(sharedRecord(got)),
+					`${noThirdRecord}: after held.ts's load settled, host code's ${reach} of shared.js's plain path got ${observedObject(sharedRecord(got), { ...named, ...hostRecords })}, ${recordKind(got)}, not one of the two records that it may hold (${Object.keys(hostRecords).join("; ")}); ${observed}`,
+				).toBe(true);
+			}
 		});
 	});
 
@@ -7831,6 +7915,467 @@ describe("one legacy extension load evaluates each source file once", () => {
 				hostDuring.obj,
 				`${unownedTagger}: host code's require of pkg-f/index.ts by its plain path while held.ts's load, the one in flight that tags it, held at its await got another object than held.ts's import; ${observed}`,
 			).toBe(held.pending.direct);
+		});
+	});
+
+	describe("a file of a package with no type whose plain path host code reached as CommonJS, and while a load that tags it held, which a later reload: false load's walk counts as a package dependency", () => {
+		// "Only a call through an excluded, unowned function uses the record of the
+		// one load that tags its target, or of the load that started first. It
+		// makes no third record." "When one load reaches a source file of the
+		// extension in two or more of these ways, Oh My Pi gives every reach of
+		// that file in that load one module record"
+		// The row runs I109's sequence (heldSplitKindOwnFiles) until held.ts's
+		// load settles. Then esm-user.ts's reload: false load (splitKindFiles)
+		// runs: its walk reaches shared.js only through the package name "dual"
+		// and dual's esm.js, so it classes the file as an ES module and counts it
+		// as a package dependency, and its load leaves the file untagged. The
+		// file then joins plainPathModules, where the loader deletes the plain
+		// path's entry if the hook served the path as a re-export of a load's
+		// tagged record (taggedPlainPaths), as promise 2 has it serve host code's
+		// require while held.ts's load holds. Host code then requires and imports
+		// the plain path again: each may get one of the two records that host
+		// code held, its first record, the untagged CommonJS one, and held.ts's
+		// load's record, and no third. The checks of promise 2 while held.ts's
+		// load holds come before those, as they tell which record is that load's
+		// (I109).
+		// Predicted at c9923f5ddb15: fails at the check that host code's require
+		// while held.ts's load holds gets no record that a reach got before the
+		// load started, as I109 does: it gets the re-export of esm-own-user.ts's
+		// record under the untagged marker, which its require got after
+		// esm-own-user.ts's walk. The checks before it pass: evaluations of
+		// shared.js ["commonjs context","es record","es record"], none by
+		// esm-user.ts's load, whose import of "dual" gets the untagged record of
+		// dual's esm.js that esm-own-user.ts's load made. No record of the plain
+		// path is set aside or assigned back at this commit, and the hook never
+		// serves the path as a re-export of held.ts's record, so the delete does
+		// not run.
+		// Predicted at d23523483a7a: fails before its first check, as I109 does:
+		// held.ts's load rejects with "Missing graph-owned CommonJS definition:
+		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
+		it("gives host code's require and import() of the plain path one of the two records that it held, and evaluates the file at most once in each load and never a third time, after a reload: false load whose walk counts the file as a package dependency", async () => {
+			const { oneRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(heldSplitKindOwnFiles("I111")));
+			const shared = path.join(dir, "node_modules/dual/shared.js");
+			const start = evaluations("I111").length;
+			// A reload: false load of `entry` and its import() and own require of shared.js once it returned; then host code requires, and imports, the plain path, through functions that no load owns.
+			const walk = async (entry: string) => {
+				const { result: mod, added: byLoad } = await counting("I111", () =>
+					loadUntaggedRecord(path.join(dir, entry)),
+				);
+				const { result: reached, added: byReaches } = await counting("I111", async () => ({
+					imported: await callImport(mod, "importShared"),
+					required: callReach(mod, "requireShared"),
+				}));
+				const hostRequired = hostRequire(shared);
+				const hostImported = await hostImport(shared);
+				return { mod, byLoad, reached, byReaches, hostRequired, hostImported };
+			};
+			// I109's sequence: cjs-reach-user.ts's walk classes shared.js as CommonJS; esm-own-user.ts's walk classes it as an ES module and is the first to count it as the extension's own.
+			const commonJs = await walk("cjs-reach-user.ts");
+			const esm = await walk("esm-own-user.ts");
+			// held.ts's load tags shared.js and holds at its top-level await; host code requires the plain path while it holds.
+			const { result: held, added: byHeld } = await counting("I111", () =>
+				holdLoad("I111", path.join(dir, "held.ts")),
+			);
+			let hostDuring: Record<string, unknown>;
+			let byHostDuring: string[];
+			try {
+				({ result: hostDuring, added: byHostDuring } = await counting("I111", async () => hostRequire(shared)));
+			} finally {
+				held.release();
+			}
+			await held.settled;
+			// esm-user.ts's reload: false walk counts shared.js as a package dependency, and its load leaves the file untagged.
+			const { result: packageDependencyLoad, added: byPackageDependencyLoad } = await counting("I111", () =>
+				loadUntaggedRecord(path.join(dir, "esm-user.ts")),
+			);
+			// Host code requires, then imports, the plain path again.
+			const { result: hostAgain, added: byHostAgain } = await counting("I111", async () => ({
+				required: hostRequire(shared),
+				imported: await hostImport(shared),
+			}));
+
+			const all = evaluations("I111").slice(start);
+			const heldRecord = held.pending.imported;
+			assert(isRecord(heldRecord), "held.ts published no module of shared.js");
+			const hostRecord = sharedRecord(commonJs.hostRequired);
+			// Every module that a reach got before held.ts's load started.
+			const before: unknown[] = [commonJs, esm].flatMap(walked => [
+				walked.mod.imported,
+				walked.reached.imported,
+				walked.reached.required,
+				walked.hostRequired,
+				walked.hostImported,
+			]);
+			// The two records that host code may hold: its first record, the untagged CommonJS one, and held.ts's load's record, directly or as its require got it while the load held.
+			const hostRecords = {
+				"host code's first record, the untagged CommonJS one": hostRecord,
+				"held.ts's load's record": heldRecord,
+				"held.ts's load's record, as host code's require got it while the load held": sharedRecord(hostDuring),
+			};
+			const named = {
+				"esm-own-user.ts's record": esm.mod.imported,
+				"the record that host code's require got after esm-own-user.ts's walk": sharedRecord(esm.hostRequired),
+				"esm-user.ts's record": sharedRecord(packageDependencyLoad.imported),
+				...hostRecords,
+			};
+			// The kind of record behind a module that a reach got: a CommonJS object module holds the context's module.exports as its default (sharedRecord).
+			const recordKind = (got: Record<string, unknown>) =>
+				"default" in got ? "a CommonJS context's record" : "an ES record";
+			// Which record a module that host code got is, and its kind.
+			const described = (got: Record<string, unknown>) =>
+				`${observedObject(sharedRecord(got), named)}, ${recordKind(got)}`;
+			const observed = `host code's require got ${described(hostDuring)} while held.ts's load held; after esm-user.ts's load, its require got ${described(hostAgain.required)} and its import() ${described(hostAgain.imported)}; evaluations of shared.js: ${JSON.stringify(all)}`;
+			expect(
+				[...commonJs.byLoad, ...commonJs.byReaches].length,
+				`${oneRecord}: cjs-reach-user.ts's reload: false load, whose walk classes shared.js as CommonJS, evaluated it more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				[...esm.byLoad, ...esm.byReaches].length,
+				`${oneRecord}: esm-own-user.ts's reload: false load, whose walk classes shared.js as an ES module, evaluated it more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				byHeld,
+				`${taggedOnce}: held.ts's load, which tags shared.js, must evaluate it once, for its own record; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				byPackageDependencyLoad.length,
+				`${oneRecord}: esm-user.ts's reload: false load, whose walk counts shared.js as a package dependency, evaluated it more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				[...byHostDuring, ...byHostAgain],
+				`${noThirdRecord}: host code's require of shared.js's plain path while held.ts's load held, or its require or import() after esm-user.ts's load, evaluated it; ${observed}`,
+			).toEqual([]);
+			expect(
+				all.length,
+				`${noThirdRecord}: the reload: false loads may evaluate shared.js once for its CommonJS record and once for its ES record, held.ts's load once, and no other reach may evaluate it; ${observed}`,
+			).toBeLessThanOrEqual(3);
+			expect(
+				recordKind(hostDuring),
+				`${unownedTagger}: host code's require of shared.js's plain path while held.ts's load, the one in flight that tags it, held at its await got another kind of record than that load's, so another record; ${observed}`,
+			).toBe(recordKind(heldRecord));
+			expect(
+				before.includes(hostDuring),
+				`${unownedTagger}: host code's require of shared.js's plain path while held.ts's load, the one in flight that tags it, held at its await got a record that a reach got before the load started, not that load's; ${observed}`,
+			).toBe(false);
+			for (const [reach, got] of [
+				["require", hostAgain.required],
+				["import()", hostAgain.imported],
+			] as const) {
+				expect(
+					Object.values(hostRecords).includes(sharedRecord(got)),
+					`${noThirdRecord}: after esm-user.ts's load, whose walk counts shared.js as a package dependency, host code's ${reach} of shared.js's plain path got ${described(got)}, a third record, not one of the two that host code held (${Object.keys(hostRecords).join("; ")}); ${observed}`,
+				).toBe(true);
+			}
+		});
+	});
+
+	describe("a file of a package with no type whose CommonJS module.exports is a primitive, which host code requires and imports by its plain path before a reload: false load's walk first counts it as the extension's own as an ES module", () => {
+		// "Only a call through an excluded, unowned function uses the record of the
+		// one load that tags its target, or of the load that started first. It
+		// makes no third record." "When one load reaches a source file of the
+		// extension in two or more of these ways, Oh My Pi gives every reach of
+		// that file in that load one module record"
+		// The row runs the steps of I108's fixture in which cjs-reach-user.ts's
+		// walk runs first, up to the tagged import, with a shared.js whose
+		// CommonJS module.exports is a string (primitiveSplitKindOwnFiles). After
+		// cjs-reach-user.ts's reload: false walk, which classes shared.js as
+		// CommonJS, host code requires and imports the plain path, and the hook
+		// serves it as a CommonJS module whose namespace holds the string as its
+		// default; then esm-own-user.ts's reload: false walk, which classes the
+		// file as an ES module, is the first to count it as the extension's own,
+		// and host code requires and imports the plain path again. A primitive
+		// has no identity, so the checks compare the values that host code's
+		// reaches got, the require.cache entry of the plain path before and after
+		// esm-own-user.ts's walk, and the evaluations.
+		// Predicted at c9923f5ddb15: fails at the check of the value that host
+		// code's require of the plain path got after esm-own-user.ts's walk: it
+		// got an ES record, which has no default export, where its require and
+		// import() before that walk got the string. That walk, the first to count
+		// shared.js as the extension's own, deletes the plain path's entry, and
+		// the hook then serves the path as a re-export of esm-own-user.ts's record
+		// under the untagged marker. The checks before it pass: evaluations of
+		// shared.js ["commonjs context","es record"].
+		// Predicted at d23523483a7a: passes: cjs-reach-user.ts's walk registers
+		// the first hook for shared.js, a CommonJS hook, no loader code changes
+		// the plain path's entry, and esm-own-user.ts's load reaches the file by
+		// its plain path, so every reach gets the one CommonJS record and host
+		// code's four reaches the string: evaluations of shared.js
+		// ["commonjs context"].
+		it("gives host code's require and import() of the plain path one record, its first, and evaluates the file at most once in each load and never a third time, when the file's CommonJS module.exports is a primitive", async () => {
+			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(primitiveSplitKindOwnFiles("I112")));
+			const shared = path.join(dir, "node_modules/dual/shared.js");
+			const requireCache = createRequire(import.meta.url).cache;
+			const start = evaluations("I112").length;
+			// A reload: false load of `entry`, the exports of the plain path's require.cache entry once it returned, and its import() and own require of shared.js; then host code requires, and imports, the plain path.
+			const walk = async (entry: string) => {
+				const { result: mod, added: byLoad } = await counting("I112", () =>
+					loadUntaggedRecord(path.join(dir, entry)),
+				);
+				const entryAfterLoad = requireCache[shared]?.exports;
+				// A CommonJS require gives the string itself, which callReach refuses.
+				const requireShared = mod.requireShared;
+				assert(typeof requireShared === "function", `${entry} exports no requireShared`);
+				const { added: byReaches } = await counting("I112", async () => {
+					await callImport(mod, "importShared");
+					requireShared();
+				});
+				const { result: host, added: byHost } = await counting("I112", async () => ({
+					required: hostRequire(shared),
+					imported: await hostImport(shared),
+				}));
+				return { byLoad, entryAfterLoad, byReaches, host, byHost, entryAfterHost: requireCache[shared]?.exports };
+			};
+			// cjs-reach-user.ts's walk classes shared.js as CommonJS and counts it as a package dependency.
+			const commonJs = await walk("cjs-reach-user.ts");
+			// esm-own-user.ts's walk classes shared.js as an ES module and is the first to count it as the extension's own.
+			const esm = await walk("esm-own-user.ts");
+
+			const all = evaluations("I112").slice(start);
+			// What a module that a reach got holds of shared.js: the CommonJS module.exports, which the namespace of its object module holds as its default, or nothing, for an ES record.
+			const sharedValue = (got: Record<string, unknown>) =>
+				"default" in got ? JSON.stringify(got.default) : "an ES record, which has no default export";
+			const hostReaches = [
+				["its require of the plain path after cjs-reach-user.ts's walk", commonJs.host.required],
+				["its import() of the plain path after cjs-reach-user.ts's walk", commonJs.host.imported],
+				["its require of the plain path after esm-own-user.ts's walk", esm.host.required],
+				["its import() of the plain path after esm-own-user.ts's walk", esm.host.imported],
+			] as const;
+			const entryAfterWalk =
+				esm.entryAfterLoad === undefined
+					? "absent"
+					: esm.entryAfterLoad === commonJs.entryAfterHost
+						? "the entry of host code's first reaches"
+						: "another entry";
+			const observed = `host code's reaches got ${hostReaches.map(([reach, got]) => `${reach}: ${sharedValue(got)}`).join("; ")}; the plain path's require.cache entry after esm-own-user.ts's walk was ${entryAfterWalk}; evaluations of shared.js: ${JSON.stringify(all)}`;
+			expect(
+				[...commonJs.byLoad, ...commonJs.byReaches].length,
+				`${oneRecord}: cjs-reach-user.ts's reload: false load, whose walk classes shared.js as CommonJS, evaluated it more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				[...esm.byLoad, ...esm.byReaches].length,
+				`${oneRecord}: esm-own-user.ts's reload: false load, whose walk classes shared.js as an ES module, evaluated it more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				[...commonJs.byHost, ...esm.byHost],
+				`${noThirdRecord}: host code's require or import() of shared.js's plain path evaluated it; ${observed}`,
+			).toEqual([]);
+			expect(
+				all.length,
+				`${noThirdRecord}: the two reload: false loads may evaluate shared.js once each at most, and host code's reaches may not evaluate it; ${observed}`,
+			).toBeLessThanOrEqual(2);
+			for (const [reach, got] of hostReaches) {
+				expect(
+					sharedValue(got),
+					`${noThirdRecord}: host code must get one record of shared.js across all its reaches, but ${reach} got another value than the file's CommonJS module.exports; ${observed}`,
+				).toBe(JSON.stringify(PRIMITIVE_MODULE_EXPORTS));
+			}
+			expect(
+				commonJs.entryAfterHost,
+				`${noThirdRecord}: host code's require of shared.js's plain path left no require.cache entry; ${observed}`,
+			).toBeDefined();
+			expect(
+				esm.entryAfterLoad,
+				`${noThirdRecord}: esm-own-user.ts's walk, the first to count shared.js as the extension's own, dropped the require.cache entry of host code's record of the plain path; ${observed}`,
+			).toBe(commonJs.entryAfterHost);
+		});
+	});
+
+	describe("a file of a package with no type whose plain path host code reached as CommonJS, and while a load that tags it held, which a later reload: false load whose walk counts it as a package dependency imports by its plain path", () => {
+		// "Only a call through an excluded, unowned function uses the record of the
+		// one load that tags its target, or of the load that started first. It
+		// makes no third record." "When one load reaches a source file of the
+		// extension in two or more of these ways, Oh My Pi gives every reach of
+		// that file in that load one module record" "A call through an owned
+		// function always uses its own load's record for a known graph target."
+		// The row runs I109's sequence (heldSplitKindPackagePathFiles) until
+		// held.ts's load settles. Then esm-package-user.ts's reload: false load
+		// runs: its walk classes shared.js as an ES module and counts it as a
+		// package dependency, its load leaves the file untagged, and its rewrite
+		// imports the file's plain path itself, not through a module that another
+		// load made. The load then reaches the file by its import() and its own
+		// require, and host code requires and imports the plain path again. The
+		// load may get no record of held.ts's load, by object or by kind, and one
+		// record through all its reaches; host code may get one of the two records
+		// that it held. Evaluations stay at three at most: one in the untagged
+		// CommonJS context, which cjs-reach-user.ts's load and host code's first
+		// reaches share; one of the untagged ES record, which esm-own-user.ts's
+		// load made and every reload: false load whose walk classes the file as
+		// an ES module shares; and one by held.ts's load.
+		// Predicted at c9923f5ddb15: fails at the check that host code's require
+		// while held.ts's load holds gets no record that a reach got before the
+		// load started, as I109 does. The checks before it pass: evaluations of
+		// shared.js ["commonjs context","es record","es record"], none by
+		// esm-package-user.ts's load, whose static import, import() and require
+		// of the plain path all get the re-export of esm-own-user.ts's record
+		// under the untagged marker that host code's require made after
+		// esm-own-user.ts's walk.
+		// Predicted at d23523483a7a: fails before its first check, as I109 does:
+		// held.ts's load rejects with "Missing graph-owned CommonJS definition:
+		// <dir>/node_modules/dual/shared.js", so holdLoad throws.
+		// Predicted at a head that keeps host code's CommonJS record when
+		// esm-own-user.ts's walk first counts the file as its own, sets that
+		// record aside while held.ts's load is in flight and assigns it back
+		// after, and skips the delete when esm-package-user.ts's walk adds the
+		// file to plainPathModules: fails at the check that esm-package-user.ts's
+		// static import gets no record of held.ts's load. Assigning the CommonJS
+		// record back to require.cache leaves the plain path's ES record, the
+		// re-export of held.ts's record that host code's require made while the
+		// load held, so the import gets it; the load's require would get the
+		// CommonJS record.
+		// Predicted at a head that instead deletes the entry there and assigns
+		// the CommonJS record back: fails at the check that esm-package-user.ts's
+		// require gets an ES record. If the delete drops the re-export of
+		// held.ts's record from Bun's registry, as deleting an ES record's entry
+		// does, the load's static import and import() get a new re-export of
+		// esm-own-user.ts's record under the untagged marker, and its require the
+		// CommonJS record that the loader assigned back. If the delete drops only
+		// the entry that was assigned back, this head acts as the one that skips
+		// the delete.
+		it("gives a reload: false load whose walk counts the file as a package dependency and whose rewrite writes its plain path one record of its own kind, never a record of a load that tags the file, and host code one of the two records that it held, after the load that tags the file settled", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(heldSplitKindPackagePathFiles("I113")));
+			const shared = path.join(dir, "node_modules/dual/shared.js");
+			const start = evaluations("I113").length;
+			// A reload: false load of `entry` and its import() and own require of shared.js once it returned; then host code requires, and imports, the plain path, through functions that no load owns.
+			const walk = async (entry: string) => {
+				const { result: mod, added: byLoad } = await counting("I113", () =>
+					loadUntaggedRecord(path.join(dir, entry)),
+				);
+				const { result: reached, added: byReaches } = await counting("I113", async () => ({
+					imported: await callImport(mod, "importShared"),
+					required: callReach(mod, "requireShared"),
+				}));
+				const hostRequired = hostRequire(shared);
+				const hostImported = await hostImport(shared);
+				return { mod, byLoad, reached, byReaches, hostRequired, hostImported };
+			};
+			// I109's sequence: cjs-reach-user.ts's walk classes shared.js as CommonJS; esm-own-user.ts's walk classes it as an ES module and is the first to count it as the extension's own.
+			const commonJs = await walk("cjs-reach-user.ts");
+			const esm = await walk("esm-own-user.ts");
+			// held.ts's load tags shared.js and holds at its top-level await; host code requires the plain path while it holds.
+			const { result: held, added: byHeld } = await counting("I113", () =>
+				holdLoad("I113", path.join(dir, "held.ts")),
+			);
+			let hostDuring: Record<string, unknown>;
+			let byHostDuring: string[];
+			try {
+				({ result: hostDuring, added: byHostDuring } = await counting("I113", async () => hostRequire(shared)));
+			} finally {
+				held.release();
+			}
+			await held.settled;
+			// esm-package-user.ts's reload: false walk classes shared.js as an ES module and counts it as a package dependency; its rewrite imports the plain path.
+			const { result: packageUser, added: byPackageUserLoad } = await counting("I113", () =>
+				loadUntaggedRecord(path.join(dir, "esm-package-user.ts")),
+			);
+			const { result: packageUserReached, added: byPackageUserReaches } = await counting("I113", async () => ({
+				imported: await callImport(packageUser, "importShared"),
+				required: callReach(packageUser, "requireShared"),
+			}));
+			// Host code requires, then imports, the plain path again.
+			const { result: hostAgain, added: byHostAgain } = await counting("I113", async () => ({
+				required: hostRequire(shared),
+				imported: await hostImport(shared),
+			}));
+
+			const all = evaluations("I113").slice(start);
+			const heldRecord = held.pending.imported;
+			assert(isRecord(heldRecord), "held.ts published no module of shared.js");
+			const packageUserImported = packageUser.imported;
+			assert(isRecord(packageUserImported), "esm-package-user.ts exports no module of shared.js");
+			const hostRecord = sharedRecord(commonJs.hostRequired);
+			// Every module that a reach got before held.ts's load started.
+			const before: unknown[] = [commonJs, esm].flatMap(walked => [
+				walked.mod.imported,
+				walked.reached.imported,
+				walked.reached.required,
+				walked.hostRequired,
+				walked.hostImported,
+			]);
+			// held.ts's load's record, directly or as host code's require got it while the load held.
+			const heldRecords: unknown[] = [heldRecord, sharedRecord(hostDuring)];
+			// The two records that host code may hold: its first record, the untagged CommonJS one, and held.ts's load's record.
+			const hostRecords = {
+				"host code's first record, the untagged CommonJS one": hostRecord,
+				"held.ts's load's record": heldRecord,
+				"held.ts's load's record, as host code's require got it while the load held": sharedRecord(hostDuring),
+			};
+			const named = {
+				"esm-own-user.ts's record": esm.mod.imported,
+				"the record that host code's require got after esm-own-user.ts's walk": sharedRecord(esm.hostRequired),
+				...hostRecords,
+			};
+			// The kind of record behind a module that a reach got: a CommonJS object module holds the context's module.exports as its default (sharedRecord).
+			const recordKind = (got: Record<string, unknown>) =>
+				"default" in got ? "a CommonJS context's record" : "an ES record";
+			// Which record a module that a reach got is, and its kind.
+			const described = (got: Record<string, unknown>) =>
+				`${observedObject(sharedRecord(got), named)}, ${recordKind(got)}`;
+			const packageUserReaches = [
+				[oneRecord, 'its static import of "dual/shared.js"', packageUserImported],
+				[oneRecord, 'its import("dual/shared.js")', packageUserReached.imported],
+				[ownedRecord, 'its own require("dual/shared.js")', packageUserReached.required],
+			] as const;
+			const observed = `esm-package-user.ts's load got ${packageUserReaches.map(([, reach, got]) => `by ${reach} ${described(got)}`).join("; ")}; host code's require got ${described(hostDuring)} while held.ts's load held, and after esm-package-user.ts's load its require got ${described(hostAgain.required)} and its import() ${described(hostAgain.imported)}; evaluations of shared.js: ${JSON.stringify(all)}`;
+			expect(
+				[...commonJs.byLoad, ...commonJs.byReaches].length,
+				`${oneRecord}: cjs-reach-user.ts's reload: false load, whose walk classes shared.js as CommonJS, evaluated it more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				[...esm.byLoad, ...esm.byReaches].length,
+				`${oneRecord}: esm-own-user.ts's reload: false load, whose walk classes shared.js as an ES module, evaluated it more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				byHeld,
+				`${taggedOnce}: held.ts's load, which tags shared.js, must evaluate it once, for its own record; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				[...byPackageUserLoad, ...byPackageUserReaches].length,
+				`${oneRecord}: esm-package-user.ts's reload: false load, whose walk counts shared.js as a package dependency, evaluated it more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				[...byHostDuring, ...byHostAgain],
+				`${noThirdRecord}: host code's require of shared.js's plain path while held.ts's load held, or its require or import() after esm-package-user.ts's load, evaluated it; ${observed}`,
+			).toEqual([]);
+			expect(
+				all.length,
+				`${noThirdRecord}: shared.js may be evaluated once in the untagged CommonJS context, once for the untagged ES record, which every reload: false load whose walk classes it as an ES module shares, and once by held.ts's load, and no other reach may evaluate it; ${observed}`,
+			).toBeLessThanOrEqual(3);
+			expect(
+				recordKind(hostDuring),
+				`${unownedTagger}: host code's require of shared.js's plain path while held.ts's load, the one in flight that tags it, held at its await got another kind of record than that load's, so another record; ${observed}`,
+			).toBe(recordKind(heldRecord));
+			expect(
+				before.includes(hostDuring),
+				`${unownedTagger}: host code's require of shared.js's plain path while held.ts's load, the one in flight that tags it, held at its await got a record that a reach got before the load started, not that load's; ${observed}`,
+			).toBe(false);
+			for (const [promise, reach, got] of packageUserReaches) {
+				expect(
+					heldRecords.includes(sharedRecord(got)),
+					`${promise}: esm-package-user.ts's reload: false load got held.ts's load's record of shared.js by ${reach}, the record of another load, which tags the file; ${observed}`,
+				).toBe(false);
+				expect(
+					recordKind(got),
+					`${promise}: esm-package-user.ts's reload: false load, whose walk classes shared.js as an ES module, got another kind of record by ${reach}; ${observed}`,
+				).toBe("an ES record");
+			}
+			for (const [promise, reach, got] of packageUserReaches.slice(1)) {
+				expect(
+					sharedRecord(got),
+					`${promise}: in esm-package-user.ts's reload: false load, ${reach} got another shared.js record than its static import; ${observed}`,
+				).toBe(sharedRecord(packageUserImported));
+			}
+			for (const [reach, got] of [
+				["require", hostAgain.required],
+				["import()", hostAgain.imported],
+			] as const) {
+				expect(
+					Object.values(hostRecords).includes(sharedRecord(got)),
+					`${noThirdRecord}: after esm-package-user.ts's load, host code's ${reach} of shared.js's plain path got ${described(got)}, a third record, not one of the two that host code held (${Object.keys(hostRecords).join("; ")}); ${observed}`,
+				).toBe(true);
+			}
 		});
 	});
 });
