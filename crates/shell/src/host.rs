@@ -421,40 +421,72 @@ impl Launcher {
 		Ok(())
 	}
 
-	/// Start the external `spec` names, now. Text routing and the observer
-	/// see a spawn only once it succeeded.
+	/// Start the external `spec` names. Busy programs wait on `runtime`'s
+	/// timers; tracking, text routing and the observer wrap the settled child.
 	fn launch(
 		&self,
 		mut spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
-	) -> io::Result<Box<dyn ExtProc>> {
+		runtime: &tokio::runtime::Handle,
+	) -> SpawnFuture {
 		let observed = spec.stdio[1..]
 			.iter()
 			.chain(spec.extra_fds.iter().map(|(_, stdio)| stdio))
 			.any(|stdio| matches!(stdio, StdioSpec::Pipe(fd) if fd.observes_output()));
 		let mut relays =
 			(self.decoding.is_some() || observed).then(|| Relays::new(self.decoding.as_deref()));
-		if let Some(relays) = &mut relays {
-			self.route_text(&mut spec, relays, self.decoding.is_none())?;
+		if let Some(relays) = &mut relays
+			&& let Err(e) = self.route_text(&mut spec, relays, self.decoding.is_none())
+		{
+			return Box::pin(std::future::ready(Err(e)));
 		}
 		let lineage = spec.lineage;
-		let mut child = if self.spawns.measured(lineage.label) {
-			self.spawner.spawn_measured_tracked(spec, changes)?
-		} else {
-			self.spawner.spawn_tracked(spec, changes)?
-		};
+		// Only Unix kernels refuse a busy program.
+		#[cfg(not(unix))]
+		let _ = runtime;
+		match self
+			.spawner
+			.start_tracked(spec, self.spawns.measured(lineage.label), changes)
+		{
+			crate::sys::Started::Done(spawned) => {
+				Box::pin(std::future::ready(spawned.map(|child| self.started(child, relays, lineage))))
+			},
+			#[cfg(unix)]
+			busy @ crate::sys::Started::Busy(_) => {
+				// Only a busy spawn takes along what its success needs.
+				let launcher = self.clone();
+				let relays = relays.map(Relays::attached);
+				let runtime = runtime.clone();
+				Box::pin(async move {
+					let child = busy
+						.settle(|wait| runtime_timer(&runtime, tokio::time::Instant::now() + wait))
+						.await?;
+					Ok(launcher.started(child, relays, lineage))
+				})
+			},
+		}
+	}
+
+	/// The external `child` once its spawn succeeded: its text routed through
+	/// `relays`, recorded and observed.
+	fn started(
+		&self,
+		mut child: Box<dyn ExtProc>,
+		relays: Option<Relays<'_>>,
+		lineage: crate::bash::Lineage,
+	) -> Box<dyn ExtProc> {
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
 		}
 		child = self.spawns.track(lineage, child);
-		Ok(match &self.observer {
+		match &self.observer {
 			Some(observer) => {
 				let pid = child.pid();
 				observer.spawned(pid, lineage.detached);
 				Box::new(Observed { child, observer: Arc::clone(observer), released: false })
 			},
 			None => child,
-		})
+		}
 	}
 }
 
@@ -746,13 +778,19 @@ impl crate::bash::Host for PiHost {
 			.filter(|_| urls::names_url(&spec))
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
-			return Box::pin(std::future::ready(logged(self.launcher.launch(spec, changes))));
+			let pending = self.launcher.launch(spec, changes, &self.runtime);
+			return Box::pin(async move { logged(pending.await) });
 		};
 		let launcher = self.launcher.clone();
+		let runtime = self.runtime.clone();
 		let (names, rest) = urls::split(spec);
 		Box::pin(async move {
 			let hosted = urls::resolve(&fs, &names).await?;
-			logged(rest.launch(&hosted, |spec| launcher.launch(spec, changes)))
+			logged(
+				rest
+					.launch(&hosted, |spec| launcher.launch(spec, changes, &runtime))
+					.await,
+			)
 		})
 	}
 
@@ -813,17 +851,7 @@ impl crate::bash::Host for PiHost {
 
 	fn timer(&mut self, at: Deadline) -> Box<dyn Timer> {
 		let deadline = tokio::time::Instant::from_std(self.start + Duration::from_nanos(at.0));
-		let shared = Arc::new(TimerShared::default());
-		let fire = Arc::clone(&shared);
-		let task = self.runtime.spawn(async move {
-			tokio::time::sleep_until(deadline).await;
-			fire.fired.store(true, Ordering::Release);
-			let waker = fire.waker.lock().take();
-			if let Some(waker) = waker {
-				waker.wake();
-			}
-		});
-		Box::new(RuntimeTimer { shared, task })
+		runtime_timer(&self.runtime, deadline)
 	}
 
 	fn wall(&self) -> SystemTimeLike {
@@ -1048,6 +1076,24 @@ impl Drop for Observed {
 	fn drop(&mut self) {
 		self.release();
 	}
+}
+
+/// A [`Timer`] that fires at `deadline`, sleeping on `runtime`.
+fn runtime_timer(
+	runtime: &tokio::runtime::Handle,
+	deadline: tokio::time::Instant,
+) -> Box<dyn Timer> {
+	let shared = Arc::new(TimerShared::default());
+	let fire = Arc::clone(&shared);
+	let task = runtime.spawn(async move {
+		tokio::time::sleep_until(deadline).await;
+		fire.fired.store(true, Ordering::Release);
+		let waker = fire.waker.lock().take();
+		if let Some(waker) = waker {
+			waker.wake();
+		}
+	});
+	Box::new(RuntimeTimer { shared, task })
 }
 
 /// State a [`RuntimeTimer`] shares with its sleeping task.

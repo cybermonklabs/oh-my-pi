@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+- A program a shell session has just written no longer fails at random with "Text file busy" when another session of the same process starts a program at that moment: the bash and zsh shells try such a program again after short waits (about 1 s in all) on the session's own timers, so its other commands, timers, timeout and cancel go on meanwhile. A background job's `$!` is known at once, as in bash: the job's own process waits for its program, and only a use of the job, such as `wait $!`, waits with it (a script without a `#!` line excepted: `$!` waits until it runs). A program that something keeps open for writing still fails with "Text file busy", after those waits rather than at once.
 
 ## [19.4.8] - 2026-12-07
 
