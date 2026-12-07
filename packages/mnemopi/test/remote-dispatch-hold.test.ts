@@ -210,7 +210,7 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 
 		g.open();
 		const rows = await pending;
-		expect(rows?.map(row => Array.from(row))).toEqual([[1, 2, 3]]);
+		expect(rows?.map(row => (row === null ? null : Array.from(row)))).toEqual([[1, 2, 3]]);
 		expect(sent).toEqual([false]);
 	});
 
