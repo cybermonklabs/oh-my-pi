@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- An empty word used as a file name (`cat < ""`, `exec 3< ""`, `echo x > ""`, `. ""`) now fails with `No such file or directory`, as bash and zsh do, instead of naming the working directory; `<& ""` and `>& ""` are a bad file descriptor, bash's `cd ""` is `null directory` and `history -r ""` is `empty filename`, as in bash 5.3; in zsh mode `exec ""`, `""` and a directory on `$PATH` are `permission denied` (126).
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
 
 ## [19.4.8] - 2026-12-07
