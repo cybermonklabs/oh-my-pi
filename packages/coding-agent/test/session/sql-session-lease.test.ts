@@ -1451,7 +1451,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		);
 
 		it.skipIf(adapter !== "mysql")(
-			"opens, claims, heartbeats, writes and releases as a MySQL user with row access and CREATE on the four tables only",
+			"opens with the id table, claims, heartbeats, writes, finds the session by id and releases as a MySQL user with row access and CREATE on the six tables and no ALTER or INDEX",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const user = `lease_agent_${process.pid}`;
@@ -1465,9 +1465,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const parts = `${db.table}_parts`;
 				const blobs = `${db.table}_blobs`;
 				const refs = `${db.table}_refs`;
+				const ids = `${db.table}_ids`;
 				const options = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
-				// Another user makes the tables and the index from docs/session.md; this user gets row
-				// access and CREATE, which `CREATE TABLE IF NOT EXISTS` needs even on a table that exists.
+				// Another user makes the six tables and their indexes from docs/session.md, the id table with its
+				// session_id index among them; this user gets row access and CREATE on each, which
+				// `CREATE TABLE IF NOT EXISTS` needs even on a table that exists, and neither ALTER nor INDEX, so the
+				// server refuses any statement that needs one.
 				for (const statement of [
 					`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
 						"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
@@ -1478,11 +1481,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						`byte_len BIGINT NOT NULL, mime_type VARCHAR(127) NULL, created_ms BIGINT NOT NULL)${options}`,
 					`CREATE TABLE ${refs} (path VARCHAR(512) NOT NULL, sha256 CHAR(64) NOT NULL, ` +
 						`PRIMARY KEY (path, sha256), INDEX ${db.table}_rhash (sha256))${options}`,
+					`CREATE TABLE ${ids} (path VARCHAR(512) NOT NULL PRIMARY KEY, session_id VARCHAR(255) NOT NULL, ` +
+						`INDEX ${db.table}_sid (session_id))${options}`,
 					`CREATE TABLE ${db.leaseTable} (session_id VARCHAR(512) NOT NULL PRIMARY KEY, holder VARCHAR(64) NOT NULL, ` +
 						"host VARCHAR(255) NOT NULL, pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, " +
 						`heartbeat_at BIGINT NOT NULL, INDEX ${db.leaseTable}_holder (holder))${options}`,
 					`CREATE USER ${account} IDENTIFIED BY '${secret}'`,
-					...[db.table, parts, blobs, refs, db.leaseTable].map(
+					...[db.table, parts, blobs, refs, ids, db.leaseTable].map(
 						table => `GRANT SELECT, INSERT, UPDATE, DELETE, CREATE ON ${table} TO ${account}`,
 					),
 				]) {
@@ -1506,6 +1511,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await storage.writeText(file, transcript(ID, "written by the agent user"));
 					await storage.drain();
 					expect((await db.row(file))?.content).toContain("written by the agent user");
+					// The id read finds the written session: a store that fell back to no-ids mode at start-up answers
+					// undefined here.
+					expect((await storage.findPathsById(ID))?.map(entry => entry.path)).toEqual([file]);
 					await db.ageLease(ID, SHORT.expiryMs);
 					await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs);
 					release?.();
