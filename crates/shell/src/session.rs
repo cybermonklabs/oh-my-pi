@@ -2659,13 +2659,16 @@ mod tests {
 		);
 	}
 
-	/// Failed handed-off output is not visible trace output.
+	/// Handed-off stdout bytes that the pipe then refused are not visible
+	/// trace output; the write error `echo` reports on stderr is, on fd 2.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn marked_writes_do_not_trace_bytes_a_pipe_refused() {
 		crate::sys::in_blocking_writer_process(
 			concat!(module_path!(), "::marked_writes_do_not_trace_bytes_a_pipe_refused"),
 			|| {
+				use crate::bash::trace::history::HistoryData;
+
 				let runtime = tokio::runtime::Builder::new_multi_thread()
 					.worker_threads(1)
 					.enable_all()
@@ -2688,7 +2691,20 @@ mod tests {
 						.await
 						.unwrap();
 					assert_eq!(outcome.status, 1);
-					assert_eq!(trace_output(&trace.snapshot()), "");
+					let (mut stdout, mut stderr) = (BString::default(), BString::default());
+					for entry in &trace.snapshot().history {
+						match &entry.data {
+							HistoryData::Output { text, fd: 1, .. } => stdout.extend_from_slice(text),
+							HistoryData::Output { text, fd: 2, .. } => stderr.extend_from_slice(text),
+							HistoryData::Output { fd, .. } => panic!("output traced on fd {fd}"),
+							_ => {},
+						}
+					}
+					assert_eq!(stdout, "", "refused stdout bytes were traced");
+					assert!(
+						String::from_utf8_lossy(&stderr).contains("Broken pipe"),
+						"the write error was not traced on fd 2: {stderr:?}"
+					);
 				});
 			},
 		);

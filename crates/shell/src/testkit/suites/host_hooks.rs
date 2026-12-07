@@ -492,10 +492,12 @@ fn a_bash_fc_editor_echo_is_out_before_its_external_starts() {
 	assert_eq!(at_spawn, "/x/ext\n", "the edited command started before its echo was out");
 }
 
-/// zsh's `stuff` must settle the file's echo even when no editor runs.
+/// zsh's `stuff` must settle the file's echo even when no editor runs. A
+/// later event (`:`) keeps event 1 from being the current history line,
+/// which `fc` refuses to run again.
 #[test]
 fn a_zsh_fc_editor_echo_is_out_before_its_external_starts() {
 	let (at_spawn, _) =
-		one_pipe_at_spawn("TMPPREFIX=/tmp/zsh; print -s /x/ext; fc -e - 1", ModeId::Zsh);
+		one_pipe_at_spawn("TMPPREFIX=/tmp/zsh; print -s /x/ext; print -s :; fc -e - 1", ModeId::Zsh);
 	assert_eq!(at_spawn, "/x/ext\n", "the history event started before its echo was out");
 }
