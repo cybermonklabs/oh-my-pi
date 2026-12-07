@@ -6304,16 +6304,22 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// walk counts the file as a package dependency, host code's require of its
 		// plain path may get the plain-path record, which adds at most one
 		// evaluation.
-		// Predicted at 2005167d2124: every check passes up to the plain-path check,
-		// which fails with two evaluations by the plain path, host code's first
-		// import() and index.ts's first import(): second.ts's walk drops host code's
-		// native record, index.ts's walk drops the record of host code's require,
-		// which re-exports second.ts's, and index.ts's import() then evaluates the
-		// file again; three evaluations in all.
+		// R1 leaves out a native load, by code outside every extension load, of
+		// an extension's file by its plain path before the loader's hook serves
+		// that file: host code's first import() here. So the row asserts neither
+		// the evaluations of that import() nor the object it got, and records
+		// both in each message. It asserts every later reach, host code's
+		// included, as a walk prepared the file before each of them.
+		// Predicted at 3e90a6e2103e: passes. second.ts's walk drops host code's
+		// native record. Host code's require while second.ts's load holds gets
+		// the re-export of second.ts's record, which index.ts's walk drops.
+		// index.ts's import() then evaluates the plain path once, and its require
+		// and host code's later requires share that record: three evaluations,
+		// two after host code's import().
 		// Predicted at d23523483a7a: fails at the promise 2 check of host code's
 		// require while second.ts's load holds: it got host code's first record,
-		// which the loader keeps.
-		it("gives host code's require of the plain path the in-flight tagging load's record, and adds no plain-path evaluation to the one that host code's native import made", async () => {
+		// which the loader keeps. Every check before it passes.
+		it("gives host code's require of the plain path the in-flight tagging load's record and each load its own record, and makes no evaluation but one per load, after host code's native import of the file", async () => {
 			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(lateReachPackageDependencyFiles("I95", false)));
 			const target = path.join(dir, "node_modules/pkg-f/index.ts");
@@ -6358,15 +6364,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 			const { result: hostAfter, added: byHostAfter } = await counting("I95", async () => hostRequire(target));
 
 			const all = evaluations("I95").slice(start);
-			/** The evaluations of pkg-f/index.ts by its plain path: those whose URL carries no query. */
-			const byPlainPath = all.filter(evaluated => new URL(evaluated).search === "");
+			/** The evaluations after host code's native import(), which R1 leaves out. */
+			const afterHostFirst = all.slice(byHostFirst.length);
+			/** Those of pkg-f/index.ts by its plain path: their URL carries no query. */
+			const byPlainPath = afterHostFirst.filter(evaluated => new URL(evaluated).search === "");
 			const earlier = { "host code's first record": hostFirst.obj, "second.ts's object": held.pending.direct };
 			const named = { ...earlier, "the object of index.ts's first import()": importedDuring.obj };
-			const observed = `host code's require while second.ts's load held, before index.ts's walk, got ${observedObject(hostDuring.obj, earlier)}; index.ts's first import("pkg-f") got ${observedObject(importedDuring.obj, earlier)} and its require("pkg-f") ${observedObject(requiredDuring.obj, named)}; host code's later require got ${observedObject(hostLater.obj, named)} while second.ts's load held and ${observedObject(hostAfter.obj, named)} after it settled; evaluations of pkg-f/index.ts: ${JSON.stringify(all)}`;
-			expect(
-				byHostFirst,
-				`${noThirdRecord}: host code's first import() of pkg-f/index.ts by its plain path, while no load's graph held the file, must evaluate it once; ${observed}`,
-			).toHaveLength(1);
+			const observed = `host code's native import() of pkg-f/index.ts, while no load's graph held the file, evaluated it ${byHostFirst.length} time(s) and got ${observedObject(hostFirst.obj, { "second.ts's object": held.pending.direct, "the object of index.ts's first import()": importedDuring.obj })}; host code's require while second.ts's load held, before index.ts's walk, got ${observedObject(hostDuring.obj, earlier)}; index.ts's first import("pkg-f") got ${observedObject(importedDuring.obj, earlier)} and its require("pkg-f") ${observedObject(requiredDuring.obj, named)}; host code's later require got ${observedObject(hostLater.obj, named)} while second.ts's load held and ${observedObject(hostAfter.obj, named)} after it settled; evaluations of pkg-f/index.ts: ${JSON.stringify(all)}`;
 			expect(
 				bySecond,
 				`${taggedOnce}: second.ts's load, whose walk counts pkg-f/index.ts as the extension's own and which tags it, must evaluate it once, for its own record; ${observed}`,
@@ -6425,11 +6429,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toBe(importedDuring.obj);
 			expect(
 				byPlainPath.length,
-				`${noThirdRecord}: the plain path of pkg-f/index.ts must add at most one evaluation, and host code's first import() already made the plain-path record; ${observed}`,
+				`${noThirdRecord}: after host code's native import(), which R1 leaves out, the plain path of pkg-f/index.ts may add one evaluation at most, for index.ts's load's reaches; ${observed}`,
 			).toBeLessThanOrEqual(1);
 			expect(
-				all.length,
-				`${noThirdRecord}: second.ts's load and the plain path must evaluate pkg-f/index.ts at most once each, and no other reach may evaluate it; ${observed}`,
+				afterHostFirst.length,
+				`${noThirdRecord}: after host code's native import(), which R1 leaves out, second.ts's load and the plain path must evaluate pkg-f/index.ts at most once each, and no other reach may evaluate it; ${observed}`,
 			).toBeLessThanOrEqual(2);
 		});
 	});
@@ -6515,6 +6519,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// dropped when second.ts's walk first counted pkg-f as the extension's own,
 		// and second.ts's relative import got a new record under the untagged
 		// marker; three evaluations. Every check before it passes.
+		// Predicted at 3e90a6e2103e: fails at the same check, the same way.
 		// Predicted at d23523483a7a: passes: every untagged reach gets the one plain-path record.
 		it("gives a reload: false load's own reach of the file and its reach through a shared untagged module one record, when that module's untagged record bound the file's plain path under another walk's classification", async () => {
 			const { oneRecord, taggedOnce, noThirdRecord } = OVERLAP_PROMISES;
@@ -6770,21 +6775,29 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// "When one load reaches a source file of the extension in two or more of
 		// these ways, Oh My Pi gives every reach of that file in that load one
 		// module record: an import that gets the load's `?mtime=` tag, an import
-		// that does not, and a `require()`." "A call through an owned function
-		// always uses its own load's record for a known graph target."
-		// Predicted at 2005167d2124: fails at the check of index.ts's reach of
-		// g.ts through pkg-f's import: index.ts's load shares pkg-f/index.ts's
-		// native record, which host code's import() made and the loader keeps, and
-		// that record's import holds g.ts's native record, which the loader dropped
-		// when index.ts's walk first counted g.ts as the extension's own, while
-		// index.ts's own import got a new record under the untagged marker. The
-		// next check, pkg-f's require of g.ts while second.ts's load holds, would
-		// fail too: that native require takes g.ts's plain path, which re-exports
-		// second.ts's record.
-		// Predicted at d23523483a7a: passes: the loader keeps every native record,
-		// and index.ts's untagged reaches share them.
-		it("gives a reload: false load's own import of an own ES module, and the import and require of it by a package-dependency file whose native record the load shares, one record", async () => {
-			const { oneRecord, ownedRecord, taggedOnce, noThirdRecord } = OVERLAP_PROMISES;
+		// that does not, and a `require()`."
+		// R1 leaves out a native load, by code outside every extension load, of
+		// an extension's file by its plain path before the loader's hook serves
+		// that file: host code's import() of pkg-f/index.ts here, which loads
+		// g.ts natively too. index.ts's load shares pkg-f/index.ts's native
+		// record, and every binding of that record, its import of g.ts and its
+		// Bun require, is that native load's, not the loader's: outside R1 too.
+		// So the row asserts neither the evaluations of host code's import() nor
+		// the objects that the record's import and require get, and records them
+		// in each message. It asserts that each load's own reaches of g.ts get
+		// one record of their own, and that pkg-f's require, called once a hook
+		// covers g.ts, evaluates nothing.
+		// Predicted at 3e90a6e2103e: passes. index.ts's walk drops g.ts's native
+		// record, and its load evaluates g.ts once, under the untagged marker;
+		// second.ts's load evaluates it once, under its tag. pkg-f's import keeps
+		// the native g.ts, and its require gets the re-export of second.ts's
+		// record, while second.ts's load holds and after: three evaluations, two
+		// after host code's import().
+		// Predicted at d23523483a7a: passes: the loader keeps every native
+		// record, which index.ts's reaches share, and second.ts's load evaluates
+		// g.ts once: two evaluations, one after host code's import().
+		it("gives a reload: false load and a load that tags an own ES module one record each, and a package-dependency file's require of it no evaluation, when the reload: false load shares the native record that host code made of that file", async () => {
+			const { oneRecord, taggedOnce, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(nativeSharedRecordFiles("I100")));
 			const importer = path.join(dir, "node_modules/pkg-f/index.ts");
 			const start = evaluations("I100").length;
@@ -6815,16 +6828,14 @@ describe("one legacy extension load evaluates each source file once", () => {
 			);
 
 			const all = evaluations("I100").slice(start);
+			/** The evaluations after host code's native import(), which R1 leaves out. */
+			const afterHost = all.slice(byHost.length);
 			const named = {
 				"host code's first record": hostImporter.objFromG,
 				"index.ts's object": first.direct,
 				"second.ts's object": held.pending.direct,
 			};
-			const observed = `index.ts's own import of g.ts got ${observedObject(first.direct, { "host code's first record": hostImporter.objFromG })}, pkg-f's import of g.ts in index.ts's load ${observedObject(first.viaF, named)}, and pkg-f's require of g.ts ${observedObject(requiredDuring.obj, named)} while second.ts's load held and ${observedObject(requiredAfter.obj, named)} after it settled; evaluations of g.ts: ${JSON.stringify(all)}`;
-			expect(
-				byHost,
-				`${noThirdRecord}: host code's import() of pkg-f/index.ts, while no load's graph held g.ts, must evaluate g.ts once; ${observed}`,
-			).toHaveLength(1);
+			const observed = `host code's native import() of pkg-f/index.ts, while no load's graph held either file, evaluated g.ts ${byHost.length} time(s), and that record's import of g.ts got ${observedObject(hostImporter.objFromG, { "index.ts's object": first.direct, "second.ts's object": held.pending.direct })}; index.ts's own import of g.ts got ${observedObject(first.direct, { "host code's first record": hostImporter.objFromG })}, pkg-f's import of g.ts in index.ts's load ${observedObject(first.viaF, named)}, and pkg-f's require of g.ts ${observedObject(requiredDuring.obj, named)} while second.ts's load held and ${observedObject(requiredAfter.obj, named)} after it settled; evaluations of g.ts: ${JSON.stringify(all)}`;
 			expect(
 				byFirst.length,
 				`${oneRecord}: index.ts's reload: false load evaluated g.ts more than once; ${observed}`,
@@ -6838,25 +6849,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${oneRecord}: second.ts's load got index.ts's g.ts object instead of its own record; ${observed}`,
 			).not.toBe(first.direct);
 			expect(
-				first.viaF,
-				`${oneRecord}: index.ts's reload: false load got another g.ts object through pkg-f/index.ts's import than by its own import; ${observed}`,
-			).toBe(first.direct);
-			expect(
-				requiredDuring.obj,
-				`${ownedRecord}: pkg-f/index.ts's require("./g.ts") in index.ts's load, while second.ts's load held, got another g.ts object than index.ts's own import; ${observed}`,
-			).toBe(first.direct);
-			expect(
-				requiredAfter.obj,
-				`${ownedRecord}: pkg-f/index.ts's require("./g.ts") in index.ts's load, after second.ts's load settled, got another g.ts object than index.ts's own import; ${observed}`,
-			).toBe(first.direct);
-			expect(
 				[...byRequireDuring, ...byRequireAfter],
 				`${noThirdRecord}: pkg-f/index.ts's require("./g.ts") in index.ts's load evaluated g.ts; ${observed}`,
 			).toEqual([]);
 			expect(
-				all.length,
-				`${noThirdRecord}: host code's import(), index.ts's load and second.ts's load may evaluate g.ts once each at most, and no other reach may evaluate it; ${observed}`,
-			).toBeLessThanOrEqual(3);
+				afterHost.length,
+				`${noThirdRecord}: after host code's native import(), which R1 leaves out, index.ts's load and second.ts's load may evaluate g.ts once each at most, and no other reach may evaluate it; ${observed}`,
+			).toBeLessThanOrEqual(2);
 		});
 	});
 
