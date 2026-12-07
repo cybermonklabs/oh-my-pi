@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- RPC `prompt_result.error.code` can now be `"session_busy"`: a client built from an older generated Go, Rust or Python SDK reports a parse failure for a busy `prompt_result`, and the Rust SDK's `PromptError.code` field is now the `PromptErrorCode` enum, so Rust code that names `LitCostCap` must use `PromptErrorCode`
+
 ### Added
 
 - Auto-charts show daily counts spanning several weeks as a calendar heatmap, highlighting the busiest day and distinguishing missing days from zeroes.
@@ -46,6 +50,7 @@
 - Fixed print, RPC, ACP and SDK sessions without a UI sending background-job widget and caption model requests on `wait` or `proc://` reads (an explicit `async.widgets: true` still asks for them), and print and SDK sessions naming an untitled session after a todo replan although nothing displays the title ([#22063](https://github.com/can1357/oh-my-pi/pull/22063) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed `asyncio.run(...)` failing inside Python eval cells with "cannot be called from a running event loop" ([#21967](https://github.com/can1357/oh-my-pi/pull/21967) by [@abilliontokens](https://github.com/abilliontokens))
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
+- In RPC mode, a `prompt` or `abort_and_prompt` that is refused or fails because the agent is busy now carries `code: "session_busy"` on its error response and `error.code: "session_busy"` on its `prompt_result`, as `fork` and `navigate_tree` already do. The Python SDK client keeps that code on the `RpcCommandError` it raises for a late failure
 
 ## [19.4.8] - 2026-12-07
 
