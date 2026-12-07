@@ -1368,49 +1368,39 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
 		});
 
-		it("continues a Codex turn the native lane dropped over omp's steer after committed text", () => {
-			// The steer rejection drops the response mid-stream like a transport
-			// failure; committed text vetoes the replay retry, so without a
-			// continuation the session stopped on a pinned "Request failed".
-			const codex = getBundledModel("openai-codex", "gpt-6-astra");
-			if (!codex) throw new Error("Expected bundled Codex model");
-			const message = makeMessage(
-				[{ type: "text", text: "RoboOMP's attribution is already in. I'll squash" }],
-				codex,
-			);
-			message.errorMessage =
-				"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
-			const messages: AgentMessage[] = [message];
-			const continues: string[] = [];
-			const host = createHost(codex, modelRegistry, { messages, textOutputCommitted: true });
-			host.agent = {
-				state: { messages },
-				appendMessage: (appended: AgentMessage) => messages.push(appended),
-			} as never;
-			host.scheduleAgentContinue = options => continues.push(options.source);
-			const recovery = new TurnRecovery(host);
+		it.each(["error", "stop"] as const)(
+			"continues a Codex steer rejection after committed text whatever stop reason ended the turn (%s)",
+			stopReason => {
+				// The native lane drops the response over omp's steer mid-stream like a
+				// transport failure, and committed text vetoes the replay retry. The
+				// rejection is a failure by its own text, not its stop reason: without a
+				// continuation the session stops on a pinned "Request failed", or a turn
+				// the provider ended as `stop` ends with the rest of its answer missing.
+				const codex = getBundledModel("openai-codex", "gpt-6-astra");
+				if (!codex) throw new Error("Expected bundled Codex model");
+				const message = makeMessage(
+					[{ type: "text", text: "RoboOMP's attribution is already in. I'll squash" }],
+					codex,
+				);
+				message.stopReason = stopReason;
+				message.errorMessage =
+					"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
+				const messages: AgentMessage[] = [message];
+				const continues: string[] = [];
+				const host = createHost(codex, modelRegistry, { messages, textOutputCommitted: true });
+				host.agent = {
+					state: { messages },
+					appendMessage: (appended: AgentMessage) => messages.push(appended),
+				} as never;
+				host.scheduleAgentContinue = options => continues.push(options.source);
+				const recovery = new TurnRecovery(host);
 
-			expect(recovery.isRetryableError(message)).toBe(false);
-			expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
-			expect(messages[0]).toBe(message);
-			expect(continues).toEqual(["stream-stall-continue"]);
-		});
-
-		it("continues a Codex steer rejection after committed text whatever stop reason ended the turn", () => {
-			// The rejection is a failure by its own text, not its stop reason: a
-			// turn the provider ended as `stop` still continues instead of ending
-			// with the rest of its answer missing.
-			const codex = getBundledModel("openai-codex", "gpt-6-astra");
-			if (!codex) throw new Error("Expected bundled Codex model");
-			const message = makeMessage([{ type: "text", text: "I'll squash the branch now" }], codex);
-			message.stopReason = "stop";
-			message.errorMessage =
-				"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
-			const { host, continues } = continuationHost(message);
-
-			expect(new TurnRecovery(host).handleCommittedTextStreamStall(message)).toBe(true);
-			expect(continues).toEqual(["stream-stall-continue"]);
-		});
+				expect(recovery.isRetryableError(message)).toBe(false);
+				expect(recovery.handleCommittedTextStreamStall(message)).toBe(true);
+				expect(messages[0]).toBe(message);
+				expect(continues).toEqual(["stream-stall-continue"]);
+			},
+		);
 
 		it("leaves uncommitted text, tool turns, other errors, and disabled retry to the error path", () => {
 			const cases: Array<[AssistantMessage, boolean]> = [

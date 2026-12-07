@@ -1,12 +1,9 @@
 /**
  * A compaction's resume record folds each entry before its cut as the session
  * file's line holds it, so a resume that starts from the record reads the same
- * state as a full read of the file. The recovery checks that run after every
- * turn classified a completed reply as well, and classification wrote an
- * `errorId` onto the reply after its entry had been stored: the record then
- * folded a reply that the file does not hold. The primary model's requests run
- * the real `anthropic-messages` provider; only its HTTP client is replaced, so
- * no request leaves the process.
+ * state as a full read of the file. The primary model's requests run the real
+ * `anthropic-messages` provider; only its HTTP client is replaced, so no
+ * request leaves the process.
  */
 import { describe, expect, it } from "bun:test";
 import {
