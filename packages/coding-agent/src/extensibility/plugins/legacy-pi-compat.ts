@@ -3168,12 +3168,17 @@ class ExtensionGraphSources {
 	}
 }
 
-async function isCommonJsModulePath(
+/**
+ * Whether a file's own facts make it CommonJS, the same in every walk: its
+ * extension, its package's `type`, or its syntax (a `module` source type, or
+ * CommonJS syntax). Undefined where they leave its kind to how a walk reaches
+ * it ({@link reachCommonJsKind}).
+ */
+async function fileCommonJsKind(
 	sources: ExtensionGraphSources,
 	modulePath: string,
 	sourceType?: "script" | "module",
-	inheritedKind?: ExtensionModuleKind,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
 	const extension = path.extname(modulePath).toLowerCase();
 	if (extension === ".cjs" || extension === ".cts") {
 		return true;
@@ -3202,9 +3207,21 @@ async function isCommonJsModulePath(
 	if (analysis.hasCommonJsSyntax) {
 		return true;
 	}
+	return undefined;
+}
+
+/**
+ * Whether a walk's reach makes a file CommonJS where the file's own facts
+ * leave its kind open ({@link fileCommonJsKind}): the kind that its importer
+ * or requirer passes down (`inheritedKind`), else the module-field rule,
+ * CommonJS unless the file is its package's declared `module` entry.
+ */
+function reachCommonJsKind(modulePath: string, inheritedKind?: ExtensionModuleKind): boolean {
 	if (inheritedKind) {
 		return inheritedKind === "commonjs";
 	}
+	const packageRoot = findPackageRoot(modulePath);
+	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
 	const declaredModuleEntry =
 		packageRoot && typeof manifest?.module === "string"
 			? resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, manifest.module))
@@ -3212,18 +3229,46 @@ async function isCommonJsModulePath(
 	return !declaredModuleEntry || path.resolve(modulePath) !== path.resolve(declaredModuleEntry);
 }
 
-async function isGraphOwnedCommonJsModule(
+async function isCommonJsModulePath(
+	sources: ExtensionGraphSources,
+	modulePath: string,
+	sourceType?: "script" | "module",
+	inheritedKind?: ExtensionModuleKind,
+): Promise<boolean> {
+	return (await fileCommonJsKind(sources, modulePath, sourceType)) ?? reachCommonJsKind(modulePath, inheritedKind);
+}
+
+/** How a walk classes a file of its graph ({@link graphModuleKind}). */
+interface GraphModuleKind {
+	readonly commonJs: boolean;
+	/**
+	 * Whether the walk's reach of the file decided its kind, as the file's own
+	 * facts leave it open ({@link fileCommonJsKind}): the entry rule, an
+	 * inherited kind, or the module-field rule ({@link reachCommonJsKind}).
+	 */
+	readonly byReach: boolean;
+}
+
+/**
+ * How a walk classes a file of its graph: the walk's entry is an ES module
+ * unless its extension says CommonJS (the entry rule); any other file takes
+ * the kind of its own facts, else of its reach ({@link isCommonJsModulePath}).
+ */
+async function graphModuleKind(
 	sources: ExtensionGraphSources,
 	modulePath: string,
 	entryRealPath: string,
 	sourceType?: "script" | "module",
 	inheritedKind?: ExtensionModuleKind,
-): Promise<boolean> {
+): Promise<GraphModuleKind> {
+	const fileKind = await fileCommonJsKind(sources, modulePath, sourceType);
 	const extension = path.extname(modulePath).toLowerCase();
 	if (modulePath === entryRealPath && extension !== ".cjs" && extension !== ".cts") {
-		return false;
+		return { commonJs: false, byReach: fileKind === undefined };
 	}
-	return isCommonJsModulePath(sources, modulePath, sourceType, inheritedKind);
+	return fileKind === undefined
+		? { commonJs: reachCommonJsKind(modulePath, inheritedKind), byReach: true }
+		: { commonJs: fileKind, byReach: false };
 }
 
 function resolveNodePackageExport(
@@ -4048,17 +4093,31 @@ function adoptNativePlainPathRecord(realPath: string): void {
 }
 
 /**
+ * Whether a `require.cache` entry is an ES module's record: Bun lists ES
+ * modules there too, with their namespace object as `exports`, where a
+ * CommonJS module's entry holds its `module.exports`.
+ */
+function isEsModuleRecord(record: NodeJS.Module | undefined): boolean {
+	return Object.prototype.toString.call(record?.exports) === "[object Module]";
+}
+
+/**
  * Each graph CommonJS file that some hook serves, by path, with the record
  * that `require.cache` held of its plain path when the first of those hooks
- * was installed ({@link ensureExtensionGraphHook}), if it held one: Bun made
- * that record natively, as host code's `require` of the file does before any
- * load's graph holds it. A hook does not run for a path that `require.cache`
- * holds, so while a load that tags the file is in flight, the loader sets the
- * record aside, and a `require` that no load owns gets the load's record
- * ({@link evaluateGraphCommonJsByPath}); when the last such load ends, it
- * assigns the record back ({@link toggleNativeCommonJsRecords}), and that
- * `require` gets the file's first record again, as a load-owned `require`
- * whose target only another load's graph holds gets the native module.
+ * was installed ({@link ensureExtensionGraphHook}), if it held a CommonJS
+ * one: Bun made that record natively, as host code's `require` of the file
+ * does before any load's graph holds it. A hook does not run for a path that
+ * `require.cache` holds, so while a load that tags the file is in flight, the
+ * loader sets the record aside, and a `require` that no load owns gets the
+ * load's record ({@link evaluateGraphCommonJsByPath}); when the last such
+ * load ends, it assigns the record back ({@link toggleNativeCommonJsRecords}),
+ * and that `require` gets the file's first record again, as a load-owned
+ * `require` whose target only another load's graph holds gets the native
+ * module. An ES module's record of the path ({@link isEsModuleRecord}) is
+ * never kept: an ES module hook of another walk made it, or Bun when host
+ * code imported the file natively, and deleting its entry would drop it from
+ * Bun's ES module registry for good ({@link setPlainPathRecord}), so the next
+ * `import()` of the path would evaluate the file again.
  */
 const nativeCommonJsRecords = new Map<string, NodeJS.Module | undefined>();
 
@@ -4097,9 +4156,7 @@ let commonJsRequireCache: NodeJS.Dict<NodeJS.Module> | undefined;
 
 function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict<NodeJS.Module> {
 	if (commonJsRequireCache) return commonJsRequireCache;
-	// An ES module's cache entry exposes its namespace object as `exports`.
-	const hides = (key: string | symbol): boolean =>
-		typeof key === "string" && Object.prototype.toString.call(cache[key]?.exports) === "[object Module]";
+	const hides = (key: string | symbol): boolean => typeof key === "string" && isEsModuleRecord(cache[key]);
 	commonJsRequireCache = new Proxy(cache, {
 		get: (target, key, receiver) => (hides(key) ? undefined : Reflect.get(target, key, receiver)),
 		has: (target, key) => !hides(key) && Reflect.has(target, key),
@@ -4764,6 +4821,29 @@ async function commonJsFilesReachingGraph(
 }
 
 /**
+ * The first kind that a walk of a load gave each file whose own facts leave
+ * its kind open ({@link GraphModuleKind.byReach}), by real path, for the life
+ * of the process: an ES module or CommonJS. Two walks can reach such a file
+ * in ways that give it two kinds (a package's `module` entry imports it, and
+ * another file reaches it by its own path or requires it), but Bun runs only
+ * the first load hook whose filter matches a path, and the hooks stay for the
+ * process ({@link installExtensionGraphHook}), so the file's first hook
+ * serves it as the kind of the walk that installed that hook. A later walk
+ * that gave the file the other kind would get two records of it in one load,
+ * an ES record from that hook and a CommonJS evaluation from its own
+ * `require`, or would fail to load, its import reaching a CommonJS hook for
+ * which it prepared no definition. So each walk of a load takes the kind held
+ * here for each such file, and records its own where none is held, in one
+ * synchronous step after its walk loop ({@link collectExtensionModules}).
+ * The record decides only the file's kind: the files, the edges, the own set
+ * and the files that a load tags stay each walk's own. A file whose own facts
+ * decide its kind in a walk keeps that kind, as after an edit that gives it
+ * import, export or CommonJS syntax, while its first hook still serves it as
+ * the first kind.
+ */
+const firstModuleKinds = new Map<string, ExtensionModuleKind>();
+
+/**
  * Walk the extension's import graph starting at `entryRealPath`, returning the
  * realpath of every reachable source module OMP must rewrite at load time.
  * Relative imports, package `imports` aliases, and ESM bare dependencies are
@@ -4784,11 +4864,18 @@ async function commonJsFilesReachingGraph(
  * The same edges give the files of the extension's own
  * ({@link extensionOwnModules}), the graph's own set
  * ({@link ExtensionModuleGraph.own}), fixed before any rewrite of the graph
- * is written.
+ * is written. Once the walk loop ends, each file whose own facts leave its
+ * kind open takes the first kind that a walk of a load gave it, from
+ * `firstKinds` ({@link firstModuleKinds}); the test seam passes none.
  */
-async function collectExtensionModules(entryRealPath: string): Promise<ExtensionModuleGraph> {
+async function collectExtensionModules(
+	entryRealPath: string,
+	firstKinds?: Map<string, ExtensionModuleKind>,
+): Promise<ExtensionModuleGraph> {
 	const modules = new Map<string, string>();
 	const commonJsPaths = new Set<string>();
+	// The files whose kind the walk's reach decided ({@link GraphModuleKind.byReach}).
+	const reachKindFiles = new Set<string>();
 	// The modules whose `require` leaves the analysis; a tagged load of a graph that holds one tags it whole.
 	const escapingRequires = new Set<string>();
 	const edges = new Map<string, ExtensionGraphEdge[]>();
@@ -4858,7 +4945,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 		edges.set(file, outgoing);
 		const analysis = await sources.analyze(file);
 		if (analysis.escapesRequire) escapingRequires.add(file);
-		const sourceIsCommonJs = await isGraphOwnedCommonJsModule(
+		const { commonJs: sourceIsCommonJs, byReach } = await graphModuleKind(
 			sources,
 			file,
 			entryRealPath,
@@ -4867,6 +4954,9 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 		);
 		if (sourceIsCommonJs) {
 			commonJsPaths.add(file);
+		}
+		if (byReach) {
+			reachKindFiles.add(file);
 		}
 		// A file owned only for its path to the graph leaves native each CommonJS
 		// file it requires that is on no such path.
@@ -5070,6 +5160,25 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	// fixed point of its own edges, whatever another walk counted.
 	const own = new Set<string>();
 	for (const modulePath of extensionOwnModules(entryRealPath, modules, edges)) own.add(realpathOrSelf(modulePath));
+	// Each file whose kind the walk's reach decided takes the first kind that a
+	// walk of a load gave it, or records this walk's: one synchronous step after
+	// the walk loop, so no other walk reads or writes the record in between.
+	// Only the file's kind changes; the files, the edges and the own set above,
+	// and the tagged files below, stay this walk's.
+	if (firstKinds) {
+		for (const file of reachKindFiles) {
+			if (!modules.has(file)) continue;
+			const realPath = realpathOrSelf(file);
+			const firstKind = firstKinds.get(realPath);
+			if (firstKind === undefined) {
+				firstKinds.set(realPath, commonJsPaths.has(file) ? "commonjs" : "esm");
+			} else if (firstKind === "commonjs") {
+				commonJsPaths.add(file);
+			} else {
+				commonJsPaths.delete(file);
+			}
+		}
+	}
 	const commonJsModules = new Map<string, GraphCommonJsModule>();
 	// The untagged records of a load's graph: an untagged specifier of a
 	// CommonJS file of the graph or of a file of its own set carries the
@@ -5417,7 +5526,7 @@ async function ensureExtensionGraphHook(
 	tag: string | null,
 ): Promise<{ clear(): void; readonly marksUntaggedEntry: boolean }> {
 	installNodeModuleHook();
-	const graph = await collectExtensionModules(entryRealPath);
+	const graph = await collectExtensionModules(entryRealPath, firstModuleKinds);
 	const { modules: currentModules, commonJsModules, taggedModules } = graph;
 	// The graph's files, apart from the walk's sources, which the load drops.
 	const files: GraphFiles = {
@@ -5480,11 +5589,13 @@ async function ensureExtensionGraphHook(
 		}
 	}
 	if (pendingModules.size > 0) {
-		// Before a CommonJS file's first hook, a record of it that
-		// `require.cache` holds is one that Bun made natively.
+		// Before a CommonJS file's first hook, a CommonJS record of it that
+		// `require.cache` holds is one that Bun made natively; an ES module's
+		// record there stays out ({@link nativeCommonJsRecords}).
 		for (const modulePath of pendingCommonJsPaths) {
 			if (!nativeCommonJsRecords.has(modulePath)) {
-				nativeCommonJsRecords.set(modulePath, plainPathRecord(realpathOrSelf(modulePath)));
+				const record = plainPathRecord(realpathOrSelf(modulePath));
+				nativeCommonJsRecords.set(modulePath, isEsModuleRecord(record) ? undefined : record);
 			}
 		}
 		installExtensionGraphHook(entryRealPath, pendingModules, pendingCommonJsPaths);
