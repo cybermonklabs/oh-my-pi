@@ -1096,7 +1096,9 @@ On file storage, which keeps no title beside its bytes, listings read the head a
 A file whose header follows a BOM after its title slot, which the load does not adopt, is not listed, and a file whose pretty-printed header runs past the 4 KiB head is listed under that header.
 The title comes from the display parse. Without a display header, the title comes from the slot, then the adopted header. An empty or whitespace-only slot title clears it.
 The whole-text load of a file drops a leading BOM, as Bun's file `text()` does, and so does the parse that judges its header; the stream parse reads the bytes as stored.
-Besides the head and tail reads every listing makes, a file listing reads the stored head again only for a first record that runs past 4 KiB, as above. A leading BOM is removed from the display head without another read.
+A first record that runs past 4 KiB requires the extra stored-header read described above.
+A leading BOM is removed from the display head without another read.
+A newly listed long-header row also uses the existing line scan to find its first prompt.
 
 `--continue`'s walk from the session it picks up to the session that one continues (`findRecentSessionContinuation`) finds it in the same directory by its generated name `<time>_<id>.jsonl`, matched by name in the directory listing, then among the files whose names hold no id and the files of the directory the id table names for the id (SQL and Redis storage), each judged by its stored header. Indexed storage's listing matches only `*`, `*.ext` and exact names, so the walk matches names itself.
 

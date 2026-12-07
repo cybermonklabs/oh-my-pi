@@ -202,6 +202,15 @@ it("a file listing leaves out a session whose header follows a byte-order mark a
 	const picked = (await picker.complete).find(session => session.path === file);
 	const loads = await acpLoads([Y]);
 	const opened = await openedAs(scope, file, dir, storage);
+	const acp = new AcpAgent({} as AgentSideConnection, async () => {
+		throw new Error("Unexpected session construction while listing");
+	});
+	const acpList = await acp.listSessions({ cwd: "/" });
+	const acpAll = await acp.extMethod("_omp/sessions/listAll", {});
+	expect(acpList.sessions.some(session => session.sessionId === Y)).toBe(false);
+	expect(acpAll).toMatchObject({
+		sessions: expect.not.arrayContaining([expect.objectContaining({ sessionId: Y })]),
+	});
 	expect(opened.id).toBeUndefined();
 	expect({ listed: listed?.id, picked: picked?.id, loads }).toEqual({
 		listed: undefined,
