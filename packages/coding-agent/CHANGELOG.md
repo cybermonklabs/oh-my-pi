@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Python and JavaScript eval now release a session's previous runner after a two-minute grace when its retained-kernel key changes. Returning inside the grace keeps its namespace; shared kernels, active cells and borrowed kernel-defined tools remain protected. `bun scripts/find-stranded-eval-runners.ts` lists possible stranded Python runners without signalling them.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

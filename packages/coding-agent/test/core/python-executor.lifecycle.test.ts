@@ -19,6 +19,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 const OK: KernelExecuteResult = { status: "ok", cancelled: false, timedOut: false, stdinRequested: false };
 
 class FakeKernel {
+	pendingWork = false;
 	alive = true;
 	readonly codes: string[] = [];
 	execute = vi.fn(async (code: string, _options?: KernelExecuteOptions): Promise<KernelExecuteResult> => {
@@ -33,6 +34,10 @@ class FakeKernel {
 
 	isAlive(): boolean {
 		return this.alive;
+	}
+
+	hasPendingWork(): boolean {
+		return this.pendingWork;
 	}
 }
 

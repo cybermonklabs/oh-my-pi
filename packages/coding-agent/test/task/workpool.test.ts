@@ -437,14 +437,40 @@ describe("WorkPool dispatch", () => {
 		const session = makeSession([], 1);
 		const first = Promise.withResolvers<void>();
 		stubFirstTurns(() => first.promise);
-		const workpool = pool(session, "closing");
+		const release = vi.fn();
+		const workpool = new WorkPool(session, { name: "closing", policy: POLICY, onRelease: release });
 		workpool.push(["running", "queued"]);
 		await until(() => workpool.items[0]?.status === "running" && workpool.items[1]?.status === "queued");
 		expect(workpool.close()).toEqual({ dropped: ["closing#2"] });
 		expect(workpool.items[1]?.status).toBe("cancelled");
+		expect(release).not.toHaveBeenCalled();
 		first.resolve();
 		await finishPool(session, workpool);
 		expect(workpool.peek().pending).toBe(0);
+		expect(release).toHaveBeenCalledTimes(1);
+		workpool.close();
+		expect(release).toHaveBeenCalledTimes(1);
+	});
+
+	it("releases borrowed resources when an unused pool's owner ends", () => {
+		const session = makeSession();
+		const release = vi.fn();
+		WorkPoolRegistry.global().create(session, { name: "unused", policy: POLICY, onRelease: release });
+		WorkPoolRegistry.global().releaseOwner("Main");
+		WorkPoolRegistry.global().releaseOwner("Main");
+		expect(release).toHaveBeenCalledTimes(1);
+	});
+
+	it("releases borrowed resources once a pool drains without an explicit close", async () => {
+		const session = makeSession();
+		const release = vi.fn();
+		stubFirstTurns();
+		const workpool = new WorkPool(session, { name: "draining", policy: POLICY, onRelease: release });
+		workpool.push(["one"]);
+		await finishPool(session, workpool);
+		expect(release).toHaveBeenCalledTimes(1);
+		workpool.close();
+		expect(release).toHaveBeenCalledTimes(1);
 	});
 });
 

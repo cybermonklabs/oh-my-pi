@@ -17,6 +17,13 @@ import {
 import { PythonKernel } from "@oh-my-pi/pi-coding-agent/eval/py/kernel";
 import { filterEnv, resolvePythonRuntime } from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
 import type { EvalDisplayOutput } from "@oh-my-pi/pi-coding-agent/eval/types";
+import { setSupersededKernelGraceMs } from "@oh-my-pi/pi-coding-agent/eval/superseded-reclaim";
+import {
+	borrowEvalToolKernels,
+	createEvalCustomTools,
+	describeEvalTools,
+} from "@oh-my-pi/pi-coding-agent/task/eval-tools";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SHOULD_RUN = Bun.env.PI_PYTHON_INTEGRATION === "1";
@@ -169,6 +176,25 @@ function isRunning(pid: number): boolean {
 	return state !== "" && !state.startsWith("Z");
 }
 
+/** Runs one cell on a retained kernel and returns the operating-system pid of its runner. */
+async function runnerPid(options: PythonExecutorOptions): Promise<number> {
+	const result = await executePython("import os; print(os.getpid())", options);
+	expect(result.exitCode).toBe(0);
+	const pid = Number(result.output.trim());
+	expect(Number.isInteger(pid)).toBe(true);
+	return pid;
+}
+
+/** Polls until `pid` is gone, so the wait ends on the event rather than a fixed delay. */
+async function waitForExit(pid: number, budgetMs: number): Promise<boolean> {
+	const deadline = Date.now() + budgetMs;
+	while (isRunning(pid)) {
+		if (Date.now() >= deadline) return false;
+		await Bun.sleep(25);
+	}
+	return true;
+}
+
 /** Runs `%pip install six`, cancels once the installer prints its pids, and returns those pids. */
 async function cancelInstall(kernel: PythonKernel): Promise<number[]> {
 	const ac = new AbortController();
@@ -189,6 +215,7 @@ async function cancelInstall(kernel: PythonKernel): Promise<number[]> {
 
 describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 	afterEach(async () => {
+		setSupersededKernelGraceMs();
 		await disposeAllKernelSessions();
 	});
 
@@ -222,6 +249,153 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		expect(next.output.trim().split("\n")).toEqual(["[Python kernel restarted; earlier state gone]", "42"]);
 		expect(await effects.text()).toBe("once\n");
 	}, 30_000);
+
+	it("ends the runner a session leaves behind when its next cell runs in another directory", async () => {
+		// Real timer on purpose: the grace is the behaviour under test, shortened
+		// so the test watches a real reclaim instead of waiting two minutes.
+		setSupersededKernelGraceMs(100);
+		using firstDir = TempDir.createSync("@python-runner-superseded-a-");
+		using secondDir = TempDir.createSync("@python-runner-superseded-b-");
+		const options = {
+			sessionId: "superseded-kernel",
+			kernelOwnerId: "agent-session:superseded",
+			kernelMode: "session" as const,
+			timeoutMs: 10_000,
+		};
+		const first = await runnerPid({ ...options, cwd: firstDir.path() });
+		const second = await runnerPid({ ...options, cwd: secondDir.path(), reset: true });
+
+		expect(second).not.toBe(first);
+		expect(await waitForExit(first, 10_000)).toBe(true);
+		expect(isRunning(second)).toBe(true);
+	}, 40_000);
+
+	it("keeps the runner and its namespace when the session returns inside the grace", async () => {
+		using firstDir = TempDir.createSync("@python-runner-roundtrip-a-");
+		using secondDir = TempDir.createSync("@python-runner-roundtrip-b-");
+		const options = {
+			sessionId: "roundtrip-kernel",
+			kernelOwnerId: "agent-session:roundtrip",
+			kernelMode: "session" as const,
+			timeoutMs: 10_000,
+		};
+		const first = await runnerPid({ ...options, cwd: firstDir.path() });
+		await executePython("round_trip_marker = 'kept'", { ...options, cwd: firstDir.path() });
+		await runnerPid({ ...options, cwd: secondDir.path() });
+
+		const back = await executePython("import os; print(os.getpid(), round_trip_marker)", {
+			...options,
+			cwd: firstDir.path(),
+		});
+		expect(back.exitCode).toBe(0);
+		expect(back.output.trim()).toBe(`${first} kept`);
+	}, 60_000);
+
+	it("keeps a superseded runner alive while it is still executing a cell", async () => {
+		setSupersededKernelGraceMs(100);
+		using firstDir = TempDir.createSync("@python-runner-busy-a-");
+		using secondDir = TempDir.createSync("@python-runner-busy-b-");
+		const options = {
+			sessionId: "busy-kernel",
+			kernelOwnerId: "agent-session:busy",
+			kernelMode: "session" as const,
+			timeoutMs: 30_000,
+		};
+		const first = await runnerPid({ ...options, cwd: firstDir.path() });
+		const running = Promise.withResolvers<void>();
+		const slow = executePython("print('slow started', flush=True)\nimport time\ntime.sleep(6)\nprint('slow done')", {
+			...options,
+			cwd: firstDir.path(),
+			onChunk: chunk => {
+				if (chunk.includes("slow started")) running.resolve();
+			},
+		});
+		await running.promise;
+
+		const second = await runnerPid({ ...options, cwd: secondDir.path() });
+		expect(second).not.toBe(first);
+		expect(isRunning(first)).toBe(true);
+
+		const slowResult = await slow;
+		expect(slowResult.exitCode).toBe(0);
+		expect(slowResult.output).toContain("slow done");
+	}, 60_000);
+
+	it("keeps a runner a second agent still holds when the first moves to another directory", async () => {
+		setSupersededKernelGraceMs(100);
+		using firstDir = TempDir.createSync("@python-runner-shared-a-");
+		using secondDir = TempDir.createSync("@python-runner-shared-b-");
+		const shared = {
+			sessionId: "shared-kernel",
+			kernelMode: "session" as const,
+			timeoutMs: 10_000,
+			cwd: firstDir.path(),
+		};
+		const first = await runnerPid({ ...shared, kernelOwnerId: "agent-session:one" });
+		await executePython("shared_marker = 'kept'", { ...shared, kernelOwnerId: "agent-session:two" });
+
+		const second = await runnerPid({
+			...shared,
+			cwd: secondDir.path(),
+			kernelOwnerId: "agent-session:one",
+		});
+		expect(second).not.toBe(first);
+
+		// The co-owner's next cell proves the kernel survived: a reclaimed one
+		// would answer from a fresh runner with a new pid and no marker.
+		const kept = await executePython("import os; print(os.getpid(), shared_marker)", {
+			...shared,
+			kernelOwnerId: "agent-session:two",
+		});
+		expect(kept.exitCode).toBe(0);
+		expect(kept.output.trim()).toBe(`${first} kept`);
+	}, 40_000);
+
+	it("keeps a borrowed Python tool on its defining kernel after the parent moves", async () => {
+		setSupersededKernelGraceMs(100);
+		using firstDir = TempDir.createSync("@python-tool-borrow-a-");
+		using secondDir = TempDir.createSync("@python-tool-borrow-b-");
+		let sessionId = "tool-borrow-first";
+		const owner = "agent-session:python-tool-borrow";
+		const session: ToolSession = {
+			cwd: firstDir.path(),
+			hasUI: false,
+			settings: Settings.isolated({ "eval.tools.enabled": true }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getEvalSessionId: () => sessionId,
+			getEvalKernelOwnerId: () => owner,
+		};
+		const options = {
+			cwd: session.cwd,
+			sessionId: `python:${sessionId}`,
+			kernelOwnerId: owner,
+			toolSession: session,
+			timeoutMs: 10_000,
+		};
+		const defined = await executePython("@tool\ndef held_probe():\n    return 'first kernel'", options);
+		expect(defined.exitCode).toBe(0);
+		const descriptors = await describeEvalTools(session, ["held_probe"]);
+		const [probe] = createEvalCustomTools(session, descriptors);
+		const release = borrowEvalToolKernels(session, descriptors);
+		try {
+			sessionId = "tool-borrow-second";
+			session.cwd = secondDir.path();
+			const moved = await executePython("print('moved')", {
+				...options,
+				cwd: session.cwd,
+				sessionId: `python:${sessionId}`,
+			});
+			expect(moved.exitCode).toBe(0);
+			// The real runner and bridge use subprocess IPC; leave the platform
+			// clock running through reclaim expiry and the tool reply.
+			await Bun.sleep(400);
+			const result = await probe!.execute("borrowed-python-probe", {}, undefined, undefined as never, undefined);
+			expect(result.content).toEqual([{ type: "text", text: "first kernel" }]);
+		} finally {
+			release();
+		}
+	}, 40_000);
 
 	it.skipIf(process.platform === "win32")("runs in its own POSIX session", async () => {
 		await using k = await startKernel();

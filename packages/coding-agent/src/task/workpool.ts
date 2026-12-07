@@ -96,6 +96,8 @@ export interface WorkPoolCreateOptions {
 	customTools?: CustomTool[];
 	/** Per-pool override of `eval.workpool.freshAgents`; omitted reads the setting at creation. */
 	freshAgents?: boolean;
+	/** Release resources once the pool is closed or drained and its running turns have settled. */
+	onRelease?: () => void;
 }
 
 interface TurnOutcome {
@@ -130,6 +132,7 @@ export class WorkPool {
 	#lastCardTs = 0;
 	#dispatchChain: Promise<void> = Promise.resolve();
 	#poolJobStarted = false;
+	#onRelease: (() => void) | undefined;
 	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
 	readonly #freshQueue: WorkPoolItem[] = [];
 
@@ -142,6 +145,7 @@ export class WorkPool {
 		this.context = options.context;
 		this.customTools = options.customTools ?? [];
 		this.freshAgents = options.freshAgents ?? cfgEvalWorkpoolFreshAgents.get(session.settings);
+		this.#onRelease = options.onRelease;
 		if (!session.asyncJobManager) {
 			throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		}
@@ -200,6 +204,7 @@ export class WorkPool {
 					manager.consumeJobResults(batchIds);
 					manager.unwatchJobs(batchIds);
 					this.closed = true;
+					this.#release();
 					const summary = `Pool \`${this.name}\` drained: ${this.items.length} item(s), ${this.batches.length} batch(es).`;
 					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
 					return this.#renderAggregateResult();
@@ -228,6 +233,7 @@ export class WorkPool {
 
 	#notifyDrained(): void {
 		if (!this.#isDrained()) return;
+		if (this.closed) this.#release();
 		for (const waiter of this.#drainWaiters.splice(0)) waiter.resolve();
 	}
 
@@ -592,6 +598,13 @@ export class WorkPool {
 			})),
 			pending: this.items.filter(item => item.status === "queued" || item.status === "running").length,
 		};
+	}
+
+	/** Run the creator's release exactly once, however the pool ended. */
+	#release(): void {
+		const release = this.#onRelease;
+		this.#onRelease = undefined;
+		release?.();
 	}
 
 	/** Stop accepting work and cancel items not yet assigned to a turn. */
