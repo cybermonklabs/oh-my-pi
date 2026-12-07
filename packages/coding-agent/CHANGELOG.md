@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Assistant messages in session events, RPC frames and the Go, Python and Rust SDKs now carry the provider's error text in `errorMessage`, omp's shown text (with the request-dump path, the retry hint or a provider explanation) in the new `errorDisplayMessage`, and the delay the failed response's headers asked for in the new `errorRetryAfterMs`, documented in the RPC wire schema. Clients that display an error should show `errorDisplayMessage` when present; `auto_retry_start.errorMessage` and `auto_retry_end.finalError` carry the provider's text ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+
 ### Added
 
 - Auto-charts show daily counts spanning several weeks as a calendar heatmap, highlighting the busiest day and distinguishing missing days from zeroes.
@@ -22,6 +26,11 @@
 
 ### Fixed
 
+- Fixed an Anthropic "Your credit balance is too low" rejection ending every in-flight turn and subagent at once: the session now retries it about every 30 seconds (with jitter) for at least 5 minutes of backoff before it returns the original error, and the `omp -p` retry line now gives the wait and the provider's message instead of its JSON body ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- Fixed a HOME or logs directory whose name contains text such as `retry-after-ms=3600000` or `prompt is too long` changing whether and when omp retries a failed turn ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- Fixed `/share` copying the provider error text that older session files kept as `errorClassificationMessage` without redacting it ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- Fixed the pinned error banner dropping to an unpinned "Retry failed" line when a turn spent its retry budget ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- Fixed subagent retry and gave-up lines in the terminal, Tern and `omp cleanse` showing the JSON error envelope instead of the provider's message ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

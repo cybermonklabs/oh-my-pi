@@ -476,6 +476,8 @@ const streamOllamaOnce = (
 		const output = createEmptyOutput(model);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let capturedErrorResponse: CapturedHttpErrorResponse | undefined;
+		// The rejected endpoint is local configuration: shown, never in `errorMessage`, which decisions read.
+		let rejectedEndpoint: { error: unknown; status: number; url: string } | undefined;
 		let activeThinkingIndex: number | undefined;
 		let activeTextIndex: number | undefined;
 		const activeToolIndices = new Set<number>();
@@ -626,9 +628,11 @@ const streamOllamaOnce = (
 			}
 			if (!response.ok) {
 				capturedErrorResponse = await captureHttpErrorResponse(response);
-				throw new AIError.OllamaApiError(`HTTP ${response.status} from ${baseUrl}/api/chat`, response.status, {
+				const httpError = new AIError.OllamaApiError(`HTTP ${response.status}`, response.status, {
 					headers: response.headers,
 				});
+				rejectedEndpoint = { error: httpError, status: response.status, url: `${baseUrl}/api/chat` };
+				throw httpError;
 			}
 			if (!response.body) {
 				throw new AIError.OllamaApiError("Ollama returned an empty response body", response.status, {
@@ -774,6 +778,14 @@ const streamOllamaOnce = (
 				rawRequestDump,
 				capturedErrorResponse,
 			});
+			if (rejectedEndpoint !== undefined && rejectedEndpoint.error === error) {
+				const { status, url } = rejectedEndpoint;
+				const shown = result.displayMessage ?? result.message;
+				const prefix = `HTTP ${status}`;
+				result.displayMessage = shown.startsWith(prefix)
+					? `${prefix} from ${url}${shown.slice(prefix.length)}`
+					: `${shown}\n(${prefix} from ${url})`;
+			}
 			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();

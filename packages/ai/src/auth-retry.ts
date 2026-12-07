@@ -10,6 +10,7 @@ import type {
 import type { ServiceTier } from "./types";
 import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError, isRevokedOAuthBearerError } from "./error/auth-classify";
+import { getHeadersFromError, getRetryAfterMsFromHeaders } from "./utils/retry-after";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 
@@ -132,7 +133,9 @@ export async function resolveAfterRotation(
 ): Promise<ApiKeyResolution> {
 	if (!rotation.switched) {
 		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
-		if (isUsageLimit(error) || isUsageLimitOutcome(AIError.status(error), message)) return undefined;
+		const headerRetryAfterMs = getRetryAfterMsFromHeaders(getHeadersFromError(error));
+		if (isUsageLimit(error) || isUsageLimitOutcome(AIError.status(error), message, headerRetryAfterMs))
+			return undefined;
 	}
 	const resolved = await resolve();
 	const apiKey = resolvedApiKeyBearer(resolved);
@@ -259,8 +262,9 @@ function isDirectCredentialRotationError(error: unknown): boolean {
 	const isForbidden =
 		status === 403 ||
 		(status === undefined && message !== undefined && extractHttpStatusFromError({ message }) === 403);
-	if (isForbidden && !isConcurrencyCapExclusion(status, message)) return true;
-	return isUsageLimitOutcome(status, message);
+	const headerRetryAfterMs = getRetryAfterMsFromHeaders(getHeadersFromError(error));
+	if (isForbidden && !isConcurrencyCapExclusion(status, message, headerRetryAfterMs)) return true;
+	return isUsageLimitOutcome(status, message, headerRetryAfterMs);
 }
 
 /** Keep a quota reset actionable when a rotated sibling fails authentication. */

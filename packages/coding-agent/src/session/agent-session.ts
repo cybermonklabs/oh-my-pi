@@ -3586,7 +3586,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 			runRecoveryCompactionWithRollback: (reason, message, options) =>
 				this.#recovery.runRecoveryCompactionWithRollback(reason, message, options),
-			parseRetryAfterMsFromError: errorMessage => this.#recovery.parseRetryAfterMsFromError(errorMessage),
+			parseRetryAfterMsFromError: (errorMessage, headerRetryAfterMs) =>
+				this.#recovery.parseRetryAfterMsFromError(errorMessage, headerRetryAfterMs),
 			setModelTemporary: async (model, thinkingLevel, options) => {
 				await this.#models.setModelTemporary(model, thinkingLevel, options, "automatic");
 			},
@@ -5969,7 +5970,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// token is valid, and wiping it hides the provider from `/model` (#11275).
 			if (msg.stopReason === "error" && msg.provider === "github-copilot") {
 				const errorId = AIError.classifyMessage(msg);
-				const isConcurrencyCap = AIError.parseRateLimitReason(msg.errorMessage ?? "") === "CONCURRENT_LIMIT";
+				const isConcurrencyCap =
+					AIError.parseRateLimitReason(msg.errorMessage ?? "", msg.errorRetryAfterMs) === "CONCURRENT_LIMIT";
 				if (
 					AIError.is(errorId, AIError.Flag.AuthFailed) &&
 					!AIError.is(errorId, AIError.Flag.UsageLimit) &&
@@ -15730,7 +15732,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				if (event.type === "error") {
 					reportUsage(event.error);
-					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+					throw new Error(AIError.errorDisplayText(event.error) || "Ephemeral turn failed");
 				}
 			}
 		} catch (error) {

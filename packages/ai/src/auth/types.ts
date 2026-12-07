@@ -853,6 +853,12 @@ export const SERVICE_TIER_BLOCK_MS = 30 * 60_000;
 /** Resolve a failed request to its credential and rotate if possible. */
 export type RotateCredentialOptions = {
 	error?: unknown;
+	/**
+	 * Delay the failed response's headers asked for (`errorRetryAfterMs`). A
+	 * failed turn's `errorMessage` carries only the provider's text, so header
+	 * timing arrives here.
+	 */
+	retryAfterMs?: number;
 	modelId?: string;
 	/** Provider base URL for usage-report probes during a usage-limit block. */
 	baseUrl?: string;

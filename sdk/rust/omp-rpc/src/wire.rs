@@ -1000,7 +1000,12 @@ pub struct AssistantMessage {
 	pub response_id: Option<String>,
 	pub upstream_provider: Option<String>,
 	pub upstream_model: Option<String>,
+	/// The failure's own text: what the provider sent, or omp's text for a failure it detected itself. Retry and classification decisions read this.
 	pub error_message: Option<String>,
+	/// `errorMessage` as omp shows it, when that differs: with the rejected request's dump path, a provider-specific explanation or the response's retry hint added. Display only; it can name local paths.
+	pub error_display_message: Option<String>,
+	/// The delay, in milliseconds, the failed response's headers asked for before a retry. Retry decisions read this with `errorMessage`.
+	pub error_retry_after_ms: Option<f64>,
 	pub error_status: Option<i64>,
 	pub error_id: Option<f64>,
 	pub provider_payload: Option<Map<String, Value>>,
@@ -1050,6 +1055,12 @@ impl Serialize for AssistantMessage {
 		if let Some(value) = &self.error_message {
 			map.serialize_entry("errorMessage", value)?;
 		}
+		if let Some(value) = &self.error_display_message {
+			map.serialize_entry("errorDisplayMessage", value)?;
+		}
+		if let Some(value) = &self.error_retry_after_ms {
+			map.serialize_entry("errorRetryAfterMs", value)?;
+		}
 		if let Some(value) = &self.error_status {
 			map.serialize_entry("errorStatus", value)?;
 		}
@@ -1082,6 +1093,8 @@ impl Serialize for AssistantMessage {
 				"upstreamProvider" if self.upstream_provider.is_some() => continue,
 				"upstreamModel" if self.upstream_model.is_some() => continue,
 				"errorMessage" if self.error_message.is_some() => continue,
+				"errorDisplayMessage" if self.error_display_message.is_some() => continue,
+				"errorRetryAfterMs" if self.error_retry_after_ms.is_some() => continue,
 				"errorStatus" if self.error_status.is_some() => continue,
 				"errorId" if self.error_id.is_some() => continue,
 				"providerPayload" if self.provider_payload.is_some() => continue,
@@ -1112,6 +1125,8 @@ impl<'de> Deserialize<'de> for AssistantMessage {
 			upstream_provider: take(&mut extra, "upstreamProvider"),
 			upstream_model: take(&mut extra, "upstreamModel"),
 			error_message: take(&mut extra, "errorMessage"),
+			error_display_message: take(&mut extra, "errorDisplayMessage"),
+			error_retry_after_ms: take(&mut extra, "errorRetryAfterMs"),
 			error_status: take(&mut extra, "errorStatus"),
 			error_id: take(&mut extra, "errorId"),
 			provider_payload: take(&mut extra, "providerPayload"),

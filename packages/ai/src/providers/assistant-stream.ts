@@ -40,11 +40,19 @@ export function stampStreamTiming(
 }
 
 /** Copies a finalized provider error onto the message's stop reason and error fields. */
-export function applyFinalizeResult(output: AssistantMessage, result: FinalizeResult): void {
+export function applyFinalizeResult(
+	output: AssistantMessage,
+	result: FinalizeResult,
+	display: string = result.displayMessage ?? result.message,
+): void {
 	output.stopReason = result.stopReason;
 	output.errorStatus = result.status;
 	output.errorId = result.id;
 	output.errorMessage = result.message;
+	if (display === result.message) delete output.errorDisplayMessage;
+	else output.errorDisplayMessage = display;
+	if (result.retryAfterMs === undefined) delete output.errorRetryAfterMs;
+	else output.errorRetryAfterMs = result.retryAfterMs;
 	if (result.modelScoped) output.errorModelScoped = true;
 }
 

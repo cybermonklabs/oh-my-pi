@@ -13,6 +13,7 @@ import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } fr
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import {
@@ -3431,7 +3432,7 @@ async function driveSessionToResult(
 				}
 			} else if (lastAssistant.stopReason === "error") {
 				exitCode = 1;
-				error ??= attributeSubagentError(lastAssistant.errorMessage, lastAssistant);
+				error ??= attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant);
 			}
 		}
 
@@ -4279,7 +4280,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// into another agent's model context is noise, not signal.
 			const providerError =
 				lastAssistant?.stopReason === "error"
-					? attributeSubagentError(lastAssistant.errorMessage, lastAssistant)
+					? attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant)
 					: undefined;
 			const reportedError = providerError ?? turnMonitor.terminalError();
 			const thrown = reportedError === undefined && turnError !== undefined && !yielded ? turnError : undefined;

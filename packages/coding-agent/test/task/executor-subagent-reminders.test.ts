@@ -590,6 +590,24 @@ describe("runSubprocess", () => {
 		if (expected.aborted) expect(result.error).toBeUndefined();
 	});
 
+	it("reports a failed turn's shown text, with its endpoint and request-dump path", async () => {
+		const session = createMockSession(ctx =>
+			stop(
+				ctx,
+				assistant("", {
+					stopReason: "error",
+					errorMessage: "HTTP 400\nbad parameter",
+					errorDisplayMessage:
+						"HTTP 400 from http://localhost:11434/api/chat\nbad parameter\nraw-http-request=/tmp/omp/1.json",
+				}),
+			),
+		);
+		const { result } = await run(session);
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("http://localhost:11434/api/chat");
+		expect(result.error).toContain("raw-http-request=/tmp/omp/1.json");
+	});
+
 	it("reuses the parent registry and its authStorage without refreshing; forwards no absent telemetry", async () => {
 		const authStorage = { sentinel: "registry-storage" } as unknown as AuthStorage;
 		const registry = modelRegistry({ authStorage });

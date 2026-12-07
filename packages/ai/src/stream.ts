@@ -38,6 +38,7 @@ import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import { getHeadersFromError, getRetryAfterMsFromHeaders } from "./utils/retry-after";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { reachesOfficialEndpoint } from "./providers/anthropic-state";
 import type { AnthropicOptions } from "./providers/anthropic";
@@ -657,6 +658,7 @@ function isRetryableUpstreamError(
 	error: unknown,
 	status: number | undefined,
 	message: string | undefined,
+	headerRetryAfterMs: number | undefined,
 ): boolean {
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
@@ -682,8 +684,9 @@ function isRetryableUpstreamError(
 	// `parseRateLimitReason` and stay in the provider's own backoff layer
 	// instead of burning siblings.
 	if (AIError.isModelEntitlementDenial(error, model.provider, model.id)) return true;
-	if (status === 401 || (status === 403 && !isConcurrencyCapExclusion(status, message))) return true;
-	return isUsageLimitOutcome(status, message);
+	if (status === 401 || (status === 403 && !isConcurrencyCapExclusion(status, message, headerRetryAfterMs)))
+		return true;
+	return isUsageLimitOutcome(status, message, headerRetryAfterMs);
 }
 
 function createAssistantAuthError(message: AssistantMessage): Error {
@@ -692,7 +695,7 @@ function createAssistantAuthError(message: AssistantMessage): Error {
 	const error =
 		status === undefined
 			? new AIError.ProviderResponseError(text, { kind: "runtime" })
-			: new ProviderHttpError(text, status);
+			: new ProviderHttpError(text, status, { headers: AIError.errorRetryHeaders(message) });
 	if (AIError.isModelScopedLimit(message)) AIError.markModelScopedLimit(error);
 	return typeof message.errorId === "number" ? AIError.attach(error, message.errorId) : error;
 }
@@ -883,6 +886,7 @@ function streamSimpleRequest<TApi extends Api>(
 							event.error,
 							extractStatusFromAssistantError(event.error),
 							event.error.errorMessage,
+							event.error.errorRetryAfterMs,
 						)
 					) {
 						return {
@@ -911,6 +915,7 @@ function streamSimpleRequest<TApi extends Api>(
 						error,
 						AIError.status(error),
 						error instanceof Error ? error.message : undefined,
+						getRetryAfterMsFromHeaders(getHeadersFromError(error)),
 					)
 				) {
 					return { error: contextualizeAuthRetryError(model, error), bufferedEvents };

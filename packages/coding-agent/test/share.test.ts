@@ -245,6 +245,24 @@ describe("buildShareSnapshot", () => {
 		expect(JSON.stringify(entries)).toBe(source);
 	});
 
+	test("redacts shown error text and drops older sessions' separate classification text", () => {
+		const secret = "share-error-secret";
+		const entries = [
+			message("a1", {
+				role: "assistant",
+				content: [],
+				stopReason: "error",
+				errorMessage: `400 key ${secret} rejected`,
+				errorDisplayMessage: `400 key ${secret} rejected\nraw-http-request=/home/${secret}/dump.json`,
+				errorClassificationMessage: `400 key ${secret} rejected`,
+			}),
+		];
+		const flat = snapshot(entries, redactor(secret));
+		expect(flat).not.toContain(secret);
+		expect(flat).not.toContain("errorClassificationMessage");
+		expect(flat).toContain("raw-http-request=");
+	});
+
 	test("strips reasoning_details from thinking and tool calls but preserves Gemini signatures", () => {
 		const secret = "share-details-secret-ABCDE";
 		const gemini = JSON.stringify({ perCall: { google: { thought_signature: "gemini-call-signature" } } });

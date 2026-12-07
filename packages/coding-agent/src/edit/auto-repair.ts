@@ -14,6 +14,7 @@
  * raw candidates being reverts — hence the explicit revert rejection.
  */
 import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { diffLineRuns, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -403,7 +404,7 @@ export async function attemptEditAutoRepair(options: {
 			{ signal, provider: model.provider },
 		);
 		if (response.stopReason === "error") {
-			throw new Error(response.errorMessage ?? "auto-repair completion failed");
+			throw new Error(errorDisplayText(response) ?? "auto-repair completion failed");
 		}
 		// An abort resolves (not rejects) with empty content; treating that as a
 		// candidate would silently burn the retry and hide the stall.

@@ -239,7 +239,7 @@ export async function captureOpenAIHttpError(response: Response): Promise<AIErro
 	};
 	const { detail, code } = OpenAIHttpError.parseEnvelope(bodyJson, sanitizedBodyText);
 	// "status code (no body)" matches the SDK's former APIError phrasing;
-	// `finalizeErrorMessage` keys a repair path on that exact wording.
+	// `formatProviderErrorText` keys a repair path on that exact wording.
 	let message = detail
 		? `${response.status} ${detail.length > MAX_DETAIL_CHARS ? detail.slice(0, MAX_DETAIL_CHARS) : detail}`
 		: `${response.status} status code (no body)`;

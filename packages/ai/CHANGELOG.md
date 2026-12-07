@@ -2,9 +2,16 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `AssistantMessage.errorMessage` now holds the failure's own text, without local request-dump paths, retry-header hints, provider explanations or configured endpoint URLs. Display `errorDisplayMessage` through `errorDisplayText(message)` and read header timing from `errorRetryAfterMs`; `errorClassificationMessage` is removed ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- `finalize()` returns provider text as `message`, with `displayMessage` and `retryAfterMs`; the existing provider `applyFinalizeResult()` stores all three. `formatMessage` becomes `formatDisplayMessage`, and `finalizeErrorMessage` becomes `finalizeErrorDisplayMessage`; `formatErrorMessageWithRetryAfter` and `stripRawHttpRequestDiagnostics` are removed ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+
 ### Added
 
 - Added `relocateDemotedReasoning` to `StreamOptions`: after a switch to Claude, structured notes from other models' reasoning move into their turns' tool results instead of being left out
+- Added `isCreditBalanceTooLow` and `calculateCreditBalanceBackoffMs` for Anthropic's empty-prepaid-balance rejection, and `parseHttpErrorBody` and `httpErrorReason` for reading a provider's `<status> <JSON body>` error ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+- Added `errorDisplayText`, `editErrorText`, `clearErrorText` and `errorRetryHeaders`, header-delay inputs to retry classification and timing helpers, and `retryAfterMs` to `RotateCredentialOptions` ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 
 ### Changed
 
@@ -16,6 +23,7 @@
 - Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
 - Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
 - Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- Fixed local HOME and logs-path text changing provider-error classification, retry timing or credential rotation ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.8] - 2026-12-07
 

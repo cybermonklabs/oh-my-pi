@@ -19,7 +19,12 @@ import type {
 	ToolChoice,
 	AnthropicFallbackCreditHandle,
 } from "@oh-my-pi/pi-ai";
-import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
+import {
+	calculateCreditBalanceBackoffMs,
+	calculateRateLimitBackoffMs,
+	isBillingCapUsageLimit,
+	parseRateLimitReason,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -959,8 +964,10 @@ export class TurnRecovery {
 		let recorded = this.#usageLimitOutcomes.get(message);
 		if (!recorded) {
 			const errorMessage = message.errorMessage || "Unknown error";
-			const parsedRetryAfterMs = this.#parseRetryAfterMsFromError(errorMessage);
-			const retryAfterMs = parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage));
+			const parsedRetryAfterMs = this.#parseRetryAfterMsFromError(errorMessage, message.errorRetryAfterMs);
+			const retryAfterMs =
+				parsedRetryAfterMs ??
+				calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage, message.errorRetryAfterMs));
 			recorded = (async (): Promise<UsageLimitOutcome> => {
 				// This runs on the agent_end path: a stalled usage report or
 				// sibling probe must never hold the run's terminal event. Bound the
@@ -1024,9 +1031,13 @@ export class TurnRecovery {
 		return this.#promptAgentWithIdleRetry(messages, options, onClaimed);
 	}
 
-	/** Parses provider retry and rate-limit reset hints into a delay. */
-	parseRetryAfterMsFromError(errorMessage: string): number | undefined {
-		return this.#parseRetryAfterMsFromError(errorMessage);
+	/**
+	 * Parses provider retry and rate-limit reset hints into a delay: hints in
+	 * the provider's own error text (`errorMessage`, never the display text) and
+	 * the delay its response headers asked for (`errorRetryAfterMs`).
+	 */
+	parseRetryAfterMsFromError(errorMessage: string, headerRetryAfterMs?: number): number | undefined {
+		return this.#parseRetryAfterMsFromError(errorMessage, headerRetryAfterMs);
 	}
 
 	/**
@@ -1672,6 +1683,7 @@ export class TurnRecovery {
 			errorId: message.errorId,
 			errorMessage: message.errorMessage,
 			errorStatus: message.errorStatus,
+			errorRetryAfterMs: message.errorRetryAfterMs,
 		});
 		message.errorId = id;
 		return id;
@@ -2869,13 +2881,12 @@ export class TurnRecovery {
 		return true;
 	}
 
-	#parseRetryAfterMsFromError(errorMessage: string): number | undefined {
+	#parseRetryAfterMsFromError(errorMessage: string, headerRetryAfterMs: number | undefined): number | undefined {
 		// Single call into the provider-aware parser: it merges every supported
 		// form (account resets, retry-after-ms, legacy retry-after /
-		// x-ratelimit-reset text) by longest-wins, so a shorter reset phrase
-		// can never shadow a longer retry signal carried in the same message.
+		// x-ratelimit-reset text, response headers) by longest-wins.
 		const model = this.#host.model();
-		return extractProviderRetryHint(model?.provider, errorMessage, model?.baseUrl);
+		return extractProviderRetryHint(model?.provider, errorMessage, model?.baseUrl, headerRetryAfterMs);
 	}
 
 	/**
@@ -2962,7 +2973,7 @@ export class TurnRecovery {
 			options?.preserveFailedTurn === true ||
 			((classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
 				this.#unexecutedToolCallsReplaySafe(message));
-		const rateLimitReason = parseRateLimitReason(errorMessage);
+		const rateLimitReason = parseRateLimitReason(errorMessage, message.errorRetryAfterMs);
 		// A rate limit is a cap the next attempt on this model re-hits, so
 		// retry.rateLimitWalksChain lets it skip the signed-thinking deferral in
 		// #tryRetryModelFallback and walk the chain at once. A chain entry may sit
@@ -2976,7 +2987,9 @@ export class TurnRecovery {
 		let recordedUsageLimitOutcome = await this.#usageLimitOutcomes.get(message);
 		let staleUsageLimit = oldProviderLimitFor(this.#host.model());
 		if (staleUsageLimit) recordedUsageLimitOutcome = undefined;
-		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
+		let parsedRetryAfterMs = staleUsageLimit
+			? undefined
+			: this.#parseRetryAfterMsFromError(errorMessage, message.errorRetryAfterMs);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
 			: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
@@ -3157,7 +3170,8 @@ export class TurnRecovery {
 					currentModel.provider,
 					this.#host.sessionId(),
 					{
-						error: message.errorClassificationMessage ?? errorMessage,
+						error: errorMessage,
+						retryAfterMs: message.errorRetryAfterMs,
 						modelId: currentModel.id,
 						baseUrl: currentModel.baseUrl,
 						signal: rotateAbortController.signal,
@@ -3244,6 +3258,7 @@ export class TurnRecovery {
 			return maxDelayMs > 0 && waitMs > maxDelayMs && !waitForUsageReset;
 		};
 
+		const creditBalanceRejection = AIError.isCreditBalanceTooLow(message.errorStatus, errorMessage);
 		// A `reasoning_extraction` refusal of a request that replayed other models'
 		// reasoning as text: resend it once on this model without that reasoning,
 		// and leave it out for the rest of the session, before walking the chain.
@@ -3359,9 +3374,14 @@ export class TurnRecovery {
 						) &&
 						!billingCap &&
 						!exceedsDelayCap(
-							usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
-								? parsedRetryAfterMs
-								: delayMs,
+							Math.max(
+								usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
+									? parsedRetryAfterMs
+									: delayMs,
+								// The credit wait below never drops under its floor, so a cap
+								// below it ends the turn: defer no fallback for that retry.
+								creditBalanceRejection ? AIError.CREDIT_BALANCE_BACKOFF_MS : 0,
+							),
 						),
 				});
 			}
@@ -3388,6 +3408,16 @@ export class TurnRecovery {
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
+		// An empty prepaid balance lifts within minutes: wait at least 30 seconds
+		// and add jitter after any provider hint has selected the effective
+		// minimum. A fallback changes models immediately and skips this wait.
+		if (!switchedModel && creditBalanceRejection) {
+			delayMs = calculateCreditBalanceBackoffMs(
+				Math.max(delayMs, AIError.CREDIT_BALANCE_BACKOFF_MS),
+				retrySettings.maxDelayMs,
+			);
+		}
+
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
@@ -3397,11 +3427,13 @@ export class TurnRecovery {
 		} else if (retryBudgetExhausted) {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
-				// A transport-exhausted failure was never retried here; its own message already says what happened.
-				message.errorMessage =
-					transportRetriesExhausted && attempt === 0
-						? terminalError
-						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`;
+				// A transport-exhausted failure was never retried here; keep its own explanation.
+				AIError.editErrorText(message, text => {
+					const terminalText = poolUnavailableReason ? `${text}\n\n${poolUnavailableReason}` : text;
+					return transportRetriesExhausted && attempt === 0
+						? terminalText
+						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalText || "Unknown error"}`;
+				});
 				await this.#closeRetrySaga(
 					{ success: false, attempt, finalError: withFitSkipped(terminalError) },
 					{ terminalTurn: message, retryErrors: { status: "superseded" } },
@@ -3423,7 +3455,7 @@ export class TurnRecovery {
 			!stripDemotedReasoning &&
 			!resampleMidStreamRefusal
 		) {
-			if (poolUnavailableReason) message.errorMessage = terminalError;
+			if (poolUnavailableReason) AIError.editErrorText(message, text => `${text}\n\n${poolUnavailableReason}`);
 			// A prior attempt in this saga already announced `auto_retry_start`
 			// (retryAttempt was incremented for each call to this method, so > 1
 			// means at least one earlier attempt started the loop) but this

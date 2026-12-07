@@ -91,7 +91,7 @@ import {
 } from "../utils/block-symbols";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
+import { finalizeErrorDisplayMessage, type RawHttpRequestDump } from "../utils/http-inspector";
 import {
 	getStreamFirstEventTimeoutMs,
 	getStreamIdleTimeoutMs,
@@ -1388,13 +1388,17 @@ function applyReportedInputTransformations(
 	}
 }
 
-/** Prepend a remediation to a signature rejection from an unmarked custom signing proxy (#4297). */
-export function maybeAddReplayUnsignedThinkingHint(model: Model<"anthropic-messages">, message: string): string {
-	if (!isInvalidThinkingSignatureError(message) || isThinkingPrefixBindingError(message)) return message;
-	if (model.compat.officialEndpoint) return message;
-	if (model.compatConfig?.replayUnsignedThinking !== undefined) return message;
+/** Prepend a display-only remediation to a signature rejection from an unmarked signing proxy (#4297). */
+export function maybeAddReplayUnsignedThinkingHint(
+	model: Model<"anthropic-messages">,
+	message: string,
+	display: string = message,
+): string {
+	if (!isInvalidThinkingSignatureError(message) || isThinkingPrefixBindingError(message)) return display;
+	if (model.compat.officialEndpoint) return display;
+	if (model.compatConfig?.replayUnsignedThinking !== undefined) return display;
 	const hint = `Provider "${model.provider}" looks like an Anthropic-compatible signing proxy: it rejected a replayed unsigned thinking block. Set \`compat.replayUnsignedThinking: false\` under \`providers.${model.provider}\` in your models.yml and retry. See https://github.com/can1357/oh-my-pi/issues/4297.`;
-	return `${hint}\n\n${message}`;
+	return `${hint}\n\n${display}`;
 }
 
 /** A non-Anthropic transport owning the body and HTTP exchange; output keeps the source model's identity. */
@@ -1979,7 +1983,7 @@ const streamAnthropicOnce = (
 				output.model = sourceModel.id;
 				output.responseId = undefined;
 				output.upstreamModel = undefined;
-				output.errorMessage = undefined;
+				AIError.clearErrorText(output);
 				output.stopDetails = undefined;
 				if (mode === "full") output.inputTransformations = undefined;
 				output.providerPayload = undefined;
@@ -2687,7 +2691,7 @@ const streamAnthropicOnce = (
 						// Log-only: a retried turn carrying an errorMessage would read as failed.
 						logger.warn("anthropic: strict tools rejected, retrying without strict tools", {
 							model: model.id,
-							error: await finalizeErrorMessage(streamFailure, rawRequestDump),
+							error: await finalizeErrorDisplayMessage(streamFailure, rawRequestDump),
 						});
 						if (providerSessionState) providerSessionState.strictToolsDisabled = true;
 						disableStrictTools = true;
@@ -2976,8 +2980,12 @@ const streamAnthropicOnce = (
 				abortTracker: activeAbortTracker,
 				rawRequestDump,
 			});
-			applyFinalizeResult(output, result);
-			if (!transport) output.errorMessage = maybeAddReplayUnsignedThinkingHint(model, result.message);
+			const shown = result.displayMessage ?? result.message;
+			applyFinalizeResult(
+				output,
+				result,
+				transport ? shown : maybeAddReplayUnsignedThinkingHint(model, result.message, shown),
+			);
 			output.duration = performance.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			markMissingCopilotUsageFrame(model, output);

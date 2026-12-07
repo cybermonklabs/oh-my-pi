@@ -1194,7 +1194,13 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				}
 			}
 			const result = await AIError.finalize(error, { api: model.api, signal: options.signal, rawRequestDump });
-			failStream(stream, output, { ...result, message: result.message + diagnostics }, startTime, firstTokenTime);
+			failStream(
+				stream,
+				output,
+				{ ...result, displayMessage: (result.displayMessage ?? result.message) + diagnostics },
+				startTime,
+				firstTokenTime,
+			);
 		}
 	})();
 

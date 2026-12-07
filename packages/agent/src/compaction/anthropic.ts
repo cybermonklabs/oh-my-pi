@@ -305,7 +305,9 @@ export async function requestAnthropicNativeCompaction(
 		const message = `Anthropic compaction failed: ${response.errorMessage ?? "unknown error"}`;
 		throw response.errorStatus === undefined
 			? new Error(message)
-			: new AIError.ProviderHttpError(message, response.errorStatus);
+			: new AIError.ProviderHttpError(message, response.errorStatus, {
+					headers: AIError.errorRetryHeaders(response),
+				});
 	}
 	const payload = response.providerPayload;
 	if (

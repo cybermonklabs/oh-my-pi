@@ -2172,7 +2172,7 @@ const streamOpenAICompletionsOnce = (
 				});
 			}
 
-			output.errorMessage = undefined;
+			AIError.clearErrorText(output);
 			markMissingCopilotUsageFrame(model, output);
 			finishStream(stream, output, output.stopReason, startTime, firstTokenTime);
 		} catch (error) {
@@ -2195,7 +2195,14 @@ const streamOpenAICompletionsOnce = (
 			}
 			// Some providers via OpenRouter include extra details here.
 			const rawMetadata = readOpenRouterRawMetadata(capturedErrorResponse);
-			const failure = rawMetadata ? { ...result, message: `${result.message}\n${rawMetadata}` } : result;
+			const failure = rawMetadata
+				? {
+						...result,
+						message: `${result.message}\n${rawMetadata}`,
+						displayMessage:
+							result.displayMessage === undefined ? undefined : `${result.displayMessage}\n${rawMetadata}`,
+					}
+				: result;
 			// Applied first so the billing-frame bookkeeping sees the final finish state; `failStream`
 			// re-applies the same values.
 			applyFinalizeResult(output, failure);

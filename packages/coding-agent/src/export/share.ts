@@ -156,6 +156,7 @@ function collectShareRegexSecretValues(o: SecretObfuscator, data: SessionData): 
 				return;
 			case "assistant":
 				add(message.errorMessage);
+				add(message.errorDisplayMessage);
 				for (const block of message.content) {
 					if (block.type === "text") add(block.text);
 					else if (block.type === "thinking") add(block.thinking);
@@ -420,7 +421,13 @@ function redactShareMessage(
 				details: undefined,
 				content: redactShareContent(o, message.content, sharedRegexSecretValues) as (TextContent | ImageContent)[],
 			};
-		case "assistant":
+		case "assistant": {
+			// Sessions written before omp kept its display text apart from the
+			// provider's carried the provider's text as `errorClassificationMessage`.
+			// The viewer never reads it and a spread copied it unredacted: drop it.
+			const { errorClassificationMessage: _legacyErrorText, ...current } = message as AssistantMessage & {
+				errorClassificationMessage?: unknown;
+			};
 			// Drop opaque provider-replay state (encrypted reasoning / native history) the viewer
 			// never reads and we cannot redact field-by-field: `providerPayload`, any
 			// `redactedThinking` blocks, native Anthropic server-tool blocks
@@ -428,12 +435,16 @@ function redactShareMessage(
 			// chat-completions `reasoning_details` envelopes, which hold the raw reasoning text,
 			// and the encrypted entries tool calls keep from them.
 			return {
-				...message,
+				...current,
 				providerPayload: undefined,
 				errorMessage:
 					message.errorMessage === undefined
 						? undefined
 						: o.obfuscate(message.errorMessage, sharedRegexSecretValues),
+				errorDisplayMessage:
+					message.errorDisplayMessage === undefined
+						? undefined
+						: o.obfuscate(message.errorDisplayMessage, sharedRegexSecretValues),
 				content: dropReasoningDetailsEnvelopes(
 					message.content.flatMap((block): AssistantMessage["content"] => {
 						if (block.type === "redactedThinking" || block.type === "anthropicServerTool") return [];
@@ -464,6 +475,7 @@ function redactShareMessage(
 					}),
 				),
 			};
+		}
 		case "bashExecution":
 			return {
 				...message,

@@ -1,12 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify, Flag, is, isUsageLimit, retriable } from "@oh-my-pi/pi-ai/error/flags";
+import { httpErrorReason } from "@oh-my-pi/pi-ai/error/http-body";
 import {
 	calculateRateLimitBackoffMs,
 	is402BillingCapBody,
 	isBillingCapUsageLimit,
 	isConcurrencyCapExclusion,
 	isModelScopedLimitText,
+	isCreditBalanceTooLow,
 	isOpaqueStatusBody,
 	isUsageLimitOutcome,
 	isUsageLimitStatus,
@@ -311,6 +313,13 @@ describe("parseRateLimitReason", () => {
 		}
 	});
 
+	it("sizes RetryInfo with the response's longer header delay", () => {
+		const body = googleError({ retryDelay: "25s" });
+		expect(parseRateLimitReason(body, 3_600_000)).toBe("QUOTA_EXHAUSTED");
+		expect(isUsageLimitOutcome(429, body, 3_600_000)).toBe(true);
+		expect(parseRateLimitReason(body, 1_000)).toBe("RATE_LIMIT_EXCEEDED");
+	});
+
 	it("preserves in-band SSE error chunk details on streamGoogle", async () => {
 		const result = await runGoogle(
 			() =>
@@ -604,5 +613,52 @@ describe("calculateRateLimitBackoffMs", () => {
 			expect(ms).toBeLessThanOrEqual(75_000);
 		}
 		expect(calculateRateLimitBackoffMs("CONCURRENT_LIMIT")).toBe(5_000);
+	});
+});
+
+describe("isCreditBalanceTooLow", () => {
+	const message = "Your credit balance is too low to access the Anthropic API.";
+	const envelope = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } });
+
+	it("requires the whole 400 body to be the Anthropic error envelope", () => {
+		expect(isCreditBalanceTooLow(400, envelope)).toBe(true);
+		expect(isCreditBalanceTooLow(undefined, `400 ${envelope}`)).toBe(true);
+		expect(isCreditBalanceTooLow(400, `Invalid tool schema. Offending schema: ${envelope}`)).toBe(false);
+		expect(isCreditBalanceTooLow(400, JSON.stringify({ error: { type: "invalid_request_error", message } }))).toBe(
+			false,
+		);
+		expect(isCreditBalanceTooLow(400, message)).toBe(false);
+	});
+
+	// The classifier reads the provider's own text. Lines after the envelope are
+	// part of that body even when they look like the suffixes omp appends for
+	// display, so they are never removed to make the body parse.
+	it("keeps text after the envelope as part of the provider body", () => {
+		for (const suffix of [
+			"\nraw-http-request=Invalid tool schema; the preceding object is the rejected example",
+			"\nraw-http-request-save-failed=Invalid tool schema",
+			" retry-after-ms=1",
+		]) {
+			expect(isCreditBalanceTooLow(400, `400 ${envelope}${suffix}`)).toBe(false);
+			expect(is(classify(new ProviderHttpError(`400 ${envelope}${suffix}`, 400)), Flag.Transient)).toBe(false);
+		}
+	});
+
+	it("keeps an explicit status authoritative over a conflicting message prefix", () => {
+		expect(isCreditBalanceTooLow(403, `400 ${envelope}`)).toBe(false);
+	});
+});
+
+describe("httpErrorReason", () => {
+	const message = "Your credit balance is too low to access the Anthropic API.";
+	const body = `400 ${JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } })}`;
+
+	it("shows the provider's error.message for a JSON error body", () => {
+		expect(httpErrorReason(body)).toBe(`400 ${message}`);
+	});
+
+	it("shows the whole text when the provider body is not one JSON object", () => {
+		const explained = `${body}\nraw-http-request=Invalid tool schema; the preceding object is the rejected example`;
+		expect(httpErrorReason(explained)).toBe(explained);
 	});
 });

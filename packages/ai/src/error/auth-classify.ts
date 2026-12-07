@@ -1,4 +1,5 @@
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
+import { getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { ProviderHttpError } from "./classes";
 import {
 	classify,
@@ -70,8 +71,7 @@ const INVALIDATED_OAUTH_TOKEN_PATTERN = /\binvalidated oauth token\b/i;
 /** Whether an upstream response explicitly says the supplied OAuth bearer was invalidated. */
 export function isInvalidatedOAuthTokenError(error: unknown): boolean {
 	if (typeof error === "object" && error !== null && "errorMessage" in error) {
-		const errorMessage =
-			"errorClassificationMessage" in error ? error.errorClassificationMessage : error.errorMessage;
+		const errorMessage = error.errorMessage;
 		if (typeof errorMessage === "string" && INVALIDATED_OAUTH_TOKEN_PATTERN.test(errorMessage)) return true;
 	}
 	const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
@@ -110,12 +110,21 @@ export function isAuthRetryableError(error: unknown): boolean {
 	if (isUsageLimit(error)) return true;
 	if (isAccountPolicyError(error)) return true;
 	if (isInvalidatedOAuthTokenError(error)) return true;
-	if (isConcurrencyCapExclusion(status, message)) return false;
+	let headerRetryAfterMs = getRetryAfterMsFromHeaders(getHeadersFromError(error));
+	if (
+		typeof error === "object" &&
+		error !== null &&
+		"errorRetryAfterMs" in error &&
+		typeof error.errorRetryAfterMs === "number"
+	) {
+		headerRetryAfterMs = error.errorRetryAfterMs;
+	}
+	if (isConcurrencyCapExclusion(status, message, headerRetryAfterMs)) return false;
 	// A Cline surface-gate 403 is per-model client policy, not a credential
 	// problem: sibling keys fail identically, so rotation only burns them.
 	if (isClinePassSurfaceGateMessage(message)) return false;
 	// Zen's free tier is likewise reserved to the OpenCode app (#12306).
 	if (isOpenCodeFreeTierGateMessage(message)) return false;
 	if (status === 401 || status === 403) return true;
-	return isUsageLimitOutcome(status, message);
+	return isUsageLimitOutcome(status, message, headerRetryAfterMs);
 }

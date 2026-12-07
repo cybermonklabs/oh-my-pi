@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `errorDisplayMessage` and `errorRetryAfterMs` to proxy error events, keeping shown diagnostics and header retry timing separate from provider text ([#17656](https://github.com/can1357/oh-my-pi/pull/17656) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

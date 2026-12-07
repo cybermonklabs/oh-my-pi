@@ -90,6 +90,22 @@ describe("streamProxy — server disconnect without terminal event", () => {
 		}
 	});
 
+	it("keeps the server's display text and header retry delay apart from the provider's text", async () => {
+		const terminal: ProxyAssistantMessageEvent = {
+			type: "error",
+			reason: "error",
+			errorMessage: "429 rate_limit_error: slow down",
+			errorDisplayMessage: "429 rate_limit_error: slow down retry-after-ms=60000",
+			errorRetryAfterMs: 60_000,
+			usage: ZERO_USAGE,
+		};
+		const { result } = await runProxy([{ type: "start" }, terminal]);
+
+		expect(result.errorMessage).toBe("429 rate_limit_error: slow down");
+		expect(result.errorDisplayMessage).toBe("429 rate_limit_error: slow down retry-after-ms=60000");
+		expect(result.errorRetryAfterMs).toBe(60_000);
+	});
+
 	it("restores terminal blocks that have no proxy stream events", async () => {
 		const finalizedContent: AssistantMessage["content"] = [
 			{ type: "thinking", thinking: "Search first.", thinkingSignature: "sig-1" },

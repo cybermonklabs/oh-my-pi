@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -274,7 +275,7 @@ async function runSharpshooterExtraction(
 		{ provider: model.provider, onAttempt: message => journal?.(message, input) },
 	);
 	if (response.stopReason === "error") {
-		throw new Error(response.errorMessage || "Sharpshooter extraction model error");
+		throw new Error(errorDisplayText(response) || "Sharpshooter extraction model error");
 	}
 
 	for (const block of response.content) {

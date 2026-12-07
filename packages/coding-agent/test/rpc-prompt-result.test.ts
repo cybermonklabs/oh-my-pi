@@ -611,7 +611,12 @@ describe("RpcPromptResults", () => {
 			results.settle(results.begin("failed"));
 			results.observe(
 				agentEnd([
-					assistant({ stopReason: "error", errorStatus: httpStatus, errorMessage: message + diagnostics }),
+					assistant({
+						stopReason: "error",
+						errorStatus: httpStatus,
+						errorMessage: message,
+						errorDisplayMessage: message + diagnostics,
+					}),
 				]),
 			);
 			await flushFrames();

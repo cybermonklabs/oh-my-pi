@@ -1657,13 +1657,13 @@ function streamCursorWithWireMode(
 				// Only a conversation an earlier request opened can be poisoned.
 				rotatedRejection = knownConversation;
 			}
-			applyFinalizeResult(output, result);
+			applyFinalizeResult(
+				output,
+				result,
+				error instanceof ConnectEndStreamError ? error.diagnosticMessage : undefined,
+			);
 			// The rejection is non-retriable on the poisoned id, but the fresh id is a different request.
 			if (rotatedRejection) output.errorId = AIError.create(AIError.Flag.Transient);
-			if (error instanceof ConnectEndStreamError) {
-				output.errorClassificationMessage = result.message;
-				output.errorMessage = error.diagnosticMessage;
-			}
 			stampTiming();
 			stream.push({ type: "error", reason: result.stopReason, error: output });
 			stream.end();

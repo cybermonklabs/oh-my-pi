@@ -4,7 +4,7 @@ import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
 import { isUsageLimitOutcome } from "../error/rate-limit";
 import type { ServiceTier } from "../types";
-import { extractProviderRetryHint } from "../utils/retry-after";
+import { extractProviderRetryHint, getHeadersFromError, getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
 import { raceSignal } from "./abort";
@@ -596,15 +596,14 @@ export class RateLimits implements LimitsApi {
 		const error = options?.error;
 		const status = AIError.status(error);
 		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+		const headerRetryAfterMs = options?.retryAfterMs ?? getRetryAfterMsFromHeaders(getHeadersFromError(error));
 		// A provider-controlled model id must match the provider and request before any mutation.
 		if (AIError.isMismatchedModelEntitlementDenial(error, provider, options?.modelId)) return { switched: false };
 		const modelPolicy = AIError.isModelEntitlementDenial(error, provider, options?.modelId);
 		const accountPolicy = modelPolicy || AIError.isAccountPolicyError(error);
-		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message))) {
-			// Thread the provider-specified reset window (e.g. Devin "Your limit
-			// will reset in 13 minutes") into the block duration so the credential
-			// is not reselected and hammered while the cap remains active.
-			const retryAfterMs = extractProviderRetryHint(provider, message, options?.baseUrl);
+		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message, headerRetryAfterMs))) {
+			// Keep the provider's body and header reset windows when blocking the credential.
+			const retryAfterMs = extractProviderRetryHint(provider, message, options?.baseUrl, headerRetryAfterMs);
 			const mark = await this.markReached(provider, sessionId, {
 				retryAfterMs,
 				providerTimed: retryAfterMs !== undefined,

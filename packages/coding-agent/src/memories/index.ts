@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import type * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -987,7 +988,7 @@ async function runStage1Job(options: {
 		});
 
 		if (response.stopReason === "error") {
-			return { kind: "failed", reason: response.errorMessage || "stage1 model error" };
+			return { kind: "failed", reason: errorDisplayText(response) || "stage1 model error" };
 		}
 		const parsed = parseResponseJsonObject(response);
 		if (!parsed) {
@@ -1114,7 +1115,7 @@ async function runConsolidationModel(options: {
 		effort: Effort.Medium,
 	});
 	if (response.stopReason === "error") {
-		throw new Error(response.errorMessage || "phase2 model error");
+		throw new Error(errorDisplayText(response) || "phase2 model error");
 	}
 	const parsed = parseResponseJsonObject(response);
 	if (!parsed) throw new Error("phase2 JSON parse failure");
