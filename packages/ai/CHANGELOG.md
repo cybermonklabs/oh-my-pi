@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Fixed side requests (`parentSessionId`, such as `/btw` and subagent progress probes) reading their parent's prompt cache cold through gateways that route a conversation to its cache by session id: the session headers, Claude `metadata.user_id`, the default prompt-cache key and OpenRouter `session_id`, and Factory Droid's `x-session-id`, `prompt_cache_key` and `safety_identifier` now carry the parent's id, while per-request ids keep the side request's own; the auth gateway's pi-native wire now forwards `parentSessionId`
 - Repaired tool calls where a GLM-style model dropped the `<arg_key>` opener of a following argument, so that argument no longer ends up inside the previous one ([#22066](https://github.com/can1357/oh-my-pi/pull/22066) by [@abilliontokens](https://github.com/abilliontokens))
 - Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
 - Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors

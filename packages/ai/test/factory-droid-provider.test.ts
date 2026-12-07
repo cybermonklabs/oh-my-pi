@@ -226,6 +226,23 @@ describe("Factory Droid completions wire (Droid Core)", () => {
 		},
 	);
 
+	it("sends a side request under its parent conversation's session id and cache key", async () => {
+		// Factory routes and caches a conversation by x-session-id and prompt_cache_key; a side
+		// request that sent its own id read its parent's prefix cold.
+		const { request: parent } = await factoryTurn(gptTerra(), responsesChunks("OK"), {
+			sessionId: "019fd-test-session",
+		});
+		const { request: side } = await factoryTurn(gptTerra(), responsesChunks("OK"), {
+			sessionId: "019fd-test-session:side:1",
+			parentSessionId: "019fd-test-session",
+		});
+
+		expect(side.headers["x-session-id"]).toBe(parent.headers["x-session-id"]);
+		expect(side.body.prompt_cache_key).toBe(parent.body.prompt_cache_key);
+		expect(side.body.safety_identifier).toBe(parent.body.prompt_cache_key);
+		expect(side.headers["x-assistant-message-id"]).not.toBe(parent.headers["x-assistant-message-id"]);
+	});
+
 	it("forwards payload replacement, response metadata and raw SSE observation through the wrapper", async () => {
 		const observed = { status: 0, chunks: [] as string[] };
 		const { result, request } = await factoryTurn(kimiK3(), completionsChunks("hooked", "kimi-k3"), {

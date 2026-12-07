@@ -329,6 +329,27 @@ describe("openai-responses cache affinity", () => {
 		expect(body.prompt_cache_key).toBe(cacheKey);
 	});
 
+	it("routes a side request by its parent while keeping its own request id", async () => {
+		const { headers, body } = await capture({
+			sessionId: "main-session:side:1",
+			parentSessionId: "main-session",
+		});
+
+		expect(headers.get("session-id")).toBe("main-session");
+		expect(headers.get("thread-id")).toBe("main-session");
+		expect(headers.get("x-client-request-id")).toBe("main-session:side:1");
+		expect(body.prompt_cache_key).toBe("main-session");
+	});
+
+	it("sets an OpenRouter side request's body session_id from its parent", async () => {
+		const { body } = await capture(
+			{ sessionId: "workflow-123:side:1", parentSessionId: "workflow-123" },
+			{ model: openRouterModel },
+		);
+
+		expect(body.session_id).toBe("workflow-123");
+	});
+
 	it("forwards textVerbosity through streamSimple to the text config", async () => {
 		const { body } = await capture({ textVerbosity: "low" }, { via: "simple" });
 

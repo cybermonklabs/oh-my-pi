@@ -95,6 +95,11 @@ describe("pi-native parseRequest", () => {
 		expect(parseOptions(options)).toEqual(options);
 	});
 
+	it("forwards a side request's parent conversation without replacing its own session id", () => {
+		const options = { sessionId: "parent-session:side:1", parentSessionId: "parent-session" };
+		expect(parseOptions(options)).toEqual(options);
+	});
+
 	it.each([
 		{ body: { context }, error: /modelId/ },
 		{ body: { modelId: "x" }, error: /context/ },
@@ -118,6 +123,10 @@ describe("pi-native gateway route", () => {
 		{ name: "statefulResponses false", options: { promptCacheKey: "bench-cache-pair", statefulResponses: false } },
 		// Dropping the flag would silently re-enable thinking on a gateway-routed side turn.
 		{ name: "a forced reasoning-off", options: { reasoning: Effort.Medium, forceReasoningOff: true } },
+		{
+			name: "a side request's parent cache affinity",
+			options: { sessionId: "parent-session:side:1", parentSessionId: "parent-session" },
+		},
 	])("delivers $name to the provider stream", async ({ options }) => {
 		await using gw = await startMockGateway({
 			provider: "openrouter",

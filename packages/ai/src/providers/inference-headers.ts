@@ -24,19 +24,17 @@ export interface InferenceHeaderOptions {
 	protocol: "anthropic" | "google" | "openai";
 	sessionId?: string;
 	/**
-	 * Shared prompt-cache affinity key (see {@link resolveOpenCodeGoCacheAffinity}).
-	 * Carried only by `x-opencode-session` on the `opencode-go` backend;
-	 * protocol-native session headers and every other backend keep `sessionId`.
-	 */
-	cacheAffinity?: string;
-	/**
-	 * Conversation a side request branches from (`parentSessionId`). OpenCode's
-	 * `x-opencode-session` routes by it so the side request lands on the
-	 * worker holding the parent's prompt cache; every other session header
-	 * keeps {@link sessionId}. {@link cacheAffinity} still wins on Go. The
-	 * generic `x-session-id` fallback routes by it too, for the same reason.
+	 * Conversation a side request branches from. Session headers that route a
+	 * conversation to its prompt cache carry it in place of {@link sessionId};
+	 * per-request ids (`x-client-request-id`) keep {@link sessionId}.
 	 */
 	parentSessionId?: string;
+	/**
+	 * Shared prompt-cache affinity key (see {@link resolveOpenCodeGoCacheAffinity}).
+	 * Carried only by `x-opencode-session` on the `opencode-go` backend;
+	 * protocol-native session headers and every other backend keep the conversation id.
+	 */
+	cacheAffinity?: string;
 	/**
 	 * Model compat. A session header it declares (KDL `session-header` or
 	 * `prompt-cache-session-header`) is the host's own affinity header, so the
@@ -81,6 +79,19 @@ export function resolveOpenCodeGoCacheAffinity(
 	// An empty key must never replace a known real conversation header.
 	if (!promptCacheKey) return undefined;
 	return resolveCatalogPolicy(model).sharedPromptCache === true ? promptCacheKey : undefined;
+}
+
+/**
+ * The conversation id a request presents to gateways and providers: a side
+ * request's parent (`parentSessionId`), else its own `sessionId`. Gateways and
+ * providers route a conversation's requests to its prompt cache by this id, so
+ * a side request that reads its parent's cached prefix must present the
+ * parent's. The side request's own `sessionId` keeps its provider state apart.
+ */
+export function conversationSessionId(
+	options: { sessionId?: string; parentSessionId?: string } | undefined,
+): string | undefined {
+	return options?.parentSessionId ?? options?.sessionId;
 }
 
 /** Set a header unless the map already contains that field under any casing. */
@@ -138,47 +149,46 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 
 	const isOpenCode = backend === "opencode-go" || backend === "opencode-zen";
 	const sessionId = options.sessionId;
+	const conversation = conversationSessionId(options);
 	// The conversation id and the explicit cache key are independently
 	// optional: a Go sibling lane can carry its family affinity with no
 	// conversation session in hand (V1 compaction, direct client-options
 	// builds), while every other lane still needs the conversation id.
-	if (!sessionId && !options.cacheAffinity) return;
+	if (!conversation && !options.cacheAffinity) return;
 
-	if (sessionId) {
+	if (conversation) {
 		// A host with its own session header gets only that. Every other OpenAI-
 		// or Anthropic-protocol host also gets `x-session-id`, which most
 		// gateways and proxies route on; a caller-set value wins.
 		let hostHeader = isOpenCode || declaresSessionHeader(options.compat);
 		if (options.protocol === "anthropic") {
-			setHeader(headers, "X-Claude-Code-Session-Id", sessionId);
+			setHeader(headers, "X-Claude-Code-Session-Id", conversation);
 			// Official Anthropic keeps Claude Code's exact header set.
 			hostHeader ||= backend === "anthropic";
 		} else if (options.protocol === "openai" && backend === "openai") {
 			// codex-rs `build_session_headers` sends hyphenated ids on every auth
 			// path, API key included; a root thread's session and thread ids coincide.
-			setHeader(headers, OPENAI_HEADERS.SESSION_ID, sessionId);
-			setHeader(headers, OPENAI_HEADERS.THREAD_ID, sessionId);
-			setHeader(headers, "x-client-request-id", sessionId);
+			setHeader(headers, OPENAI_HEADERS.SESSION_ID, conversation);
+			setHeader(headers, OPENAI_HEADERS.THREAD_ID, conversation);
+			setHeader(headers, "x-client-request-id", sessionId ?? conversation);
 			hostHeader = true;
 		} else if (backend === "openai-codex") {
 			// The Codex transport sets codex-rs's session headers itself.
 			hostHeader = true;
 		}
 		if (!hostHeader && options.protocol !== "google") {
-			setHeaderIfAbsent(headers, GENERIC_SESSION_HEADER, options.parentSessionId ?? sessionId);
+			setHeaderIfAbsent(headers, GENERIC_SESSION_HEADER, conversation);
 		}
 		// e.g. Copilot's `/v1/messages` answers `msg_blocked` without `X-Client-Session-Id` (#20678).
 		const additive = additiveSessionHeader(options.compat);
-		if (additive) setHeaderIfAbsent(headers, additive, sessionId);
+		if (additive) setHeaderIfAbsent(headers, additive, conversation);
 	}
 
 	if (isOpenCode) {
 		setHeaderIfAbsent(headers, "User-Agent", USER_AGENT);
 		// Go's session header doubles as the gateway's cache-affinity handle:
 		// opted-in sibling lanes (see resolveOpenCodeGoCacheAffinity) share one
-		// task cache key there; side requests ride their parent conversation's
-		// id; every other lane keeps the conversation id.
-		const conversation = options.parentSessionId ?? sessionId;
+		// task cache key there; every other lane keeps the conversation id.
 		const goSession = backend === "opencode-go" ? (options.cacheAffinity ?? conversation) : conversation;
 		if (goSession) setHeader(headers, "x-opencode-session", goSession);
 	}

@@ -161,7 +161,7 @@ import {
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
 import { getOpenAIPromptCacheKey } from "./openai-shared";
-import { applyInferenceHeaders } from "./inference-headers";
+import { applyInferenceHeaders, conversationSessionId } from "./inference-headers";
 import {
 	type DemotedReasoningOptions,
 	hasAnthropicMessageControls,
@@ -673,7 +673,7 @@ export type AnthropicClientOptionsArgs = {
 	fetch?: FetchImpl;
 	maxRetryDelayMs?: number;
 	sessionId?: string;
-	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
+	/** Parent conversation of a side request; routes session-affinity headers (see `applyInferenceHeaders`). */
 	parentSessionId?: string;
 	/** Working-identity cache key for this credential+host; undefined off the Copilot path. */
 	copilotCacheKey?: string;
@@ -4091,7 +4091,7 @@ function buildParams(
 			isOAuthToken ? servingAccountId : undefined,
 		),
 		isOAuthToken,
-		options?.sessionId,
+		conversationSessionId(options),
 		readAnthropicMetadataAccountId(options?.metadata) ?? servingAccountId,
 	);
 
