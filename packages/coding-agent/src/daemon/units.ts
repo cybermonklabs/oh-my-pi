@@ -64,6 +64,8 @@ const RESTART_STABLE_MS = 30_000;
 const MAX_TERMINAL_UNITS_PER_SCOPE = 10;
 /** How often a detached unit's log and liveness are polled. */
 const DETACHED_POLL_MS = 250;
+/** Maximum delay between retries of a unit record whose store write failed. */
+const PERSIST_RETRY_MAX_MS = 5_000;
 /** How often an unleased unit that reports in-flight work is re-checked for idleness. */
 const BUSY_RECHECK_MS = 1_000;
 /** Store meta key: fds the previous image kept across its re-exec, claimed by restored units or closed. */
@@ -113,7 +115,7 @@ interface ProcRuntime {
 	child?: ManagedChild;
 	pty?: PtySession;
 	/** Detached launch of this daemon image; absent for a re-adopted one. */
-	detached?: { exited: boolean };
+	detached?: { exited: boolean; child: Bun.Subprocess };
 	stopRequested: boolean;
 	/** Why the pending stop was requested; becomes `exitReason` when the process exits without its own error. */
 	stopReason?: string;
@@ -127,10 +129,24 @@ interface ProcRuntime {
 	notify?: { tap: TextTap; notifier: OutputNotifier };
 	restartTimer?: NodeJS.Timeout;
 	consecutiveFailures: number;
+	/** This generation's launch on the monotonic clock; absent after recovery. */
+	launchedAt?: number;
+	/** A stop that could not pin its target, retried without ever signalling a bare pid. */
+	pendingKill?: PendingKill;
 	terminalSettled?: Promise<void>;
 	/** Serializes detached log reads so no byte is tracked twice. */
 	detachedRead?: Promise<void>;
 	monitoring: boolean;
+}
+
+interface PendingKill {
+	target: { pid: number; processStart?: string };
+	launch: number;
+	gracefulMs: number;
+	timeoutMs: number;
+	/** A previous daemon's non-surviving generation must be reaped, not restarted. */
+	reap?: { completion: boolean };
+	attempt?: Promise<boolean>;
 }
 
 interface ModuleRuntime {
@@ -166,6 +182,8 @@ interface UnitEntry {
 	/** Resolves when the unit is ready (or failed to be). */
 	ready: Promise<void>;
 	childFds?: StoredChildFds;
+	/** Failed writes are retried even after the unit settles, until the store accepts them. */
+	persistFailure?: { failures: number; timer: NodeJS.Timeout };
 }
 
 function isTerminal(state: UnitSnapshot["state"]): boolean {
@@ -469,13 +487,70 @@ function syncReadyPending(entry: UnitEntry): void {
 	entry.snapshot.readyPending = pending.length > 0 ? pending : undefined;
 }
 
+type DaemonPin = { kind: "pinned"; process: Process } | { kind: "unpinned" } | { kind: "gone" };
+
+/**
+ * A failed pin is not evidence of exit: descriptor exhaustion can prevent it.
+ * Only a matching kernel start mark authorizes a signal. Legacy records with
+ * no mark remain live but unpinned until their pid is no longer present.
+ */
+function pinDaemon(target: { pid?: number; processStart?: string }): DaemonPin {
+	if (target.pid === undefined) return { kind: "gone" };
+	const ref = Process.fromPid(target.pid);
+	if (ref) {
+		if (ref.status() !== "running") return { kind: "gone" };
+		const mark = ref.startMark;
+		if (target.processStart === undefined || mark === null) return { kind: "unpinned" };
+		if (mark !== target.processStart) return { kind: "gone" };
+		return { kind: "pinned", process: ref };
+	}
+	try {
+		process.kill(target.pid, 0);
+		return { kind: "unpinned" };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// ESRCH proves exit; EPERM cannot be a child of this daemon's user.
+		return { kind: code === "ESRCH" || code === "EPERM" ? "gone" : "unpinned" };
+	}
+}
+
+/** An incomplete walk has already signalled the readable tree and its process group. */
+function signalDaemonTree(target: Process, signal: number, name: string): void {
+	try {
+		target.killTree(signal);
+	} catch (error) {
+		logger.warn("Daemon signalled, but part of its process tree could not be read", {
+			name,
+			error: errorMessage(error),
+		});
+	}
+}
+
+const PARTLY_SIGNALLED = "but one the walk could not read may not have been";
+
+/** A refusal fails the stop; an incomplete walk is tolerated only after the root exited. */
+async function terminateDaemonTree(
+	target: Process,
+	gracefulMs: number,
+	timeoutMs: number,
+	name: string,
+): Promise<void> {
+	try {
+		await target.terminate({ group: true, gracefulMs, timeoutMs });
+	} catch (error) {
+		const message = errorMessage(error);
+		if (!message.includes(PARTLY_SIGNALLED) || target.status() === "running") throw error;
+		logger.warn("Daemon stopped, but part of its process tree could not be read", { name, error: message });
+	}
+}
+
 /**
  * Stop a process the daemon adopted rather than launched: TERM its tree, then SIGKILL its whole
  * family. Its process group is never signalled as such: unlike a launched unit's process it need
  * not lead one, and the group it is in may be its launcher's.
  */
 async function terminateAdopted(target: Process, timeoutMs: number): Promise<void> {
-	target.killTree(os.constants.signals.SIGTERM);
+	signalDaemonTree(target, os.constants.signals.SIGTERM, String(target.pid));
 	if (await target.waitForExit({ timeoutMs })) return;
 	killProcessFamily([target.pid]);
 }
@@ -598,6 +673,11 @@ export class UnitTable {
 
 	// ── ops ────────────────────────────────────────────────────────────────
 
+	/** Refresh before serving a list; `list` itself also serves synchronous board readers. */
+	async refresh(): Promise<void> {
+		await Promise.all([...this.#units.values()].map(entry => this.#refreshDetached(entry)));
+	}
+
 	list(operation: Op<"list">): DaemonResults["list"] {
 		const active: UnitSnapshot[] = [];
 		const terminal: UnitSnapshot[] = [];
@@ -675,7 +755,13 @@ export class UnitTable {
 			}
 		}
 		this.#assertNotDetached(entry);
-		return { unit: copySnapshot(entry.snapshot), lease, created };
+		const launchedAt = entry.procRuntime?.launchedAt;
+		return {
+			unit: copySnapshot(entry.snapshot),
+			lease,
+			created,
+			launchedMsAgo: launchedAt === undefined ? undefined : performance.now() - launchedAt,
+		};
 	}
 
 	release(connection: UnitConnection, leaseId: string): DaemonResults["release"] {
@@ -868,10 +954,13 @@ export class UnitTable {
 				if (operation.signal === "SIGINT") runtime.pty.write("\u0003");
 				else runtime.pty.kill();
 			} else {
-				const pid = entry.snapshot.pids[0];
-				const processRef = pid === undefined ? null : Process.fromPid(pid);
-				if (!processRef) throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
-				processRef.killTree(SIGNAL_NUMBER[operation.signal]);
+				this.#refreshMark(entry);
+				const pin = pinDaemon({ pid: entry.snapshot.pids[0], processStart: entry.snapshot.processStart });
+				if (pin.kind === "unpinned") {
+					throw new Error(`Unit ${entry.snapshot.key} runs, but cannot be pinned to signal it now`);
+				}
+				if (pin.kind === "gone") throw new Error(`Unit ${entry.snapshot.key} process is unavailable`);
+				signalDaemonTree(pin.process, SIGNAL_NUMBER[operation.signal], entry.snapshot.key);
 			}
 		}
 		return { unit: copySnapshot(entry.snapshot) };
@@ -1087,6 +1176,7 @@ export class UnitTable {
 		this.#shuttingDown = true;
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
+			clearTimeout(entry.persistFailure?.timer);
 			if (this.#releaseForExit(entry)) continue;
 			if (isTerminal(entry.snapshot.state)) continue;
 			const survive = entry.snapshot.policy.survive;
@@ -1209,6 +1299,7 @@ export class UnitTable {
 		this.#shuttingDown = true;
 		// Deleting the current Map entry while iterating is safe.
 		for (const entry of this.#units.values()) {
+			clearTimeout(entry.persistFailure?.timer);
 			if (this.#releaseForExit(entry)) continue;
 			const runtime = entry.procRuntime;
 			if (entry.moduleRuntime) {
@@ -1238,6 +1329,7 @@ export class UnitTable {
 			await runtime?.log?.close();
 		}
 		await this.#disposeModules();
+		for (const entry of this.#units.values()) clearTimeout(entry.persistFailure?.timer);
 	}
 
 	/**
@@ -1595,6 +1687,7 @@ export class UnitTable {
 		snapshot.command = target.args().join(" ") || undefined;
 		snapshot.state = "running";
 		snapshot.pids = [pid];
+		snapshot.processStart = target.startMark ?? undefined;
 		entry.pidStartedAt = target.startTime() ?? undefined;
 		snapshot.startedAt = entry.pidStartedAt ?? snapshot.createdAt;
 		const files = processOutputFiles(pid);
@@ -1641,6 +1734,7 @@ export class UnitTable {
 		const id = entry.snapshot.id;
 		if (this.#units.get(id) !== entry) return;
 		if (entry.externalConnection === undefined) this.#store.deleteUnit(id);
+		clearTimeout(entry.persistFailure?.timer);
 		clearTimeout(entry.idleTimer);
 		entry.idleTimer = undefined;
 		entry.snapshot.idleAt = undefined;
@@ -1822,11 +1916,13 @@ export class UnitTable {
 		snapshot.generation = crypto.randomUUID();
 		snapshot.state = proc.ready ? "starting" : "running";
 		snapshot.startedAt = Date.now();
+		runtime.launchedAt = performance.now();
 		snapshot.readyAt = undefined;
 		snapshot.exitedAt = undefined;
 		snapshot.exitCode = undefined;
 		snapshot.exitReason = undefined;
 		snapshot.pids = [];
+		snapshot.processStart = undefined;
 		snapshot.readyMatch = undefined;
 		snapshot.outputBytes = 0;
 		snapshot.supervised = true;
@@ -1858,6 +1954,7 @@ export class UnitTable {
 
 	#setPid(entry: UnitEntry, pid: number): void {
 		entry.snapshot.pids = [pid];
+		entry.snapshot.processStart = Process.fromPid(pid)?.startMark ?? undefined;
 		entry.pidStartedAt = processStartTime(pid);
 		this.#transition(entry);
 	}
@@ -1979,7 +2076,7 @@ export class UnitTable {
 				...DAEMON_SPAWN_OPTIONS,
 			});
 			child.unref();
-			const state = { exited: false };
+			const state = { exited: false, child };
 			runtime.detached = state;
 			this.#setPid(entry, child.pid);
 			void child.exited.then(
@@ -2005,7 +2102,7 @@ export class UnitTable {
 				while (!this.#shuttingDown && launch === runtime.launch && !isSettled(entry.snapshot.state)) {
 					await Bun.sleep(DETACHED_POLL_MS);
 					if (this.#shuttingDown || launch !== runtime.launch) return;
-					await this.#refreshDetached(entry);
+					await this.#refreshDetached(entry, "poll");
 				}
 			} finally {
 				runtime.monitoring = false;
@@ -2169,16 +2266,99 @@ export class UnitTable {
 		}
 	}
 
-	/** Catch up a detached unit's output and notice its exit when no process handle reports it. */
-	async #refreshDetached(entry: UnitEntry): Promise<void> {
+	/** Refresh identity, deferred stops and output; request-triggered writes bypass retry backoff. */
+	async #refreshDetached(entry: UnitEntry, retry: "request" | "poll" = "request"): Promise<void> {
+		if (retry === "request" && entry.persistFailure) this.#persist(entry);
 		const runtime = entry.procRuntime;
-		if (!runtime || entry.snapshot.policy.survive !== "detached" || isSettled(entry.snapshot.state)) return;
+		if (!runtime || isSettled(entry.snapshot.state)) return;
+		this.#refreshMark(entry);
+		if (runtime.pendingKill && (await this.#retryPendingKill(entry, runtime.pendingKill))) return;
+		if (entry.snapshot.policy.survive !== "detached") return;
 		const launch = runtime.launch;
 		await this.#readDetachedOutput(entry, launch);
 		if (launch !== runtime.launch || (runtime.detached && !runtime.detached.exited)) return;
-		const pid = entry.snapshot.pids[0];
-		if (pid !== undefined && isSameProcess(pid, entry.pidStartedAt)) return;
+		if (pinDaemon({ pid: entry.snapshot.pids[0], processStart: entry.snapshot.processStart }).kind !== "gone") return;
 		await this.#settleProc(entry, launch);
+	}
+
+	/** Recover a missing mark only while an unexited child still belongs to this daemon. */
+	#refreshMark(entry: UnitEntry): void {
+		const snapshot = entry.snapshot;
+		const runtime = entry.procRuntime!;
+		const pid = snapshot.pids[0];
+		if (snapshot.processStart !== undefined || pid === undefined) return;
+		const child = runtime.child;
+		const detached = runtime.detached;
+		const ownChild =
+			(child?.pid === pid && child.running) ||
+			(detached?.child.pid === pid && detached.child.exitCode === null && detached.child.signalCode === null);
+		if (!ownChild) return;
+		const target = Process.fromPid(pid);
+		if (!target || target.ppid !== process.pid || target.status() !== "running") return;
+		const mark = target.startMark;
+		if (mark === null) return;
+		snapshot.processStart = mark;
+		const pending = runtime.pendingKill;
+		if (pending?.launch === runtime.launch && pending.target.pid === pid) pending.target.processStart ??= mark;
+		this.#persist(entry);
+	}
+
+	#retryPendingKill(entry: UnitEntry, pending: PendingKill): Promise<boolean> {
+		pending.attempt ??= this.#attemptPendingKill(entry, pending).finally(() => {
+			pending.attempt = undefined;
+		});
+		return pending.attempt;
+	}
+
+	async #attemptPendingKill(entry: UnitEntry, pending: PendingKill): Promise<boolean> {
+		const runtime = entry.procRuntime!;
+		if (pending.launch !== runtime.launch || entry.removedByDetach) return false;
+		const pin = pinDaemon(pending.target);
+		if (pin.kind === "unpinned") return true;
+		if (pin.kind === "pinned") {
+			try {
+				if (entry.snapshot.adopted) await terminateAdopted(pin.process, pending.gracefulMs);
+				else await terminateDaemonTree(pin.process, pending.gracefulMs, pending.timeoutMs, entry.snapshot.key);
+			} catch (error) {
+				logger.warn("Daemon kill refused; it stays pending", {
+					name: entry.snapshot.key,
+					error: errorMessage(error),
+				});
+				return true;
+			}
+			if (pin.process.status() === "running") return true;
+		}
+		if (pending.launch !== runtime.launch || runtime.pendingKill !== pending) return false;
+		runtime.pendingKill = undefined;
+		if (pending.reap) this.#reapRecovered(entry, pending.reap.completion);
+		else await this.#settleProc(entry, runtime.launch);
+		return true;
+	}
+
+	#reapRecovered(entry: UnitEntry, completion: boolean): void {
+		if (isTerminal(entry.snapshot.state)) return;
+		const snapshot = entry.snapshot;
+		snapshot.state = "exited";
+		snapshot.pids = [];
+		snapshot.processStart = undefined;
+		snapshot.exitedAt = Date.now();
+		snapshot.exitReason = "daemon exited";
+		snapshot.readyPending = undefined;
+		entry.pidStartedAt = undefined;
+		entry.procRuntime!.stopRequested = true;
+		const owner = snapshot.owner;
+		if (completion && owner && entry.completion.capable && entry.pendingCompletions.length === 0) {
+			const event: DaemonCompletionEvent = {
+				ev: "completed",
+				completionId: crypto.randomUUID(),
+				owner,
+				unit: copySnapshot(snapshot),
+			};
+			entry.pendingCompletions.push(event);
+			this.#ownerConnections.get(owner)?.connection.send(event);
+		}
+		this.#transition(entry);
+		this.#onLivenessChange();
 	}
 
 	async #pollPort(entry: UnitEntry, launch: number, ready: DaemonReadySpec): Promise<void> {
@@ -2222,6 +2402,7 @@ export class UnitTable {
 		runtime.detached = undefined;
 		const snapshot = entry.snapshot;
 		snapshot.pids = [];
+		snapshot.processStart = undefined;
 		snapshot.exitedAt = Date.now();
 		snapshot.exitCode = exitCode;
 		snapshot.exitReason = error ?? (runtime.stopRequested ? runtime.stopReason : undefined);
@@ -2235,7 +2416,8 @@ export class UnitTable {
 		const restart = snapshot.policy.restart;
 		const shouldRestart = !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
 		if (shouldRestart && !this.#shuttingDown) {
-			const uptime = Date.now() - snapshot.startedAt;
+			const uptime =
+				runtime.launchedAt === undefined ? Date.now() - snapshot.startedAt : performance.now() - runtime.launchedAt;
 			runtime.consecutiveFailures = uptime >= RESTART_STABLE_MS ? 0 : runtime.consecutiveFailures + 1;
 			snapshot.restartCount++;
 			snapshot.readyAt = undefined;
@@ -2354,15 +2536,35 @@ export class UnitTable {
 		entry.snapshot.state = "stopping";
 		this.#transition(entry);
 		const pid = entry.snapshot.pids[0];
-		const processRef = pid === undefined ? null : Process.fromPid(pid);
-		if (processRef && entry.snapshot.adopted) await terminateAdopted(processRef, timeoutMs);
-		else if (processRef)
-			await processRef.terminate({ group: true, gracefulMs: timeoutMs, timeoutMs: timeoutMs + 1_000 });
-		else runtime.pty?.kill();
+		const pin = pinDaemon({ pid, processStart: entry.snapshot.processStart });
+		if (pin.kind === "pinned") {
+			if (entry.snapshot.adopted) await terminateAdopted(pin.process, timeoutMs);
+			else await terminateDaemonTree(pin.process, timeoutMs, timeoutMs + 1_000, entry.snapshot.key);
+		} else if (runtime.pty) {
+			runtime.pty.kill();
+		} else if (pin.kind === "unpinned" && pid !== undefined) {
+			runtime.pendingKill ??= {
+				target: { pid, processStart: entry.snapshot.processStart },
+				launch: runtime.launch,
+				gracefulMs: timeoutMs,
+				timeoutMs: timeoutMs + 1_000,
+			};
+			this.#monitorDetached(entry, runtime.launch);
+		} else if (pin.kind === "gone" && !runtime.child && !runtime.detached) {
+			// No handle of this image reports the exit: the pid is proven gone.
+			await this.#settleProc(entry, runtime.launch);
+		}
 		const settled = await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs + 1_000);
 		if (!settled && runtime.pty) runtime.pty.kill();
-		if (!settled && !isTerminal(entry.snapshot.state)) {
-			// A process this image cannot wait on (re-adopted after a crash) settles once it is gone.
+		// A timed-out stop is not evidence that the process exited: an unpinned
+		// one stays stopping until a monitor refresh pins it. Only a pid proven
+		// gone settles here.
+		if (
+			!settled &&
+			!isTerminal(entry.snapshot.state) &&
+			!runtime.pendingKill &&
+			pinDaemon({ pid: entry.snapshot.pids[0], processStart: entry.snapshot.processStart }).kind === "gone"
+		) {
 			await this.#settleProc(entry, runtime.launch);
 		}
 	}
@@ -2374,6 +2576,7 @@ export class UnitTable {
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} cannot be restarted`);
 		if (!entry.proc) throw new Error(`Service ${entry.snapshot.key} was adopted and has no command to restart`);
 		await this.#stopEntry(entry, 2_000, "restarting");
+		if (!isTerminal(entry.snapshot.state)) throw new Error(`Service ${entry.snapshot.key} did not stop`);
 		await runtime.log?.close();
 		runtime.log =
 			entry.snapshot.policy.survive === "detached"
@@ -2483,11 +2686,8 @@ export class UnitTable {
 		this.#byIdentity.set(identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key), entry);
 		const runtime = entry.procRuntime;
 		const pid = stored.snapshot.pids[0] ?? stored.pid;
-		const alive =
-			wasLive &&
-			stored.snapshot.state !== "stopping" &&
-			pid !== undefined &&
-			isSameProcess(pid, stored.pidStartedAt);
+		const pin = wasLive ? pinDaemon({ pid, processStart: entry.snapshot.processStart }) : ({ kind: "gone" } as const);
+		const alive = wasLive && stored.snapshot.state !== "stopping" && pin.kind !== "gone";
 		if (alive && survive === "detached") {
 			if (stored.snapshot.state === "restarting") entry.snapshot.state = proc?.ready ? "starting" : "running";
 			// The saved offset lags what the last daemon reported: read to the end before arming notify.
@@ -2507,7 +2707,11 @@ export class UnitTable {
 			this.#persist(entry);
 			return;
 		}
-		if (alive && survive === "exec" && this.#resumed && stored.childFds) {
+		// A record from a build before start marks falls back to its start time.
+		const sameExecProcess =
+			pin.kind === "pinned" ||
+			(entry.snapshot.processStart === undefined && pid !== undefined && isSameProcess(pid, stored.pidStartedAt));
+		if (alive && sameExecProcess && pid !== undefined && survive === "exec" && this.#resumed && stored.childFds) {
 			if (await this.#adoptExec(entry, stored.childFds, pid)) return;
 		}
 		if (survive === "exec" && this.#resumed && stored.snapshot.state === "restarting") {
@@ -2518,28 +2722,18 @@ export class UnitTable {
 			);
 			return;
 		}
-		if (wasLive && pid !== undefined && isSameProcess(pid, stored.pidStartedAt)) {
-			const target = Process.fromPid(pid);
-			if (target && stored.snapshot.adopted) await terminateAdopted(target, 500);
-			else await target?.terminate({ group: true, gracefulMs: 500, timeoutMs: 2_000 });
-		}
-		if (wasLive) {
-			entry.snapshot.state = "exited";
-			entry.snapshot.pids = [];
-			entry.snapshot.exitedAt = Date.now();
-			entry.snapshot.exitReason = "daemon exited";
-			entry.snapshot.readyPending = undefined;
-			entry.pidStartedAt = undefined;
-			runtime.stopRequested = true;
-			const owner = stored.owner;
-			if (owner && entry.completion.capable && entry.pendingCompletions.length === 0) {
-				entry.pendingCompletions.push({
-					ev: "completed",
-					completionId: crypto.randomUUID(),
-					owner,
-					unit: copySnapshot(entry.snapshot),
-				});
-			}
+		if (wasLive && pid !== undefined && pin.kind !== "gone") {
+			runtime.pendingKill = {
+				target: { pid, processStart: entry.snapshot.processStart },
+				launch: runtime.launch,
+				gracefulMs: 500,
+				timeoutMs: 2_000,
+				reap: { completion: stored.snapshot.state !== "stopping" },
+			};
+			await this.#retryPendingKill(entry, runtime.pendingKill);
+			if (!isTerminal(entry.snapshot.state)) this.#monitorDetached(entry, runtime.launch);
+		} else if (wasLive) {
+			this.#reapRecovered(entry, stored.snapshot.state !== "stopping");
 		} else {
 			runtime.stopRequested = true;
 		}
@@ -2559,6 +2753,7 @@ export class UnitTable {
 				const child = adoptChild({
 					pid,
 					startedAt: entry.pidStartedAt ?? processStartTime(pid) ?? Date.now(),
+					processStart: entry.snapshot.processStart,
 					stdin: fds.stdin,
 					stdout: fds.stdout,
 					stderr: fds.stderr,
@@ -2736,6 +2931,7 @@ export class UnitTable {
 	#persist(entry: UnitEntry): void {
 		if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) return;
 		const snapshot = entry.snapshot;
+		clearTimeout(entry.persistFailure?.timer);
 		try {
 			this.#store.saveUnit({
 				id: snapshot.id,
@@ -2755,8 +2951,21 @@ export class UnitTable {
 				completion: entry.completion,
 				pendingCompletions: entry.pendingCompletions,
 			});
+			const failed = entry.persistFailure;
+			entry.persistFailure = undefined;
+			if (failed) {
+				logger.warn("Persisted daemon unit again", { id: snapshot.id, failedWrites: failed.failures });
+			}
 		} catch (error) {
-			logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });
+			const failures = (entry.persistFailure?.failures ?? 0) + 1;
+			const delay = Math.min(PERSIST_RETRY_MAX_MS, 100 * 2 ** Math.min(failures - 1, 6));
+			const timer = setTimeout(() => {
+				if (!this.#shuttingDown) this.#persist(entry);
+			}, delay);
+			timer.unref();
+			entry.persistFailure = { failures, timer };
+			if (failures === 1)
+				logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });
 		}
 	}
 }

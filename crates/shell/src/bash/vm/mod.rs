@@ -223,50 +223,85 @@ impl Default for ShellInit {
 /// A script to run ([`Shell::submit`]).
 pub struct Script {
 	/// Source bytes.
-	pub source:          Arc<[u8]>,
+	pub source:           Arc<[u8]>,
 	/// Where they came from (diagnostic prefixes, events).
-	pub origin:          Origin,
+	pub origin:           Origin,
 	/// Mode to parse and run in; the vproc's mode before the run comes
 	/// back when it ends (`None`: the shell's current mode, which an
 	/// `emulate` in the script changes for later runs too).
-	pub mode:            Option<ModeId>,
+	pub mode:             Option<ModeId>,
 	/// Positional parameters for the script, replacing the inherited current
 	/// positional scope in a new subshell without changing its caller.
-	pub args:            Option<Vec<BString>>,
+	pub args:             Option<Vec<BString>>,
 	/// Which virtual process runs it.
-	pub vproc:           VprocSel,
+	pub vproc:            VprocSel,
 	/// Opaque host tag, echoed in `RunStart`.
-	pub tag:             u64,
+	pub tag:              u64,
 	/// Working directory for the run.
-	pub cwd:             Option<BString>,
+	pub cwd:              Option<BString>,
 	/// Exported variables for the run.
-	pub env:             Vec<(BString, BString)>,
+	pub env:              Vec<(BString, BString)>,
 	/// Changes to inherited non-shell environment entries for a new subshell.
 	/// A `None` name clears them; otherwise `None` removes and `Some` sets.
-	pub foreign_env:     Vec<(Option<BString>, Option<BString>)>,
+	pub foreign_env:      Vec<(Option<BString>, Option<BString>)>,
 	/// Shell variable names whose inherited bindings must not be exported in
 	/// the new subshell, including bindings hidden by local scopes.
-	pub unexport_env:    Vec<BString>,
-	/// Immutable source input for a new subshell and its children only.
-	/// Host-owned, like its stdio files; not part of a restored image.
-	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	pub unexport_env:     Vec<BString>,
+	/// On Unix, the host hears of an `exec` replacing the run's vproc that
+	/// the system refuses because the command line is too long (`E2BIG`,
+	/// `ENAMETOOLONG`): the shell prints nothing for it, the run ends with
+	/// status 126, and [`Shell::exec_refusal`] has the error. A callout can
+	/// then retry with fewer arguments (`xargs`). A tool the run calls hears
+	/// of it as well ([`ToolCall::too_long_to_caller`]) and hands such a
+	/// refusal of its own command up the same way ([`CallOutcome::TooLong`]).
+	/// Set it only for a script that runs nothing before that `exec` or tool
+	/// (a callout's generated `exec` of a program, or its call of `timeout`,
+	/// `nohup`, `env` or `ifne`, in a subshell with [`Script::as_program`];
+	/// the `exec` of the program `timeout` or `nohup` runs): a retry would
+	/// run all of it again.
+	pub too_long_to_host: bool,
+	/// With [`Script::too_long_to_host`], the host hears of every other
+	/// refusal of that `exec` too (`EACCES`, `ENOENT` of a `#!` interpreter,
+	/// `ENAMETOOLONG` of a path), and of an `exec` that found nothing to run
+	/// (`ENOENT`; `EACCES` for a directory), the same way: nothing printed,
+	/// status 126 (127 for `ENOENT`), [`Shell::exec_refusal`] has the error.
+	/// `ENOEXEC` is no refusal: the file runs as a script. Set it only for an
+	/// `exec` whose host reports a command it cannot run in its own words:
+	/// `env`'s callout, and the `exec` of the program `timeout` or `nohup`
+	/// runs (coreutils' `failed to run command`).
+	pub refusals_to_host: bool,
+	/// The new subshell stands for a program the caller started (a callout
+	/// running a utility's command), whose children never see the caller's
+	/// shell-only state. It starts with none of the caller's functions (its
+	/// exported ones reach programs in the environment, as `BASH_FUNC_`
+	/// entries, and can no longer be called), aliases or DEBUG, ERR and
+	/// RETURN traps (even under `functrace` or `errtrace`), with `xtrace`
+	/// off and every builtin enabled. What the subshell defines or sets
+	/// itself is its own, as in any shell: a function its command defines
+	/// runs, a `trap` it sets fires.
+	pub as_program:       bool,
+	/// Immutable source input for this subshell and its children.
+	pub source_snapshot:  Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 }
 
 impl Script {
 	/// A command script (`-c` semantics) on the root vproc.
 	pub fn command(source: impl Into<Arc<[u8]>>) -> Self {
 		Self {
-			source:          source.into(),
-			origin:          Origin::Command,
-			mode:            None,
-			args:            None,
-			vproc:           VprocSel::Root,
-			tag:             0,
-			cwd:             None,
-			env:             Vec::new(),
-			foreign_env:     Vec::new(),
-			unexport_env:    Vec::new(),
-			source_snapshot: None,
+			source:           source.into(),
+			origin:           Origin::Command,
+			mode:             None,
+			args:             None,
+			vproc:            VprocSel::Root,
+			tag:              0,
+			cwd:              None,
+			env:              Vec::new(),
+			foreign_env:      Vec::new(),
+			unexport_env:     Vec::new(),
+			too_long_to_host: false,
+			refusals_to_host: false,
+			as_program:       false,
+			source_snapshot:  None,
 		}
 	}
 }
@@ -352,25 +387,31 @@ pub enum Step {
 #[derive(Clone, Debug)]
 pub struct ToolCall {
 	/// From [`Resolved::Tool`](crate::bash::Resolved::Tool).
-	pub tool:            ToolRef,
+	pub tool:               ToolRef,
 	/// Expanded argv.
-	pub argv:            Vec<BString>,
+	pub argv:               Vec<BString>,
 	/// Calling vproc.
-	pub vpid:            Vpid,
+	pub vpid:               Vpid,
 	/// Output tag of this execution.
-	pub tag:             CmdTag,
+	pub tag:                CmdTag,
 	/// Working directory.
-	pub cwd:             BString,
+	pub cwd:                BString,
 	/// fds 0, 1, 2 (also reachable by number through [`ShellApi`]).
-	pub stdio:           [FdRef; 3],
+	pub stdio:              [FdRef; 3],
 	/// Further open fds.
-	pub extra_fds:       Vec<(i32, FdRef)>,
+	pub extra_fds:          Vec<(i32, FdRef)>,
 	/// Environment.
-	pub env:             EnvView,
+	pub env:                EnvView,
 	/// File-creation mask: the shell's `umask`.
-	pub umask:           u32,
-	/// File snapshot available to the source loader, if any.
-	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	pub umask:              u32,
+	/// The calling run was submitted with [`Script::too_long_to_host`]: a
+	/// tool that has done nothing a retry would repeat when it runs its
+	/// command (`timeout`, `nohup`; the extras `env` without `--env0-from`
+	/// and `ifne`) answers [`CallOutcome::TooLong`] when the system
+	/// refuses that command's line as too long, so the host that submitted
+	/// the run retries with fewer arguments (`xargs`).
+	pub too_long_to_caller: bool,
+	pub source_snapshot:    Option<Arc<omp_builtins::extras::SourceSnapshot>>,
 }
 
 /// How a host callout ended.
@@ -382,6 +423,24 @@ pub enum CallOutcome {
 	Signaled(Signal),
 	/// Failed: printed as `name: line N: tool: msg`, status 1.
 	Error(BString),
+	/// For a call with [`ToolCall::too_long_to_caller`]: the system refused
+	/// the tool's command as too long with this error (`E2BIG`,
+	/// `ENAMETOOLONG`). The calling run hears of it as of its own refused
+	/// `exec`: status 126, nothing printed, and [`Shell::exec_refusal`] has
+	/// the error.
+	TooLong(i32),
+}
+
+/// An `exec` the system refused, that the run's host hears of instead of
+/// a diagnostic ([`Shell::exec_refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecRefusal {
+	/// The error (`errno`).
+	pub errno:    i32,
+	/// The command line is too long ([`Script::too_long_to_host`]: a
+	/// utility retries it with fewer arguments), as against a command that
+	/// cannot run ([`Script::refusals_to_host`]).
+	pub too_long: bool,
 }
 
 /// One shell: transient execution state only (scheduler, vprocs, frames,
@@ -540,6 +599,12 @@ pub struct Kernel {
 	pub run_usage:          HashMap<RunId, crate::bash::host::ProcUsage>,
 	/// Resource usage of the most recently reported run.
 	pub reported_usage:     Option<(RunId, crate::bash::host::ProcUsage)>,
+	/// `exec`s the system refused, replacing a run submitted with
+	/// [`Script::too_long_to_host`], pending its completion report; not
+	/// imaged, like `exec_signals`.
+	pub exec_refusals:      HashMap<RunId, ExecRefusal>,
+	/// Refusal associated with the most recently reported run.
+	pub reported_refusal:   Option<(RunId, ExecRefusal)>,
 	/// Background jobs whose pid is still to be settled
 	/// ([`proc::Bang`]): imaged (a restored job still decides).
 	pub bangs:              Vec<proc::Bang>,
@@ -666,6 +731,8 @@ impl Kernel {
 			reported_signal: None,
 			run_usage: HashMap::new(),
 			reported_usage: None,
+			exec_refusals: HashMap::new(),
+			reported_refusal: None,
 			bangs: Vec::new(),
 			settled: Vec::new(),
 			pid_owners: Vec::new(),
@@ -1846,6 +1913,8 @@ impl Shell {
 			env: Vec::new(),
 			started: false,
 			exit_trap_started: false,
+			too_long_to_host: script.too_long_to_host,
+			refusals_to_host: script.refusals_to_host,
 		};
 		let stdio = match script.vproc {
 			VprocSel::Root => {
@@ -1863,6 +1932,7 @@ impl Shell {
 			foreign_env:  script.foreign_env,
 			unexport_env: script.unexport_env,
 			args:         script.args,
+			as_program:   script.as_program,
 		};
 		let p = &self.procs[parent];
 		let mut fds = p.fds.clone();
@@ -2215,6 +2285,11 @@ impl Shell {
 		if let Some((run, status)) = self.k.done.pop_front() {
 			self.k.reported_signal = self.k.exec_signals.remove(&run).map(|signal| (run, signal));
 			self.k.reported_usage = self.k.run_usage.remove(&run).map(|usage| (run, usage));
+			self.k.reported_refusal = self
+				.k
+				.exec_refusals
+				.remove(&run)
+				.map(|refusal| (run, refusal));
 			return Some(Step::Done { run, status });
 		}
 		let (id, call) = self.k.calls_out.pop_front()?;
@@ -2425,6 +2500,7 @@ impl Shell {
 			if let Some(usage) = usage {
 				self.k.run_usage.insert(run.id, usage);
 			}
+			self.k.exec_refusals.remove(&run.id);
 			if run.started {
 				self
 					.k
@@ -2754,6 +2830,18 @@ impl Shell {
 			.map(|(_, usage)| usage)
 	}
 
+	/// The `exec` the system refused, replacing `run`, if `run` was
+	/// submitted with [`Script::too_long_to_host`] (a line too long) or
+	/// [`Script::refusals_to_host`] (any refusal). Ask immediately after its
+	/// [`Step::Done`].
+	pub fn exec_refusal(&self, run: RunId) -> Option<ExecRefusal> {
+		self
+			.k
+			.reported_refusal
+			.filter(|(id, _)| *id == run)
+			.map(|(_, refusal)| refusal)
+	}
+
 	/// Number of the root's background jobs that still wait for a running
 	/// external process, or for the host to finish starting one (`/bin/sleep
 	/// 9 &`, a pipeline stage), or that run a nested shell (`sh -c 'sleep 9'
@@ -3042,6 +3130,7 @@ struct ForkEdits {
 	foreign_env:  Vec<(Option<BString>, Option<BString>)>,
 	unexport_env: Vec<BString>,
 	args:         Option<Vec<BString>>,
+	as_program:   bool,
 }
 
 impl ForkEdits {
@@ -3061,12 +3150,39 @@ impl ForkEdits {
 		let Some(image) = vp.image.as_mut() else {
 			return;
 		};
-		if !self.foreign_env.is_empty() {
+		let mut exported = Vec::new();
+		if self.as_program {
+			use crate::bash::store::{Table, TrapKey};
+			image.each_record(Table::Func, &mut |key, record| {
+				if let (Key::Func(name), Record::Func { source, attrs, .. }) = (key, record)
+					&& attrs.contains(Attrs::EXPORT)
+				{
+					command::export_function(name, source, &mut exported);
+				}
+			});
+			for key in [TrapKey::Debug, TrapKey::Err, TrapKey::Return] {
+				image.del(Key::Trap(key));
+			}
+			image.put(Key::Opt(OptId::Xtrace), Record::Opt(false));
+			image.put(Key::Misc(MiscKey::DisabledBuiltins), Record::Words(Vec::new()));
+			let mut hidden = Vec::new();
+			for table in [Table::Func, Table::Alias, Table::ZshAlias] {
+				image.each_record(table, &mut |key, _| hidden.push(key.to_buf()));
+			}
+			for key in hidden {
+				image.del(key.as_key());
+			}
+		}
+		if !self.foreign_env.is_empty() || !exported.is_empty() {
 			let mut foreign = match image.get(Key::Misc(MiscKey::ForeignEnv)) {
 				Some(Record::Words(entries)) => entries.clone(),
 				_ => Vec::new(),
 			};
-			for (name, value) in self.foreign_env {
+			let changes = exported
+				.into_iter()
+				.map(|(name, value)| (Some(name), Some(value)))
+				.chain(self.foreign_env);
+			for (name, value) in changes {
 				if let Some(name) = name {
 					foreign.retain(|entry| entry.split(|&b| b == b'=').next() != Some(name.as_slice()));
 					if let Some(value) = value {

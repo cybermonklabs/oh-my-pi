@@ -44,6 +44,8 @@ export interface ChildExit {
  */
 export interface ManagedChild {
 	readonly pid: number;
+	/** False as soon as the child's exit is observed, before its output finishes draining. */
+	readonly running: boolean;
 	/** False once more than 1 MiB is unwritten. */
 	write(data: string | Uint8Array): boolean;
 	drained(): Promise<void>;
@@ -69,6 +71,8 @@ export interface ManagedChild {
 export interface ManagedChildState {
 	pid: number;
 	startedAt: number;
+	/** Kernel start mark, when available at launch. */
+	processStart?: string;
 	stdin: number;
 	stdout: number;
 	stderr: number;

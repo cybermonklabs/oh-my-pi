@@ -438,7 +438,7 @@ fn shared_writer_retries_would_block() {
 /// `received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874)` trailer.
 /// The run must end within 30 s of the cancel: the bound starts at the
 /// cancel, so a slow start does not count against it. The shell's
-/// `sleep 120` outlives the bound, so a run that missed the cancel fails it
+/// `sleep 600` outlives the bound, so a run that missed the cancel fails it
 /// instead of ending inside it when the shell exits.
 #[cfg(unix)]
 #[test]
@@ -449,7 +449,7 @@ fn cancel_mid_connection_exits_20_with_trailer() {
 	let dir = tempfile::tempdir().unwrap();
 	make_tree(&dir.path().join("src"));
 	let rsh = dir.path().join("stuckrsh");
-	fs::write(&rsh, "#!/bin/sh\nexec sleep 120\n").unwrap();
+	fs::write(&rsh, "#!/bin/sh\nexec sleep 600\n").unwrap();
 	fs::set_permissions(&rsh, fs::Permissions::from_mode(0o755)).unwrap();
 	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
 	let cancel = host.cancel_flag_for_test();

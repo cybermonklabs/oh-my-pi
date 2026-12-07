@@ -15,12 +15,22 @@
 failure-output = "immediate-final"
 # Report every failing test in one pass instead of stopping at the first.
 fail-fast = false
+# Bound event-driven tests whose awaited event never arrives. Their fixtures
+# outlive this bound; tests with a separate product deadline still assert it.
+# A hung test fails here, by name, after 4 periods of 60 s. `test:rs`
+# (`scripts/run-rs-task.ts`) runs this profile; the `ci` profile has the
+# same bound. CI's Rust tests run under Bazel (`bazelisk test //crates/...`,
+# `.github/workflows/ci.yml`), whose bound is its test timeout per target
+# (300 s for a medium test): there a hung test fails its whole target, not
+# named. `cargo test` has no bound.
+slow-timeout = { period = "60s", terminate-after = 4 }
 
 [profile.ci]
 failure-output = "immediate-final"
 fail-fast = false
 # No retries: a flaky test is a bug we want to see, not paper over.
 retries = 0
+# Fails a hung test after 4 minutes, as the default profile does.
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 # The deep-chain walk tests build and delete a directory chain as deep as the

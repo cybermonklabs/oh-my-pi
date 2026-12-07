@@ -1620,12 +1620,12 @@ mod tests {
 		/// The cancel kills the shell: the read ends with the cancel's error, and
 		/// `finish` returns it once it killed and reaped the shell, within 30 s
 		/// of the cancel. The bound starts at the cancel, so a slow start does
-		/// not count against it, and the shell's `sleep 120` outlives it, so the
+		/// not count against it, and the shell's `sleep 600` outlives it, so the
 		/// shell cannot end by itself inside it.
 		#[test]
 		fn cancel_kills_the_shell() {
 			let dir = tempfile::tempdir().unwrap();
-			let rsh = script(dir.path(), "sleepy-rsh", "exec sleep 120\n");
+			let rsh = script(dir.path(), "sleepy-rsh", "exec sleep 600\n");
 			let logger = logger();
 			let cancel = Arc::new(AtomicBool::new(false));
 			let mut conn =
@@ -1638,6 +1638,9 @@ mod tests {
 				flag.store(true, Ordering::Relaxed);
 				cancelled_at
 			});
+			// The read ends with the cancel's error (a shell left to run to
+			// its end would give end of file instead), and `finish` returns it
+			// once it killed and reaped the shell.
 			let mut buf = [0u8; 1];
 			let err = conn.reader.read(&mut buf).unwrap_err();
 			assert_eq!(RsyncError::from_io(&err, 12).code, RERR_SIGNAL);

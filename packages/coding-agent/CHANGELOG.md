@@ -22,6 +22,10 @@
 
 ### Fixed
 
+- Bash tool: `xargs` and `find -exec ... {} +` no longer fail with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, or large exported variables for `find`); like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error
+- Daemons: failed service-record writes, including exits, are retried with a backoff of up to 5 s and one warning per outage. Service process identity, crash backoff, readiness waits and daemon connection deadlines no longer depend on wall-clock changes.
+- Services: the wait for a service to become ready is timed on the monotonic clock, so a step of the wall clock after the launch no longer lengthens it or cuts it to nothing
+- Services: a refused stop now fails the request while the service remains live; an incomplete process-tree walk is only tolerated after the service itself has stopped.
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

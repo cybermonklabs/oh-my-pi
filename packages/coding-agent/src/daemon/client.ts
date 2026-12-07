@@ -731,7 +731,7 @@ class DaemonConnection implements DaemonClient {
 	 * exits is waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
-		const deadline = Date.now() + START_TIMEOUT_MS;
+		const deadline = performance.now() + START_TIMEOUT_MS;
 		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
@@ -742,14 +742,17 @@ class DaemonConnection implements DaemonClient {
 				lastError = toError(error);
 				// Starting a daemon cannot make a denied endpoint accessible.
 				if (mode === "probe" || isEacces(lastError) || hasFsCode(lastError, "EPERM")) throw lastError;
-				if (mode === "start" && (launchCheckedAt === undefined || Date.now() - launchCheckedAt >= RESPAWN_MS)) {
+				if (
+					mode === "start" &&
+					(launchCheckedAt === undefined || performance.now() - launchCheckedAt >= RESPAWN_MS)
+				) {
 					// A recent failed start (ours or any other caller's) holds back the next one.
 					const failure = await readStartFailure();
 					// A record for another endpoint (e.g. a since-fixed OMP_DAEMON_TCP) does not hold this one back.
 					if (failure && failure.address === daemonAddress() && Date.now() < startRetryAt(failure)) {
 						throw startBackoffError(failure);
 					}
-					launchCheckedAt = Date.now();
+					launchCheckedAt = performance.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
 					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
 				}
@@ -764,7 +767,7 @@ class DaemonConnection implements DaemonClient {
 					launchCheckedAt = undefined;
 				}
 			}
-			if (Date.now() >= deadline) throw unreachableError(lastError);
+			if (performance.now() >= deadline) throw unreachableError(lastError);
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}
@@ -1322,8 +1325,8 @@ export async function isolateDaemonForSmokeTest(): Promise<() => Promise<void>> 
 				}
 				// The daemon acknowledges before it exits; on Windows its open files
 				// keep the dir busy until it is gone.
-				const deadline = Date.now() + SMOKE_DAEMON_EXIT_MS;
-				while (isPidAlive(pid) && Date.now() < deadline) await Bun.sleep(25);
+				const deadline = performance.now() + SMOKE_DAEMON_EXIT_MS;
+				while (isPidAlive(pid) && performance.now() < deadline) await Bun.sleep(25);
 			}
 			if (previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
 			else process.env[DAEMON_DIR_ENV] = previousDir;

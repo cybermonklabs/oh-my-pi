@@ -362,6 +362,7 @@ class Daemon {
 			case "ping":
 				return { pid: process.pid, build: daemonBuildId() } satisfies DaemonResults["ping"];
 			case "list":
+				await units.refresh();
 				return units.list(request);
 			case "describe":
 				return units.describe(request);
@@ -519,7 +520,7 @@ class Daemon {
  * (its handover record names another pid): its successor takes it back.
  */
 async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined> {
-	const deadline = Date.now() + retryMs;
+	const deadline = performance.now() + retryMs;
 	for (;;) {
 		const lock = FileLock.tryAcquire(daemonLockPath());
 		if (lock.acquired) {
@@ -532,7 +533,7 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 			logger.debug("Another omp daemon is re-executing; stepping aside", { pid: handover.pid });
 			return undefined;
 		}
-		if (Date.now() >= deadline) return undefined;
+		if (performance.now() >= deadline) return undefined;
 		await Bun.sleep(25);
 	}
 }

@@ -508,11 +508,7 @@ fn wait(wake: RawFd, watched: &[Watched]) -> (bool, Vec<u64>) {
 
 #[cfg(test)]
 mod tests {
-	use std::{
-		sync::Arc,
-		task::Wake,
-		time::{Duration, Instant},
-	};
+	use std::{sync::Arc, task::Wake, time::Duration};
 
 	use super::*;
 
@@ -536,9 +532,7 @@ mod tests {
 			w.write_all(b"x").unwrap();
 			w
 		});
-		let deadline = Instant::now() + Duration::from_secs(10);
 		while !now(r.as_raw_fd(), READ).unwrap() {
-			assert!(Instant::now() < deadline);
 			thread::park_timeout(Duration::from_millis(100));
 		}
 		drop(writer.join().unwrap());

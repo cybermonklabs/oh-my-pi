@@ -98,6 +98,8 @@ export interface OpenResult {
 	lease?: string;
 	/** The request created the unit rather than adopting a live one. */
 	created: boolean;
+	/** Elapsed monotonic time since this generation launched; older daemons omit it. */
+	launchedMsAgo?: number;
 }
 
 /** Control-mode operations. */
