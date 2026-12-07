@@ -305,14 +305,17 @@ its count and `duration` are still visible.
 ```
 
 `role` is optional; missing is treated as `default` in context reconstruction.
-`resolvedModelIsFallback` optionally marks a retry-fallback transition. The
-reserved role `fallback` is ephemeral: model restoration prefers the configured
-default instead of restoring that role's temporary model.
+`resolvedModelIsFallback` optionally marks a transition onto a model other than
+the requested one: a retry fallback, or a model that replaced the requested one
+when the session started. The reserved role `fallback` is ephemeral: model
+restoration prefers the configured default instead of restoring that role's
+temporary model.
 
-A retry fallback's entry also carries `fallback`: the model it left (`from`),
+A fallback's entry also carries `fallback`: the selector it replaced (`from`),
 what moved it (`trigger`: `request-error`, `agent-loop` when the agent loop
-stopped the turn itself and no request failed, `usage-preflight`, or
-`missing-credential`), and the error or condition (`reason`):
+stopped the turn itself and no request failed, `usage-preflight`,
+`missing-credential`, or `model-unavailable` for a startup replacement), and
+the error or condition (`reason`):
 
 ```json
 {

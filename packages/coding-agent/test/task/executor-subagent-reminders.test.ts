@@ -538,7 +538,10 @@ describe("runSubprocess", () => {
 		const { opts } = await run(yieldingSession(), {
 			modelOverride: "openai/gpt-4o",
 			thinkingLevel: Effort.High,
-			modelRegistry: modelRegistry({ getAvailable: () => [{ provider: "openai", id: "gpt-4o", name: "GPT-4o" }] }),
+			modelRegistry: modelRegistry({
+				getAvailable: () => [{ provider: "openai", id: "gpt-4o", name: "GPT-4o" }],
+				getApiKey: async () => "test-key",
+			}),
 		});
 		expect(opts?.thinkingLevel).toBe(Effort.High);
 	});

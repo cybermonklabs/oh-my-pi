@@ -424,9 +424,10 @@ describe("runSubprocess per-agent service-tier overrides", () => {
 		});
 
 		expect(result.exitCode).toBe(0);
-		expect(forwarded?.model?.provider).toBe(parentModel.provider);
-		// `scale` is an OpenAI-only tier: it lands on the fallback family and never on Anthropic.
-		expect(childTiers(forwarded)).toEqual({ openai: "scale" });
+		expect(forwarded?.model).toBeUndefined();
+		expect(forwarded?.modelPattern).toEqual([selectorOf(sonnet())]);
+		// Session creation chooses the final model before resolving its service tier.
+		expect(childTiers(forwarded, parentModel)).toEqual({ openai: "scale" });
 	});
 
 	it("scopes a concrete override to the model the session resolves instead of broadcasting it", async () => {

@@ -23,7 +23,7 @@ import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "../config/model-selector";
 import {
 	expandRoleAlias,
@@ -494,7 +494,7 @@ async function executeCompletion(
 		try {
 			// Forward the session id so session-sticky OAuth credentials
 			// resolve (see #5325); without it a usable fallback looks keyless.
-			const apiKey = await registry.getApiKey(model, session.getSessionId?.() ?? undefined, { signal });
+			const apiKey = await probeModelApiKey(registry, model, session.getSessionId?.() ?? undefined, { signal });
 			if (!apiKey) {
 				attempt.outcome = "no-credentials";
 				lastError = new ToolError(

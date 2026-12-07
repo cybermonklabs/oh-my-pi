@@ -15,7 +15,7 @@ import {
 	withFileLockSync,
 } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
-import type { ModelRegistry } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
 import {
 	resolveConfiguredModelPatterns,
 	resolveProviderModelReference,
@@ -118,7 +118,7 @@ export function createSkillDescriptionCompressor(
 		async compress(_name, _description, request) {
 			const model = select();
 			if (!model) throw new Error("No smol or tiny model available");
-			const apiKey = await registry.getApiKey(model, options.sessionId);
+			const apiKey = await probeModelApiKey(registry, model, options.sessionId);
 			if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
 			const gate = options.getCostGate?.();
 			gate?.admit();
