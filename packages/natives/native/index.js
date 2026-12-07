@@ -155,6 +155,7 @@ export const pdfToMarkdown = nativeBindings.pdfToMarkdown ?? missingNativeExport
 export const processInfo = nativeBindings.processInfo ?? missingNativeExport("processInfo");
 export const processOutputFiles = nativeBindings.processOutputFiles ?? missingNativeExport("processOutputFiles");
 export const rasterizeSvg = nativeBindings.rasterizeSvg ?? missingNativeExport("rasterizeSvg");
+export const readFileBeneath = nativeBindings.readFileBeneath ?? missingNativeExport("readFileBeneath");
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? missingNativeExport("readImageFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
@@ -294,6 +295,10 @@ export const MacOSAppearance = {
 export const ProcessStatus = {
 	Running: "running",
 	Exited: "exited",
+};
+export const ReadSkip = {
+	Large: "large",
+	Binary: "binary",
 };
 export const ShellAccess = {
 	Read: "read",

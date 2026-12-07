@@ -402,7 +402,7 @@ class Cascade {
 			selected.map(async (node): Promise<FilePlan | undefined> => {
 				const entry = entries[node]!;
 				try {
-					const read = await readText(filesystem, entry.path, singleFile ? FILE_BYTES : READ_LIMIT);
+					const read = await readText(filesystem, entry, singleFile ? FILE_BYTES : READ_LIMIT);
 					if (singleFile && read.truncated) {
 						throw new ToolError(
 							`find cannot judge the whole explicit file: exceeds the ${formatBytes(FILE_BYTES)} read limit`,

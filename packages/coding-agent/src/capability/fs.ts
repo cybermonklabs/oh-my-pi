@@ -11,37 +11,52 @@ function resolvePath(filePath: string): string {
 /** Read discovery files through a cache scoped to one scan. */
 export function createFileReader(): (filePath: string) => Promise<string | null> {
 	const cache = new Map<string, string | null>();
-	return filePath => readFileWithCache(filePath, cache);
+	return filePath => readFileWithCache(filePath, cache, readRegularFile);
 }
 
 /** Read a discovery file through the process-local content cache. */
 export function readFile(filePath: string): Promise<string | null> {
-	return readFileWithCache(filePath, contentCache);
+	return readCachedFile(filePath, readRegularFile);
 }
 
-async function readFileWithCache(filePath: string, cache: Map<string, string | null>): Promise<string | null> {
+async function readRegularFile(abs: string): Promise<string | null> {
+	// Gate on the file type first: discovery scans foreign config dirs
+	// (`.claude`, `.codex`, project trees), and reading a FIFO/socket/char
+	// device with `.text()` blocks until EOF — i.e. forever — hanging
+	// startup with zero output. `stat` follows symlinks, so symlinked
+	// context files (CLAUDE.md -> AGENTS.md) still resolve.
+	const stats = await fs.promises.stat(abs);
+	return stats.isFile() ? await Bun.file(abs).text() : null;
+}
+
+/**
+ * Read through the same process-local content cache and invalidation as
+ * {@link readFile}, using `read` on a miss. A thrown error is cached as unreadable.
+ */
+export function readCachedFile(
+	filePath: string,
+	read: (abs: string) => Promise<string | null>,
+): Promise<string | null> {
+	return readFileWithCache(filePath, contentCache, read);
+}
+
+async function readFileWithCache(
+	filePath: string,
+	cache: Map<string, string | null>,
+	read: (abs: string) => Promise<string | null>,
+): Promise<string | null> {
 	const abs = resolvePath(filePath);
 	const cached = cache.get(abs);
 	if (cached !== undefined) return cached;
 
+	let content: string | null;
 	try {
-		// Gate on the file type first: discovery scans foreign config dirs
-		// (`.claude`, `.codex`, project trees), and reading a FIFO/socket/char
-		// device with `.text()` blocks until EOF — i.e. forever — hanging
-		// startup with zero output. `stat` follows symlinks, so symlinked
-		// context files (CLAUDE.md -> AGENTS.md) still resolve.
-		const stats = await fs.promises.stat(abs);
-		if (!stats.isFile()) {
-			cache.set(abs, null);
-			return null;
-		}
-		const content = await Bun.file(abs).text();
-		cache.set(abs, content);
-		return content;
+		content = await read(abs);
 	} catch {
-		cache.set(abs, null);
-		return null;
+		content = null;
 	}
+	cache.set(abs, content);
+	return content;
 }
 
 export async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {

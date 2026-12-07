@@ -91,6 +91,7 @@ async fn glob_at(
 				file_type: m.kind.into(),
 				size:      u64::try_from(m.size).ok(),
 				mtime:     (m.mtime != 0).then_some(m.mtime),
+				symlink:   matches!(m.kind, Kind::Symlink),
 			})
 			.collect(),
 	)
@@ -687,12 +688,14 @@ mod tests {
 					file_type: FileType::File,
 					size:      Some(3),
 					mtime:     Some(1_500_000_000),
+					symlink:   false,
 				},
 				GlobMatch {
 					path:      "src/link.rs".to_owned(),
 					file_type: FileType::Symlink,
 					size:      None,
 					mtime:     None,
+					symlink:   true,
 				},
 			])
 		);
