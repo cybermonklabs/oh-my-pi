@@ -132,6 +132,13 @@ export type ExtToRelayMessage =
 			reloadProtocol?: number;
 			/** {@link DOWNLOADS_PROTOCOL_VERSION} when the extension answers `findDownload`. Absent in older extensions. */
 			downloadsProtocol?: number;
+			/**
+			 * How many tab events (`tabCreated`, `tabUpdated`, `tabRemoved`) this socket had sent when Chrome answered
+			 * the query that `tabs` comes from. `tabs` already shows those events, so the relay, which keeps the events
+			 * a socket sends before its hello, drops that many and applies the rest after the hello. Absent in older
+			 * extensions, whose early events the relay applies all; an older relay ignores it.
+			 */
+			tabEventsBeforeSnapshot?: number;
 	  }
 	| { t: "cdpEvent"; tabId: number; sessionId?: string; method: string; params?: Record<string, unknown> }
 	| { t: "detached"; tabId: number; reason: string; relayInitiated?: boolean }
