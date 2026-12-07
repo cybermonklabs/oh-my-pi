@@ -4,6 +4,7 @@ import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { ExtensionActions, LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -85,6 +86,7 @@ function createMockSession(onPrompt: (ctx: PromptCtx) => void | Promise<void>, e
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
 		extensionRunner: undefined,
+		discoverStartupSkillPaths: async () => {},
 		sessionManager: { appendSessionInit: () => {} },
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],
@@ -193,6 +195,7 @@ describe("runSubprocess", () => {
 					emit: async (event: { type: string }) => {
 						if (event.type === "session_start") sendUserMessage?.("hello", { deliverAs: "followUp" });
 					},
+					sends: new ExtensionSendQueue(),
 				},
 			},
 		);

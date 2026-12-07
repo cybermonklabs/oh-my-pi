@@ -15,6 +15,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionSendQueue } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/send-queue";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
@@ -161,6 +162,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 			trackedReplies.push(pending);
 		},
 		getLastAssistantMessage: () => lastAssistant,
+		discoverStartupSkillPaths: async () => {},
 		extensionRunner,
 	} as unknown as AgentSession;
 	return {
@@ -359,6 +361,7 @@ describe("persisted subagent revival", () => {
 			onError: vi.fn(),
 			emit: vi.fn(async () => undefined),
 			emitBeforeAgentStart: vi.fn(async () => undefined),
+			sends: new ExtensionSendQueue(),
 		};
 		stubCreate(undefined, extensionRunner);
 		await revivePersisted();
@@ -492,6 +495,43 @@ describe("persisted subagent revival", () => {
 		await Bun.write(artifactPath, completedReport);
 		await runWake(handle);
 		expect(await Bun.file(artifactPath).text()).toBe(completedReport);
+	});
+
+	it("merges discovered startup skill paths on cold revival (regression: PR #9379 review, persisted-revive.ts mergeDiscoveredSkillPaths)", async () => {
+		const cwd = makeTempDir();
+		const sessionFile = await createPersistedSession(cwd);
+		MCPManager.setInstance(fakeMcpManager(() => []));
+		const extensionRunner = {
+			initialize: vi.fn(),
+			onError: vi.fn(),
+			emit: vi.fn(async () => undefined),
+			// The cold-revive path replays `before_agent_start` on the rebuilt
+			// runtime (`replayRevivedAgentStart`), so the double must carry it.
+			emitBeforeAgentStart: vi.fn(async () => undefined),
+			sends: new ExtensionSendQueue(),
+		};
+		const revived = createRevivedSession([], extensionRunner);
+		const discoverStartupSkillPaths = vi.fn(async () => {});
+		// `createRevivedSession`'s stub is a plain test double with a known
+		// shape (not external/unchecked input), so a one-line assertion is the
+		// narrowest way to replace its no-op discovery method with a spy.
+		const revivedSession = revived.session as AgentSession & { discoverStartupSkillPaths: () => Promise<void> };
+		revivedSession.discoverStartupSkillPaths = discoverStartupSkillPaths;
+		let capturedOptions: CreateAgentSessionOptions | undefined;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			capturedOptions = options;
+			return { session: revivedSession } as CreateAgentSessionResult;
+		});
+
+		const ref = createRef(sessionFile);
+		const reviver = await reviverFor(cwd, ref);
+		await reviver(ref);
+
+		// A revived subagent re-runs its own resources_discover on session_start;
+		// without mergeDiscoveredSkillPaths the merge is a no-op even though
+		// discoverStartupSkillPaths itself is called.
+		expect(capturedOptions?.mergeDiscoveredSkillPaths).toBe(true);
+		expect(discoverStartupSkillPaths).toHaveBeenCalledTimes(1);
 	});
 
 	it("cold-revives a restricted contract without loading hostile same-name capabilities", async () => {
@@ -1243,6 +1283,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				initialize: () => {},
 				onError: () => () => {},
 				hasHandlers: () => false,
+				emitResourcesDiscover: async () => ({ skillPaths: [], promptPaths: [], themePaths: [] }),
 				emit: async (event: { type: string }) => {
 					if (event.type === "session_start") hooks.sessionStart?.();
 				},
@@ -1250,6 +1291,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 					const override = await hooks.beforeAgentStart?.(session, systemPrompt);
 					return override ? { systemPrompt: override } : undefined;
 				},
+				sends: new ExtensionSendQueue(),
 			} as unknown as ExtensionRunner,
 			rebuildSystemPrompt: async toolNames => ({ systemPrompt: buildPrompt(toolNames) }),
 		});

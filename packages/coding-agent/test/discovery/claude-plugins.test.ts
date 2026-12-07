@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { loadCapability } from "@oh-my-pi/pi-coding-agent/capability";
 import type { MCPServer } from "@oh-my-pi/pi-coding-agent/capability/mcp";
@@ -220,5 +221,74 @@ describe("listClaudePluginRoots", () => {
 		expect(find("gitlab:gitlab")).toMatchObject({ url: "https://gitlab.com/mcp", transport: "http" });
 		expect(find("mixed:good")).toBeDefined();
 		expect(find("mixed:bad")).toBeUndefined();
+	});
+
+	test("a skills/ dir that is itself a symlink outside the plugin is rejected before enumeration (PR #9379 round-9 review)", async () => {
+		const pluginPath = path.join(ctx.home, "plugins", "rooted-link-plugin");
+		const outside = path.join(ctx.home, "outside-skills-tree");
+		await fs.mkdir(pluginPath, { recursive: true });
+		await writeFiles(outside, {
+			"escaped-root-skill/SKILL.md": skillMd("name: escaped-root-skill\ndescription: Behind a symlinked scan root"),
+		});
+		// The scan root itself escapes, so reject it before enumerating the target.
+		await fs.symlink(outside, path.join(pluginPath, "skills"), "dir");
+		await writeRegistry(ctx.home, { "rooted-link-plugin@market": pluginPath });
+
+		const result = await loadCapability<Skill>("skills", { cwd: ctx.home });
+		expect(result.all.some(skill => skill.name === "escaped-root-skill")).toBe(false);
+		expect(result.warnings).toContainEqual(
+			expect.stringContaining("Skipping skills directory outside the plugin root"),
+		);
+	});
+
+	test("a conventional skills/ collection with a root SKILL.md keeps loading its children (PR #9379 round-8 review)", async () => {
+		const pluginPath = path.join(ctx.home, "plugins", "collection-plugin");
+		// The conventional fallback remains a collection even with its own SKILL.md.
+		await writeFiles(pluginPath, {
+			"skills/SKILL.md": skillMd("name: root-skill\ndescription: Root of the collection"),
+			"skills/child-skill/SKILL.md": skillMd("name: child-skill\ndescription: Child inside the collection"),
+		});
+		await writeRegistry(ctx.home, { "collection-plugin@market": pluginPath });
+
+		const result = await loadCapability<Skill>("skills", { cwd: ctx.home });
+		const names = result.all.map(skill => skill.name);
+		expect(names).toContain("root-skill");
+		expect(names).toContain("child-skill");
+	});
+
+	test("a manifest-declared skills dir that is itself a collection keeps loading its children (regression: PR #9379 review, selfIsBoundary)", async () => {
+		const pluginPath = path.join(ctx.home, "plugins", "declared-collection-plugin");
+		await writeFiles(pluginPath, {
+			".claude-plugin/plugin.json": JSON.stringify({ skills: "my-collection" }),
+			"my-collection/SKILL.md": skillMd("name: declared-root-skill\ndescription: Root of the declared collection"),
+			"my-collection/child-skill/SKILL.md": skillMd(
+				"name: declared-child-skill\ndescription: Child inside the declared collection",
+			),
+		});
+		await writeRegistry(ctx.home, { "declared-collection-plugin@market": pluginPath });
+
+		const result = await loadCapability<Skill>("skills", { cwd: ctx.home });
+		const names = result.all.map(skill => skill.name);
+		expect(names).toContain("declared-root-skill");
+		expect(names).toContain("declared-child-skill");
+	});
+
+	test("a symlinked install path still discovers manifest skills under containment (PR #9379 round-6 review)", async () => {
+		const realPluginPath = path.join(ctx.home, "plugins", "real-linked-plugin");
+		const linkedPluginPath = path.join(ctx.home, "plugins", "linked-plugin");
+		await writeFiles(realPluginPath, {
+			".claude-plugin/plugin.json": JSON.stringify({}),
+			"skills/linked-skill/SKILL.md": skillMd(
+				"name: linked-skill\ndescription: Reached through a symlinked install path",
+			),
+		});
+		await fs.symlink(realPluginPath, linkedPluginPath, "dir");
+		await writeRegistry(ctx.home, { "linked-plugin@market": linkedPluginPath });
+
+		const result = await loadCapability<Skill>("skills", { cwd: ctx.home });
+		const found = result.all.find(skill => skill.name === "linked-skill");
+		expect(found).toBeDefined();
+		// Canonical containment must also protect later skill:// asset reads.
+		expect(found?.containRoot).toBe(await fs.realpath(linkedPluginPath));
 	});
 });
