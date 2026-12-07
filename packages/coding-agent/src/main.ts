@@ -1360,6 +1360,9 @@ export async function createSessionManager(
 		const target = await resolveResumeTarget(sessionArg, cwd, sessionDir);
 		if (!target) throw sessionNotFound(sessionArg);
 		if (target.continuation) options.onSessionContinuation?.(target.continuation);
+		if (parsed.resumeInCwd) {
+			return await forkIfMovedAway(await SessionManager.open(target.session.path, sessionDir), sessionDir);
+		}
 		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
 		return manager && (await forkIfMovedAway(manager, sessionDir));
 	}
@@ -2090,7 +2093,20 @@ export async function runRootCommand(
 				scopedModels = await resolveStartupScopedModels();
 			}
 		};
-		if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
+		let resumedInLaunchCwd = false;
+		if (
+			parsedArgs.resumeInCwd &&
+			typeof parsedArgs.resume === "string" &&
+			!foreignSource &&
+			!parsedArgs.fork &&
+			sessionManager &&
+			!parsedArgs.noSession
+		) {
+			if (normalizePathForComparison(sessionManager.getCwd()) !== normalizePathForComparison(cwd)) {
+				sessionManager.setCwdWithoutRelocation(cwd);
+				resumedInLaunchCwd = true;
+			}
+		} else if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
 			await adoptResumedProject(sessionManager, sessionManager.getRecordedCwd() ?? sessionManager.getCwd());
 		}
 
@@ -2500,6 +2516,7 @@ export async function runRootCommand(
 			modelRegistry,
 			settings: settingsInstance,
 			enableLsp: sessionOptions.enableLsp ?? true,
+			resumeInCwd: resumedInLaunchCwd,
 			eventBus,
 			subagentEventBus,
 		};

@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, normalizePathForComparison } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
@@ -74,6 +74,8 @@ export interface PersistedSubagentReviveContext {
 	settings: Settings;
 	/** LSP policy of the top-level session; revived subagents inherit it rather than defaulting on. */
 	enableLsp: boolean;
+	/** The top-level session was explicitly resumed in the launch directory. */
+	resumeInCwd?: boolean;
 	/**
 	 * Shared event bus feeding RPC/collab subagent subscriptions. Passed through
 	 * to the wake-turn monitor so an IRC send to a cold-revived subagent emits
@@ -110,6 +112,8 @@ export interface PersistedReviveSpec {
 	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
 	 */
 	readonly rootSessionId: string;
+	/** Only children that shared the recorded project inherit the launch directory. */
+	readonly resumeCwd?: { recorded: string; launch: string };
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
@@ -177,6 +181,7 @@ export function createPersistedSubagentReviverFactory(
 	ctx: PersistedSubagentReviveContext,
 ): PersistedSubagentReviverFactory {
 	const registry = AgentRegistry.global();
+	const resumedSessionFile = ctx.resumeInCwd ? ctx.session.sessionManager.getSessionFile() : undefined;
 	return async ref => {
 		const sessionFile = ref.sessionFile;
 		if (!sessionFile) return undefined;
@@ -211,6 +216,11 @@ export function createPersistedSubagentReviverFactory(
 		return async expectedRef => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
+			const manager = root.sessionManager;
+			const recordedCwd =
+				resumedSessionFile && manager.getSessionFile() === resumedSessionFile
+					? manager.getRecordedCwd()
+					: undefined;
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
@@ -220,7 +230,8 @@ export function createPersistedSubagentReviverFactory(
 				root,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
-				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
+				rootSessionId: expectedRef.history?.rootSessionId ?? manager.getSessionId(),
+				resumeCwd: recordedCwd ? { recorded: recordedCwd, launch: manager.getCwd() } : undefined,
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
@@ -295,6 +306,16 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		throw new Error(
 			`Cannot revive subagent "${ref.id}": session file "${sessionFile}" has no message history (truncated to header/session_init). The agent was not revived.`,
 		);
+	}
+	const resumeCwd = spec.resumeCwd;
+	if (resumeCwd) {
+		const recorded = normalizePathForComparison(resumeCwd.recorded);
+		if (
+			normalizePathForComparison(reopened.getCwd()) === recorded &&
+			normalizePathForComparison(resumeCwd.launch) !== recorded
+		) {
+			reopened.setCwdWithoutRelocation(resumeCwd.launch);
+		}
 	}
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;

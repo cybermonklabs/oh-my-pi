@@ -4,6 +4,7 @@
  * parent receives the answer as the subagent's job.
  */
 import { expect, it, setSystemTime, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-ai";
@@ -51,13 +52,20 @@ async function restoreInterruptedChild(
 		yields?: boolean;
 		pause?: "async-result" | "user-prompt";
 		backgroundKind?: "eval" | "bash";
+		directory?: "launch" | "no-opt-in" | "independent";
 	} = {},
 ) {
 	const background = Promise.withResolvers<string>();
 	const paused = Promise.withResolvers<void>();
 	const cwd = workspace.join("home", "work");
-	const notes = path.join(cwd, "notes.txt");
-	await Bun.write(notes, "the answer is 42\n");
+	const launchCwd = workspace.join("home", "launch");
+	const childCwd = options.directory === "independent" ? workspace.join("home", "child") : cwd;
+	await fs.mkdir(cwd, { recursive: true });
+	await Bun.write(
+		path.join(childCwd, "notes.txt"),
+		options.directory === "independent" ? "the independent child directory\n" : "the answer is 42\n",
+	);
+	if (options.directory) await Bun.write(path.join(launchCwd, "notes.txt"), "the launch directory\n");
 
 	// The process that spawned the subagent recorded its activation before the crash.
 	setSystemTime(new Date("2026-10-09T00:00:00Z"));
@@ -67,16 +75,13 @@ async function restoreInterruptedChild(
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
-	const child = await SessionManager.open(
-		path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`),
-		undefined,
-		undefined,
-		{
-			initialCwd: cwd,
-			parentSession: mainFile,
-			suppressBreadcrumb: true,
-		},
-	);
+	const childFile = path.join(mainFile.slice(0, -6), `${AGENT_ID}.jsonl`);
+	const child = await SessionManager.open(childFile, undefined, undefined, {
+		initialCwd: childCwd,
+		parentSession: mainFile,
+		suppressBreadcrumb: true,
+	});
+	const childId = child.getSessionId();
 	child.appendSessionInit({
 		systemPrompt: ["test"],
 		task: "report what notes.txt says",
@@ -84,6 +89,7 @@ async function restoreInterruptedChild(
 		agent: "task",
 		resolvedModel: `mock/${SPAWN_MODEL}`,
 	});
+	child.appendMessage({ role: "user", content: "Keep this earlier project note.", timestamp: Date.now() });
 	child.appendMessage({ role: "user", content: "report what notes.txt says", timestamp: Date.now() });
 	if (options.transcript) {
 		child.appendModelChange(`mock/${HANDOFF_MODEL}`, "prewalk");
@@ -93,7 +99,7 @@ async function restoreInterruptedChild(
 	const servingModel = options.transcript === "handoff" ? HANDOFF_MODEL : SPAWN_MODEL;
 	child.appendMessage({
 		role: "assistant",
-		content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: notes } }],
+		content: [{ type: "toolCall", id: "call_read", name: "read", arguments: { path: "notes.txt" } }],
 		api: "mock",
 		provider: "mock",
 		model: servingModel,
@@ -113,12 +119,14 @@ async function restoreInterruptedChild(
 	await main.ensureOnDisk();
 	await main.close();
 	const active = await SessionManager.open(mainFile);
+	if (options.directory) active.setCwdWithoutRelocation(launchCwd);
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	const readResults: Record<string, string[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
 	const readEfforts: Record<string, (string | undefined)[]> = { [SPAWN_MODEL]: [], [HANDOFF_MODEL]: [] };
+	let historySeen = false;
 	const mocks = [SPAWN_MODEL, HANDOFF_MODEL].map(id =>
 		Object.assign(
 			createMockModel({
@@ -152,6 +160,11 @@ async function restoreInterruptedChild(
 					}
 					if (last?.role !== "toolResult" || last.toolName !== "read") return { content: ["label"] };
 					readResults[id]!.push(JSON.stringify(last.content));
+					historySeen = context.messages.some(
+						message =>
+							message.role === "user" &&
+							JSON.stringify(message.content).includes("Keep this earlier project note."),
+					);
 					readEfforts[id]!.push(streamOptions?.reasoning);
 					const answer = `restored: 42 (${id})`;
 					if (options.yields) {
@@ -178,8 +191,16 @@ async function restoreInterruptedChild(
 		preparedExtensions: undefined,
 		restoreInterruptedTurn: async () => false,
 	} as unknown as AgentSession;
+	const context = {
+		session,
+		authStorage,
+		modelRegistry,
+		settings,
+		enableLsp: false,
+		resumeInCwd: options.directory === "launch" || options.directory === "independent",
+	};
 	AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
-		createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
+		createPersistedSubagentReviverFactory(context),
 		() => 0,
 	);
 	const delivered = Promise.withResolvers<string>();
@@ -205,10 +226,15 @@ async function restoreInterruptedChild(
 			if (options.backgroundKind !== "bash") background.resolve(BACKGROUND_RESULT);
 		}
 		const text = await delivered.promise;
+		const revivedSession = AgentRegistry.global().get(AGENT_ID)?.session;
+		const revivedManager =
+			revivedSession && isLocalAgentSession(revivedSession) ? revivedSession.sessionManager : undefined;
+		expect(revivedManager?.getSessionFile()).toBe(childFile);
+		expect(revivedManager?.getSessionId()).toBe(childId);
 		background.resolve(BACKGROUND_RESULT);
 		await workspace.manager.waitForAll();
 		await workspace.manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID }, timeoutMs: 5_000 });
-		return { delivered: text, deliveredIds, readResults, readEfforts };
+		return { delivered: text, deliveredIds, readResults, readEfforts, historySeen };
 	} finally {
 		await active.close();
 		authStorage.close();
@@ -222,6 +248,21 @@ it("revives a subagent a crash cut off mid tool call, runs the call again, and d
 	expect(readResults[SPAWN_MODEL]).toHaveLength(1);
 	expect(readResults[SPAWN_MODEL]![0]).toContain("the answer is 42");
 }, 20_000);
+
+it.each([
+	{ directory: "launch", expected: "the launch directory" },
+	{ directory: "no-opt-in", expected: "the answer is 42" },
+	{ directory: "independent", expected: "the independent child directory" },
+] as const)(
+	"replays a child's relative read in the $directory case",
+	async ({ directory, expected }) => {
+		const { readResults, historySeen } = await restoreInterruptedChild({ directory });
+		expect(readResults[SPAWN_MODEL]).toHaveLength(1);
+		expect(readResults[SPAWN_MODEL]![0]).toContain(expected);
+		expect(historySeen).toBe(true);
+	},
+	20_000,
+);
 
 it("revives a subagent on the model and effort a prewalk handoff switched it to, not its spawn model", async () => {
 	const { delivered, readResults, readEfforts } = await restoreInterruptedChild({ transcript: "handoff" });

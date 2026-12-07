@@ -86,6 +86,7 @@ const BOOLEAN_FIELDS = {
 	"--allow-home": "allowHome",
 	"--continue": "continue",
 	"-c": "continue",
+	"--resume-in-cwd": "resumeInCwd",
 	"--from-claude": "fromClaude",
 	"--from-codex": "fromCodex",
 	"--no-session": "noSession",
