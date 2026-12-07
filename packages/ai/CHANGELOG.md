@@ -16,6 +16,7 @@
 - Wrapped tool results as JSON objects for OpenRouter Gemini models so surrounding tool-output text is parsed instead of dropped
 - Switching from another model to Claude now leaves the earlier model's reasoning out instead of replaying it as assistant text, preventing `Refusal (reasoning_extraction)` errors
 - Strip HTML error-page boilerplate from non-JSON Google, OpenAI, and Anthropic HTTP errors and retry transient Cloudflare `520`–`524`, pre-output Gemini `MALFORMED_RESPONSE`, and `ECONNRESET` failures in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
+- For a tool with `lenientArgValidation` (the flag now lives on the base `Tool` type), `validateToolArguments` keeps every argument repair but puts back any unrecognized key it deleted to reach success, so a tool that owns its refusal sees every key the model wrote instead of a silently narrowed "valid" subset (a key the null-is-absent repair drops, such as a null optional field or an unknown null-valued key inside a closed nested object, stays dropped) ([#12871](https://github.com/can1357/oh-my-pi/pull/12871) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.8] - 2026-12-07
 

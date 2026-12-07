@@ -283,6 +283,28 @@ describe("dispatchToolCommand", () => {
 		expect(dispatch).toMatchObject({ tool: "lenient", exitCode: 0 });
 	});
 
+	// #12871: an unknown key beside a valid required field. The schema is closed (`"+": "reject"`), so validation
+	// deletes `extra` to succeed; a lenient tool gets it back, since the raw shape is the tool's to judge.
+	it("keeps an unknown key beside a valid field for a lenient tool with a closed schema", async () => {
+		const closedSchema = type({ q: "string", "+": "reject" });
+		const seen: unknown[] = [];
+		const lenient: AgentTool<typeof closedSchema> = {
+			name: "lenient_closed",
+			label: "lenient_closed",
+			description: "lenient_closed fixture",
+			parameters: closedSchema,
+			lenientArgValidation: true,
+			async execute(_id, args) {
+				seen.push(args);
+				return { content: [{ type: "text", text: "tool-owned refusal" }] };
+			},
+		};
+		const { result, dispatch } = await fixture(lenient).run({ q: "done", extra: "typo" });
+		expect(seen).toEqual([{ q: "done", extra: "typo" }]);
+		expect(result.content).toEqual([{ type: "text", text: "tool-owned refusal" }]);
+		expect(dispatch).toMatchObject({ tool: "lenient_closed", exitCode: 0 });
+	});
+
 	it("records validated args and the effective tier when a decorator changes execution", async () => {
 		const peek = queryTool("peek", [], {
 			approval: args =>
