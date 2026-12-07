@@ -8,6 +8,7 @@
  */
 import { SQL } from "bun";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as stats from "@oh-my-pi/omp-stats";
 import * as cleanse from "@oh-my-pi/pi-coding-agent/cleanse/index";
@@ -203,7 +204,7 @@ for (const kind of ["file", "sql"] as const) {
 					fetchUsageReports: async () => null,
 					modelRegistry: {
 						authStorage: {
-							credentials: { all: () => ({}) },
+							credentials: { snapshot: () => ({ credentials: [] }) },
 							usage: { providerFor: () => undefined },
 							oauth: { identity: () => undefined },
 						},
@@ -326,6 +327,9 @@ for (const kind of ["file", "sql"] as const) {
 
 		test(`gc.autoCompress ${refuses ? "logs a refusal instead of launching" : "goes on to the volume check"}`, async () => {
 			const fx = await openFixture(kind);
+			// SQL storage writes no session file under the agent dir, but the launch claim locks a sidecar file
+			// (`<log>.lock`) in it: create the directory, as the file fixture's session write does.
+			await fs.mkdir(fx.agentDir, { recursive: true });
 			const probe = vi.spyOn(gcCompress, "compressMethod").mockResolvedValue(undefined);
 
 			expect(await scheduleGcAutoCompress(fx.agentDir)).toBeUndefined();
