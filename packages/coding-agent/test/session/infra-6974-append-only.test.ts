@@ -1180,6 +1180,9 @@ inventory("model-switch retry.fallbackChains", target => {
 			const { session } = fixture;
 			await session.prompt("First model stint.");
 			await changePersonality(fixture);
+			// The settings listener rebuilds the prompt in the background after the override; a no-op mutation
+			// queued behind that rebuild settles it before the next prompt, so the hop never races it.
+			await session.runToolRegistryMutation(async () => undefined);
 			fixture.setClock(7);
 			await session.prompt("Trigger the configured fallback.");
 			fixture.setClock(70);
