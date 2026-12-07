@@ -1628,8 +1628,30 @@ mod tests {
 		fn both_ends_of_a_fifo_on_one_thread_never_block() {
 			let path = fifo();
 			let mut r = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
-			let mut writer = opened(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
-			let mut reader = finish(&mut r);
+			let writer = opened(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			let reader = finish(&mut r);
+			neither_end_waits(path.as_bstr(), reader, writer);
+		}
+
+		/// `mkfifo f; echo x > f & . f` in one engine thread: both ends live
+		/// on this thread, so neither read nor write may wait in the kernel.
+		/// The writer opens first, as the background `echo` does; each open
+		/// is pending in this order: the write open finds no reader yet, and
+		/// a read-only open of a FIFO always is.
+		#[test]
+		fn both_ends_of_a_fifo_on_one_thread_never_block_when_the_writer_opens_first() {
+			let path = fifo();
+			let mut w = pending(StdFs::default().open(path.as_bstr(), OpenFlags::WRITE, 0));
+			let mut r = pending(StdFs::default().open(path.as_bstr(), OpenFlags::READ, 0));
+			let reader = finish(&mut r);
+			let writer = finish(&mut w);
+			neither_end_waits(path.as_bstr(), reader, writer);
+		}
+
+		/// Passes bytes from `writer` to `reader`, both ends of the FIFO at
+		/// `path` on this thread, through a full pipe to the end of file, and
+		/// removes the FIFO.
+		fn neither_end_waits(path: &BStr, mut reader: Box<dyn File>, mut writer: Box<dyn File>) {
 			assert_eq!(reader.kind(), FileKind::Pipe);
 			// The reader and the writer each have a waker of their own, so a
 			// wait for one never takes the other's wake.
@@ -1679,7 +1701,7 @@ mod tests {
 			write_flag.wait("writer woken once space freed up");
 			drop(writer);
 			end_of_file(&mut reader, &mut rcx, &read_flag, || {});
-			fs::remove_file(host_path(&path).unwrap()).unwrap();
+			fs::remove_file(host_path(path).unwrap()).unwrap();
 		}
 
 		/// `exec 3</etc/passwd; echo foo >&3` (and the same on a pipe's read
