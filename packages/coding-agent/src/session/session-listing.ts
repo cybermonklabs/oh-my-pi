@@ -36,7 +36,12 @@ import {
 	storedSessionHeaderRecord,
 } from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
-import { overlayTitleSlotPrefix, type SessionTitleUpdate, slottedTitle } from "./session-title-slot";
+import {
+	overlayTitleSlotPrefix,
+	parseTitleSlotFromContent,
+	type SessionTitleUpdate,
+	slottedTitle,
+} from "./session-title-slot";
 
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
@@ -495,36 +500,38 @@ async function storedListHeader(
 	return sessionListHeaderFromRecord(stored.header, normalizeTitleOverride(slot?.title));
 }
 
-/** The stored head a listing read with the title the storage lays over it for display (see {@link readListSlices}). */
+/**
+ * The stored head a listing judges a file's identity from, with the title the storage lays over it for display, if
+ * any (see {@link readListSlices}).
+ */
 interface StoredListHead {
 	head: string;
-	title: SessionTitleUpdate;
+	title?: SessionTitleUpdate;
 }
 
 /**
  * A listing's read of `file`: its first {@link SESSION_LIST_PREFIX_BYTES} and
  * last `suffixBytes`, as {@link SessionStorage.readTextSlices} gives them for
- * display, and, when the storage lays a title over the stored bytes, the
- * stored head with that title, for {@link listedHeader}. On a storage that
- * keeps a title beside the stored bytes ({@link SessionStorage.readStoredSlices})
- * one read gives the stored head and the title, and the display head is that
- * head with the title's slot laid over it, as `readTextSlices` lays it. A
- * stored head that starts with U+FEFF, which each backend decodes for display
- * in its own way, is read for display again; the stored head of the first
- * read is still the one {@link listedHeader} judges.
+ * display, and the stored head {@link listedHeader} judges the file's identity
+ * from: always on a storage that lays no title over its bytes (file storage),
+ * and on one that keeps a title beside them ({@link SessionStorage.readStoredSlices})
+ * when it lays one over this file's head, with that title. One read gives the
+ * stored head, its leading U+FEFF kept ({@link readStoredSlices}), the suffix
+ * and the title, and the display head is that head with the title's slot laid
+ * over it, as `readTextSlices` lays it. File storage's display decoder drops a
+ * leading U+FEFF, so that display head uses the bytes already read. Other
+ * backends may decode it differently and read the display head again; the
+ * stored head still supplies the identity {@link listedHeader} judges.
  */
 async function readListSlices(
 	storage: SessionStorage,
 	file: string,
 	suffixBytes: number,
 ): Promise<[content: string, suffix: string, stored: StoredListHead | undefined]> {
-	if (!storage.readStoredSlices) {
-		const [content, suffix] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
-		return [content, suffix, undefined];
-	}
-	const [head, suffix, title] = await storage.readStoredSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
-	const stored = title ? { head, title } : undefined;
+	const [head, suffix, title] = await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+	const stored = title || !storage.readStoredSlices ? { head, title } : undefined;
 	if (head.startsWith("\uFEFF")) {
+		if (storage instanceof FileSessionStorage) return [head.slice(1), suffix, stored];
 		const [content, shownSuffix] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
 		return [content, shownSuffix, stored];
 	}
@@ -533,15 +540,22 @@ async function readListSlices(
 
 /**
  * The header a listing shows `file` under. The listing's lenient read of the
- * display head (`content`, parsed as `entries`) gives its title, and with no
- * title laid over the stored head its identity too: the display bytes are
- * then the stored bytes. A title laid over the stored head (`stored`) can
- * cover the header a load adopts and show another line as the header, so
- * then the identity (id, cwd, parent, continuation, created) is the header
- * the file's load adopts ({@link adoptedSessionHeader}): a row names the
- * session `SessionManager.open` opens the file as, the one ACP's load by the
- * listed id and the picker's claim of it meet. A file whose load adopts no
- * header is not listed, whatever the display bytes show.
+ * display head (`content`, parsed as `entries`) gives its title. Where the
+ * listing read a stored head (`stored`, see {@link readListSlices}), the
+ * identity (id, cwd, parent, continuation, created) is the header the file's
+ * load adopts ({@link adoptedSessionHeader}): a row names the session
+ * `SessionManager.open` opens the file as, the one ACP's load by the listed
+ * id and the picker's claim of it meet. A file whose load adopts no header is
+ * not listed, whatever the display bytes show. On a storage that lays no
+ * title over its bytes, the lenient read can show a header the load does not
+ * adopt (one behind a byte-order mark after the title slot), or none where
+ * the load adopts one (a pretty-printed header that runs past the display
+ * head), so there too the load's header names the row. Without a display
+ * header, the title comes from the slot, then the adopted header; an empty or
+ * whitespace-only slot title clears it. On a storage that lays a
+ * title over the stored head, a file is listed only when the display parse
+ * finds a header; where it lays none, the lenient read also gives the
+ * identity.
  */
 async function listedHeader(
 	file: string,
@@ -552,11 +566,11 @@ async function listedHeader(
 	size: number,
 ): Promise<SessionListHeader | undefined> {
 	const display = parseSessionListHeader(content, entries);
-	if (!display || !stored) return display;
-	const adopted = sessionListHeaderFromRecord(
+	if (!stored || (stored.title && !display)) return display;
+	return sessionListHeaderFromRecord(
 		await adoptedSessionHeader(file, storage, size, stored.head, SESSION_LIST_PREFIX_BYTES),
+		display ? (display.title ?? null) : normalizeTitleOverride(parseTitleSlotFromContent(content)?.title),
 	);
-	return adopted && { ...adopted, title: display.title };
 }
 
 function getSessionListWorkerCount(fileCount: number): number {
@@ -617,9 +631,10 @@ async function scanSessionFile(
  * bytes whatever the cache holds for its stat, judges its header by the
  * stored-header rule ({@link storedListHeader}) instead of the listing's
  * lenient read, and caches nothing. Any other pass reads the display bytes
- * and keeps the lenient read, cached by stat, but where a title is laid over
- * the stored head names the file by the header its load adopts
- * ({@link listedHeader}), judged from the stored head ({@link readListSlices}).
+ * and keeps the lenient read, cached by stat, but on a storage that lays no
+ * title over its bytes, or where a title is laid over the stored head, names
+ * the file by the header its load adopts ({@link listedHeader}), judged from
+ * the stored head ({@link readListSlices}).
  */
 async function scanSessionFileOnce(
 	file: string,

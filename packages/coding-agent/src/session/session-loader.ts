@@ -17,6 +17,7 @@ import {
 	tryParseJson,
 } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { stripBom } from "../edit/normalize";
 import { Semaphore } from "../task/parallel";
 import { type SessionStorageChunk, titledBytes } from "./indexed-session-storage";
 import { isArchivedSessionPath } from "./session-archive";
@@ -317,13 +318,14 @@ function sessionHeaderIdFromPrefix(prefix: Uint8Array, final: boolean): string |
 /**
  * The header a load of `filePath` adopts ({@link loadSessionFile}, {@link probeSessionFile}), judged from `head`,
  * the first `headBytes` bytes of its stored transcript as {@link readStoredSlices} reads them (no title laid over
- * them), by the parse that load runs on those bytes: the stream parse for a transcript of `size` bytes that
- * {@link shouldStreamEntries} streams, else the whole-text parse ({@link parseSessionContent}). A load adopts the
- * first record its parse reads when that is a session header, so this is `undefined` when that record is something
- * else or there is none. A first record that runs past `head` in a longer transcript is read again from a stored
- * head of up to {@link SESSION_HEADER_READ_LIMIT} bytes, as {@link readSessionHeaderId} reads one; one that runs
- * past that head as well is read by the probe `SessionManager.open` runs ({@link probeSessionFile}), which loads a
- * transcript it does not stream whole.
+ * them, a leading byte-order mark kept), by the parse that load runs on those bytes: the stream parse for a
+ * transcript of `size` bytes that {@link shouldStreamEntries} streams, else the whole-text parse
+ * ({@link parseSessionContent}) of the text the storage's whole read gives, which on file storage has no leading
+ * byte-order mark. A load adopts the first record its parse reads when that is a session header, so this is
+ * `undefined` when that record is something else or there is none. A first record that runs past `head` in a longer
+ * transcript is read again from a stored head of up to {@link SESSION_HEADER_READ_LIMIT} bytes, as
+ * {@link readSessionHeaderId} reads one; one that runs past that head as well is read by the probe
+ * `SessionManager.open` runs ({@link probeSessionFile}), which loads a transcript it does not stream whole.
  */
 export async function adoptedSessionHeader(
 	filePath: string,
@@ -333,10 +335,10 @@ export async function adoptedSessionHeader(
 	headBytes: number,
 ): Promise<SessionHeader | undefined> {
 	const streamed = shouldStreamEntries(storage, filePath, size);
-	let first = firstLoadedRecord(head, streamed);
+	let first = firstLoadedRecord(head, streamed, storage);
 	if (first === HEADER_INCOMPLETE && size > headBytes) {
 		const [window] = await readStoredSlices(storage, filePath, SESSION_HEADER_READ_LIMIT, 0);
-		first = firstLoadedRecord(window, streamed);
+		first = firstLoadedRecord(window, streamed, storage);
 		if (first === HEADER_INCOMPLETE && size > SESSION_HEADER_READ_LIMIT) {
 			return (await probeSessionFile(filePath, storage)).header;
 		}
@@ -347,10 +349,19 @@ export async function adoptedSessionHeader(
 /**
  * The first record the load's parse reads from `head` ({@link adoptedSessionHeader}): the stream parse
  * ({@link visitEntriesFromChunksSync}), which peels a title line its decoder reads with a leading byte-order mark
- * dropped, or the whole-text parse. {@link HEADER_INCOMPLETE} when `head` ends before any record does.
+ * dropped, or the whole-text parse. The whole-text parse reads the text of `storage`'s whole read
+ * ({@link readStoredText}): on file storage Bun's file `text()`, which drops a byte-order mark that starts the
+ * file, while `head` keeps it. {@link HEADER_INCOMPLETE} when `head` ends before any record does.
  */
-function firstLoadedRecord(head: string, streamed: boolean): FileEntry | typeof HEADER_INCOMPLETE {
-	if (!streamed) return parseSessionContent(head).entries[0] ?? HEADER_INCOMPLETE;
+function firstLoadedRecord(
+	head: string,
+	streamed: boolean,
+	storage: SessionStorage,
+): FileEntry | typeof HEADER_INCOMPLETE {
+	if (!streamed) {
+		const text = storage instanceof FileSessionStorage ? stripBom(head).text : head;
+		return parseSessionContent(text).entries[0] ?? HEADER_INCOMPLETE;
+	}
 	const read: { first?: FileEntry } = {};
 	visitEntriesFromChunksSync([new TextEncoder().encode(head)], entry => {
 		read.first = entry;

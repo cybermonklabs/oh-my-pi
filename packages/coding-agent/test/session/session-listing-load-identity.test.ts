@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { listSessions, listSessionsForPicker } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { probeSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
@@ -170,3 +171,88 @@ for (const [kind, url] of configs) {
 		60_000,
 	);
 }
+
+/**
+ * The 256-byte title slot file storage keeps in the transcript itself once the session has the title
+ * {@link titledSession} gives. The two titled file bodies below start with it: rewriting the head of a file that
+ * does not start with such a slot would overwrite its header.
+ */
+const RETITLED_SLOT = serializeTitleSlot({ title: "explicit override", source: "user", updatedAt: "t1" });
+
+/** `body` stored as `name` in the default session directory of `/` on file storage, the default storage meanwhile. */
+async function fileSession(scope: AsyncDisposableStack, name: string, body: string) {
+	const { storage } = await fixture(scope, "file", "file");
+	const previous = defaultSessionStorage();
+	setDefaultSessionStorage(storage);
+	scope.defer(() => setDefaultSessionStorage(previous));
+	const dir = SessionManager.getDefaultSessionDir("/", undefined, storage),
+		file = path.join(dir, name);
+	await storage.writeText(file, body);
+	return { storage, dir, file };
+}
+
+// If this regresses, the listing, the picker and ACP name a session under the header behind the byte-order mark (Y),
+// which its open does not adopt: ACP's load of Y picks a file whose open fails.
+it("a file listing leaves out a session whose header follows a byte-order mark after its title slot", async () => {
+	await using scope = new AsyncDisposableStack();
+	const body = RETITLED_SLOT + "\uFEFF" + header(Y, "/") + turn("marked header turn");
+	const { storage, dir, file } = await fileSession(scope, "marked-header.jsonl", body);
+	const listed = (await listSessions(dir, storage)).find(session => session.path === file);
+	const picker = await listSessionsForPicker(dir, storage, new Set());
+	const picked = (await picker.complete).find(session => session.path === file);
+	const loads = await acpLoads([Y]);
+	const opened = await openedAs(scope, file, dir, storage);
+	expect(opened.id).toBeUndefined();
+	expect({ listed: listed?.id, picked: picked?.id, loads }).toEqual({
+		listed: undefined,
+		picked: undefined,
+		loads: { [Y]: expect.stringContaining("ACP session not found") },
+	});
+}, 60_000);
+
+// If this regresses, the listing, the picker and ACP leave out a session whose pretty-printed header runs past the
+// 4 KiB head they read, though its open adopts that header: ACP's load of Y finds nothing.
+it("a file listing names a session whose pretty-printed header ends past the 4 KiB head, with its title", async () => {
+	await using scope = new AsyncDisposableStack();
+	const pretty = JSON.stringify(
+		{ type: "session", version: 3, id: Y, cwd: "/", timestamp: "2026-12-06T00:00:00.000Z", pad: "p".repeat(5000) },
+		null,
+		1,
+	);
+	const body = RETITLED_SLOT + pretty + "\n" + turn("pretty header turn");
+	const { storage, dir, file } = await fileSession(scope, "pretty-header.jsonl", body);
+	const listed = (await listSessions(dir, storage)).find(session => session.path === file);
+	const picker = await listSessionsForPicker(dir, storage, new Set());
+	const picked = (await picker.complete).find(session => session.path === file);
+	const loads = await acpLoads([Y]);
+	const opened = await openedAs(scope, file, dir, storage);
+	expect(opened).toEqual({ id: Y });
+	expect({ listed: listed?.id, title: listed?.title, picked: picked?.id, opened, loads }).toEqual({
+		listed: Y,
+		title: "explicit override",
+		picked: Y,
+		opened: { id: Y },
+		loads: { [Y]: "selected" },
+	});
+}, 60_000);
+
+// If this regresses, the listing, the picker and ACP leave out a session whose file starts with a byte-order mark
+// and a header longer than the 4 KiB head they read, though its load, which reads the file without the mark, adopts
+// that header: ACP's load of X finds nothing.
+it("a file listing names a session that starts with a byte-order mark and a header past the 4 KiB head", async () => {
+	await using scope = new AsyncDisposableStack();
+	const body = "\uFEFF" + header(X, "/", "p".repeat(5000)) + turn("marked long header turn");
+	const { storage, dir, file } = await fileSession(scope, "marked-long-header.jsonl", body);
+	const listed = (await listSessions(dir, storage)).find(session => session.path === file);
+	const picker = await listSessionsForPicker(dir, storage, new Set());
+	const picked = (await picker.complete).find(session => session.path === file);
+	const loads = await acpLoads([X]);
+	const loaded = (await probeSessionFile(file, storage)).header?.id;
+	expect(loaded).toBe(X);
+	expect({ listed: listed?.id, picked: picked?.id, loaded, loads }).toEqual({
+		listed: X,
+		picked: X,
+		loaded: X,
+		loads: { [X]: "selected" },
+	});
+}, 60_000);
