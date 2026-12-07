@@ -92,6 +92,7 @@ import { clearAnthropicFastModeFallback } from "@oh-my-pi/pi-ai/providers/anthro
 import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
+import type { OpenAIResponsesPrefixStore } from "@oh-my-pi/pi-ai/providers/openai-responses-prefix";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
@@ -414,6 +415,7 @@ import type {
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
+import { AppendOnlyResponses } from "./append-only-responses";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice, renderAudioAttachmentSourceNotice } from "./attachment-source-notice";
@@ -1293,6 +1295,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	readonly #models: ModelControls;
 	readonly #tools: SessionTools;
+	readonly #appendOnly: AppendOnlyResponses;
 	readonly #prewalk: PrewalkCoordinator;
 
 	readonly #providerBoundary: SessionProviderBoundary;
@@ -3234,7 +3237,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const queued: AsideMessage[] = this.#irc.drainPending({ keepPeerMessages }).map(record => () => record);
 			queued.push(...this.yieldQueue.drainLazy());
 			// Tool-surface changes a call made (an `o2ctl mcp` mount) reach the next model call, not the next prompt.
-			if (boundary === "work") queued.push(...this.#tools.takeStepNotices());
+			if (boundary === "work") {
+				queued.push(...this.#tools.takeStepNotices());
+				// A tool added during the run is declared before the next model call that may use it.
+				const added = this.#appendOnlyToolAddition();
+				if (added) queued.push(added);
+			}
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
 				if (message) hasDelivery = true;
@@ -3292,6 +3300,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionAgents: () => this.getSessionAgents(),
 			waitForUser: dialog => this.waitForUser(dialog),
 		};
+		this.#appendOnly = new AppendOnlyResponses(this.sessionManager);
 		this.#tools = new SessionTools(sessionToolsHost, {
 			autoApprove: config.autoApprove,
 			toolRegistry: config.toolRegistry,
@@ -7449,6 +7458,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * The kept-prefix store of a main request to an append-only model (`isAppendOnlyResponsesModel`); undefined on
+	 * other models.
+	 */
+	openAIResponsesPrefix(model: Model): OpenAIResponsesPrefixStore | undefined {
+		return this.#appendOnly.store(model);
+	}
+
+	/**
+	 * Whether the active append-only model's requests still declare `name`, a tool that is not active: a call to
+	 * it is refused as unknown rather than run through the fallback (a mounted tool command or an MCP alias).
+	 */
+	declaresWithdrawnTool(name: string): boolean {
+		const model = this.model;
+		return model !== undefined && this.#appendOnly.declares(model, name, this.messages);
+	}
+
+	/** `messages` without the hidden append-only messages of an earlier compaction epoch. */
+	withoutEarlierAppendOnlyEpochs(messages: AgentMessage[]): AgentMessage[] {
+		return this.#appendOnly.withoutEarlierEpochs(messages);
+	}
+
+	/** Tools the active append-only model's requests do not declare yet, as a hidden `additional-tools` message. */
+	#appendOnlyToolAddition(): CustomMessage | undefined {
+		const model = this.model;
+		return model && this.#appendOnly.toolAddition(model, this.agent.normalizedTools(), this.messages);
+	}
+
+	/**
 	 * What the next request would send differently from the one armed with
 	 * `arm`, `armMessages` and their `armRevision`; undefined while it would read
 	 * the same prefix. Replaying the old shape would keep an entry nobody reads.
@@ -8395,6 +8432,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.reset();
 		this.#prunedTerminalFailure = undefined;
 		this.#tools.releaseRestoredTranscript();
+		this.#appendOnly.clear();
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
 		this.requests.dispose();
@@ -11660,7 +11698,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
+			// An append-only model keeps reading the prompt and tools it was first sent: what changed since goes
+			// in before this turn, built from the prompt the turn runs with (the model may have changed above).
+			const turnModel = this.model;
+			const promptChange =
+				turnModel && this.#appendOnly.promptChange(turnModel, this.agent.state.systemPrompt, this.messages);
+			const toolAddition = this.#appendOnlyToolAddition();
 			if (
+				promptChange ||
+				toolAddition ||
 				toolCommandMountNotice ||
 				toolRosterNotice ||
 				evalPreludeNotice ||
@@ -11671,6 +11717,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				messages.splice(
 					toolCommandMountNoticeIndex,
 					0,
+					...(promptChange ? [promptChange] : []),
+					...(toolAddition ? [toolAddition] : []),
 					...(toolCommandMountNotice ? [toolCommandMountNotice] : []),
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
