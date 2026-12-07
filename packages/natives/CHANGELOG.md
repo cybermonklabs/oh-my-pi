@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+- Fixed the darwin native addons failing to build on a machine without a warm Bazel repository cache: the macOS SDK is taken from the Xcode 27.2 package (`MacOSX27.2.sdk`) ([77b7e6df4629](https://github.com/cybermonklabs/oh-my-pi/commit/77b7e6df46293be42e1410d7e95edb2ed5b58e65) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.4.8] - 2026-12-07
 
