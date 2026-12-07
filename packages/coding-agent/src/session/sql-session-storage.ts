@@ -181,12 +181,15 @@ export const SESSION_LEASE_HEARTBEAT_MS = 10_000;
 /** How much longer than one lease expiry opening a held session waits: room for the holder's last heartbeat to age out. */
 const OPEN_CLAIM_WAIT_MARGIN_MS = 5000;
 /**
- * How long opening an existing session waits for another process's lease on
- * it to go or expire before it moves off (or, under `OMP_SESSION_EXCLUSIVE=1`,
- * stops): one expiry and 5 s. A store with other lease timings waits its own
- * ({@link SqlSessionStorage.openClaimWaitMs}).
+ * The default wait of an explicit open or switch: one default lease expiry and 5 s (35 s). SQL stores may
+ * override it through {@link SqlSessionStorage.openClaimWaitMs}; storages without an override use this value.
  */
 export const SESSION_OPEN_CLAIM_WAIT_MS = SESSION_LEASE_EXPIRY_MS + OPEN_CLAIM_WAIT_MARGIN_MS;
+
+/** The wait an explicit open or switch uses: the storage's value, or the default for storage without one. */
+export function sessionOpenClaimWaitMs(storage: SessionStorage): number {
+	return storage.openClaimWaitMs ?? SESSION_OPEN_CLAIM_WAIT_MS;
+}
 
 /** A dialect-rendered statement and the names of the values it binds, in binding order. */
 interface Statement {
@@ -560,7 +563,7 @@ const LEASE_RELEASE_GRACE_MS = 250;
  * holds no claim (its fence's share lock on the row's gap) waits for the
  * server's `innodb_lock_wait_timeout`. An acquire with `waitMs` waits at
  * most what is left of that wait instead, so a write stalled for minutes
- * cannot stretch an open's 35 s. A claim that waited this long is refused,
+ * cannot stretch an open past its configured wait. A claim that waited this long is refused,
  * the session held by the other process; a takeover still waits for a write
  * in flight that commits within it, and sees that write.
  */

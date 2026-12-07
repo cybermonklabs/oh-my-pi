@@ -30,6 +30,7 @@ import {
 	MYSQL57_URL,
 	MYSQL_ROT_URL,
 	openLeaseDb,
+	ROW_GUARD_MS,
 	ROW_LEASE_BACKENDS,
 	rejection,
 	reserveWrapped,
@@ -46,7 +47,7 @@ const ID = "01a1f000-0000-7000-8000-000000000001";
 const OTHER_ID = "01a1f000-0000-7000-8000-000000000002";
 /** Short timings so a test sees a heartbeat and an expiry in seconds. */
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
-/** Timings under which a test's own changes to a lease row are never refreshed away by a heartbeat. */
+/** Long lease timings for rows that age the holder's lease themselves instead of waiting for its expiry. */
 const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
 /** How far past its wait a claim behind a stalled lock may answer: the lock bound and a little room. */
 const LOCK_SLACK_MS = 3500;
@@ -208,19 +209,23 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			}
 		});
 
-		it("refuses a session another process holds, and gives it up when released", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open();
-			const file = sessionFile(db);
-			await using other = await LeaseProcess.start(processConfig(db), db.dir.join("home"));
-			expect((await other.run({ op: "claim", sessionId: ID, path: file })).held).toBe(true);
+		it(
+			"refuses a session another process holds, and gives it up when released",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open();
+				const file = sessionFile(db);
+				await using other = await LeaseProcess.start(processConfig(db), db.dir.join("home"));
+				expect((await other.run({ op: "claim", sessionId: ID, path: file })).held).toBe(true);
 
-			expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
-			await other.run({ op: "release", sessionId: ID });
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			expect(release).toBeFunction();
-			release?.();
-		}, 30_000);
+				expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
+				await other.run({ op: "release", sessionId: ID });
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				expect(release).toBeFunction();
+				release?.();
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("does not claim a session at a path that now holds another session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -234,52 +239,60 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			release?.();
 		});
 
-		it("counts the claims of one store: the session stays held until the last release", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open();
-			const file = sessionFile(db);
-			await using other = await LeaseProcess.start(processConfig(db), db.dir.join("home"));
-			const first = await storage.acquireSessionClaim?.(ID, file);
-			const second = await storage.acquireSessionClaim?.(ID, file);
-			expect([first, second].map(release => typeof release)).toEqual(["function", "function"]);
+		it(
+			"counts the claims of one store: the session stays held until the last release",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open();
+				const file = sessionFile(db);
+				await using other = await LeaseProcess.start(processConfig(db), db.dir.join("home"));
+				const first = await storage.acquireSessionClaim?.(ID, file);
+				const second = await storage.acquireSessionClaim?.(ID, file);
+				expect([first, second].map(release => typeof release)).toEqual(["function", "function"]);
 
-			first?.();
-			await storage.drain();
-			expect((await other.run({ op: "claim", sessionId: ID, path: file })).held).toBe(false);
-			second?.();
-			await storage.drain();
-			if (adapter !== "sqlite") expect(await db.leases(ID)).toEqual([]);
-			expect((await other.run({ op: "claim", sessionId: ID, path: file })).held).toBe(true);
-		}, 30_000);
+				first?.();
+				await storage.drain();
+				expect((await other.run({ op: "claim", sessionId: ID, path: file })).held).toBe(false);
+				second?.();
+				await storage.drain();
+				if (adapter !== "sqlite") expect(await db.leases(ID)).toEqual([]);
+				expect((await other.run({ op: "claim", sessionId: ID, path: file })).held).toBe(true);
+			},
+			ROW_GUARD_MS,
+		);
 
-		it("refuses a claim while the holder lives, and after it is killed only once its lease expired", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: SHORT });
-			const file = sessionFile(db);
-			const holder = await LeaseProcess.start(processConfig(db, SHORT), db.dir.join("home"));
-			await using _holder = holder;
-			expect((await holder.run({ op: "claim", sessionId: ID, path: file })).held).toBe(true);
-			// Past one expiry, the live holder's heartbeats keep the session its own.
-			await Bun.sleep(SHORT.expiryMs + 500);
-			expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
+		it(
+			"refuses a claim while the holder lives, and after it is killed only once its lease expired",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: SHORT });
+				const file = sessionFile(db);
+				const holder = await LeaseProcess.start(processConfig(db, SHORT), db.dir.join("home"));
+				await using _holder = holder;
+				expect((await holder.run({ op: "claim", sessionId: ID, path: file })).held).toBe(true);
+				// Past one expiry, the live holder's heartbeats keep the session its own.
+				await Bun.sleep(SHORT.expiryMs + 500);
+				expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
 
-			await holder.kill();
-			if (adapter === "sqlite") {
-				// The kernel dropped the dead holder's lock.
+				await holder.kill();
+				if (adapter === "sqlite") {
+					// The kernel dropped the dead holder's lock.
+					const release = await storage.acquireSessionClaim?.(ID, file);
+					expect(release).toBeFunction();
+					release?.();
+					return;
+				}
+				expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
+				const [refusedAt] = await db.leases(ID);
+				expect(refusedAt?.ageMs).toBeLessThan(SHORT.expiryMs);
+				await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > SHORT.expiryMs + 250, ROW_GUARD_MS);
 				const release = await storage.acquireSessionClaim?.(ID, file);
 				expect(release).toBeFunction();
+				expect((await db.leases(ID))[0]?.pid).toBe(process.pid);
 				release?.();
-				return;
-			}
-			expect(await storage.acquireSessionClaim?.(ID, file)).toBeNull();
-			const [refusedAt] = await db.leases(ID);
-			expect(refusedAt?.ageMs).toBeLessThan(SHORT.expiryMs);
-			await until(async () => ((await db.leases(ID))[0]?.ageMs ?? 0) > SHORT.expiryMs + 250);
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			expect(release).toBeFunction();
-			expect((await db.leases(ID))[0]?.pid).toBe(process.pid);
-			release?.();
-		}, 30_000);
+			},
+			ROW_GUARD_MS,
+		);
 
 		it.skipIf(adapter !== "sqlite")(
 			"refuses a claim through another spelling of the database file while another process holds the session",
@@ -294,7 +307,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 
 				expect(await throughAlias.acquireSessionClaim?.(ID, file)).toBeNull();
 			},
-			30_000,
+			ROW_GUARD_MS,
 		);
 
 		it.skipIf(adapter !== "sqlite")(
@@ -507,48 +520,54 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}, 30_000);
 		}
 
-		it("makes a takeover wait for a fenced write in flight, so the new holder sees that write", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			let gate: GatedClient | undefined;
-			const fence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `);
-			const owner = await db.open({
-				lease: STILL,
-				wrap: client => {
-					gate = gatedClient(client, fence);
-					return gate.client;
-				},
-			});
-			if (!gate) throw new Error("expected a gated client");
-			const file = sessionFile(db);
-			const release = await owner.acquireSessionClaim?.(ID, file);
-			expect(release).toBeFunction();
-			await owner.writeText(file, transcript(ID, "before"));
-			await db.ageLease(ID, STILL.expiryMs + 60_000);
-			await using next = await LeaseProcess.start(processConfig(db), db.dir.join("home"));
+		it(
+			"makes a takeover wait for a fenced write in flight, so the new holder sees that write",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				let gate: GatedClient | undefined;
+				const fence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `);
+				const owner = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = gatedClient(client, fence);
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("expected a gated client");
+				const file = sessionFile(db);
+				const release = await owner.acquireSessionClaim?.(ID, file);
+				expect(release).toBeFunction();
+				await owner.writeText(file, transcript(ID, "before"));
+				await db.ageLease(ID, STILL.expiryMs + 60_000);
+				await using next = await LeaseProcess.start(processConfig(db), db.dir.join("home"));
 
-			// The owner's write has checked its lease and holds its transaction open.
-			gate.close();
-			const written = owner.writeText(file, `${transcript(ID, "before")}{"type":"from-owner"}\n`);
-			await gate.paused();
-			let settled = false;
-			const takeover = next.run({ op: "claim", sessionId: ID, path: file, read: true }).finally(() => {
-				settled = true;
-			});
-			await Bun.sleep(1500);
-			const takenBeforeCommit = settled;
-			gate.open();
-			await written;
+				// The owner's write has checked its lease and holds its transaction open.
+				gate.close();
+				const written = owner.writeText(file, `${transcript(ID, "before")}{"type":"from-owner"}\n`);
+				await gate.paused();
+				let settled = false;
+				const takeover = next.run({ op: "claim", sessionId: ID, path: file, read: true }).finally(() => {
+					settled = true;
+				});
+				await Bun.sleep(1500);
+				const takenBeforeCommit = settled;
+				gate.open();
+				await written;
 
-			const taken = await takeover;
-			expect({ takenBeforeCommit, held: taken.held, sawOwnersWrite: taken.content?.includes("from-owner") }).toEqual(
-				{
+				const taken = await takeover;
+				expect({
+					takenBeforeCommit,
+					held: taken.held,
+					sawOwnersWrite: taken.content?.includes("from-owner"),
+				}).toEqual({
 					takenBeforeCommit: false,
 					held: true,
 					sawOwnersWrite: true,
-				},
-			);
-			release?.();
-		}, 30_000);
+				});
+				release?.();
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("ends a claim's validity at its heartbeat's send time plus the self-fence, however late the answer", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -752,7 +771,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await heartbeatPaused.promise;
 				await Bun.sleep(lease.heartbeatMs);
 				heartbeatGate.resolve();
-				await until(async () => heartbeatPids.length >= 2 && (await heartbeatAt()) > before);
+				await until(async () => heartbeatPids.length >= 2 && (await heartbeatAt()) > before, ROW_GUARD_MS);
 				recordBeats = false;
 				const secondHeartbeatAt = await heartbeatAt();
 				await storage.writeText(file, transcript(ID, "after the server-ended beat"));
@@ -975,7 +994,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const before = await db.row(file);
 			// Another holder came, wrote and released: only a release deletes a row.
 			await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-			await until(() => storage.sessionClaimLost?.(ID) === true);
+			await until(() => storage.sessionClaimLost?.(ID) === true, ROW_GUARD_MS);
 
 			expect(await rejection(storage.writeText(file, transcript(ID, "after")))).toBeInstanceOf(
 				SessionLeaseLostError,
@@ -1375,7 +1394,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await storage.drain();
 					expect((await db.row(file))?.content).toContain("written by the agent login");
 					await db.ageLease(ID, SHORT.expiryMs);
-					await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs);
+					await until(
+						async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+						ROW_GUARD_MS,
+					);
 					release?.();
 					await storage.drain();
 					expect(await db.leases(ID)).toEqual([]);
@@ -1443,7 +1465,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await storage.drain();
 					expect((await db.row(file))?.content).toContain("written by the agent user");
 					await db.ageLease(ID, SHORT.expiryMs);
-					await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs);
+					await until(
+						async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+						ROW_GUARD_MS,
+					);
 					release?.();
 					await storage.drain();
 					expect(await db.leases(ID)).toEqual([]);

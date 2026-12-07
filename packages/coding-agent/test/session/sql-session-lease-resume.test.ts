@@ -24,38 +24,32 @@ import {
 	LeaseProcess,
 	type LeaseProcessConfig,
 	openLeaseDb,
+	ROW_GUARD_MS,
 	ROW_LEASE_BACKENDS,
 	transcript,
 } from "./sql-session-lease-fixture";
 
-// These tests run the CLI's resume across real processes, against leases on the database clock, which no fake
-// timer reaches. No verdict comes from a clock: a wait ends on what it waits for, a lease gone or the open's own
-// wait run out, and each row's timeout is only its guard against a hang. A wait that must run out while the holder
-// lives is the store's `openClaimWaitMs`, set short, so it spends no lease expiry of real time; a killed holder's
-// lease is aged past its expiry by the row itself once the resume says it waits on it.
+// These tests use real processes and leases on the database clock, which no fake timer reaches. Takeover and exit
+// facts are awaited within ROW_GUARD_MS rather than short startup or exit deadlines. Elapsed-time assertions check
+// minimum waits; brief exit probes check that a process is still running. A live holder's opener uses a short
+// openClaimWaitMs so its wait runs out without spending a whole lease expiry; the row ages a killed holder's lease
+// past expiry once the resume says it waits on it.
 
 // A new id each run: file storage's claim is an OS lock keyed by the session id alone, machine-wide, so two runs of
 // this file at once under one fixed id would meet each other's holder.
 const ID = Bun.randomUUIDv7();
 /**
- * Every row's timeout (`setDefaultTimeout`, below), and only its guard against a hang: twice the longest correct
- * run seen with every lease process's start held 30 s and every non-zero exit held 22 s. Two runs on 2026-11-22 on
- * a box at load 800 to 1,400: 52 of 52 rows passed with the longest at 205.5 s (18:50 to 19:47Z), and 25 of 25
- * named rows passed with the longest at 562.3 s (20:27 to 21:20Z, the MySQL row "moves a second live process to a
- * fork…", in a stretch where other rows also ran 4 to 8 times their usual 70 s).
- */
-const ROW_GUARD_MS = 1_125_000;
-/**
  * The wait of an open that must end on what it waits for (a killed holder's lease running out) or never begin (a
  * held SQLite lock): as long as the row's guard, so the guard, not the wait, bounds it.
  */
 const LONG_WAIT_MS = ROW_GUARD_MS;
+/** Every row's timeout, and only its guard against a hang ({@link ROW_GUARD_MS}). */
 setDefaultTimeout(ROW_GUARD_MS);
 /** The wait of an open whose holder lives on: it runs out while the holder's 30 s lease holds. */
 const HELD_WAIT_MS = 2000;
 /** Lease timings under which a process's heartbeat comes soon: a takeover or a lost row is found in a second. */
 const SHORT_LEASE = { expiryMs: 3000, heartbeatMs: 500 };
-/** Lease timings under which no lease expires and no heartbeat runs within a row, so only the row ages a lease. */
+/** Long lease timings for rows that age a holder's lease themselves instead of waiting for its expiry. */
 const STILL_LEASE = { expiryMs: 600_000, heartbeatMs: 300_000 };
 /** File storage's wait for a holder that is still ending: {@link SESSION_OPEN_CLAIM_WAIT_MS}, which no option moves. */
 const FILE_RESUME_WAIT_MS = SESSION_OPEN_CLAIM_WAIT_MS;
@@ -197,7 +191,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				// It waited its whole wait while the holder lived, then moved off.
 				expect(resumed.elapsedMs).toBeGreaterThanOrEqual(HELD_WAIT_MS - 1000);
 				expect(resumed.stderr).toContain(`Session ${ID} is held by another omp process (host `);
-				expect(resumed.stderr).toContain(`pid ${holder.pid}); waiting up to 2 s for its lease to expire`);
+				expect(resumed.stderr).toContain(
+					`pid ${holder.pid}); waiting up to ${HELD_WAIT_MS / 1000} s for its lease to expire`,
+				);
 			}
 		});
 
@@ -337,8 +333,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			expect(resumed.error).toBeUndefined();
 			expect([resumed.sessionId === ID, resumed.sessionStartId === resumed.sessionId]).toEqual([false, true]);
 			expect(resumed.notices).toEqual([{ reason: "open-elsewhere", from: file, to: resumed.sessionFile ?? "" }]);
-			// A start that names no session and picks none never waits.
-			expect(resumed.stderr).not.toContain("held by another omp process");
+			// The automatic path supplies no wait, even though the storage offers LONG_WAIT_MS for explicit opens.
+			expect({ waitMs: resumed.claimWaitMs, waitedOn: resumed.waitedOn }).toEqual({
+				waitMs: undefined,
+				waitedOn: undefined,
+			});
 			expect(await db.row(file)).toEqual(held);
 		});
 
@@ -502,14 +501,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const session = await storedSession(db);
 			// Timings under which the holder's own clock still proves its claim after the stop.
-			const still = { ...session.config, lease: { expiryMs: 600_000, heartbeatMs: 300_000 } };
+			const still = { ...session.config, lease: STILL_LEASE };
 			await using holder = await LeaseProcess.start(still, db.dir.join("holder"));
 			expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
 			process.kill(holder.pid, "SIGSTOP");
 			let taken: (() => void) | null | undefined;
 			try {
 				// The stopped holder looks dead to the database: another holder takes the lease over.
-				await db.ageLease(ID, 660_000);
+				await db.ageLease(ID, STILL_LEASE.expiryMs + 60_000);
 				taken = await (await db.open({ lease: still.lease })).acquireSessionClaim?.(ID, session.file);
 			} finally {
 				process.kill(holder.pid, "SIGCONT");
@@ -639,7 +638,7 @@ describe("omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 on file storage", () =
 	});
 
 	/** What a resume that waits on another holder's file lease says on stderr when it starts to wait. */
-	const WAIT_LINE = `Session ${ID} is held by another omp process; waiting up to 35 s for its lease to go`;
+	const WAIT_LINE = `Session ${ID} is held by another omp process; waiting up to ${FILE_RESUME_WAIT_MS / 1000} s for its lease to go`;
 
 	// A launcher starts the next process on a session while the one before it is still ending (`--resume=<file>
 	// --mode rpc`, with OMP_SESSION_EXCLUSIVE=1).

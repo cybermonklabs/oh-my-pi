@@ -312,12 +312,12 @@ export async function rejection(promise: Promise<unknown>): Promise<unknown> {
 }
 
 /**
- * Wait until `check` holds, polling every `pollMs`. With no `ms` only the row's own timeout bounds the wait, so no
- * clock decides what it waits for; with `ms` it fails after that long, naming `what` when given.
+ * Wait until `check` holds, polling every `pollMs`, for at most `ms` (10 s by default), naming `what` on failure.
+ * Lease rows that need only their measured hang guard pass {@link ROW_GUARD_MS} explicitly.
  */
 export async function until(
 	check: () => Promise<boolean> | boolean,
-	ms = Number.POSITIVE_INFINITY,
+	ms = 10_000,
 	{ what, pollMs = 25 }: { what?: string; pollMs?: number } = {},
 ): Promise<void> {
 	const deadline = Date.now() + ms;
@@ -709,6 +709,16 @@ export class TcpProxy {
 	}
 }
 
+/**
+ * Hang guard for the process-starting rows in sql-session-lease.test.ts and sql-session-lease-manager.test.ts,
+ * and every row in sql-session-lease-resume.test.ts. The historical measurement held every lease process's start
+ * 30 s and every non-zero exit 22 s: on 2026-11-22 at load 800 to 1,400, 52 of 52 resume rows passed with the longest
+ * at 205.5 s (18:50 to 19:47Z), and 25 of 25 named rows passed with the longest at 562.3 s (20:27 to 21:20Z, the MySQL
+ * row "moves a second live process to a fork…"). Twice 562.3 s, rounded up, is 1,125,000 ms. The current forcing kit
+ * holds starts only; it does not repeat that historical exit hold.
+ */
+export const ROW_GUARD_MS = 1_125_000;
+
 const PROCESS_SCRIPT = path.join(import.meta.dir, "sql-session-lease-process.ts");
 
 /** The configuration a {@link LeaseProcess} opens its store with. */
@@ -750,9 +760,9 @@ export interface LeaseProcessReport {
 	events?: Array<{ type: string; id: string; afterSwitchStartMs: number }>;
 	/** The manager ids a `switch` read once a second while it switched, and the session it switched from. */
 	polled?: string[];
-	/** The manager id a `switch` reported when its claim started to wait for another holder; unset when it never waited. */
+	/** The manager id a switch showed, or the session id a resume claimed, when its claim started to wait. */
 	waitedOn?: string;
-	/** The `waitMs` a `switch` gave its claim. */
+	/** The first explicit `waitMs` a resume or switch gave a claim. */
 	claimWaitMs?: number;
 	scratchId?: string;
 	/** A `defaultSessionDir`'s answer. */

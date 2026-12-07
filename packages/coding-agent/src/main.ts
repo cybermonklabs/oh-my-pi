@@ -137,7 +137,7 @@ import {
 import { defaultSessionStorage, setDefaultSessionStorage } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway, lastSessionTransfer } from "./session/session-transfer";
-import { SESSION_OPEN_CLAIM_WAIT_MS } from "./session/sql-session-storage";
+import { sessionOpenClaimWaitMs } from "./session/sql-session-storage";
 import { shouldShowStartupSplash } from "./startup-splash";
 import {
 	discoverSystemPromptOverride,
@@ -1461,9 +1461,9 @@ async function forkIfMovedAwayUnlessExclusive(manager: SessionManager, sessionDi
  * storage that can tell at once (SQL storage; see
  * `SessionManager.claimOpenedSession`). An explicit resume (`--resume`, the
  * session `--continue` picks, the picker's pick) first waits up to the
- * storage's `openClaimWaitMs` (one lease expiry and 5 s:
- * {@link SESSION_OPEN_CLAIM_WAIT_MS} under the default lease timings and on
- * file storage) for another holder's lease to go or expire, telling the
+ * storage's `openClaimWaitMs` (by default one lease expiry and 5 s: 35 s under
+ * the default SQL lease timings and on file storage) for another holder's lease
+ * to go or expire, telling the
  * person on stderr, so a resume after its holder was killed keeps the id; the
  * automatic resume (`wait: false`) does not. One still held then moves to a
  * minted id, or, under `OMP_SESSION_EXCLUSIVE=1`, ends the process non-zero
@@ -1476,7 +1476,7 @@ async function claimOpenedSession(manager: SessionManager, options: { wait?: boo
 		await manager.claimOpenedSession();
 		return manager;
 	}
-	const waitMs = manager.getStorage().openClaimWaitMs ?? SESSION_OPEN_CLAIM_WAIT_MS;
+	const waitMs = sessionOpenClaimWaitMs(manager.getStorage());
 	await manager.claimOpenedSession({
 		waitMs,
 		onWait: holder => {

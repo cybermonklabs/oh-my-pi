@@ -510,7 +510,7 @@ import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-sta
 import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
-import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
+import { sessionOpenClaimWaitMs } from "./sql-session-storage";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
@@ -14087,14 +14087,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The file may be reloaded at the same path with a different latest contract (or the
 			// switch rolled back via restoreState); re-read it on the next model call either way.
 			this.#sessionInit = undefined;
-			// Take its lease before the manager takes its id, waiting out another
-			// holder's (SQL storage only, for one of its lease expiries and 5 s):
-			// while it waits, the manager still reports the session it had, and one
-			// another live omp process still holds moves to a minted id in the same
-			// step, before any hook hears of it.
+			// Take its lease before the manager takes its id, waiting for the storage's openClaimWaitMs:
+			// while it waits, the manager still reports the session it had, and a session another live process
+			// still holds moves to a minted id in the same step, before any hook hears of it.
 			await this.sessionManager.setSessionFile(sessionPath, {
 				claim: {
-					waitMs: this.sessionManager.getStorage().openClaimWaitMs ?? SESSION_OPEN_CLAIM_WAIT_MS,
+					waitMs: sessionOpenClaimWaitMs(this.sessionManager.getStorage()),
 					onWait: holder =>
 						logger.warn("Session switch waits for another omp process's lease", {
 							sessionPath,

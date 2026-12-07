@@ -25,6 +25,7 @@ import {
 	type LeaseDb,
 	LeaseProcess,
 	openLeaseDb,
+	ROW_GUARD_MS,
 	ROW_LEASE_BACKENDS,
 	TcpProxy,
 	transcript,
@@ -38,7 +39,7 @@ import {
 const ID = "01a1f100-0000-7000-8000-000000000001";
 /** Short timings: a heartbeat every half second, an expiry in three. */
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
-/** Timings under which no heartbeat runs during a test. */
+/** Long lease timings for rows that age the holder's lease themselves instead of waiting for its expiry. */
 const STILL = { expiryMs: 600_000, heartbeatMs: 300_000 };
 
 function sessionFile(db: LeaseDb): string {
@@ -272,46 +273,53 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await manager.close();
 		});
 
-		it("releases the claim a switch took when the session's file is emptied between the header read and the load", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			// Another file of the same session, where another process claims it: a claim is keyed by the session id.
-			const copy = path.join(path.dirname(file), `2026-11-17T00-00-01-000Z_${ID}.jsonl`);
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.writeText(copy, transcript(ID, "a copy"));
-			await storage.drain();
-			// The hook the test controls: once the switch holds its claim, and before it loads, the file is emptied.
-			const acquire = storage.acquireSessionClaim?.bind(storage);
-			const emptying = new Proxy(storage, {
-				get(target, prop) {
-					if (prop === "acquireSessionClaim" && acquire) {
-						return async (...args: Parameters<typeof acquire>) => {
-							const release = await acquire(...args);
-							await target.writeText(args[1], "");
-							return release;
-						};
-					}
-					const value: unknown = Reflect.get(target, prop, target);
-					return typeof value === "function" ? value.bind(target) : value;
-				},
-			});
-			const manager = SessionManager.create(db.dir.path(), path.dirname(file), emptying);
-			await manager.setSessionFile(file, { claim: { waitMs: 0 } });
-			// The emptied file starts a new session at the same path, whose writes claim the path's id again, so the
-			// manager holds it while it runs; once it closes, nothing of this store may hold the old id. A store
-			// deletes a released lease row once the writes queued under it land; drain() waits for that.
-			const newSession = manager.getSessionId() !== ID;
-			await manager.close();
-			await storage.drain();
-			await using other = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
-				db.dir.join("other"),
-			);
-			// The first store still lives: a claim it leaked would refuse this one for the life of the process.
-			const claimed = await other.run({ op: "claim", sessionId: ID, path: copy });
-			expect({ newSession, otherProcessHolds: claimed.held }).toEqual({ newSession: true, otherProcessHolds: true });
-		}, 30_000);
+		it(
+			"releases the claim a switch took when the session's file is emptied between the header read and the load",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				// Another file of the same session, where another process claims it: a claim is keyed by the session id.
+				const copy = path.join(path.dirname(file), `2026-11-17T00-00-01-000Z_${ID}.jsonl`);
+				await storage.writeText(file, transcript(ID, "before"));
+				await storage.writeText(copy, transcript(ID, "a copy"));
+				await storage.drain();
+				// The hook the test controls: once the switch holds its claim, and before it loads, the file is emptied.
+				const acquire = storage.acquireSessionClaim?.bind(storage);
+				const emptying = new Proxy(storage, {
+					get(target, prop) {
+						if (prop === "acquireSessionClaim" && acquire) {
+							return async (...args: Parameters<typeof acquire>) => {
+								const release = await acquire(...args);
+								await target.writeText(args[1], "");
+								return release;
+							};
+						}
+						const value: unknown = Reflect.get(target, prop, target);
+						return typeof value === "function" ? value.bind(target) : value;
+					},
+				});
+				const manager = SessionManager.create(db.dir.path(), path.dirname(file), emptying);
+				await manager.setSessionFile(file, { claim: { waitMs: 0 } });
+				// The emptied file starts a new session at the same path, whose writes claim the path's id again, so the
+				// manager holds it while it runs; once it closes, nothing of this store may hold the old id. A store
+				// deletes a released lease row once the writes queued under it land; drain() waits for that.
+				const newSession = manager.getSessionId() !== ID;
+				await manager.close();
+				await storage.drain();
+				await using other = await LeaseProcess.start(
+					{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+					db.dir.join("other"),
+				);
+				// The first store still lives: a claim it leaked would refuse this one for the life of the process.
+				const claimed = await other.run({ op: "claim", sessionId: ID, path: copy });
+				expect({ newSession, otherProcessHolds: claimed.held }).toEqual({
+					newSession: true,
+					otherProcessHolds: true,
+				});
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("rejects a caller's rewrite computed before an older build appended, and keeps that build's turn", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -410,58 +418,64 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}, 60_000);
 
 		// If this regresses, a write to a file moved as its claim's last release settles is refused as held elsewhere.
-		it("moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			const moved = db.dir.join("outside", "moved-while-released.jsonl");
-			// A subagent transcript's path, which the session's name still puts under its claim.
-			const artifact = path.join(file.slice(0, -".jsonl".length), "queued-subagent.jsonl");
-			await storage.writeText(file, transcript(ID, "before"));
-			await storage.drain();
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			if (!release) throw new Error("the store refused the claim of its session");
-			await using other = await LeaseProcess.start(
-				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
-				db.dir.join("other"),
-			);
-			// The claim's last release waits for the store's queued writes under it; here that wait lasts until `settled`.
-			const confirmWrites = storage.confirmWrites.bind(storage);
-			const settled = Promise.withResolvers<void>();
-			let settling = false;
-			const pause = vi.spyOn(storage, "confirmWrites").mockImplementation(async target => {
-				settling = true;
-				await settled.promise;
-				return confirmWrites(target);
-			});
-			let otherHoldsWhileSettling: boolean | undefined;
-			let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
-			try {
-				release();
-				await until(() => settling, 10_000, { what: "the last release to wait for the claim's queued writes" });
-				otherHoldsWhileSettling = (await other.run({ op: "claim", sessionId: ID, path: file })).held;
-				await storage.rename(file, moved);
-				if (adapter !== "sqlite") {
-					await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-					// The moved file goes on holding the session's transcript, as the claim below expects.
-					writes = {
-						moved: await writeFenced(storage, moved, ID),
-						artifact: await writeFenced(storage, artifact),
-					};
-				}
-			} finally {
-				pause.mockRestore();
-				settled.resolve();
+		it(
+			"moves a released path out of its claim while the claim's last release settles: a write there lands, and another process claims it once the release ends",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				const moved = db.dir.join("outside", "moved-while-released.jsonl");
+				// A subagent transcript's path, which the session's name still puts under its claim.
+				const artifact = path.join(file.slice(0, -".jsonl".length), "queued-subagent.jsonl");
+				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
-			}
-			const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved })).held;
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				if (!release) throw new Error("the store refused the claim of its session");
+				await using other = await LeaseProcess.start(
+					{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
+					db.dir.join("other"),
+				);
+				// The claim's last release waits for the store's queued writes under it; here that wait lasts until `settled`.
+				const confirmWrites = storage.confirmWrites.bind(storage);
+				const settled = Promise.withResolvers<void>();
+				let settling = false;
+				const pause = vi.spyOn(storage, "confirmWrites").mockImplementation(async target => {
+					settling = true;
+					await settled.promise;
+					return confirmWrites(target);
+				});
+				let otherHoldsWhileSettling: boolean | undefined;
+				let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
+				try {
+					release();
+					await until(() => settling, ROW_GUARD_MS, {
+						what: "the last release to wait for the claim's queued writes",
+					});
+					otherHoldsWhileSettling = (await other.run({ op: "claim", sessionId: ID, path: file })).held;
+					await storage.rename(file, moved);
+					if (adapter !== "sqlite") {
+						await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+						// The moved file goes on holding the session's transcript, as the claim below expects.
+						writes = {
+							moved: await writeFenced(storage, moved, ID),
+							artifact: await writeFenced(storage, artifact),
+						};
+					}
+				} finally {
+					pause.mockRestore();
+					settled.resolve();
+					await storage.drain();
+				}
+				const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved })).held;
 
-			expect({ otherHoldsWhileSettling, writes, otherHoldsMoved }).toEqual({
-				otherHoldsWhileSettling: false,
-				writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
-				otherHoldsMoved: true,
-			});
-		}, 30_000);
+				expect({ otherHoldsWhileSettling, writes, otherHoldsMoved }).toEqual({
+					otherHoldsWhileSettling: false,
+					writes: adapter === "sqlite" ? undefined : { moved: "stored", artifact: "lease lost" },
+					otherHoldsMoved: true,
+				});
+			},
+			ROW_GUARD_MS,
+		);
 	});
 }
 
@@ -509,7 +523,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				expect(releaseNext).toBeFunction();
 				manager.appendMessage(userTurn("paused by the stall"));
 				proxy.thaw();
-				await until(() => manager.getSessionId() !== ID);
+				await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
 				await manager.flush();
 
 				const sibling = manager.getSessionFile() ?? "";
@@ -533,7 +547,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const before = await db.row(file);
 
 			await db.sql(`UPDATE ${db.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`, [ID]);
-			await until(() => manager.getSessionId() !== ID);
+			await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
 
 			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: manager.getSessionFile() ?? "" }]);
 			expect(await db.row(file)).toEqual(before);
@@ -561,7 +575,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await b.manager.close();
 				expect(await db.leases(ID)).toEqual([]);
 				proxy.thaw();
-				await until(() => manager.getSessionId() !== ID);
+				await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
 				await manager.flush();
 
 				const sibling = manager.getSessionFile() ?? "";
@@ -659,7 +673,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			expect(releaseNext).toBeFunction();
 
 			manager.appendMessage(userTurn("refused by the fence"));
-			await until(() => manager.getSessionId() !== ID);
+			await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
 			await manager.flush();
 
 			const sibling = manager.getSessionFile() ?? "";
@@ -729,7 +743,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const listener = setInterval(() => seen.add(manager.getSessionId()), 20);
 			let waited = false;
 			const switched = manager.setSessionFile(file, { claim: { waitMs: 1500, onWait: () => (waited = true) } });
-			await until(() => waited);
+			await until(() => waited, ROW_GUARD_MS);
 			await Bun.sleep(500);
 			const duringWait = [...seen];
 			await switched;

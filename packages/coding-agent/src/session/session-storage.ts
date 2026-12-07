@@ -406,9 +406,9 @@ export interface SessionStorage {
 		options?: SessionAcquireOptions,
 	): Promise<(() => void) | null>;
 	/**
-	 * How long opening an existing session waits, through {@link acquireSessionClaim}'s `waitMs`, for another
-	 * process's lease on it to go or expire: one lease expiry of this storage and 5 s. Only SQL storage, whose
-	 * leases expire, has it; the CLI and a session switch wait `SESSION_OPEN_CLAIM_WAIT_MS` on other backends.
+	 * How long an explicit open or switch waits, through {@link acquireSessionClaim}'s `waitMs`, for another
+	 * process's lease to go or expire. SQL storage defaults to one lease expiry and 5 s, unless configured
+	 * otherwise. Storages without this value use `SESSION_OPEN_CLAIM_WAIT_MS` (35 s).
 	 */
 	readonly openClaimWaitMs?: number;
 	/**

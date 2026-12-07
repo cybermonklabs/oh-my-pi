@@ -24,7 +24,8 @@
  *   an entry to the session right before each full write, so every one meets a changed file.
  * - `{ op: "resume", args, cwd, sessionStart?, settings?, turns? }`: run the CLI's `createSessionManager`
  *   on `args` with `settings` (with the store as the default storage), optionally start an agent
- *   session whose extension records the session id at `session_start`, then write `turns` turns (1).
+ *   session whose extension records the session id at `session_start`, then write `turns` turns (1). Report the
+ *   acquire's explicit wait (`claimWaitMs`) and the session it waited on (`waitedOn`), if any.
  * - `{ op: "defaultSessionDir", cwd }`: the session directory this process's home gives `cwd`.
  * - `{ op: "create", cwd, sessionDir }`: start a new session there and write one turn, claiming it at
  *   that first write.
@@ -61,21 +62,9 @@ import {
 } from "../../src/session/session-storage";
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
 import { SQL } from "bun";
+import type { LeaseProcessConfig, LeaseProcessReport } from "./sql-session-lease-fixture";
 
-interface Config {
-	dsn: string;
-	table: string;
-	leaseTable: string;
-	lease?: { expiryMs: number; heartbeatMs: number };
-	/** See `LeaseProcessConfig.openClaimWaitMs`. */
-	openClaimWaitMs?: number;
-	/** `file`: run on file storage instead, for the paths only it has. */
-	storage?: "file";
-	/** See `LeaseProcessConfig.holderLookupMs`. */
-	holderLookupMs?: number;
-}
-
-const config = JSON.parse(process.argv[2] ?? "{}") as Config;
+const config = JSON.parse(process.argv[2] ?? "{}") as LeaseProcessConfig;
 const client = config.storage === "file" ? undefined : new SQL(config.dsn);
 const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 	? await SqlSessionStorage.create({
@@ -164,6 +153,30 @@ async function startAgentSession(manager: SessionManager, cwd: string) {
 	return { session, events };
 }
 
+/** Observe the wait an open or switch asks its store for, and the id visible when that claim actually waits. */
+function observeClaims(currentSessionId: () => string | undefined) {
+	const report: Pick<LeaseProcessReport, "waitedOn" | "claimWaitMs"> = {};
+	const acquire = storage.acquireSessionClaim;
+	if (acquire) {
+		storage.acquireSessionClaim = (sessionId, sessionPath, options) => {
+			report.claimWaitMs ??= options?.waitMs;
+			return acquire.call(storage, sessionId, sessionPath, {
+				...options,
+				onWait: holder => {
+					report.waitedOn ??= currentSessionId() ?? sessionId;
+					options?.onWait?.(holder);
+				},
+			});
+		};
+	}
+	return {
+		report,
+		restore() {
+			if (acquire) storage.acquireSessionClaim = acquire;
+		},
+	};
+}
+
 async function resume(command: Record<string, unknown>): Promise<Record<string, unknown>> {
 	const args = command.args as string[];
 	const cwd = String(command.cwd);
@@ -175,6 +188,7 @@ async function resume(command: Record<string, unknown>): Promise<Record<string, 
 		return write(chunk, ...rest);
 	}) as typeof process.stderr.write;
 	let manager: SessionManager | undefined;
+	const claims = observeClaims(() => manager?.getSessionId());
 	try {
 		manager = await createSessionManager(
 			parseArgs(args),
@@ -183,6 +197,7 @@ async function resume(command: Record<string, unknown>): Promise<Record<string, 
 		);
 	} finally {
 		process.stderr.write = write;
+		claims.restore();
 	}
 	if (!manager) throw new Error("createSessionManager returned no session");
 	adopt(manager);
@@ -194,7 +209,7 @@ async function resume(command: Record<string, unknown>): Promise<Record<string, 
 	}
 	const turns = typeof command.turns === "number" ? command.turns : 1;
 	for (let n = 0; n < turns; n++) await writeTurn(manager, `resumed by ${process.pid}${n > 0 ? ` (${n + 1})` : ""}`);
-	return { ...describe(manager), sessionStartId, elapsedMs, stderr };
+	return { ...describe(manager), ...claims.report, sessionStartId, elapsedMs, stderr };
 }
 
 /**
@@ -264,30 +279,13 @@ async function switchTo(command: Record<string, unknown>): Promise<Record<string
 	// As an extension's heartbeat does: read the manager's id once a second, with no session event.
 	const polled = new Set<string>();
 	const poll = setInterval(() => polled.add(session.sessionManager.getSessionId()), 1000);
-	// And at the moment the switch's claim starts to wait, whenever that is: the id a reader sees while it waits;
-	// and the wait the switch gave that claim.
-	let waitedOn: string | undefined;
-	let claimWaitMs: number | undefined;
-	const acquire = storage.acquireSessionClaim?.bind(storage);
-	const claims = storage as { acquireSessionClaim?: SessionStorage["acquireSessionClaim"] };
-	if (acquire) {
-		claims.acquireSessionClaim = (sessionId, sessionPath, options) => {
-			claimWaitMs ??= options?.waitMs;
-			return acquire(sessionId, sessionPath, {
-				...options,
-				onWait: holder => {
-					waitedOn ??= session.sessionManager.getSessionId();
-					options?.onWait?.(holder);
-				},
-			});
-		};
-	}
+	const claims = observeClaims(() => session.sessionManager.getSessionId());
 	try {
 		if (command.via === "rpc") await openRpcSession(session, String(command.dir));
 		else await session.switchSession(String(command.file));
 	} finally {
 		clearInterval(poll);
-		if (acquire) claims.acquireSessionClaim = acquire;
+		claims.restore();
 	}
 	const elapsedMs = Date.now() - started;
 	await writeTurn(session.sessionManager, `switched by ${process.pid}`);
@@ -295,8 +293,7 @@ async function switchTo(command: Record<string, unknown>): Promise<Record<string
 		...describe(session.sessionManager),
 		events: events.map(event => ({ type: event.type, id: event.id, afterSwitchStartMs: event.at - started })),
 		polled: [...polled],
-		waitedOn,
-		claimWaitMs,
+		...claims.report,
 		scratchId,
 		elapsedMs,
 	};
