@@ -3,7 +3,7 @@
 
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
-import { createRequire, isBuiltin } from "node:module";
+import NativeNodeModule, { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
 import * as url from "node:url";
 import type { ParseResult, ParserPlugin } from "@babel/parser";
@@ -106,13 +106,28 @@ interface StructuralAstNode {
 interface BindingScope {
 	readonly parent: BindingScope | null;
 	readonly ownsVarBindings: boolean;
+	/** An arrow function's, which has no `arguments` of its own. */
+	readonly arrow: boolean;
 	bindings: number;
+	/** Every name the scope declares, as Babel binds it, when the walk resolves names ({@link collectScopedAstNodes}). */
+	readonly names: Set<string> | undefined;
+	/**
+	 * The names of {@link names} that a declaration binds at run time too: not
+	 * one that only an ambient declaration or a type-only import declares
+	 * ({@link declaresValue}).
+	 */
+	readonly valueNames: Set<string> | undefined;
 }
 
 interface ScopedAstNode {
 	readonly node: StructuralAstNode;
 	readonly scope: BindingScope;
 	readonly order: number;
+	/** The node that holds this one, under `parentKey`; null for the root. */
+	readonly parent: StructuralAstNode | null;
+	readonly parentKey: string | null;
+	/** Inside a binding or assignment pattern, where a name is written, not read ({@link isPatternChild}). */
+	readonly inPattern: boolean;
 }
 
 interface ScopeWalkItem {
@@ -120,6 +135,25 @@ interface ScopeWalkItem {
 	readonly scope: BindingScope | null;
 	readonly parent: StructuralAstNode | null;
 	readonly parentKey: string | null;
+	readonly inPattern: boolean;
+}
+
+/** Whether a node's child under `key` is in a binding or assignment pattern, given whether the node is. */
+function isPatternChild(node: StructuralAstNode, key: string, nodeInPattern: boolean): boolean {
+	switch (node.type) {
+		case "ObjectPattern":
+			return key === "properties";
+		case "ArrayPattern":
+			return key === "elements";
+		case "RestElement":
+			return key === "argument";
+		case "AssignmentPattern":
+			return key === "left";
+		case "ObjectProperty":
+			return nodeInPattern && key === "value";
+		default:
+			return false;
+	}
 }
 
 function asAstNode(value: unknown): StructuralAstNode | null {
@@ -156,14 +190,15 @@ function trackedBinding(name: unknown): number {
 	}
 }
 
-function addPatternBindings(scope: BindingScope, pattern: unknown): void {
+/** Call `visit` with each identifier name that a binding or assignment `pattern` writes. */
+function forEachPatternName(pattern: unknown, visit: (name: string) => void): void {
 	const stack: unknown[] = [pattern];
 	while (stack.length > 0) {
 		const node = asAstNode(stack.pop());
 		if (!node) continue;
 		switch (node.type) {
 			case "Identifier":
-				scope.bindings |= trackedBinding(node.name);
+				if (typeof node.name === "string") visit(node.name);
 				break;
 			case "AssignmentPattern":
 				stack.push(node.left);
@@ -191,6 +226,14 @@ function addPatternBindings(scope: BindingScope, pattern: unknown): void {
 				break;
 		}
 	}
+}
+
+function addPatternBindings(scope: BindingScope, pattern: unknown, erased = false): void {
+	forEachPatternName(pattern, name => {
+		scope.bindings |= trackedBinding(name);
+		scope.names?.add(name);
+		if (!erased) scope.valueNames?.add(name);
+	});
 }
 
 function isFunctionScopeNode(node: StructuralAstNode): boolean {
@@ -249,6 +292,13 @@ function nearestVarScope(scope: BindingScope): BindingScope {
 	return current;
 }
 
+/** The scope whose `arguments` an identifier in `scope` reads: the nearest function's that is no arrow, or the program's. */
+function argumentsScopeOf(scope: BindingScope): BindingScope {
+	let current = scope;
+	while ((!current.ownsVarBindings || current.arrow) && current.parent) current = current.parent;
+	return current;
+}
+
 function registerOuterDeclaration(node: StructuralAstNode, scope: BindingScope | null): void {
 	if (!scope) return;
 	if (
@@ -257,6 +307,15 @@ function registerOuterDeclaration(node: StructuralAstNode, scope: BindingScope |
 	) {
 		addPatternBindings(scope, node.id);
 	}
+}
+
+/**
+ * Whether a declaration binds a value at run time: TypeScript erases its
+ * ambient declarations (`declare const`) and type-only imports, whose names
+ * Babel still binds.
+ */
+function declaresValue(node: StructuralAstNode): boolean {
+	return node.declare !== true && node.importKind !== "type" && node.importKind !== "typeof";
 }
 
 function registerScopeBindings(node: StructuralAstNode, scope: BindingScope): void {
@@ -269,24 +328,25 @@ function registerScopeBindings(node: StructuralAstNode, scope: BindingScope): vo
 	}
 	if (isClassScopeNode(node)) addPatternBindings(scope, node.id);
 	if (node.type === "CatchClause") addPatternBindings(scope, node.param);
+	const erased = !declaresValue(node);
 
 	if (node.type === "ImportDeclaration") {
 		const specifiers = nodeArray(node, "specifiers");
 		if (specifiers) {
 			for (const value of specifiers) {
 				const specifier = asAstNode(value);
-				if (specifier) addPatternBindings(scope, specifier.local);
+				if (specifier) addPatternBindings(scope, specifier.local, erased || !declaresValue(specifier));
 			}
 		}
 	} else if (node.type === "TSImportEqualsDeclaration") {
-		addPatternBindings(scope, node.id);
+		addPatternBindings(scope, node.id, erased);
 	} else if (node.type === "VariableDeclaration") {
 		const target = node.kind === "var" ? nearestVarScope(scope) : scope;
 		const declarations = nodeArray(node, "declarations");
 		if (declarations) {
 			for (const value of declarations) {
 				const declaration = asAstNode(value);
-				if (declaration) addPatternBindings(target, declaration.id);
+				if (declaration) addPatternBindings(target, declaration.id, erased);
 			}
 		}
 	}
@@ -335,13 +395,19 @@ function scopeForChild(
  * Builds only the lexical information needed by legacy extension rewriting.
  * Scope frames are fully populated before selected nodes are returned, so
  * hoisted and TDZ bindings behave independently of textual declaration order.
+ * With `trackNames`, each scope also lists every name it declares, so that
+ * {@link bindingScopeOf} resolves an identifier to its declaration.
  */
-function collectScopedAstNodes(root: unknown, select: (node: StructuralAstNode) => boolean): ScopedAstNode[] {
+function collectScopedAstNodes(
+	root: unknown,
+	select: (node: StructuralAstNode) => boolean,
+	trackNames = false,
+): ScopedAstNode[] {
 	const rootNode = asAstNode(root);
 	if (!rootNode) return [];
 
 	const selected: ScopedAstNode[] = [];
-	const stack: ScopeWalkItem[] = [{ node: rootNode, scope: null, parent: null, parentKey: null }];
+	const stack: ScopeWalkItem[] = [{ node: rootNode, scope: null, parent: null, parentKey: null, inPattern: false }];
 	const seen = new WeakSet<object>();
 	let order = 0;
 	while (stack.length > 0) {
@@ -357,26 +423,55 @@ function collectScopedAstNodes(root: unknown, select: (node: StructuralAstNode) 
 				: {
 						parent: item.scope,
 						ownsVarBindings: kind === 2,
+						arrow: item.node.type === "ArrowFunctionExpression",
 						bindings: 0,
+						names: trackNames ? new Set() : undefined,
+						valueNames: trackNames ? new Set() : undefined,
 					};
 		if (activeScope) {
 			registerScopeBindings(item.node, activeScope);
-			if (select(item.node)) selected.push({ node: item.node, scope: activeScope, order });
+			if (select(item.node)) {
+				selected.push({
+					node: item.node,
+					scope: activeScope,
+					order,
+					parent: item.parent,
+					parentKey: item.parentKey,
+					inPattern: item.inPattern,
+				});
+			}
 		}
 		order++;
 
 		for (const key in item.node) {
 			if (isAstMetadataKey(key)) continue;
 			const childScope = activeScope ? scopeForChild(item.node, key, item.scope, activeScope) : null;
+			const childInPattern = isPatternChild(item.node, key, item.inPattern);
 			const value = item.node[key];
 			if (Array.isArray(value)) {
 				for (const element of value) {
 					const child = asAstNode(element);
-					if (child) stack.push({ node: child, scope: childScope, parent: item.node, parentKey: key });
+					if (child) {
+						stack.push({
+							node: child,
+							scope: childScope,
+							parent: item.node,
+							parentKey: key,
+							inPattern: childInPattern,
+						});
+					}
 				}
 			} else {
 				const child = asAstNode(value);
-				if (child) stack.push({ node: child, scope: childScope, parent: item.node, parentKey: key });
+				if (child) {
+					stack.push({
+						node: child,
+						scope: childScope,
+						parent: item.node,
+						parentKey: key,
+						inPattern: childInPattern,
+					});
+				}
 			}
 		}
 	}
@@ -398,22 +493,71 @@ function scopeHasBinding(scope: BindingScope, binding: number): boolean {
 	return false;
 }
 
-function isSpecifierReferenceNode(node: StructuralAstNode): boolean {
+/** The scope whose declaration of `name` an identifier in `scope` refers to, as Babel binds it; null for a global. */
+function bindingScopeOf(scope: BindingScope, name: string): BindingScope | null {
+	for (let current: BindingScope | null = scope; current; current = current.parent) {
+		if (current.names?.has(name)) return current;
+	}
+	return null;
+}
+
+/** As {@link bindingScopeOf}, for the file as it runs, where no erased declaration binds a name. */
+function runtimeBindingScopeOf(scope: BindingScope, name: string): BindingScope | null {
+	for (let current: BindingScope | null = scope; current; current = current.parent) {
+		if (current.valueNames?.has(name)) return current;
+	}
+	return null;
+}
+
+/** A member read, `o.p` or `o?.p`; the analysis reads an optional chain as its plain form. */
+function isMemberNode(node: StructuralAstNode | null): boolean {
+	return node?.type === "MemberExpression" || node?.type === "OptionalMemberExpression";
+}
+
+/** A call, `f(x)` or `f?.(x)`; the analysis reads an optional chain as its plain form. */
+function isCallNode(node: StructuralAstNode | null): boolean {
+	return node?.type === "CallExpression" || node?.type === "OptionalCallExpression";
+}
+
+/**
+ * The nodes the specifier analysis reads: the program, whose scope holds the
+ * module's own top-level names; those that hold a specifier or an export; the
+ * declarations and writes from which {@link RequireSources} follows a
+ * `require` function to where it comes from; and the identifiers, `import.meta`
+ * and `.require` members through which a `require` function can leave the
+ * analysis ({@link ExtensionSourceReferences.escapesRequire}).
+ */
+function isSpecifierAnalysisNode(node: StructuralAstNode): boolean {
 	switch (node.type) {
+		case "Program":
 		case "ImportDeclaration":
 		case "ExportNamedDeclaration":
+		case "ExportDefaultDeclaration":
 		case "ExportAllDeclaration":
 		case "ImportExpression":
 		case "TSImportEqualsDeclaration":
 		case "CallExpression":
+		case "OptionalCallExpression":
+		case "VariableDeclaration":
+		case "AssignmentExpression":
+		case "UpdateExpression":
+		case "ForInStatement":
+		case "ForOfStatement":
+		case "Identifier":
+		case "MetaProperty":
 			return true;
+		case "MemberExpression":
+		case "OptionalMemberExpression": {
+			const name = staticMemberPropertyName(node);
+			return name === "require" || name === "createRequire";
+		}
 		default:
 			return false;
 	}
 }
 
 function isUncomputedMember(node: StructuralAstNode | null, objectName: string, propertyName: string): boolean {
-	if (node?.type !== "MemberExpression" || node.computed === true) return false;
+	if (!node || !isMemberNode(node) || node.computed === true) return false;
 	return isIdentifier(asAstNode(node.object), objectName) && isIdentifier(asAstNode(node.property), propertyName);
 }
 
@@ -432,25 +576,6 @@ function isGlobalRequireCall(node: StructuralAstNode | null, scope: BindingScope
 	);
 }
 
-/**
- * Whether `node` is a `createRequire(...)` factory call imported from
- * `node:module` (or its `module` alias).
- */
-function isCreateRequireInvocation(
-	node: StructuralAstNode | null,
-	createRequireBindings: ReadonlySet<string>,
-	moduleNamespaceBindings: ReadonlySet<string>,
-): boolean {
-	if (node?.type !== "CallExpression") return false;
-	const callee = asAstNode(node.callee);
-	if (callee?.type === "Identifier" && typeof callee.name === "string") {
-		return createRequireBindings.has(callee.name);
-	}
-	if (callee?.type !== "MemberExpression" || staticMemberPropertyName(callee) !== "createRequire") return false;
-	const object = asAstNode(callee.object);
-	return object?.type === "Identifier" && typeof object.name === "string" && moduleNamespaceBindings.has(object.name);
-}
-
 function staticMemberPropertyName(node: StructuralAstNode): string | null {
 	const property = asAstNode(node.property);
 	if (node.computed !== true && property?.type === "Identifier" && typeof property.name === "string") {
@@ -462,13 +587,669 @@ function staticMemberPropertyName(node: StructuralAstNode): string | null {
 	return null;
 }
 
+/** Whether a node type holds a value: no TypeScript node does, except those that wrap a value expression. */
+function isValueHolderType(type: unknown): boolean {
+	switch (type) {
+		case "TSAsExpression":
+		case "TSSatisfiesExpression":
+		case "TSNonNullExpression":
+		case "TSTypeAssertion":
+		case "TSInstantiationExpression":
+		case "TSExportAssignment":
+			return true;
+		default:
+			return typeof type !== "string" || !type.startsWith("TS");
+	}
+}
+
+/**
+ * Whether an identifier reads a value: not a property or key name, a declared
+ * or written name (a pattern's included), a label, an import or export name,
+ * or a name in a type.
+ */
+function isValueReference({ parent, parentKey, inPattern }: ScopedAstNode): boolean {
+	if (!parent || inPattern) return false;
+	switch (parentKey) {
+		case "property":
+			return (
+				(parent.type === "MemberExpression" || parent.type === "OptionalMemberExpression") &&
+				parent.computed === true
+			);
+		case "key":
+			return parent.computed === true;
+		case "id":
+		case "params":
+		case "param":
+		case "label":
+		case "imported":
+		case "exported":
+		case "meta":
+			return false;
+		case "local":
+			return parent.type === "ExportSpecifier";
+		case "left":
+			return (
+				parent.type !== "AssignmentExpression" &&
+				parent.type !== "AssignmentPattern" &&
+				parent.type !== "ForInStatement" &&
+				parent.type !== "ForOfStatement"
+			);
+		case "argument":
+			return parent.type !== "UpdateExpression";
+	}
+	return isValueHolderType(parent.type);
+}
+
+/**
+ * Whether a value, held by `parent` under `parentKey`, is only tested or read
+ * through: `typeof`, a comparison, or a member read other than `call`, `apply`
+ * or `bind` (`require.resolve`, `require.cache`, `import.meta.url`).
+ */
+function isOnlyInspected(parent: StructuralAstNode | null, parentKey: string | null): boolean {
+	switch (parent?.type) {
+		case "UnaryExpression":
+			return parent.operator === "typeof";
+		case "BinaryExpression":
+			return (
+				parent.operator === "===" ||
+				parent.operator === "!==" ||
+				parent.operator === "==" ||
+				parent.operator === "!="
+			);
+		case "MemberExpression":
+		case "OptionalMemberExpression": {
+			if (parentKey !== "object") return false;
+			const name = staticMemberPropertyName(parent);
+			return name !== null && name !== "call" && name !== "apply" && name !== "bind";
+		}
+		default:
+			return false;
+	}
+}
+
+function isImportMeta(node: StructuralAstNode | null): boolean {
+	return (
+		node?.type === "MetaProperty" &&
+		isIdentifier(asAstNode(node.meta), "import") &&
+		isIdentifier(asAstNode(node.property), "meta")
+	);
+}
+
+/**
+ * Whether a member node reads the module's own `import.meta.require`: not a
+ * write to it, nor the operand of `typeof` or `delete`, which a tagged rewrite
+ * keeps as written ({@link bindModuleRequire}).
+ */
+function isImportMetaRequireRead({ node, parent, parentKey, inPattern }: ScopedAstNode): boolean {
+	if (staticMemberPropertyName(node) !== "require" || !isImportMeta(asAstNode(node.object)) || inPattern) return false;
+	switch (parent?.type) {
+		case "AssignmentExpression":
+		case "ForInStatement":
+		case "ForOfStatement":
+			return parentKey !== "left";
+		case "UnaryExpression":
+			return parent.operator !== "typeof" && parent.operator !== "delete";
+		case "UpdateExpression":
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** A span of extension source text. */
+interface SourceSpan {
+	readonly start: number;
+	readonly end: number;
+}
+
+/** `node:module` or its unprefixed name. */
+function isNodeModuleName(value: unknown): boolean {
+	return value === "node:module" || value === "module";
+}
+
+function isNodeModuleSpecifier(node: StructuralAstNode | null): boolean {
+	return node?.type === "StringLiteral" && isNodeModuleName(node.value);
+}
+
+/**
+ * The function a call invokes and the first argument it passes it: `f(x)`,
+ * `f.call(thisArg, x)` or `f.apply(thisArg, [x])`, each in its optional-chain
+ * form too.
+ */
+function invokedWith(call: StructuralAstNode): {
+	readonly invoked: StructuralAstNode | null;
+	readonly argument: StructuralAstNode | null;
+} {
+	const callee = asAstNode(call.callee);
+	const method = callee && isMemberNode(callee) ? staticMemberPropertyName(callee) : null;
+	if (method === "call") return { invoked: asAstNode(callee?.object), argument: nodeArgument(call, 1) };
+	if (method === "apply") {
+		const list = nodeArgument(call, 1);
+		const first = list?.type === "ArrayExpression" ? nodeArray(list, "elements")?.[0] : null;
+		return { invoked: asAstNode(callee?.object), argument: asAstNode(first) };
+	}
+	return { invoked: callee, argument: nodeArgument(call, 0) };
+}
+
+/** A call or `new` over one argument, as `fileURLToPath(import.meta.url)` is: that argument; else the node. */
+function callArgumentOrSelf(node: StructuralAstNode | null): StructuralAstNode | null {
+	return node?.type === "CallExpression" || node?.type === "NewExpression" ? nodeArgument(node, 0) : node;
+}
+
+/**
+ * Whether a call is a direct `eval`: `eval(…)`, parenthesized too or behind a
+ * TypeScript wrapper that erases (`(eval as Function)(…)`), whatever binding
+ * the name resolves to, since a call through a local `eval` that holds the
+ * global one is direct as well. Its code runs in the caller's scope, so it can
+ * call any `require` function that the scope holds, with any specifier.
+ * `eval?.(…)`, `(0, eval)(…)` and `new Function` run their code in the global
+ * scope, where Bun gives no `require`: a `require` reaches that code only when
+ * the file passes it in or stores it there, which the analysis sees.
+ */
+function isDirectEval(call: StructuralAstNode): boolean {
+	if (call.type !== "CallExpression") return false;
+	let callee = asAstNode(call.callee);
+	while (
+		callee?.type === "TSAsExpression" ||
+		callee?.type === "TSSatisfiesExpression" ||
+		callee?.type === "TSNonNullExpression" ||
+		callee?.type === "TSTypeAssertion" ||
+		callee?.type === "TSInstantiationExpression"
+	) {
+		callee = asAstNode(callee.expression);
+	}
+	return isIdentifier(callee, "eval");
+}
+
+/** An import of another file: its specifier, and the export it takes (`*` for a namespace import). */
+interface ImportedName {
+	readonly source: string;
+	readonly name: string;
+}
+
+/**
+ * What the analysis knows a value of a source file to be, as it follows a
+ * `require` function to where it comes from: the `node:module` module object
+ * (`module`), its `createRequire`, a `require` function that resolves from the
+ * file itself (`require`: the CommonJS wrapper's, `module.require`, Bun's
+ * `import.meta.require` and `require` global, or what `createRequire` returns
+ * for the file's own location), one that resolves from another base
+ * (`foreignRequire`), or the file's own location (`location`).
+ */
+type RequireSource = "module" | "createRequire" | "require" | "foreignRequire" | "location";
+
+/** A value written to a binding, evaluated in `scope`; with `member`, the binding takes that member of it. */
+interface BindingWrite {
+	readonly value: StructuralAstNode;
+	readonly scope: BindingScope;
+	readonly member?: "createRequire";
+}
+
+/** What the analysis knows of one binding: one name declared in one scope. */
+interface BindingSource {
+	/** What an import of `node:module` binds; nothing writes an import. */
+	imported?: RequireSource;
+	/** The import of another file that binds it. */
+	importedFrom?: ImportedName;
+	/** Declared by a variable declaration, so {@link writes} are all its values. */
+	declared: boolean;
+	readonly writes: BindingWrite[];
+	/** Written in a way the analysis does not follow: `+=`, `++`, destructuring, a loop. */
+	opaque: boolean;
+	/** What every write agrees the binding is, once computed; null when they disagree or one is unknown. */
+	resolved?: RequireSource | null;
+}
+
+/**
+ * Follows the `require` functions of one source file to where they come from,
+ * over the scopes of one walk with names ({@link collectScopedAstNodes}). An
+ * identifier means what its declaration says: an import of `node:module`, or a
+ * variable that its initialiser and every assignment agree on. A parameter, a
+ * function declaration, or a variable that one write leaves unknown means
+ * nothing, so a local function named `require` or `createRequire` is never
+ * taken for Node's. It reads the file as Babel binds it, where an ambient
+ * `declare var require` or a type-only import shadows the global, or, at run
+ * time, as Bun runs it, where TypeScript has erased both.
+ */
+class RequireSources {
+	readonly #bindings = new Map<BindingScope, Map<string, BindingSource>>();
+	readonly #atRunTime: boolean;
+
+	constructor(atRunTime: boolean) {
+		this.#atRunTime = atRunTime;
+	}
+
+	/** Record what a selected declaration or write ({@link isSpecifierAnalysisNode}) gives its bindings. */
+	declare(node: StructuralAstNode, scope: BindingScope): void {
+		if (this.#atRunTime && !declaresValue(node)) return;
+		switch (node.type) {
+			case "ImportDeclaration": {
+				const source = asAstNode(node.source);
+				if (source?.type !== "StringLiteral" || typeof source.value !== "string") return;
+				const fromNodeModule = isNodeModuleSpecifier(source);
+				for (const value of nodeArray(node, "specifiers") ?? []) {
+					const specifier = asAstNode(value);
+					const local = asAstNode(specifier?.local);
+					if (!specifier || (this.#atRunTime && !declaresValue(specifier))) continue;
+					if (local?.type !== "Identifier" || typeof local.name !== "string") continue;
+					const name =
+						specifier?.type === "ImportNamespaceSpecifier"
+							? "*"
+							: specifier?.type === "ImportDefaultSpecifier"
+								? "default"
+								: moduleExportName(asAstNode(specifier?.imported));
+					if (name === null) continue;
+					if (!fromNodeModule) {
+						this.#binding(scope, local.name).importedFrom = { source: source.value, name };
+					} else if (name === "*" || name === "default") {
+						// A default import of `node:module` is the module object, as a namespace import is.
+						this.#binding(scope, local.name).imported = "module";
+					} else if (name === "createRequire") {
+						this.#binding(scope, local.name).imported = "createRequire";
+					}
+				}
+				return;
+			}
+			case "TSImportEqualsDeclaration": {
+				// `import nodeModule = require("node:module")`
+				const id = asAstNode(node.id);
+				const reference = asAstNode(node.moduleReference);
+				if (
+					id?.type === "Identifier" &&
+					typeof id.name === "string" &&
+					reference?.type === "TSExternalModuleReference" &&
+					isNodeModuleSpecifier(asAstNode(reference.expression))
+				) {
+					this.#binding(scope, id.name).imported = "module";
+				}
+				return;
+			}
+			case "VariableDeclaration": {
+				const target = node.kind === "var" ? nearestVarScope(scope) : scope;
+				for (const value of nodeArray(node, "declarations") ?? []) {
+					const declarator = asAstNode(value);
+					const id = asAstNode(declarator?.id);
+					const init = asAstNode(declarator?.init);
+					if (id?.type === "Identifier" && typeof id.name === "string") {
+						const binding = this.#binding(target, id.name);
+						binding.declared = true;
+						if (init) binding.writes.push({ value: init, scope });
+					} else if (id) {
+						this.#destructure(id, init, scope, target);
+					}
+				}
+				return;
+			}
+			case "AssignmentExpression": {
+				const left = asAstNode(node.left);
+				const right = asAstNode(node.right);
+				if (node.operator === "=" && left?.type === "Identifier" && typeof left.name === "string" && right) {
+					const bindingScope = this.#scopeOf(scope, left.name);
+					if (bindingScope) this.#binding(bindingScope, left.name).writes.push({ value: right, scope });
+				} else {
+					this.#makeOpaque(left, scope);
+				}
+				return;
+			}
+			case "UpdateExpression":
+				this.#makeOpaque(asAstNode(node.argument), scope);
+				return;
+			case "ForInStatement":
+			case "ForOfStatement": {
+				// The loop writes each key or element to its left side.
+				const left = asAstNode(node.left);
+				if (left?.type !== "VariableDeclaration") {
+					this.#makeOpaque(left, scope);
+					return;
+				}
+				const target = left.kind === "var" ? nearestVarScope(scope) : scope;
+				for (const value of nodeArray(left, "declarations") ?? []) {
+					forEachPatternName(asAstNode(value)?.id, name => {
+						this.#binding(target, name).opaque = true;
+					});
+				}
+				return;
+			}
+		}
+	}
+
+	/** What `node`, evaluated in `scope`, is; null when the analysis cannot tell. */
+	of(node: StructuralAstNode | null, scope: BindingScope): RequireSource | null {
+		switch (node?.type) {
+			case "Identifier": {
+				if (typeof node.name !== "string") return null;
+				const bindingScope = this.#scopeOf(scope, node.name);
+				if (bindingScope) {
+					const binding = this.#bindings.get(bindingScope)?.get(node.name);
+					return binding ? this.#sourceOf(binding) : null;
+				}
+				// A global: the CommonJS wrapper's `require` (Bun gives ES modules one too) and `__filename`.
+				return node.name === "require" ? "require" : node.name === "__filename" ? "location" : null;
+			}
+			case "MemberExpression":
+			case "OptionalMemberExpression": {
+				const object = asAstNode(node.object);
+				const name = staticMemberPropertyName(node);
+				if (isImportMeta(object)) {
+					// `url`, `filename` and Bun's `path` are the module's own location;
+					// Bun's `import.meta.require` resolves from it.
+					return name === "url" || name === "filename" || name === "path"
+						? "location"
+						: name === "require"
+							? "require"
+							: null;
+				}
+				if (name === "require") {
+					// The CommonJS wrapper's `module.require`.
+					return isIdentifier(object, "module") && !this.#scopeOf(scope, "module") ? "require" : null;
+				}
+				// The default export of `node:module`, and its `Module`, are the module object.
+				if (name === "default" || name === "Module") return this.of(object, scope) === "module" ? "module" : null;
+				return name === "createRequire" && this.of(object, scope) === "module" ? "createRequire" : null;
+			}
+			case "CallExpression":
+			case "OptionalCallExpression": {
+				const { invoked, argument } = invokedWith(node);
+				// `process.getBuiltinModule("node:module")`
+				if (
+					isUncomputedMember(invoked, "process", "getBuiltinModule") &&
+					!this.#scopeOf(scope, "process") &&
+					isNodeModuleSpecifier(argument)
+				) {
+					return "module";
+				}
+				const callee = this.of(invoked, scope);
+				if (callee === "createRequire") return this.isOwnBase(argument, scope) ? "require" : "foreignRequire";
+				return (callee === "require" || callee === "foreignRequire") && isNodeModuleSpecifier(argument)
+					? "module"
+					: null;
+			}
+			case "AwaitExpression": {
+				// `await import("node:module")`
+				const argument = asAstNode(node.argument);
+				const specifier =
+					argument?.type === "ImportExpression"
+						? asAstNode(argument.source)
+						: argument?.type === "CallExpression" && asAstNode(argument.callee)?.type === "Import"
+							? nodeArgument(argument, 0)
+							: null;
+				return isNodeModuleSpecifier(specifier) ? "module" : null;
+			}
+			default:
+				return null;
+		}
+	}
+
+	/**
+	 * Whether a `createRequire` base is the file itself: its own location
+	 * (`import.meta.url`, `import.meta.filename`, Bun's `import.meta.path`, a
+	 * global `__filename`, or a variable that holds one), or one call or `new`
+	 * over it (`fileURLToPath(import.meta.url)`, `new URL(import.meta.url)`).
+	 */
+	isOwnBase(node: StructuralAstNode | null, scope: BindingScope): boolean {
+		return this.of(callArgumentOrSelf(node), scope) === "location";
+	}
+
+	/**
+	 * The names that can hold a `require` function, `node:module`'s
+	 * `createRequire` or `node:module` itself: the global `require`, and each
+	 * binding the analysis follows to one.
+	 */
+	followedNames(): Set<string> {
+		const names = new Set(["require"]);
+		for (const scopeBindings of this.#bindings.values()) {
+			for (const [name, binding] of scopeBindings) {
+				const source = this.#sourceOf(binding);
+				if (source !== null && source !== "location") names.add(name);
+			}
+		}
+		return names;
+	}
+
+	/**
+	 * The import of another file that a called function comes from: an imported
+	 * name (a default import takes `default`), or a member of a namespace import.
+	 */
+	importOf(node: StructuralAstNode | null, scope: BindingScope): ImportedName | null {
+		if (node && isMemberNode(node)) {
+			const name = staticMemberPropertyName(node);
+			const namespace = this.#importedFrom(asAstNode(node.object), scope);
+			return name !== null && namespace?.name === "*" ? { source: namespace.source, name } : null;
+		}
+		const importedFrom = this.#importedFrom(node, scope);
+		return importedFrom && importedFrom.name !== "*" ? importedFrom : null;
+	}
+
+	#importedFrom(node: StructuralAstNode | null, scope: BindingScope): ImportedName | undefined {
+		if (node?.type !== "Identifier" || typeof node.name !== "string") return undefined;
+		const bindingScope = this.#scopeOf(scope, node.name);
+		return bindingScope ? this.#bindings.get(bindingScope)?.get(node.name)?.importedFrom : undefined;
+	}
+
+	/** The scope whose declaration of `name` an identifier in `scope` refers to, in this reading. */
+	#scopeOf(scope: BindingScope, name: string): BindingScope | null {
+		return this.#atRunTime ? runtimeBindingScopeOf(scope, name) : bindingScopeOf(scope, name);
+	}
+
+	#binding(scope: BindingScope, name: string): BindingSource {
+		let scopeBindings = this.#bindings.get(scope);
+		if (!scopeBindings) {
+			scopeBindings = new Map();
+			this.#bindings.set(scope, scopeBindings);
+		}
+		let binding = scopeBindings.get(name);
+		if (!binding) {
+			binding = { declared: false, writes: [], opaque: false };
+			scopeBindings.set(name, binding);
+		}
+		return binding;
+	}
+
+	#makeOpaque(pattern: StructuralAstNode | null, scope: BindingScope): void {
+		forEachPatternName(pattern, name => {
+			const bindingScope = this.#scopeOf(scope, name);
+			if (bindingScope) this.#binding(bindingScope, name).opaque = true;
+		});
+	}
+
+	/**
+	 * A destructuring declaration: `{ createRequire }` or `{ createRequire: name }`
+	 * takes that member of the initialiser; every other name it declares is opaque.
+	 */
+	#destructure(
+		pattern: StructuralAstNode,
+		init: StructuralAstNode | null,
+		scope: BindingScope,
+		target: BindingScope,
+	): void {
+		const properties = pattern.type === "ObjectPattern" ? nodeArray(pattern, "properties") : null;
+		for (const value of properties ?? [pattern]) {
+			const property = asAstNode(value);
+			const binds = property?.type === "ObjectProperty" ? asAstNode(property.value) : property;
+			const key = property?.type === "ObjectProperty" && property.computed !== true ? asAstNode(property.key) : null;
+			const local = binds?.type === "AssignmentPattern" ? asAstNode(binds.left) : binds;
+			if (
+				init &&
+				moduleExportName(key) === "createRequire" &&
+				local?.type === "Identifier" &&
+				typeof local.name === "string"
+			) {
+				const binding = this.#binding(target, local.name);
+				binding.declared = true;
+				binding.writes.push({ value: init, scope, member: "createRequire" });
+			} else {
+				forEachPatternName(binds, name => {
+					this.#binding(target, name).opaque = true;
+				});
+			}
+		}
+	}
+
+	#sourceOf(binding: BindingSource): RequireSource | null {
+		if (binding.imported) return binding.imported;
+		if (!binding.declared || binding.opaque || binding.writes.length === 0) return null;
+		if (binding.resolved !== undefined) return binding.resolved;
+		// A write that leads back to this binding reads it as unknown.
+		binding.resolved = null;
+		let agreed = this.#written(binding.writes[0]);
+		for (let index = 1; agreed !== null && index < binding.writes.length; index++) {
+			if (this.#written(binding.writes[index]) !== agreed) agreed = null;
+		}
+		binding.resolved = agreed;
+		return agreed;
+	}
+
+	#written({ value, scope, member }: BindingWrite): RequireSource | null {
+		const source = this.of(value, scope);
+		if (member) return source === "module" ? "createRequire" : null;
+		if (source) return source;
+		// A variable holds the location when its value is the location, or one
+		// call over the location itself, not over another variable: a chain of
+		// variables never stretches the one call that {@link isOwnBase} allows.
+		const location = callArgumentOrSelf(value);
+		const isLocation =
+			location?.type === "Identifier"
+				? location.name === "__filename" && !this.#scopeOf(scope, "__filename")
+				: this.of(location, scope) === "location";
+		return isLocation ? "location" : null;
+	}
+}
+
+/** A call with a literal specifier through a function that the module imports from another file. */
+interface ImportedCallReference extends ImportedName {
+	readonly specifier: string;
+	readonly start: number;
+	readonly end: number;
+}
+
+/** A name the module exports from another file: `export { imported as name } from "source"`, or an imported name it exports. */
+interface ReexportReference {
+	readonly name: string;
+	readonly source: string;
+	readonly imported: string;
+}
+
+/** The name an import or export specifier spells: an identifier, or a string literal (`"a-b"`). */
+function moduleExportName(node: StructuralAstNode | null): string | null {
+	if (node?.type === "Identifier" && typeof node.name === "string") return node.name;
+	return node?.type === "StringLiteral" && typeof node.value === "string" ? node.value : null;
+}
+
+/** A specifier the host serves itself: a legacy `@(scope)/pi-*` package, or TypeBox. */
+function isHostServedSpecifier(specifier: string): boolean {
+	return remapLegacyPiSpecifier(specifier) !== null || TYPEBOX_SPECIFIER_FILTER.test(specifier);
+}
+
+/** An import specifier that can name a graph file: relative, `#imports`, or a package the host does not serve. */
+function isGraphFileSpecifier(specifier: string): boolean {
+	return (
+		(specifier.startsWith(".") || specifier.startsWith("#") || isBareExtensionDependencySpecifier(specifier)) &&
+		!isHostServedSpecifier(specifier)
+	);
+}
+
+/**
+ * A value of `node:module`'s `createRequire`, or of `node:module` itself, that
+ * leaves the module's own calls (passed, stored where the analysis does not
+ * follow it, returned or exported), which a tagged rewrite binds to its load
+ * ({@link bindFactories}).
+ */
+interface FactoryValueSpan extends SourceSpan {
+	readonly factory: "createRequire" | "module";
+	/** The value of a shorthand property (`{ createRequire }`), whose key the rewrite must keep. */
+	readonly shorthand: boolean;
+}
+
+/**
+ * The callee of a call of `node:module`'s `createRequire`, which a rewrite
+ * binds ({@link bindFactories}), and whether the call's base is another file
+ * than the module itself ({@link RequireSources.isOwnBase}).
+ */
+interface CreateRequireCallee extends SourceSpan {
+	readonly foreignBase: boolean;
+}
+
+interface ExtensionSourceReferences {
+	readonly references: readonly ExtensionSpecifierReference[];
+	/** The callee of each call of `node:module`'s `createRequire`, whatever its base. */
+	readonly createRequireCallees: readonly CreateRequireCallee[];
+	readonly factoryValues: readonly FactoryValueSpan[];
+	/** Each read of the module's own `import.meta.require` ({@link isImportMetaRequireRead}). */
+	readonly importMetaRequires: readonly SourceSpan[];
+	/** The names the module exports a `require` function under that resolves from the module itself. */
+	readonly exportedRequires: readonly string[];
+	/** Each name the module exports from another graph file, which a `require` lookup follows ({@link resolveRequireExport}). */
+	readonly reexports: readonly ReexportReference[];
+	/** The specifier of each `export * from` of another graph file. */
+	readonly starReexports: readonly string[];
+	/** With a star re-export, every other name the module exports itself, which no `export *` overrides. */
+	readonly localExports: readonly string[];
+	/**
+	 * Each call with a literal specifier through an imported name or namespace
+	 * member of another file: a `require()` when that file exports the name as
+	 * a graph file's own `require` ({@link resolveImportedRequires}).
+	 */
+	readonly importedCalls: readonly ImportedCallReference[];
+	/**
+	 * Each legacy `@(scope)/pi-*` specifier that a call through a `createRequire`
+	 * of another base, called at once or stored, names as a literal. It adds no
+	 * edge and no pin: the walk only loads its host module
+	 * ({@link primeLegacyPiRequire}), so that the call finds the module in a
+	 * bundled omp, where it is served only once loaded ({@link graphRequireCall}).
+	 */
+	readonly hostRequires: readonly string[];
+	/**
+	 * The module declares a top-level `require` of its own that exists at run
+	 * time: not one that only an ambient declaration or a type-only import declares.
+	 */
+	readonly declaresRequire: boolean;
+	/**
+	 * A `require` function of the module, or an object that carries one
+	 * (`import.meta`, the CommonJS wrapper's `module` and `arguments`,
+	 * `node:module`, its `createRequire`), reaches code that the analysis does
+	 * not follow: a call it records no specifier for (`(0, require)(…)`, a
+	 * specifier that is not a literal, a `createRequire` of another base), a
+	 * value it stores, passes, returns or exports, a re-export of `node:module`,
+	 * an `import("node:module")`, or a direct `eval` ({@link isDirectEval}),
+	 * whose code can call any of them. Such a module's `require` is its load's
+	 * only when the load tags the module ({@link taggedGraphModules}).
+	 */
+	readonly escapesRequire: boolean;
+}
+
+/**
+ * The specifiers of a source file: each import, and each `require()` through a
+ * function that {@link RequireSources} follows to the file itself (whatever
+ * the local name holding it, called directly or with `.call`/`.apply`), but
+ * none through a `createRequire` of another base, whose targets resolve from
+ * that base at run time ({@link bindGraphCreateRequire}), except the legacy
+ * host packages such a call names, whose modules the walk loads; every
+ * `createRequire` call, and whether its base is another file; the names the
+ * file exports its own `require` under, and those it exports from another
+ * file; the calls through functions it imports, which may be another file's;
+ * and whether one of its `require` functions leaves the analysis.
+ */
 function collectExtensionSpecifierReferences(
 	source: string,
 	importerPath: string,
 	ast: ParseResult = parseExtensionSource(source, importerPath),
-): ExtensionSpecifierReference[] {
+): ExtensionSourceReferences {
 	const references: ExtensionSpecifierReference[] = [];
-	const record = (kind: ExtensionSpecifierReference["kind"], literal: unknown): void => {
+	const createRequireCallees: CreateRequireCallee[] = [];
+	const exportedRequires: string[] = [];
+	const reexports: ReexportReference[] = [];
+	const starReexports: string[] = [];
+	const localExports: string[] = [];
+	const importedCalls: ImportedCallReference[] = [];
+	const hostRequires: string[] = [];
+	let declaresRequire = false;
+	let exportsForeignRequire = false;
+	// The module re-exports `node:module`, or imports it with `import()`: its
+	// `createRequire` reaches code the analysis does not follow.
+	let leavesNodeModule = false;
+	// The function each recorded `require()` invokes: those calls leave no `require` unfollowed.
+	const recordedCallees = new Set<StructuralAstNode>();
+	const record = (kind: ExtensionSpecifierReference["kind"], literal: unknown): boolean => {
 		const node = asAstNode(literal);
 		if (
 			node?.type === "StringLiteral" &&
@@ -477,77 +1258,289 @@ function collectExtensionSpecifierReferences(
 			typeof node.end === "number"
 		) {
 			references.push({ kind, specifier: node.value, start: node.start, end: node.end });
+			return true;
 		}
+		return false;
 	};
-	const createRequireBindings = new Set<string>();
-	const moduleNamespaceBindings = new Set<string>();
-	for (const { node } of collectScopedAstNodes(ast, candidate => candidate.type === "ImportDeclaration")) {
-		const source = asAstNode(node.source);
-		if (source?.type !== "StringLiteral" || (source.value !== "node:module" && source.value !== "module")) continue;
-		for (const value of Array.isArray(node.specifiers) ? node.specifiers : []) {
-			const specifier = asAstNode(value);
-			const local = asAstNode(specifier?.local);
-			if (local?.type !== "Identifier" || typeof local.name !== "string") continue;
-			if (specifier?.type === "ImportNamespaceSpecifier") {
-				moduleNamespaceBindings.add(local.name);
-			} else if (specifier?.type === "ImportSpecifier") {
-				const imported = asAstNode(specifier.imported);
-				if (
-					(imported?.type === "Identifier" && imported.name === "createRequire") ||
-					(imported?.type === "StringLiteral" && imported.value === "createRequire")
-				) {
-					createRequireBindings.add(local.name);
-				}
-			}
-		}
+	const nodes = collectScopedAstNodes(ast, isSpecifierAnalysisNode, true);
+	// Discovery and the rewrite read the file as Babel binds it: an ambient
+	// `declare var require` or a type-only import shadows the global, so a call
+	// through it is not recorded. What runs reads it as Bun runs it, where both
+	// are erased: the forwarder for the module's own `require`, and the escape
+	// pass, for which a use of such a `require` is a use of Bun's.
+	const requireSources = new RequireSources(false);
+	const runtimeSources = new RequireSources(true);
+	for (const { node, scope } of nodes) {
+		requireSources.declare(node, scope);
+		runtimeSources.declare(node, scope);
 	}
-	for (const { node, scope } of collectScopedAstNodes(ast, isSpecifierReferenceNode)) {
-		if (
-			node.type === "ImportDeclaration" ||
-			node.type === "ExportNamedDeclaration" ||
-			node.type === "ExportAllDeclaration"
-		) {
-			record("import", node.source);
-		} else if (node.type === "ImportExpression") {
-			record("import", node.source);
-		} else if (node.type === "TSImportEqualsDeclaration") {
-			const moduleReference = asAstNode(node.moduleReference);
-			if (moduleReference?.type === "TSExternalModuleReference") {
-				record("require", moduleReference.expression);
+	for (const { node, scope } of nodes) {
+		switch (node.type) {
+			case "ExportNamedDeclaration": {
+				record("import", node.source);
+				const from = asAstNode(node.source);
+				if (isNodeModuleSpecifier(from)) leavesNodeModule = true;
+				if (from?.type === "StringLiteral" && typeof from.value === "string") {
+					// `export { imported as name } from "source"`; `export * as name from` names its own.
+					for (const value of nodeArray(node, "specifiers") ?? []) {
+						const specifier = asAstNode(value);
+						const name = moduleExportName(asAstNode(specifier?.exported));
+						const imported = moduleExportName(asAstNode(specifier?.local));
+						if (name === null) continue;
+						if (specifier?.type === "ExportSpecifier" && imported !== null && isGraphFileSpecifier(from.value)) {
+							reexports.push({ name, source: from.value, imported });
+						} else {
+							localExports.push(name);
+						}
+					}
+					break;
+				}
+				// The module's own exports: a name bound to a `require` that resolves
+				// from the module, a name it imported from another file, or another.
+				const declaration = asAstNode(node.declaration);
+				if (declaration?.type === "VariableDeclaration") {
+					for (const value of nodeArray(declaration, "declarations") ?? []) {
+						const id = asAstNode(asAstNode(value)?.id);
+						const idSource = id?.type === "Identifier" ? requireSources.of(id, scope) : null;
+						if (idSource === "require" && typeof id?.name === "string") {
+							exportedRequires.push(id.name);
+						} else {
+							// A `require` of another base leaves the analysis with the export.
+							if (idSource === "foreignRequire") exportsForeignRequire = true;
+							forEachPatternName(id, name => localExports.push(name));
+						}
+					}
+				} else {
+					const id = asAstNode(declaration?.id);
+					if (id?.type === "Identifier" && typeof id.name === "string") localExports.push(id.name);
+				}
+				for (const value of nodeArray(node, "specifiers") ?? []) {
+					const specifier = asAstNode(value);
+					const name = moduleExportName(asAstNode(specifier?.exported));
+					const local = asAstNode(specifier?.local);
+					if (specifier?.type !== "ExportSpecifier" || name === null) continue;
+					const imported = requireSources.importOf(local, scope);
+					if (requireSources.of(local, scope) === "require") {
+						exportedRequires.push(name);
+					} else if (imported && isGraphFileSpecifier(imported.source)) {
+						reexports.push({ name, source: imported.source, imported: imported.name });
+					} else {
+						localExports.push(name);
+					}
+				}
+				break;
 			}
-		} else if (node.type === "CallExpression") {
-			const callee = asAstNode(node.callee);
-			if (callee?.type === "Import") {
-				record("import", nodeArgument(node, 0));
-			} else if (isIdentifier(callee, "require") && !scopeHasBinding(scope, REQUIRE_BINDING)) {
-				record("require", nodeArgument(node, 0));
-			} else if (isCreateRequireInvocation(callee, createRequireBindings, moduleNamespaceBindings)) {
-				// `createRequire(base)(spec)` — pin the invoked bare dependency so it
-				// loads without a runtime `node_modules` lookup. Relative specifiers
-				// resolve against `base`, which is not rewritten, so restrict to bare.
-				const argument = nodeArgument(node, 0);
-				if (
+			case "ExportDefaultDeclaration": {
+				const declaration = asAstNode(node.declaration);
+				const imported = requireSources.importOf(declaration, scope);
+				if (requireSources.of(declaration, scope) === "require") {
+					exportedRequires.push("default");
+				} else if (imported && isGraphFileSpecifier(imported.source)) {
+					reexports.push({ name: "default", source: imported.source, imported: imported.name });
+				}
+				break;
+			}
+			case "ExportAllDeclaration": {
+				record("import", node.source);
+				const from = asAstNode(node.source);
+				if (isNodeModuleSpecifier(from)) leavesNodeModule = true;
+				const name = moduleExportName(asAstNode(node.exported));
+				if (name !== null) {
+					localExports.push(name);
+				} else if (
+					from?.type === "StringLiteral" &&
+					typeof from.value === "string" &&
+					isGraphFileSpecifier(from.value)
+				) {
+					starReexports.push(from.value);
+				}
+				break;
+			}
+			case "Program":
+				declaresRequire = scope.valueNames?.has("require") === true;
+				break;
+			case "ImportDeclaration":
+				record("import", node.source);
+				break;
+			case "ImportExpression":
+				record("import", node.source);
+				if (isNodeModuleSpecifier(asAstNode(node.source))) leavesNodeModule = true;
+				break;
+			case "TSImportEqualsDeclaration": {
+				const moduleReference = asAstNode(node.moduleReference);
+				if (moduleReference?.type === "TSExternalModuleReference") {
+					record("require", moduleReference.expression);
+				}
+				break;
+			}
+			case "CallExpression":
+			case "OptionalCallExpression": {
+				if (asAstNode(node.callee)?.type === "Import") {
+					record("import", nodeArgument(node, 0));
+					if (isNodeModuleSpecifier(nodeArgument(node, 0))) leavesNodeModule = true;
+					break;
+				}
+				const { invoked, argument } = invokedWith(node);
+				const invokedSource = requireSources.of(invoked, scope);
+				if (invokedSource === "require") {
+					if (record("require", argument) && invoked) recordedCallees.add(invoked);
+				} else if (invokedSource === "foreignRequire") {
+					// A call through a `require` of another base adds no edge and
+					// leaves the analysis; only a legacy host package it names is kept,
+					// for the walk to load its module.
+					if (
+						argument?.type === "StringLiteral" &&
+						typeof argument.value === "string" &&
+						remapLegacyPiSpecifier(argument.value) !== null
+					) {
+						hostRequires.push(argument.value);
+					}
+				} else if (invokedSource === "createRequire") {
+					// Whatever its base: a rewrite binds the `require` it returns, a
+					// tagged one to its load ({@link bindFactories}).
+					if (invoked && typeof invoked.start === "number" && typeof invoked.end === "number") {
+						createRequireCallees.push({
+							start: invoked.start,
+							end: invoked.end,
+							foreignBase: !requireSources.isOwnBase(argument, scope),
+						});
+						recordedCallees.add(invoked);
+					}
+				} else if (
 					argument?.type === "StringLiteral" &&
 					typeof argument.value === "string" &&
-					isBareExtensionDependencySpecifier(argument.value)
+					typeof argument.start === "number" &&
+					typeof argument.end === "number"
 				) {
-					record("require", argument);
+					// A function of another graph file, which the host serves none of.
+					const imported = requireSources.importOf(invoked, scope);
+					if (imported && isGraphFileSpecifier(imported.source)) {
+						importedCalls.push({
+							...imported,
+							specifier: argument.value,
+							start: argument.start,
+							end: argument.end,
+						});
+					}
 				}
+				break;
 			}
 		}
 	}
-	return references;
+	const followedNames = runtimeSources.followedNames();
+	const factoryValues: FactoryValueSpan[] = [];
+	const importMetaRequires: SourceSpan[] = [];
+	let escapesRequire = exportedRequires.length > 0 || exportsForeignRequire || leavesNodeModule;
+	for (const scoped of nodes) {
+		const { node, scope, parent, parentKey } = scoped;
+		switch (node.type) {
+			case "MetaProperty":
+				// `import.meta` carries `import.meta.require`.
+				if (isImportMeta(node) && !isOnlyInspected(parent, parentKey)) escapesRequire = true;
+				continue;
+			case "Identifier": {
+				if (typeof node.name !== "string") continue;
+				// The CommonJS wrapper's `module`, and its `arguments` outside every
+				// function but arrows, carry its `require`.
+				const isHolder =
+					(node.name === "module" || (node.name === "arguments" && argumentsScopeOf(scope).parent === null)) &&
+					!runtimeBindingScopeOf(scope, node.name);
+				if ((!isHolder && !followedNames.has(node.name)) || !isValueReference(scoped)) continue;
+				if (isHolder) {
+					if (!isOnlyInspected(parent, parentKey)) escapesRequire = true;
+					continue;
+				}
+				break;
+			}
+			case "MemberExpression":
+			case "OptionalMemberExpression":
+				if (isImportMetaRequireRead(scoped) && typeof node.start === "number" && typeof node.end === "number") {
+					importMetaRequires.push({ start: node.start, end: node.end });
+				}
+				break;
+			case "CallExpression":
+			case "OptionalCallExpression":
+				// A direct `eval` can call any `require` function in its scope. Its
+				// string is not read for specifiers: a file that only it reaches
+				// stays outside the graph.
+				if (isDirectEval(node)) escapesRequire = true;
+				break;
+			default:
+				continue;
+		}
+		const source = runtimeSources.of(node, scope);
+		if (source === null || source === "location") continue;
+		if (recordedCallees.has(node) || isOnlyInspected(parent, parentKey)) continue;
+		// A value written to a variable that the analysis follows, whose own uses it reads.
+		const followedTarget =
+			parent?.type === "VariableDeclarator" && parentKey === "init"
+				? asAstNode(parent.id)
+				: parent?.type === "AssignmentExpression" && parentKey === "right" && parent.operator === "="
+					? asAstNode(parent.left)
+					: null;
+		if (followedTarget && runtimeSources.of(followedTarget, scope) === source) continue;
+		escapesRequire = true;
+		// A factory that leaves the module's own calls: a tagged rewrite binds it
+		// to the load where it stands, which an export specifier's name cannot.
+		if (
+			(source === "createRequire" || source === "module") &&
+			!isCallNode(node) &&
+			parent?.type !== "ExportSpecifier" &&
+			typeof node.start === "number" &&
+			typeof node.end === "number"
+		) {
+			factoryValues.push({
+				start: node.start,
+				end: node.end,
+				factory: source,
+				shorthand: parent?.type === "ObjectProperty" && parent.shorthand === true,
+			});
+		}
+	}
+	return {
+		references,
+		createRequireCallees,
+		factoryValues,
+		importMetaRequires,
+		exportedRequires,
+		reexports,
+		starReexports,
+		localExports: starReexports.length > 0 ? localExports : [],
+		importedCalls,
+		hostRequires,
+		declaresRequire,
+		escapesRequire,
+	};
 }
 
 const EXTENSION_PARSE_CACHE_SCHEMA_VERSION = 3;
+// Part of every cache key: a change to what the analysis records for the same
+// source, a field or what one means, moves it, so an analysis cached under an
+// earlier rule is never read back. Unlike the schema version, it keeps the table,
+// its columns and the rows that other omp versions sharing the cache still read
+// under their own keys. The `references` column stores every field of
+// {@link ExtensionSourceReferences}.
+// Revision 1 records `createRequire` calls bound to the module itself, and their
+// `#imports` targets (keys before it had no revision). Revision 2 records the
+// calls through a stored `createRequire`, only factories imported from
+// `node:module`, its `createRequire` and `node:module` values and
+// `import.meta.require` reads, its exports and imported calls, and whether a
+// `require` of the module leaves the analysis. Revision 3 reads an ambient
+// declaration or a type-only import of a name as Babel binds it for the
+// references, and as erased for `declaresRequire` and `escapesRequire`.
+// Revision 4 records no reference for a call through a `createRequire` of
+// another base, only each legacy host package such a call names
+// (`hostRequires`), and marks each `createRequire` call whose base is another
+// file. Revision 5 counts a direct `eval` as a `require` of the module that
+// leaves the analysis (`escapesRequire`).
+const EXTENSION_SOURCE_ANALYSIS_REVISION = 5;
 const CREATE_EXTENSION_PARSE_CACHE_TABLE =
 	"CREATE TABLE IF NOT EXISTS extension_parse_cache (cache_key TEXT PRIMARY KEY, source_type TEXT NOT NULL, [references] TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL)";
 const EXTENSION_PARSE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const EXTENSION_PARSE_CACHE_MAX_ENTRIES = 10_000;
 
-interface ExtensionSourceAnalysis {
+interface ExtensionSourceAnalysis extends ExtensionSourceReferences {
 	readonly sourceType: "script" | "module";
-	readonly references: readonly ExtensionSpecifierReference[];
 	/** Script source with an unshadowed `require(...)`, `exports`, or `module.exports` use. Always false for modules. */
 	readonly hasCommonJsSyntax: boolean;
 }
@@ -562,7 +1555,7 @@ let extensionParseCacheDb: Database | null | undefined;
 const extensionSourceAnalysisCache = new Map<string, ExtensionSourceAnalysis>();
 
 function extensionParseCacheKey(source: string, importerPath: string): string {
-	return `${EXTENSION_PARSE_CACHE_SCHEMA_VERSION}:${path.extname(importerPath).toLowerCase()}:${Bun.hash(source).toString(16)}`;
+	return `${EXTENSION_PARSE_CACHE_SCHEMA_VERSION}:${EXTENSION_SOURCE_ANALYSIS_REVISION}:${path.extname(importerPath).toLowerCase()}:${Bun.hash(source).toString(16)}`;
 }
 
 function getExtensionParseCacheDb(): Database | null {
@@ -642,24 +1635,84 @@ export function __closeExtensionParseCacheForTests(): void {
 function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalysis | null {
 	try {
 		if (row.source_type !== "script" && row.source_type !== "module") return null;
-		const references = JSON.parse(row.references) as unknown;
+		const stored = JSON.parse(row.references) as unknown;
+		if (!isRecord(stored)) return null;
+		const {
+			references,
+			createRequireCallees,
+			factoryValues,
+			importMetaRequires,
+			exportedRequires,
+			reexports,
+			starReexports,
+			localExports,
+			importedCalls,
+			hostRequires,
+			declaresRequire,
+			escapesRequire,
+		} = stored;
+		const isSpan = (value: unknown): boolean =>
+			isRecord(value) && typeof value.start === "number" && typeof value.end === "number";
+		const isNameList = (value: unknown): value is string[] =>
+			Array.isArray(value) && value.every(name => typeof name === "string");
 		if (
 			!Array.isArray(references) ||
 			!references.every(
 				reference =>
-					reference &&
-					typeof reference === "object" &&
+					isSpan(reference) &&
 					(reference.kind === "import" || reference.kind === "require") &&
-					typeof reference.specifier === "string" &&
-					typeof reference.start === "number" &&
-					typeof reference.end === "number",
-			)
+					typeof reference.specifier === "string",
+			) ||
+			!Array.isArray(createRequireCallees) ||
+			!createRequireCallees.every(callee => isSpan(callee) && typeof callee.foreignBase === "boolean") ||
+			!Array.isArray(factoryValues) ||
+			!factoryValues.every(
+				value =>
+					isSpan(value) &&
+					(value.factory === "createRequire" || value.factory === "module") &&
+					typeof value.shorthand === "boolean",
+			) ||
+			!Array.isArray(importMetaRequires) ||
+			!importMetaRequires.every(isSpan) ||
+			!isNameList(exportedRequires) ||
+			!Array.isArray(reexports) ||
+			!reexports.every(
+				reexport =>
+					isRecord(reexport) &&
+					typeof reexport.name === "string" &&
+					typeof reexport.source === "string" &&
+					typeof reexport.imported === "string",
+			) ||
+			!isNameList(starReexports) ||
+			!isNameList(localExports) ||
+			!Array.isArray(importedCalls) ||
+			!importedCalls.every(
+				call =>
+					isSpan(call) &&
+					typeof call.source === "string" &&
+					typeof call.name === "string" &&
+					typeof call.specifier === "string",
+			) ||
+			!isNameList(hostRequires) ||
+			typeof declaresRequire !== "boolean" ||
+			typeof escapesRequire !== "boolean"
 		) {
 			return null;
 		}
 		return {
 			sourceType: row.source_type,
 			references: references as ExtensionSpecifierReference[],
+			createRequireCallees: createRequireCallees as CreateRequireCallee[],
+			factoryValues: factoryValues as FactoryValueSpan[],
+			importMetaRequires: importMetaRequires as SourceSpan[],
+			exportedRequires,
+			reexports: reexports as ReexportReference[],
+			starReexports,
+			localExports,
+			importedCalls: importedCalls as ImportedCallReference[],
+			hostRequires,
+			declaresRequire,
+			escapesRequire,
 			hasCommonJsSyntax: row.commonjs_syntax === 1,
 		};
 	} catch {
@@ -672,9 +1725,28 @@ function writeExtensionSourceAnalysis(cacheKey: string, analysis: ExtensionSourc
 		.then(() => {
 			const db = getExtensionParseCacheDb();
 			if (!db) return;
+			// The `references` column holds every recorded list of the analysis.
 			db.run(
 				"INSERT OR REPLACE INTO extension_parse_cache (cache_key, source_type, [references], commonjs_syntax) VALUES (?, ?, ?, ?)",
-				[cacheKey, analysis.sourceType, JSON.stringify(analysis.references), analysis.hasCommonJsSyntax ? 1 : 0],
+				[
+					cacheKey,
+					analysis.sourceType,
+					JSON.stringify({
+						references: analysis.references,
+						createRequireCallees: analysis.createRequireCallees,
+						factoryValues: analysis.factoryValues,
+						importMetaRequires: analysis.importMetaRequires,
+						exportedRequires: analysis.exportedRequires,
+						reexports: analysis.reexports,
+						starReexports: analysis.starReexports,
+						localExports: analysis.localExports,
+						importedCalls: analysis.importedCalls,
+						hostRequires: analysis.hostRequires,
+						declaresRequire: analysis.declaresRequire,
+						escapesRequire: analysis.escapesRequire,
+					}),
+					analysis.hasCommonJsSyntax ? 1 : 0,
+				],
 			);
 			const count =
 				db.query<{ count: number }, []>("SELECT count(*) AS count FROM extension_parse_cache").get()?.count ?? 0;
@@ -718,7 +1790,7 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 	const sourceType = ast.program.sourceType;
 	const analysis: ExtensionSourceAnalysis = {
 		sourceType,
-		references: collectExtensionSpecifierReferences(source, importerPath, ast),
+		...collectExtensionSpecifierReferences(source, importerPath, ast),
 		hasCommonJsSyntax:
 			sourceType === "script" &&
 			collectScopedAstNodes(ast, node => node.type === "CallExpression" || node.type === "MemberExpression").some(
@@ -736,15 +1808,75 @@ function getExtensionSourceAnalysis(source: string, importerPath: string): Exten
 	return analysis;
 }
 
-function applySpecifierReplacements(
-	source: string,
-	replacements: ReadonlyArray<ExtensionSpecifierReference & { readonly replacement: string }>,
-): string {
-	let rewritten = source;
-	for (const reference of [...replacements].sort((left, right) => right.start - left.start)) {
-		rewritten = `${rewritten.slice(0, reference.start)}${JSON.stringify(reference.replacement)}${rewritten.slice(reference.end)}`;
+/**
+ * An edit of extension source: `text` in place of `start`–`end`, or, when the
+ * span is empty, inserted at `start`. A replacement only ever stands for a
+ * string literal or an `import.meta.require` read, which hold no other edit; a
+ * wrap is two insertions ({@link wrapEdits}), so each edit inside the span it
+ * wraps still applies there.
+ */
+interface SourceEdit extends SourceSpan {
+	readonly text: string;
+	/** Where an insertion falls among the insertions at its position ({@link compareSourceEdits}). */
+	readonly insertion?: { readonly phase: number; readonly rank: number };
+}
+
+// The phases of the insertions at one position: the module's prologue, then
+// the closings of the wraps that end there, then the openings of those that
+// start there.
+const PROLOGUE_INSERTION = 0;
+const CLOSING_INSERTION = 1;
+const OPENING_INSERTION = 2;
+
+/** The edit that writes `specifier` as a string literal in place of the one at `span`. */
+function specifierEdit({ start, end }: SourceSpan, specifier: string): SourceEdit {
+	return { start, end, text: JSON.stringify(specifier) };
+}
+
+/**
+ * The edits that wrap `span` in `open` and `close`: an outer wrap opens before
+ * an inner one that starts where it does, and closes after an inner one that
+ * ends where it does.
+ */
+function wrapEdits(span: SourceSpan, open: string, close: string): SourceEdit[] {
+	return [
+		{ start: span.start, end: span.start, text: open, insertion: { phase: OPENING_INSERTION, rank: -span.end } },
+		{ start: span.end, end: span.end, text: close, insertion: { phase: CLOSING_INSERTION, rank: -span.start } },
+	];
+}
+
+/** Source order; at one position, each insertion by its phase and rank, then the replacement that starts there. */
+function compareSourceEdits(left: SourceEdit, right: SourceEdit): number {
+	if (left.start !== right.start) return left.start - right.start;
+	if (!left.insertion || !right.insertion) return Number(!left.insertion) - Number(!right.insertion);
+	return left.insertion.phase - right.insertion.phase || left.insertion.rank - right.insertion.rank;
+}
+
+/**
+ * Apply `edits` to `source` in one pass, in source order
+ * ({@link compareSourceEdits}): every edit writes into the original text, so
+ * no edit copies or shifts another. Two wraps of one span nest in the order
+ * they were made. An edit that starts inside a replacement is a defect of the
+ * rewrite, and throws instead of garbling the module.
+ */
+function applySourceEdits(source: string, edits: readonly SourceEdit[]): string {
+	const ordered = edits
+		.map((edit, index) => ({ edit, index }))
+		.sort(
+			(left, right) =>
+				compareSourceEdits(left.edit, right.edit) ||
+				(left.edit.insertion?.phase === CLOSING_INSERTION ? right.index - left.index : left.index - right.index),
+		);
+	let rewritten = "";
+	let cursor = 0;
+	for (const { edit } of ordered) {
+		if (edit.start < cursor) {
+			throw new Error(`omp:legacy-pi-shim: overlapping source edits at offset ${edit.start}`);
+		}
+		rewritten += source.slice(cursor, edit.start) + edit.text;
+		cursor = edit.end;
 	}
-	return rewritten;
+	return rewritten + source.slice(cursor);
 }
 
 const loadedBundledModules: Record<string, BundledModule> = {};
@@ -866,19 +1998,17 @@ const SOURCE_MODULE_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", 
 const SUPPORTED_PACKAGE_IMPORT_CONDITIONS = new Set(["bun", "node", "import", "default"]);
 const SUPPORTED_PACKAGE_REQUIRE_CONDITIONS = new Set(["bun", "node", "require", "default"]);
 const packageRootCache = new Map<string, string | null>();
-const packageImportsCache = new Map<string, Record<string, unknown> | null>();
-const nodePackageRootCache = new Map<string, Promise<string | null>>();
-const packageManifestCache = new Map<string, Promise<Record<string, unknown> | null>>();
-const bareDependencyResolutionCache = new Map<string, Promise<string | null>>();
-const bareRequireResolutionCache = new Map<string, Promise<string | null>>();
-const realpathCache = new Map<string, Promise<string>>();
-const nativeAddonResolutionCache = new Map<string, Promise<string | null>>();
+const nodePackageRootCache = new Map<string, string | null>();
+const packageManifestCache = new Map<string, Record<string, unknown> | null>();
+const bareDependencyResolutionCache = new Map<string, string | null>();
+const bareRequireResolutionCache = new Map<string, string | null>();
+const realpathCache = new Map<string, string>();
+const nativeAddonResolutionCache = new Map<string, string | null>();
 const nativeAddonRequireScanCache = new Map<string, Promise<boolean>>();
 
 function clearLegacyPiResolutionCaches(): void {
 	resolvedSpecifierFallbacks.clear();
 	packageRootCache.clear();
-	packageImportsCache.clear();
 	nodePackageRootCache.clear();
 	packageManifestCache.clear();
 	bareDependencyResolutionCache.clear();
@@ -1132,6 +2262,295 @@ function toImportSpecifier(resolvedPath: string): string {
 }
 
 /**
+ * The query that marks an untagged reach which a load's rewrite writes to a
+ * file that the load's walk counts as an extension's own and does not hold
+ * as CommonJS, or to a file whose kind is open and whose plain path holds
+ * host code's CommonJS record ({@link keptCommonJsPlainPaths}), or which the
+ * rewrite of an untagged record writes to an ES module whose plain path
+ * re-exports a load's record or holds such a record
+ * ({@link GraphSpecifierTags.marks}); an untagged reach of a CommonJS file of
+ * the graph carries {@link UNTAGGED_COMMONJS_QUERY} instead. Bun keys each
+ * marked path apart from the file's plain path, so the plain path then comes
+ * only from code that the loader did not write, or from a load whose walk
+ * counts the file as a package dependency, and a marked path always takes
+ * the untagged record, of the kind that its marker names
+ * ({@link servesCommonJs}).
+ */
+const UNTAGGED_QUERY = "omp-untagged";
+/**
+ * The untagged marker of a CommonJS file of a load's graph
+ * ({@link UNTAGGED_QUERY}). Bun keys it apart from the ES one too, so where
+ * two walks give one file two kinds, their untagged reaches of it write two
+ * keys, and the hook serves each as the kind that its marker names.
+ */
+const UNTAGGED_COMMONJS_QUERY = "omp-untagged-commonjs";
+const LOAD_TAG_QUERY = new RegExp(`\\?(?:mtime=(\\d+)|(${UNTAGGED_COMMONJS_QUERY})|${UNTAGGED_QUERY})$`);
+
+/**
+ * `value` with the `?mtime=<tag>` cache-bust of a load; with no tag, the
+ * untagged marker of the kind that `mark` names, if any, else as it is.
+ */
+function withLoadTag(value: string, tag: string | null, mark?: ExtensionModuleKind): string {
+	if (tag) return `${value}?mtime=${tag}`;
+	if (!mark) return value;
+	return `${value}?${mark === "commonjs" ? UNTAGGED_COMMONJS_QUERY : UNTAGGED_QUERY}`;
+}
+
+/**
+ * Split a served graph path or a pinned specifier into its path, the `?mtime=`
+ * tag of the load it is for, and the kind that its untagged marker names, if
+ * it carries one.
+ */
+function splitLoadTag(value: string): {
+	sourcePath: string;
+	tag: string | null;
+	mark: ExtensionModuleKind | undefined;
+} {
+	const match = LOAD_TAG_QUERY.exec(value);
+	if (!match) return { sourcePath: value, tag: null, mark: undefined };
+	const tag = match[1] ?? null;
+	const mark = tag !== null ? undefined : match[2] ? "commonjs" : "esm";
+	return { sourcePath: value.slice(0, match.index), tag, mark };
+}
+
+/** A relative specifier (`.`, `..`, `./…`, `../…`), which carries its importer's tag. */
+const RELATIVE_SPECIFIER = /^\.\.?(?:\/|$)/;
+
+/**
+ * Which `?mtime=<tag>` cache-bust each rewritten graph specifier carries; null
+ * leaves the specifier plain.
+ */
+interface GraphSpecifierTags {
+	/** The tag of a relative import: the importer's own, as the importer is tagged. */
+	readonly relative: string | null;
+	/** The tag of an import or `require()` that resolves to `resolvedPath`. */
+	resolved(kind: ExtensionSpecifierReference["kind"], resolvedPath: string): string | null;
+	/**
+	 * The load the rewrite serves: its tag, or null for an untagged record of a
+	 * load's graph, whose calls use the untagged records. It owns the module's
+	 * `require` ({@link bindModuleRequire}) and its `createRequire` calls
+	 * ({@link bindFactories}). Absent when the rewrite serves no load.
+	 */
+	readonly load?: string | null;
+	/**
+	 * The untagged marker that a specifier of `resolvedPath` that carries no
+	 * tag carries instead, if any, by the kind that it names: an import, an
+	 * `export … from`, an `import()` or a pinned `require()` of a CommonJS file
+	 * of a load's graph carries the CommonJS one
+	 * ({@link UNTAGGED_COMMONJS_QUERY}), and one of any other file that the
+	 * walk of that graph counts as an extension's own, or whose kind is open
+	 * and whose plain path is host code's ({@link keptCommonJsPlainPaths}),
+	 * the ES one ({@link UNTAGGED_QUERY}, {@link untaggedMarks}); so, in the
+	 * untagged record that the hook serves, does one of an ES module whose
+	 * plain path re-exports a load's record or is host code's
+	 * ({@link untaggedRecordSpecifiers}). Absent when the rewrite serves no
+	 * load.
+	 */
+	readonly marks?: (resolvedPath: string) => ExtensionModuleKind | undefined;
+}
+
+/**
+ * Which untagged marker an untagged specifier that a load's rewrite writes
+ * carries, if any: the CommonJS one ({@link UNTAGGED_COMMONJS_QUERY}) for a
+ * CommonJS file of the load's graph (`isGraphCommonJs`), and the ES one
+ * ({@link UNTAGGED_QUERY}) for any other file of `own`, the files that the
+ * walk which prepared the module counts as an extension's own
+ * ({@link GraphFiles.own}). The walk fixed `own` and the kinds of its files
+ * before the load began, so the load writes one key for each file for its
+ * whole life, and every load whose walk counts the file as an extension's
+ * own and gives it the same kind writes the same key for its untagged record.
+ */
+function untaggedMarks(
+	isGraphCommonJs: (resolvedPath: string) => boolean,
+	own: ReadonlySet<string>,
+): (resolvedPath: string) => ExtensionModuleKind | undefined {
+	return resolvedPath =>
+		isGraphCommonJs(resolvedPath) ? "commonjs" : own.has(realpathOrSelf(resolvedPath)) ? "esm" : undefined;
+}
+
+/**
+ * The tags of an untagged record of a load's graph: no tag, the untagged
+ * marker of its kind on each CommonJS file of the graph (`isGraphCommonJs`)
+ * and on each file of `own` ({@link untaggedMarks}), and the module's
+ * `require` and `createRequire` calls bound to the untagged records.
+ */
+function untaggedLoadSpecifiers(
+	isGraphCommonJs: (resolvedPath: string) => boolean,
+	own: ReadonlySet<string>,
+): GraphSpecifierTags {
+	return { relative: null, resolved: () => null, load: null, marks: untaggedMarks(isGraphCommonJs, own) };
+}
+
+/**
+ * What a rewrite binds: the module's imports of `node:module`, its
+ * `createRequire` calls, and its `createRequire` and `node:module` values.
+ */
+type FactoryBindings = Pick<ExtensionSourceAnalysis, "references" | "createRequireCallees" | "factoryValues">;
+
+/**
+ * Bind the module's `node:module` and its `createRequire` to the load whose
+ * tag the module carries, so that a graph file that a `require` made from
+ * them reaches gets that load's record: each import, re-export or `import()`
+ * of `node:module` takes the load's `node:module` ({@link nodeModuleSource}),
+ * and each `createRequire` call, whatever its base, and each `createRequire`
+ * or `node:module` value that leaves the module's own calls is wrapped in
+ * {@link bindGraphCreateRequire} or {@link bindNodeModule} ({@link wrapEdits}),
+ * so the edits inside it apply too. An untagged module belongs to no one load,
+ * so its `node:module` and its values stay native. In an untagged record of a
+ * load's graph (`tag` null), each `createRequire` call is wrapped with the
+ * module's path: the `require` it returns gives a CommonJS file of the graph
+ * of the walk that prepared the module, and a file of it that the walk counts
+ * as an extension's own or whose plain path re-exports a load's record, its
+ * untagged record ({@link untaggedModuleGraphs}).
+ * With no load (`tag` undefined), only each `createRequire` call of another
+ * base is wrapped, with no tag. Either `require` resolves from its base as
+ * the loader resolves, where native resolution fails inside a compiled omp
+ * (#7728), and reaches no load's tagged records.
+ */
+function bindFactories(
+	source: string,
+	importerPath: string,
+	{ references, createRequireCallees, factoryValues }: FactoryBindings,
+	tag: string | null | undefined,
+): SourceEdit[] {
+	if (tag === null) {
+		const close = `, null, ${JSON.stringify(importerPath)})`;
+		return createRequireCallees.flatMap(callee =>
+			wrapEdits(callee, `globalThis.${BIND_CREATE_REQUIRE_GLOBAL}(`, close),
+		);
+	}
+	if (!tag) {
+		return createRequireCallees
+			.filter(callee => callee.foreignBase)
+			.flatMap(callee => wrapEdits(callee, `globalThis.${BIND_CREATE_REQUIRE_GLOBAL}(`, ")"));
+	}
+	const tagLiteral = JSON.stringify(tag);
+	const edits: SourceEdit[] = [];
+	for (const reference of references) {
+		if (reference.kind === "import" && isNodeModuleName(reference.specifier)) {
+			edits.push(specifierEdit(reference, nodeModuleSource(importerPath, tag)));
+		}
+	}
+	for (const callee of createRequireCallees) {
+		edits.push(...wrapEdits(callee, `globalThis.${BIND_CREATE_REQUIRE_GLOBAL}(`, `, ${tagLiteral})`));
+	}
+	for (const value of factoryValues) {
+		const binder = value.factory === "createRequire" ? BIND_CREATE_REQUIRE_GLOBAL : BIND_NODE_MODULE_GLOBAL;
+		// A shorthand property keeps its key: its value is an identifier, which holds no other edit.
+		const key = value.shorthand ? `${source.slice(value.start, value.end)}: ` : "";
+		edits.push(...wrapEdits(value, `${key}(globalThis.${binder}(`, `, ${tagLiteral}))`));
+	}
+	return edits;
+}
+
+/** The query of the load's `node:module` ({@link nodeModuleSource}). */
+const NODE_MODULE_QUERY = "omp-node-module";
+
+/**
+ * The specifier by which a module of the load whose tag is `tag` imports
+ * `node:module`: the module's own path with a query that a load-time hook
+ * serves as the load's `node:module` ({@link serveNodeModuleSource}).
+ */
+function nodeModuleSource(importerPath: string, tag: string): string {
+	return `${stripWindowsExtendedLengthPathPrefix(importerPath)}?${NODE_MODULE_QUERY}=${tag}`;
+}
+
+/**
+ * The load's `node:module`, for the tag in `servedPath`: every native export,
+ * with `createRequire`, `Module` and the default from the load's module object
+ * ({@link loadNodeModule}).
+ */
+function serveNodeModuleSource(servedPath: string): { contents: string; loader: "js" } {
+	const tag = servedPath.slice(servedPath.lastIndexOf("=") + 1);
+	return {
+		contents: [
+			'import * as nativeModule from "node:module";',
+			`const bound = globalThis.${BIND_NODE_MODULE_GLOBAL}(nativeModule.default, ${JSON.stringify(tag)});`,
+			'export * from "node:module";',
+			"export const createRequire = bound.createRequire;",
+			"export const Module = bound;",
+			"export default bound;",
+		].join("\n"),
+		loader: "js",
+	};
+}
+
+let isNodeModuleHookInstalled = false;
+
+/** Install the hook that serves each load's `node:module` ({@link serveNodeModuleSource}), once. */
+function installNodeModuleHook(): void {
+	if (isNodeModuleHookInstalled) return;
+	isNodeModuleHookInstalled = true;
+	Bun.plugin({
+		name: "omp:legacy-pi-node-module",
+		setup(build) {
+			build.onLoad({ filter: new RegExp(`\\?${NODE_MODULE_QUERY}=\\d+$`), namespace: "file" }, args =>
+				serveNodeModuleSource(args.path),
+			);
+		},
+	});
+}
+
+/** The hoisted function by which an ES module of a load's graph reaches the load's `require` ({@link bindModuleRequire}). */
+const MODULE_REQUIRE_FORWARDER = "__ompLegacyPiRequire";
+
+/**
+ * Make Bun's `require` and `import.meta.require` of an ES module the load's:
+ * for a module the load tags (`tag`), that load's; for an untagged record of
+ * a load's graph (`tag` null), one that gives a CommonJS file of the graph
+ * of the walk that prepared the module, and a file of it that the walk counts
+ * as an extension's own or whose plain path re-exports a load's record, its
+ * untagged record, never another load's, as the module's imports of the file
+ * get it ({@link loadBoundRequire}).
+ * In front of the module's first line (after a byte-order mark and a
+ * hashbang), so no line moves, the rewrite declares a hoisted function that
+ * forwards each call, with its `this` and arguments, to the load's `require`,
+ * built on the first call and kept; and, for a module with no top-level
+ * `require` of its own, a hoisted `require` that forwards to it. Being
+ * hoisted, both answer a call that comes before the module's body runs, as a
+ * function of the module that another module of an import cycle calls does.
+ * A statement then builds the load's `require`, if no call has, gives the
+ * forwarders its `resolve`, `cache`, `extensions` and `main`, and sets
+ * `import.meta.require` to the forwarder. Each read of the module's own
+ * `import.meta.require` takes the forwarder too, so it is the load's before
+ * the body runs. Every call keeps its text, and a file of the load's graph
+ * that any call reaches, whatever its form or specifier, gets the load's
+ * record; a nested `require` shadows the module's as any binding does.
+ */
+function bindModuleRequire(
+	source: string,
+	modulePath: string,
+	tag: string | null,
+	{ declaresRequire, importMetaRequires }: Pick<ExtensionSourceAnalysis, "declaresRequire" | "importMetaRequires">,
+): SourceEdit[] {
+	let at = source.charCodeAt(0) === 0xfeff ? 1 : 0;
+	let lineBreak = "";
+	if (source.startsWith("#!", at)) {
+		const lineEnd = source.indexOf("\n", at);
+		at = lineEnd === -1 ? source.length : lineEnd + 1;
+		lineBreak = lineEnd === -1 ? "\n" : "";
+	}
+	const bound = `${MODULE_REQUIRE_FORWARDER}Bound`;
+	const forwarders = declaresRequire ? MODULE_REQUIRE_FORWARDER : `${MODULE_REQUIRE_FORWARDER}, require`;
+	const build = `globalThis.${LOAD_REQUIRE_GLOBAL}(${JSON.stringify(modulePath)}, ${JSON.stringify(tag)}, ${forwarders})`;
+	const statement = [
+		`function ${MODULE_REQUIRE_FORWARDER}() { return (${bound} ??= ${build}).apply(this, arguments); }`,
+		...(declaresRequire ? [] : [`function require() { return ${MODULE_REQUIRE_FORWARDER}.apply(this, arguments); }`]),
+		`var ${bound}; ${bound} ??= ${build};`,
+		`import.meta.require = ${MODULE_REQUIRE_FORWARDER};`,
+	].join(" ");
+	return [
+		...importMetaRequires.map(({ start, end }) => ({ start, end, text: MODULE_REQUIRE_FORWARDER })),
+		{
+			start: at,
+			end: at,
+			text: `${lineBreak}${statement} `,
+			insertion: { phase: PROLOGUE_INSERTION, rank: 0 },
+		},
+	];
+}
+
+/**
  * Rewrite the extension-owned specifiers OMP must host-resolve — legacy
  * `@(scope)/pi-*`, bare TypeBox packages, package `imports` aliases like
  * `#src/*`, and extension-local bare dependencies — to absolute `file://` URLs
@@ -1139,28 +2558,47 @@ function toImportSpecifier(resolvedPath: string): string {
  * are left untouched so Bun resolves them from the extension's real on-disk
  * location.
  *
- * When `mtimeTag` is provided, extension-owned relative graph specifiers
- * (`./`/`../`) and, by default, resolved package `#alias/*` and extension-local
- * bare deps also carry a `?mtime=<tag>` cache-bust so Bun rekeys them on
- * same-process reloads. `resolvedImportMtimeTag` can disable the tag for
- * resolved package and bare ESM imports inside third-party dependencies, whose
- * transitive ESM imports retain a query-free importer path for Bun's runtime
- * `node_modules` resolution. Host package rewrites (legacy
+ * `tags` adds the `?mtime=<tag>` cache-bust that makes Bun rekey a graph module
+ * on a same-process reload: on relative graph specifiers (`./`/`../`) and on
+ * resolved package `#alias/*` imports, extension-local bare deps and pinned
+ * `require()` targets. A load's rewrite ({@link LegacyPiLoad}) tags a resolved
+ * target only when the load tags that file, so every importer of one file in
+ * one load writes the same specifier, while files that no import tags (the
+ * transitive ESM imports of third-party dependencies) keep a query-free path for
+ * Bun's runtime `node_modules` resolution. A load's rewrite, tagged or not,
+ * writes each untagged specifier of a CommonJS file of the graph or of a file
+ * that the walk of the graph counts as an extension's own (an import, an
+ * `export … from`, an `import()` or a pinned `require()`, relative ones of an
+ * untagged module included) with the untagged marker of its kind instead
+ * ({@link UNTAGGED_COMMONJS_QUERY}, {@link UNTAGGED_QUERY}), as the rewrite
+ * of an untagged record does for an ES module whose plain path re-exports a
+ * load's record ({@link GraphSpecifierTags.marks}), so that the file's plain
+ * path is left to code the loader did not write, and to a load that leaves
+ * the file untagged while its walk counts it as a package dependency. Host
+ * package rewrites (legacy
  * `@(scope)/pi-*`, TypeBox shim) always emit `file://` URLs because they resolve
- * to in-process host code that never changes between reloads.
+ * to in-process host code that never changes between reloads. A tagged rewrite
+ * also binds the module's `createRequire` calls and values to its load, an
+ * untagged one of a load's graph its `createRequire` calls to the untagged
+ * records, and one that serves no load its `createRequire` calls of another
+ * base to no load ({@link bindFactories}); a load's rewrite, tagged or not,
+ * binds the module's `require` ({@link bindModuleRequire}).
+ *
+ * Synchronous, so that an `onLoad` callback serves every graph module at once
+ * (Bun refuses to `require()` a module an asynchronous callback served). The
+ * bundled-mode override map must be complete first
+ * ({@link ensureLegacyPiOverridesReady}), as it is once a load has started.
  */
-async function rewriteLegacyExtensionSource(
+function rewriteLegacyExtensionSource(
 	source: string,
 	importerPath: string,
-	mtimeTag: string | null = null,
-	resolvedImportMtimeTag: string | null = mtimeTag,
-): Promise<string> {
-	// Compiled mode completes the override map from the build-supplied module
-	// keys on first use; every rewrite path must see the full map.
-	await ensureLegacyPiOverridesReady();
-	const references = getExtensionSourceAnalysis(source, importerPath).references;
-	const replacements: Array<ExtensionSpecifierReference & { replacement: string }> = [];
-	for (const reference of references) {
+	tags: GraphSpecifierTags,
+	/** The walk that read `source` for `importerPath`, whose memo holds the files it reaches. */
+	sources?: ExtensionGraphSources,
+): string {
+	const analysis = getExtensionSourceAnalysis(source, importerPath);
+	const edits: SourceEdit[] = [];
+	for (const reference of analysis.references) {
 		if (reference.kind !== "import") continue;
 
 		const specifier = reference.specifier;
@@ -1178,36 +2616,85 @@ async function rewriteLegacyExtensionSource(
 			replacement = toImportSpecifier(TYPEBOX_SHIM_PATH);
 		}
 		if (!replacement && specifier.startsWith("#")) {
-			const resolved = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, importerPath));
-			if (resolved) replacement = toGraphImportSpecifier(resolved, resolvedImportMtimeTag);
+			const resolved = packageImportPath(specifier, resolvePackageImportSpecifier(specifier, importerPath));
+			if (resolved) {
+				replacement = toGraphImportSpecifier(resolved, tags.resolved("import", resolved), tags.marks?.(resolved));
+			}
 		}
 		if (!replacement && isBareExtensionDependencySpecifier(specifier)) {
-			const resolved = await resolveExtensionBareDependency(specifier, importerPath);
-			if (resolved) replacement = toGraphImportSpecifier(resolved, resolvedImportMtimeTag);
+			const resolved = resolveExtensionBareDependency(specifier, importerPath);
+			if (resolved) {
+				replacement = toGraphImportSpecifier(resolved, tags.resolved("import", resolved), tags.marks?.(resolved));
+			}
 		}
-		if (!replacement && mtimeTag && /^\.\.?\//.test(specifier) && !specifier.includes("?")) {
-			replacement = `${specifier}?mtime=${mtimeTag}`;
+		if (
+			!replacement &&
+			(tags.relative || tags.marks) &&
+			RELATIVE_SPECIFIER.test(specifier) &&
+			!specifier.includes("?")
+		) {
+			if (specifier === "." || specifier === "..") {
+				// A directory's index: pin the file it resolves to, which the load
+				// tags as it tags every other import of that file.
+				try {
+					const resolved = realpathOrSelf(Bun.resolveSync(specifier, path.dirname(importerPath)));
+					if (hasSourceModuleExtension(resolved) && (tags.relative || tags.marks?.(resolved))) {
+						replacement = toGraphImportSpecifier(
+							resolved,
+							tags.resolved("import", resolved),
+							tags.marks?.(resolved),
+						);
+					}
+				} catch {
+					// Unresolvable here: Bun reports it when the import runs.
+				}
+			} else if (tags.relative) {
+				replacement = withLoadTag(specifier, tags.relative);
+			} else {
+				// An untagged module's relative import keeps its plain path, but for
+				// a file that carries an untagged marker: a CommonJS file of the
+				// graph, or a file that the walk counts as an extension's own.
+				try {
+					const resolved = resolveGraphImport(specifier, importerPath);
+					const mark = resolved ? tags.marks?.(resolved) : undefined;
+					if (mark) replacement = withLoadTag(specifier, null, mark);
+				} catch {
+					// Unresolvable here: Bun reports it when the import runs.
+				}
+			}
 		}
 		if (replacement && replacement !== specifier) {
-			replacements.push({ ...reference, replacement });
+			edits.push(specifierEdit(reference, replacement));
 		}
 	}
 	// Resolve `require()` targets against the original source rather than the
 	// import-rewritten text: the rewrite embeds a per-load `?mtime=` tag, which
 	// would give every load a fresh parse-cache key and force a Babel reparse.
-	// Import and require references never overlap, so one pass applies both.
-	replacements.push(...(await collectExtensionSpecifierReplacements(source, importerPath)));
-	return applySpecifierReplacements(source, replacements);
+	for (const pin of pinSpecifiers(resolveExtensionSpecifierTargets(analysis, importerPath, false, sources), tags)) {
+		edits.push(specifierEdit(pin, pin.replacement));
+	}
+	edits.push(...bindFactories(source, importerPath, analysis, tags.relative ?? tags.load));
+	if (tags.load !== undefined) edits.push(...bindModuleRequire(source, importerPath, tags.load, analysis));
+	return applySourceEdits(source, edits);
 }
 
-/** Test seam for compiled-binary legacy extension source rewriting. */
+/**
+ * Test seam for compiled-binary legacy extension source rewriting. It tags by
+ * importer: relative imports carry `mtimeTag` and every resolved import carries
+ * `resolvedImportMtimeTag`; pinned `require()` targets stay plain. It serves no
+ * load, so it binds no module `require`.
+ */
 export async function __rewriteLegacyExtensionSourceForTests(
 	source: string,
 	importerPath: string,
 	mtimeTag: string | null = null,
 	resolvedImportMtimeTag: string | null = mtimeTag,
 ): Promise<string> {
-	return rewriteLegacyExtensionSource(source, importerPath, mtimeTag, resolvedImportMtimeTag);
+	await ensureLegacyPiOverridesReady();
+	return rewriteLegacyExtensionSource(source, importerPath, {
+		relative: mtimeTag,
+		resolved: kind => (kind === "import" ? resolvedImportMtimeTag : null),
+	});
 }
 
 /**
@@ -1215,23 +2702,25 @@ export async function __rewriteLegacyExtensionSourceForTests(
  * filesystem path with an optional `?mtime=<tag>` (Bun keys query strings for
  * bare-path specifiers on POSIX and Windows alike), so same-process extension
  * reloads pick up edits to package-alias (`#foo/*`) and extension-local bare
- * deps. Untagged paths keep the `file://` form; bundled virtual specifiers
- * pass through unchanged. Bun ignores queries on `file://` URLs, so a tagged
- * specifier must never use that form.
+ * deps; with no tag, the untagged marker of `mark`'s kind, if any. Other
+ * untagged paths keep the `file://` form; bundled virtual specifiers pass
+ * through unchanged.
+ * Bun ignores queries on `file://` URLs, so a specifier with a query must
+ * never use that form.
  */
-function toGraphImportSpecifier(resolvedPath: string, mtimeTag: string | null): string {
+function toGraphImportSpecifier(resolvedPath: string, mtimeTag: string | null, mark?: ExtensionModuleKind): string {
 	if (isBundledVirtualSpecifier(resolvedPath)) {
 		return resolvedPath;
 	}
-	if (!mtimeTag) {
+	if (!mtimeTag && !mark) {
 		return url.pathToFileURL(stripWindowsExtendedLengthPathPrefix(resolvedPath)).href;
 	}
-	return `${stripWindowsExtendedLengthPathPrefix(resolvedPath)}?mtime=${mtimeTag}`;
+	return withLoadTag(stripWindowsExtendedLengthPathPrefix(resolvedPath), mtimeTag, mark);
 }
 
-async function pathExists(p: string): Promise<boolean> {
+function pathExists(p: string): boolean {
 	try {
-		await fs.promises.stat(p);
+		fs.statSync(p);
 		return true;
 	} catch {
 		return false;
@@ -1243,9 +2732,9 @@ function hasSourceModuleExtension(p: string): boolean {
 	return (SOURCE_MODULE_EXTENSIONS as readonly string[]).includes(ext);
 }
 
-async function resolveSourceModuleFile(basePath: string): Promise<string | null> {
+function resolveSourceModuleFile(basePath: string): string | null {
 	try {
-		const stats = await fs.promises.stat(basePath);
+		const stats = fs.statSync(basePath);
 		if (stats.isFile()) {
 			// Non-source files (JSON, WASM, text assets, etc.) bypass the on-load
 			// rewrite hook so Bun's native loaders handle them; our hook would
@@ -1254,7 +2743,7 @@ async function resolveSourceModuleFile(basePath: string): Promise<string | null>
 		}
 		if (stats.isDirectory()) {
 			for (const extension of SOURCE_MODULE_EXTENSIONS) {
-				const resolved = await resolveSourceModuleFile(path.join(basePath, `index${extension}`));
+				const resolved = resolveSourceModuleFile(path.join(basePath, `index${extension}`));
 				if (resolved) return resolved;
 			}
 		}
@@ -1267,20 +2756,20 @@ async function resolveSourceModuleFile(basePath: string): Promise<string | null>
 	}
 
 	for (const extension of SOURCE_MODULE_EXTENSIONS) {
-		const resolved = await resolveSourceModuleFile(`${basePath}${extension}`);
+		const resolved = resolveSourceModuleFile(`${basePath}${extension}`);
 		if (resolved) return resolved;
 	}
 	return null;
 }
 
-async function resolveRelativeCommonJsRequire(specifier: string, importerPath: string): Promise<string | null> {
+function resolveRelativeCommonJsRequire(specifier: string, importerPath: string): string | null {
 	const candidate = path.resolve(path.dirname(importerPath), specifier);
 	try {
-		const stats = await fs.promises.stat(candidate);
+		const stats = fs.statSync(candidate);
 		if (stats.isDirectory()) {
-			const manifest = await readPackageManifest(candidate);
+			const manifest = readPackageManifest(candidate);
 			if (typeof manifest?.main === "string") {
-				const main = await resolveSourceModuleFile(path.resolve(candidate, manifest.main));
+				const main = resolveSourceModuleFile(path.resolve(candidate, manifest.main));
 				if (main) return main;
 			}
 		}
@@ -1295,29 +2784,28 @@ function isPathInsideRoot(rootPath: string, candidatePath: string): boolean {
 	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-async function resolvePackageSourceTarget(packageRoot: string, targetPath: string): Promise<string | null> {
+function resolvePackageSourceTarget(packageRoot: string, targetPath: string): string | null {
 	const candidate = path.resolve(targetPath);
 	if (!isPathInsideRoot(path.resolve(packageRoot), candidate)) {
 		return null;
 	}
-	const resolved = await resolveSourceModuleFile(candidate);
+	const resolved = resolveSourceModuleFile(candidate);
 	if (!resolved) {
 		return null;
 	}
-	const realPackageRoot = await realpathOrSelf(packageRoot);
-	return isPathInsideRoot(realPackageRoot, resolved) ? resolved : null;
+	return isPathInsideRoot(realpathOrSelf(packageRoot), resolved) ? resolved : null;
 }
 
-async function resolvePackageFileTarget(packageRoot: string, targetPath: string): Promise<string | null> {
+function resolvePackageFileTarget(packageRoot: string, targetPath: string): string | null {
 	const candidate = path.resolve(targetPath);
-	if (!isPathInsideRoot(path.resolve(packageRoot), candidate) || !(await pathExists(candidate))) {
+	if (!isPathInsideRoot(path.resolve(packageRoot), candidate) || !pathExists(candidate)) {
 		return null;
 	}
-	const [realPackageRoot, resolved] = await Promise.all([realpathOrSelf(packageRoot), realpathOrSelf(candidate)]);
-	return isPathInsideRoot(realPackageRoot, resolved) ? resolved : null;
+	const resolved = realpathOrSelf(candidate);
+	return isPathInsideRoot(realpathOrSelf(packageRoot), resolved) ? resolved : null;
 }
 
-async function findPackageRoot(importerPath: string): Promise<string | null> {
+function findPackageRoot(importerPath: string): string | null {
 	// Every directory walked through shares the answer, so cache them all:
 	// sibling files deep inside one package then resolve with a single lookup.
 	const visited: string[] = [];
@@ -1330,7 +2818,7 @@ async function findPackageRoot(importerPath: string): Promise<string | null> {
 			break;
 		}
 		visited.push(dir);
-		if (await pathExists(path.join(dir, "package.json"))) {
+		if (pathExists(path.join(dir, "package.json"))) {
 			root = dir;
 			break;
 		}
@@ -1345,23 +2833,9 @@ async function findPackageRoot(importerPath: string): Promise<string | null> {
 	return root;
 }
 
-async function readPackageImports(packageRoot: string): Promise<Record<string, unknown> | null> {
-	const cached = packageImportsCache.get(packageRoot);
-	if (cached !== undefined) {
-		return cached;
-	}
-
-	let imports: Record<string, unknown> | null = null;
-	try {
-		const pkg = await Bun.file(path.join(packageRoot, "package.json")).json();
-		if (isRecord(pkg) && isRecord(pkg.imports)) {
-			imports = pkg.imports;
-		}
-	} catch {
-		imports = null;
-	}
-	packageImportsCache.set(packageRoot, imports);
-	return imports;
+function readPackageImports(packageRoot: string): Record<string, unknown> | null {
+	const pkg = readPackageManifest(packageRoot);
+	return pkg && isRecord(pkg.imports) ? pkg.imports : null;
 }
 
 type PackageImportTargetSelection = string | typeof PACKAGE_IMPORT_EXCLUDED | null;
@@ -1396,11 +2870,7 @@ function selectPackageImportTarget(
 	return null;
 }
 
-async function resolvePackageTarget(
-	packageRoot: string,
-	target: string,
-	wildcard: string | null,
-): Promise<string | null> {
+function resolvePackageTarget(packageRoot: string, target: string, wildcard: string | null): string | null {
 	if (!target.startsWith("./")) {
 		return null;
 	}
@@ -1443,32 +2913,38 @@ function matchPackagePattern(
 	};
 }
 
-async function resolvePackageImportSpecifier(
+/**
+ * Resolve a package `imports` alias (`#src/*`) from the importer's package.
+ * `conditions` picks the branch of a conditional entry: an import's by default,
+ * {@link SUPPORTED_PACKAGE_REQUIRE_CONDITIONS} for a `require()`.
+ */
+function resolvePackageImportSpecifier(
 	specifier: string,
 	importerPath: string,
-): Promise<PackageImportResolution> {
+	conditions: ReadonlySet<string> = SUPPORTED_PACKAGE_IMPORT_CONDITIONS,
+): PackageImportResolution {
 	if (!specifier.startsWith("#")) {
 		return null;
 	}
 
-	const packageRoot = await findPackageRoot(importerPath);
+	const packageRoot = findPackageRoot(importerPath);
 	if (!packageRoot) {
 		return null;
 	}
 
-	const imports = await readPackageImports(packageRoot);
+	const imports = readPackageImports(packageRoot);
 	if (!imports) {
 		return null;
 	}
 
 	if (Object.hasOwn(imports, specifier)) {
-		const target = selectPackageImportTarget(imports[specifier]);
+		const target = selectPackageImportTarget(imports[specifier], conditions);
 		return typeof target === "string" ? resolvePackageTarget(packageRoot, target, null) : target;
 	}
 
 	const match = matchPackagePattern(specifier, imports);
 	if (!match) return null;
-	const target = selectPackageImportTarget(match.target);
+	const target = selectPackageImportTarget(match.target, conditions);
 	return typeof target === "string" ? resolvePackageTarget(packageRoot, target, match.wildcard) : target;
 }
 function packageImportPath(specifier: string, resolution: PackageImportResolution): string | null {
@@ -1510,24 +2986,23 @@ function splitBarePackageSpecifier(specifier: string): BarePackageSpecifier | nu
 	return { name, subpath: rest.length > 0 ? rest.join("/") : null };
 }
 
-async function findNodePackageRoot(packageName: string, importerPath: string): Promise<string | null> {
+function findNodePackageRoot(packageName: string, importerPath: string): string | null {
 	const cacheKey = `${packageName}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = nodePackageRootCache.get(cacheKey);
-	if (cached) return cached;
-
-	const promise = findNodePackageRootUncached(packageName, importerPath);
-	nodePackageRootCache.set(cacheKey, promise);
-	return promise;
+	if (cached !== undefined) return cached;
+	const root = findNodePackageRootUncached(packageName, importerPath);
+	nodePackageRootCache.set(cacheKey, root);
+	return root;
 }
 
-async function findNodePackageRootUncached(packageName: string, importerPath: string): Promise<string | null> {
+function findNodePackageRootUncached(packageName: string, importerPath: string): string | null {
 	let dir = path.dirname(importerPath);
 	while (true) {
 		const candidate = path.join(dir, "node_modules", packageName);
-		if (await pathExists(path.join(candidate, "package.json"))) {
+		if (pathExists(path.join(candidate, "package.json"))) {
 			return candidate;
 		}
-		const workspaceMember = await findWorkspaceMemberPackageRoot(dir, packageName);
+		const workspaceMember = findWorkspaceMemberPackageRoot(dir, packageName);
 		if (workspaceMember) {
 			return workspaceMember;
 		}
@@ -1552,11 +3027,11 @@ async function findNodePackageRootUncached(packageName: string, importerPath: st
  * package name. node_modules candidates at the same level win, so an
  * explicitly installed copy still shadows the workspace member.
  */
-async function findWorkspaceMemberPackageRoot(dir: string, packageName: string): Promise<string | null> {
-	if (!(await pathExists(path.join(dir, "package.json")))) {
+function findWorkspaceMemberPackageRoot(dir: string, packageName: string): string | null {
+	if (!pathExists(path.join(dir, "package.json"))) {
 		return null;
 	}
-	const manifest = await readPackageManifest(dir);
+	const manifest = readPackageManifest(dir);
 	const rawWorkspaces = manifest?.workspaces;
 	const patterns = Array.isArray(rawWorkspaces)
 		? rawWorkspaces
@@ -1571,9 +3046,9 @@ async function findWorkspaceMemberPackageRoot(dir: string, packageName: string):
 			continue;
 		}
 		const glob = new Bun.Glob(path.join(pattern, "package.json"));
-		for await (const match of glob.scan({ cwd: dir, onlyFiles: true })) {
+		for (const match of glob.scanSync({ cwd: dir, onlyFiles: true })) {
 			const memberRoot = path.dirname(path.join(dir, match));
-			const memberManifest = await readPackageManifest(memberRoot);
+			const memberManifest = readPackageManifest(memberRoot);
 			if (memberManifest?.name === packageName) {
 				return memberRoot;
 			}
@@ -1582,22 +3057,18 @@ async function findWorkspaceMemberPackageRoot(dir: string, packageName: string):
 	return null;
 }
 
-async function readPackageManifest(packageRoot: string): Promise<Record<string, unknown> | null> {
+function readPackageManifest(packageRoot: string): Record<string, unknown> | null {
 	const cached = packageManifestCache.get(packageRoot);
-	if (cached) return cached;
-
-	const promise = readPackageManifestUncached(packageRoot);
-	packageManifestCache.set(packageRoot, promise);
-	return promise;
-}
-
-async function readPackageManifestUncached(packageRoot: string): Promise<Record<string, unknown> | null> {
+	if (cached !== undefined) return cached;
+	let manifest: Record<string, unknown> | null = null;
 	try {
-		const manifest = await Bun.file(path.join(packageRoot, "package.json")).json();
-		return isRecord(manifest) ? manifest : null;
+		const parsed: unknown = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+		manifest = isRecord(parsed) ? parsed : null;
 	} catch {
-		return null;
+		// An unreadable or malformed package.json gives no manifest.
 	}
+	packageManifestCache.set(packageRoot, manifest);
+	return manifest;
 }
 
 type ExtensionModuleKind = "commonjs" | "esm";
@@ -1607,29 +3078,57 @@ type ExtensionModuleKind = "commonjs" | "esm";
  * Every edge into a module asks for its CommonJS verdict, and every extensionless
  * `require("./x")` probes up to nine paths; without this each edge repeated the
  * reads, hashes, and stats. Scoped to a single walk so reloads still see edits.
+ * The walk reads each file once (`read`); a synchronous rewrite during the load
+ * takes the text the walk read (`readSync`, `analyzeSync`) instead of reading
+ * it again. It also keeps what the walk asks of a file more than once: where
+ * an export of a `require` leads ({@link requireExportOrigin}), and the
+ * CommonJS `require()` targets that the ownership probe walks
+ * ({@link commonJsFilesReachingGraph}).
  */
 class ExtensionGraphSources {
-	readonly #sources = new Map<string, Promise<string>>();
+	readonly #reads = new Map<string, Promise<string>>();
+	readonly #texts = new Map<string, string>();
 	readonly #analyses = new Map<string, Promise<ExtensionSourceAnalysis>>();
-	readonly #relativeRequires = new Map<string, Promise<string | null>>();
+	readonly #relativeRequires = new Map<string, string | null>();
+	readonly #requireExportOrigins = new Map<string, RequireExportOrigin | null>();
+	readonly #requireTargets = new Map<string, Promise<readonly string[]>>();
+	readonly #commonJsVerdicts = new Map<string, Promise<boolean>>();
 
-	resolveRelativeRequire(specifier: string, importerPath: string): Promise<string | null> {
+	resolveRelativeRequire(specifier: string, importerPath: string): string | null {
 		const key = path.resolve(path.dirname(importerPath), specifier);
-		let resolved = this.#relativeRequires.get(key);
-		if (!resolved) {
-			resolved = resolveRelativeCommonJsRequire(specifier, importerPath);
-			this.#relativeRequires.set(key, resolved);
-		}
+		const cached = this.#relativeRequires.get(key);
+		if (cached !== undefined) return cached;
+		const resolved = resolveRelativeCommonJsRequire(specifier, importerPath);
+		this.#relativeRequires.set(key, resolved);
 		return resolved;
 	}
 
 	read(modulePath: string): Promise<string> {
-		let source = this.#sources.get(modulePath);
+		let source = this.#reads.get(modulePath);
 		if (!source) {
-			source = Bun.file(modulePath).text();
-			this.#sources.set(modulePath, source);
+			const text = this.#texts.get(modulePath);
+			source =
+				text !== undefined
+					? Promise.resolve(text)
+					: Bun.file(modulePath)
+							.text()
+							.then(read => {
+								this.#texts.set(modulePath, read);
+								return read;
+							});
+			this.#reads.set(modulePath, source);
 		}
 		return source;
+	}
+
+	/** The text the walk read, or the file as it is now when the walk read none. */
+	readSync(modulePath: string): string {
+		let text = this.#texts.get(modulePath);
+		if (text === undefined) {
+			text = fs.readFileSync(modulePath, "utf8");
+			this.#texts.set(modulePath, text);
+		}
+		return text;
 	}
 
 	analyze(modulePath: string): Promise<ExtensionSourceAnalysis> {
@@ -1640,6 +3139,110 @@ class ExtensionGraphSources {
 		}
 		return analysis;
 	}
+
+	/** The analysis of {@link readSync}, for a synchronous rewrite. */
+	analyzeSync(modulePath: string): ExtensionSourceAnalysis {
+		return getExtensionSourceAnalysis(this.readSync(modulePath), modulePath);
+	}
+
+	/**
+	 * {@link resolveRequireExport} of `name` from `exporterPath`, started afresh:
+	 * a function of the texts this walk read, so one answer serves every
+	 * importer of the walk and every rewrite that reads its texts.
+	 */
+	requireExportOrigin(exporterPath: string, name: string): RequireExportOrigin | null {
+		const key = `${exporterPath}\0${name}`;
+		let origin = this.#requireExportOrigins.get(key);
+		if (origin === undefined) {
+			origin = resolveRequireExport(exporterPath, name, this, new Set());
+			this.#requireExportOrigins.set(key, origin);
+		}
+		return origin;
+	}
+
+	/** The source files that the `require()` calls of `modulePath` resolve to, except those the host serves. */
+	requireTargets(modulePath: string): Promise<readonly string[]> {
+		let targets = this.#requireTargets.get(modulePath);
+		if (!targets) {
+			targets = this.#resolveRequireTargets(modulePath);
+			this.#requireTargets.set(modulePath, targets);
+		}
+		return targets;
+	}
+
+	async #resolveRequireTargets(modulePath: string): Promise<readonly string[]> {
+		let references: readonly ExtensionSpecifierReference[];
+		try {
+			references = (await this.analyze(modulePath)).references;
+		} catch {
+			return [];
+		}
+		const targets: string[] = [];
+		for (const { kind, specifier } of references) {
+			if (kind !== "require" || isHostServedSpecifier(specifier)) continue;
+			let target: string | null;
+			try {
+				target = resolveExtensionCommonJsRequire(specifier, modulePath, this);
+			} catch {
+				continue;
+			}
+			if (target && hasSourceModuleExtension(target)) targets.push(realpathOrSelf(target));
+		}
+		return targets;
+	}
+
+	/** Whether a file that CommonJS requires is CommonJS itself ({@link isCommonJsModulePath}). */
+	isRequiredCommonJs(modulePath: string): Promise<boolean> {
+		let verdict = this.#commonJsVerdicts.get(modulePath);
+		if (!verdict) {
+			verdict = isCommonJsModulePath(this, modulePath, undefined, "commonjs");
+			this.#commonJsVerdicts.set(modulePath, verdict);
+		}
+		return verdict;
+	}
+}
+
+/**
+ * The kind that the own facts of the source file at `modulePath` give it,
+ * whatever walk reaches it: its extension (`.cjs` and `.cts` are CommonJS,
+ * any other but `.js` and `.jsx` an ES module), its package's `type`, and its
+ * own syntax as the walk's analysis reads it (module syntax gives an ES
+ * module; a global `require()` call or an `exports` or `module.exports`
+ * reference, CommonJS). None for a `.js` or `.jsx` file with neither syntax
+ * in a package with no `type`: its kind is open, and each walk classes it by
+ * the edge that reaches it ({@link isCommonJsModulePath}).
+ */
+async function ownModuleKind(
+	sources: ExtensionGraphSources,
+	modulePath: string,
+	sourceType?: "script" | "module",
+): Promise<ExtensionModuleKind | undefined> {
+	const extension = path.extname(modulePath).toLowerCase();
+	if (extension === ".cjs" || extension === ".cts") {
+		return "commonjs";
+	}
+	if (extension !== ".js" && extension !== ".jsx") {
+		return "esm";
+	}
+
+	const packageRoot = findPackageRoot(modulePath);
+	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
+	if (manifest?.type === "module") {
+		return "esm";
+	}
+	if (manifest?.type === "commonjs") {
+		return "commonjs";
+	}
+	// A caller-supplied `module` verdict is final; any other outcome needs the
+	// cached analysis (source type plus CommonJS syntax), so read the file once.
+	if (sourceType === "module") {
+		return "esm";
+	}
+	const analysis = await sources.analyze(modulePath);
+	if ((sourceType ?? analysis.sourceType) === "module") {
+		return "esm";
+	}
+	return analysis.hasCommonJsSyntax ? "commonjs" : undefined;
 }
 
 async function isCommonJsModulePath(
@@ -1648,40 +3251,18 @@ async function isCommonJsModulePath(
 	sourceType?: "script" | "module",
 	inheritedKind?: ExtensionModuleKind,
 ): Promise<boolean> {
-	const extension = path.extname(modulePath).toLowerCase();
-	if (extension === ".cjs" || extension === ".cts") {
-		return true;
-	}
-	if (extension !== ".js" && extension !== ".jsx") {
-		return false;
-	}
-
-	const packageRoot = await findPackageRoot(modulePath);
-	const manifest = packageRoot ? await readPackageManifest(packageRoot) : null;
-	if (manifest?.type === "module") {
-		return false;
-	}
-	if (manifest?.type === "commonjs") {
-		return true;
-	}
-	// A caller-supplied `module` verdict is final; any other outcome needs the
-	// cached analysis (source type plus CommonJS syntax), so read the file once.
-	if (sourceType === "module") {
-		return false;
-	}
-	const analysis = await sources.analyze(modulePath);
-	if ((sourceType ?? analysis.sourceType) === "module") {
-		return false;
-	}
-	if (analysis.hasCommonJsSyntax) {
-		return true;
+	const ownKind = await ownModuleKind(sources, modulePath, sourceType);
+	if (ownKind) {
+		return ownKind === "commonjs";
 	}
 	if (inheritedKind) {
 		return inheritedKind === "commonjs";
 	}
+	const packageRoot = findPackageRoot(modulePath);
+	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
 	const declaredModuleEntry =
 		packageRoot && typeof manifest?.module === "string"
-			? await resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, manifest.module))
+			? resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, manifest.module))
 			: null;
 	return !declaredModuleEntry || path.resolve(modulePath) !== path.resolve(declaredModuleEntry);
 }
@@ -1700,12 +3281,12 @@ async function isGraphOwnedCommonJsModule(
 	return isCommonJsModulePath(sources, modulePath, sourceType, inheritedKind);
 }
 
-async function resolveNodePackageExport(
+function resolveNodePackageExport(
 	packageRoot: string,
 	subpath: string | null,
 	manifest: Record<string, unknown>,
 	conditions: ReadonlySet<string> = SUPPORTED_PACKAGE_IMPORT_CONDITIONS,
-): Promise<string | null> {
+): string | null {
 	const exportsField = manifest.exports;
 	const rootTarget = subpath === null ? selectPackageImportTarget(exportsField, conditions) : null;
 	if (rootTarget !== null && rootTarget !== PACKAGE_IMPORT_EXCLUDED) {
@@ -1730,42 +3311,42 @@ async function resolveNodePackageExport(
 	return typeof target === "string" ? resolvePackageTarget(packageRoot, target, match.wildcard) : null;
 }
 
-async function resolveNodePackageFallback(
+function resolveNodePackageFallback(
 	packageRoot: string,
 	subpath: string | null,
 	manifest: Record<string, unknown>,
-): Promise<string | null> {
+): string | null {
 	if (subpath) {
 		return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, subpath));
 	}
 	for (const field of ["module", "main"]) {
 		const target = manifest[field];
 		if (typeof target === "string") {
-			const resolved = await resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, target));
+			const resolved = resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, target));
 			if (resolved) return resolved;
 		}
 	}
 	return resolvePackageSourceTarget(packageRoot, path.join(packageRoot, "index"));
 }
 
-async function resolveNodePackageDependency(specifier: string, importerPath: string): Promise<string | null> {
+function resolveNodePackageDependency(specifier: string, importerPath: string): string | null {
 	const parsed = splitBarePackageSpecifier(specifier);
 	if (!parsed) return null;
-	const packageRoot = await findNodePackageRoot(parsed.name, importerPath);
+	const packageRoot = findNodePackageRoot(parsed.name, importerPath);
 	if (!packageRoot) return null;
-	const manifest = await readPackageManifest(packageRoot);
+	const manifest = readPackageManifest(packageRoot);
 	if (!manifest) return null;
 	return Object.hasOwn(manifest, "exports")
 		? resolveNodePackageExport(packageRoot, parsed.subpath, manifest)
 		: resolveNodePackageFallback(packageRoot, parsed.subpath, manifest);
 }
 
-async function resolveNodePackageRequire(specifier: string, importerPath: string): Promise<string | null> {
+function resolveNodePackageRequire(specifier: string, importerPath: string): string | null {
 	const parsed = splitBarePackageSpecifier(specifier);
 	if (!parsed) return null;
-	const packageRoot = await findNodePackageRoot(parsed.name, importerPath);
+	const packageRoot = findNodePackageRoot(parsed.name, importerPath);
 	if (!packageRoot) return null;
-	const manifest = await readPackageManifest(packageRoot);
+	const manifest = readPackageManifest(packageRoot);
 	if (!manifest) return null;
 
 	if (Object.hasOwn(manifest, "exports")) {
@@ -1776,33 +3357,25 @@ async function resolveNodePackageRequire(specifier: string, importerPath: string
 	}
 	const main = manifest.main;
 	return typeof main === "string"
-		? await resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, main))
-		: await resolvePackageSourceTarget(packageRoot, path.join(packageRoot, "index"));
+		? resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, main))
+		: resolvePackageSourceTarget(packageRoot, path.join(packageRoot, "index"));
 }
 
-async function validateResolvedBarePackagePath(
-	specifier: string,
-	importerPath: string,
-	resolvedPath: string,
-): Promise<string | null> {
+function validateResolvedBarePackagePath(specifier: string, importerPath: string, resolvedPath: string): string | null {
 	const parsed = splitBarePackageSpecifier(specifier);
-	const packageRoot = parsed ? await findNodePackageRoot(parsed.name, importerPath) : null;
+	const packageRoot = parsed ? findNodePackageRoot(parsed.name, importerPath) : null;
 	return packageRoot ? resolvePackageFileTarget(packageRoot, resolvedPath) : null;
 }
 
-async function isSelectedNoTypeEsmPackageBranch(
-	specifier: string,
-	importerPath: string,
-	resolvedPath: string,
-): Promise<boolean> {
+function isSelectedNoTypeEsmPackageBranch(specifier: string, importerPath: string, resolvedPath: string): boolean {
 	const parsed = splitBarePackageSpecifier(specifier);
-	const packageRoot = parsed ? await findNodePackageRoot(parsed.name, importerPath) : null;
-	const manifest = packageRoot ? await readPackageManifest(packageRoot) : null;
+	const packageRoot = parsed ? findNodePackageRoot(parsed.name, importerPath) : null;
+	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
 	if (!packageRoot || !manifest || manifest.type !== undefined) {
 		return false;
 	}
 	if (parsed?.subpath === null && typeof manifest.module === "string") {
-		const moduleEntry = await resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, manifest.module));
+		const moduleEntry = resolvePackageSourceTarget(packageRoot, path.resolve(packageRoot, manifest.module));
 		if (moduleEntry && path.resolve(moduleEntry) === path.resolve(resolvedPath)) {
 			return true;
 		}
@@ -1810,8 +3383,8 @@ async function isSelectedNoTypeEsmPackageBranch(
 	if (!Object.hasOwn(manifest, "exports")) {
 		return false;
 	}
-	const importTarget = await resolveNodePackageExport(packageRoot, parsed?.subpath ?? null, manifest);
-	const requireTarget = await resolveNodePackageExport(
+	const importTarget = resolveNodePackageExport(packageRoot, parsed?.subpath ?? null, manifest);
+	const requireTarget = resolveNodePackageExport(
 		packageRoot,
 		parsed?.subpath ?? null,
 		manifest,
@@ -1824,25 +3397,24 @@ async function isSelectedNoTypeEsmPackageBranch(
 	);
 }
 
-async function resolveExtensionBareDependency(specifier: string, importerPath: string): Promise<string | null> {
+function resolveExtensionBareDependency(specifier: string, importerPath: string): string | null {
 	if (!isBareExtensionDependencySpecifier(specifier)) {
 		return null;
 	}
 
 	const cacheKey = `${specifier}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = bareDependencyResolutionCache.get(cacheKey);
-	if (cached) return cached;
-
-	const promise = resolveExtensionBareDependencyUncached(specifier, importerPath);
-	bareDependencyResolutionCache.set(cacheKey, promise);
-	return promise;
+	if (cached !== undefined) return cached;
+	const resolved = resolveExtensionBareDependencyUncached(specifier, importerPath);
+	bareDependencyResolutionCache.set(cacheKey, resolved);
+	return resolved;
 }
 
-async function resolveExtensionBareDependencyUncached(specifier: string, importerPath: string): Promise<string | null> {
+function resolveExtensionBareDependencyUncached(specifier: string, importerPath: string): string | null {
 	// Resolve against the runtime package manifest first. Besides working in a
 	// compiled binary, this preserves the package's ESM `import` condition when
 	// the absolute target is later loaded outside normal package resolution.
-	const packageResolved = await resolveNodePackageDependency(specifier, importerPath);
+	const packageResolved = resolveNodePackageDependency(specifier, importerPath);
 	if (packageResolved) {
 		return packageResolved;
 	}
@@ -1866,31 +3438,30 @@ const NATIVE_ADDON_EXTENSION = ".node";
  * `@yuuang/ffi-rs-darwin-arm64` → `ffi-rs.darwin-arm64.node`). Returns the
  * addon's absolute realpath, or null when the specifier is not a native addon.
  */
-async function resolveExtensionNativeAddon(specifier: string, importerPath: string): Promise<string | null> {
+function resolveExtensionNativeAddon(specifier: string, importerPath: string): string | null {
 	if (!isBareExtensionDependencySpecifier(specifier)) {
 		return null;
 	}
 
 	const cacheKey = `${specifier}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = nativeAddonResolutionCache.get(cacheKey);
-	if (cached) return cached;
-
-	const promise = resolveExtensionNativeAddonUncached(specifier, importerPath);
-	nativeAddonResolutionCache.set(cacheKey, promise);
-	return promise;
+	if (cached !== undefined) return cached;
+	const resolved = resolveExtensionNativeAddonUncached(specifier, importerPath);
+	nativeAddonResolutionCache.set(cacheKey, resolved);
+	return resolved;
 }
 
-async function resolveExtensionNativeAddonUncached(specifier: string, importerPath: string): Promise<string | null> {
+function resolveExtensionNativeAddonUncached(specifier: string, importerPath: string): string | null {
 	const parsed = splitBarePackageSpecifier(specifier);
 	if (!parsed) return null;
-	const packageRoot = await findNodePackageRoot(parsed.name, importerPath);
+	const packageRoot = findNodePackageRoot(parsed.name, importerPath);
 	if (!packageRoot) return null;
 
 	let target: string | null = null;
 	if (parsed.subpath !== null) {
 		target = parsed.subpath.endsWith(NATIVE_ADDON_EXTENSION) ? path.join(packageRoot, parsed.subpath) : null;
 	} else {
-		const manifest = await readPackageManifest(packageRoot);
+		const manifest = readPackageManifest(packageRoot);
 		const main = manifest?.main;
 		target =
 			typeof main === "string" && main.endsWith(NATIVE_ADDON_EXTENSION) ? path.resolve(packageRoot, main) : null;
@@ -1901,137 +3472,341 @@ async function resolveExtensionNativeAddonUncached(specifier: string, importerPa
 	return resolvePackageFileTarget(packageRoot, target);
 }
 
-async function resolveExtensionBareRequire(specifier: string, importerPath: string): Promise<string | null> {
+function resolveExtensionBareRequire(specifier: string, importerPath: string): string | null {
 	if (!isBareExtensionDependencySpecifier(specifier)) {
 		return null;
 	}
 
 	const cacheKey = `${specifier}\0${path.resolve(path.dirname(importerPath))}`;
 	const cached = bareRequireResolutionCache.get(cacheKey);
-	if (cached) return cached;
-
-	const resolution = (async () => {
-		const nativeAddon = await resolveExtensionNativeAddon(specifier, importerPath);
-		if (nativeAddon) {
-			return nativeAddon;
-		}
-		const packageResolved = await resolveNodePackageRequire(specifier, importerPath);
-		if (packageResolved) {
-			return realpathOrSelf(packageResolved);
-		}
-		try {
-			const resolved = createRequire(importerPath).resolve(specifier);
-			return resolved === specifier || resolved.startsWith("node:") || resolved.startsWith("bun:")
-				? null
-				: await validateResolvedBarePackagePath(specifier, importerPath, resolved);
-		} catch {
-			return null;
-		}
-	})();
-	bareRequireResolutionCache.set(cacheKey, resolution);
-	return resolution;
+	if (cached !== undefined) return cached;
+	const resolved = resolveExtensionBareRequireUncached(specifier, importerPath);
+	bareRequireResolutionCache.set(cacheKey, resolved);
+	return resolved;
 }
 
-async function resolveExtensionCommonJsRequire(
+function resolveExtensionBareRequireUncached(specifier: string, importerPath: string): string | null {
+	const nativeAddon = resolveExtensionNativeAddon(specifier, importerPath);
+	if (nativeAddon) {
+		return nativeAddon;
+	}
+	const packageResolved = resolveNodePackageRequire(specifier, importerPath);
+	if (packageResolved) {
+		return realpathOrSelf(packageResolved);
+	}
+	try {
+		const resolved = createRequire(importerPath).resolve(specifier);
+		return resolved === specifier || resolved.startsWith("node:") || resolved.startsWith("bun:")
+			? null
+			: validateResolvedBarePackagePath(specifier, importerPath, resolved);
+	} catch {
+		return null;
+	}
+}
+
+function resolveExtensionCommonJsRequire(
 	specifier: string,
 	importerPath: string,
 	sources?: ExtensionGraphSources,
-): Promise<string | null> {
+): string | null {
 	if (specifier.startsWith(".")) {
 		return sources
 			? sources.resolveRelativeRequire(specifier, importerPath)
 			: resolveRelativeCommonJsRequire(specifier, importerPath);
 	}
+	if (specifier.startsWith("#")) {
+		// Pinned like a relative require, so the load can tag the target; an
+		// alias its map excludes stays as written, for Bun to refuse when it runs.
+		const resolution = resolvePackageImportSpecifier(specifier, importerPath, SUPPORTED_PACKAGE_REQUIRE_CONDITIONS);
+		return typeof resolution === "string" ? resolution : null;
+	}
 	const remappedSpecifier = remapLegacyPiSpecifier(specifier);
 	if (remappedSpecifier) {
-		let resolved: string | null = null;
 		try {
-			resolved = resolveCanonicalPiSpecifier(remappedSpecifier);
+			const resolved = resolveCanonicalPiSpecifier(remappedSpecifier);
+			// A bundled host module serves a pinned `require()` only once loaded
+			// ({@link primeLegacyPiRequire}); else the call stays as written, for
+			// the native `require()` and the specifier hooks.
+			return isBundledVirtualSpecifier(resolved) &&
+				!(resolved.slice(BUNDLED_VIRTUAL_SCHEME.length) in loadedBundledModules)
+				? null
+				: resolved;
 		} catch {
 			// A malformed compiled registry can still fall through to an
 			// extension-installed legacy peer dependency.
-		}
-		if (resolved) {
-			if (isBundledVirtualSpecifier(resolved)) {
-				const moduleKey = resolved.slice(BUNDLED_VIRTUAL_SCHEME.length);
-				if (!(moduleKey in loadedBundledModules)) {
-					await loadBundledModule(moduleKey);
-				}
-			} else {
-				// Object-loader callbacks evaluate CommonJS during module linking,
-				// before sibling ESM imports execute. Prime host-owned ESM shims so
-				// the synchronous evaluator can require their namespace.
-				await import(toImportSpecifier(resolved));
-			}
-			return resolved;
 		}
 	}
 	return resolveExtensionBareRequire(specifier, importerPath);
 }
 
 /**
- * Resolve the CommonJS graph specifiers that cannot resolve from the bridge's
- * generated function: bare `require()` calls and, for graph-owned CommonJS
- * sources, import specifiers. Resolved targets are retained for synchronous
- * lazy hydration after load-time source caches clear.
+ * Load the host module that a legacy `@(scope)/pi-*` `require()` resolves to,
+ * before the load's graph runs. Object-loader callbacks evaluate CommonJS
+ * during module linking, before sibling ESM imports execute, and a bundled host
+ * module is only in the CommonJS bridge's registry once loaded, so the
+ * synchronous `require()` of a graph file needs each one loaded already.
  */
-async function collectExtensionSpecifierReplacements(
-	source: string,
-	importerPath: string,
-	rewriteImports = false,
-	/** The walk that read `source` for `importerPath`; its analysis memo is keyed by path. */
-	sources?: ExtensionGraphSources,
-): Promise<Array<ExtensionSpecifierReference & { replacement: string }>> {
-	const { references } = sources
-		? await sources.analyze(importerPath)
-		: getExtensionSourceAnalysis(source, importerPath);
-	const resolvedSpecifierTargets = new Map<string, string>();
-	const replacements: Array<ExtensionSpecifierReference & { replacement: string }> = [];
-	for (const reference of references) {
-		let resolved: string | null = null;
-		if (reference.kind === "require") {
-			resolved = await resolveExtensionCommonJsRequire(reference.specifier, importerPath, sources);
-		} else if (rewriteImports) {
-			if (reference.specifier.startsWith(".")) {
-				const candidate = Bun.resolveSync(reference.specifier, path.dirname(importerPath));
-				resolved = hasSourceModuleExtension(candidate) ? await realpathOrSelf(candidate) : null;
-			} else if (reference.specifier.startsWith("#")) {
-				resolved = packageImportPath(
-					reference.specifier,
-					await resolvePackageImportSpecifier(reference.specifier, importerPath),
-				);
-			} else {
-				resolved = await resolveExtensionBareDependency(reference.specifier, importerPath);
-			}
-		}
-		if (!resolved) continue;
-		const replacement = stripWindowsExtendedLengthPathPrefix(resolved).replaceAll("\\", "/");
-		resolvedSpecifierTargets.set(`${reference.kind}\0${reference.specifier}`, replacement);
-		replacements.push({ ...reference, replacement });
+async function primeLegacyPiRequire(specifier: string): Promise<void> {
+	const remappedSpecifier = remapLegacyPiSpecifier(specifier);
+	if (!remappedSpecifier) return;
+	let resolved: string;
+	try {
+		resolved = resolveCanonicalPiSpecifier(remappedSpecifier);
+	} catch {
+		// The extension's own legacy peer dependency serves it instead.
+		return;
 	}
-	extensionSynchronousSpecifierTargets.set(importerPath, resolvedSpecifierTargets);
-	return replacements;
+	if (isBundledVirtualSpecifier(resolved)) {
+		await loadBundledModule(resolved.slice(BUNDLED_VIRTUAL_SCHEME.length));
+	} else {
+		await import(toImportSpecifier(resolved));
+	}
 }
 
-function rewriteExtensionSpecifiersFromCache(source: string, importerPath: string): string {
-	const resolvedSpecifierTargets = extensionSynchronousSpecifierTargets.get(importerPath);
-	if (!resolvedSpecifierTargets || resolvedSpecifierTargets.size === 0) {
-		return source;
+/**
+ * A resolved target as a pinned `require()` and a CommonJS definition's import
+ * take it: a bare path with `/` separators, plus the load's `?mtime=<tag>` when
+ * the load tags the file, else the untagged marker of `mark`'s kind, if any.
+ * Bun's `require("/x.ts?mtime=<tag>")` returns the module record of
+ * `import("/x.ts?mtime=<tag>")`, so both share one record.
+ */
+function toGraphRequireSpecifier(resolvedPath: string, mtimeTag: string | null, mark?: ExtensionModuleKind): string {
+	return withLoadTag(stripWindowsExtendedLengthPathPrefix(resolvedPath).replaceAll("\\", "/"), mtimeTag, mark);
+}
+
+/** A specifier reference and the file the loader resolved it to, before any load tags it. */
+interface ResolvedSpecifierReference extends ExtensionSpecifierReference {
+	readonly resolved: string;
+}
+
+/** A specifier reference of a module, with the file its specifier resolves from when that is another one. */
+interface BasedSpecifierReference extends ExtensionSpecifierReference {
+	/** The file whose own `require` the call goes through ({@link resolveImportedRequires}). */
+	readonly base?: string;
+	/** The files that re-export that `require` on the way from the import to `base`. */
+	readonly via?: readonly string[];
+}
+
+/** The source file that an import of `importerPath` resolves to, as the graph's imports resolve. */
+function resolveGraphImport(specifier: string, importerPath: string): string | null {
+	if (specifier.startsWith(".")) {
+		const candidate = Bun.resolveSync(specifier, path.dirname(importerPath));
+		return hasSourceModuleExtension(candidate) ? realpathOrSelf(candidate) : null;
 	}
-	const replacements: Array<ExtensionSpecifierReference & { replacement: string }> = [];
-	for (const reference of getExtensionSourceAnalysis(source, importerPath).references) {
-		const replacement = resolvedSpecifierTargets.get(`${reference.kind}\0${reference.specifier}`);
-		if (replacement) {
-			replacements.push({ ...reference, replacement });
+	if (specifier.startsWith("#")) {
+		return packageImportPath(specifier, resolvePackageImportSpecifier(specifier, importerPath));
+	}
+	return resolveExtensionBareDependency(specifier, importerPath);
+}
+
+/** The graph file whose own `require` an export is, and the files that re-export it on the way there. */
+interface RequireExportOrigin {
+	readonly path: string;
+	readonly via: readonly string[];
+}
+
+/**
+ * Follow the export `name` of `exporterPath` to the graph file whose own
+ * `require` it is ({@link ExtensionSourceAnalysis.exportedRequires}): through
+ * named re-exports, imported names the file exports, and `export *` for a name
+ * the file does not export itself, each file and name once (`seen`). Null when
+ * it leads to no such `require`.
+ */
+function resolveRequireExport(
+	exporterPath: string,
+	name: string,
+	sources: ExtensionGraphSources | undefined,
+	seen: Set<string>,
+): RequireExportOrigin | null {
+	const key = `${exporterPath}\0${name}`;
+	if (seen.has(key)) return null;
+	seen.add(key);
+	let analysis: ExtensionSourceAnalysis;
+	try {
+		analysis = sources
+			? sources.analyzeSync(exporterPath)
+			: getExtensionSourceAnalysis(fs.readFileSync(exporterPath, "utf8"), exporterPath);
+	} catch {
+		// Unreadable here: the import reports it when it runs.
+		return null;
+	}
+	if (analysis.exportedRequires.includes(name)) return { path: exporterPath, via: [] };
+	const named = analysis.reexports.find(reexport => reexport.name === name);
+	if (!named && (name === "default" || analysis.localExports.includes(name))) return null;
+	const followed = named ? [named.source] : analysis.starReexports;
+	const imported = named?.imported ?? name;
+	for (const source of followed) {
+		let target: string | null;
+		try {
+			target = resolveGraphImport(source, exporterPath);
+		} catch {
+			continue;
+		}
+		if (!target) continue;
+		const origin = resolveRequireExport(realpathOrSelf(target), imported, sources, seen);
+		if (origin) return { path: origin.path, via: [exporterPath, ...origin.via] };
+	}
+	return null;
+}
+
+/**
+ * The calls of a module through a `require` that a graph file exports as its
+ * own, imported directly or through re-exports ({@link resolveRequireExport}),
+ * as `require` references whose specifier resolves from that file, their
+ * `base`.
+ */
+function resolveImportedRequires(
+	importedCalls: readonly ImportedCallReference[],
+	importerPath: string,
+	sources?: ExtensionGraphSources,
+): Array<BasedSpecifierReference & { readonly base: string }> {
+	const requires: Array<BasedSpecifierReference & { readonly base: string }> = [];
+	if (importedCalls.length === 0) return requires;
+	const origins = new Map<string, RequireExportOrigin | null>();
+	for (const { source, name, specifier, start, end } of importedCalls) {
+		const key = `${source}\0${name}`;
+		let origin = origins.get(key);
+		if (origin === undefined) {
+			try {
+				const exporter = resolveGraphImport(source, importerPath);
+				const exporterPath = exporter ? realpathOrSelf(exporter) : null;
+				origin =
+					exporterPath === null
+						? null
+						: sources
+							? sources.requireExportOrigin(exporterPath, name)
+							: resolveRequireExport(exporterPath, name, undefined, new Set());
+			} catch {
+				// An import that does not resolve here reports itself when it runs.
+				origin = null;
+			}
+			origins.set(key, origin);
+		}
+		if (origin) requires.push({ kind: "require", specifier, start, end, base: origin.path, via: origin.via });
+	}
+	return requires;
+}
+
+/** A module's references, with its calls through another graph file's `require` ({@link resolveImportedRequires}). */
+function referencesWithImportedRequires(
+	analysis: Pick<ExtensionSourceAnalysis, "references" | "importedCalls">,
+	importerPath: string,
+	sources?: ExtensionGraphSources,
+): readonly BasedSpecifierReference[] {
+	const importedRequires = resolveImportedRequires(analysis.importedCalls, importerPath, sources);
+	return importedRequires.length === 0 ? analysis.references : [...analysis.references, ...importedRequires];
+}
+
+/**
+ * Resolve the graph specifiers that cannot resolve from the bridge's generated
+ * function: relative, `#imports` and bare `require()` calls, including those
+ * through another graph file's `require`, and, for graph-owned CommonJS
+ * sources, import specifiers.
+ */
+function resolveExtensionSpecifierTargets(
+	analysis: Pick<ExtensionSourceAnalysis, "references" | "importedCalls">,
+	importerPath: string,
+	rewriteImports = false,
+	/** The walk that read the analysed source for `importerPath`, whose memo holds the files it reaches. */
+	sources?: ExtensionGraphSources,
+): ResolvedSpecifierReference[] {
+	const resolvedReferences: ResolvedSpecifierReference[] = [];
+	for (const reference of referencesWithImportedRequires(analysis, importerPath, sources)) {
+		let resolved: string | null = null;
+		if (reference.kind === "require") {
+			resolved = resolveExtensionCommonJsRequire(reference.specifier, reference.base ?? importerPath, sources);
+		} else if (rewriteImports) {
+			resolved = resolveGraphImport(reference.specifier, importerPath);
+		}
+		if (!resolved) continue;
+		resolvedReferences.push({ ...reference, resolved });
+	}
+	return resolvedReferences;
+}
+
+/**
+ * The replacements that pin resolved references, each tagged as `tags` tags
+ * its target, so a `require()` gets the module record of the importer's load's
+ * imports of the file; an untagged one of a CommonJS file of a load's graph,
+ * or of a file that the walk of that graph counts as an extension's own,
+ * carries the untagged marker of its kind ({@link GraphSpecifierTags.marks}).
+ */
+function pinSpecifiers(
+	references: readonly ResolvedSpecifierReference[],
+	tags: GraphSpecifierTags,
+): Array<ExtensionSpecifierReference & { replacement: string }> {
+	return references.map(reference => ({
+		...reference,
+		replacement: toGraphRequireSpecifier(
+			reference.resolved,
+			tags.resolved(reference.kind, reference.resolved),
+			tags.marks?.(reference.resolved),
+		),
+	}));
+}
+
+/** The key of a specifier in a CommonJS module's `specifierTargets`. */
+function specifierTargetKey(reference: ExtensionSpecifierReference): string {
+	return `${reference.kind}\0${reference.specifier}`;
+}
+
+/** A graph-owned CommonJS module's executable source, with its specifiers pinned. */
+interface PinnedCommonJsSource {
+	readonly source: string;
+	/** The pinned targets, which rebuild the definition from disk after its load clears it. */
+	readonly specifierTargets: Map<string, string>;
+}
+
+/**
+ * Pin every resolved specifier of a graph-owned CommonJS module, tagged as
+ * `tags` tags it, and bind its `node:module` and `createRequire` to the load.
+ */
+function pinGraphCommonJsSource(
+	source: string,
+	modulePath: string,
+	references: readonly ResolvedSpecifierReference[],
+	bindings: FactoryBindings,
+	tags: GraphSpecifierTags,
+): PinnedCommonJsSource {
+	const replacements = pinSpecifiers(references, tags);
+	return {
+		source: applySourceEdits(source, [
+			...replacements.map(pin => specifierEdit(pin, pin.replacement)),
+			...bindFactories(source, modulePath, bindings, tags.relative ?? tags.load),
+		]),
+		specifierTargets: new Map(replacements.map(reference => [specifierTargetKey(reference), reference.replacement])),
+	};
+}
+
+/**
+ * Rebuild a CommonJS definition from disk for `context`, from the targets its
+ * load pinned; `tag` is that load's, or null for the untagged records, which
+ * binds its `node:module` and `createRequire` ({@link bindFactories}).
+ */
+function rewriteExtensionSpecifiersFromCache(
+	source: string,
+	importerPath: string,
+	context: CommonJsContext,
+	tag: string | null,
+): string {
+	const analysis = getExtensionSourceAnalysis(source, importerPath);
+	const resolvedSpecifierTargets = context.specifierTargets.get(importerPath);
+	const edits = bindFactories(source, importerPath, analysis, tag);
+	if (resolvedSpecifierTargets) {
+		for (const reference of analysis.references) {
+			const replacement = resolvedSpecifierTargets.get(specifierTargetKey(reference));
+			if (replacement) {
+				edits.push(specifierEdit(reference, replacement));
+			}
 		}
 	}
-	return applySpecifierReplacements(source, replacements);
+	return edits.length === 0 ? source : applySourceEdits(source, edits);
 }
 
 /**
  * Whether a module's source contains a bare require that resolves to a native
  * `.node` addon — i.e. a napi-rs style loader that must be hooked into the
- * extension graph so {@link collectExtensionSpecifierReplacements} can pin its
+ * extension graph so {@link resolveExtensionSpecifierTargets} can pin its
  * platform-package requires to absolute paths.
  */
 async function moduleRequiresNativeAddon(modulePath: string): Promise<boolean> {
@@ -2051,7 +3826,7 @@ async function moduleRequiresNativeAddonUncached(modulePath: string): Promise<bo
 		return false;
 	}
 	for (const reference of getExtensionSourceAnalysis(source, modulePath).references) {
-		if (reference.kind === "require" && (await resolveExtensionNativeAddon(reference.specifier, modulePath))) {
+		if (reference.kind === "require" && resolveExtensionNativeAddon(reference.specifier, modulePath)) {
 			return true;
 		}
 	}
@@ -2066,26 +3841,430 @@ async function moduleRequiresNativeAddonUncached(modulePath: string): Promise<bo
 // Extension source realpaths already covered by an installed load-time hook for
 // each entry. `Bun.plugin()` registrations are process-global and permanent, so
 // reloads install supplemental hooks only for modules added to the graph since
-// the previous load.
+// the previous load. The hooks hold no load's state: each finds the load whose
+// tag the path it serves carries (`legacyPiLoads`).
 const extensionGraphHookModules = new Map<string, Set<string>>();
-const extensionGraphCacheBustResolvedImportModules = new Map<string, Set<string>>();
 const commonJsFallbackModulePaths = new Map<string, string>();
-const extensionSynchronousSpecifierTargets = new Map<string, Map<string, string>>();
-const synchronousModuleSources = new Map<string, string>();
-const commonJsGraphModulePaths = new Set<string>();
+// The walks whose read of an ES module its `onLoad` takes once instead of the
+// disk, keyed by the path it serves (`<realpath>` or `<realpath>?mtime=<tag>`);
+// each walk's memo holds the text it read and the files it imports. Each load
+// deletes its keys when its import settles.
+const pendingGraphSources = new Map<string, ExtensionGraphSources>();
 const COMMONJS_REQUIRE_GLOBAL = "__ompLegacyPiRequireGraphModule";
-const commonJsModuleDefinitions = new Map<string, { source: string; filename: string; dirname: string }>();
-const commonJsModuleCache = new Map<
-	string,
-	{
-		exports: unknown;
-		filename: string;
-		id: string;
-		path: string;
-		require: NodeJS.Require;
-		loaded: boolean;
+const BIND_CREATE_REQUIRE_GLOBAL = "__ompLegacyPiBindCreateRequire";
+const LOAD_REQUIRE_GLOBAL = "__ompLegacyPiLoadRequire";
+const BIND_NODE_MODULE_GLOBAL = "__ompLegacyPiBindNodeModule";
+
+interface CommonJsDefinition {
+	readonly source: string;
+	readonly filename: string;
+	readonly dirname: string;
+}
+
+interface CommonJsModuleRecord {
+	exports: unknown;
+	filename: string;
+	id: string;
+	path: string;
+	require: NodeJS.Require;
+	loaded: boolean;
+}
+
+/**
+ * The CommonJS definitions and evaluations that share one cache: those of one
+ * load's tagged files (`LegacyPiLoad.commonJs`), or those of every untagged
+ * record (`untaggedCommonJs`). A `require` that a load owns uses its own
+ * load's record of a known graph target: the load's context when the load
+ * tags the file, else the untagged one, never another load's, even while that
+ * load is in flight ({@link graphRequireCall}); so does each untagged reach
+ * that a load's rewrite writes, which carries the CommonJS untagged marker
+ * ({@link UNTAGGED_COMMONJS_QUERY}). A reach by the plain path, or by a tag
+ * that names no load that tags the file, comes from code that the loader did
+ * not write and that no load owns: it uses the record of the one in-flight
+ * load that tags the file, or of the load that started first, and makes no
+ * third record; with none, the untagged one ({@link evaluateGraphCommonJsByPath}),
+ * or the CommonJS record of the plain path that code no load owns made
+ * before, if one stands ({@link plainPathCommonJsRecords}).
+ * Definitions embed their load's tagged targets. An evaluation stays for the
+ * life of the process: a load's, because a function of the load can require
+ * the file at any later time; an untagged one, because the untagged import
+ * records it backs and the untagged files that require it stay too, and Bun
+ * evaluates none of them again, so evaluating the file again would give a
+ * later `require()` another copy than theirs.
+ */
+interface CommonJsContext {
+	readonly definitions: Map<string, CommonJsDefinition>;
+	/** Each module's resolved specifier targets, which rebuild its definition from disk after its load clears it. */
+	readonly specifierTargets: Map<string, Map<string, string>>;
+	readonly cache: Map<string, CommonJsModuleRecord>;
+}
+
+function createCommonJsContext(): CommonJsContext {
+	return { definitions: new Map(), specifierTargets: new Map(), cache: new Map() };
+}
+
+const untaggedCommonJs = createCommonJsContext();
+
+/**
+ * The files of one walk's graph that a `require` function of a load of it
+ * reaches as graph files ({@link graphRequireCall}): every source file of the
+ * graph, and its CommonJS files, which the loader evaluates; and the files
+ * that the walk counts as an extension's own, which decide whether such a
+ * `require` gives a file of the graph that the load leaves untagged its
+ * marked key or its plain path; an ES module whose plain path re-exports a
+ * load's record gets its marked key ({@link plainPathReexportsLoadRecord}).
+ */
+interface GraphFiles {
+	readonly modules: ReadonlySet<string>;
+	readonly commonJs: ReadonlySet<string>;
+	/** The real paths of the graph's files that are an extension's own for every load of the walk ({@link ExtensionModuleGraph.own}). */
+	readonly own: ReadonlySet<string>;
+}
+
+/**
+ * For each module of a graph, the files of the graph of the walk that last
+ * prepared it ({@link ensureExtensionGraphHook}), which the `require`
+ * functions of its untagged record take as their load's graph
+ * ({@link graphRequireCall}): the CommonJS wrapper's `require` of its untagged
+ * evaluation, and, for an ES module, its Bun `require`, `import.meta.require`
+ * and `createRequire` calls ({@link loadBoundRequire},
+ * {@link bindGraphCreateRequire}), and which the rewrite of that record reads
+ * for the files that walk counts as an extension's own
+ * ({@link serveGraphSourceModule}). That record names no load, and every load
+ * that reaches the module untagged shares it. The walk holds the module and
+ * every file its literal `require()` calls reach; a `reload: false` load,
+ * whose modules are all untagged, prepares each one from its own walk, so a
+ * target that only another load's graph holds goes to the native `require`.
+ * Its own entry tells whether a file is a CommonJS file of a graph
+ * ({@link isUntaggedGraphCommonJs}).
+ */
+const untaggedModuleGraphs = new Map<string, GraphFiles>();
+
+/** Whether `modulePath` is a CommonJS file of the graph of the walk that last prepared it ({@link untaggedModuleGraphs}). */
+function isUntaggedGraphCommonJs(modulePath: string): boolean {
+	return untaggedModuleGraphs.get(modulePath)?.commonJs.has(modulePath) === true;
+}
+
+/**
+ * The real paths of the files that some walk counted as an extension's own
+ * ({@link extensionOwnModules}), for the life of the process. A file joins
+ * when the preparation of the first load whose walk counts it as its own ends
+ * ({@link ensureExtensionGraphHook}), and never leaves. No walk reads this
+ * set: each counts as its own only the files that its own entry reaches
+ * ({@link ExtensionModuleGraph.own}), so another walk can count a file here
+ * as a package dependency. No load's rewrite or `require` reads it either:
+ * each reads the files that its own walk counted ({@link GraphFiles.own}),
+ * so a load keeps, for its whole life, the key that its walk gave each file.
+ * The hook of a file's untagged keys reads it, with {@link plainPathModules}
+ * ({@link untaggedKeyReexport}).
+ *
+ * When an ES module joins, the loader deletes the `require.cache` entry of
+ * its plain path, if Bun holds one, so that the next reach of the path calls
+ * the hook again and gets its re-export instead of a record that code outside
+ * every graph made of the path before (host code's `require` of it). It keeps
+ * the entry where a load reaches that path itself ({@link plainPathModules}),
+ * and where the hook evaluated the path's record before any walk counted the
+ * file as an extension's own ({@link untaggedEvaluationKeys}): a reach of the
+ * path by host code, or by a shared module that a walk which counts the file
+ * as a package dependency prepared. The file then joins
+ * {@link plainPathModules}, and that record is its untagged record, which the
+ * marked key re-exports. It keeps a CommonJS record of the path too
+ * ({@link isCommonJsPlainPathRecord}) where the file's own facts do not make
+ * it an ES module ({@link ownModuleKind}) and some walk holds the file as
+ * CommonJS, so that the hook served the record or such a walk found Bun's own
+ * one: that record stays host code's record of the path, and steps aside
+ * while a load that tags the file is in flight
+ * ({@link keptCommonJsPlainPaths}). A CommonJS record of a file whose own
+ * facts make it an ES module is of a version before an edit gave it module
+ * syntax, or Bun made it natively of a file that no walk holds as CommonJS,
+ * and goes, so that host code's next reach gets the edited version. A module
+ * that already bound the earlier record keeps it.
+ */
+const ownGraphModules = new Set<string>();
+
+/**
+ * The real paths of the ES modules whose plain path a load reaches: each ES
+ * module of a walk's graph that the walk does not count as an extension's own
+ * and that the walk's load leaves untagged, but one whose plain path is host
+ * code's ({@link keptCommonJsPlainPaths}). That load's rewrite writes the
+ * file's plain key in each untagged reach of it, and the load's owned
+ * `require` of it goes to the plain path ({@link graphRequireCall}). A walk
+ * adds its files before its load's import starts, and none leaves. A file
+ * whose plain path's record the hook evaluated before any walk counted the
+ * file as an extension's own joins too, when the first walk that does
+ * prepares its load ({@link ensureExtensionGraphHook}): that record stays.
+ *
+ * The plain path of a file here never re-exports a load's tagged record: it
+ * is an untagged record of the file, and for a file that is in
+ * {@link ownGraphModules} too, it and the marked key are one record
+ * ({@link untaggedEvaluationKeys}). When a file first joins, the loader
+ * deletes the `require.cache` entry of its plain path if the hook served
+ * that path as a re-export of a load's tagged record
+ * ({@link taggedPlainPaths}), so that the next reach of the path calls the
+ * hook again. Each load whose own rewrite or owned `require` writes the
+ * plain key adds the file here before its import starts, so none of them
+ * has reached that re-export; a module that already bound it keeps it.
+ * Every other record of the path stays, one that code outside every graph
+ * made before a hook served the file included (but see
+ * {@link taggedPlainPaths}), and a load's plain reach shares it with that
+ * code, as the untagged reaches of every load share an untagged record: such
+ * a native record becomes the file's untagged record, which the marked key
+ * re-exports too ({@link adoptNativePlainPathRecord}). A file here keeps its
+ * `require.cache` entry when it joins {@link ownGraphModules}: the loader
+ * cannot tell whether a load's reach of the path has run.
+ */
+const plainPathModules = new Set<string>();
+
+/**
+ * Which of its two untagged keys holds each file's untagged evaluation, by
+ * real path: `"plain"` for its plain path, `"marked"` for its key under the
+ * untagged marker ({@link UNTAGGED_QUERY}). The hook sets it, at once, the
+ * first time it serves one of the two with the untagged rewrite, which
+ * evaluates the file ({@link untaggedKeyReexport}); a re-export that the hook
+ * serves sets nothing, and a later serve changes nothing, as when Bun runs
+ * the hook again for a native `require` of a path that an import reached
+ * first and keeps the import's record. The loader sets `"plain"` for a record
+ * of the plain path that Bun made before any hook served the file, where it
+ * keeps that record ({@link adoptNativePlainPathRecord}). For a file in both
+ * {@link plainPathModules} and {@link ownGraphModules}, the other key
+ * re-exports this one, so every untagged reach of the file shares one
+ * record, that native one included. When a file with a `"plain"` entry first
+ * joins {@link ownGraphModules}, the loader keeps the plain path's record and
+ * adds the file to {@link plainPathModules} ({@link ensureExtensionGraphHook}).
+ */
+const untaggedEvaluationKeys = new Map<string, "plain" | "marked">();
+
+/**
+ * The real paths of the ES modules whose plain path the hook served as a
+ * re-export of a load's tagged record ({@link serveOwnModulePlainPath}): a
+ * reach of the path by code that no load owns while a load that tags the
+ * file was in flight, after some walk counted the file as an extension's
+ * own and before any load wrote its plain key. When such a file first joins
+ * {@link plainPathModules}, the loader deletes that record and the entry
+ * ({@link ensureExtensionGraphHook}). The hook cannot tell such a serve from
+ * one whose result Bun discards: Bun runs the hook again for a native
+ * `require` of a path that an import reached first, and that call finds the
+ * path's `require.cache` entry as a first `require` does. So when host code
+ * imports the file's plain path natively before any hook serves it, and
+ * then requires it natively while the file is an extension's own and a load
+ * that tags it is in flight, the file joins too, and a later walk that
+ * counts the file as a package dependency deletes host code's record.
+ */
+const taggedPlainPaths = new Set<string>();
+
+/** Bun's `require.cache`, one object for the process ({@link plainPathRecord}). */
+let bunRequireCache: NodeJS.Require["cache"] | undefined;
+
+/**
+ * The `require.cache` entry of the plain path of the graph file at
+ * `realPath`: a CommonJS module, or an ES module, which Bun lists there too
+ * ({@link getCommonJsRequireCache}); none for a bundled virtual specifier,
+ * which has no entry.
+ */
+function plainPathRecord(realPath: string): NodeJS.Module | undefined {
+	if (isBundledVirtualSpecifier(realPath)) return undefined;
+	bunRequireCache ??= createRequire(import.meta.url).cache;
+	return bunRequireCache[stripWindowsExtendedLengthPathPrefix(realPath)];
+}
+
+/**
+ * Assign `record` to the `require.cache` entry of the plain path of the graph
+ * file at `realPath` ({@link plainPathRecord}), or, with none, delete the
+ * entry, so that the next reach of the path calls the hook: deleting an ES
+ * module's entry drops its record from Bun's ES module registry, and Bun's
+ * `require()` gives a CommonJS module that is assigned back.
+ */
+function setPlainPathRecord(realPath: string, record: NodeJS.Module | undefined): void {
+	if (isBundledVirtualSpecifier(realPath)) return;
+	bunRequireCache ??= createRequire(import.meta.url).cache;
+	const key = stripWindowsExtendedLengthPathPrefix(realPath);
+	if (record) {
+		bunRequireCache[key] = record;
+	} else {
+		delete bunRequireCache[key];
 	}
->();
+}
+
+/**
+ * Whether the plain path of the ES module at `realPath` re-exports a load's
+ * record ({@link serveOwnModulePlainPath}), or holds host code's CommonJS
+ * record ({@link keptCommonJsPlainPaths}): some walk counted the file as an
+ * extension's own ({@link ownGraphModules}), and no load writes its plain key
+ * ({@link plainPathModules}). That path is for code that no load owns, so the
+ * rewrite and the `require` of an untagged record give such a file its marked
+ * key instead, whatever the walk that prepared the record counted it as
+ * ({@link untaggedRecordSpecifiers}, {@link graphRequireCall}). A load that
+ * reaches such a record leaves the module untagged, and so the file too, as a
+ * load tags every importer and requirer of a file it tags
+ * ({@link taggedGraphModules}); a walk that counts the file as a package
+ * dependency and leaves it untagged adds it to {@link plainPathModules},
+ * unless its plain path is host code's. So the walk of each such load counts
+ * the file as an extension's own, or holds a file whose kind is open and
+ * whose plain path is host code's, and the marked key is the load's own key
+ * for it.
+ */
+function plainPathReexportsLoadRecord(realPath: string): boolean {
+	return ownGraphModules.has(realPath) && !plainPathModules.has(realPath);
+}
+
+/**
+ * Make the record that Bun made natively of the plain path of the ES module
+ * at `realPath`, before any hook served the file (host code's `import()` or
+ * `require()` of the path), the file's one untagged record
+ * ({@link untaggedEvaluationKeys}), as the file first joins
+ * {@link plainPathModules}, or first joins {@link ownGraphModules} while in
+ * it: the loader keeps the plain path's entry then. The hook sets the file's
+ * key whenever it evaluates an untagged key, so an entry of the path with no
+ * key set is such a native record. Once the file is in both sets, its marked
+ * key re-exports that record ({@link untaggedKeyReexport}), which the plain
+ * reach of a load that counts the file as a package dependency shares.
+ */
+function adoptNativePlainPathRecord(realPath: string): void {
+	if (untaggedEvaluationKeys.has(realPath) || !plainPathRecord(realPath)) return;
+	untaggedEvaluationKeys.set(realPath, "plain");
+}
+
+/**
+ * Whether a `require.cache` entry is an ES module's record: Bun lists ES
+ * modules there too, with their namespace object as `exports`, where a
+ * CommonJS module's entry holds its `module.exports`. Bun lists the object
+ * module in which the hook serves a CommonJS file ({@link serveGraphCommonJsModule})
+ * the same way: {@link isCommonJsPlainPathRecord} tells the two apart.
+ */
+function isEsModuleRecord(record: NodeJS.Module | undefined): boolean {
+	return Object.prototype.toString.call(record?.exports) === "[object Module]";
+}
+
+/**
+ * The real path of the graph file whose `module.exports` the hook served as
+ * the default export of an object module ({@link serveGraphCommonJsModule}),
+ * by that `module.exports`, every one it served: the namespace of such an
+ * object module holds it as its default ({@link isCommonJsPlainPathRecord}).
+ */
+const servedCommonJsExports = new WeakMap<object, string>();
+
+/**
+ * Each primitive `module.exports` that the hook served as the default export
+ * of an object module, by the real path of its file, which
+ * {@link servedCommonJsExports} cannot key. Every value served stays: Bun runs
+ * the hook again for a native `require()` of a path that an `import()`
+ * reached first and keeps the import's record, so the last value served for
+ * the path need not be the one that the record Bun keeps holds.
+ */
+const servedCommonJsPrimitives = new Map<string, Set<unknown>>();
+
+/**
+ * Whether `record`, the `require.cache` entry of the plain path of the graph
+ * file at `realPath`, is a CommonJS record: Bun's own CommonJS module, or an
+ * object module in which the hook served the `module.exports` of a CommonJS
+ * context of this file, whose namespace holds it as its default
+ * ({@link servedCommonJsExports}, {@link servedCommonJsPrimitives}). The test
+ * reads the record that Bun keeps, so a serve whose result Bun discarded
+ * changes nothing: such a record holds what the hook served before. An ES
+ * module whose default export is not initialized yet is an ES module's
+ * record.
+ */
+function isCommonJsPlainPathRecord(realPath: string, record: NodeJS.Module | undefined): boolean {
+	if (!record) return false;
+	if (!isEsModuleRecord(record)) return true;
+	const namespace: object = record.exports;
+	if (!("default" in namespace)) return false;
+	let moduleExports: unknown;
+	try {
+		moduleExports = Reflect.get(namespace, "default");
+	} catch {
+		// An ES module that has not reached its `export default` yet.
+		return false;
+	}
+	return isObjectValue(moduleExports)
+		? servedCommonJsExports.get(moduleExports) === realPath
+		: servedCommonJsPrimitives.get(realPath)?.has(moduleExports) === true;
+}
+
+/**
+ * The CommonJS record of the plain path of each file, by path, that the
+ * loader sets aside while a load that tags the file is in flight
+ * ({@link togglePlainPathCommonJsRecords}). Two kinds of record are kept:
+ * - When a walk that holds the file as CommonJS first installs a hook for
+ *   it, the record that `require.cache` held of its plain path, if it held a
+ *   CommonJS one: Bun made it natively, as host code's `require` of the file
+ *   does before any load's graph holds it. An ES module's record of the path
+ *   ({@link isEsModuleRecord}) is not kept there: the hook made it for a walk
+ *   that holds the file as an ES module, or Bun did when host code imported
+ *   the file natively.
+ * - When an ES module first joins {@link ownGraphModules}, the CommonJS
+ *   record of its plain path that the loader keeps there
+ *   ({@link keptCommonJsPlainPaths}).
+ * The first walk that holds the file as CommonJS and installs a hook for it
+ * sets its key here, with no record where it found none, so a key tells that
+ * some walk holds the file as CommonJS.
+ * A hook does not run for a path that `require.cache` holds, so while a load
+ * that tags the file is in flight, the loader sets the record aside, and a
+ * `require` that no load owns gets the load's record
+ * ({@link evaluateGraphCommonJsByPath}, {@link serveOwnModulePlainPath}); when
+ * the last such load ends, it assigns the record back, and that `require`
+ * gets the file's first record again, as a load-owned `require` whose target
+ * only another load's graph holds gets the native module. Bun keeps in its
+ * ES module registry the record that the path gave while the load was in
+ * flight, so an `import()` of the path then gets that load's record. Setting
+ * an ES module's record aside would drop it from that registry for good
+ * ({@link setPlainPathRecord}), so the next `import()` of the path would
+ * evaluate the file again.
+ */
+const plainPathCommonJsRecords = new Map<string, NodeJS.Module | undefined>();
+
+/**
+ * As the time in flight of `load` starts (`starting`), delete from
+ * `require.cache` the record ({@link plainPathCommonJsRecords}) of each file
+ * that the load tags and that no other in-flight load tags
+ * ({@link inFlightLoadTagging}); as it ends, assign each such record back.
+ * The load's walk may hold the file as CommonJS or as an ES module. The first
+ * in-flight load that tags the file sets its record aside and the last one
+ * restores it, so the caller calls this before the load joins
+ * {@link inFlightLegacyPiLoads} and after it leaves.
+ */
+function togglePlainPathCommonJsRecords(load: LegacyPiLoad, starting: boolean): void {
+	for (const modulePath of load.taggedModules) {
+		const record = plainPathCommonJsRecords.get(modulePath);
+		if (!record || inFlightLoadTagging(modulePath)) continue;
+		setPlainPathRecord(realpathOrSelf(modulePath), starting ? undefined : record);
+	}
+}
+
+/**
+ * The real paths of the ES modules whose plain path holds a CommonJS record
+ * that host code made before any walk counted the file as an extension's
+ * own, and that the loader kept when the first walk that does prepared its
+ * load ({@link ensureExtensionGraphHook}): a record of the path
+ * ({@link isCommonJsPlainPathRecord}) that the hook served under a walk that
+ * holds the file as CommonJS, or that Bun made natively of such a file, of a
+ * file whose own facts do not make it an ES module ({@link ownModuleKind}).
+ * The plain path stays host code's: the record steps aside while a load that
+ * tags the file is in flight ({@link plainPathCommonJsRecords}). While the
+ * file's kind is open, a walk that counts it as a package dependency and
+ * leaves it untagged does not add it to {@link plainPathModules}, so that no
+ * load's reach deletes or shares that record; each load reaches the file by
+ * its marked key, as a load whose walk counts it as an extension's own does
+ * ({@link plainPathReexportsLoadRecord}), and its untagged evaluation is the
+ * one under that key. Such a file has no import of its own to resolve from
+ * the marked key's path. Once an edit gives the file module syntax, the
+ * record is of an earlier version, and such a walk drops it
+ * ({@link dropPlainPathRecord}).
+ */
+const keptCommonJsPlainPaths = new Set<string>();
+
+/**
+ * Delete the `require.cache` entry of the plain path of the graph file at
+ * `modulePath` ({@link setPlainPathRecord}), and forget the CommonJS record of
+ * that path that the loader sets aside, so that no load's end assigns it back
+ * ({@link plainPathCommonJsRecords}, {@link keptCommonJsPlainPaths}).
+ */
+function dropPlainPathRecord(modulePath: string, realPath: string): void {
+	if (plainPathCommonJsRecords.get(modulePath)) plainPathCommonJsRecords.set(modulePath, undefined);
+	keptCommonJsPlainPaths.delete(realPath);
+	setPlainPathRecord(realPath, undefined);
+}
+
 const commonJsTypeScriptTranspiler = new Bun.Transpiler({ loader: "ts" });
 
 /**
@@ -2104,9 +4283,7 @@ let commonJsRequireCache: NodeJS.Dict<NodeJS.Module> | undefined;
 
 function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict<NodeJS.Module> {
 	if (commonJsRequireCache) return commonJsRequireCache;
-	// An ES module's cache entry exposes its namespace object as `exports`.
-	const hides = (key: string | symbol): boolean =>
-		typeof key === "string" && Object.prototype.toString.call(cache[key]?.exports) === "[object Module]";
+	const hides = (key: string | symbol): boolean => typeof key === "string" && isEsModuleRecord(cache[key]);
 	commonJsRequireCache = new Proxy(cache, {
 		get: (target, key, receiver) => (hides(key) ? undefined : Reflect.get(target, key, receiver)),
 		has: (target, key) => !hides(key) && Reflect.has(target, key),
@@ -2118,24 +4295,45 @@ function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict
 	return commonJsRequireCache;
 }
 
-function evaluateGraphCommonJs(modulePath: string): unknown {
-	const cached = commonJsModuleCache.get(modulePath);
+/**
+ * Evaluate a graph-owned CommonJS module once per context: in the context of
+ * `owner`, a load that tags the file, or with no owner in the untagged
+ * context. The caller chooses the context: a `require` that a load owns
+ * passes its own load when that load tags the file, else none, so it uses its
+ * own load's record ({@link graphRequireCall}); a path with the CommonJS
+ * untagged marker ({@link UNTAGGED_COMMONJS_QUERY}), which a load's rewrite
+ * wrote, passes none; a path with no tag or a tag of no load that tags the
+ * file passes the in-flight load that tags it, so it makes no third record
+ * ({@link evaluateGraphCommonJsByPath}).
+ * Within one context the file keeps one evaluation and one `module.exports`.
+ * The module's own `require` belongs to the graph whose record it makes: the
+ * owner load's, or, for an untagged record, the graph of the walk that
+ * prepared the module ({@link untaggedModuleGraphs}).
+ */
+function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad | undefined): unknown {
+	const context = owner?.commonJs ?? untaggedCommonJs;
+	const cached = context.cache.get(modulePath);
 	if (cached) {
 		return cached.exports;
 	}
-	let definition = commonJsModuleDefinitions.get(modulePath);
-	if (!definition && commonJsGraphModulePaths.has(modulePath)) {
+	const graph = owner ? owner.graph : untaggedModuleGraphs.get(modulePath);
+	let definition = context.definitions.get(modulePath);
+	if (!definition && graph?.commonJs.has(modulePath)) {
 		const targetPath = commonJsFallbackModulePaths.get(modulePath) ?? modulePath;
-		const source = rewriteExtensionSpecifiersFromCache(fs.readFileSync(targetPath, "utf8"), modulePath);
-		prepareGraphCommonJsDefinition(modulePath, source, targetPath);
-		definition = commonJsModuleDefinitions.get(modulePath);
+		const source = rewriteExtensionSpecifiersFromCache(
+			fs.readFileSync(targetPath, "utf8"),
+			modulePath,
+			context,
+			owner?.tag ?? null,
+		);
+		definition = prepareGraphCommonJsDefinition(context, modulePath, source, targetPath);
 	}
 	if (!definition) {
 		throw new Error(`Missing graph-owned CommonJS definition: ${modulePath}`);
 	}
 
 	const nativeRequire = createRequire(definition.filename);
-	const module = {
+	const module: CommonJsModuleRecord = {
 		exports: {},
 		filename: definition.filename,
 		id: definition.filename,
@@ -2143,33 +4341,13 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
 		require: nativeRequire,
 		loaded: false,
 	};
-	commonJsModuleCache.set(modulePath, module);
-	const graphRequire: NodeJS.Require = Object.assign(
-		(specifier: string) => {
-			if (isBundledVirtualSpecifier(specifier)) {
-				const moduleKey = specifier.slice(BUNDLED_VIRTUAL_SCHEME.length);
-				const bundledModule = loadedBundledModules[moduleKey];
-				if (!bundledModule) {
-					throw new Error(`Missing bundled CommonJS host module: ${moduleKey}`);
-				}
-				return bundledModule;
-			}
-			const resolved = nativeRequire.resolve(specifier);
-			let graphPath = resolved;
-			try {
-				graphPath = fs.realpathSync(resolved);
-			} catch {
-				// Builtins and virtual modules have no filesystem realpath.
-			}
-			return commonJsGraphModulePaths.has(graphPath) ? evaluateGraphCommonJs(graphPath) : nativeRequire(specifier);
-		},
-		{
-			resolve: nativeRequire.resolve,
-			cache: getCommonJsRequireCache(nativeRequire.cache),
-			extensions: nativeRequire.extensions,
-			main: nativeRequire.main,
-		},
-	);
+	context.cache.set(modulePath, module);
+	const graphRequire: NodeJS.Require = Object.assign(graphRequireCall(nativeRequire, owner, graph), {
+		resolve: nativeRequire.resolve,
+		cache: getCommonJsRequireCache(nativeRequire.cache),
+		extensions: nativeRequire.extensions,
+		main: nativeRequire.main,
+	});
 	module.require = graphRequire;
 	const execute = new Function("exports", "require", "module", "__filename", "__dirname", definition.source);
 	try {
@@ -2177,14 +4355,271 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
 		module.loaded = true;
 		return module.exports;
 	} catch (error) {
-		commonJsModuleCache.delete(modulePath);
+		context.cache.delete(modulePath);
 		throw error;
 	}
 }
 
 /**
- * Register {@link evaluateGraphCommonJs} as the graph-owned CommonJS require
- * bridge on `globalThis`, first-wins.
+ * The CommonJS module for a reach whose path carries no untagged marker: the
+ * hook's serve of a CommonJS module ({@link serveGraphCommonJsModule}), whose
+ * path names a load only by its tag, and the bridge on `globalThis`. In
+ * `load`'s context when that load tags the file. A load's rewrite writes
+ * each untagged reach with the CommonJS marker, so a path that names no
+ * such load comes from code the loader did not write: host code, or another
+ * `require` that no load owns, such as a native `require` of the plain path.
+ * It gets the record of the one in-flight load that tags the file, or of the
+ * load that started first ({@link inFlightLoadTagging}), else the untagged
+ * one, and never a third record. While such a load is in flight, the loader
+ * keeps the CommonJS record of the plain path that code no load owns made
+ * before out of `require.cache`, so that a native `require` of the path
+ * comes here too ({@link plainPathCommonJsRecords}). A `require` that the
+ * loader builds for a graph file uses its own load's record instead
+ * ({@link graphRequireCall}).
+ */
+function evaluateGraphCommonJsByPath(modulePath: string, load?: LegacyPiLoad): unknown {
+	return evaluateGraphCommonJs(
+		modulePath,
+		load?.taggedModules.has(modulePath) ? load : inFlightLoadTagging(modulePath),
+	);
+}
+
+/** The bundled host module of `omp-legacy-pi-bundled:<key>`, loaded before the graph runs ({@link primeLegacyPiRequire}). */
+function bundledCommonJsHostModule(specifier: string): BundledModule {
+	const moduleKey = specifier.slice(BUNDLED_VIRTUAL_SCHEME.length);
+	const bundledModule = loadedBundledModules[moduleKey];
+	if (!bundledModule) {
+		throw new Error(`Missing bundled CommonJS host module: ${moduleKey}`);
+	}
+	return bundledModule;
+}
+
+/**
+ * The target that the loader's own resolver finds for `specifier` from
+ * `basePath`, as it finds a pinned `require()` target
+ * ({@link resolveExtensionCommonJsRequire}): the realpath of a relative,
+ * `#imports` or bare specifier's file, or the virtual specifier of a bundled
+ * host module once loaded. Null for any other specifier, or one it does not
+ * resolve.
+ */
+function resolveFromBase(specifier: string, basePath: string): string | null {
+	if (!specifier.startsWith(".") && !specifier.startsWith("#") && !isBareExtensionDependencySpecifier(specifier)) {
+		return null;
+	}
+	let resolved: string | null;
+	try {
+		resolved = resolveExtensionCommonJsRequire(specifier, basePath);
+	} catch {
+		// Unresolvable here: native resolution reports it.
+		return null;
+	}
+	return resolved !== null && path.isAbsolute(resolved) ? realpathOrSelf(resolved) : resolved;
+}
+
+/**
+ * A `require()` call for code of `load`, whose graph's files are `graph`: the
+ * load's own, or, for code of an untagged record, those of the walk that
+ * prepared it ({@link untaggedModuleGraphs}).
+ * The target is the file that `nativeRequire` resolves the specifier to; for
+ * a `require` that a `createRequire` returned, whose base names `basePath`, it
+ * is the file the loader's own resolver finds from that base, as for a pinned
+ * `require()` ({@link resolveFromBase}): the file that native resolution from
+ * that base selects, also where native resolution fails inside a compiled omp
+ * (#7728). A CommonJS file of that graph goes to the load's own record of it:
+ * its evaluation in the load's context when the load tags it, else in the
+ * untagged one, and never in another load's, even while that load is in
+ * flight and tags the file ({@link evaluateGraphCommonJs}). A file the load
+ * tags goes to its tagged record (whether or not the specifier was pinned),
+ * and a file of the graph that the load leaves untagged and that the walk of
+ * the graph counts as an extension's own to its record under the ES untagged
+ * marker, which the load's imports of it share, never to its plain path
+ * ({@link GraphFiles.own}): the walk fixed that set, so the call gives such
+ * a file the key that the load's rewrite gave it, also after a later walk
+ * counts the file as an extension's own ({@link ownGraphModules}). An ES
+ * module of the graph whose plain path re-exports a load's record, which is
+ * for code that no load owns, goes to its record under the untagged marker
+ * too ({@link plainPathReexportsLoadRecord}): only the `require` of an
+ * untagged record meets one, as a load's walk adds each ES module that it
+ * counts as a package dependency and the load leaves untagged to
+ * {@link plainPathModules}. `node:module` goes to the module whose
+ * `createRequire` is the load's
+ * ({@link loadNodeModule}), and every other target, a file that only another
+ * load's graph holds included, to `nativeRequire`: by the path the loader
+ * resolved, else as written. A specifier that neither resolves goes to
+ * `nativeRequire` as written, for its native error, or for a host package
+ * that the specifier hooks serve.
+ */
+function graphRequireCall(
+	nativeRequire: NodeJS.Require,
+	load: LegacyPiLoad | undefined,
+	graph: GraphFiles | undefined,
+	basePath?: string,
+) {
+	return (specifier: string): unknown => {
+		if (isBundledVirtualSpecifier(specifier)) return bundledCommonJsHostModule(specifier);
+		if (load && isNodeModuleName(specifier)) {
+			return loadNodeModule(nativeRequire(specifier), load);
+		}
+		const loaderResolved = basePath === undefined ? null : resolveFromBase(specifier, basePath);
+		if (loaderResolved !== null && isBundledVirtualSpecifier(loaderResolved)) {
+			return bundledCommonJsHostModule(loaderResolved);
+		}
+		let resolved = loaderResolved;
+		if (resolved === null) {
+			try {
+				resolved = nativeRequire.resolve(splitLoadTag(specifier).sourcePath);
+			} catch {
+				return nativeRequire(specifier);
+			}
+			// A builtin resolves to its own name: no file, so no graph file.
+			if (!path.isAbsolute(resolved)) return nativeRequire(specifier);
+		}
+		let graphPath = resolved;
+		try {
+			graphPath = fs.realpathSync(resolved);
+		} catch {
+			// A virtual module has no filesystem realpath.
+		}
+		if (graph?.commonJs.has(graphPath)) {
+			return evaluateGraphCommonJs(graphPath, load?.taggedModules.has(graphPath) ? load : undefined);
+		}
+		if (load?.taggedModules.has(graphPath)) {
+			return nativeRequire(toGraphRequireSpecifier(graphPath, load.tag));
+		}
+		if (graph?.own.has(graphPath) || (graph?.modules.has(graphPath) && plainPathReexportsLoadRecord(graphPath))) {
+			return nativeRequire(toGraphRequireSpecifier(graphPath, null, "esm"));
+		}
+		return nativeRequire(loaderResolved ?? specifier);
+	};
+}
+
+// The `node:module` object of each load ({@link loadNodeModule}).
+const loadNodeModules = new WeakMap<LegacyPiLoad, object>();
+
+/**
+ * The `node:module` object of `load` in place of the native one, which
+ * `require("node:module")`, `require("module")` and the default import all
+ * give: a Proxy whose `createRequire` makes `require` functions of the load,
+ * whatever their base ({@link bindGraphCreateRequire}), and whose
+ * self-reference `Module` is the Proxy too, so that a graph file's
+ * `createRequire` is the load's however the file reaches it. Every other
+ * member is the native one. Any other value comes back as it is: an ES
+ * namespace of `node:module` in a tagged file is already the load's
+ * ({@link nodeModuleSource}).
+ */
+function loadNodeModule(value: unknown, load: LegacyPiLoad): unknown {
+	if (value !== NativeNodeModule) return value;
+	let bound = loadNodeModules.get(load);
+	if (!bound) {
+		const createRequireOfLoad = bindGraphCreateRequire(createRequire, load.tag);
+		const proxy: object = new Proxy(NativeNodeModule, {
+			get: (target, key, receiver) => {
+				if (key === "createRequire") return createRequireOfLoad;
+				const member: unknown = Reflect.get(target, key, receiver);
+				return member === NativeNodeModule ? proxy : member;
+			},
+		});
+		bound = proxy;
+		loadNodeModules.set(load, bound);
+	}
+	return bound;
+}
+
+/** A `node:module` value that a tagged rewrite binds ({@link bindFactories}): the load's, for the load the tag names. */
+function bindNodeModule(nativeModule: unknown, tag: string): unknown {
+	const load = legacyPiLoads.get(tag);
+	return load ? loadNodeModule(nativeModule, load) : nativeModule;
+}
+
+/**
+ * The file that a `createRequire` base names, as Node reads it: an absolute
+ * path or a `file:` URL, and for a directory (a trailing separator) a file in
+ * it, as Node's own `noop.js`. Undefined for a base that names no file, whose
+ * `require` resolves natively.
+ */
+function createRequireBasePath(base: string | URL): string | undefined {
+	let filePath: string;
+	try {
+		filePath = typeof base === "string" && path.isAbsolute(base) ? base : url.fileURLToPath(base);
+	} catch {
+		return undefined;
+	}
+	return /[\\/]$/.test(filePath) ? path.join(filePath, "noop.js") : filePath;
+}
+
+/**
+ * Bind a graph module's `createRequire`, whatever base it is called with
+ * ({@link bindFactories}): to the load whose tag the module's rewrite carries;
+ * with a null tag (an untagged record of a load's graph), to the untagged
+ * records of the graph of the walk that prepared `modulePath`
+ * ({@link untaggedModuleGraphs}); or, with no tag (an untagged module's call
+ * of another base in a rewrite that serves no load), to no load.
+ * The `require()` it returns resolves from its base as the loader resolves a
+ * pinned `require()` ({@link graphRequireCall}), and so does its `resolve`,
+ * which returns what the call loads: the loader's target from the base, else
+ * the native resolution as written, which throws the native error. It keeps
+ * the native one's `resolve.paths`, `cache`, `extensions` and `main`, and a
+ * `resolve` with options resolves natively. With a load, it gives a file the
+ * load tags the load's record; with a load or a null tag, it gives a file of
+ * the graph that the load does not tag, a CommonJS file, one that the walk
+ * of that graph counts as an extension's own ({@link GraphFiles.own}) or an
+ * ES module whose plain path re-exports a load's record
+ * ({@link plainPathReexportsLoadRecord}), its untagged record, as the
+ * module's imports do; every other target goes to the native `require()`.
+ */
+function bindGraphCreateRequire(
+	nativeCreateRequire: typeof createRequire,
+	tag?: string | null,
+	modulePath?: string,
+): typeof createRequire {
+	return base => {
+		const nativeRequire = nativeCreateRequire(base);
+		const load = typeof tag === "string" ? legacyPiLoads.get(tag) : undefined;
+		const graph = tag === null && modulePath !== undefined ? untaggedModuleGraphs.get(modulePath) : load?.graph;
+		const basePath = createRequireBasePath(base);
+		const resolve = Object.assign(
+			(request: string, options?: { paths?: string[] | undefined }): string =>
+				(options === undefined && basePath !== undefined ? resolveFromBase(request, basePath) : null) ??
+				nativeRequire.resolve(request, options),
+			{ paths: (request: string) => nativeRequire.resolve.paths(request) },
+		);
+		return Object.assign(graphRequireCall(nativeRequire, load, graph, basePath), {
+			resolve,
+			cache: nativeRequire.cache,
+			extensions: nativeRequire.extensions,
+			main: nativeRequire.main,
+		});
+	};
+}
+
+/**
+ * The `require` of an ES module of a load's graph ({@link bindModuleRequire}):
+ * a native `require` made for the module's own path, bound to the load whose
+ * tag the module carries, or, with a null tag, to the untagged records of the
+ * graph of the walk that prepared the module ({@link untaggedModuleGraphs}).
+ * It and each of the module's forwarders take the native one's `resolve`,
+ * `cache`, `extensions` and `main`.
+ */
+function loadBoundRequire(modulePath: string, tag: string | null, ...forwarders: object[]): NodeJS.Require {
+	const nativeRequire = createRequire(modulePath);
+	const load = tag === null ? undefined : legacyPiLoads.get(tag);
+	const members = {
+		resolve: nativeRequire.resolve,
+		cache: nativeRequire.cache,
+		extensions: nativeRequire.extensions,
+		main: nativeRequire.main,
+	};
+	for (const forwarder of forwarders) Object.assign(forwarder, members);
+	const graph = tag === null ? untaggedModuleGraphs.get(modulePath) : load?.graph;
+	return Object.assign(graphRequireCall(nativeRequire, load, graph), members);
+}
+
+/**
+ * Register {@link evaluateGraphCommonJsByPath} as the graph-owned CommonJS require
+ * bridge, {@link bindGraphCreateRequire} for rewritten `createRequire` calls
+ * and values, {@link bindNodeModule} for rewritten `node:module` values, and
+ * {@link loadBoundRequire} for an ES module's own `require`, on `globalThis`,
+ * first-wins.
  *
  * On source-link installs the `@(scope)/pi-coding-agent` root shim is served
  * from `src/`, so an extension import can evaluate a second instance of this
@@ -2195,8 +4630,14 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
  * no-op.
  */
 export function ensureGraphCommonJsRequireRegistered(): void {
-	if (!Reflect.get(globalThis, COMMONJS_REQUIRE_GLOBAL)) {
-		Reflect.set(globalThis, COMMONJS_REQUIRE_GLOBAL, evaluateGraphCommonJs);
+	const bridges: ReadonlyArray<readonly [string, unknown]> = [
+		[COMMONJS_REQUIRE_GLOBAL, evaluateGraphCommonJsByPath],
+		[BIND_CREATE_REQUIRE_GLOBAL, bindGraphCreateRequire],
+		[LOAD_REQUIRE_GLOBAL, loadBoundRequire],
+		[BIND_NODE_MODULE_GLOBAL, bindNodeModule],
+	];
+	for (const [key, bridge] of bridges) {
+		if (!Reflect.get(globalThis, key)) Reflect.set(globalThis, key, bridge);
 	}
 }
 
@@ -2209,29 +4650,309 @@ function nextLegacyPiLoadTag(): string {
 	return String(legacyPiLoadTag);
 }
 
-/** Resolve symlinks in a path, falling back to the input if realpath fails. */
-async function realpathOrSelf(p: string): Promise<string> {
-	const cached = realpathCache.get(p);
-	if (cached) return cached;
-
-	const promise = realpathOrSelfUncached(p);
-	realpathCache.set(p, promise);
-	return promise;
+/**
+ * One tagged `loadLegacyPiModule` call. Its tag is unique in the process
+ * (`nextLegacyPiLoadTag`), and `taggedModules` are the graph files that every
+ * import and `require()` of the load reaches under that tag
+ * (`taggedGraphModules`). Each `onLoad` and the CommonJS bridge find the load by
+ * the tag in the path they serve, never by the entry whose hook serves it: the
+ * hooks are process-wide, each filter matches any load of its paths, and
+ * `loadExtensions` imports entries concurrently. Only a reach of a CommonJS
+ * file by its plain path (or a tag of no load that tags it) at its `onLoad`,
+ * a call of the bridge, and a reach of the plain path of an ES module that
+ * some walk counted as an extension's own and whose plain key no load writes
+ * ({@link serveOwnModulePlainPath}) fall back to
+ * {@link inFlightLoadTagging}, as a `require` that no load owns does; a
+ * `require` that a load owns, and an untagged reach that a load's rewrite
+ * writes, never do.
+ */
+interface LegacyPiLoad {
+	readonly tag: string;
+	readonly taggedModules: ReadonlySet<string>;
+	/**
+	 * The files of the load's graph: an owned `require` of the load evaluates
+	 * one of its CommonJS files in the load's records, gives one that the load
+	 * leaves untagged and that its walk counts as an extension's own its
+	 * untagged record, and leaves a file that only another load's graph holds
+	 * to the native `require` ({@link graphRequireCall}). The load keeps the
+	 * files that its walk counted as an extension's own for its whole life, as
+	 * its rewrites do ({@link LegacyPiLoad.specifierTags}).
+	 */
+	readonly graph: GraphFiles;
+	readonly specifierTags: GraphSpecifierTags;
+	/** CommonJS definitions and evaluations of the load's tagged files. */
+	readonly commonJs: CommonJsContext;
 }
 
-async function realpathOrSelfUncached(p: string): Promise<string> {
-	try {
-		return await fs.promises.realpath(p);
-	} catch {
-		return p;
+/**
+ * Every tagged load of this module instance, by tag. A load stays after its
+ * import settles: Bun keeps every module record for the life of the process, so
+ * a module of the load can run a lazy `import()` or `require()` of a graph file
+ * under the load's tag at any later time, and that `onLoad` still needs the
+ * files the load tags, its CommonJS targets and the CommonJS files it already
+ * evaluated, which it must not evaluate again. Its walk-time sources and
+ * CommonJS definitions are dropped when its import settles; what stays is small
+ * beside the module records of the load that Bun keeps.
+ */
+const legacyPiLoads = new Map<string, LegacyPiLoad>();
+
+/** A graph path as an `onLoad` serves it. */
+interface ServedGraphModule {
+	/**
+	 * The path Bun hands `onLoad`: the realpath, plus the `?mtime=<tag>` of the
+	 * load that imports it, or an untagged marker of a load's untagged reach.
+	 */
+	readonly servedPath: string;
+	readonly sourcePath: string;
+	readonly tag: string | null;
+	/**
+	 * The kind that the untagged marker of the path names, if it carries one:
+	 * {@link UNTAGGED_QUERY} for an ES module, {@link UNTAGGED_COMMONJS_QUERY}
+	 * for a CommonJS file.
+	 */
+	readonly mark: ExtensionModuleKind | undefined;
+	/** The load the tag names; none for an untagged path, or a tag no load of this module instance made. */
+	readonly load: LegacyPiLoad | undefined;
+}
+
+function servedGraphModule(servedPath: string): ServedGraphModule {
+	const { sourcePath, tag, mark } = splitLoadTag(servedPath);
+	return { servedPath, sourcePath, tag, mark, load: tag === null ? undefined : legacyPiLoads.get(tag) };
+}
+
+/** The tagged loads between their preparation and the `clear()` after their import. */
+const inFlightLegacyPiLoads = new Set<LegacyPiLoad>();
+
+/**
+ * The load that a reach of a graph file which names no load belongs to: of a
+ * CommonJS file ({@link evaluateGraphCommonJsByPath}), and of the plain path
+ * of an ES module that some walk counted as an extension's own and whose
+ * plain key no load writes ({@link serveOwnModulePlainPath}); the hook
+ * serves such a reach as the kind that the load's graph gives the file
+ * ({@link servesCommonJs}). Every `require` that the loader builds for a
+ * graph file uses its own load's record, the load's context or the untagged
+ * one, and so does every untagged reach that a load's rewrite writes, with an
+ * untagged marker or by the plain key of a package dependency
+ * ({@link plainPathModules}): neither comes here. What is left comes from
+ * code that the loader did not write, outside
+ * every graph file (host code, or a `require` function from outside the
+ * graph, such as a native `require` of the plain path). While one in-flight
+ * load tags the file, it shares that load's evaluation. With two or more, it
+ * takes the one of the load that started first (smallest tag), evaluating it
+ * there if needed, so it never makes a third record. With none, it keeps the
+ * untagged context.
+ */
+function inFlightLoadTagging(modulePath: string): LegacyPiLoad | undefined {
+	let first: LegacyPiLoad | undefined;
+	for (const load of inFlightLegacyPiLoads) {
+		if (load.taggedModules.has(modulePath) && (!first || Number(load.tag) < Number(first.tag))) {
+			first = load;
+		}
 	}
+	return first;
+}
+
+/** Resolve symlinks in a path, falling back to the input if realpath fails. */
+function realpathOrSelf(p: string): string {
+	const cached = realpathCache.get(p);
+	if (cached !== undefined) return cached;
+	let resolved = p;
+	try {
+		resolved = fs.realpathSync.native(p);
+	} catch {
+		// A missing path keeps its own spelling.
+	}
+	realpathCache.set(p, resolved);
+	return resolved;
+}
+
+/** A graph-owned CommonJS module: its resolved specifiers and its untagged pinned source. */
+interface GraphCommonJsModule {
+	readonly references: readonly ResolvedSpecifierReference[];
+	readonly bindings: FactoryBindings;
+	readonly untagged: PinnedCommonJsSource;
 }
 
 interface ExtensionModuleGraph {
+	/** Each module's source as the walk read it, with CommonJS sources pre-rewritten untagged. */
 	readonly modules: Map<string, string>;
-	readonly cacheBustResolvedImportModules: Set<string>;
-	readonly commonJsPaths: Set<string>;
-	readonly synchronousSourcePaths: Set<string>;
+	readonly commonJsModules: Map<string, GraphCommonJsModule>;
+	/** The files a tagged load of this graph tags ({@link taggedGraphModules}). */
+	readonly taggedModules: Set<string>;
+	/**
+	 * The real paths of the files of the graph that are an extension's own for
+	 * every load of this walk: those that the walk counts as its own
+	 * ({@link extensionOwnModules}), whatever another walk counted. Each load
+	 * of the walk keeps this set for its whole life ({@link GraphFiles.own}).
+	 */
+	readonly own: ReadonlySet<string>;
+	/** The walk's memo, holding the source it read for each module. */
+	readonly sources: ExtensionGraphSources;
+}
+
+/** A resolved reference from one graph module to a source module. */
+interface ExtensionGraphEdge {
+	readonly target: string;
+	readonly kind: ExtensionSpecifierReference["kind"];
+	/** A {@link RELATIVE_SPECIFIER}; otherwise a resolved `#imports` or package-name one. */
+	readonly relative: boolean;
+	/** A package-name specifier; otherwise a relative or `#imports` one. */
+	readonly packageName: boolean;
+}
+
+/**
+ * The files of a walk's graph that are the extension's own: each file with a
+ * path from the entry whose every edge is a relative or `#imports` specifier,
+ * of an import or a `require()`. Every other file of the graph is a package
+ * dependency, a workspace package that only package-name paths reach
+ * included, wherever its real path lies. The set is the least fixed point of
+ * that rule over the edges the walk recorded (`edges`), so it does not depend
+ * on the order in which the walk met the files, and a package-name path to a
+ * file takes nothing from a qualifying path to it.
+ *
+ * `cacheBustResolvedImports` of {@link collectExtensionModules} follows the
+ * same rule while the walk runs, but by the order it meets the files: a file
+ * first walked with it off and later reached with it on gets it, while the
+ * files it reaches keep the value they were queued with, as the walk does not
+ * walk the file again. So a file whose value is on is the extension's own,
+ * and an own file can have it off. {@link taggedGraphModules} follows each
+ * relative edge from a file it tags, but a `#imports` edge only from a file
+ * whose value is on, so a tagged load can leave an own file untagged; it also
+ * tags package-dependency files.
+ */
+function extensionOwnModules(
+	entryRealPath: string,
+	modules: ReadonlyMap<string, string>,
+	edges: ReadonlyMap<string, readonly ExtensionGraphEdge[]>,
+): Set<string> {
+	const own = new Set<string>();
+	const pending = [entryRealPath];
+	for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+		if (own.has(file) || !modules.has(file)) continue;
+		own.add(file);
+		for (const edge of edges.get(file) ?? []) {
+			if (!edge.packageName) pending.push(edge.target);
+		}
+	}
+	return own;
+}
+
+/**
+ * The graph files that a tagged load tags, so that each one gets one module
+ * record (and one CommonJS evaluation) per load, however it is imported or
+ * required, and a reload evaluates it again.
+ *
+ * The seed is the entry and every file an import tags by the importer's rules:
+ * a relative import carries a tagged importer's tag, and a resolved `#imports`
+ * or package-name import carries it from an importer that `cacheBust` marks
+ * (the entry, and files reached from it through relative and `#imports`
+ * specifiers only). Each target of a tagged file's `require()` joins too:
+ * only a file the load tags has the load's record, and an untagged record
+ * stays for the process ({@link CommonJsContext}), so a call of the load's
+ * `require` after the load settles, or after a reload, would otherwise meet an
+ * earlier evaluation. Every importer or requirer of a tagged file then joins,
+ * until none does: a file loaded untagged has no tag to write, and Bun keeps
+ * its untagged record for the process, so its import of a tagged file would
+ * make a second record, and a reload would keep the first load's copy. A file
+ * whose `require` leaves the analysis (`escaping`,
+ * {@link ExtensionSourceReferences.escapesRequire}) can reach any file of the
+ * graph at run time by a path no edge records, so a graph that holds one is
+ * tagged whole. Each rewrite then tags by target: every import or `require()`
+ * of a file in the set carries the tag. A file that nothing tags stays
+ * untagged and keeps a query-free path; each of its `require` calls is one the
+ * walk resolved, to another untagged file.
+ */
+function taggedGraphModules(
+	entryRealPath: string,
+	modules: ReadonlyMap<string, string>,
+	edges: ReadonlyMap<string, readonly ExtensionGraphEdge[]>,
+	cacheBust: ReadonlyMap<string, boolean>,
+	escaping: ReadonlySet<string>,
+): Set<string> {
+	for (const file of escaping) {
+		if (modules.has(file)) return new Set(modules.keys());
+	}
+	const importers = new Map<string, string[]>();
+	const seeded = new Map<string, string[]>();
+	for (const [importer, outgoing] of edges) {
+		for (const edge of outgoing) {
+			// An edge the walk does not own may lead outside the graph.
+			if (!modules.has(edge.target)) continue;
+			let targetImporters = importers.get(edge.target);
+			if (!targetImporters) {
+				targetImporters = [];
+				importers.set(edge.target, targetImporters);
+			}
+			targetImporters.push(importer);
+			if (edge.kind === "require" || edge.relative || cacheBust.get(importer) === true) {
+				let targets = seeded.get(importer);
+				if (!targets) {
+					targets = [];
+					seeded.set(importer, targets);
+				}
+				targets.push(edge.target);
+			}
+		}
+	}
+	const tagged = new Set<string>();
+	const pending = [entryRealPath];
+	for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+		if (tagged.has(file)) continue;
+		tagged.add(file);
+		pending.push(...(seeded.get(file) ?? []), ...(importers.get(file) ?? []));
+	}
+	return tagged;
+}
+
+/**
+ * The CommonJS files on a `require()` path from `packageEntry`, a CommonJS file
+ * that an ESM module of the graph requires, to a module of the graph
+ * (`isGraphModule`). Bun would load such files natively, once for the process,
+ * and their `require()` of the graph module would then belong to no load;
+ * owning them gives each load its own evaluation. The walk follows the
+ * `require()` edges of CommonJS files across package roots (a hoisted
+ * dependency is a sibling package), each file once. A file on no such path is
+ * left out and stays native. Empty when `packageEntry` reaches no graph module.
+ */
+async function commonJsFilesReachingGraph(
+	packageEntry: string,
+	isGraphModule: (modulePath: string) => boolean,
+	sources: ExtensionGraphSources,
+): Promise<Set<string>> {
+	const reaching = new Set<string>();
+	const requirers = new Map<string, string[]>();
+	const seen = new Set([packageEntry]);
+	const pending = [packageEntry];
+	for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
+		// The host serves its own packages and TypeBox, as the graph walk does.
+		for (const targetPath of await sources.requireTargets(file)) {
+			if (isGraphModule(targetPath)) {
+				reaching.add(file);
+				continue;
+			}
+			const targetRequirers = requirers.get(targetPath);
+			if (targetRequirers) {
+				targetRequirers.push(file);
+			} else {
+				requirers.set(targetPath, [file]);
+			}
+			if (seen.has(targetPath)) continue;
+			seen.add(targetPath);
+			if (await sources.isRequiredCommonJs(targetPath)) {
+				pending.push(targetPath);
+			}
+		}
+	}
+	// A file that requires a file on a path to the graph is on such a path too.
+	const upward = [...reaching];
+	for (let file = upward.pop(); file !== undefined; file = upward.pop()) {
+		for (const requirer of requirers.get(file) ?? []) {
+			if (reaching.has(requirer)) continue;
+			reaching.add(requirer);
+			upward.push(requirer);
+		}
+	}
+	return reaching;
 }
 
 /**
@@ -2241,24 +4962,71 @@ interface ExtensionModuleGraph {
  * graph-owned recursively because compiled Bun cannot resolve runtime
  * `node_modules` from those modules. Graph-owned CommonJS modules also own
  * their relative and bare CommonJS descendants, which are evaluated by the
- * synchronous bridge. Resolved ESM imports inside third-party dependencies
- * omit the reload tag so their importer paths stay query-free.
+ * synchronous bridge. A CommonJS package that an ESM module requires stays
+ * native unless its CommonJS files reach the graph
+ * ({@link commonJsFilesReachingGraph}); then the walk owns the files on each
+ * path that reaches it, in that package or another, and such a file owns only
+ * the CommonJS files on such a path. A call through a `require` that another
+ * graph file exports resolves from that file ({@link resolveImportedRequires}).
+ * The walk records every resolved reference between graph modules, from which
+ * {@link taggedGraphModules} finds the files a tagged load tags (an exporter
+ * with the caller, each target of a tagged file's `require()`, and the whole
+ * graph when a file's `require` leaves the analysis); files inside
+ * third-party dependencies that nothing tags keep query-free importer paths.
+ * The same edges give the files of the extension's own
+ * ({@link extensionOwnModules}), the graph's own set
+ * ({@link ExtensionModuleGraph.own}), fixed before any rewrite of the graph
+ * is written.
  */
 async function collectExtensionModules(entryRealPath: string): Promise<ExtensionModuleGraph> {
 	const modules = new Map<string, string>();
 	const commonJsPaths = new Set<string>();
-	const synchronousSourcePaths = new Set<string>();
+	// The modules whose `require` leaves the analysis; a tagged load of a graph that holds one tags it whole.
+	const escapingRequires = new Set<string>();
+	const edges = new Map<string, ExtensionGraphEdge[]>();
+	// The edges of calls through another graph file's exported `require`, held
+	// for that exporter: the call runs its `require`, so the load tags it too.
+	const exporterEdges: Array<readonly [string, ExtensionGraphEdge]> = [];
 	const queuedCacheBustResolvedImports = new Map<string, boolean>([[entryRealPath, true]]);
 	const queuedModuleKinds = new Map<string, ExtensionModuleKind>([[entryRealPath, "esm"]]);
 	const queuedEsmBranchPaths = new Set<string>();
 	const sources = new ExtensionGraphSources();
+	// CommonJS packages that ESM modules of the graph require, which the walk
+	// does not own yet, with the cache-bust flag their requirers would pass on.
+	const unownedCommonJsRequires = new Map<string, boolean>();
 	const queue: Array<{
 		file: string;
 		cacheBustResolvedImports: boolean;
 		moduleKind?: ExtensionModuleKind;
 		esmBranch?: boolean;
 	}> = [{ file: entryRealPath, cacheBustResolvedImports: true, moduleKind: "esm" }];
-	while (queue.length > 0) {
+	// CommonJS files the walk owns only because they lie on a `require()` path
+	// from such a package to the graph; each owns only the files on such a path.
+	const reachingCommonJs = new Set<string>();
+	const isGraphModule = (modulePath: string): boolean => modules.has(modulePath) || reachingCommonJs.has(modulePath);
+	// When the queue runs dry, own each such package whose CommonJS files now
+	// reach the graph, and walk on from it; owning one can let another reach.
+	const queueCommonJsPackagesReachingGraph = async (): Promise<boolean> => {
+		let queued = false;
+		for (const [packageEntry, cacheBust] of unownedCommonJsRequires) {
+			if (!isGraphModule(packageEntry)) {
+				const reaching = await commonJsFilesReachingGraph(packageEntry, isGraphModule, sources);
+				if (!reaching.has(packageEntry)) continue;
+				for (const reachingFile of reaching) reachingCommonJs.add(reachingFile);
+			}
+			unownedCommonJsRequires.delete(packageEntry);
+			if (modules.has(packageEntry)) continue;
+			queuedCacheBustResolvedImports.set(
+				packageEntry,
+				(queuedCacheBustResolvedImports.get(packageEntry) ?? false) || cacheBust,
+			);
+			queuedModuleKinds.set(packageEntry, "commonjs");
+			queue.push({ file: packageEntry, cacheBustResolvedImports: cacheBust, moduleKind: "commonjs" });
+			queued = true;
+		}
+		return queued;
+	};
+	while (queue.length > 0 || (await queueCommonJsPackagesReachingGraph())) {
 		const item = queue.pop();
 		if (!item) {
 			continue;
@@ -2277,7 +5045,11 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			continue;
 		}
 		modules.set(file, source);
+		// A file walked again (its kind changed) records its references afresh.
+		const outgoing: ExtensionGraphEdge[] = [];
+		edges.set(file, outgoing);
 		const analysis = await sources.analyze(file);
+		if (analysis.escapesRequire) escapingRequires.add(file);
 		const sourceIsCommonJs = await isGraphOwnedCommonJsModule(
 			sources,
 			file,
@@ -2287,26 +5059,43 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 		);
 		if (sourceIsCommonJs) {
 			commonJsPaths.add(file);
-			commonJsGraphModulePaths.add(file);
 		}
+		// A file owned only for its path to the graph leaves native each CommonJS
+		// file it requires that is on no such path.
+		const ownsOnlyReachingCommonJs = reachingCommonJs.has(file);
+		// Whether this file owns a CommonJS target: as a graph CommonJS file, and
+		// only one on a path to the graph when that is all it is owned for.
+		const ownsCommonJsTarget = (target: string): boolean =>
+			sourceIsCommonJs && (!ownsOnlyReachingCommonJs || isGraphModule(target));
 		const dir = path.dirname(file);
-		const references = analysis.references;
+		const references = referencesWithImportedRequires(analysis, file, sources);
+		// Load each host module a `require()` of the file reaches, as its pin
+		// needs, and as a call through a `createRequire` of another base finds it.
+		for (const { kind, specifier } of references) {
+			if (kind === "require") await primeLegacyPiRequire(specifier);
+		}
+		for (const specifier of analysis.hostRequires) await primeLegacyPiRequire(specifier);
 		for (const reference of references) {
 			const specifier = reference.specifier;
+			// A call through another file's `require` resolves from that file.
+			const base = reference.base ?? file;
 			try {
 				let resolved: string | null = null;
+				// The source module this reference leads to, whether or not the walk
+				// owns it through this edge (an ESM `require()` of CommonJS it does
+				// not): it links the importer or requirer to a file that may be tagged.
+				let edgeTarget: string | null = null;
 				let nextCacheBustResolvedImports = cacheBustResolvedImports;
 				let resolvedModuleKind: ExtensionModuleKind | undefined;
 				let resolvedEsmBranch = false;
 				let requiresNativeAddonRewrite = false;
-				let requiresSynchronousSourceHook = false;
-				let synchronousSourceUpgraded = false;
 				const isRequired = reference.kind === "require";
 				if (specifier.startsWith(".")) {
 					const candidate = isRequired
-						? await sources.resolveRelativeRequire(specifier, file)
+						? sources.resolveRelativeRequire(specifier, base)
 						: Bun.resolveSync(specifier, dir);
 					if (candidate && hasSourceModuleExtension(candidate)) {
+						edgeTarget = realpathOrSelf(candidate);
 						const inheritedTargetKind = isRequired
 							? sourceIsCommonJs
 								? "commonjs"
@@ -2322,19 +5111,28 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 							undefined,
 							inheritedTargetKind,
 						);
-						const isCommonJsDescendant = isRequired && sourceIsCommonJs && targetIsCommonJs;
+						const isCommonJsDescendant = isRequired && targetIsCommonJs && ownsCommonJsTarget(edgeTarget);
 						requiresNativeAddonRewrite =
 							isRequired && !isCommonJsDescendant && (await moduleRequiresNativeAddon(candidate));
 						if (!isRequired || isCommonJsDescendant || requiresNativeAddonRewrite || !targetIsCommonJs) {
-							resolved = await realpathOrSelf(candidate);
+							resolved = edgeTarget;
 							resolvedModuleKind = targetIsCommonJs ? "commonjs" : "esm";
 							resolvedEsmBranch = !targetIsCommonJs && esmBranch;
-							requiresSynchronousSourceHook = isRequired && !targetIsCommonJs;
 						}
 					}
 				} else if (specifier.startsWith("#")) {
-					const candidate = packageImportPath(specifier, await resolvePackageImportSpecifier(specifier, file));
+					// A `require()` takes the entry's `require` branch, as its pinned
+					// rewrite does (`resolveExtensionCommonJsRequire`).
+					const candidate = packageImportPath(
+						specifier,
+						resolvePackageImportSpecifier(
+							specifier,
+							base,
+							isRequired ? SUPPORTED_PACKAGE_REQUIRE_CONDITIONS : SUPPORTED_PACKAGE_IMPORT_CONDITIONS,
+						),
+					);
 					if (candidate) {
+						edgeTarget = candidate;
 						const inheritedTargetKind = isRequired
 							? sourceIsCommonJs
 								? "commonjs"
@@ -2350,31 +5148,25 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 							undefined,
 							inheritedTargetKind,
 						);
-						const isCommonJsDescendant = isRequired && sourceIsCommonJs && targetIsCommonJs;
+						const isCommonJsDescendant = isRequired && targetIsCommonJs && ownsCommonJsTarget(edgeTarget);
 						requiresNativeAddonRewrite =
 							isRequired && !isCommonJsDescendant && (await moduleRequiresNativeAddon(candidate));
 						if (!isRequired || isCommonJsDescendant || requiresNativeAddonRewrite || !targetIsCommonJs) {
-							resolved = candidate;
+							resolved = edgeTarget;
 							resolvedModuleKind = targetIsCommonJs ? "commonjs" : "esm";
 							resolvedEsmBranch = !targetIsCommonJs && esmBranch;
-							requiresSynchronousSourceHook = isRequired && !targetIsCommonJs;
 						}
 					}
-				} else if (
-					isBareExtensionDependencySpecifier(specifier) &&
-					!remapLegacyPiSpecifier(specifier) &&
-					specifier !== "typebox" &&
-					specifier !== "@sinclair/typebox"
-				) {
+				} else if (isBareExtensionDependencySpecifier(specifier) && !isHostServedSpecifier(specifier)) {
 					const dependencyEntry = isRequired
-						? await resolveExtensionBareRequire(specifier, file)
-						: await resolveExtensionBareDependency(specifier, file);
+						? resolveExtensionBareRequire(specifier, base)
+						: resolveExtensionBareDependency(specifier, file);
 					const isHookableEntry = Boolean(dependencyEntry && hasSourceModuleExtension(dependencyEntry));
 					const selectedEsmBranch =
 						!isRequired &&
 						isHookableEntry &&
 						dependencyEntry !== null &&
-						(await isSelectedNoTypeEsmPackageBranch(specifier, file, dependencyEntry));
+						isSelectedNoTypeEsmPackageBranch(specifier, file, dependencyEntry);
 					const inheritedTargetKind = isRequired
 						? sourceIsCommonJs
 							? "commonjs"
@@ -2386,15 +5178,15 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 						isHookableEntry && dependencyEntry
 							? await isCommonJsModulePath(sources, dependencyEntry, undefined, inheritedTargetKind)
 							: false;
-					if (isHookableEntry && dependencyEntry && (!isRequired || (sourceIsCommonJs && isCommonJsEntry))) {
-						resolved = await realpathOrSelf(dependencyEntry);
-					} else if (isHookableEntry && dependencyEntry && isRequired && !isCommonJsEntry) {
-						resolved = await realpathOrSelf(dependencyEntry);
-						requiresSynchronousSourceHook = true;
-					} else if (isHookableEntry && dependencyEntry && isRequired) {
-						requiresNativeAddonRewrite = await moduleRequiresNativeAddon(dependencyEntry);
-						if (requiresNativeAddonRewrite) {
-							resolved = await realpathOrSelf(dependencyEntry);
+					if (isHookableEntry && dependencyEntry) {
+						edgeTarget = realpathOrSelf(dependencyEntry);
+						if (!isRequired || !isCommonJsEntry || ownsCommonJsTarget(edgeTarget)) {
+							resolved = edgeTarget;
+						} else {
+							requiresNativeAddonRewrite = await moduleRequiresNativeAddon(dependencyEntry);
+							if (requiresNativeAddonRewrite) {
+								resolved = edgeTarget;
+							}
 						}
 					}
 					if (resolved) {
@@ -2403,14 +5195,24 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 					}
 					nextCacheBustResolvedImports = false;
 				}
-				if (
-					resolved &&
-					(requiresNativeAddonRewrite ||
-						requiresSynchronousSourceHook ||
-						(synchronousSourcePaths.has(file) && resolvedModuleKind === "esm"))
-				) {
-					synchronousSourceUpgraded = !synchronousSourcePaths.has(resolved);
-					synchronousSourcePaths.add(resolved);
+				if (edgeTarget && !resolved && isRequired) {
+					unownedCommonJsRequires.set(
+						edgeTarget,
+						(unownedCommonJsRequires.get(edgeTarget) ?? false) || nextCacheBustResolvedImports,
+					);
+				}
+				if (edgeTarget) {
+					const edge: ExtensionGraphEdge = {
+						target: edgeTarget,
+						kind: reference.kind,
+						relative: RELATIVE_SPECIFIER.test(specifier),
+						packageName: !specifier.startsWith(".") && !specifier.startsWith("#"),
+					};
+					outgoing.push(edge);
+					if (reference.base) exporterEdges.push([reference.base, edge]);
+					if (reference.via) {
+						for (const reexporter of reference.via) exporterEdges.push([reexporter, edge]);
+					}
 				}
 				if (resolved) {
 					const queuedCacheBust = queuedCacheBustResolvedImports.get(resolved) ?? false;
@@ -2430,7 +5232,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 					if (mergedEsmBranch) {
 						queuedEsmBranchPaths.add(resolved);
 					}
-					if (modules.has(resolved) && (queuedModuleKind !== mergedModuleKind || synchronousSourceUpgraded)) {
+					if (modules.has(resolved) && queuedModuleKind !== mergedModuleKind) {
 						modules.delete(resolved);
 						commonJsPaths.delete(resolved);
 					}
@@ -2448,46 +5250,82 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			}
 		}
 	}
+	for (const [exporter, edge] of exporterEdges) {
+		const outgoing = edges.get(exporter);
+		if (outgoing) {
+			outgoing.push(edge);
+		} else {
+			edges.set(exporter, [edge]);
+		}
+	}
+	// The files that are the extension's own for every load of this walk: the
+	// fixed point of its own edges, whatever another walk counted.
+	const own = new Set<string>();
+	for (const modulePath of extensionOwnModules(entryRealPath, modules, edges)) own.add(realpathOrSelf(modulePath));
+	const commonJsModules = new Map<string, GraphCommonJsModule>();
+	// The untagged records of a load's graph: an untagged specifier of a
+	// CommonJS file of the graph or of a file of its own set carries the
+	// untagged marker.
+	const untaggedTags = untaggedLoadSpecifiers(target => commonJsPaths.has(target), own);
 	for (const [modulePath, source] of modules) {
+		const analysis = await sources.analyze(modulePath);
 		if (commonJsPaths.has(modulePath)) {
-			modules.set(
-				modulePath,
-				applySpecifierReplacements(
-					source,
-					await collectExtensionSpecifierReplacements(source, modulePath, true, sources),
-				),
-			);
-		} else if (synchronousSourcePaths.has(modulePath)) {
-			modules.set(modulePath, await rewriteLegacyExtensionSource(source, modulePath));
+			const references = resolveExtensionSpecifierTargets(analysis, modulePath, true, sources);
+			const untagged = pinGraphCommonJsSource(source, modulePath, references, analysis, untaggedTags);
+			commonJsModules.set(modulePath, { references, bindings: analysis, untagged });
+			modules.set(modulePath, untagged.source);
 		}
 	}
 	return {
 		modules,
-		commonJsPaths,
-		synchronousSourcePaths,
-		cacheBustResolvedImportModules: new Set(
-			[...queuedCacheBustResolvedImports]
-				.filter(([modulePath, enabled]) => enabled && modules.has(modulePath))
-				.map(([modulePath]) => modulePath),
+		commonJsModules,
+		taggedModules: taggedGraphModules(
+			entryRealPath,
+			modules,
+			edges,
+			queuedCacheBustResolvedImports,
+			escapingRequires,
 		),
+		own,
+		sources,
 	};
 }
 
-/** Test seam for compiled-binary dependency graph discovery and rewriting. */
+/**
+ * Test seam for compiled-binary dependency graph discovery and rewriting: each
+ * module's source as an untagged load serves it.
+ */
 export async function __collectLegacyPiExtensionSourcesForTests(
 	entryPath: string,
 ): Promise<ReadonlyMap<string, string>> {
-	const entryRealPath = await realpathOrSelf(path.resolve(entryPath));
+	const entryRealPath = realpathOrSelf(path.resolve(entryPath));
+	await ensureLegacyPiOverridesReady();
 	const graph = await collectExtensionModules(entryRealPath);
-	return graph.modules;
+	const served = new Map<string, string>();
+	const untaggedTags = untaggedLoadSpecifiers(target => graph.commonJsModules.has(target), graph.own);
+	for (const [modulePath, source] of graph.modules) {
+		served.set(
+			modulePath,
+			graph.commonJsModules.has(modulePath)
+				? source
+				: rewriteLegacyExtensionSource(source, modulePath, untaggedTags, graph.sources),
+		);
+	}
+	return served;
 }
 
 /**
  * Register executable source with the shared CommonJS evaluator, which gives
  * ESM imports and sibling `require()` calls the same `module.exports` value and
- * cycle-aware cache.
+ * cycle-aware cache within `context`. An evaluation `context` already holds
+ * stays ({@link CommonJsContext}).
  */
-function prepareGraphCommonJsDefinition(modulePath: string, source: string, targetPath = modulePath): void {
+function prepareGraphCommonJsDefinition(
+	context: CommonJsContext,
+	modulePath: string,
+	source: string,
+	targetPath = modulePath,
+): CommonJsDefinition {
 	let commonJsSource = source;
 	if (commonJsSource.startsWith("#!")) {
 		const firstLineEnd = commonJsSource.indexOf("\n");
@@ -2497,21 +5335,22 @@ function prepareGraphCommonJsDefinition(modulePath: string, source: string, targ
 	const executableSource = targetPath.endsWith(".cts")
 		? commonJsTypeScriptTranspiler.transformSync(commonJsSource)
 		: commonJsSource;
-	commonJsModuleDefinitions.set(modulePath, {
-		source: executableSource,
-		filename: targetPath,
-		dirname: path.dirname(targetPath),
-	});
-	commonJsModuleCache.delete(modulePath);
+	const definition = { source: executableSource, filename: targetPath, dirname: path.dirname(targetPath) };
+	context.definitions.set(modulePath, definition);
+	return definition;
 }
 
 /**
  * Linkedom's canvas bridge uses its bundled fallback because OMP does not ship
  * native canvas.
  */
-async function prepareGraphCommonJsModule(modulePath: string, source: string): Promise<void> {
-	const packageRoot = await findPackageRoot(modulePath);
-	const manifest = packageRoot ? await readPackageManifest(packageRoot) : null;
+async function prepareGraphCommonJsModule(
+	context: CommonJsContext,
+	modulePath: string,
+	source: string,
+): Promise<CommonJsDefinition> {
+	const packageRoot = findPackageRoot(modulePath);
+	const manifest = packageRoot ? readPackageManifest(packageRoot) : null;
 	const packageRelativePath = packageRoot ? path.relative(packageRoot, modulePath).split(path.sep).join("/") : null;
 	let targetPath = modulePath;
 	let executableSource = source;
@@ -2520,158 +5359,405 @@ async function prepareGraphCommonJsModule(modulePath: string, source: string): P
 		commonJsFallbackModulePaths.set(modulePath, targetPath);
 		executableSource = await Bun.file(targetPath).text();
 	}
-	prepareGraphCommonJsDefinition(modulePath, executableSource, targetPath);
+	return prepareGraphCommonJsDefinition(context, modulePath, executableSource, targetPath);
+}
+
+/** The transpilers that scan a module's exports, by loader ({@link exportsDefault}). */
+const exportScanners = new Map<string, Bun.Transpiler>();
+
+/** Whether the module at `modulePath`, as it is on disk now, has a default export. */
+function exportsDefault(modulePath: string): boolean {
+	const loader = getLoader(modulePath);
+	let scanner = exportScanners.get(loader);
+	if (!scanner) {
+		scanner = new Bun.Transpiler({ loader });
+		exportScanners.set(loader, scanner);
+	}
+	return scanner.scan(fs.readFileSync(modulePath, "utf8")).exports.includes("default");
 }
 
 /**
- * Install exact-path load hooks for the current extension graph. ESM/TS source
- * retains the async rewrite path. Graph-owned CommonJS modules use Bun's
- * synchronous object loader backed by the shared evaluator; native-addon
- * loaders stay synchronous because Bun rejects `require()` targets backed by
- * async `onLoad` callbacks.
+ * A module that re-exports `specifier`, another key of the ES module at
+ * `sourcePath`, so that it shares that key's record and evaluates nothing of
+ * its own. It re-exports the default export too, where the file has one: Bun
+ * refuses `export { default } from` a module that has none. While the
+ * re-exported record waits at its top-level `await`, a `require()` of this
+ * one gets Bun's own refusal of a module that waits, as a native `require()`
+ * of a waiting module does, and makes no record.
  */
-async function installExtensionGraphHook(
-	entryRealPath: string,
-	modules: Map<string, string>,
-	commonJsPaths: Set<string>,
-	synchronousSourcePaths: ReadonlySet<string>,
-	cacheBustResolvedImportModules: ReadonlySet<string>,
-): Promise<{ asyncModules: Map<string, string> }> {
-	const asyncModules = new Map<string, string>();
-	for (const [modulePath, source] of modules) {
-		if (commonJsPaths.has(modulePath) || synchronousSourcePaths.has(modulePath)) {
-			continue;
+function serveReexport(sourcePath: string, specifier: string): { contents: string; loader: "js" } {
+	const key = JSON.stringify(specifier);
+	const lines = [`export * from ${key};`];
+	if (exportsDefault(sourcePath)) lines.push(`export { default } from ${key};`);
+	return { contents: lines.join("\n"), loader: "js" };
+}
+
+/**
+ * The plain path of an ES module that some walk counted as an extension's own
+ * ({@link ownGraphModules}) and whose plain key no load writes (none in
+ * {@link plainPathModules}). A load whose walk counts the file as an
+ * extension's own writes each untagged reach of it with the untagged marker,
+ * and so do the rewrite and the `require` of every untagged record, whichever
+ * walk prepared it ({@link plainPathReexportsLoadRecord}), so the path comes
+ * only from code that the loader did not write (host code, or a `require`
+ * function from outside every graph). The hook gets only the
+ * path, so it reads no load's own set. It re-exports the record of the one
+ * in-flight load that tags the file, or of the load that started first when
+ * several do ({@link inFlightLoadTagging}), so it shares that load's
+ * evaluation and makes no record of the file's own; with none, the record
+ * under the untagged marker, which every load's untagged reach of the file
+ * shares ({@link serveReexport}). It records, at once, a re-export of a
+ * load's record ({@link taggedPlainPaths}). Bun keeps the path's record, so
+ * every later reach of the path gets the record that the first one found;
+ * the loader deletes a re-export of a load's record when a load whose walk
+ * counts the file as a package dependency first leaves it untagged, and the
+ * path then becomes an untagged record of the file
+ * ({@link plainPathModules}).
+ */
+function serveOwnModulePlainPath(sourcePath: string): { contents: string; loader: "js" } {
+	const tagging = inFlightLoadTagging(sourcePath);
+	if (tagging) taggedPlainPaths.add(realpathOrSelf(sourcePath));
+	return serveReexport(sourcePath, toGraphImportSpecifier(sourcePath, tagging?.tag ?? null, "esm"));
+}
+
+/**
+ * What an untagged key of an ES module serves in place of the untagged
+ * rewrite, if anything, and the record of which key evaluates the file
+ * ({@link untaggedEvaluationKeys}), by the file's real path: a package-name
+ * specifier resolves through a `node_modules` link to a path that is not one.
+ * For a file that some walk counted as an extension's own and whose plain key
+ * a load writes (in both {@link ownGraphModules} and
+ * {@link plainPathModules}), the plain path and the marked key are one
+ * untagged record: the first of the two that the hook serves gets the
+ * rewrite, or a record that Bun made of the plain path before any hook served
+ * the file stands ({@link adoptNativePlainPathRecord}), and the other
+ * re-exports it ({@link serveReexport}), never a load's tagged record. The
+ * plain path of an own file whose plain key no load writes re-exports a
+ * load's record ({@link serveOwnModulePlainPath}). Every other untagged key
+ * gets the rewrite.
+ */
+function untaggedKeyReexport(served: ServedGraphModule): { contents: string; loader: "js" } | undefined {
+	const realPath = realpathOrSelf(served.sourcePath);
+	const key = served.mark ? "marked" : "plain";
+	const evaluated = untaggedEvaluationKeys.get(realPath);
+	if (ownGraphModules.has(realPath)) {
+		if (plainPathModules.has(realPath)) {
+			if (evaluated !== undefined && evaluated !== key) {
+				return serveReexport(
+					served.sourcePath,
+					toGraphImportSpecifier(served.sourcePath, null, evaluated === "marked" ? "esm" : undefined),
+				);
+			}
+		} else if (!served.mark) {
+			return serveOwnModulePlainPath(served.sourcePath);
 		}
-		asyncModules.set(modulePath, source);
 	}
+	if (evaluated === undefined) untaggedEvaluationKeys.set(realPath, key);
+	return undefined;
+}
 
-	if (asyncModules.size > 0) {
-		const alternation = [...asyncModules.keys()].map(value => RegExp.escape(value)).join("|");
-		const filter = new RegExp(`^(?:${alternation})(?:\\?mtime=\\d+)?$`);
-		const hookId = Bun.hash(`${entryRealPath}\0async\0${[...asyncModules.keys()].join("\0")}`).toString(36);
-		Bun.plugin({
-			name: `omp:legacy-pi-ext:${hookId}`,
-			setup(build) {
-				build.onLoad({ filter, namespace: "file" }, args => {
-					const queryIndex = args.path.indexOf("?mtime=");
-					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
-					const mtimeTag = queryIndex >= 0 ? args.path.slice(queryIndex + "?mtime=".length) : null;
-					// A later reload can upgrade this module to synchronous loading (a
-					// new `require()` edge reaches it) without re-registering hooks:
-					// this filter keeps matching and `require()` rejects async onLoad
-					// results, so serve the pre-rewritten synchronous source inline.
-					// `ensureExtensionGraphHook` refreshes it on every (re)load.
-					const synchronousSource = synchronousModuleSources.get(sourcePath);
-					if (synchronousSource !== undefined) {
-						return { contents: synchronousSource, loader: getLoader(sourcePath) };
-					}
-					const cached = asyncModules.get(sourcePath);
-					const resolvedImportMtimeTag = cacheBustResolvedImportModules.has(sourcePath) ? mtimeTag : null;
-					return (async () => {
-						let raw: string;
-						if (cached !== undefined) {
-							// consume-once: preserves ?mtime edit-pickup for re-imports
-							asyncModules.delete(sourcePath);
-							raw = cached;
-						} else {
-							raw = await Bun.file(sourcePath).text();
-						}
-						return {
-							contents: await rewriteLegacyExtensionSource(raw, sourcePath, mtimeTag, resolvedImportMtimeTag),
-							loader: getLoader(sourcePath),
-						};
-					})();
-				});
-			},
-		});
-	}
+/**
+ * The tags of the untagged record of `modulePath` that the hook serves
+ * ({@link serveGraphSourceModule}): those of {@link untaggedLoadSpecifiers}
+ * for the own set of the walk that last prepared the module
+ * ({@link untaggedModuleGraphs}), whose ES untagged marker
+ * ({@link UNTAGGED_QUERY}) also goes on each file whose plain path re-exports
+ * a load's record ({@link plainPathReexportsLoadRecord}) and that the walk
+ * which last prepared it does not hold as CommonJS.
+ */
+function untaggedRecordSpecifiers(modulePath: string): GraphSpecifierTags {
+	const own = untaggedModuleGraphs.get(modulePath)?.own ?? new Set<string>();
+	const walkMarks = untaggedMarks(isUntaggedGraphCommonJs, own);
+	return {
+		relative: null,
+		resolved: () => null,
+		load: null,
+		marks: resolvedPath =>
+			walkMarks(resolvedPath) ?? (plainPathReexportsLoadRecord(realpathOrSelf(resolvedPath)) ? "esm" : undefined),
+	};
+}
 
-	if (commonJsPaths.size > 0) {
-		const alternation = [...commonJsPaths].map(value => RegExp.escape(value)).join("|");
-		const filter = new RegExp(`^(?:${alternation})(?:\\?mtime=\\d+)?$`);
-		const hookId = Bun.hash(`${entryRealPath}\0commonjs\0${[...commonJsPaths].join("\0")}`).toString(36);
-		Bun.plugin({
-			name: `omp:legacy-pi-ext:${hookId}`,
-			setup(build) {
-				build.onLoad({ filter, namespace: "file" }, args => {
-					const queryIndex = args.path.indexOf("?mtime=");
-					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
-					const moduleExports = evaluateGraphCommonJs(sourcePath);
-					const moduleNamespace: Record<string, unknown> = Object.create(null);
-					moduleNamespace.default = moduleExports;
-					if (
-						(typeof moduleExports === "object" && moduleExports !== null) ||
-						typeof moduleExports === "function"
-					) {
-						for (const key of Object.getOwnPropertyNames(moduleExports)) {
-							if (key !== "default") {
-								moduleNamespace[key] = Reflect.get(moduleExports, key);
-							}
-						}
-					}
-					return { exports: moduleNamespace, loader: "object" };
-				});
-			},
-		});
+/**
+ * The source of an ES module of the graph, served at once: Bun refuses to
+ * `require()` a module that an asynchronous `onLoad` callback served, even
+ * after its import completed, so every load-owned `require` of a graph module
+ * needs this callback to be synchronous. A top-level `await` still runs, as
+ * any import evaluates it. The rewrite, for the load whose tag the served path
+ * carries, or, for an untagged path, for the untagged record of a load's graph
+ * with the own set of the walk that last prepared the module
+ * ({@link untaggedRecordSpecifiers}), of the
+ * walk's copy on the path's first read in that load, or of the file as it is
+ * now on any later read (a lazy import after the load, a reload, a second
+ * read of the path), so a later
+ * import still reads its edits. An untagged key of a file that some walk
+ * counted as an extension's own can re-export another record instead
+ * ({@link untaggedKeyReexport}).
+ */
+function serveGraphSourceModule(served: ServedGraphModule) {
+	if (served.tag === null) {
+		const reexport = untaggedKeyReexport(served);
+		if (reexport) return reexport;
 	}
+	// consume-once: preserves ?mtime edit-pickup for re-imports
+	const walk = pendingGraphSources.get(served.servedPath);
+	pendingGraphSources.delete(served.servedPath);
+	const raw = walk ? walk.readSync(served.sourcePath) : fs.readFileSync(served.sourcePath, "utf8");
+	// A tag that no load of this module instance made keeps the importer's
+	// rules: relative imports carry the tag, resolved ones stay plain.
+	const tags: GraphSpecifierTags =
+		served.load?.specifierTags ??
+		(served.tag === null
+			? untaggedRecordSpecifiers(served.sourcePath)
+			: { relative: served.tag, resolved: () => null });
+	return {
+		contents: rewriteLegacyExtensionSource(raw, served.sourcePath, tags, walk),
+		loader: getLoader(served.sourcePath),
+	};
+}
 
-	if (synchronousSourcePaths.size > 0) {
-		const alternation = [...synchronousSourcePaths].map(value => RegExp.escape(value)).join("|");
-		const filter = new RegExp(`^(?:${alternation})(?:\\?mtime=\\d+)?$`);
-		const hookId = Bun.hash(`${entryRealPath}\0sync-source\0${[...synchronousSourcePaths].join("\0")}`).toString(36);
-		Bun.plugin({
-			name: `omp:legacy-pi-ext:${hookId}`,
-			setup(build) {
-				build.onLoad({ filter, namespace: "file" }, args => {
-					const queryIndex = args.path.indexOf("?mtime=");
-					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
-					const source = synchronousModuleSources.get(sourcePath);
-					if (source === undefined) {
-						throw new Error(`Missing pre-rewritten synchronous extension source: ${sourcePath}`);
-					}
-					return { contents: source, loader: getLoader(sourcePath) };
-				});
-			},
-		});
+/**
+ * Whether the hook serves `served` as a CommonJS module, else as an ES module.
+ * Two walks can give one file two kinds: a package's `module` entry imports
+ * it, and another file reaches it by its own path or requires it; a walk
+ * gives its own entry the kind of an ES module unless its extension says
+ * CommonJS, and another walk reaches that file by its package's
+ * `"type": "commonjs"`; an edit gives it ES module syntax. Bun runs only the
+ * first hook whose filter matches a path, and the hooks stay for the process
+ * ({@link installExtensionGraphHook}), so that hook serves every load of the
+ * file, and each walk keeps its own kinds: a path that names a load whose
+ * graph holds the file takes that load's kind ({@link GraphFiles.commonJs});
+ * a path under an untagged marker takes the kind that the marker names
+ * ({@link UNTAGGED_COMMONJS_QUERY}), the kind that the graph whose rewrite
+ * wrote the path gives the file. Any other path comes from code that the
+ * loader did not write (host code, or a `require` that no load owns): it is
+ * an ES module where a load reaches the file's plain path itself
+ * ({@link plainPathModules}), else it takes the kind that the in-flight load
+ * that tags the file gives it ({@link inFlightLoadTagging}), whose record it
+ * shares, else the kind that the walk which last prepared the file gives it,
+ * as its untagged record does ({@link isUntaggedGraphCommonJs}).
+ */
+function servesCommonJs(served: ServedGraphModule): boolean {
+	const { sourcePath, load, mark } = served;
+	if (load?.graph.modules.has(sourcePath)) return load.graph.commonJs.has(sourcePath);
+	if (mark) return mark === "commonjs";
+	if (plainPathModules.has(realpathOrSelf(sourcePath))) return false;
+	const tagging = inFlightLoadTagging(sourcePath);
+	return tagging ? tagging.graph.commonJs.has(sourcePath) : isUntaggedGraphCommonJs(sourcePath);
+}
+
+/** Whether `value` is an object or a function: a value that a `WeakMap` can key. */
+function isObjectValue(value: unknown): value is object {
+	return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+/**
+ * A CommonJS module as Bun's synchronous object loader takes it: its
+ * `module.exports` as the default export, and each of its own properties but
+ * `default` as a named one.
+ */
+function commonJsObjectModule(moduleExports: unknown): { exports: Record<string, unknown>; loader: "object" } {
+	const moduleNamespace: Record<string, unknown> = Object.create(null);
+	moduleNamespace.default = moduleExports;
+	if (isObjectValue(moduleExports)) {
+		for (const key of Object.getOwnPropertyNames(moduleExports)) {
+			if (key !== "default") {
+				moduleNamespace[key] = Reflect.get(moduleExports, key);
+			}
+		}
 	}
-	return { asyncModules };
+	return { exports: moduleNamespace, loader: "object" };
+}
+
+/**
+ * A graph-owned CommonJS module as an object module, backed by the shared
+ * evaluator ({@link commonJsObjectModule}). A path under the CommonJS
+ * untagged marker is an untagged reach that a load's rewrite wrote: the
+ * untagged record, never an in-flight load's. Any other path goes by its tag
+ * or its plain path ({@link evaluateGraphCommonJsByPath}). It records the
+ * `module.exports` that it serves for the file, so that a later test of the
+ * plain path's `require.cache` entry tells this object module from an ES
+ * module's record ({@link isCommonJsPlainPathRecord}).
+ */
+function serveGraphCommonJsModule(served: ServedGraphModule): { exports: Record<string, unknown>; loader: "object" } {
+	const moduleExports =
+		served.mark === "commonjs"
+			? evaluateGraphCommonJs(served.sourcePath, undefined)
+			: evaluateGraphCommonJsByPath(served.sourcePath, served.load);
+	const realPath = realpathOrSelf(served.sourcePath);
+	if (isObjectValue(moduleExports)) {
+		servedCommonJsExports.set(moduleExports, realPath);
+	} else {
+		let primitives = servedCommonJsPrimitives.get(realPath);
+		if (!primitives) {
+			primitives = new Set();
+			servedCommonJsPrimitives.set(realPath, primitives);
+		}
+		primitives.add(moduleExports);
+	}
+	return commonJsObjectModule(moduleExports);
+}
+
+/**
+ * The serve of a path under the tag of a load of this module instance whose
+ * graph does not hold the file. A load's rewrite and its `require` give its
+ * tag only to a file that its walk holds, so code that the loader did not
+ * write made the path (host code, or a non-literal `import()` with the tag
+ * that a tagged module's `import.meta.url` carries): it gets what the file's
+ * plain path gives such code, and evaluates nothing of its own. A CommonJS
+ * record of the plain path ({@link isCommonJsPlainPathRecord}) gives an
+ * object module over the same `module.exports`; with no record of the path,
+ * a file that its plain path serves as CommonJS ({@link servesCommonJs})
+ * gives that serve; any other gives a re-export of the plain path, which
+ * shares its record.
+ */
+function servePlainPathRecord(served: ServedGraphModule) {
+	const realPath = realpathOrSelf(served.sourcePath);
+	const record = plainPathRecord(realPath);
+	if (record && isCommonJsPlainPathRecord(realPath, record)) {
+		return commonJsObjectModule(isEsModuleRecord(record) ? Reflect.get(record.exports, "default") : record.exports);
+	}
+	const plainPath: ServedGraphModule = { ...served, tag: null, load: undefined };
+	if (!record && servesCommonJs(plainPath)) return serveGraphCommonJsModule(plainPath);
+	return serveReexport(served.sourcePath, toGraphImportSpecifier(served.sourcePath, null));
+}
+
+/**
+ * Install one exact-path load hook for the paths of the current extension
+ * graph that no earlier hook of the entry covers. Each hook serves any load
+ * of its paths, so it reads the state of the load whose tag the served path
+ * carries, or, for a path with an untagged marker, takes the untagged record;
+ * and it serves each path as the kind that the path's load or marker gives
+ * the file ({@link servesCommonJs}), whatever kind the walk that installed it
+ * gave the file: an ES module at once ({@link serveGraphSourceModule}), a
+ * CommonJS module through the shared evaluator
+ * ({@link serveGraphCommonJsModule}). A path under the tag of a load whose
+ * graph does not hold the file gets the file's plain path
+ * ({@link servePlainPathRecord}).
+ */
+function installExtensionGraphHook(entryRealPath: string, modulePaths: ReadonlySet<string>): void {
+	const alternation = [...modulePaths].map(value => RegExp.escape(value)).join("|");
+	const filter = new RegExp(
+		`^(?:${alternation})(?:\\?mtime=\\d+|\\?${UNTAGGED_COMMONJS_QUERY}|\\?${UNTAGGED_QUERY})?$`,
+	);
+	const hookId = Bun.hash(`${entryRealPath}\0${[...modulePaths].join("\0")}`).toString(36);
+	Bun.plugin({
+		name: `omp:legacy-pi-ext:${hookId}`,
+		setup(build) {
+			build.onLoad({ filter, namespace: "file" }, args => {
+				const served = servedGraphModule(args.path);
+				if (served.load && !served.load.graph.modules.has(served.sourcePath)) return servePlainPathRecord(served);
+				return servesCommonJs(served) ? serveGraphCommonJsModule(served) : serveGraphSourceModule(served);
+			});
+		},
+	});
 }
 
 /**
  * Ensure every currently reachable extension source module has a load-time
- * rewrite hook. The entry graph can grow across reloads, so each call collects
- * the current graph and registers hooks for paths not covered by earlier loads.
+ * rewrite hook, and prepare one load of the graph. The entry graph can grow
+ * across reloads, so each call collects the current graph and registers hooks
+ * for paths not covered by earlier loads. A tagged load (`tag`) gets its own
+ * CommonJS definitions, which carry its tag on each target it tags, and is
+ * registered under its tag before its import, so concurrent loads never read
+ * each other's.
  *
- * Returns a clearable handle to drop cached sources that weren't consumed
- * during the initial load; `undefined` when no new modules were discovered.
+ * Returns a handle that drops what only the load's import reads, the walk's
+ * sources that import did not consume and the load-time CommonJS definitions,
+ * and ends the load's time in flight, and tells which untagged marker the
+ * entry's untagged import carries, if any: the entry is a file that an
+ * extension owns, and may be a CommonJS file ({@link untaggedMarks}). Every
+ * CommonJS evaluation stays ({@link CommonJsContext}). While a tagged load is
+ * in flight, the CommonJS record of the plain path of each file it tags that
+ * code no load owns made stays out of `require.cache`
+ * ({@link plainPathCommonJsRecords}).
+ *
+ * Once the hooks serve the graph, after every await of the preparation and
+ * before the load's import starts, in one step, each file of the graph takes
+ * this walk's files for its untagged record ({@link untaggedModuleGraphs}),
+ * and each file of the walk's own set joins {@link ownGraphModules}; an ES
+ * module that joins for the first time loses the `require.cache` entry of its
+ * plain path, unless it is in {@link plainPathModules}, where a native record
+ * of the path becomes its untagged record ({@link adoptNativePlainPathRecord}),
+ * or the hook evaluated that path's record before
+ * ({@link untaggedEvaluationKeys}), when the file joins
+ * {@link plainPathModules} and that record stays as its untagged record, or
+ * that record is a CommonJS one that stays host code's
+ * ({@link keptCommonJsPlainPaths}): the file's own facts, as this walk's
+ * analysis reads them, do not make it an ES module, and some walk holds it
+ * as CommonJS. Each ES module of the graph that the walk does not count as an
+ * extension's own and the load leaves untagged joins {@link plainPathModules},
+ * but one whose kind is open and whose plain path is host code's, which the
+ * load reaches by its marked key instead; one that joins for the first time
+ * loses that entry if the hook served its plain path as a re-export of a
+ * load's record ({@link taggedPlainPaths}), or if it holds host code's
+ * CommonJS record of an earlier version, which an edit that gave the file
+ * module syntax left there, and else a native record of the path becomes its
+ * untagged record.
  */
-async function ensureExtensionGraphHook(entryRealPath: string): Promise<{ clear(): void } | undefined> {
-	const {
-		modules: currentModules,
-		commonJsPaths,
-		cacheBustResolvedImportModules: discoveredCacheBustModules,
-		synchronousSourcePaths,
-	} = await collectExtensionModules(entryRealPath);
-	let cacheBustResolvedImportModules = extensionGraphCacheBustResolvedImportModules.get(entryRealPath);
-	if (!cacheBustResolvedImportModules) {
-		cacheBustResolvedImportModules = new Set<string>();
-		extensionGraphCacheBustResolvedImportModules.set(entryRealPath, cacheBustResolvedImportModules);
+async function ensureExtensionGraphHook(
+	entryRealPath: string,
+	tag: string | null,
+): Promise<{ clear(): void; readonly untaggedEntryMark: ExtensionModuleKind | undefined }> {
+	installNodeModuleHook();
+	const graph = await collectExtensionModules(entryRealPath);
+	const { modules: currentModules, commonJsModules, taggedModules } = graph;
+	// The graph's files, apart from the walk's sources, which the load drops.
+	const files: GraphFiles = {
+		modules: new Set(currentModules.keys()),
+		commonJs: new Set(commonJsModules.keys()),
+		own: graph.own,
+	};
+	// What the own facts of each ES module of the graph say of its kind, as the
+	// walk's analysis reads them, read before the one step below.
+	const ownKinds = new Map<string, ExtensionModuleKind | undefined>();
+	for (const modulePath of currentModules.keys()) {
+		if (!commonJsModules.has(modulePath)) ownKinds.set(modulePath, await ownModuleKind(graph.sources, modulePath));
 	}
-	for (const modulePath of discoveredCacheBustModules) {
-		cacheBustResolvedImportModules.add(modulePath);
-	}
-	for (const [modulePath, source] of currentModules) {
-		if (commonJsPaths.has(modulePath)) {
-			await prepareGraphCommonJsModule(modulePath, source);
-		}
-		if (synchronousSourcePaths.has(modulePath)) {
-			synchronousModuleSources.set(modulePath, source);
-		} else if (synchronousModuleSources.has(modulePath)) {
-			// The path lost its require() edges on this walk, but the permanent
-			// hooks installed while it was synchronous still serve it from this
-			// map — keep the pre-rewritten bytes fresh instead of serving the
-			// stale snapshot from the walk that flagged it.
-			synchronousModuleSources.set(modulePath, await rewriteLegacyExtensionSource(source, modulePath));
+	// An ES module of the graph whose kind is open and whose plain path is host
+	// code's: the load reaches it by its marked key, as a file that its walk
+	// counts as its own, and it does not join plainPathModules.
+	const reservesPlainPath = (modulePath: string): boolean =>
+		ownKinds.has(modulePath) &&
+		ownKinds.get(modulePath) === undefined &&
+		keptCommonJsPlainPaths.has(realpathOrSelf(modulePath));
+	const walkMarks = untaggedMarks(resolvedPath => files.commonJs.has(resolvedPath), graph.own);
+	const marks = (resolvedPath: string): ExtensionModuleKind | undefined =>
+		walkMarks(resolvedPath) ?? (reservesPlainPath(resolvedPath) ? "esm" : undefined);
+	const load: LegacyPiLoad | undefined =
+		tag === null
+			? undefined
+			: {
+					tag,
+					taggedModules,
+					graph: files,
+					specifierTags: {
+						relative: tag,
+						resolved: (_kind, resolvedPath) => (taggedModules.has(resolvedPath) ? tag : null),
+						load: tag,
+						marks,
+					},
+					commonJs: createCommonJsContext(),
+				};
+	// Each CommonJS module gets the shared untagged definition, and the load's
+	// own when the load tags the module.
+	for (const [modulePath, { references, bindings, untagged }] of commonJsModules) {
+		untaggedCommonJs.specifierTargets.set(modulePath, untagged.specifierTargets);
+		const untaggedDefinition = await prepareGraphCommonJsModule(untaggedCommonJs, modulePath, untagged.source);
+		if (!load?.taggedModules.has(modulePath)) continue;
+		const pinned = pinGraphCommonJsSource(
+			await graph.sources.read(modulePath),
+			modulePath,
+			references,
+			bindings,
+			load.specifierTags,
+		);
+		load.commonJs.specifierTargets.set(modulePath, pinned.specifierTargets);
+		if (pinned.source === untagged.source) {
+			// No target carries the tag: the definition is the same, and each
+			// context keeps its own cache of evaluations.
+			load.commonJs.definitions.set(modulePath, untaggedDefinition);
+		} else {
+			await prepareGraphCommonJsModule(load.commonJs, modulePath, pinned.source);
 		}
 	}
 	let hookedModules = extensionGraphHookModules.get(entryRealPath);
@@ -2680,43 +5766,117 @@ async function ensureExtensionGraphHook(entryRealPath: string): Promise<{ clear(
 		extensionGraphHookModules.set(entryRealPath, hookedModules);
 	}
 
-	const pendingModules = new Map<string, string>();
+	const pendingModules = new Set<string>();
 	const pendingCommonJsPaths = new Set<string>();
-	const pendingSynchronousSourcePaths = new Set<string>();
-	for (const [modulePath, source] of currentModules) {
+	for (const modulePath of currentModules.keys()) {
 		if (!hookedModules.has(modulePath)) {
-			pendingModules.set(modulePath, source);
-			if (commonJsPaths.has(modulePath)) {
+			pendingModules.add(modulePath);
+			if (commonJsModules.has(modulePath)) {
 				pendingCommonJsPaths.add(modulePath);
-			}
-			if (synchronousSourcePaths.has(modulePath)) {
-				pendingSynchronousSourcePaths.add(modulePath);
 			}
 		}
 	}
-	if (pendingModules.size === 0 && commonJsPaths.size === 0) {
-		return undefined;
-	}
-
-	let asyncModules = new Map<string, string>();
 	if (pendingModules.size > 0) {
-		({ asyncModules } = await installExtensionGraphHook(
-			entryRealPath,
-			pendingModules,
-			pendingCommonJsPaths,
-			pendingSynchronousSourcePaths,
-			cacheBustResolvedImportModules,
-		));
-		for (const modulePath of pendingModules.keys()) {
+		// When a walk that holds a file as CommonJS first installs a hook for it,
+		// a CommonJS record of it that `require.cache` holds is one that Bun made
+		// natively; an ES module's record there stays out
+		// ({@link plainPathCommonJsRecords}).
+		for (const modulePath of pendingCommonJsPaths) {
+			if (!plainPathCommonJsRecords.has(modulePath)) {
+				const record = plainPathRecord(realpathOrSelf(modulePath));
+				plainPathCommonJsRecords.set(modulePath, isEsModuleRecord(record) ? undefined : record);
+			}
+		}
+		installExtensionGraphHook(entryRealPath, pendingModules);
+		for (const modulePath of pendingModules) {
 			hookedModules.add(modulePath);
 		}
 	}
+	// The hooks serve every path of the graph now, so a reach of a plain path
+	// whose record this deletes calls them. Each file takes this walk's graph
+	// for its untagged record in the same step as it joins the sets below,
+	// after every await of the preparation, so that no serve or evaluation
+	// reads the walk's graph with the sets of before its joins.
+	for (const modulePath of currentModules.keys()) {
+		untaggedModuleGraphs.set(modulePath, files);
+		const realPath = realpathOrSelf(modulePath);
+		const isEsModule = !commonJsModules.has(modulePath);
+		if (!graph.own.has(realPath)) {
+			if (!isEsModule || load?.taggedModules.has(modulePath) || plainPathModules.has(realPath)) continue;
+			if (reservesPlainPath(modulePath)) continue;
+			// Host code's CommonJS record of a file that an edit has since given
+			// module syntax is of an earlier version.
+			if (keptCommonJsPlainPaths.has(realPath)) dropPlainPathRecord(modulePath, realPath);
+			plainPathModules.add(realPath);
+			if (taggedPlainPaths.delete(realPath)) setPlainPathRecord(realPath, undefined);
+			adoptNativePlainPathRecord(realPath);
+			continue;
+		}
+		if (ownGraphModules.has(realPath)) continue;
+		ownGraphModules.add(realPath);
+		if (!isEsModule) continue;
+		if (plainPathModules.has(realPath)) {
+			adoptNativePlainPathRecord(realPath);
+			continue;
+		}
+		// The hook evaluated the plain path's record while no walk counted the
+		// file as an extension's own, for host code or for a shared module that
+		// a walk which counts it as a package dependency prepared: that record
+		// stays as the file's untagged record, which the marked key re-exports.
+		if (untaggedEvaluationKeys.get(realPath) === "plain") {
+			plainPathModules.add(realPath);
+			continue;
+		}
+		// A CommonJS record of the plain path stays as host code's record of the
+		// path where the file's own facts leave it able to be CommonJS and some
+		// walk holds it as CommonJS: the hook served it under such a walk, or such
+		// a walk found Bun's own record, one that a load which tags the file has
+		// set aside included. It steps aside while such a load is in flight, so
+		// that code no load owns gets that load's record. Any other record goes:
+		// a CommonJS one of a file whose own facts make it an ES module is of a
+		// version before an edit gave it module syntax.
+		const record = plainPathRecord(realPath) ?? plainPathCommonJsRecords.get(modulePath);
+		if (
+			ownKinds.get(modulePath) !== "esm" &&
+			isCommonJsPlainPathRecord(realPath, record) &&
+			(isEsModuleRecord(record) || plainPathCommonJsRecords.has(modulePath))
+		) {
+			plainPathCommonJsRecords.set(modulePath, record);
+			keptCommonJsPlainPaths.add(realPath);
+			continue;
+		}
+		dropPlainPathRecord(modulePath, realPath);
+	}
+	// Each ES module's walk-time source waits for the first `onLoad` of the path
+	// this load imports it under, so the import reads each file once.
+	const pendingKeys: string[] = [];
+	for (const modulePath of currentModules.keys()) {
+		if (commonJsModules.has(modulePath)) continue;
+		const key = withLoadTag(modulePath, load?.taggedModules.has(modulePath) ? load.tag : null, marks(modulePath));
+		pendingGraphSources.set(key, graph.sources);
+		pendingKeys.push(key);
+	}
+	if (load) {
+		legacyPiLoads.set(load.tag, load);
+		togglePlainPathCommonJsRecords(load, true);
+		inFlightLegacyPiLoads.add(load);
+	}
 	return {
+		untaggedEntryMark: marks(entryRealPath),
 		clear() {
-			asyncModules.clear();
-			for (const modulePath of commonJsPaths) {
-				commonJsModuleDefinitions.delete(modulePath);
-				commonJsModuleCache.delete(modulePath);
+			for (const key of pendingKeys) {
+				pendingGraphSources.delete(key);
+			}
+			for (const modulePath of commonJsModules.keys()) {
+				untaggedCommonJs.definitions.delete(modulePath);
+			}
+			if (load) {
+				inFlightLegacyPiLoads.delete(load);
+				togglePlainPathCommonJsRecords(load, false);
+				// The load's evaluations stay with it: an `import()` or `require()`
+				// under its tag after this gets the same `module.exports`. A module
+				// it never evaluated is rebuilt from disk then.
+				load.commonJs.definitions.clear();
 			}
 		},
 	};
@@ -2732,20 +5892,45 @@ async function ensureExtensionGraphHook(entryRealPath: string): Promise<{ clear(
  * rewrite ESM/TS sources and expose evaluated CommonJS namespaces directly.
  *
  * Each call re-evaluates the module graph so an edited extension is picked up
- * (`reload`, the default). With `reload: false` the entry and its relative
- * imports keep their plain paths, so Bun evaluates them once per process and
- * every importer shares them, as a native `import()` would.
+ * (`reload`, the default): the entry and the files the load tags
+ * ({@link taggedGraphModules}) are imported under a `?mtime=<tag>` unique to the
+ * call, and every import or `require()` of such a file in the load carries it,
+ * so each source file has one module record per load. With `reload: false` no
+ * file carries a tag, so Bun evaluates each one once per process and every
+ * load that reaches it untagged shares it, as a native `import()` would. Each
+ * untagged reach that the loader writes of a CommonJS file or of a file that
+ * the load's walk counts as an extension's own (the entry, and each file a
+ * path of relative and `#imports` specifiers reaches from it) carries the
+ * untagged marker of its kind ({@link GraphSpecifierTags.marks}): a CommonJS
+ * file's `require.cache` key shows `?omp-untagged-commonjs`, and such an ES
+ * module shows `?omp-untagged` in its `import.meta.url` and its stack frames,
+ * unless its plain path's record came first: one that a load whose walk
+ * counts it as a package dependency reached, one that the hook made before
+ * any walk counted the file as an extension's own, or one that Bun made
+ * before any hook served the file and that a walk which counts the file as a
+ * package dependency keeps, as its plain path and the marked key are then
+ * one record ({@link untaggedKeyReexport}, {@link adoptNativePlainPathRecord});
+ * otherwise, where no load writes its plain key, its plain path re-exports a
+ * load's record ({@link serveOwnModulePlainPath}), or keeps the CommonJS
+ * record that code no load owns made of it ({@link keptCommonJsPlainPaths}).
+ * A package dependency whose kind is open (a `.js` or `.jsx` file with
+ * neither module nor CommonJS syntax, in a package with no `type`) and whose
+ * plain path keeps such a record carries `?omp-untagged` too; every other
+ * package dependency keeps its plain path.
  */
 export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
 	// `import.meta.url`. Resolve symlinks here too (macOS `/var`→`/private/var`,
 	// `bun link`/pnpm installs) so the rewrite filter matches the path Bun
 	// actually hands the hook.
-	const entryRealPath = await realpathOrSelf(path.resolve(resolvedPath));
+	const entryRealPath = realpathOrSelf(path.resolve(resolvedPath));
 	// The entry is imported by its real path, so that is the one Bun must read.
 	if (!isBundledVirtualSpecifier(entryRealPath)) await assertBunCanImport(entryRealPath);
 	await ensureLegacyPiOverridesReady();
-	const pendingSources = await ensureExtensionGraphHook(entryRealPath);
+	// The tag comes before the graph's preparation: the load's CommonJS
+	// definitions embed it.
+	const tag = options.reload === false ? null : nextLegacyPiLoadTag();
+	const preparedLoad = await ensureExtensionGraphHook(entryRealPath, tag);
 	try {
 		// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
 		// Use the raw filesystem path so Bun keys the `?mtime` suffix as part of
@@ -2754,13 +5939,12 @@ export async function loadLegacyPiModule(resolvedPath: string, options: { reload
 		const entrySpecifier = isBundledVirtualSpecifier(entryRealPath)
 			? toImportSpecifier(entryRealPath)
 			: stripWindowsExtendedLengthPathPrefix(entryRealPath);
-		if (options.reload === false) return await import(entrySpecifier);
-		return await import(`${entrySpecifier}?mtime=${nextLegacyPiLoadTag()}`);
+		return await import(withLoadTag(entrySpecifier, tag, preparedLoad.untaggedEntryMark));
 	} finally {
-		// Drop whatever the initial import didn't consume: graph modules only
-		// reached by lazy dynamic imports must be read from disk at their actual
-		// import time, not served from this load-time snapshot.
-		pendingSources?.clear();
+		// Drop what only this import reads: graph modules only reached by lazy
+		// dynamic imports must be read from disk at their actual import time,
+		// not served from this load-time snapshot.
+		preparedLoad.clear();
 	}
 }
 
