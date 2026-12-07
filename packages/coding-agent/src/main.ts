@@ -31,6 +31,7 @@ import {
 	validateGoalStartup,
 	validateRestoreLaunch,
 	validateRestorePrompt,
+	validateSessionIdLaunch,
 	validateToolNames,
 } from "./cli/args";
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
@@ -1853,6 +1854,7 @@ export async function runRootCommand(
 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
 		if (isInteractive) claimTerminal();
 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
+		validateSessionIdLaunch(parsedArgs);
 		validateGoalLaunch(parsedArgs, isInteractive);
 		validateRestoreLaunch(parsedArgs, isInteractive);
 		// An argv prompt is settled only by the post-extension reparse; fail early only when unambiguous.

@@ -28,6 +28,7 @@ import {
 	type SessionOrigin,
 	resolveSessionLeafId,
 } from "./session-entries";
+import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import { visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
@@ -1495,11 +1496,13 @@ async function findUnlistedSessionContinuation(
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
 	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const globalToo = !sessionDir || options.allowGlobalFallback === true;
+	const exactOnly = options.exactId === true || CANONICAL_SESSION_ID_RE.test(prefix);
 	for (const scope of globalToo ? ["local", "global"] : ["local"]) {
 		const files =
 			scope === "local" ? storage.listFilesSync(localDir, `*_${prefix}*.jsonl`) : await findSessionFiles(prefix);
 		for (const file of files) {
-			if (!parseSessionFileName(file)?.id.startsWith(prefix)) continue;
+			const id = parseSessionFileName(file)?.id;
+			if (!(exactOnly ? id === prefix : id?.startsWith(prefix))) continue;
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
 			if (continuation) return continuation;
 		}
@@ -2015,9 +2018,6 @@ export async function findSessionFiles(idPrefix: string, sessionsRoot: string = 
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
 }
 
-/** The one form a caller-chosen session id may take: a lowercase UUID. */
-const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
 /** A caller-chosen id for a new session that is not a lowercase UUID, or that a session already carries. */
 export class SessionIdError extends Error {
 	constructor(message: string) {
@@ -2032,7 +2032,7 @@ export class SessionIdError extends Error {
  * @throws SessionIdError naming the malformed id.
  */
 export function assertSessionIdFormat(sessionId: string): void {
-	if (!SESSION_ID_RE.test(sessionId)) {
+	if (!CANONICAL_SESSION_ID_RE.test(sessionId)) {
 		throw new SessionIdError(`Session id ${JSON.stringify(sessionId)} is not a lowercase UUID.`);
 	}
 }
@@ -2116,10 +2116,25 @@ function sessionMatchesResumeArg(session: SessionInfo, sessionArg: string): bool
 	return fileSessionId.startsWith(normalizedArg);
 }
 
+/**
+ * The session a resume key selects in one scope's listing: the one whose id is the key,
+ * else (unless `exactId`) the first whose id or file name starts with it. An exact id
+ * wins over a prefix match, and a key that is a full session id matches only exactly,
+ * so it never opens another session whose id extends it.
+ */
+function findResumeMatch(sessions: SessionInfo[], sessionArg: string, exactId: boolean): SessionInfo | undefined {
+	const normalizedArg = sessionArg.toLowerCase();
+	const exact = sessions.find(session => session.id.toLowerCase() === normalizedArg);
+	if (exact || exactId || CANONICAL_SESSION_ID_RE.test(normalizedArg)) return exact;
+	return sessions.find(session => sessionMatchesResumeArg(session, sessionArg));
+}
+
 /** Controls cross-directory fallback for resumable session lookup. */
 export interface ResolveResumableSessionOptions {
 	/** Search default global session buckets after the active/custom session directory misses. */
 	allowGlobalFallback?: boolean;
+	/** Match only a session whose id is the key, never one whose id or file name starts with it. */
+	exactId?: boolean;
 }
 
 function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions): value is SessionStorage {
@@ -2142,7 +2157,7 @@ export async function resolveResumableSession(
 	const resolvedOptions = isSessionStorage(storageOrOptions) ? options : storageOrOptions;
 	const localSessionDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const localSessions = await scanSessionDir(localSessionDir, storage, true);
-	const localMatch = localSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
+	const localMatch = findResumeMatch(localSessions, sessionArg, resolvedOptions.exactId === true);
 	if (localMatch) {
 		return { session: localMatch, scope: "local" };
 	}
@@ -2152,7 +2167,7 @@ export async function resolveResumableSession(
 	}
 
 	const globalSessions = await scanAllSessions(storage);
-	const globalMatch = globalSessions.find(session => sessionMatchesResumeArg(session, sessionArg));
+	const globalMatch = findResumeMatch(globalSessions, sessionArg, resolvedOptions.exactId === true);
 	if (!globalMatch) {
 		return undefined;
 	}

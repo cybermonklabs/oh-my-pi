@@ -446,7 +446,7 @@ With an argument:
 2. Else `resolveResumableSession(...)` searches:
    - current scope (`SessionManager.list(cwd, sessionDir)`)
    - global sessions (`SessionManager.listAll()`) only when no explicit `sessionDir` was provided
-3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`.
+3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it. A value that is a full session id (a lowercase UUID) matches only exactly, in every scope, so it never opens another session whose id extends it.
 4. When nothing matches, the resolver (`resolveResumeTarget`) looks in the same scopes for a `<timestamp>_<sessionId>.jsonl` file whose name matches but which no longer reads as a session (the listing skips it), and takes the copy that continues it (see below). Otherwise resolution fails with `Session "<value>" not found.`
 
 Both forms then follow the session's continuations (`findSessionContinuation`, through `resolveResumeTarget` for a key): when its conversation went on in another file of the same directory (a sibling whose header names it in `continuationOf`), the copy with the newest turn opens instead, unless the named file has turns of its own that copy lacks, and a notice names both files. A file that no longer holds the session its generated `<timestamp>_<sessionId>.jsonl` name records was replaced under that session (conflict recovery leaves it as it found it); resume then opens the copy that continues the named session, when one exists. That applies to a path whose file no longer parses, and to a key that matched only the file name (the file holds another session) or found an unlisted file in step 4. A path whose file holds another session opens that session; a file without a generated name records no session id and is never taken as replaced.
@@ -468,6 +468,29 @@ The same enterability policy applies to picker selections. A missing direct path
 fails with `Session "<path>" not found.`; an existing empty file or malformed
 non-empty headers fail closed without modifying the file, unless the file was
 replaced under a session that went on in a sibling (see above).
+
+## CLI `--session-id`
+
+`--session-id <uuid>` opens the saved session with that id as `--resume <uuid>`
+does, or starts a new session under it when none exists. A launcher can record the
+id before starting and pass the same id on later launches. The value must be a
+lowercase UUID (`8-4-4-4-12` hex digits). Any other value, or the flag with no
+value, is a usage error raised while parsing arguments, before a session is opened,
+forked or imported.
+
+`normalizeSessionIdArg()` uses `resolveExplicitSessionId()` to check the current
+project first, then other project buckets. With `--session-dir`, only a session in
+that directory can be reopened; an id taken elsewhere is refused. `--fork` and
+`--no-session` always start a session under the given id and refuse an id already
+in use. A live session's ownership lease reserves its id even before its first
+write. A refused launch changes neither a session file nor the terminal's
+last-session record. New sessions retain normal lazy persistence: creation claims
+the id and records a fresh terminal breadcrumb; the session file is written when
+the session acquires content or persistence is requested.
+
+`--session-id` cannot accompany `--resume`/`-r`/`--session`, `--restore`,
+`--continue`/`-c`, `--from-claude` or `--from-codex`. It is also refused in ACP mode
+(`--mode acp`, `omp acp`), which starts a session for each client request.
 
 ## CLI `--restore`
 
@@ -538,7 +561,7 @@ session's turn and every running subagent, foreground or background, are cut off
 rather than stopped. It then flushes postmortem cleanup and stdout and relaunches
 the CLI. `restartArgv()` preserves launch configuration flags but strips original
 prompts/`@file` positionals and one-shot session selectors (`--session`,
-`--resume`, `--restore`, `--continue`, `--fork`, and foreign imports). The relaunch
+`--resume`, `--restore`, `--continue`, `--fork`, `--session-id`, and foreign imports). The relaunch
 puts `--restore <session-file>` right after the command, only when the session
 actually exists on disk, so the
 new process goes on with what the teardown cut off exactly as it would after a
