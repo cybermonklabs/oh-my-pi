@@ -717,7 +717,10 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
 	}
 	// Observe without taking the lease: a roster probe must not make a
 	// concurrent owner's claim fail and divert its next write to a sibling.
-	return isSessionLeaseHeld(id) === true ? "elsewhere" : "free";
+	// A lock this process cannot probe (`null`, logged with this path) says
+	// nothing about the journal: keep the answer every caller had before the
+	// probe existed rather than hide a transcript behind a broken lock directory.
+	return isSessionLeaseHeld(id, sessionPath) === true ? "elsewhere" : "free";
 }
 
 /**
@@ -774,12 +777,16 @@ export function tryAcquireSessionLease(sessionId: string): FileLockHandle | null
  * Whether a process, this one included, holds a session's ownership lease,
  * observed without taking it, so it never makes a concurrent claim fork the
  * session (see `isFileLockHeld`). `null` when
- * the lease cannot be probed. Never throws.
+ * the lease cannot be probed; when the caller passes the journal's
+ * `sessionPath`, a debug log records the failure with that path. Never throws.
  */
-export function isSessionLeaseHeld(sessionId: string): boolean | null {
+export function isSessionLeaseHeld(sessionId: string, sessionPath?: string): boolean | null {
 	try {
 		return isFileLockHeld(sessionLeasePath(sessionId, false));
-	} catch {
+	} catch (err) {
+		if (sessionPath !== undefined) {
+			logger.debug("Session ownership lease probe failed", { sessionPath, error: toError(err).message });
+		}
 		return null;
 	}
 }
