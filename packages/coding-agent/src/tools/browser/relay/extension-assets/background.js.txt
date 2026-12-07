@@ -393,7 +393,10 @@ async function dial() {
   socket.onopen = () => {
     reconnectDelay = RECONNECT_MIN_MS;
     setBadge(true);
-    buildHello().then((hello) => post(hello));
+    buildHello().then((hello) => {
+      if (socket.readyState === WebSocket.OPEN)
+        socket.send(JSON.stringify(hello));
+    });
     clearInterval(pingTimer ?? undefined);
     pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
   };

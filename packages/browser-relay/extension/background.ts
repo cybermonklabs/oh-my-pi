@@ -342,7 +342,11 @@ async function dial(): Promise<void> {
 	socket.onopen = () => {
 		reconnectDelay = RECONNECT_MIN_MS;
 		void setBadge(true);
-		void buildHello().then(hello => post(hello));
+		// The hello describes this connection as it opened: send it on this socket only, never on one dialed since, where
+		// it would arrive after that socket's own, newer hello.
+		void buildHello().then(hello => {
+			if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(hello));
+		});
 		clearInterval(pingTimer ?? undefined);
 		pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
 	};
