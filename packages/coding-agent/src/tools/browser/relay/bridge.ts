@@ -717,8 +717,9 @@ export class RelayBridge {
 	 * The extension sent those before it read the hello's `tabs`, which already shows them: applied over it, they would
 	 * bring back a tab closed since, or an old URL. The later ones describe changes `tabs` may lack, and the debugger
 	 * events come from attachments that outlived the extension's previous socket. An older extension's hello has no
-	 * count: then every event applies. The hello runs this before it retires the tabs its list omits, so their sessions
-	 * still get their events.
+	 * count: then every event applies. The hello runs this after its attachment bookkeeping and before it retires
+	 * anything, so the sessions of the tabs its list omits or shows discarded, and the children of a tab it shows
+	 * unattached, still get their events.
 	 */
 	#applyEarlyEvents(socket: RelaySocket, superseded = 0): void {
 		const early = this.#earlyEvents.get(socket);
@@ -818,13 +819,23 @@ export class RelayBridge {
 			tab.closing = true;
 			omitted.push(key);
 		}
+		// First the attachment bookkeeping, which retires nothing: a detach the extension sent after its ownership probe,
+		// replayed below, then still wins over the hello's `attachedTabIds`, and no attach the replay starts is reset.
+		const listed: Array<{ tab: TabState; wasAttached: boolean }> = [];
 		for (const tab of this.#tabs.values()) {
 			if (tab.instanceId !== instanceId || !seen.has(tab.tabId)) continue;
-			const wasAttached = tab.attached;
+			listed.push({ tab, wasAttached: tab.attached });
 			tab.attached = attachedNow.has(tab.tabId);
 			tab.attaching = null;
 			tab.cancelAttach = null;
 			tab.attachCancelled = false;
+		}
+		// Then the events sent before the hello, while every session and child they were sent to is still there.
+		this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot);
+		// Only then retire what the hello shows gone, from the tabs as the replay left them.
+		for (const { tab, wasAttached } of listed) {
+			// The replay may have removed the tab.
+			if (this.#tabs.get(tab.tabKey) !== tab) continue;
 			if (!tab.attached) this.#forgetChildren(tab);
 			if (tab.discarded) {
 				// Retire held sessions now; revival will reannounce and attach the tab.
@@ -856,9 +867,6 @@ export class RelayBridge {
 				});
 			}
 		}
-		// After the attachments, so that a detach the extension sent after its ownership probe wins over the hello's
-		// `attachedTabIds`, and before the omitted tabs go.
-		this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot);
 		for (const key of omitted) this.#onTabRemoved(key);
 		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile or
 		// the id now names another page.
