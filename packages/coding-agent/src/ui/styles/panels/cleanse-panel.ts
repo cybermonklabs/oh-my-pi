@@ -75,8 +75,14 @@ defineRolePainter("col", "omp.cleanse.live", (node, cx): Block => {
 				const props = propsOf<TspAgentProps>(lane);
 				const task = plainText(props.task);
 				const age = formatDuration(props.stats?.age ?? 0, "short");
+				const activity = props.retry
+					? theme.fg(
+							"warning",
+							`retrying · ${props.retry.attempt}/${props.retry.max}${props.retry.error ? `: ${props.retry.error}` : ""}`,
+						)
+					: dim("starting");
 				rows.push(
-					`${theme.fg("warning", frame)} ${theme.style("strong", props.name)} ${task} ${dim("·")} ${dim("starting")} ${dim(`· ${age}`)}`,
+					`${theme.fg("warning", frame)} ${theme.style("strong", props.name)} ${task} ${dim("·")} ${activity} ${dim(`· ${age}`)}`,
 				);
 			}
 			continue;

@@ -88,7 +88,14 @@ describe("assistant message block error rendering", () => {
 			stopReason: "error",
 			errorMessage: "529 overloaded",
 			errorDisplayMessage: "529 overloaded\nraw-http-request=/home/user/dump.json",
-			retryRecovery: { kind: "auto-retry", status: "recovered", attempt: 1, recovery: "plain", note: "retried" },
+			retryRecovery: {
+				kind: "auto-retry",
+				status: "recovered",
+				attempt: 1,
+				recoveredAt: "2026-07-04T00:00:00.000Z",
+				recovery: "plain",
+				note: "retried",
+			},
 		});
 		const model: AssistantMessageModel = {
 			message: signal(value),

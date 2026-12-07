@@ -68,11 +68,14 @@ test("cleanse terminal and native retry rows show the provider reason and clear 
 			const env = staticEnvironment(loadThemeSync("dark"));
 			const rows = paintNode(env, live!, 160).rows.map(stripEscapes).join("\n");
 			const native = JSON.stringify(describeTree(live!, env));
-			expect(rows).toContain("400 Your credit balance is too low");
+			expect(rows).toContain("retrying · 3/10: 400 Your credit balance is too low");
 			expect(rows).not.toContain("invalid_request_error");
 			expect(native).toContain(`"error":"400 ${reason}"`);
 			expect(native).not.toContain("invalid_request_error");
 			run.agentProgress("CleanseA", { ...progress, retryState: undefined });
+			const recoveredRows = paintNode(env, nodes()[0]!, 160).rows.map(stripEscapes).join("\n");
+			expect(recoveredRows).toContain("starting");
+			expect(recoveredRows).not.toContain(reason);
 			expect(JSON.stringify(describeTree(nodes()[0]!, env))).not.toContain(reason);
 		} finally {
 			dispose();

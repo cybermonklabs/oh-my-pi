@@ -34,7 +34,7 @@ describe("pinned error banner after the retry budget runs out", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(async () => {
-		await initTheme(false);
+		initTheme({ watch: false });
 		tempDir = TempDir.createSync("@pi-retry-banner-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
