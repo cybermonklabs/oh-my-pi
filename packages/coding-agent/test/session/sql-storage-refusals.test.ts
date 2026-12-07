@@ -33,7 +33,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { stopStatsDashboard } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/stats-dashboard";
 import * as activityClient from "@oh-my-pi/pi-coding-agent/stats/activity-client";
 import * as ternPage from "@oh-my-pi/pi-coding-agent/tools/browser/tern/user-page";
 import * as openUtils from "@oh-my-pi/pi-coding-agent/utils/open";
@@ -281,11 +280,7 @@ for (const kind of ["file", "sql"] as const) {
 				},
 			});
 
-			try {
-				await executeBuiltinSlashCommand("/stats", { ctx });
-			} finally {
-				stopStatsDashboard();
-			}
+			await executeBuiltinSlashCommand("/stats", { ctx });
 
 			if (refuses) {
 				expect(errors).toEqual([

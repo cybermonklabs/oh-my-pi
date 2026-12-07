@@ -213,10 +213,13 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 	const raw = new SQL(url);
 	const table = `omp_rewrite_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
 	const client = new HeldSqlClient(raw);
-	client.holdQueryPrefix = `UPDATE ${table} SET content`;
+	client.holdQueryPrefix = `INSERT INTO ${table} (path, content, mtime_ms, title,`;
 	const close = async (): Promise<void> => {
 		client.allowReplace.resolve();
-		if (adapter !== "sqlite") await raw.unsafe(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+		if (adapter !== "sqlite") {
+			await raw.unsafe(`DROP TABLE IF EXISTS ${table}_parts`).catch(() => undefined);
+			await raw.unsafe(`DROP TABLE IF EXISTS ${table}`).catch(() => undefined);
+		}
 		await raw.end();
 	};
 	try {
@@ -230,7 +233,6 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 		manager.appendMessage({ role: "user", content: "before rewrite", timestamp: Date.now() });
 		await manager.flush();
 		await storage.drain();
-		const placeholder = adapter === "postgres" ? "$1" : "?";
 		return {
 			client,
 			storage,
@@ -238,8 +240,8 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			sessionFile,
 			failures,
 			/** A full write of the table's rows, stated against a size or not; an append never runs it. */
-			fullWrite: new RegExp(`^(UPDATE ${table} SET content|INSERT INTO ${table} \\(path, content, mtime_ms, title)`),
-			append: new RegExp(`^INSERT INTO ${table} \\(path, content, mtime_ms\\) VALUES`),
+			fullWrite: new RegExp(`^INSERT INTO ${table} \\(path, content, mtime_ms, title,`),
+			append: new RegExp(`^(?:WITH s AS \\()?INSERT INTO ${table} \\(path, content, mtime_ms, byte_len\\) VALUES`),
 			/**
 			 * Edit an entry in place and start `rewriteEntries()` (as `#markPendingRetryErrors` does); once its full write
 			 * is held at the store, record {@link WAITING_ENTRY}. Returns the rewrite, its rejection swallowed.
@@ -265,10 +267,7 @@ async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
 			},
 			/** Counts of each text in the stored row (read past the storage index) and whether it matches the journal. */
 			async check(texts: string[]) {
-				const rows = (await raw.unsafe(`SELECT content FROM ${table} WHERE path = ${placeholder}`, [
-					sessionFile,
-				])) as Array<{ content: string }>;
-				const body = rows[0]?.content ?? "";
+				const body = (await readStoredSession(raw, table, sessionFile, adapter)) ?? "";
 				const ids = body
 					.split("\n")
 					.filter(line => line.length > 0)

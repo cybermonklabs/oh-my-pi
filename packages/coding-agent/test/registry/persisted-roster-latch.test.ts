@@ -40,7 +40,10 @@ const SLOW_WITH_INIT = `${header("slow")}\n${header("pad", { pad: "x".repeat(8 *
 function spyOnStat(file: string, fault: { code?: string; gate?: Promise<void>; active?: () => boolean }): void {
 	if (fault.code) {
 		const stat = FileSessionStorage.prototype.statSync;
-		vi.spyOn(FileSessionStorage.prototype, "statSync").mockImplementation(function (target) {
+		vi.spyOn(FileSessionStorage.prototype, "statSync").mockImplementation(function (
+			this: FileSessionStorage,
+			target,
+		) {
 			if (target === file && (fault.active?.() ?? true)) {
 				throw Object.assign(new Error(`${fault.code}: ${file}`), { code: fault.code });
 			}
@@ -74,7 +77,11 @@ async function roster(files: Record<string, string>) {
 	for (const file in files) await Bun.write(at(file), files[file]);
 	const readdirs: string[] = [];
 	const list = FileSessionStorage.prototype.listFilesSync;
-	vi.spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (dir, pattern) {
+	vi.spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (
+		this: FileSessionStorage,
+		dir,
+		pattern,
+	) {
 		if (pattern === "*.jsonl") readdirs.push(dir);
 		return list.call(this, dir, pattern);
 	});

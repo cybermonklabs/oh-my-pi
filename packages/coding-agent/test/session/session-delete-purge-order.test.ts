@@ -11,7 +11,11 @@ import {
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { createFakeRedis } from "../helpers/session-dirs-2";
@@ -91,31 +95,27 @@ function failOnceRemoveBackend(sessionPath: string, initial: string): SessionSto
 async function createFailingSqlStorage(fault: { deletePath?: string; afterCommit?: boolean }) {
 	const raw = new SQL("sqlite::memory:");
 	sqlClients.push(raw);
-	const guardUnsafe = (
-		target: { unsafe(query: string, values?: unknown[]): Promise<unknown> },
-		query: string,
-		values?: unknown[],
-	) => {
+	const guardUnsafe = async (target: SqlSessionStorageTransaction, query: string, values?: unknown[]) => {
 		const targetPath = fault.deletePath;
 		if (targetPath !== undefined && query.startsWith("DELETE") && values?.[0] === targetPath) {
-			return Promise.reject(new Error(`sql delete failed for ${targetPath}`));
+			throw new Error(`sql delete failed for ${targetPath}`);
 		}
-		return target.unsafe(query, values);
+		const result = await target.unsafe(query, values);
+		if (query === "COMMIT" && fault.afterCommit) {
+			fault.afterCommit = false;
+			throw new Error("sql commit reply lost");
+		}
+		return result;
 	};
 	const client: SqlSessionStorageClient = {
 		options: raw.options,
 		unsafe: (query, values) => guardUnsafe(raw, query, values),
-		async transaction(callback) {
-			const result = await raw.transaction(tx =>
+		transaction(callback) {
+			return raw.transaction(tx =>
 				callback({
 					unsafe: (query, values) => guardUnsafe(tx, query, values),
 				}),
 			);
-			if (fault.afterCommit) {
-				fault.afterCommit = false;
-				throw new Error("sql commit reply lost");
-			}
-			return result;
 		},
 	};
 	return { raw, storage: await SqlSessionStorage.create({ client }) };

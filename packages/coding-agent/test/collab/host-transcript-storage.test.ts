@@ -7,6 +7,7 @@
  */
 import { SQL } from "bun";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost, TRANSCRIPT_READ_CAP } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -136,6 +137,13 @@ describe("collab host transcript fetch storage", () => {
 		const id = `Sub-${kind}-${crypto.randomUUID()}`;
 		const sessionFile = dir.join("main", `${id}.jsonl`);
 		await storage.writeText(sessionFile, text);
+		const file: Record<string, string> = {};
+		if (kind === "file") {
+			const stat = await fs.stat(sessionFile, { bigint: true });
+			for (const field of ["dev", "ino", "birthtimeNs"] as const) {
+				if (stat[field] > 0n) file[field] = String(stat[field]);
+			}
+		}
 		const registry = AgentRegistry.global();
 		const ref = registry.register({ id, displayName: id, kind: "sub", session: null, sessionFile });
 		cleanups.push(() => {
@@ -146,26 +154,36 @@ describe("collab host transcript fetch storage", () => {
 		const welcome = await guest.nextFrame();
 		if (welcome.t !== "welcome") throw new Error(`expected welcome, got ${welcome.t}`);
 		let reqId = 0;
-		return async (fromByte: number) => {
-			guest.socket.send({ t: "fetch-transcript", reqId: ++reqId, agentId: id, fromByte });
-			const reply = await guest.nextFrame();
-			if (reply.t !== "transcript") throw new Error(`expected transcript, got ${reply.t}`);
-			return reply;
+		return {
+			file,
+			async fetchPage(fromByte: number) {
+				guest.socket.send({ t: "fetch-transcript", reqId: ++reqId, agentId: id, fromByte });
+				const reply = await guest.nextFrame();
+				if (reply.t !== "transcript") throw new Error(`expected transcript, got ${reply.t}`);
+				return reply;
+			},
 		};
 	}
 
 	for (const kind of ["file", "sql"] as const) {
 		it(`serves the bytes of a transcript held by ${kind} storage`, async () => {
 			const text = `${JSON.stringify({ type: "session", id: "sub", cwd: "/tmp" })}\n${JSON.stringify({ type: "message", content: "héllo 😀" })}\n`;
-			const fetchPage = await serve(kind, text);
+			const { fetchPage, file } = await serve(kind, text);
 
-			expect(await fetchPage(0)).toEqual({ t: "transcript", reqId: 1, text, newSize: Buffer.byteLength(text) });
+			expect(await fetchPage(0)).toEqual({
+				t: "transcript",
+				reqId: 1,
+				text,
+				newSize: Buffer.byteLength(text),
+				file,
+			});
 			// A guest caught up to the end gets nothing new and the size it already has.
 			expect(await fetchPage(Buffer.byteLength(text))).toEqual({
 				t: "transcript",
 				reqId: 2,
 				text: "",
 				newSize: Buffer.byteLength(text),
+				file,
 			});
 		});
 
@@ -174,7 +192,7 @@ describe("collab host transcript fetch storage", () => {
 			// three bytes into a character.
 			const line = `${JSON.stringify({ type: "message", content: "😀".repeat(4_000) })}\n`;
 			const text = line.repeat(Math.ceil((TRANSCRIPT_READ_CAP * 1.5) / Buffer.byteLength(line)));
-			const fetchPage = await serve(kind, text);
+			const { fetchPage } = await serve(kind, text);
 
 			const first = await fetchPage(0);
 			expect(first.error).toBeUndefined();

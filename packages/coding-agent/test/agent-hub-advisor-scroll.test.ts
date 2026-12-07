@@ -226,7 +226,7 @@ describe("AgentTranscriptViewer", () => {
 		// `data.byteLength`, not the pre-race `stat.size`, so the next poll doesn't replay it.
 		const baselineStat = agentTranscriptSource.stat(file);
 		const realStat = agentTranscriptSource.stat;
-		const realReadFrom = agentTranscriptSource.readFrom;
+		const realReadFrom = reads.getMockImplementation()!;
 		let raceArmed = true;
 		const statSpy = vi
 			.spyOn(agentTranscriptSource, "stat")

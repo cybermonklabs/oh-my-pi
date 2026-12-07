@@ -338,7 +338,6 @@ describe("subagent runs routed into pooled workers", () => {
 			id: "InlineStorage",
 			agent: AGENT,
 			message: "again",
-			structured: false,
 		});
 		expect(followUp.output).toBe("pong");
 		await AgentLifecycleManager.global().park("InlineStorage");
