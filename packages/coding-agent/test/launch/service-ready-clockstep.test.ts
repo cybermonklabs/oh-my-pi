@@ -1,6 +1,8 @@
 // Readiness deadlines use the platform's monotonic clock. Real daemon IPC and real
 // waits are required here: fake timers would not exercise a wall-clock step.
 import { expect, it, spyOn, vi } from "bun:test";
+import * as os from "node:os";
+import { Process } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import * as daemonClients from "../../src/daemon/client";
 import type { DaemonClient, DaemonOp, DaemonResult, OpenResult } from "../../src/daemon/protocol";
@@ -117,9 +119,11 @@ it("does not cut a service's ready wait across a forward step with a broker that
 }, 30_000);
 
 /**
- * Replaces a service that ignores TERM, ready once its trap is set, with one that never becomes ready: the replace takes
- * the broker's 2 s stop grace before the KILL, all before the new service's launch. Returns how long the second start
- * took from its request. With `released`, the start answers lose `launchedMsAgo`, as a released broker's do.
+ * Replaces a running service with one that never becomes ready: the replace takes the daemon's 2 s stop grace before
+ * the KILL, all before the new service's launch. Once ready, the replaced service is stopped (`SIGSTOP`): its process
+ * shell cannot run the `SIGTERM` handler that cancels its command, so the daemon's TERM stays pending through the grace.
+ * Returns how long the second start took from its request. With `released`, the start answers lose `launchedMsAgo`, as
+ * a released broker's do.
  */
 async function replaceTakes(session: ToolSession, client: DaemonClient, released: boolean): Promise<number> {
 	if (released) {
@@ -133,18 +137,16 @@ async function replaceTakes(session: ToolSession, client: DaemonClient, released
 		);
 	}
 	const neverInterrupted = new AbortController();
-	const ignoring = await startService(
+	const replaced = await startService(
 		session,
-		{
-			name: NAME,
-			command: "trap '' TERM; echo armed; sleep 600",
-			pty: false,
-			ready: { log: "armed", timeout: 60 },
-		},
+		{ name: NAME, command: "echo armed; sleep 600", pty: false, ready: { log: "armed", timeout: 60 } },
 		undefined,
 		neverInterrupted.signal,
 	);
-	expect(ignoring.readyTimedOut).toBe(false);
+	expect(replaced.readyTimedOut).toBe(false);
+	const replacedPid = replaced.daemon.pids[0];
+	if (replacedPid === undefined) throw new Error("the replaced service has no pid");
+	expect(Process.fromPid(replacedPid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
 	const requested = performance.now();
 	const outcome = await startService(
 		session,
@@ -162,16 +164,26 @@ async function replaceTakes(session: ToolSession, client: DaemonClient, released
 
 // At least the 2 s stop and then the whole 3 s wait; a wait counted from the request ends about 1 s after the launch,
 // 3 s after the request. 50 ms is the timers' own slack.
+// Not on Windows: it has no stopped state, and its native kill terminates whatever the signal (the Windows
+// `Process::kill` in `crates/shell/src/proctree.rs`), so no real service makes the replace stop take the grace there.
 const STOP_THEN_WAIT_MS = 2_000 + 3_000 - 50;
 
-it("counts a service's ready wait from its launch: the stop of the service it replaces does not use it up", async () => {
-	await withDaemon(async (session, client) => {
-		expect(await replaceTakes(session, client, false)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
-	});
-}, 30_000);
+it.skipIf(process.platform === "win32")(
+	"counts a service's ready wait from its launch: the stop of the service it replaces does not use it up",
+	async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, false)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	},
+	30_000,
+);
 
-it("counts a service's ready wait from its launch with a broker that does not say when it launched", async () => {
-	await withDaemon(async (session, client) => {
-		expect(await replaceTakes(session, client, true)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
-	});
-}, 30_000);
+it.skipIf(process.platform === "win32")(
+	"counts a service's ready wait from its launch with a broker that does not say when it launched",
+	async () => {
+		await withDaemon(async (session, client) => {
+			expect(await replaceTakes(session, client, true)).toBeGreaterThanOrEqual(STOP_THEN_WAIT_MS);
+		});
+	},
+	30_000,
+);

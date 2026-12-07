@@ -547,12 +547,23 @@ async function terminateDaemonTree(
 /**
  * Stop a process the daemon adopted rather than launched: TERM its tree, then SIGKILL its whole
  * family. Its process group is never signalled as such: unlike a launched unit's process it need
- * not lead one, and the group it is in may be its launcher's.
+ * not lead one, and the group it is in may be its launcher's. A refused family kill fails the stop;
+ * one whose walk could not read the whole family is tolerated only once the pinned process exits
+ * within `timeoutMs`.
  */
 async function terminateAdopted(target: Process, timeoutMs: number): Promise<void> {
 	signalDaemonTree(target, os.constants.signals.SIGTERM, String(target.pid));
 	if (await target.waitForExit({ timeoutMs })) return;
-	killProcessFamily([target.pid]);
+	try {
+		killProcessFamily([target.pid]);
+	} catch (error) {
+		const message = errorMessage(error);
+		if (!message.includes(PARTLY_SIGNALLED) || !(await target.waitForExit({ timeoutMs }))) throw error;
+		logger.warn("Daemon stopped, but part of its process family could not be read", {
+			name: String(target.pid),
+			error: message,
+		});
+	}
 }
 
 function defaultProcPolicy(proc: ProcSpec, hold: UnitPolicy["hold"] | undefined): UnitPolicy {

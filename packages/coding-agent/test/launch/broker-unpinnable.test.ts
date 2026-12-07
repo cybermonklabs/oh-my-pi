@@ -181,7 +181,7 @@ describe("daemon with a detached service it cannot pin", () => {
 			await expectRunningUnpinned(daemon, pid, "stopping");
 			daemon.pinnable.now = true;
 			const settled = await waitForExit(daemon.client);
-			expect({ state: settled.state, pid: settled.pids[0] }).toEqual({ state: "exited", pid: undefined });
+			expect({ state: settled.state, pid: settled.pids.at(0) }).toEqual({ state: "exited", pid: undefined });
 			// Killed: it no longer runs (a zombie not yet reaped counts as ended).
 			await untilNotRunning(pid);
 		});
@@ -198,7 +198,7 @@ describe("daemon with a detached service it cannot pin", () => {
 			// Once the mark reads again, a refresh pins the process and kills it.
 			daemon.pinnable.markless = false;
 			const settled = await waitForExit(daemon.client);
-			expect({ state: settled.state, pid: settled.pids[0] }).toEqual({ state: "exited", pid: undefined });
+			expect({ state: settled.state, pid: settled.pids.at(0) }).toEqual({ state: "exited", pid: undefined });
 			await untilNotRunning(pid);
 		});
 	}, 20_000);
@@ -391,7 +391,7 @@ describe("daemon with a non-detached service of a previous daemon it cannot pin"
 				// Once a refresh pins it, it is killed through the pin, and the record is reaped.
 				daemon.pinnable.now = true;
 				const reaped = await waitForExit(daemon.client);
-				expect({ state: reaped.state, pid: reaped.pids[0], exitReason: reaped.exitReason }).toEqual(REAPED);
+				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
 				await orphan.exited;
 				expect(orphan.signalCode).toBe("SIGTERM");
 			},
@@ -422,7 +422,7 @@ describe("daemon with a non-detached service of a previous daemon it cannot pin"
 				orphan.kill("SIGKILL");
 				await orphan.exited;
 				const reaped = await waitForExit(daemon.client);
-				expect({ state: reaped.state, pid: reaped.pids[0], exitReason: reaped.exitReason }).toEqual(REAPED);
+				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
 			},
 		);
 	}, 20_000);

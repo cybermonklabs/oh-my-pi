@@ -74,7 +74,9 @@ pub struct Process {
 #[allow(clippy::use_self, reason = "napi return types must name the exported class")]
 impl Process {
 	/// Open a stable process reference from a PID: `null` when the process is
-	/// gone, or cannot be pinned (no descriptor left, `pidfd_open` blocked).
+	/// gone, or cannot be read to pin it (no descriptor left). Where
+	/// `pidfd_open` is unavailable (`ENOSYS`, or `EPERM` from a seccomp or LSM
+	/// filter), the process is pinned by its start time instead.
 	#[napi]
 	pub fn from_pid(pid: i32) -> Option<Process> {
 		core_process::Process::from_pid(pid).map(Self::from_inner)
