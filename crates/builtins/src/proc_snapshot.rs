@@ -421,10 +421,11 @@ mod proc_snapshot {
 			self.stat.state
 		}
 
-		/// Whether this is an exited process its parent has not reaped yet, read
-		/// from the snapshot alone.
+		/// Whether the snapshot shows this process as exited, with no fresh read
+		/// of `/proc`: not yet reaped by its parent (`Z`), or being released
+		/// (`X`, dead). See `has_exited`.
 		pub const fn is_zombie(&self) -> bool {
-			self.stat.state == 'Z'
+			has_exited(&self.stat)
 		}
 
 		pub const fn start_time(&self) -> u64 {
@@ -574,14 +575,19 @@ mod proc_snapshot {
 	}
 
 	/// Whether `stat`, a fresh read of a process, is still the process that
-	/// started at `start_time` and has not exited. A zombie (`Z`) has exited,
-	/// and so has a process in state `X` (dead): its parent's wait took the
-	/// zombie, or nobody waits for it, and it is being released
+	/// started at `start_time` and has not exited (`has_exited`).
+	fn still_runs(stat: &Stat, start_time: u64) -> bool {
+		stat.start_time == start_time && !has_exited(stat)
+	}
+
+	/// Whether the process that `stat` reads has exited. A zombie (`Z`) has
+	/// exited, and so has a process in state `X` (dead): its parent's wait took
+	/// the zombie, or nobody waits for it, and it is being released
 	/// (`task_state_array` in fs/proc/array.c; `wait_task_zombie` and
 	/// `exit_notify` in kernel/exit.c). gVisor writes `X (dead)` for its dead
 	/// tasks too (pkg/sentry/kernel/task_sched.go).
-	fn still_runs(stat: &Stat, start_time: u64) -> bool {
-		stat.start_time == start_time && !matches!(stat.state, 'Z' | 'X')
+	const fn has_exited(stat: &Stat) -> bool {
+		matches!(stat.state, 'Z' | 'X')
 	}
 
 	fn status_ids(pid: i32, prefix: &str) -> Option<(u32, u32)> {
@@ -619,24 +625,28 @@ mod proc_snapshot {
 
 	#[cfg(test)]
 	mod tests {
-		use super::{parse_stat, still_runs};
+		use super::{ProcInfo, parse_stat, still_runs};
 
 		fn stat_line(state: &str) -> String {
 			format!("4242 (sleep) {state} 1 4242 4242 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0\n")
 		}
 
 		/// A process read between its parent's wait and its release shows `X`
-		/// (dead). It has exited, as a zombie has, so `status` reports it
-		/// `Exited`, not `Running`.
+		/// (dead). It has exited, as a zombie has: `status` reports it `Exited`,
+		/// not `Running`, and a snapshot reports it a zombie, so `pkill`'s guard
+		/// does not count it among the processes to signal.
 		#[test]
 		fn a_dead_process_has_exited() {
+			let snapshot = |stat| ProcInfo { pid: 4242, stat, args: Vec::new(), uid: None, gid: None };
 			for state in ["X", "Z"] {
 				let stat = parse_stat(&stat_line(state)).expect("parses");
 				assert!(!still_runs(&stat, 987_654), "state {state} reads as running");
+				assert!(snapshot(stat).is_zombie(), "a snapshot reads state {state} as not exited");
 			}
 			let running = parse_stat(&stat_line("R")).expect("parses");
 			assert!(still_runs(&running, 987_654), "the control: a running process");
 			assert!(!still_runs(&running, 987_655), "the control: another process at the pid");
+			assert!(!snapshot(running).is_zombie(), "the control: a running process in a snapshot");
 		}
 	}
 }
