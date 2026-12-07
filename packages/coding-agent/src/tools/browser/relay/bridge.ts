@@ -245,7 +245,10 @@ class TabState {
 	detaching: Promise<void> | null = null;
 	/** A successful attach completed after the most recently requested relay detach. */
 	reattachedAfterDetach = false;
-	/** The relay asked the extension to close this tab (`Target.closeTarget`); its coming detach is not Chrome's own. */
+	/**
+	 * The relay asked the extension to close this tab (`Target.closeTarget`), or a hello's tab list showed it closed: its
+	 * coming detach is not Chrome's own.
+	 */
 	closing = false;
 	/** Tab-wide switches whose last change never reached the extension (its socket was down or the send failed). */
 	readonly unsettledSwitches = new Set<TabWideSwitch>();
@@ -642,7 +645,6 @@ export class RelayBridge {
 		}
 		if (msg.t === "hello") {
 			this.#onHello(socket, msg);
-			this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot);
 			return;
 		}
 		const instanceId = this.#socketInstance.get(socket);
@@ -715,7 +717,8 @@ export class RelayBridge {
 	 * The extension sent those before it read the hello's `tabs`, which already shows them: applied over it, they would
 	 * bring back a tab closed since, or an old URL. The later ones describe changes `tabs` may lack, and the debugger
 	 * events come from attachments that outlived the extension's previous socket. An older extension's hello has no
-	 * count: then every event applies.
+	 * count: then every event applies. The hello runs this before it retires the tabs its list omits, so their sessions
+	 * still get their events.
 	 */
 	#applyEarlyEvents(socket: RelaySocket, superseded = 0): void {
 		const early = this.#earlyEvents.get(socket);
@@ -807,20 +810,16 @@ export class RelayBridge {
 			seen.add(snap.tabId);
 			this.#onTabUpsert(snap, instanceId, { silent: true });
 		}
+		// The tabs the list omits are closed: they keep their sessions until the events sent before the hello reach
+		// them, and their own detach is the close's, nothing to adopt again.
+		const omitted: string[] = [];
 		for (const [key, tab] of this.#tabs) {
 			if (tab.instanceId !== instanceId || seen.has(tab.tabId)) continue;
-			this.#onTabRemoved(key);
-		}
-		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile or
-		// the id now names another page.
-		for (const [key, url] of this.#closeOnHello) {
-			if (!key.startsWith(`${inst.code}:`)) continue;
-			this.#closeOnHello.delete(key);
-			const closed = this.#tabs.get(key);
-			if (closed?.url === url) void this.#closeTab(key, closed.tabId, inst).catch(() => undefined);
+			tab.closing = true;
+			omitted.push(key);
 		}
 		for (const tab of this.#tabs.values()) {
-			if (tab.instanceId !== instanceId) continue;
+			if (tab.instanceId !== instanceId || !seen.has(tab.tabId)) continue;
 			const wasAttached = tab.attached;
 			tab.attached = attachedNow.has(tab.tabId);
 			tab.attaching = null;
@@ -856,9 +855,25 @@ export class RelayBridge {
 					}
 				});
 			}
-			// A tab the hello brings that no client was told about, such as one a browser opened before its
-			// extension connected, is announced now: no later change has to happen for Puppeteer to see it.
-			if (!tab.announced && this.#eligible(tab)) this.#announceTab(tab);
+		}
+		// After the attachments, so that a detach the extension sent after its ownership probe wins over the hello's
+		// `attachedTabIds`, and before the omitted tabs go.
+		this.#applyEarlyEvents(socket, msg.tabEventsBeforeSnapshot);
+		for (const key of omitted) this.#onTabRemoved(key);
+		// Close the tabs whose close failed while this browser was offline, unless the user closed them meanwhile or
+		// the id now names another page.
+		for (const [key, url] of this.#closeOnHello) {
+			if (!key.startsWith(`${inst.code}:`)) continue;
+			this.#closeOnHello.delete(key);
+			const closed = this.#tabs.get(key);
+			if (closed?.url === url) void this.#closeTab(key, closed.tabId, inst).catch(() => undefined);
+		}
+		// A tab the hello brings that no client was told about, such as one a browser opened before its extension
+		// connected, is announced now: no later change has to happen for Puppeteer to see it.
+		for (const tab of this.#tabs.values()) {
+			if (tab.instanceId === instanceId && !tab.announced && !tab.discarded && this.#eligible(tab)) {
+				this.#announceTab(tab);
+			}
 		}
 		// An attach in flight when the old socket went away lost Chrome's answer, and no auto-attaching client heard of
 		// it: attach those tabs again, or, where Chrome attached before its answer was lost, announce that attachment.

@@ -10,6 +10,7 @@
  * and re-dials after Chrome reaps it while disconnected.
  */
 import {
+	ALREADY_ATTACHED,
 	DOWNLOADS_PROTOCOL_VERSION,
 	EXTENSION_RELOAD_PROTOCOL_VERSION,
 	type ExtToRelayMessage,
@@ -178,6 +179,13 @@ async function restoreGroups(): Promise<void> {
 
 /** How many tab events each socket has sent; its hello says how many of them came before it read the tabs. */
 const tabEventsSent = new WeakMap<WebSocket, number>();
+/**
+ * Orders moments that run in different tasks: an activation firing, and a socket's tab query answering. Each takes the
+ * next number where it runs, and the worker runs one task or reaction at a time, so the smaller number came first.
+ */
+let moment = 0;
+/** The moment each socket's tab query answered (see {@link buildHello}). */
+const tabsReadAt = new WeakMap<WebSocket, number>();
 
 function post(msg: ExtToRelayMessage): void {
 	if (ws?.readyState !== WebSocket.OPEN) return;
@@ -220,12 +228,14 @@ async function setBadge(connected: boolean): Promise<void> {
 
 /** The hello that `socket` sends: the tabs, and which of them this extension's debugger holds. */
 async function buildHello(socket: WebSocket): Promise<ExtToRelayMessage> {
-	// The tab events the socket sent before Chrome answered the query are older than its answer. Count them in the
-	// answer's own reaction, a microtask: no tab listener can post first, since each runs in a task of its own.
+	// The tab events the socket sent before Chrome answered the query are older than its answer. Count them, and mark
+	// the moment, in the answer's own reaction, a microtask: no tab listener can post first, since each runs in a task
+	// of its own.
 	let tabEventsBeforeSnapshot = 0;
 	const [tabs, targets] = await Promise.all([
 		chrome.tabs.query({}).then(tabs => {
 			tabEventsBeforeSnapshot = tabEventsSent.get(socket) ?? 0;
+			tabsReadAt.set(socket, ++moment);
 			return tabs;
 		}),
 		chrome.debugger.getTargets(),
@@ -262,8 +272,10 @@ async function runRpc(msg: Extract<RelayToExtMessage, { t: "rpc" }>, origin: Web
 				await (msg.clearForeignFrames ? pastForeignFrames(msg.tabId, attach) : attach());
 			} catch (error) {
 				// An attach whose socket closed still runs, and can attach after a newer socket's hello read the tab as
-				// unattached: Chrome then refuses the relay's retry of it. Take that attachment, which is ours when the
-				// probe answers. Where the probe fails, as on a tab only another debugger holds, Chrome's refusal stands.
+				// unattached: Chrome then refuses the relay's retry as already attached. Take that attachment when the probe
+				// shows it is this extension's. Every other refusal stands, one by policy among them, and so does this one
+				// where the probe fails, as on a tab only another debugger holds.
+				if (!ALREADY_ATTACHED.test(String(error))) throw error;
 				const ours = await probeDebugger(msg.tabId).then(
 					() => true,
 					() => false,
@@ -438,7 +450,13 @@ chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
+	const activatedAt = ++moment;
 	void chrome.tabs.get(tabId).then(tab => {
+		// The report goes out after Chrome answers, which can be after the socket's hello read the tabs and after events
+		// newer than that list. A list read after the activation already shows it: the report would only bring back
+		// what Chrome read when it answered. Sent before the list is read, it counts toward the hello like any event.
+		const readAt = ws ? tabsReadAt.get(ws) : undefined;
+		if (readAt !== undefined && readAt > activatedAt) return;
 		const snap = snapshot(tab);
 		if (snap) post({ t: "tabUpdated", tab: snap });
 	}).catch(() => {

@@ -8,10 +8,10 @@
 - Fixed the relay dropping the tab changes the extension sends while its hello is on its way, which left a tab closed in that moment listed or a tab opened in it missing
 - Fixed a hello from a connection the extension had already replaced arriving on the new connection after that connection's own hello, which made the relay drop the tabs opened in between
 - Fixed a tab whose attach was cut off by the extension reconnecting staying hidden as if Chrome had refused it, or listed but never attached; the relay now attaches it again at the next hello
-- Fixed the relay applying a tab change the extension sent before its hello read the tabs on top of that newer list, which could list and announce a tab closed since, or bring back an old URL; the hello now says how many of its connection's tab changes came before it read the tabs, and the relay applies only the later ones
-- Fixed the relay dropping the debugger events and detaches the extension sends while its hello is on its way, which kept a tab the user had just detached listed as attached and lost page events of a debugger session that outlived the extension's connection
+- Fixed the relay applying a tab change the extension sent before its hello read the tabs on top of that newer list, which could list and announce a tab closed since, or bring back an old URL; the hello now says how many of its connection's tab changes came before it read the tabs, and the relay applies only the later ones, while the extension drops its report of a tab activation that list already shows when Chrome's answer about the tab comes after it
+- Fixed the relay dropping the debugger events and detaches the extension sends while its hello is on its way, which kept a tab the user had just detached listed as attached and lost page events of a debugger session that outlived the extension's connection, including those of a tab closed before the hello read the tabs, whose sessions now get them before the tab goes
 - Fixed an attach cut off by a lost extension connection failing with a bare "Cannot attach to tab"; the error now says the relay lost the extension's socket, apart from Chrome refusing the tab
-- Fixed a tab hidden as refused when an attach cut off by the extension reconnecting still attached it after the new hello, and the relay's retry then met that attachment; the extension now takes its own attachment instead of failing
+- Fixed a tab hidden as refused when an attach cut off by the extension reconnecting still attached it after the new hello, and the relay's retry then met that attachment; the extension now takes its own attachment when Chrome refuses the retry as already attached, and any other refusal still stands
 
 ## [18.18.2] - 2026-11-08
 
