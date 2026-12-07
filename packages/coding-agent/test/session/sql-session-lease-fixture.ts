@@ -16,7 +16,7 @@ import {
 	type SqlSessionStorageOptions,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -886,11 +886,23 @@ export class LeaseProcess implements AsyncDisposable {
 		return JSON.parse(line) as LeaseProcessReport;
 	}
 
+	/**
+	 * Ends stdin and awaits the child's exit within {@link ROW_GUARD_MS}; only past that bound does it kill the child
+	 * and throw. A real hang fails first through the row's own timeout.
+	 */
 	async [Symbol.asyncDispose](): Promise<void> {
 		if (this.#child.exitCode !== null || this.#child.signalCode !== null) return;
 		this.#child.stdin.end();
-		const exited = await Promise.race([this.#child.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
-		if (!exited) this.#child.kill("SIGKILL");
-		await this.#child.exited;
+		const timeout = new Error(`lease process ${this.#child.pid} exit timed out`);
+		try {
+			await withTimeout(this.#child.exited, ROW_GUARD_MS, timeout);
+		} catch (error) {
+			if (error !== timeout) throw error;
+			this.#child.kill("SIGKILL");
+			await this.#child.exited;
+			throw new Error(
+				`lease process ${this.#child.pid} did not exit within ${ROW_GUARD_MS} ms of the end of its stdin`,
+			);
+		}
 	}
 }
