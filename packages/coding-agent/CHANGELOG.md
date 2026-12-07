@@ -22,6 +22,11 @@
 
 ### Fixed
 
+- Task calls accept blank optional `model` and `outputSchema` placeholders, and a blank `task` beside real `steps`, without losing real selectors stored on internal argument objects ([#18149](https://github.com/can1357/oh-my-pi/pull/18149) by [@sjawhar](https://github.com/sjawhar))
+- A subagent started early while a batch `task` call is still streaming is no longer cancelled and run a second time under a `-2` name because a later item in the same call left a field blank ([#18149](https://github.com/can1357/oh-my-pi/pull/18149) by [@sjawhar](https://github.com/sjawhar))
+- A batch `task` call that sets `isolated` at the top level is refused and told to set `tasks[].isolated`, instead of silently starting its subagents unisolated and then running them a second time ([#18149](https://github.com/can1357/oh-my-pi/pull/18149) by [@sjawhar](https://github.com/sjawhar))
+- A `task` call whose `name` or `agent` is not a string reports the shape instead of failing with a `TypeError` ([#18149](https://github.com/can1357/oh-my-pi/pull/18149) by [@sjawhar](https://github.com/sjawhar))
+
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

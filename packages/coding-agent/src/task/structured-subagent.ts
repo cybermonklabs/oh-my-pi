@@ -347,6 +347,14 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 	}
 }
 
+/** Only blank strings and arrays containing nothing but blank strings are ordinary task placeholders. */
+export function isBlankModelPlaceholder(value: unknown): boolean {
+	return (
+		(typeof value === "string" && value.trim() === "") ||
+		(Array.isArray(value) && value.every(entry => typeof entry === "string" && entry.trim() === ""))
+	);
+}
+
 /** The per-call gate's refusal for `invocationKind` calls, or `undefined` when `task.perCallModel` allows them. */
 function perCallModelDisabledReason(settings: Settings, invocationKind: "task" | "eval"): string | undefined {
 	if (perCallModelEnabled(settings, invocationKind)) return undefined;

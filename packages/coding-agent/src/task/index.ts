@@ -54,10 +54,10 @@ import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
-import { repairTaskParams } from "./repair-args";
+import { copyTaskFields, repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
-	normalizeModelSelector,
+	isBlankModelPlaceholder,
 	renderSubagentUserPrompt,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
@@ -243,14 +243,30 @@ function createTaskModeError(text: string): AgentToolResult<TaskToolDetails> {
  * `schema` remains an eval-only alias and is rejected.
  */
 function validateShapeParams(batchEnabled: boolean, params: TaskParams): string | undefined {
-	if (Object.hasOwn(params, "schema")) {
+	// Presence here means "the caller named this field", so every test reads the value rather than
+	// `Object.hasOwn`: an own key holding `undefined` names nothing, and internal callers do produce
+	// them — `repairTaskParams` and `copyTaskFields` both materialize `context`/`tasks` that way, so a
+	// `hasOwn` test refuses a call that asked for nothing. `guardBatchAgent` in ./types tests `agent`
+	// the same way for the same reason, before undeclared-key deletion.
+	//
+	// Two presence tests are deliberately NOT value tests. `#resultParams` reads
+	// `Object.hasOwn(params, "outputSchema")` because `resolveSchema` in ./structured-subagent tests
+	// presence the same way and the carrying chain (`resolveSpawnItems`, `spawnParamsFor`) uses `in`:
+	// an own `outputSchema: undefined` is how a caller says "no schema, and ignore the agent's own",
+	// and converting it would desynchronise the two and hand that agent's schema back to a caller
+	// that said none. `copyTaskFields`' is on its destination and controls preservation, not refusal.
+	// `schema` is not declared on `TaskParams`; it is the stale alias a caller may still send.
+	if ((params as { schema?: unknown }).schema !== undefined) {
 		return "The task tool uses `outputSchema`; rename the stale `schema` field.";
 	}
-	if (batchEnabled && params.tasks !== undefined && Object.hasOwn(params, "agent")) {
+	if (batchEnabled && params.tasks !== undefined && params.agent !== undefined) {
 		return "Top-level `agent` is not part of the batch shape. Set `tasks[].agent` instead.";
 	}
 	if (batchEnabled && params.tasks !== undefined && params.model !== undefined) {
 		return "Top-level `model` is not part of the batch shape. Set `tasks[].model` instead.";
+	}
+	if (batchEnabled && params.tasks !== undefined && params.isolated !== undefined) {
+		return "Top-level `isolated` is not part of the batch shape. Set `tasks[].isolated` instead.";
 	}
 	if (!batchEnabled) {
 		const disallowed = (["tasks", "context"] as const).filter(field => params[field] !== undefined);
@@ -308,6 +324,27 @@ function validateTaskInput(item: TaskItem | undefined, label: string, stepsEnabl
 		: `${label} is missing \`task\`. Every task needs complete, self-contained instructions.`;
 }
 
+/**
+ * Reject a `name` or `agent` that is not a string, before anything trims or interpolates one.
+ *
+ * That is safe to skip for a validated call, but `lenientArgValidation` means a call whose wire
+ * schema fails arrives raw, with nothing coerced — and `.trim()` on a `name: 123` threw a
+ * `TypeError` out of the tool instead of reporting the shape. Both call shapes run this: the batch
+ * items reach it per item, the flat form as the whole call, because the throw is reachable from
+ * either and guarding only the shape that was reported would leave the other.
+ */
+function invalidScalarReason(item: TaskItem | undefined, label: string): string | undefined {
+	for (const field of ["name", "agent"] as const) {
+		const value: unknown = item?.[field];
+		if (value !== undefined && typeof value !== "string") {
+			// Truncated like every other place this file interpolates caller data: the value can be a
+			// whole array or object, and this string goes into the result the model reads.
+			return `${label} has an invalid \`${field}\`: expected a string, got ${truncateForPrompt(Bun.inspect(value))}.`;
+		}
+	}
+	return undefined;
+}
+
 function validateSpawnParams(
 	params: TaskParams,
 	batchEnabled: boolean,
@@ -327,7 +364,9 @@ function validateSpawnParams(
 		}
 		for (let i = 0; i < tasks.length; i++) {
 			const item = tasks[i];
-			const label = `Task ${i + 1}${item?.name ? ` (\`${item.name}\`)` : ""}`;
+			const label = `Task ${i + 1}${typeof item?.name === "string" && item.name ? ` (\`${item.name}\`)` : ""}`;
+			const scalarError = invalidScalarReason(item, label);
+			if (scalarError) return scalarError;
 			const inputError = validateTaskInput(item, label, stepsEnabled);
 			if (inputError) return inputError;
 			const effortError = validateEffort(item.effort, label);
@@ -337,6 +376,7 @@ function validateSpawnParams(
 		}
 		const seen = new Map<string, string>();
 		for (const item of tasks) {
+			// Non-string names were rejected above, so this trim is safe even on the lenient raw path.
 			const name = item.name?.trim();
 			if (!name) continue;
 			const key = name.toLowerCase();
@@ -355,6 +395,7 @@ function validateSpawnParams(
 		return "Missing `tasks`. Provide a `tasks` array (one subagent per item) with a shared `context`.";
 	}
 	return (
+		invalidScalarReason(params, "The call") ??
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
 		validateModel(params, "The call", settings)
@@ -416,6 +457,11 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 	if (item.isolated !== undefined) {
 		spawn.isolated = item.isolated;
 	} else if ("isolated" in params) {
+		// Flat-form only in practice: `validateShapeParams` refuses a top-level `isolated` on a batch
+		// call, so a batch spawn never reads it here. That refusal is also what keeps the speculative
+		// launcher and dispatch in agreement — the launcher plans each streamed prefix from a call it
+		// rebuilds as `{ context, tasks }`, which carries no top-level keys at all, so a value read
+		// from one here would be a value the launcher's plan could never have.
 		spawn.isolated = params.isolated;
 	}
 	return spawn;
@@ -428,35 +474,28 @@ interface SpawnPlan {
 	spawns: TaskParams[];
 }
 
-/** A present but blank `model` (see {@link normalizeModelSelector}): "use the agent's routing", not a selector. */
-function isEmptyModelPlaceholder(model: unknown): boolean {
-	return model !== undefined && normalizeModelSelector(model) === undefined;
-}
-
-/**
- * Drop empty `model` placeholders from the call and its batch items so they
- * route like an omitted model. Copy-on-write: the submitted arguments are
- * never mutated, and the same reference is returned when nothing changed.
- */
-function normalizeTaskModelPlaceholders(params: TaskParams): TaskParams {
-	const originalTasks = params.tasks;
-	let normalizedTasks: TaskItem[] | undefined;
-	if (Array.isArray(originalTasks)) {
-		for (let i = 0; i < originalTasks.length; i++) {
-			const item = originalTasks[i];
-			if (!isRecord(item) || !isEmptyModelPlaceholder(item.model)) continue;
-			normalizedTasks ??= originalTasks.slice();
-			const copy = { ...item };
-			delete copy.model;
-			normalizedTasks[i] = copy;
-		}
+/** Drop optional placeholders without losing inherited or non-enumerable task fields. */
+function withoutBlankFields<T extends TaskItem | TaskParams>(item: T): T {
+	const keys: Array<"model" | "outputSchema" | "task" | "steps"> = ["model", "outputSchema"];
+	const blankTask = typeof item.task === "string" && item.task.trim() === "";
+	const realSteps =
+		Array.isArray(item.steps) &&
+		item.steps.length > 0 &&
+		item.steps.every(step => typeof step === "string" && step.trim() !== "");
+	if (blankTask && realSteps) keys.push("task");
+	if (Array.isArray(item.steps) && item.steps.length === 0 && typeof item.task === "string") keys.push("steps");
+	let out = item;
+	for (const key of keys) {
+		const value = item[key];
+		const blank =
+			(typeof value === "string" && value.trim() === "") ||
+			(key === "model" && isBlankModelPlaceholder(value)) ||
+			(key === "steps" && Array.isArray(value) && value.length === 0);
+		if (!blank) continue;
+		if (out === item) out = copyTaskFields(item, {});
+		delete out[key];
 	}
-	const emptyRootModel = isEmptyModelPlaceholder(params.model);
-	if (!emptyRootModel && !normalizedTasks) return params;
-	const copy = { ...params };
-	if (emptyRootModel) delete copy.model;
-	if (normalizedTasks) copy.tasks = normalizedTasks;
-	return copy;
+	return out;
 }
 
 /**
@@ -471,7 +510,14 @@ function planSpawns(
 	defaultAgent: string,
 	settings: Settings,
 ): SpawnPlan | string {
-	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
+	const repaired = repairTaskParams(rawParams as TaskParams);
+	// Only object-shaped calls and items: anything else is left for the shape checks to reject.
+	const unblanked = isRecord(repaired) ? withoutBlankFields(repaired) : repaired;
+	const params = Array.isArray(unblanked.tasks)
+		? copyTaskFields(unblanked, {
+				tasks: unblanked.tasks.map(task => (isRecord(task) ? withoutBlankFields(task) : task)),
+			})
+		: unblanked;
 	const error =
 		validateShapeParams(batchEnabled, params) ?? validateSpawnParams(params, batchEnabled, stepsEnabled, settings);
 	if (error) return error;
@@ -731,10 +777,10 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		if (typeof params.name === "string" && params.name.trim()) {
 			lines.push(`Name: ${truncateForPrompt(params.name)}`);
 		}
-		if (typeof params.model === "string") {
+		if (typeof params.model === "string" && params.model.trim()) {
 			lines.push(`Model: ${truncateForPrompt(params.model)}`);
 		}
-		if (typeof params.task === "string") {
+		if (typeof params.task === "string" && params.task.trim()) {
 			lines.push(`Task:\n${truncateForPrompt(params.task)}`);
 		}
 		lines.push(...formatApprovalSteps(params.steps));
@@ -765,13 +811,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					lines.push(`Name: ${truncateForPrompt(firstTask.name)}`);
 				}
 				lines.push(`Agent: ${truncateForPrompt(effectiveAgent(firstTask))}`);
-				if ("task" in firstTask && typeof firstTask.task === "string") {
+				if ("task" in firstTask && typeof firstTask.task === "string" && firstTask.task.trim()) {
 					lines.push(`Task:\n${truncateForPrompt(firstTask.task)}`);
 				}
 				if (isRecord(firstTask)) lines.push(...formatApprovalSteps(firstTask.steps));
 			}
 			for (const [index, item] of tasks.entries()) {
-				if (isRecord(item) && typeof item.model === "string") {
+				if (isRecord(item) && typeof item.model === "string" && item.model.trim()) {
 					lines.push(`Task ${index + 1} model: ${truncateForPrompt(item.model)}`);
 				}
 			}
@@ -824,6 +870,18 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	#unwatchRemovedAgents: (() => void) | undefined;
 	readonly #launcher: TaskLauncher = {
 		spawns: args => {
+			// Returning `undefined` here means "this call is invalid": at finalize the launch session
+			// discards every run it already started, and dispatch then runs them all again — including
+			// an earlier, ordinary item that had already started and done work. A call carrying a
+			// placeholder is valid, so it must never take that branch, and removing the bail that made
+			// it is the whole of what this change does to speculation.
+			//
+			// This plans from the raw streamed arguments, as it does on `main`. Normalizing them to what
+			// dispatch will see was tried and reverted: validation is whole-call, so validating a prefix
+			// that is schema-valid on its own disagrees with a finished call whose lenient path fell
+			// back to raw, which cancelled an already-adopted child. That is a route this change would
+			// have *created*; the ones that remain are reachable with the launcher planning from raw,
+			// as it does here, and the PR body names them as the pre-existing class they belong to.
 			const plan = planSpawns(
 				args,
 				this.#isBatchEnabled(),

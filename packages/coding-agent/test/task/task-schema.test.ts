@@ -96,16 +96,30 @@ describe("task schema (single-spawn)", () => {
 });
 
 describe("task schema per-call model field", () => {
-	it("advertises model only as one string when per-call model is enabled", () => {
+	it("keeps model placeholders as arrays when per-call model is enabled", () => {
 		for (const batchEnabled of [false, true]) {
 			for (const isolationEnabled of [false, true]) {
 				const schema = getTaskSchema({ batchEnabled, isolationEnabled });
 				const wireSchema = JSON.stringify(schema.toJsonSchema());
 				expect(wireSchema).not.toContain('"model"');
-				const perCall = JSON.stringify(
-					getTaskSchema({ batchEnabled, isolationEnabled, perCallModel: true }).toJsonSchema(),
-				);
-				expect(perCall).toContain('"model":{"type":"string"}');
+				const perCallSchema = getTaskSchema({ batchEnabled, isolationEnabled, perCallModel: true });
+				const perCall = JSON.stringify(perCallSchema.toJsonSchema());
+				expect(perCall).not.toContain('"sourceSession"');
+				expect(perCall).toContain('"model"');
+				// Assert the value the schema *kept*, not merely that validation passed: with `"+": "delete"`
+				// a schema that does not declare `model` at all accepts every one of these and silently
+				// drops the key, so an acceptance-only assertion passes against the field this pins.
+				const kept = (model: unknown): unknown => {
+					const out = batchEnabled
+						? perCallSchema({ context: "c", tasks: [{ task: "x", solutionSpace: "c", model }] })
+						: perCallSchema({ task: "x", solutionSpace: "c", model });
+					expect(out instanceof type.errors).toBe(false);
+					const item = batchEnabled ? (out as { tasks: Array<{ model?: unknown }> }).tasks[0] : out;
+					return (item as { model?: unknown }).model;
+				};
+				expect(kept("openai/gpt-5.4")).toBe("openai/gpt-5.4");
+				expect(kept(["openai/gpt-5.4"])).toEqual(["openai/gpt-5.4"]);
+				expect(kept([])).toEqual([]);
 			}
 		}
 	});
