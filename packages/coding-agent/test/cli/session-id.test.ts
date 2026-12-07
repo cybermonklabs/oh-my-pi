@@ -3,7 +3,9 @@
  * session under it. It refuses, before any model call, while another live omp process has that
  * session open; it refuses a value that is not a canonical UUID, and pairs with no other session
  * flag. `--resume <id>` opens the session whose id is exactly that id before one whose id or file
- * name merely starts with it, and a whole id opens only the session whose id is that id.
+ * name merely starts with it, and a whole id opens only the session whose id is that id. A main
+ * session's file records the whole system prompt its model calls send, once per launch and again on
+ * each change (`main_system_prompt`).
  */
 import { afterAll, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -146,10 +148,17 @@ function messageText(content: unknown): string {
 
 /**
  * An OpenAI-compatible model for CLI launches whose agent directory is `agentDir` (model
- * `fake/fake-model`): it answers `pong`, and keeps the user messages of every request it gets.
+ * `fake/fake-model`): it answers its first `toolCalls` requests with a call of the `read` tool, and
+ * every other one with `pong`. It keeps the user messages of every request it gets, and the system
+ * prompt each request carries: its leading system and developer messages, joined with a blank line
+ * as a host that takes one system message gets them.
  */
-function startModel(agentDir: string): { requests: string[][]; [Symbol.dispose](): void } {
+function startModel(
+	agentDir: string,
+	{ toolCalls = 0 }: { toolCalls?: number } = {},
+): { requests: string[][]; systemPrompts: string[]; [Symbol.dispose](): void } {
 	const requests: string[][] = [];
+	const systemPrompts: string[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
@@ -163,7 +172,16 @@ function startModel(agentDir: string): { requests: string[][]; [Symbol.dispose](
 				messages?: Array<{ role?: string; content?: unknown }>;
 				stream?: boolean;
 			};
-			requests.push((body.messages ?? []).filter(m => m.role === "user").map(m => messageText(m.content)));
+			const messages = body.messages ?? [];
+			requests.push(messages.filter(m => m.role === "user").map(m => messageText(m.content)));
+			const firstTurn = messages.findIndex(m => m.role !== "system" && m.role !== "developer");
+			systemPrompts.push(
+				messages
+					.slice(0, firstTurn === -1 ? messages.length : firstTurn)
+					.map(m => messageText(m.content))
+					.join("\n\n"),
+			);
+			const callsTool = systemPrompts.length <= toolCalls;
 			const base = { id: "chatcmpl-fake", created: 0, model: "fake-model" };
 			const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
 			if (!body.stream) {
@@ -175,9 +193,18 @@ function startModel(agentDir: string): { requests: string[][]; [Symbol.dispose](
 				});
 			}
 			const chunk = { ...base, object: "chat.completion.chunk" };
+			const toolCall = {
+				index: 0,
+				id: `call_${systemPrompts.length}`,
+				type: "function",
+				function: { name: "read", arguments: JSON.stringify({ path: "notes.txt", i: "Reading notes" }) },
+			};
+			const delta = callsTool
+				? { role: "assistant", content: null, tool_calls: [toolCall] }
+				: { role: "assistant", content: "pong" };
 			const events = [
-				{ ...chunk, choices: [{ index: 0, delta: { role: "assistant", content: "pong" }, finish_reason: null }] },
-				{ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+				{ ...chunk, choices: [{ index: 0, delta, finish_reason: null }] },
+				{ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: callsTool ? "tool_calls" : "stop" }] },
 				{ ...chunk, choices: [], usage },
 			].map(event => `data: ${JSON.stringify(event)}\n\n`);
 			return new Response(`${events.join("")}data: [DONE]\n\n`, {
@@ -201,7 +228,7 @@ function startModel(agentDir: string): { requests: string[][]; [Symbol.dispose](
 			"",
 		].join("\n"),
 	);
-	return { requests, [Symbol.dispose]: () => server.stop(true) };
+	return { requests, systemPrompts, [Symbol.dispose]: () => server.stop(true) };
 }
 
 /** Every file under `dir` whose name is `name`, at any depth. */
@@ -882,4 +909,295 @@ describe("an archived session and a full id", () => {
 			});
 		}
 	}
+});
+
+describe("the system prompt a main session's model calls send, in its session file", () => {
+	const APPENDED = "Appended by the launch: answer in one word.";
+	/** What the in-band tool prompt of an owned dialect renders for the `read` tool; no other block holds it. */
+	const INBAND_READ_TOOL = '{"type":"function","function":{"name":"read"';
+
+	interface PromptEntry {
+		/** The line of the session file that holds the entry. */
+		line: number;
+		data: { text: string; sha256: string; time: string; sessionId: string; launchId: string };
+	}
+
+	/** The records of the session file `name` in `dir`, one per line. */
+	function journal(dir: string, name: string): Array<Record<string, unknown>> {
+		return Bun.JSONL.parse(fs.readFileSync(path.join(dir, name), "utf8")) as Array<Record<string, unknown>>;
+	}
+
+	function promptEntries(records: Array<Record<string, unknown>>): PromptEntry[] {
+		return records.flatMap((record, line) =>
+			record.type === "custom" && record.customType === "main_system_prompt"
+				? [{ line, data: record.data as PromptEntry["data"] }]
+				: [],
+		);
+	}
+
+	/** The lines of the session file that hold an assistant message, in order. */
+	function assistantLines(records: Array<Record<string, unknown>>): number[] {
+		return records.flatMap((record, line) => {
+			const message = record.message as { role?: string } | undefined;
+			return record.type === "message" && message?.role === "assistant" ? [line] : [];
+		});
+	}
+
+	function headerId(records: Array<Record<string, unknown>>): string {
+		const id = records.find(record => record.type === "session")?.id;
+		if (typeof id !== "string") throw new Error("the session file has no header");
+		return id;
+	}
+
+	function sha256(text: string): string {
+		return new Bun.CryptoHasher("sha256").update(text).digest("hex");
+	}
+
+	/** Whether `time` is an ISO-8601 UTC time from `from` to `to` (epoch ms). */
+	function isTimeBetween(time: string, from: number, to: number): boolean {
+		const at = Date.parse(time);
+		return new Date(at).toISOString() === time && at >= from && at <= to;
+	}
+
+	/**
+	 * An extension that adds `Added by the extension for prompt <n>.` to the system prompt of the
+	 * launch's n-th prompt, so the prompt changes from one prompt to the next.
+	 */
+	function writeExtension(dir: TempDir): string {
+		const file = dir.join("prompt-extension.ts");
+		fs.writeFileSync(
+			file,
+			[
+				"export default function (pi) {",
+				"\tlet prompts = 0;",
+				'\tpi.on("before_agent_start", event => {',
+				"\t\tprompts += 1;",
+				'\t\treturn { systemPrompt: [...event.systemPrompt, "Added by the extension for prompt " + prompts + "."] };',
+				"\t});",
+				"}",
+				"",
+			].join("\n"),
+		);
+		return file;
+	}
+
+	/** A launch of the fake model in session directory `dir`, with `home` as its home. */
+	function run(dir: TempDir, home: TempDir, args: string[], env: Record<string, string> = {}) {
+		return launch(["--model", "fake/fake-model", ...args], dir.path(), {
+			home: home.path(),
+			env: { PI_NO_TITLE: "1", ...env },
+		});
+	}
+
+	it("writes one entry before the first reply, holding byte for byte the prompt the provider got with appended, extension and in-band tool text", async () => {
+		using home = TempDir.createSync("@omp-main-prompt-home-");
+		using dir = TempDir.createSync("@omp-main-prompt-");
+		using model = startModel(home.join("agent"));
+		const extension = writeExtension(home);
+		const before = Date.now();
+		const result = await run(
+			dir,
+			home,
+			["--session-id", SESSION_ID, "--append-system-prompt", APPENDED, "--extension", extension, "-p", "hello"],
+			// The loop appends the in-band tool prompt of an owned dialect to every call it makes.
+			{ PI_DIALECT: "hermes" },
+		);
+		const after = Date.now();
+		expect(result.exitCode, result.stderr).toBe(0);
+		const [file] = sessionFiles(dir.path());
+		if (!file) throw new Error("the launch wrote no session file");
+		const records = journal(dir.path(), file);
+		const [sent] = model.systemPrompts;
+		if (sent === undefined) throw new Error("the launch made no model call");
+
+		expect(model.systemPrompts, "one model call").toHaveLength(1);
+		expect(
+			{
+				appended: sent.includes(APPENDED),
+				extension: sent.includes("Added by the extension for prompt 1."),
+				inbandTools: sent.includes(INBAND_READ_TOOL),
+			},
+			"what the provider got",
+		).toEqual({ appended: true, extension: true, inbandTools: true });
+		const entries = promptEntries(records);
+		expect(entries.map(entry => entry.data.text)).toEqual([sent]);
+		const [entry] = entries;
+		if (!entry) throw new Error("no main_system_prompt entry");
+		expect(entry.line, "the entry comes before the first reply").toBeLessThan(assistantLines(records)[0] ?? -1);
+		expect(entry.data.sha256).toBe(sha256(sent));
+		expect(entry.data.sessionId).toBe(SESSION_ID);
+		expect(typeof entry.data.launchId).toBe("string");
+		expect(isTimeBetween(entry.data.time, before, after), entry.data.time).toBe(true);
+	}, 60_000);
+
+	it("writes no entry for the later model calls of a launch that send the same prompt", async () => {
+		using home = TempDir.createSync("@omp-main-prompt-same-home-");
+		using dir = TempDir.createSync("@omp-main-prompt-same-");
+		// Two tool calls, then text: one prompt, three model calls.
+		using model = startModel(home.join("agent"), { toolCalls: 2 });
+		fs.writeFileSync(dir.join("notes.txt"), "a note\n");
+		const result = await run(dir, home, ["--session-id", SESSION_ID, "-p", "Read notes.txt."]);
+		expect(result.exitCode, result.stderr).toBe(0);
+		const [file] = sessionFiles(dir.path());
+		if (!file) throw new Error("the launch wrote no session file");
+		const records = journal(dir.path(), file);
+
+		expect(model.systemPrompts, "three model calls").toHaveLength(3);
+		expect(new Set(model.systemPrompts).size, "all three sent the same prompt").toBe(1);
+		expect(assistantLines(records), "three replies").toHaveLength(3);
+		expect(promptEntries(records).map(entry => entry.data.text)).toEqual([model.systemPrompts[0]]);
+	}, 60_000);
+
+	it("writes the entry of a session started without --session-id when its file is first written, before the first reply", async () => {
+		using home = TempDir.createSync("@omp-main-prompt-minted-home-");
+		using dir = TempDir.createSync("@omp-main-prompt-minted-");
+		using model = startModel(home.join("agent"));
+		const result = await run(dir, home, ["-p", "hello"]);
+		expect(result.exitCode, result.stderr).toBe(0);
+		const [file] = sessionFiles(dir.path());
+		if (!file) throw new Error("the launch wrote no session file");
+		const records = journal(dir.path(), file);
+		const [sent] = model.systemPrompts;
+		if (sent === undefined) throw new Error("the launch made no model call");
+
+		const entries = promptEntries(records);
+		expect(entries.map(entry => entry.data.text)).toEqual([sent]);
+		const [entry] = entries;
+		if (!entry) throw new Error("no main_system_prompt entry");
+		expect(entry.line, "the entry comes before the first reply").toBeLessThan(assistantLines(records)[0] ?? -1);
+		expect(entry.data.sha256).toBe(sha256(sent));
+		expect(entry.data.sessionId, "the minted id").toBe(headerId(records));
+	}, 60_000);
+
+	it("writes a new entry with a new launch id and the whole prompt when a later launch resumes the session", async () => {
+		using home = TempDir.createSync("@omp-main-prompt-resume-home-");
+		using dir = TempDir.createSync("@omp-main-prompt-resume-");
+		using model = startModel(home.join("agent"));
+		const first = await run(dir, home, ["-p", "hello"]);
+		expect(first.exitCode, first.stderr).toBe(0);
+		const [file] = sessionFiles(dir.path());
+		if (!file) throw new Error("the first launch wrote no session file");
+		const id = headerId(journal(dir.path(), file));
+
+		const resumed = await run(dir, home, ["--resume", id, "-p", "again"]);
+		expect(resumed.exitCode, resumed.stderr).toBe(0);
+		expect(sessionFiles(dir.path()), "the resume wrote to the same session").toEqual([file]);
+		const records = journal(dir.path(), file);
+		const sent = model.systemPrompts[1];
+		if (sent === undefined) throw new Error("the resumed launch made no model call");
+
+		const entries = promptEntries(records);
+		expect(entries, "one entry per launch").toHaveLength(2);
+		const [earlier, later] = entries;
+		if (!earlier || !later) throw new Error("no entry of each launch");
+		expect(later.data.text, "the whole prompt the resumed launch sent").toBe(sent);
+		expect(later.data.sha256).toBe(sha256(sent));
+		expect(later.data.sessionId).toBe(id);
+		expect(later.data.launchId, "the resumed launch's own id").not.toBe(earlier.data.launchId);
+		const [firstReply = -1, secondReply = -1] = assistantLines(records);
+		expect([firstReply < later.line, later.line < secondReply], "between the two launches' replies").toEqual([
+			true,
+			true,
+		]);
+	}, 60_000);
+
+	it("writes a second entry with the whole new prompt when the prompt changes between two model calls of one launch", async () => {
+		using home = TempDir.createSync("@omp-main-prompt-change-home-");
+		using dir = TempDir.createSync("@omp-main-prompt-change-");
+		using model = startModel(home.join("agent"));
+		// The extension gives each of the launch's two prompts its own system prompt.
+		const extension = writeExtension(home);
+		const result = await run(dir, home, [
+			"--session-id",
+			SESSION_ID,
+			"--extension",
+			extension,
+			"-p",
+			"first",
+			"second",
+		]);
+		expect(result.exitCode, result.stderr).toBe(0);
+		const [file] = sessionFiles(dir.path());
+		if (!file) throw new Error("the launch wrote no session file");
+		const records = journal(dir.path(), file);
+
+		expect(model.systemPrompts, "two model calls").toHaveLength(2);
+		expect(model.systemPrompts[0], "the second call sent another prompt").not.toBe(model.systemPrompts[1]);
+		const entries = promptEntries(records);
+		expect(entries.map(entry => entry.data.text)).toEqual(model.systemPrompts);
+		expect(entries.map(entry => entry.data.sha256)).toEqual(model.systemPrompts.map(sha256));
+		expect(new Set(entries.map(entry => entry.data.launchId)).size, "one launch").toBe(1);
+		const [firstReply = -1, secondReply = -1] = assistantLines(records);
+		const changed = entries[1]?.line ?? -1;
+		expect([firstReply < changed, changed < secondReply], "between the two calls' replies").toEqual([true, true]);
+	}, 60_000);
+
+	it("keeps the parent's entries in a fork, and writes the fork's own entry under its id with a new launch id", async () => {
+		using home = TempDir.createSync("@omp-main-prompt-fork-home-");
+		using dir = TempDir.createSync("@omp-main-prompt-fork-");
+		using model = startModel(home.join("agent"));
+		const parentRun = await run(dir, home, ["--session-id", SESSION_ID, "-p", "hello"]);
+		expect(parentRun.exitCode, parentRun.stderr).toBe(0);
+		const [parentFile] = sessionFiles(dir.path());
+		if (!parentFile) throw new Error("the parent launch wrote no session file");
+		const parent = promptEntries(journal(dir.path(), parentFile)).map(entry => entry.data);
+		expect(parent, "the parent's own entry").toHaveLength(1);
+
+		const forkRun = await run(dir, home, ["--fork", path.join(dir.path(), parentFile), "-p", "forked"]);
+		expect(forkRun.exitCode, forkRun.stderr).toBe(0);
+		const forkFile = sessionFiles(dir.path()).find(name => name !== parentFile);
+		if (!forkFile) throw new Error("the fork wrote no session file");
+		const records = journal(dir.path(), forkFile);
+		const forkId = headerId(records);
+		expect(forkId, "the fork's own id").not.toBe(SESSION_ID);
+		const sent = model.systemPrompts[1];
+		if (sent === undefined) throw new Error("the fork made no model call");
+
+		const [copied, own, ...rest] = promptEntries(records).map(entry => entry.data);
+		expect(rest, "no other entry").toEqual([]);
+		expect(copied, "the parent's entry, as the parent wrote it").toEqual(parent[0]);
+		expect(own?.sessionId).toBe(forkId);
+		expect(own?.launchId, "the fork's own launch").not.toBe(parent[0]?.launchId);
+		expect(own?.text).toBe(sent);
+		expect(own?.sha256).toBe(sha256(sent));
+	}, 60_000);
+
+	it("stores the entry's text with a secret of the prompt masked, and the hash of the prompt as sent", async () => {
+		const secret = "Qm7vX2pL9tR4wZ8k";
+		using home = TempDir.createSync("@omp-main-prompt-mask-home-");
+		using dir = TempDir.createSync("@omp-main-prompt-mask-");
+		using model = startModel(home.join("agent"));
+		fs.writeFileSync(home.join("agent", "config.yml"), "secrets:\n  maskSessionStore: true\n");
+		fs.writeFileSync(home.join("agent", "secrets.yml"), `- type: plain\n  content: "${secret}"\n`);
+		const result = await run(dir, home, [
+			"--session-id",
+			SESSION_ID,
+			"--append-system-prompt",
+			`The deploy key is ${secret}.`,
+			"-p",
+			"hello",
+		]);
+		expect(result.exitCode, result.stderr).toBe(0);
+		const [file] = sessionFiles(dir.path());
+		if (!file) throw new Error("the launch wrote no session file");
+		const [sent] = model.systemPrompts;
+		if (sent === undefined) throw new Error("the launch made no model call");
+		// `secrets.enabled` is off: the provider gets the value; only the store masks it.
+		expect(sent.includes(secret), "the provider got the value").toBe(true);
+
+		const [entry, ...rest] = promptEntries(journal(dir.path(), file));
+		if (!entry) throw new Error("no main_system_prompt entry");
+		expect(rest).toEqual([]);
+		const stored = entry.data.text;
+		expect(
+			{
+				whole: stored.includes(secret),
+				head: stored.includes(secret.slice(0, 8)),
+				tail: stored.includes(secret.slice(8)),
+			},
+			"the stored text holds no part of the value",
+		).toEqual({ whole: false, head: false, tail: false });
+		expect(stored.replace(/\[REDACTED:secrets\.yml:[^\]]*\]/g, secret), "only the value is masked").toBe(sent);
+		expect(entry.data.sha256, "the hash of the prompt as sent").toBe(sha256(sent));
+	}, 60_000);
 });

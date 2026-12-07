@@ -30,6 +30,7 @@
 
 ### Added
 
+- A main session's file now records the whole system prompt its model receives (`main_system_prompt` entry, with its SHA-256, time, session id and launch id): once at the first model call of each launch, and again whenever the prompt changes within that launch
 - Added `hindsight.retainMode: append`: one Hindsight document per session, appended to, with tool actions as turns, configurable metadata, entities and cut texts, and references in the recall output
 - Extensions can use `ctx.withdrawQueued` to remove tagged input from a queue or stop `sendUserInput` from queuing it. Input that starts its own run and live steering already sent are reported as taken and follow ordinary abort behavior. Withdrawal does not undo a local command or release a model-call hold for an input withdrawn before queueing. If withdrawing a dequeued input rolls back a prewalk switch, the restored model keeps its inherited prompt-cache key. Queued input authorizes model aliases when the session records it. A tool in the same live response can use an alias once the provider accepts its input.
 - `--resume-in-cwd` keeps the launch directory for a named resume and its restored subagents that shared the original project, without moving session files.

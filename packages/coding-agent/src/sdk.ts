@@ -238,6 +238,7 @@ import {
 import { createSessionDateCwdReminderJournal, DateCwdReminderInjector } from "./session/date-cwd-reminder";
 import { createInterruptedToolResults, createInterruptedTurnAbortMessage } from "./session/exit-diagnostics";
 import { recoverInlineSloppyEdit } from "./session/inline-edit-recovery";
+import { MainSystemPromptRecorder } from "./session/main-system-prompt";
 import {
 	type CustomMessage,
 	convertToLlm,
@@ -5331,6 +5332,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// setting can change before that request's reply is saved, so the reply carries its own.
 		let convertedImagePlaceholder: string | null = null;
 		let mainRequestImagePlaceholder: string | null = null;
+		// The whole system prompt each request of a main session's own loop sends, kept in its session.
+		const mainSystemPrompt = isSubagentSession ? undefined : new MainSystemPromptRecorder(sessionManager);
 
 		agent = new Agent({
 			initialState: {
@@ -5378,6 +5381,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					session.reportCostCapRefusal(refusal);
 					return Promise.reject(new CostCapError(refusal));
 				}
+				mainSystemPrompt?.record(context.systemPrompt, cfgSecretsEnabled.get(settings));
 				if (notifyFirstChatDispatch) {
 					const cb = notifyFirstChatDispatch;
 					notifyFirstChatDispatch = undefined;
