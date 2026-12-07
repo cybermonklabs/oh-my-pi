@@ -119,7 +119,7 @@ interface ProcRuntime {
 	detached?: {
 		pid: number;
 		exited: boolean;
-		child: { readonly exitCode: number | null; readonly signalCode: string | null };
+		child: Bun.Subprocess;
 	};
 	/**
 	 * When this daemon launched the current generation, on the monotonic clock
@@ -1469,6 +1469,7 @@ export class UnitTable {
 			pendingCompletions: [],
 			pendingKills: [],
 			waiters: new Set(),
+			tunnels: new Set(),
 			ready: Promise.resolve(),
 		};
 	}
