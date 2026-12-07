@@ -1396,6 +1396,22 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(continues).toEqual(["stream-stall-continue"]);
 		});
 
+		it("continues a Codex steer rejection after committed text whatever stop reason ended the turn", () => {
+			// The rejection is a failure by its own text, not its stop reason: a
+			// turn the provider ended as `stop` still continues instead of ending
+			// with the rest of its answer missing.
+			const codex = getBundledModel("openai-codex", "gpt-6-astra");
+			if (!codex) throw new Error("Expected bundled Codex model");
+			const message = makeMessage([{ type: "text", text: "I'll squash the branch now" }], codex);
+			message.stopReason = "stop";
+			message.errorMessage =
+				"Codex error event: The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead. (code=unsupported_native_inflight_message)";
+			const { host, continues } = continuationHost(message);
+
+			expect(new TurnRecovery(host).handleCommittedTextStreamStall(message)).toBe(true);
+			expect(continues).toEqual(["stream-stall-continue"]);
+		});
+
 		it("leaves uncommitted text, tool turns, other errors, and disabled retry to the error path", () => {
 			const cases: Array<[AssistantMessage, boolean]> = [
 				[stalledTextTurn(), false],

@@ -1,15 +1,17 @@
 /**
- * Second independent review of the resume record (round 2).
+ * Regression cases comparing resumed reads with independent full-history readers.
  *
  * Each case builds a session with the real `SessionManager`, takes the record of a compaction on the leaf's path,
- * and compares a real reader over the full session with the same reader over what a resume from that record would
- * hold: the record's copies, then every entry from the compaction's cut on (the model `resume-record.test.ts` uses).
+ * and compares a real reader over the full session with what a resume from that record reads: each core reader's
+ * session reducer from the record's state plus the entries from the compaction's cut on, and each extension reader
+ * over the record's copies plus those entries (the model `resume-record.test.ts` uses).
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type ReplicatedEntry, serializeReplicatedEntry } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
+import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import {
 	findUnfinishedRecord,
 	nextRetainWindow,
@@ -23,23 +25,33 @@ import {
 	findPersistedRecall,
 	isRecordedRecall,
 	persistRecall,
+	recallReducer,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { carryRulesDigest, registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import { applyEntryPatches } from "@oh-my-pi/pi-coding-agent/session/entry-patches";
 import {
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
+	interruptedTurnAbortOf,
 	readSessionExit,
+	restorableTurnReducer,
+	turnTailReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { buildResumeRecord, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
-import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { buildSessionContext, modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionStatsTracker, type SessionStatsTrackerHost } from "@oh-my-pi/pi-coding-agent/session/session-stats";
+import { decodeReducerState } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { applyToolResultPrunes } from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { activeModelUsage, readFromRecord, resumedReaderDifferences } from "./reducer-readers";
+// The open probe registers these reducers too: a record this process builds is one the probe's process starts from.
+import "./resume-record-reducers";
+import { tokenTotals } from "./resumed-readers";
 
 const NOW = Date.now();
 const HOUR = 60 * 60 * 1000;
@@ -135,7 +147,7 @@ function builtAnew(session: SessionManager, compaction: CompactionEntry) {
 const texts = (entries: readonly { role: string; content?: unknown }[]) =>
 	entries.map(message => `${message.role}:${JSON.stringify(message.content)}`);
 
-describe("resume record, second review: the model context", () => {
+describe("resume records: the model context", () => {
 	it("keeps the turns after a native Anthropic compaction's replay-through entry (firstKeptEntryId '')", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -150,11 +162,13 @@ describe("resume record, second review: the model context", () => {
 		});
 		const v = view(s, c);
 		expect(texts(context(v.path).messages)).toContain('user:"appended while the compaction ran"');
-		expect(texts(context(v.resumedPath).messages)).toEqual(texts(context(v.path).messages));
+		expect(texts(readFromRecord(s, c, modelContextReducer, undefined).messages)).toEqual(
+			texts(context(v.path).messages),
+		);
 	});
 });
 
-describe("resume record, second review: a compaction that keeps no entry, resumed before the next turn", () => {
+describe("a compaction that keeps no entry, resumed before the next turn", () => {
 	it("appends no interrupted-turn abort record for a turn that ended before the compaction", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -173,8 +187,9 @@ describe("resume record, second review: a compaction that keeps no entry, resume
 		const model = { api: "anthropic-messages" as const, provider: "anthropic", model: "claude-sonnet-4-5" };
 		// sdk.ts: the open appends what this returns to the session before it builds the first request.
 		expect(createInterruptedTurnAbortMessage(v.path, model)).toBeUndefined();
-		expect(createInterruptedTurnAbortMessage(v.resumedPath, model)).toBeUndefined();
-		expect(hasRestorableTurn(v.resumedPath)).toBe(hasRestorableTurn(v.path));
+		const restorable = readFromRecord(s, c, restorableTurnReducer, undefined);
+		expect(interruptedTurnAbortOf(restorable, model)).toBeUndefined();
+		expect(restorable.restorable).toBe(hasRestorableTurn(v.path));
 	});
 
 	it("restores the recorded memory recall", () => {
@@ -189,16 +204,13 @@ describe("resume record, second review: a compaction that keeps no entry, resume
 			text: "the recall the first request sent",
 			memories: [],
 		});
-		expect(findPersistedRecall({ getBranch: () => [...v.resumedPath] }, "memory")).toEqual(
-			findPersistedRecall({ getBranch: () => [...v.path] }, "memory"),
-		);
-		expect(findConversationRecall(v.resumedPath, () => "memory")).toEqual(
-			findConversationRecall(v.path, () => "memory"),
-		);
+		const recall = readFromRecord(s, c, recallReducer, { scope: "memory", texts: [] });
+		expect(recall.persisted).toEqual(findPersistedRecall({ getBranch: () => [...v.path] }, "memory"));
+		expect(recall.conversation).toEqual(findConversationRecall(v.path, () => "memory"));
 	});
 });
 
-describe("resume record, second review: Hindsight's readers", () => {
+describe("resume records: Hindsight's readers", () => {
 	it("keeps the entry that a marker after the cut names before the cut", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -211,7 +223,7 @@ describe("resume record, second review: Hindsight's readers", () => {
 		const c = s.appendCompaction("one", undefined, keptFirst, 100);
 		const v = view(s, c);
 		expect(retainedEntryId(v.all, "bank")).toBe(retained);
-		expect(retainedEntryId(v.resumed, "bank")).toBe(retainedEntryId(v.all, "bank"));
+		expect(readFromRecord(s, c, memoryTranscriptReducer, { scope: "bank" }).retained?.entryId).toBe(retained);
 	});
 
 	it("builds the same record on the previous one as from every entry when a later marker names an older entry", () => {
@@ -225,10 +237,11 @@ describe("resume record, second review: Hindsight's readers", () => {
 		const keptSecond = s.appendMessage(assistant("answer two"));
 		const c2 = s.getEntry(s.appendCompaction("two", undefined, keptSecond, 100)) as CompactionEntry;
 		const anew = builtAnew(s, c2)!;
-		expect(anew.carried.map(carried => carried.entry.id)).toContain(retained);
-		expect(c2.resume!.carried.map(carried => carried.entry.id)).toEqual(
-			anew.carried.map(carried => carried.entry.id),
+		// Hindsight's reducer holds the same state built on the previous record as from every entry.
+		expect(decodeReducerState(c2.resume!.reducers, memoryTranscriptReducer.id)).toEqual(
+			decodeReducerState(anew.reducers, memoryTranscriptReducer.id),
 		);
+		expect(readFromRecord(s, c2.id, memoryTranscriptReducer, { scope: "bank" }).retained?.entryId).toBe(retained);
 	});
 
 	it("keeps the window of an unfinished retain record written after the previous record's cut", () => {
@@ -252,7 +265,9 @@ describe("resume record, second review: Hindsight's readers", () => {
 		const c2 = s.appendCompaction("two", undefined, keptSecond, 100);
 		const v = view(s, c2);
 		expect(findUnfinishedRecord(v.all, "bank")).toBeDefined();
-		expect(findUnfinishedRecord(v.resumed, "bank")?.data).toEqual(findUnfinishedRecord(v.all, "bank")?.data);
+		expect(readFromRecord(s, c2, memoryTranscriptReducer, { scope: "bank" }).unfinished?.data).toEqual(
+			findUnfinishedRecord(v.all, "bank")?.data,
+		);
 	});
 
 	it("sends the turns between the retained position and the cut in the next retain window", () => {
@@ -267,10 +282,12 @@ describe("resume record, second review: Hindsight's readers", () => {
 		const kept = s.appendMessage(user("turn three"));
 		const c = s.appendCompaction("one", undefined, kept, 100);
 		const v = view(s, c);
+		const retain = { everyNTurns: 3, overlapTurns: 0 };
 		const window = (entries: readonly SessionEntry[]) =>
-			nextRetainWindow(entries, "bank", { everyNTurns: 3, overlapTurns: 0 })?.messages.map(m => m.content);
+			nextRetainWindow(entries, "bank", retain)?.messages.map(m => m.content);
 		expect(window(v.all)).toEqual(["turn two, not retained yet", "answer two, not retained yet", "turn three"]);
-		expect(window(v.resumed)).toEqual(window(v.all));
+		const resumed = readFromRecord(s, c, memoryTranscriptReducer, { scope: "bank", retain });
+		expect(resumed.retainWindow?.messages.map(m => m.content)).toEqual(window(v.all));
 	});
 
 	it("keeps an older valid marker when a newer one of its scope is one no reader takes", () => {
@@ -284,20 +301,20 @@ describe("resume record, second review: Hindsight's readers", () => {
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
 		expect(retainedEntryId(v.all, "bank")).toBe(retained);
-		expect(retainedEntryId(v.resumed, "bank")).toBe(retainedEntryId(v.all, "bank"));
+		expect(readFromRecord(s, c, memoryTranscriptReducer, { scope: "bank" }).retained?.entryId).toBe(retained);
 	});
 });
 
-describe("resume record, second review: readers that take the newest valid record", () => {
+describe("resume records: readers that take the newest valid record", () => {
 	it("keeps an older valid session-transfer marker behind a newer one no reader takes", () => {
 		const s = SessionManager.inMemory();
 		s.appendCustomMessageEntry("session-transfer", "left", true, { kind: "departed", to: "host-b" });
-		// The shape resume-record.test.ts writes for this type: `sessionTransferDetails` reads it as no marker.
+		// An arrived marker without fromCwd and cwd is not a valid transfer marker.
 		s.appendCustomMessageEntry("session-transfer", "moved", true, { kind: "arrived", from: "host-1" });
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
 		expect(lastSessionTransfer(v.all)).toEqual({ kind: "departed", to: "host-b" });
-		expect(lastSessionTransfer(v.resumed)).toEqual(lastSessionTransfer(v.all));
+		expect(readFromRecord(s, c, sessionFactsReducer, undefined).transfer).toEqual(lastSessionTransfer(v.all));
 	});
 
 	it("keeps an older valid exit record behind a newer one no reader takes", () => {
@@ -312,7 +329,7 @@ describe("resume record, second review: readers that take the newest valid recor
 		const v = view(s, c);
 		const newestExit = (path: readonly SessionEntry[]) => path.map(readSessionExit).findLast(exit => exit)?.kind;
 		expect(newestExit(v.path)).toBe("signal");
-		expect(newestExit(v.resumedPath)).toBe(newestExit(v.path));
+		expect(readFromRecord(s, c, turnTailReducer, "process-exit").exit?.kind).toBe(newestExit(v.path));
 	});
 
 	it("still finds an older recall of the scope by its text, as the stored prompt's restore asks", () => {
@@ -322,11 +339,12 @@ describe("resume record, second review: readers that take the newest valid recor
 		persistRecall(s, "memory", { text: "a later recall of the same scope", memories: [] });
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
+		const text = "the recall the stored prompt ends with";
 		// session-tools.ts `#restoreStoredPrompt`: a stored prompt whose last block is a recorded recall is not restored.
-		expect(isRecordedRecall(v.path, "the recall the stored prompt ends with")).toBe(true);
-		expect(isRecordedRecall(v.resumedPath, "the recall the stored prompt ends with")).toBe(
-			isRecordedRecall(v.path, "the recall the stored prompt ends with"),
-		);
+		expect(isRecordedRecall(v.path, text)).toBe(true);
+		expect(readFromRecord(s, c, recallReducer, { scope: "memory", texts: [text] }).recorded).toEqual([
+			isRecordedRecall(v.path, text),
+		]);
 	});
 
 	it("gives a hidden recall after the cut to the scope of the recall it repeats before the cut", () => {
@@ -343,13 +361,13 @@ describe("resume record, second review: readers that take the newest valid recor
 		const v = view(s, c);
 		// A session whose backend now reads bank a: bank b's recall is not its conversation's.
 		expect(findConversationRecall(v.path, () => "bank-a")).toBeUndefined();
-		expect(findConversationRecall(v.resumedPath, () => "bank-a")).toEqual(
+		expect(readFromRecord(s, c, recallReducer, { scope: "bank-a", texts: [] }).conversation).toEqual(
 			findConversationRecall(v.path, () => "bank-a"),
 		);
 	});
 });
 
-describe("resume record, second review: totals", () => {
+describe("resume records: totals", () => {
 	it("counts a side call's usage that lies right before the first kept entry in the active window's tokens", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
@@ -377,18 +395,14 @@ describe("resume record, second review: totals", () => {
 		const kept = s.appendMessage(user("turn two"));
 		const c = s.appendCompaction("one", undefined, kept, 100);
 		const v = view(s, c);
-		// `getTokenTotals` reads the agent's messages and the branch alone of its host.
-		const totals = (path: readonly SessionEntry[]) =>
-			new SessionStatsTracker({
-				agent: { state: { messages: [] } },
-				sessionManager: { getBranchView: () => path },
-			} as unknown as SessionStatsTrackerHost).getTokenTotals();
-		expect(totals(v.path).total).toBe(770);
-		expect(totals(v.resumedPath)).toEqual(totals(v.path));
+		// `getTokenTotals` with no agent messages: the usage of the active window the usage reducer replaced.
+		const full = tokenTotals(activeModelUsage(v.path));
+		expect(full.total).toBe(770);
+		expect(tokenTotals(readFromRecord(s, c, usageReducer, undefined).activeModelUsage)).toEqual(full);
 	});
 });
 
-describe("resume record, second review: extension rules", () => {
+describe("resume records: extension rules", () => {
 	/** An extension's reader: the newest record of each peer, in force while its `untilMs` is later than now. */
 	function followsInForce(entries: readonly SessionEntry[]): string[] {
 		const newest = new Map<string, number>();
@@ -428,7 +442,7 @@ describe("resume record, second review: extension rules", () => {
 	});
 });
 
-describe("resume record, second review: replication", () => {
+describe("resume records: replication", () => {
 	it("sends a collab guest no copy of an entry the host does not replicate", () => {
 		const s = SessionManager.inMemory();
 		// `custom` entries are extension and runtime state: the host sends guests none but the context notebook.
@@ -437,13 +451,12 @@ describe("resume record, second review: replication", () => {
 		const c = s.getEntry(s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100)) as CompactionEntry;
 		// collab/host.ts sends each wire entry, a compaction among them, as this JSON.
 		const sent = serializeReplicatedEntry(c as ReplicatedEntry).json;
-		expect(sent).not.toContain("state-the-host-keeps-from-guests");
-		expect(sent).not.toContain("the-host's-system-prompt");
+		expect(JSON.parse(sent)).not.toHaveProperty("resume");
 	});
 });
 
-describe("resume record, second review: a full rewrite after the compaction", () => {
-	it("reads the patched entry in full without using the stale record", async () => {
+describe("resume records: a full rewrite after compaction", () => {
+	it("leaves out the record of a compaction whose earlier entry a patch changed, so a resume reads every entry", async () => {
 		using dir = TempDir.createSync("@omp-resume-record-review2-");
 		const storage = new FileSessionStorage();
 		const s = SessionManager.create(dir.path(), dir.path(), storage, { suppressBreadcrumb: true });
@@ -460,20 +473,17 @@ describe("resume record, second review: a full rewrite after the compaction", ()
 		await s.close();
 		const fullLoads = SessionManager.transcriptLoads.full;
 		const reopened = await SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true });
-		// Spec version 7: a patch before the cut invalidates its record, so the next open reads in full.
+		expect((reopened.getEntry(c) as CompactionEntry).resume).toBeUndefined();
 		expect(readResumeRecord(reopened.getEntry(c) as CompactionEntry, reopened.getSessionId())).toBeUndefined();
 		expect(SessionManager.transcriptLoads.full).toBe(fullLoads + 1);
 		expect(reopened.isHistoryLoaded()).toBe(true);
-		const content = (entries: readonly SessionEntry[]) => {
-			const entry = entries.find(candidate => candidate.id === note);
-			return entry?.type === "custom_message" ? entry.content : undefined;
-		};
-		expect(content(reopened.getEntries())).toBe("patched");
+		const entry = reopened.getEntry(note);
+		expect(entry?.type === "custom_message" ? entry.content : undefined).toBe("patched");
 		await reopened.close();
 	});
 });
 
-describe("resume record, second review: what holds", () => {
+describe("resume records: expiry and fork isolation", () => {
 	it("gives a reader of running records the same when their end passes between the compaction and the resume", () => {
 		const s = SessionManager.inMemory();
 		s.appendCustomEntry(LEDGER_TYPE, { id: "over at the compaction", untilMs: NOW - HOUR });
@@ -483,15 +493,20 @@ describe("resume record, second review: what holds", () => {
 		s.appendCustomEntry("model-cooldown", { route: "anthropic/running", untilMs: NOW + 3 * HOUR });
 		const c = s.appendCompaction("one", undefined, s.appendMessage(user("kept")), 100);
 		const v = view(s, c);
-		const runningAt = (entries: readonly SessionEntry[], now: number) =>
+		const runningAt = (entries: readonly SessionEntry[], now: number, customType: string) =>
 			entries.flatMap(entry => {
-				if (entry.type !== "custom" || (entry.customType !== LEDGER_TYPE && entry.customType !== "model-cooldown"))
-					return [];
+				if (entry.type !== "custom" || entry.customType !== customType) return [];
 				const data = entry.data as { untilMs: number };
 				return data.untilMs > now ? [entry.id] : [];
 			});
-		for (const now of [NOW, NOW + 2 * HOUR, NOW + 4 * HOUR]) {
-			expect(runningAt(v.resumed, now)).toEqual(runningAt(v.all, now));
+		// A resume reads at a time no earlier than the record's build.
+		const builtAt = (s.getEntry(c) as CompactionEntry).resume!.builtAt;
+		for (const now of [Math.max(NOW, builtAt), NOW + 2 * HOUR, NOW + 4 * HOUR]) {
+			// The extension's ledger over the record's copies; the cooldowns from their reducer.
+			expect(runningAt(v.resumed, now, LEDGER_TYPE)).toEqual(runningAt(v.all, now, LEDGER_TYPE));
+			expect(
+				readFromRecord(s, c, sessionFactsReducer, undefined, now).cooldowns.map(cooldown => cooldown.entryId),
+			).toEqual(runningAt(v.all, now, "model-cooldown"));
 		}
 	});
 
@@ -518,10 +533,12 @@ describe("resume record, second review: what holds", () => {
 			fork.appendCompaction("two", undefined, fork.appendMessage(user("kept two")), 100),
 		) as CompactionEntry;
 		expect(c2.resume!.sessionId).toBe(fork.getSessionId());
+		const rebuilt = builtAnew(fork, c2)!;
 		expect(c2.resume!.carried.map(carried => carried.entry.id)).toEqual(
-			builtAnew(fork, c2)!.carried.map(carried => carried.entry.id),
+			rebuilt.carried.map(carried => carried.entry.id),
 		);
-		expect(c2.resume!.entryCount).toBe(builtAnew(fork, c2)!.entryCount);
+		expect(c2.resume!.entryCount).toBe(rebuilt.entryCount);
+		expect(resumedReaderDifferences(fork, c2.id).differences).toEqual([]);
 		await fork.close();
 
 		const cheap = await SessionManager.forkFrom(file, dir.path(), path.join(dir.path(), "cheap"), storage, {
@@ -553,20 +570,39 @@ async function writeOpenedFiles(root: string, session: SessionManager, compactio
 	return { full, partial };
 }
 
-/** Runs the member's `resume-record-open-probe.ts` on `file` in a process of its own, as resume-record.test.ts does. */
-async function openProbe(file: string): Promise<{ context: { messages: { role: string; content?: unknown }[] } }> {
+interface ProbeContext {
+	context: { messages: { role: string; content?: unknown }[] };
+}
+
+interface ProbePreparation {
+	partial: string;
+	compactionId: string;
+}
+
+/** Run the isolated probe, optionally rebuilding both fixture files under the child's registrations first. */
+function openProbe(file: string): Promise<ProbeContext>;
+function openProbe(file: string, prepare: ProbePreparation): Promise<Record<string, unknown>>;
+async function openProbe(file: string, prepare?: ProbePreparation): Promise<unknown> {
 	const home = path.join(path.dirname(file), "home");
-	const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "resume-record-open-probe.ts"), file], {
-		cwd: path.join(import.meta.dir, "../../../.."),
-		env: {
-			PATH: process.env.PATH ?? "",
-			HOME: home,
-			TMPDIR: path.dirname(file),
-			PI_CODING_AGENT_DIR: path.join(home, "agent"),
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			path.join(import.meta.dir, "resume-record-open-probe.ts"),
+			file,
+			...(prepare ? ["--prepare", prepare.partial, prepare.compactionId] : []),
+		],
+		{
+			cwd: path.join(import.meta.dir, "../../../.."),
+			env: {
+				PATH: process.env.PATH ?? "",
+				HOME: home,
+				TMPDIR: path.dirname(file),
+				PI_CODING_AGENT_DIR: path.join(home, "agent"),
+			},
+			stdout: "pipe",
+			stderr: "pipe",
 		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
+	);
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),
@@ -576,7 +612,7 @@ async function openProbe(file: string): Promise<{ context: { messages: { role: s
 	return JSON.parse(stdout.trim().split("\n").at(-1)!);
 }
 
-describe("resume record, second review: the member's own open probe", () => {
+describe("resume records: isolated open probe", () => {
 	it("gives the same model context for a native compaction with a replay-through entry", async () => {
 		using dir = TempDir.createSync("@omp-resume-record-review2-");
 		const s = SessionManager.inMemory();
@@ -590,6 +626,7 @@ describe("resume record, second review: the member's own open probe", () => {
 			preserveData: NATIVE_KEPT_NONE,
 		});
 		const { full, partial } = await writeOpenedFiles(dir.path(), s, c);
+		await openProbe(full, { partial, compactionId: c });
 		const whole = await openProbe(full);
 		const resumed = await openProbe(partial);
 		expect(texts(whole.context.messages)).toContain('user:"appended while the compaction ran"');

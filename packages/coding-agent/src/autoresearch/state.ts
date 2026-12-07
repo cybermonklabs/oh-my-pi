@@ -1,3 +1,5 @@
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { SessionReducer } from "../session/session-reducers";
 import type { SessionEntry } from "../session/session-entries";
 import { inferMetricUnitFromName } from "./helpers";
 import { currentResults, findBaselineMetric, isBetter } from "@oh-my-pi/pi-tui/apps/autoresearch-data";
@@ -179,22 +181,33 @@ export function buildExperimentState(session: SessionRow, loggedRuns: RunRow[]):
 }
 
 export function reconstructControlState(entries: SessionEntry[]): ReconstructedControlState {
-	let autoresearchMode = false;
-	let goal: string | null = null;
-	let lastMode: ReconstructedControlState["lastMode"] = null;
-	for (const entry of entries) {
-		if (entry.type !== "custom" || entry.customType !== "autoresearch-control") continue;
-		const data = parseControlEntry(entry.data);
-		if (!data) continue;
-		lastMode = data.mode;
-		autoresearchMode = data.mode === "on";
-		goal = data.goal ?? goal;
-		if (data.mode === "clear") {
-			goal = null;
-		}
-	}
-	return { autoresearchMode, goal, lastMode };
+	const state = autoresearchControlReducer.init();
+	for (const entry of entries) autoresearchControlReducer.step(state, entry, { onPath: true });
+	return state;
 }
+
+/** The current control flags and goal, without retaining the experiment's older transcript. */
+export const autoresearchControlReducer: SessionReducer<ReconstructedControlState, ReconstructedControlState> = {
+	id: "builtin.autoresearch-control",
+	version: 1,
+	scope: "path",
+	retains: "the newest mode and the goal effective after the newest clear",
+	init: () => ({ autoresearchMode: false, goal: null, lastMode: null }),
+	step(state, entry) {
+		if (entry.type !== "custom" || entry.customType !== "autoresearch-control") return;
+		const data = parseControlEntry(entry.data);
+		if (!data) return;
+		state.lastMode = data.mode;
+		state.autoresearchMode = data.mode === "on";
+		state.goal = data.mode === "clear" ? null : (data.goal ?? state.goal);
+	},
+	read: state => ({ ...state }),
+	validate: (state): state is ReconstructedControlState =>
+		isRecord(state) &&
+		typeof state.autoresearchMode === "boolean" &&
+		(state.goal === null || typeof state.goal === "string") &&
+		(state.lastMode === null || state.lastMode === "on" || state.lastMode === "off" || state.lastMode === "clear"),
+};
 
 export function createRuntimeStore(): RuntimeStore {
 	const runtimes = new Map<string, AutoresearchRuntime>();

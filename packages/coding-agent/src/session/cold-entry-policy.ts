@@ -8,32 +8,26 @@
  * newest of a kind kept whole by position, as does a compaction older than
  * every compaction a context build reads. The kind rules are one table, keyed
  * by entry type and, for a `custom` entry, by `customType` ({@link coldKindOf});
- * the position rules follow it. Beside it, the carry table says which entries
- * before a compaction's cut its resume record copies ({@link carryOf}).
+ * the position rules follow it. Beside it, the carry rules say which entries
+ * of extensions' kinds before a compaction's cut its resume record copies ({@link carryOf}).
  */
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
-import { completedRewindFromEntry, isSuccessfulCheckpointEntry } from "./checkpoint-entries";
-import { approvedPlanFileOf } from "./cold-message";
 import { CONTEXT_NOTES_ENTRY_TYPE, contextNotesEntriesRead } from "./context-notes";
 import { DATE_CWD_REMINDER_CUSTOM_TYPE } from "./date-cwd-reminder";
-import { readSessionExit, SESSION_EXIT_CUSTOM_TYPE, TOOL_EXECUTION_START_CUSTOM_TYPE } from "./exit-diagnostics";
+import { SESSION_EXIT_CUSTOM_TYPE, TOOL_EXECUTION_START_CUSTOM_TYPE } from "./exit-diagnostics";
 import {
-	isRecordedRecall,
 	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
 	MEMORY_RECALL_ENTRY_TYPE,
 	MEMORY_RECALL_MESSAGE_TYPE,
 } from "../memory-backend/recall-entry";
 import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import { getReadableCompactionEntry, isRolloverRequestEntry } from "./session-context";
-import { storedPromptOfEntry } from "./session-tools";
-import { sessionTransferDetails } from "./session-transfer-marker";
 import {
 	type CompactionEntry,
 	GOAL_COMPLETED_CUSTOM_TYPE,
 	MODEL_CANDIDATES_ENTRY_TYPE,
-	RESUME_STAND_IN_CUSTOM_TYPE,
 	type SessionEntry,
 	TITLE_CHANGE_ENTRY_TYPE,
 	TODO_HUD_STATE_CUSTOM_TYPE,
@@ -174,11 +168,6 @@ export interface CarryContext {
 	readonly now: number;
 	/** Whether the entry lies on the path, the branch the compaction is appended to. */
 	readonly onPath?: boolean;
-	/**
-	 * For an entry on the path: the newest time (Unix ms of its `timestamp`) of a `message` or `custom_message`
-	 * on the path up to and including it, as a running maximum; undefined off the path and before any such entry.
-	 */
-	readonly pathTime?: number;
 }
 
 /**
@@ -189,27 +178,14 @@ export interface CarryContext {
  *   is neither carried nor displaces an older one.
  * - `key`: for a newest rule, one entry is kept for each value: a `data`/`details` field name, or a function of the
  *   entry giving one key or several (an entry with several keys is kept while it is the newest of any of them).
- * - `limit`: at most this many entries of the kind are kept, the newest. With an expiry (`untilField`, `maxAgeMs`) an
- *   older entry is kept too while fewer than `limit` newer kept ones stay in force as long as it does, since it is
- *   among the newest in force again once they end; with a newest rule and an expiry, where a newer entry of a key may
- *   end sooner than the one it replaces, every newest in force is kept. So a record built on the previous one keeps
- *   what one built from every entry keeps, and the extension's readers apply the limit.
- * - `project`: the copy the record keeps, holding only what the readers read; the record keeps the entry's `type`,
- *   `id`, `parentId`, `timestamp` and `customType` whatever it returns. A projected copy is projected again when a
- *   later record is built on this one, so `project` must give its own output back unchanged.
- * - `fold`: for a newest rule, the entry the record keeps for each key is the fold of the key's entries in file
- *   order (`kept` is the previous result, undefined at first, then each entry's copy): derived state the
- *   extension's readers read in place of those entries, such as a map of the newest value of each event. A later
- *   record folds the newer entries onto this one's result, so `fold` must take its own output as `kept`; an
- *   undefined result keeps nothing for the key. A fold's copy is kept whether its key's newest entry is in force or
- *   not, as a later entry of the key folds onto every earlier one; the extension's readers apply the expiry. A
- *   projected or folded copy keeps the key and expiry of the entry it was made from, whatever fields it holds.
  * - `version`: a value the extension raises whenever what a function gives changes without its source text changing
  *   (a helper it calls, imported code, captured configuration). The record holds a digest of every rule, the source
  *   text of each function and the version included, and a record is built on, and read, only under the same rules.
  *
- * A function that throws leaves the compaction's record out, with a warning naming the rule
- * ({@link CarryRuleError}); the compaction itself is written.
+ * A reader that derives state from several entries of a kind (a fold, a limit, a projection of the fields it reads)
+ * declares a session reducer instead (`registerSessionReducer`), whose state the record stores. A function that
+ * throws leaves the compaction's record out, with a warning naming the rule ({@link CarryRuleError}); the compaction
+ * itself is written.
  */
 export interface CarryRuleSpec {
 	readonly rule: CarryRule;
@@ -217,14 +193,37 @@ export interface CarryRuleSpec {
 	readonly key?: string | ((entry: SessionEntry, context: CarryContext) => string | readonly string[] | undefined);
 	readonly untilField?: string;
 	readonly maxAgeMs?: number;
-	readonly limit?: number;
 	readonly version?: number | string;
-	readonly project?: (entry: SessionEntry) => SessionEntry;
-	readonly fold?: (
-		kept: SessionEntry | undefined,
-		entry: SessionEntry,
-		context: CarryContext,
-	) => SessionEntry | undefined;
+}
+
+/** The fields of {@link CarryRuleOptions}: the only options the short form takes. */
+const CARRY_RULE_OPTION_FIELDS: Readonly<Record<keyof CarryRuleOptions, true>> = {
+	key: true,
+	untilField: true,
+	maxAgeMs: true,
+	version: true,
+};
+
+/** The fields of {@link CarryRuleSpec}: the short options, `rule` and `accepts`. */
+const CARRY_RULE_SPEC_FIELDS: Readonly<Record<keyof CarryRuleSpec, true>> = {
+	...CARRY_RULE_OPTION_FIELDS,
+	rule: true,
+	accepts: true,
+};
+
+/**
+ * Throw for each own key of `declared` that `fields` does not name, even one whose value is undefined, so that a
+ * removed option, or a {@link CarryRuleSpec} field among the short options, is never ignored. `form` names the
+ * declaration's type in the error.
+ */
+function rejectUnknownCarryFields(declared: object, fields: Readonly<Record<string, true>>, form: string): void {
+	for (const field of Reflect.ownKeys(declared)) {
+		if (typeof field === "string" && Object.hasOwn(fields, field)) continue;
+		throw new TypeError(
+			`registerCarryRule: unknown option "${String(field)}" (${form} takes ${Object.keys(fields).join(", ")}); ` +
+				"use registerSessionReducer for derived state",
+		);
+	}
 }
 
 /** How a resume record carries one entry ({@link carryOf}). */
@@ -232,25 +231,11 @@ export interface EntryCarry {
 	readonly rule: CarryRule;
 	/** The entry's kind, which a record over its size cap names. */
 	readonly kind: string;
-	/** For a newest rule, what one newest entry of the kind is kept for: a role, a provider, a scope; `""` for one. */
+	/** For a newest rule, what one newest entry of the kind is kept for; `""` for one. */
 	readonly key: string;
 	/** For a newest rule whose entry stands for several keys: each of them ({@link key} is the first). */
 	readonly keys?: readonly string[];
 	/** Unix ms the entry stays in force until: it is carried only while that is later than the compaction. */
-	readonly until?: number;
-	/** An extension's rule of the entry's kind, for its `limit`, `project` and `fold` ({@link CarryRuleSpec}). */
-	readonly spec?: CarryRuleSpec;
-	/** The name the extension declared {@link spec} under: a `customType` or a tool's name. */
-	readonly name?: string;
-}
-
-/**
- * The key and expiry a previous record stored for a copy an extension's rule made (`ResumeCarriedEntry.derived`):
- * those of the entry it was made from, which the made copy need not hold the fields of.
- */
-export interface DerivedCarry {
-	readonly key: string;
-	readonly keys?: readonly string[];
 	readonly until?: number;
 }
 
@@ -258,7 +243,7 @@ export interface DerivedCarry {
 export class CarryRuleError extends Error {
 	constructor(
 		readonly rule: string,
-		readonly part: "accepts" | "key" | "project" | "fold",
+		readonly part: "accepts" | "key",
 		readonly reason: unknown,
 	) {
 		super(`the carry rule of "${rule}" threw in its \`${part}\`: ${String(reason)}`);
@@ -276,62 +261,19 @@ export function callCarryRule<T>(rule: string, part: CarryRuleError["part"], cal
 }
 
 /**
- * A rule of the carry table: `kind` names a kind several entry types share
- * (else the type is the kind), `takes` tells an entry the kind's readers take
- * from one they pass over (carried as `none`), `key` gives the value (or the
- * values) a newest rule keeps one entry for, and `until` as in
+ * A rule an extension's declaration becomes: `takes` tells an entry the kind's readers take from one they pass over
+ * (carried as `none`), `key` gives the value (or the values) a newest rule keeps one entry for, and `until` as in
  * {@link EntryCarry}.
  */
 interface CarrySpec {
 	readonly rule: CarryRule;
-	readonly kind?: string;
 	readonly takes?: (entry: SessionEntry) => boolean;
 	readonly key?: (entry: SessionEntry) => unknown;
 	readonly until?: (entry: SessionEntry) => number | undefined;
 }
 
-/** The carry rules: by entry type, by `customType` of a `custom` entry or a `custom_message`, and for messages. */
-interface CarryTable {
-	readonly entryTypes: ReadonlyMap<string, CarrySpec>;
-	readonly customTypes: ReadonlyMap<string, CarrySpec>;
-	/** The kinds of `message` entries a resume reads, the first that takes an entry being its kind; any other carries none. */
-	readonly messages: readonly CarrySpec[];
-}
-
-/**
- * The kind of the newest assistant reply on the path, carried for the model
- * a context names the default when the path holds no explicit default model
- * change (`buildSessionContext`); the record drops it where it carries one.
- */
-export const DEFAULT_MODEL_INFERENCE_KIND = "assistant-model";
-/** The kind of the canonical to-do snapshots, whose newest on the path the HUD choice the record carries targets. */
-export const TODO_SNAPSHOT_KIND = "todo";
-/** The kind of the prompt digest records, of which the record keeps the newest two of distinct digests. */
-export const PROMPT_DIGEST_KIND = "custom:system-prompt-digest";
-/** The kinds of the settings hold records, which `#recordedHold` reads from a prompt transition on. */
-export const PROMPT_HOLD_KINDS: ReadonlySet<string> = new Set([
-	"custom:system-prompt-hold",
-	"custom:system-prompt-hold-end",
-	"custom:system-prompt-held-settings",
-]);
-/** The kind of the memory change reports, carried from the newest recall of their scope or `/clear` on. */
-export const MEMORY_CHANGES_KIND = `custom_message:${MEMORY_RECALL_CHANGES_MESSAGE_TYPE}`;
-/** The kind of the hidden memory recall messages, which `resume-record.ts` selects with the recall each names. */
-export const HIDDEN_RECALL_KIND = `custom_message:${MEMORY_RECALL_MESSAGE_TYPE}`;
-/** The kind of the memory recall records, kept by scope and by text. */
-export const MEMORY_RECALL_KIND = `custom:${MEMORY_RECALL_ENTRY_TYPE}`;
-
 const NONE: CarrySpec = { rule: "none" };
 const ALL: CarrySpec = { rule: "all" };
-const ALL_ON_PATH: CarrySpec = { rule: "all-on-path" };
-const NEWEST: CarrySpec = { rule: "newest" };
-const NEWEST_ON_PATH: CarrySpec = { rule: "newest-on-path" };
-/** The newest snapshot the to-do list restores from: a `todo` result or a user's edit of the list. */
-const TODO_SNAPSHOT: CarrySpec = {
-	rule: "newest-on-path",
-	kind: TODO_SNAPSHOT_KIND,
-	takes: entry => todoSnapshotPhases(entry) !== undefined,
-};
 
 /** A `data` field of a `custom` entry, or a `details` field of a `custom_message`. */
 function payloadField(entry: SessionEntry, field: string): unknown {
@@ -339,191 +281,55 @@ function payloadField(entry: SessionEntry, field: string): unknown {
 	return isRecord(payload) ? payload[field] : undefined;
 }
 
-/** A memory recall record a reader takes: one of the shape `recall-entry.ts` records, of whichever scope. */
-function isMemoryRecall(entry: SessionEntry): boolean {
-	const text = payloadField(entry, "text");
-	return typeof text === "string" && isRecordedRecall([entry], text);
-}
+let coreCarryTypes: ReadonlySet<string> | undefined;
 
-let carryTable: CarryTable | undefined;
-
-function carryKinds(): CarryTable {
+/**
+ * The `customType`s the core writes whose readers are session reducers (`core-reducers.ts`): the record stores those
+ * readers' states, so it copies none of their entries, and no extension declares a rule for them. Any entry that is
+ * not a `custom` entry, a `custom_message` or a tool result is copied by no rule either.
+ */
+function coreCarryCustomTypes(): ReadonlySet<string> {
 	// Built at the first lookup, as the cold-kind table is: the modules that
 	// define these types can still be loading when this one loads.
-	carryTable ??= {
-		entryTypes: new Map<string, CarrySpec>([
-			// The selections a resume restores: the model of each role, thinking
-			// level, service tier, `/clear` boundary, title and the credential pin
-			// of each provider. `resume-record.ts` also keeps the model changes a
-			// fallback restore walks back through, and the thinking level before each.
-			[
-				"model_change",
-				{
-					rule: "newest-on-path",
-					takes: entry => entry.type === "model_change" && !!entry.model,
-					key: entry => (entry.type === "model_change" ? (entry.role ?? "default") : undefined),
-				},
-			],
-			["thinking_level_change", NEWEST_ON_PATH],
-			["service_tier_change", NEWEST_ON_PATH],
-			["reset_boundary", NEWEST_ON_PATH],
-			[TITLE_CHANGE_ENTRY_TYPE, NEWEST_ON_PATH],
-			// `extractSessionInit` takes the newest of every branch.
-			["session_init", NEWEST],
-			[
-				"credential_pin",
-				{ rule: "newest-on-path", key: entry => (entry.type === "credential_pin" ? entry.provider : undefined) },
-			],
-			// The mode is the newest change's; the approved plan the newest that
-			// enters plan mode or names a plan decides, which can be older.
-			[
-				"mode_change",
-				{
-					rule: "newest-on-path",
-					key: entry =>
-						entry.type === "mode_change" &&
-						(entry.mode === "plan" || entry.mode === "plan_paused" || approvedPlanFileOf(entry) !== null)
-							? "plan"
-							: "mode",
-				},
-			],
-			// Every rule injected on the path stays injected.
-			["ttsr_injection", ALL_ON_PATH],
-			// Usage counts in the record's totals; `resume-record.ts` keeps the side calls just before the first kept
-			// entry, which `session-stats.ts` counts in the context's window.
-			["model_usage", NONE],
-			// A label's target is older than the label, so before the cut too.
-			["label", NONE],
-			["compaction", NONE],
-			["branch_summary", NONE],
-		]),
-		customTypes: new Map<string, CarrySpec>([
-			[USER_TODO_EDIT_CUSTOM_TYPE, TODO_SNAPSHOT],
-			// tools/todo.ts: the newest valid choice for the current snapshot; `resume-record.ts`
-			// keeps the one for the snapshot the record carries.
-			[
-				TODO_HUD_STATE_CUSTOM_TYPE,
-				{
-					rule: "newest-on-path",
-					takes: entry => {
-						const visibility = payloadField(entry, "visibility");
-						return visibility === "dismissed" || visibility === "revealed";
-					},
-					key: entry => `${payloadField(entry, "sourceEntryId")}\0${payloadField(entry, "fingerprint")}`,
-				},
-			],
-			// exit-diagnostics.ts: the newest exit record `readSessionExit` reads.
-			[SESSION_EXIT_CUSTOM_TYPE, { rule: "newest-on-path", takes: entry => readSessionExit(entry) !== undefined }],
-			[GOAL_COMPLETED_CUSTOM_TYPE, NEWEST_ON_PATH],
-			// A completed rewind's report: the checkpoint state is the newest of it and a successful checkpoint.
-			[
-				REWIND_REPORT_MESSAGE_TYPE,
-				{
-					rule: "newest-on-path",
-					kind: "checkpoint",
-					takes: entry => completedRewindFromEntry(entry) !== undefined,
-				},
-			],
-			// retry-fallback-chains.ts: the newest record of the active branch, whatever its shape.
-			[MODEL_CANDIDATES_ENTRY_TYPE, NEWEST_ON_PATH],
-			// provider-fallback-record.ts: the newest well-formed record.
-			[
-				"provider-fallbacks",
-				{
-					rule: "newest",
-					takes: entry => payloadField(entry, "version") === 1 && Array.isArray(payloadField(entry, "fallbacks")),
-				},
-			],
-			// session-transfer.ts: the newest marker `lastSessionTransfer` reads, a `custom_message`.
-			["session-transfer", { rule: "newest", takes: entry => sessionTransferDetails(entry) !== undefined }],
-			// agent-session.ts: every cooldown still running, on any branch.
-			[
-				"model-cooldown",
-				{
-					rule: "all",
-					takes: entry => typeof payloadField(entry, "untilMs") === "number",
-					until: entry => payloadField(entry, "untilMs") as number,
-				},
-			],
-			// model-mentions.ts: replayed in order along the path.
-			["model_mention", ALL_ON_PATH],
-			[CONTEXT_NOTES_ENTRY_TYPE, ALL_ON_PATH],
-			// Each placement on the path since the last `/clear` is replayed.
-			[DATE_CWD_REMINDER_CUSTOM_TYPE, ALL_ON_PATH],
-			// session-tools.ts and append-only-system-prompt.ts: the newest prompt `storedPromptOfEntry` reads that the
-			// path stores for each digest (an append-only record, with a model key, is read only after the newest
-			// compaction), the newest tool definitions digest, and the newest prompt digest of each digest, of which
-			// `resume-record.ts` keeps the newest two (the second bounds a settings hold), and the hold records from the
-			// second on.
-			[
-				"system-prompt",
-				{
-					rule: "newest-on-path",
-					takes: entry => storedPromptOfEntry(entry) !== undefined,
-					key: entry => payloadField(entry, "digest"),
-				},
-			],
-			[
-				"system-prompt-digest",
-				{
-					rule: "newest-on-path",
-					key: entry => (entry.type === "custom" ? (stringifyJson(entry.data) ?? "") : ""),
-				},
-			],
-			["tool-definitions-digest", NEWEST_ON_PATH],
-			["system-prompt-hold", ALL],
-			["system-prompt-hold-end", ALL],
-			["system-prompt-held-settings", ALL],
-			// hindsight/retain-entry.ts and append-entry.ts: `resume-record.ts` selects the position, the pending
-			// window and the messages a retain reads past them, as those readers read them.
-			["hindsight_retain", NONE],
-			["hindsight_append", NONE],
-			["hindsight_retain_pending", NONE],
-			["hindsight_append_pending", NONE],
-			// recall-entry.ts: the newest valid recall of each scope and of each text since `/clear`
-			// (`isRecordedRecall` takes any of them), and every change report since the newest recall of its scope
-			// (`resume-record.ts` drops the older ones). `resume-record.ts` also keeps the newest recall of each scope
-			// that a turn followed, and the hidden recall messages with the recall each repeats.
-			[
-				MEMORY_RECALL_ENTRY_TYPE,
-				{
-					rule: "newest-on-path",
-					kind: MEMORY_RECALL_KIND,
-					takes: isMemoryRecall,
-					key: entry => [`scope:${payloadField(entry, "scope")}`, `text:${payloadField(entry, "text")}`],
-				},
-			],
-			[MEMORY_RECALL_CHANGES_MESSAGE_TYPE, ALL_ON_PATH],
-			[MEMORY_RECALL_MESSAGE_TYPE, NONE],
-			// Records whose targets lie before them, so before the cut too, and
-			// tool start markers, read only for calls still pending at the end,
-			// which `resume-record.ts` keeps from the newest assistant reply on.
-			[PATCH_RECORD_CUSTOM_TYPE, NONE],
-			[TOOL_RESULT_PRUNE_CUSTOM_TYPE, NONE],
-			[TOOL_EXECUTION_START_CUSTOM_TYPE, NONE],
-			// agent-session.ts: read back to the newest compaction only.
-			["plan-reference-prompt", NONE],
-			// A record's stand-in, carried only where its place is read (`resume-record.ts`).
-			[RESUME_STAND_IN_CUSTOM_TYPE, NONE],
-		]),
-		messages: [
-			{ rule: "newest-on-path", kind: "checkpoint", takes: isSuccessfulCheckpointEntry },
-			TODO_SNAPSHOT,
-			{
-				rule: "newest-on-path",
-				kind: DEFAULT_MODEL_INFERENCE_KIND,
-				takes: entry =>
-					entry.type === "message" && entry.message.role === "assistant" && entry.message.model !== "<synthetic>",
-			},
-		],
-	};
-	return carryTable;
+	coreCarryTypes ??= new Set([
+		USER_TODO_EDIT_CUSTOM_TYPE,
+		TODO_HUD_STATE_CUSTOM_TYPE,
+		SESSION_EXIT_CUSTOM_TYPE,
+		GOAL_COMPLETED_CUSTOM_TYPE,
+		REWIND_REPORT_MESSAGE_TYPE,
+		MODEL_CANDIDATES_ENTRY_TYPE,
+		"provider-fallbacks",
+		"provider-image-drop",
+		"session-transfer",
+		"model-cooldown",
+		"model_mention",
+		CONTEXT_NOTES_ENTRY_TYPE,
+		DATE_CWD_REMINDER_CUSTOM_TYPE,
+		"system-prompt",
+		"system-prompt-digest",
+		"tool-definitions-digest",
+		"system-prompt-hold",
+		"system-prompt-hold-end",
+		"system-prompt-held-settings",
+		"hindsight_retain",
+		"hindsight_append",
+		"hindsight_retain_pending",
+		"hindsight_append_pending",
+		MEMORY_RECALL_ENTRY_TYPE,
+		MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
+		MEMORY_RECALL_MESSAGE_TYPE,
+		PATCH_RECORD_CUSTOM_TYPE,
+		TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+		TOOL_EXECUTION_START_CUSTOM_TYPE,
+		"plan-reference-prompt",
+	]);
+	return coreCarryTypes;
 }
 
 /** Carry rules extensions declared for their own `customType`s and tools ({@link registerCarryRule}). */
 const registeredCarryRules = new Map<string, CarryRuleSpec>();
-/** The build of the extension that declared each rule, where its loader gave one ({@link registerCarryRule}). */
-const registeredBuilds = new Map<string, string>();
+/** The module hash of the extension that declared each rule, where its loader gave one. */
+const registeredModuleHashes = new Map<string, string>();
 /** Tools whose `onSession` reads the session: their results, with no rule declared, are carried wherever they lie. */
 const sessionReadingTools = new Set<string>();
 
@@ -536,50 +342,44 @@ const sessionReadingTools = new Set<string>();
  * lies, and so are the results of a tool whose `onSession` reads the session
  * ({@link noteSessionReadingTool}). A later declaration for the same name
  * replaces an earlier one; a record built under other declarations is not
- * built on ({@link carryRulesDigest}). `build` identifies the code of the
- * extension that declares the rule (the extension loader gives a hash of its
- * module file's bytes): a record built under another build of the extension
- * is not read either, whatever its functions' source text. Throws for a rule
- * that is none of them, for options of another shape, and for a type the core
+ * built on ({@link carryRulesDigest}). `moduleHash` identifies the bytes of the declaring extension's module:
+ * a record built under another hash is not read, whatever its functions' source text. Throws for a rule
+ * that is none of them, for an option its form does not declare (`rule` and `accepts` belong to a
+ * {@link CarryRuleSpec}, not to the short options), for options of another shape, and for a type the core
  * writes, which keeps the core's rule.
  */
 export function registerCarryRule(
 	name: string,
 	rule: CarryRule | CarryRuleSpec,
 	options: CarryRuleOptions = {},
-	build?: string,
+	moduleHash?: string,
 ): void {
-	const spec: CarryRuleSpec = typeof rule === "string" ? { rule, ...options } : rule;
+	if (options === null) throw new TypeError("registerCarryRule: CarryRuleOptions must not be null");
+	rejectUnknownCarryFields(options, CARRY_RULE_OPTION_FIELDS, "CarryRuleOptions");
+	if (typeof rule !== "string") rejectUnknownCarryFields(rule, CARRY_RULE_SPEC_FIELDS, "CarryRuleSpec");
+	const spec: CarryRuleSpec = typeof rule === "string" ? { ...options, rule } : rule;
 	if (!Object.hasOwn(CARRY_RULES, spec.rule)) {
 		throw new TypeError(`registerCarryRule: "${spec.rule}" is not one of ${Object.keys(CARRY_RULES).join(", ")}`);
 	}
-	const { key, untilField, maxAgeMs, limit, version, accepts, project, fold } = spec;
-	const isFunction = (value: unknown) => value === undefined || typeof value === "function";
+	const { key, untilField, maxAgeMs, version, accepts } = spec;
 	if (
 		(key !== undefined && typeof key !== "function" && (typeof key !== "string" || key === "")) ||
 		(untilField !== undefined && (typeof untilField !== "string" || untilField === "")) ||
 		(maxAgeMs !== undefined && !(typeof maxAgeMs === "number" && maxAgeMs > 0 && Number.isFinite(maxAgeMs))) ||
-		(limit !== undefined && !(Number.isSafeInteger(limit) && limit > 0)) ||
 		(version !== undefined && !(Number.isFinite(version) || (typeof version === "string" && version !== ""))) ||
-		!isFunction(accepts) ||
-		!isFunction(project) ||
-		!isFunction(fold)
+		(accepts !== undefined && typeof accepts !== "function")
 	) {
 		throw new TypeError(
 			"registerCarryRule: `key` must be a field name or a function, `untilField` a field name, `maxAgeMs` a " +
-				"positive number, `limit` a positive whole number, `version` a number or a string, and `accepts`, " +
-				"`project` and `fold` functions",
+				"positive number, `version` a number or a string, and `accepts` a function",
 		);
 	}
-	if (fold !== undefined && spec.rule !== "newest" && spec.rule !== "newest-on-path") {
-		throw new TypeError("registerCarryRule: `fold` keeps one entry for each key, so it takes a newest rule");
-	}
-	if (carryKinds().customTypes.has(name)) {
+	if (coreCarryCustomTypes().has(name)) {
 		throw new Error(`registerCarryRule: "${name}" is a core entry type, whose carry rule is fixed`);
 	}
-	registeredCarryRules.set(name, { ...spec });
-	if (build === undefined) registeredBuilds.delete(name);
-	else registeredBuilds.set(name, build);
+	registeredCarryRules.set(name, { rule: spec.rule, key, untilField, maxAgeMs, version, accepts });
+	if (moduleHash === undefined) registeredModuleHashes.delete(name);
+	else registeredModuleHashes.set(name, moduleHash);
 	registeredRulesDigest = undefined;
 }
 
@@ -597,7 +397,7 @@ let registeredRulesDigest: string | undefined;
 
 /**
  * A digest of the carry rules extensions declared ({@link registerCarryRule}), each function by its source text, with
- * each rule's `version` and the build of the extension that declared it, and of the tools whose results are carried
+ * each rule's `version` and the module hash of the extension that declared it, and of the tools whose results are carried
  * for their `onSession` ({@link noteSessionReadingTool}): a record holds the digest it was built under, and a later
  * record builds on it, and a reader reads it, only under the same rules.
  */
@@ -607,7 +407,7 @@ export function carryRulesDigest(): string {
 			[
 				[...registeredCarryRules].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
 				[...sessionReadingTools].sort(),
-				[...registeredBuilds].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+				[...registeredModuleHashes].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
 			],
 			(_key, value: unknown) => (typeof value === "function" ? `function:${String(value)}` : value),
 		),
@@ -642,13 +442,11 @@ function registeredSpec(name: string, spec: CarryRuleSpec, context: CarryContext
 	};
 }
 
-/** The kind of `entry`, the rule it falls under and, where an extension declared that rule, the rule and its name. */
+/** The kind of `entry`, and the rule an extension declared for it, with the name it declared it under. */
 function carryRuleOf(entry: SessionEntry): { kind: string; spec?: CarrySpec; declared?: CarryRuleSpec; name?: string } {
-	const table = carryKinds();
 	if (entry.type === "message") {
-		const spec = table.messages.find(candidate => candidate.takes?.(entry));
 		const message = entry.message;
-		if (spec || message.role !== "toolResult") return { kind: spec?.kind ?? entry.type, spec };
+		if (message.role !== "toolResult") return { kind: entry.type };
 		const name = message.toolName;
 		const declared = registeredCarryRules.get(name);
 		if (declared) return { kind: `toolResult:${name}`, declared, name };
@@ -656,13 +454,11 @@ function carryRuleOf(entry: SessionEntry): { kind: string; spec?: CarrySpec; dec
 	}
 	if (entry.type === "custom" || entry.type === "custom_message") {
 		const kind = `${entry.type}:${entry.customType}`;
-		const spec = table.customTypes.get(entry.customType);
-		if (spec) return { kind: spec.kind ?? kind, spec };
+		if (coreCarryCustomTypes().has(entry.customType)) return { kind, spec: NONE };
 		const declared = registeredCarryRules.get(entry.customType);
 		return declared ? { kind, declared, name: entry.customType } : { kind, spec: ALL };
 	}
-	const spec = table.entryTypes.get(entry.type);
-	return { kind: spec?.kind ?? entry.type, spec };
+	return { kind: entry.type };
 }
 
 /** The kind a record over its size cap, or a warning, names `entry` by ({@link EntryCarry.kind}); calls no extension's function. */
@@ -673,56 +469,23 @@ export function carryKindOf(entry: SessionEntry): string {
 const NO_CONTEXT: CarryContext = { sessionId: "", now: 0 };
 
 /**
- * How a compaction's resume record carries `entry`, for the record `context`
- * describes: by the carry table, by entry type, by `customType` for a `custom`
- * entry or a `custom_message`, and for a `message` by what its readers take it
- * as (a successful checkpoint, a to-do snapshot, an assistant reply naming its
- * model, a tool result an extension's rule names). A `custom` entry or
- * `custom_message` of a type neither the table nor an extension
- * ({@link registerCarryRule}) names is carried wherever it lies, and so is a
- * result of a tool whose `onSession` reads the session and that declares no
- * rule. A previous record's copy an extension's rule made (`derived`) keeps
- * the key and expiry the record stored for it, and the rule took it when it
- * made it. Where a reader derives its answer from several entries,
- * `resume-record.ts` selects past this table, as that reader reads them: the
- * model changes a fallback restore walks back through, the HUD choice of the
- * carried snapshot, the prompt transitions bounding a hold, the change reports
- * since a recall, the recalls a turn followed and the hidden recall messages,
- * Hindsight's positions and pending windows, the conversation's last entries,
- * the side calls in the context's usage window, the reply the prompt cache
- * observation reads, and the request an `experimental-context-rollover`
- * compaction takes from before its kept entries
- * ({@link compactionRolloverRequest}). An extension's function that throws
- * throws a {@link CarryRuleError}.
+ * How a compaction's resume record carries `entry`, for the record `context` describes: a `custom` entry or
+ * `custom_message` of a type an extension declared a rule for ({@link registerCarryRule}), or a result of a tool it
+ * declared one for, by that rule; one of a type neither the core's reducers serve nor an extension names, wherever it
+ * lies, and so a result of a tool whose `onSession` reads the session and that declares no rule; any other entry not
+ * at all, as the core's readers are session reducers whose states the record stores. An extension's function that
+ * throws throws a {@link CarryRuleError}.
  */
-export function carryOf(entry: SessionEntry, context: CarryContext = NO_CONTEXT, derived?: DerivedCarry): EntryCarry {
+export function carryOf(entry: SessionEntry, context: CarryContext = NO_CONTEXT): EntryCarry {
 	const rule = carryRuleOf(entry);
 	const { kind, declared, name } = rule;
 	const spec = declared ? registeredSpec(name!, declared, context) : rule.spec;
 	if (!spec || spec.rule === "none") return { rule: "none", kind, key: "" };
-	if (derived && declared) {
-		return {
-			rule: spec.rule,
-			kind,
-			key: derived.key,
-			keys: derived.keys,
-			until: derived.until,
-			spec: declared,
-			name,
-		};
-	}
 	if (spec.takes && !spec.takes(entry)) return { rule: "none", kind, key: "" };
 	const keyed = spec.key?.(entry);
 	const keys = Array.isArray(keyed) ? keyed.map(String) : undefined;
 	if (keys?.length === 0) return { rule: "none", kind, key: "" };
-	return {
-		rule: spec.rule,
-		kind,
-		key: keys ? keys[0]! : String(keyed ?? ""),
-		keys,
-		until: spec.until?.(entry),
-		...(declared && { spec: declared, name }),
-	};
+	return { rule: spec.rule, kind, key: keys ? keys[0]! : String(keyed ?? ""), keys, until: spec.until?.(entry) };
 }
 
 /** The compactions a context build on a path can start from. */

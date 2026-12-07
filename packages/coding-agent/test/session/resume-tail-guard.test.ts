@@ -18,11 +18,13 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionHistoryNotLoadedError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "../collab/helpers/in-memory-relay";
+import type { ResumeHistoryObservation } from "./resume-tail-observer";
 import {
 	assistant,
 	deterministic,
@@ -32,7 +34,6 @@ import {
 	openAgentSession,
 	pathSince,
 	REOPEN_IDS,
-	rewriteCompaction,
 	shapeOf,
 	user,
 } from "./resume-tail-fixture";
@@ -47,15 +48,13 @@ interface Fixture {
 	file: string;
 	bytes: Uint8Array<ArrayBuffer>;
 	olderRequest: string;
-	/** The newest compaction, whose record a partial open reads. */
-	newest: string;
 }
 
 async function fixture(dir: string): Promise<Fixture> {
 	const undo = deterministic();
-	const { file, olderRequest, newest } = await generateEveryKindSession(dir);
+	const { file, olderRequest } = await generateEveryKindSession(dir);
 	undo();
-	return { dir, file, bytes: await Bun.file(file).bytes(), olderRequest, newest };
+	return { dir, file, bytes: await Bun.file(file).bytes(), olderRequest };
 }
 
 /** Open the fixture's bytes by `storage` as a plain manager, ids and clock fixed; asserts the path it took. */
@@ -79,8 +78,7 @@ async function onBothPaths<T>(f: Fixture, feature: (opened: OpenedSession) => Pr
 		const opened = await openAgentSession(f.file, f.dir, storage);
 		try {
 			expect(opened.path).toBe(expected);
-			// The session's open reads the entries before the cut before its readers run (`createAgentSession`).
-			expect(opened.manager.isHistoryLoaded()).toBe(true);
+			expect(opened.manager.isHistoryLoaded()).toBe(expected === "full");
 			results.push(await feature(opened));
 		} finally {
 			await opened.close();
@@ -159,14 +157,13 @@ describe("c-resume-guard: features after a partial resume", () => {
 	it("give the RPC entry listings of a full resume", async () => {
 		using dir = TempDir.createSync("@omp-resume-tail-rpc-");
 		const f = await fixture(dir.path());
-		// The RPC child runs with the settings of an empty home, where the memory backend is off: a record built under
-		// the defaults of no settings (this process) reads there as one of other memory settings, and the child would
-		// read the session whole. The newest record is marked as built for the child's (it carries more than they
-		// need), so the child reads from its cut on.
-		await rewriteCompaction(f.file, f.newest, compaction => {
-			const resume = compaction.resume as unknown as Record<string, unknown>;
-			resume.memory = { recallTurns: 0, recallChars: 0, retain: false, retainOverlapTurns: 0 };
-		});
+		const preparedOutput = dir.join("rpc-prepared.jsonl");
+		const preparer = await startRpc(f.file, f.dir, preparedOutput, true);
+		await preparer.stop();
+		const preparations = Bun.JSONL.parse(await Bun.file(preparedOutput).text()) as ResumeHistoryObservation[];
+		const prepared = preparations.find(observation => observation.phase === "prepared");
+		if (!prepared?.recordDigest)
+			throw new Error("The actual RPC child must build a record under its own declarations");
 		f.bytes = await Bun.file(f.file).bytes();
 		const undo = deterministic(REOPEN_IDS);
 		const full = await openManager(f, new FullReadStorage(), "full");
@@ -186,8 +183,26 @@ describe("c-resume-guard: features after a partial resume", () => {
 		undo();
 		await Bun.write(f.file, f.bytes);
 
-		const rpc = await startRpc(f.file, f.dir);
+		const output = dir.join("rpc-observed.jsonl");
+		const rpc = await startRpc(f.file, f.dir, output);
 		try {
+			const observations = Bun.JSONL.parse(await Bun.file(output).text()) as ResumeHistoryObservation[];
+			const startup = observations.filter(observation => observation.phase === "session_start");
+			expect(startup).toHaveLength(1);
+			expect(startup[0]).toMatchObject({
+				loaded: false,
+				loads: { partial: 1, full: 0, history: 0 },
+				fences: 0,
+				recordDigest: prepared.recordDigest,
+			});
+			// startRpc awaited this local command after every startup hook, without issuing a model request.
+			expect(observations.at(-1)).toMatchObject({
+				phase: "status",
+				loaded: false,
+				loads: { partial: 1, full: 0, history: 0 },
+				fences: 0,
+				recordDigest: prepared.recordDigest,
+			});
 			const listed = await rpc.getEntries();
 			const { tree } = await rpc.getTree();
 			const branch = await rpc.getBranchMessages();
@@ -197,6 +212,14 @@ describe("c-resume-guard: features after a partial resume", () => {
 			expect(branch.map(message => message.text).slice(0, expected.branchRequests.length)).toEqual(
 				expected.branchRequests,
 			);
+			await rpc.prompt("/resume-reader-status");
+			const after = (Bun.JSONL.parse(await Bun.file(output).text()) as ResumeHistoryObservation[]).at(-1)!;
+			expect(after).toMatchObject({
+				phase: "status",
+				loaded: true,
+				loads: { partial: 1, full: 0, history: 1 },
+				fences: 0,
+			});
 		} finally {
 			await rpc.stop();
 		}
@@ -273,10 +296,8 @@ describe("c-resume-guard: features after a partial resume", () => {
 			undo();
 		}
 		expect(written[0]).toBe(written[1]);
-		// A compaction appended while the entries before the cut are unread carries no record, which would be built
-		// from entries the manager does not hold: the next resume of that file reads it whole. After the full resume
-		// it carries one, and the next resume reads from it on.
-		expect(recorded).toEqual([false, true]);
+		// The next compaction composes the prior states with the intervening entries on both paths.
+		expect(recorded).toEqual([true, true]);
 		const reopened = await SessionManager.open(f.file, f.dir, new FileSessionStorage(), { suppressBreadcrumb: true });
 		expect(reopened.isHistoryLoaded()).toBe(false);
 		await reopened.close();
@@ -426,7 +447,7 @@ async function joinedSnapshot(link: string): Promise<SessionEntry[]> {
  * An RPC-mode CLI resuming `file` in a process of its own, with no store or home of this process, through the RPC
  * client (which negotiates the protocol that carries responses past one frame).
  */
-async function startRpc(file: string, dir: string): Promise<RpcClient> {
+async function startRpc(file: string, dir: string, observations: string, prepare = false): Promise<RpcClient> {
 	const home = path.join(dir, "rpc-home");
 	const client = new RpcClient({
 		command: [process.execPath, path.join(import.meta.dir, "..", "..", "src", "cli.ts")],
@@ -439,13 +460,29 @@ async function startRpc(file: string, dir: string): Promise<RpcClient> {
 			XDG_CACHE_HOME: path.join(home, "cache"),
 			CI: "true",
 			PI_NO_TITLE: "1",
+			OMP_TEST_RESUME_OBSERVATIONS: observations,
+			OMP_TEST_RESUME_PREPARE_RECORD: prepare ? "1" : "0",
 		},
 		provider: "anthropic",
 		model: "claude-sonnet-4-5",
-		args: ["--session", file, "--no-extensions", "--no-skills", "--no-tools"],
+		args: [
+			"--session",
+			file,
+			"--no-extensions",
+			"--no-skills",
+			"--no-tools",
+			"--extension",
+			path.join(import.meta.dir, "resume-tail-observer.ts"),
+		],
 	});
-	await client.start();
-	return client;
+	try {
+		await client.start();
+		await client.prompt("/resume-reader-status");
+		return client;
+	} catch (error) {
+		await client.stop();
+		throw error;
+	}
 }
 
 /** `nodes` with only the entries `keep` names: the entries the file held, without those a process added since. */

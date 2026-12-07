@@ -7,15 +7,18 @@
  * {@link deterministic}, so two runs of the same steps write the same entries.
  */
 import { setSystemTime, vi } from "bun:test";
+import * as path from "node:path";
+import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { CompactionEntry, FileEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { registerSessionReducer, type SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	answer,
@@ -57,24 +60,41 @@ const GATEWAY_MODELS_YML = `${gatewayModelsYml()}      - {id: claude-sonnet-4-6,
  * partial read where it can, {@link FullReadStorage} the full one. Every model request goes to a mock provider and
  * is kept.
  */
-export async function openAgentSession(file: string, dir: string, storage: SessionStorage): Promise<OpenedSession> {
+export async function openAgentSession(
+	file: string,
+	dir: string,
+	storage: SessionStorage,
+	options: Partial<CreateAgentSessionOptions> = {},
+	reply: (turn: number) => Response = answer,
+): Promise<OpenedSession> {
 	await Bun.write(`${dir}/models.yml`, GATEWAY_MODELS_YML);
-	const fetch = mockGatewayFetch(turn => answer(turn));
+	const fetch = mockGatewayFetch(reply);
 	const authStorage = createInMemoryAuthStorage();
 	const modelRegistry = new ModelRegistry(authStorage, `${dir}/models.yml`);
 	const before = { ...SessionManager.transcriptLoads };
-	const manager = await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true });
-	const path = pathSince(before);
-	const { session } = await createAgentSession({
-		...gatewaySessionOptions({ path: () => dir }),
-		sessionManager: manager,
-		authStorage,
-		modelRegistry,
-		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-		toolNames: [],
-		contextFiles: [],
-		skills: [],
-	});
+	const manager =
+		options.sessionManager ?? (await SessionManager.open(file, dir, storage, { suppressBreadcrumb: true }));
+	const path = options.sessionManager ? (manager.isHistoryLoaded() ? "full" : "partial") : pathSince(before);
+	let session: AgentSession;
+	try {
+		({ session } = await createAgentSession({
+			...gatewaySessionOptions({ path: () => dir }),
+			sessionManager: manager,
+			authStorage,
+			modelRegistry,
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			toolNames: [],
+			contextFiles: [],
+			skills: [],
+			preloadedExtensionPaths: RESUME_EXTENSIONS.map(file => ({ path: file, scope: "explicit" })),
+			...options,
+		}));
+	} catch (error) {
+		await manager.close();
+		authStorage.close();
+		fetch.restore();
+		throw error;
+	}
 	return {
 		session,
 		manager,
@@ -92,6 +112,17 @@ export async function openAgentSession(file: string, dir: string, storage: Sessi
 export const FIXED_NOW = Date.UTC(2026, 10, 1);
 const KiB = 1024;
 const MiB = 1024 * KiB;
+
+/** Actual installed modules are optional inputs, not replaced with neutral fixture extensions. */
+const RESUME_EXTENSIONS = (process.env.OMP_TEST_RESUME_EXTENSIONS ?? "").split(path.delimiter).filter(Boolean);
+
+/** Bind the same actual module declarations before building records that the SDK will admit later. */
+async function declareResumeExtensions(dir: string): Promise<void> {
+	if (RESUME_EXTENSIONS.length === 0) return;
+	const loaded = await loadExtensions(RESUME_EXTENSIONS, dir);
+	if (loaded.errors.length > 0)
+		throw new Error(`Resume fixture extension load failed: ${JSON.stringify(loaded.errors)}`);
+}
 
 /**
  * Fix the clock at {@link FIXED_NOW} and make `crypto.randomUUID` count from `from`, so entry ids are the same in
@@ -179,30 +210,27 @@ export const ANTHROPIC_NATIVE_KEPT_NONE = {
 	anthropicCompaction: { provider: "anthropic", content: "native summary", exactTail: true },
 };
 
-/**
- * A card kind an extension folds (`CarryRuleSpec.fold`): under {@link registerFoldedCards} a record keeps one copy of
- * it, holding every card's `n`; without that rule the cards are carried wherever they lie.
- */
+/** A fixture extension's fold of its card numbers, separate from core history. */
 export const FOLDED_CARD_TYPE = "test.resume-tail.folded-card";
-const cardNumbers = (entry: SessionEntry | undefined): number[] => {
-	const details = entry?.type === "custom_message" ? (entry.details as { n?: number; seen?: number[] }) : undefined;
-	return details?.seen ?? (typeof details?.n === "number" ? [details.n] : []);
+export const foldedCardsReducer: SessionReducer<number[], number[]> = {
+	id: "fixture.resume-tail.cards",
+	version: 1,
+	scope: "path",
+	retains: "the card numbers written by this fixture",
+	init: () => [],
+	step(state, entry) {
+		if (entry.type !== "custom_message" || entry.customType !== FOLDED_CARD_TYPE) return;
+		const n = (entry.details as { n?: number } | undefined)?.n;
+		if (typeof n === "number") state.push(n);
+	},
+	read: state => [...state],
+	validate: (state): state is number[] => Array.isArray(state) && state.every(n => typeof n === "number"),
 };
-let foldedCardsRegistered = false;
 
-/**
- * Declare the fold of {@link FOLDED_CARD_TYPE} in this process, once. The rule is part of the digest a record is
- * built and read under, so every process that writes or reads a session with it declares it, and a process that
- * declares no rule (an RPC child) reads only sessions written without it.
- */
+/** Declare the fixture's reducer before building or consuming its records. */
 export function registerFoldedCards(): void {
-	if (foldedCardsRegistered) return;
-	foldedCardsRegistered = true;
-	registerCarryRule(FOLDED_CARD_TYPE, {
-		rule: "newest",
-		fold: (kept, entry) =>
-			({ ...entry, details: { seen: [...cardNumbers(kept), ...cardNumbers(entry)] } }) as SessionEntry,
-	});
+	registerCarryRule(FOLDED_CARD_TYPE, "none");
+	registerSessionReducer(foldedCardsReducer);
 }
 
 /** What {@link generateSession} wrote. */
@@ -225,6 +253,7 @@ export async function generateSession(
 	bytes: number,
 	options: { every?: number; lastBefore?: number; firstAt?: number } = {},
 ): Promise<GeneratedSession> {
+	await declareResumeExtensions(dir);
 	const every = options.every;
 	const lastBefore = options.lastBefore;
 	const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
@@ -335,12 +364,12 @@ export async function generateEveryKindSession(
 	dir: string,
 	options: { newest?: NewestCompaction } = {},
 ): Promise<EveryKindSession> {
+	await declareResumeExtensions(dir);
 	const shape = options.newest ?? "keeps";
 	const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
 	manager.appendSessionInit({ systemPrompt: ["system"], task: "task", tools: ["read"] });
-	// The default model is one no reply names, so a resume restores it from this change alone; the two changes after
-	// it, the newest of which a resume skips as ephemeral, leave it out of those a fallback restore walks back through,
-	// so only the carry table keeps it in a record.
+	// Only the explicit default selects Sonnet; subsequent replies infer Opus and the ephemeral fallback is ignored.
+	// Dropping the model reducer's prefix state must therefore change the first provider request.
 	manager.appendModelChange("anthropic/claude-sonnet-4-6");
 	manager.appendModelChange("anthropic/claude-opus-5-5", "smol");
 	manager.appendModelChange("anthropic/claude-opus-5-5", "fallback");
@@ -361,9 +390,8 @@ export async function generateEveryKindSession(
 	appendEveryKind(manager, 3);
 	// A to-do cleared by the user: a resume restores an empty list.
 	manager.appendCustomEntry("user_todo_edit", { phases: [] });
-	// Two cards of the folded kind, the first written an hour ahead of the clock: it holds the path's newest time before
-	// the cut, and under the fold (`registerFoldedCards`) the fold holds its value, so the newest record carries a
-	// stand-in for it (`resume-stand-in`).
+	// The extension reducer retains both card numbers independently of the core history.
+	// The first card's later timestamp also exercises a backward timestamp between entries.
 	setSystemTime(new Date(FIXED_NOW + 60 * 60_000));
 	manager.appendCustomMessageEntry(FOLDED_CARD_TYPE, "card one", true, { n: 1 });
 	setSystemTime(new Date(FIXED_NOW));

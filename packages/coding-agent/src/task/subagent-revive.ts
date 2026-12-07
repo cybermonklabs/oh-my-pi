@@ -24,12 +24,8 @@ import {
 	type RetryFallbackSelector,
 } from "../session/retry-fallback-chains";
 import { maskStoredData } from "../session/session-entry-mask";
-import {
-	extractSessionInit,
-	hasConversationalHistory,
-	type PersistedSessionInit,
-	SessionManager,
-} from "../session/session-manager";
+import { sessionFactsReducer } from "../session/open-facts";
+import { extractSessionInit, type PersistedSessionInit, SessionManager } from "../session/session-manager";
 import type { SessionStorage } from "../session/session-storage";
 import type { PerCallModelGrants } from "./model-approval";
 import { type SpawnSpecSettings, spawnSpecSettings, type SubagentSpawnSpec } from "./spawn-spec";
@@ -283,10 +279,7 @@ export async function reopenParkedSubagent(
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
-	// The revive's check and the agent built on it read the whole session: those entries before a newest
-	// compaction's cut are read too.
-	await reopened.loadHistory();
-	if (!hasConversationalHistory(reopened.getEntries())) {
+	if (!(await reopened.withHistory(() => reopened.readReducer(sessionFactsReducer))).conversationalHistory) {
 		await reopened.close();
 		throw new Error(
 			`Cannot revive subagent "${id}": session file "${sessionFile}" has no message history ` +
@@ -455,7 +448,8 @@ export async function reviveWarmSubagent(expectedAgentRef: AgentRef, state: Warm
 	}
 	const { storage, live, liveOwn, perCallGrants, cache } = state;
 	const reopened = await reopenParkedSubagent(id, sessionFile, storage);
-	const heldInit = extractSessionInit(reopened.getEntries());
+	const newestInit = reopened.readReducer(sessionFactsReducer).sessionInit;
+	const heldInit = newestInit ? extractSessionInit([newestInit]) : null;
 	const spec = heldInit?.spawnSpec;
 	const model = spec ? warmModel(cache.model, spec.model, live.modelRegistry) : undefined;
 	const prewalkTarget = spec?.prewalk

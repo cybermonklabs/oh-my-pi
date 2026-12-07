@@ -21,7 +21,7 @@ import { editInspect } from "@oh-my-pi/pi-natives";
 import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { EditModeSetting } from "../edit/settings";
-import { RESUME_RECORD_VERSION, type SessionEntry } from "../session/session-entries";
+import type { SessionEntry } from "../session/session-entries";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
 
 export interface ReadonlySessionManagerLike {
@@ -96,41 +96,13 @@ const userTurnVerdicts = new WeakMap<object, { version: number; counts: boolean 
  * Count user turns exactly as `extractMessages(sessionManager).filter(m => m.role === "user").length`,
  * without extracting assistant text or allocating the message list. Each user
  * message's text is read once per rewrite; later counts reuse its verdict.
- * Where a compaction among the entries holds a resume record, the record's
- * count of the user turns before its cut is taken, with the turns from its
- * cut's first entry on ({@link recordedUserTurns}): the same count over the
- * whole session, and over a resume that holds the record's copies in place of
- * the entries before the cut.
  */
 export function countUserTurns(sessionManager: ReadonlySessionManagerLike): number {
-	const entries = sessionManager.getEntries();
-	const recorded = recordedUserTurns(entries);
-	let count = recorded?.count ?? 0;
-	for (let index = recorded?.from ?? 0; index < entries.length; index++) {
-		if (isUserTurn(entries[index]!)) count++;
+	let count = 0;
+	for (const entry of sessionManager.getEntries()) {
+		if (isUserTurn(entry)) count++;
 	}
 	return count;
-}
-
-/**
- * Of the compactions in `entries` whose resume record this build writes (`ResumeRecord.userTurns`, `cutEntryId`),
- * the one whose cut's first entry lies last in `entries`: the record's count of user turns before the cut, and the
- * index of that entry. Every entry from it on lies past the cut in a session read whole and in one resumed from that
- * record or an older one. Undefined where no compaction holds such a record.
- */
-function recordedUserTurns(entries: readonly SessionEntry[]): { count: number; from: number } | undefined {
-	let positions: Map<string, number> | undefined;
-	let found: { count: number; from: number } | undefined;
-	for (const entry of entries) {
-		if (entry.type !== "compaction") continue;
-		const record = entry.resume;
-		if (record?.version !== RESUME_RECORD_VERSION || typeof record.cutEntryId !== "string") continue;
-		if (!Number.isSafeInteger(record.userTurns) || record.userTurns < 0) continue;
-		positions ??= new Map(entries.map((candidate, index) => [candidate.id, index]));
-		const from = positions.get(record.cutEntryId);
-		if (from !== undefined && (found === undefined || from > found.from)) found = { count: record.userTurns, from };
-	}
-	return found;
 }
 
 /**

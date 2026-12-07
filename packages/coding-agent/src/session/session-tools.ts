@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { setOwnField } from "./cold-entries";
 import {
 	type Agent,
 	type AgentMessage,
@@ -58,9 +59,7 @@ import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-brid
 import {
 	appendRecallBlock,
 	type ConversationRecall,
-	findDeliveredRecall,
-	findDeliveredRecallChanges,
-	isRecordedRecall,
+	recallReducer,
 	type RecallChangesReport,
 } from "../memory-backend/recall-entry";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
@@ -137,6 +136,7 @@ import {
 } from "./prompt-sections";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
 import type { HeldChangeBase, LivePromptBuild, SessionEntry } from "./session-entries";
+import { pastReducerBound, type SessionReducer } from "./session-reducers";
 import type { SessionManager } from "./session-manager";
 
 import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
@@ -644,14 +644,6 @@ interface WithheldChange {
 	/** A move to another transcript ended the reason to withhold it, or a rebuild that failed is tried again. */
 	due: boolean;
 	/**
-	 * The branch view last found to record the change at {@link since} ({@link SYSTEM_PROMPT_HOLD_CUSTOM_TYPE}) and
-	 * each setting it holds ({@link SYSTEM_PROMPT_HELD_SETTINGS_CUSTOM_TYPE}) with no record of another prompt and no
-	 * end of a hold on this one after those records, or given such records; a reply under the change on another view
-	 * records it there ({@link SessionTools.recordReplyPrompt}). Undefined before then, once the change ended, once
-	 * its time moved to the clock's, and once it holds a setting more.
-	 */
-	recordedOn: readonly SessionEntry[] | undefined;
-	/**
 	 * The session holds a {@link SYSTEM_PROMPT_HOLD_CUSTOM_TYPE} record of the change that no
 	 * {@link SYSTEM_PROMPT_HOLD_END_CUSTOM_TYPE} record ended, so ending the change ends the record too.
 	 */
@@ -682,8 +674,6 @@ function withheldChangeDue(change: WithheldChange, lapsed: boolean): boolean {
 	const now = Date.now();
 	if (change.since > now) {
 		change.since = now;
-		// A record of the later time does not record this one.
-		change.recordedOn = undefined;
 	}
 	return lapsed || change.due || (!change.toldInFull && now - change.since >= WITHHELD_CHANGE_MAX_AGE_MS);
 }
@@ -820,38 +810,6 @@ export function toolsDigestOfEntry(entry: SessionEntry): string | undefined | nu
 	return typeof entry.data === "string" ? entry.data : undefined;
 }
 
-/** The newest record of one kind a branch view holds, and how much of the view was scanned for it. */
-interface NewestRecordScan {
-	branch: readonly SessionEntry[];
-	scanned: number;
-	value: string | undefined;
-}
-
-/**
- * Folds `branch` into `scan` for the newest value `read` finds (`null`: the entry is no such record). The session
- * manager's memoized view only grows in place, so a later read of the same array scans just the appended entries;
- * another array is scanned back from its end. Returns the scan to keep.
- */
-function scanNewestRecord(
-	scan: NewestRecordScan | undefined,
-	branch: readonly SessionEntry[],
-	read: (entry: SessionEntry) => string | undefined | null,
-): NewestRecordScan {
-	if (scan?.branch === branch) {
-		for (let index = scan.scanned; index < branch.length; index++) {
-			const value = read(branch[index]);
-			if (value !== null) scan.value = value;
-		}
-		scan.scanned = branch.length;
-		return scan;
-	}
-	for (let index = branch.length - 1; index >= 0; index--) {
-		const value = read(branch[index]);
-		if (value !== null) return { branch, scanned: branch.length, value };
-	}
-	return { branch, scanned: branch.length, value: undefined };
-}
-
 /**
  * Applies a roster or `xd://` mount notice's `details` to the names the model was told of: adds each name they list
  * as `added`, then drops each they list as `removed`. False, leaving `known` as it is, when they carry no such lists.
@@ -985,18 +943,204 @@ function heldSettingsOfEntry(entry: SessionEntry): SystemPromptHeldSettings | un
 	return { digest, hold, settings };
 }
 
+/** What {@link promptRecordsReducer} holds of the holds of one prompt digest, from where `#recordedHold` reads them. */
+interface HoldFold {
+	since?: number;
+	boundSince?: number;
+	settings: HeldSettingRecord[];
+	holds: string[];
+}
+
+/**
+ * State of {@link promptRecordsReducer}: the prompts the branch stores, by digest, in the order written; the newest
+ * prompt and tool definitions digest records on the branch; by prompt digest, the holds `#recordedHold` folds since
+ * the branch last recorded another prompt.
+ */
+export interface PromptRecordsState {
+	stored: StoredSystemPrompt[];
+	/** Whether a bounded state dropped older stored prompts. */
+	storedTrimmed: boolean;
+	promptDigest?: { value: string | undefined };
+	toolsDigest?: { value: string | undefined };
+	holds: Record<string, HoldFold>;
+}
+
+/** What the prompt record readers give, for the prompt digest a read names. */
+export interface PromptRecordsAnswer {
+	/** `SessionTools.recordedPromptDigest`. */
+	recordedPromptDigest: string | undefined;
+	/** `SessionTools.recordedToolsDigest`. */
+	recordedToolsDigest: string | undefined;
+	/** `SessionTools.#storedPrompt` of the digest. */
+	storedPrompt: StoredSystemPrompt | undefined;
+	/** `SessionTools.#recordedHold` of the digest. */
+	hold: RecordedHold | undefined;
+}
+
+/** Stored prompts a bounded {@link PromptRecordsState} keeps: the newest ones written. */
+const KEPT_STORED_PROMPTS = 2;
+
+/**
+ * The prompt record readers of `SessionTools` (`recordedPromptDigest`, `recordedToolsDigest`, `#storedPrompt`,
+ * `#recordedHold`) as a fold: stored prompts and digests over the branch, holds over every entry.
+ */
+export const promptRecordsReducer: SessionReducer<PromptRecordsState, PromptRecordsAnswer, string | undefined> = {
+	id: "core.prompt-records",
+	version: 1,
+	scope: "file",
+	retains:
+		"the newest prompt and tool definitions digests, the newest stored prompts and the stored prompt of the newest " +
+		"digest, and the holds of the prompts since the branch last recorded another prompt",
+	init: () => ({ stored: [], storedTrimmed: false, holds: {} }),
+	step(state, entry, { onPath }) {
+		if (onPath) {
+			const stored = storedPromptOfEntry(entry);
+			if (stored) {
+				const at = state.stored.findIndex(prompt => prompt.digest === stored.digest);
+				if (at !== -1) state.stored.splice(at, 1);
+				state.stored.push(stored);
+			}
+			const digest = promptDigestOfEntry(entry);
+			if (digest !== null) {
+				state.promptDigest = { value: digest };
+				for (const held of Object.keys(state.holds)) if (held !== digest) delete state.holds[held];
+			}
+			const tools = toolsDigestOfEntry(entry);
+			if (tools !== null) state.toolsDigest = { value: tools };
+		}
+		const ended = promptHoldEndOfEntry(entry);
+		if (ended !== undefined) {
+			delete state.holds[ended];
+			return;
+		}
+		const withheld = promptHoldOfEntry(entry);
+		const named = heldSettingsOfEntry(entry);
+		const digest = withheld?.digest ?? named?.digest;
+		if (digest === undefined) return;
+		if (!Object.hasOwn(state.holds, digest)) {
+			setOwnField(state.holds, digest, { settings: [], holds: [] });
+		}
+		const fold = state.holds[digest]!;
+		if (withheld) {
+			fold.since = Math.min(withheld.since, fold.since ?? withheld.since);
+			if (!withheld.toldInFull) fold.boundSince = Math.min(withheld.since, fold.boundSince ?? withheld.since);
+		}
+		if (named) {
+			if (!fold.holds.includes(named.hold)) fold.holds.push(named.hold);
+			for (const record of named.settings) {
+				if (!fold.settings.some(held => held.id === record.id)) fold.settings.push(record);
+			}
+		}
+	},
+	bound(state) {
+		const newest = state.promptDigest?.value;
+		const kept = state.stored.filter(
+			(prompt, index) => index >= state.stored.length - KEPT_STORED_PROMPTS || prompt.digest === newest,
+		);
+		return { ...state, stored: kept, storedTrimmed: state.storedTrimmed || kept.length < state.stored.length };
+	},
+	read(state, _now, digest) {
+		let storedPrompt: StoredSystemPrompt | undefined;
+		let hold: RecordedHold | undefined;
+		if (digest !== undefined) {
+			storedPrompt = state.stored.find(prompt => prompt.digest === digest);
+			if (!storedPrompt && state.storedTrimmed) {
+				throw pastReducerBound(promptRecordsReducer, `a stored prompt from before the cut (${digest})`);
+			}
+			const fold = Object.hasOwn(state.holds, digest) ? state.holds[digest] : undefined;
+			if (fold?.since !== undefined) {
+				const settings = new Map(fold.settings.map(record => [record.id, record]));
+				hold = {
+					since: fold.boundSince ?? fold.since,
+					settings,
+					holds: new Set(fold.holds),
+					toldInFull: fold.boundSince === undefined && settings.size === 0,
+				};
+			}
+		}
+		return {
+			recordedPromptDigest: state.promptDigest?.value,
+			recordedToolsDigest: state.toolsDigest?.value,
+			storedPrompt,
+			hold,
+		};
+	},
+	validate: (state): state is PromptRecordsState =>
+		isRecord(state) &&
+		Array.isArray(state.stored) &&
+		typeof state.storedTrimmed === "boolean" &&
+		isRecord(state.holds),
+};
+
 /** `setting` with `value`, as a {@link HeldSettingRecord} gives it. */
 function heldSettingRecord(setting: AnySetting, value: unknown): HeldSettingRecord {
 	return setting.isCredential || value === undefined ? { id: setting.id } : { id: setting.id, value };
 }
 
-/** Index of the newest entry of `branch` that records a prompt other than `digest`; -1 when none does. */
-function otherPromptRecordIndex(branch: readonly SessionEntry[], digest: string): number {
-	return branch.findLastIndex(entry => {
-		const recorded = promptDigestOfEntry(entry);
-		return recorded !== null && recorded !== digest;
-	});
+interface PromptHoldWritesState {
+	holds: Record<string, { dates: string[]; settings: Record<string, string[]> }>;
 }
+
+/** The path-only records that suppress duplicate hold writes, separate from the file-wide hold reader. */
+export const promptHoldWritesReducer: SessionReducer<
+	PromptHoldWritesState,
+	{ dated: boolean; named: readonly string[] },
+	{ digest: string; since: number; toldInFull: boolean; hold: string }
+> = {
+	id: "core.prompt-hold-writes",
+	version: 1,
+	scope: "path",
+	retains: "the dates and named setting ids of each hold since the branch last recorded another prompt or ended it",
+	init: () => ({ holds: {} }),
+	step(state, entry) {
+		const recorded = promptDigestOfEntry(entry);
+		if (recorded !== null) {
+			for (const digest of Object.keys(state.holds)) if (digest !== recorded) delete state.holds[digest];
+		}
+		const ended = promptHoldEndOfEntry(entry);
+		if (ended !== undefined) {
+			delete state.holds[ended];
+			return;
+		}
+		const withheld = promptHoldOfEntry(entry);
+		const named = heldSettingsOfEntry(entry);
+		const digest = withheld?.digest ?? named?.digest;
+		if (digest === undefined) return;
+		if (!Object.hasOwn(state.holds, digest)) {
+			setOwnField(state.holds, digest, { dates: [], settings: Object.create(null) });
+		}
+		const hold = state.holds[digest]!;
+		if (withheld) {
+			const date = `${withheld.since}:${withheld.toldInFull === true}`;
+			if (!hold.dates.includes(date)) hold.dates.push(date);
+		}
+		if (named) {
+			if (!Object.hasOwn(hold.settings, named.hold)) {
+				setOwnField(hold.settings, named.hold, []);
+			}
+			const ids = hold.settings[named.hold]!;
+			for (const setting of named.settings) if (!ids.includes(setting.id)) ids.push(setting.id);
+		}
+	},
+	read(state, _now, query) {
+		const hold = Object.hasOwn(state.holds, query.digest) ? state.holds[query.digest] : undefined;
+		return {
+			dated: hold?.dates.includes(`${query.since}:${query.toldInFull}`) ?? false,
+			named: hold && Object.hasOwn(hold.settings, query.hold) ? [...hold.settings[query.hold]!] : [],
+		};
+	},
+	validate: (state): state is PromptHoldWritesState =>
+		isRecord(state) &&
+		isRecord(state.holds) &&
+		Object.values(state.holds).every(
+			hold =>
+				isRecord(hold) &&
+				Array.isArray(hold.dates) &&
+				hold.dates.every(date => typeof date === "string") &&
+				isRecord(hold.settings) &&
+				Object.values(hold.settings).every(ids => Array.isArray(ids) && ids.every(id => typeof id === "string")),
+		),
+};
 
 /** Tools one hidden {@link TOOL_ROSTER_NOTICE_MESSAGE_TYPE} message announced or withdrew. */
 interface ToolRosterNoticeDetails {
@@ -1538,12 +1682,11 @@ interface WithheldChangeState<T extends WithheldChange> {
 	readonly change: T;
 	readonly due: boolean;
 	readonly recorded: boolean;
-	readonly recordedOn: readonly SessionEntry[] | undefined;
 }
 
 /** `change`, if any, with the members {@link WithheldChangeState} keeps as they are now. */
 function withheldChangeState<T extends WithheldChange>(change: T | undefined): WithheldChangeState<T> | undefined {
-	return change && { change, due: change.due, recorded: change.recorded, recordedOn: change.recordedOn };
+	return change && { change, due: change.due, recorded: change.recorded };
 }
 
 /** The change `state` names with the members it kept put back; undefined without one. */
@@ -1552,7 +1695,6 @@ function restoreWithheldChange<T extends WithheldChange>(state: WithheldChangeSt
 	const { change } = state;
 	change.due = state.due;
 	change.recorded = state.recorded;
-	change.recordedOn = state.recordedOn;
 	return change;
 }
 
@@ -1672,10 +1814,6 @@ export class SessionTools {
 		| undefined;
 	/** Digests of the call each primary reply with provider output was produced by. */
 	readonly #replyCalls = new WeakMap<AgentMessage, ModelCallDigests>();
-	/** Newest {@link SYSTEM_PROMPT_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
-	#recordedDigestScan: NewestRecordScan | undefined;
-	/** Newest {@link TOOL_DEFINITIONS_DIGEST_CUSTOM_TYPE} record of a branch view ({@link scanNewestRecord}). */
-	#recordedToolsDigestScan: NewestRecordScan | undefined;
 	/** {@link currentPromptDigest} for the base prompt array it hashed. */
 	#currentPromptDigest: { base: readonly string[]; digest: string } | undefined;
 	/** {@link SessionToolsOptions.operatorPromptDigest}. */
@@ -1736,10 +1874,6 @@ export class SessionTools {
 	 * ({@link #prepareBaseSystemPrompt}).
 	 */
 	#baseStandIn: BaseStandIn | undefined;
-	/** Newest prompt a branch view stores for each digest, and how much of it was scanned (as {@link #recordedDigestScan}). */
-	#storedPromptScan:
-		| { branch: readonly SessionEntry[]; scanned: number; prompts: Map<string, StoredSystemPrompt> }
-		| undefined;
 	/**
 	 * What the session's startup prompt listed: the top-level tools and `xd://` devices it was constructed with. A
 	 * per-turn `before_agent_start` override stands in for that prompt ({@link #promptListing}).
@@ -3544,16 +3678,12 @@ export class SessionTools {
 
 	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
 	recordedPromptDigest(): string | undefined {
-		const branch = this.#host.sessionManager.getBranchView();
-		this.#recordedDigestScan = scanNewestRecord(this.#recordedDigestScan, branch, promptDigestOfEntry);
-		return this.#recordedDigestScan.value;
+		return this.#host.sessionManager.readReducer(promptRecordsReducer, undefined).recordedPromptDigest;
 	}
 
 	/** Digest of the tool definitions the current branch's newest reply with provider output was produced under. */
 	recordedToolsDigest(): string | undefined {
-		const branch = this.#host.sessionManager.getBranchView();
-		this.#recordedToolsDigestScan = scanNewestRecord(this.#recordedToolsDigestScan, branch, toolsDigestOfEntry);
-		return this.#recordedToolsDigestScan.value;
+		return this.#host.sessionManager.readReducer(promptRecordsReducer, undefined).recordedToolsDigest;
 	}
 
 	/** Digest of the agent's current base prompt, comparable with the digests recorded on the branch. */
@@ -3789,17 +3919,7 @@ export class SessionTools {
 
 	/** The newest prompt the current branch stores for `digest`. */
 	#storedPrompt(digest: string): StoredSystemPrompt | undefined {
-		const branch = this.#host.sessionManager.getBranchView();
-		let scan = this.#storedPromptScan;
-		if (scan?.branch !== branch) {
-			scan = { branch, scanned: 0, prompts: new Map() };
-			this.#storedPromptScan = scan;
-		}
-		for (; scan.scanned < branch.length; scan.scanned++) {
-			const stored = storedPromptOfEntry(branch[scan.scanned]);
-			if (stored) scan.prompts.set(stored.digest, stored);
-		}
-		return scan.prompts.get(digest);
+		return this.#host.sessionManager.readReducer(promptRecordsReducer, digest).storedPrompt;
 	}
 
 	/**
@@ -3817,34 +3937,19 @@ export class SessionTools {
 		if (!this.#writesHoldRecords(change)) return;
 		this.#settleRestoredPrompt();
 		this.#endSpentHold(change.digest);
-		const branch = this.#host.sessionManager.getBranchView();
-		if (change.recordedOn === branch) return;
-		// The view grows in place with the record and the entries after it.
-		change.recordedOn = branch;
+		const recorded = this.#host.sessionManager.readReducer(promptHoldWritesReducer, {
+			digest: change.digest,
+			since: change.since,
+			toldInFull: change.toldInFull,
+			hold: change.id,
+		});
 		change.recorded = true;
-		let dated = false;
+		const dated = recorded.dated;
 		const unnamed = new Map(change.before);
-		const other = otherPromptRecordIndex(branch, change.digest);
-		for (let index = branch.length - 1; index > other; index--) {
-			const entry = branch[index];
-			if (promptHoldEndOfEntry(entry) === change.digest) break;
-			const withheld = promptHoldOfEntry(entry);
-			if (
-				withheld?.digest === change.digest &&
-				withheld.since === change.since &&
-				(withheld.toldInFull === true) === change.toldInFull
-			) {
-				dated = true;
-			}
-			const named = heldSettingsOfEntry(entry);
-			if (named?.digest === change.digest && named.hold === change.id) {
-				for (const setting of unnamed.keys()) {
-					if (named.settings.some(record => record.id === setting.id)) unnamed.delete(setting);
-				}
-			}
-			// The branch records both already.
-			if (dated && unnamed.size === 0) return;
+		for (const setting of unnamed.keys()) {
+			if (recorded.named.includes(setting.id)) unnamed.delete(setting);
 		}
+		if (dated && unnamed.size === 0) return;
 		if (!dated) {
 			const record: SystemPromptHold = change.toldInFull
 				? { digest: change.digest, since: change.since, toldInFull: true }
@@ -3868,7 +3973,6 @@ export class SessionTools {
 	#endWithheldChange(change: WithheldChange): void {
 		if (!change.recorded || !this.#writesHoldRecords(change)) return;
 		change.recorded = false;
-		change.recordedOn = undefined;
 		const record: SystemPromptHoldEnd = { digest: change.digest };
 		this.#host.sessionManager.appendCustomEntry(SYSTEM_PROMPT_HOLD_END_CUSTOM_TYPE, record);
 	}
@@ -3901,7 +4005,6 @@ export class SessionTools {
 			digest,
 			since,
 			due: false,
-			recordedOn: undefined,
 			recorded,
 			sessionId: this.#host.sessionManager.getSessionId(),
 			toldInFull,
@@ -3924,36 +4027,7 @@ export class SessionTools {
 	 * change that went out on another branch went out of the process.
 	 */
 	#recordedHold(digest: string): RecordedHold | undefined {
-		const branch = this.#host.sessionManager.getBranchView();
-		const other = otherPromptRecordIndex(branch, digest);
-		const entries = this.#host.sessionManager.getEntries();
-		let since: number | undefined;
-		// The earliest record not told in full, which bounds the change.
-		let boundSince: number | undefined;
-		let settings = new Map<string, HeldSettingRecord>();
-		let holds = new Set<string>();
-		for (let index = other < 0 ? 0 : entries.indexOf(branch[other]) + 1; index < entries.length; index++) {
-			const entry = entries[index];
-			if (promptHoldEndOfEntry(entry) === digest) {
-				since = undefined;
-				boundSince = undefined;
-				settings = new Map();
-				holds = new Set();
-				continue;
-			}
-			const withheld = promptHoldOfEntry(entry);
-			if (withheld?.digest === digest) {
-				since = Math.min(withheld.since, since ?? withheld.since);
-				if (!withheld.toldInFull) boundSince = Math.min(withheld.since, boundSince ?? withheld.since);
-			}
-			const named = heldSettingsOfEntry(entry);
-			if (named?.digest !== digest) continue;
-			holds.add(named.hold);
-			for (const record of named.settings) if (!settings.has(record.id)) settings.set(record.id, record);
-		}
-		if (since === undefined) return undefined;
-		const toldInFull = boundSince === undefined && settings.size === 0;
-		return { since: boundSince ?? since, settings, holds, toldInFull };
+		return this.#host.sessionManager.readReducer(promptRecordsReducer, digest).hold;
 	}
 
 	/**
@@ -4108,7 +4182,7 @@ export class SessionTools {
 		if (
 			lastBlock !== undefined &&
 			(recall?.hidden !== false || recall.text !== lastBlock) &&
-			isRecordedRecall(this.#host.sessionManager.getBranchView(), lastBlock)
+			this.#host.sessionManager.readReducer(recallReducer, { scope: undefined, texts: [lastBlock] }).recorded[0]
 		) {
 			return false;
 		}
@@ -4428,7 +4502,6 @@ export class SessionTools {
 		for (const change of changes) {
 			if (change?.sessionId !== fromSessionId) continue;
 			change.sessionId = sessionId;
-			change.recordedOn = undefined;
 		}
 		const held = this.#heldSettingsRebuild;
 		if (held?.sessionId === sessionId) this.#recordWithheldChange(held);
@@ -4446,9 +4519,6 @@ export class SessionTools {
 	/** Drops retained transcript references when the session is disposed. */
 	releaseRestoredTranscript(): void {
 		this.#restoredTranscript = undefined;
-		this.#recordedDigestScan = undefined;
-		this.#recordedToolsDigestScan = undefined;
-		this.#storedPromptScan = undefined;
 		this.appendOnlyPrompt.clear();
 	}
 
@@ -6026,7 +6096,6 @@ export class SessionTools {
 		}
 		if (!grown || this.#heldSettingsRebuild !== held) return;
 		// The branch's records may name fewer settings than the hold holds now.
-		held.recordedOn = undefined;
 		this.#recordWithheldChange(held);
 	}
 
@@ -7064,8 +7133,8 @@ export class SessionTools {
 			// and drop its replayed thinking. Each request sends it where its context lacks it, and a prompt rebuild
 			// leaves it out of the memory instructions (`recallDelivered`).
 			const hidden = memory.reused
-				? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
-					undefined
+				? this.#host.sessionManager.readReducer(recallReducer, { scope: this.#host.memoryRecallScope() })
+						.delivered !== undefined
 				: this.#promptBound;
 			if (hidden) {
 				return {
@@ -7158,8 +7227,8 @@ export class SessionTools {
 		const hidden =
 			!!injected &&
 			(memory.reused
-				? findDeliveredRecall(this.#host.sessionManager.getBranchView(), () => this.#host.memoryRecallScope()) !==
-					undefined
+				? this.#host.sessionManager.readReducer(recallReducer, { scope: this.#host.memoryRecallScope() })
+						.delivered !== undefined
 				: wasBound);
 		// A speculative recall cannot release a held tool/settings rebuild. The independent
 		// before-model hook still releases due holds.
@@ -7207,9 +7276,9 @@ export class SessionTools {
 
 	#memoryRecallChanges(memory: MemoryPromptPreparation): RecallChangesReport[] {
 		if (!memory.reused) return [];
-		const changes = findDeliveredRecallChanges(this.#host.sessionManager.getBranchView(), () =>
-			this.#host.memoryRecallScope(),
-		);
+		const changes = this.#host.sessionManager.readReducer(recallReducer, {
+			scope: this.#host.memoryRecallScope(),
+		}).changes;
 		const notice = memory.notice;
 		if (notice && !changes.some(report => report.content === notice.content)) changes.push(notice);
 		return changes;

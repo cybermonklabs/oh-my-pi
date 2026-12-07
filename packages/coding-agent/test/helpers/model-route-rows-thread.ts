@@ -47,8 +47,10 @@ export function joinWorker(rows: RowHarness, owner: ModelRegistry) {
 			});
 			return deferred.promise;
 		},
-		callSync: <K extends keyof ModelRegistryProtocol & string>(method: K, ...args: ModelRegistryProtocol[K]["args"]) =>
-			dispatch(method, args),
+		callSync: <K extends keyof ModelRegistryProtocol & string>(
+			method: K,
+			...args: ModelRegistryProtocol[K]["args"]
+		) => dispatch(method, args),
 		notify: (method, ...args) => {
 			toOwner.push(() => {
 				dispatch(method, args);

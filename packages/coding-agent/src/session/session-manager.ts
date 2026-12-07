@@ -63,6 +63,7 @@ import {
 	wholeTargetsOf,
 } from "./cold-entries";
 import {
+	carryRulesDigest,
 	type ColdBoundary,
 	coldBoundary,
 	coldCutPathIndex,
@@ -89,6 +90,7 @@ import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
 	buildSessionContext,
+	modelContextReducer,
 	type SessionContext,
 	snapcompactHistoryBlockOptions,
 } from "./session-context";
@@ -174,17 +176,18 @@ import {
 } from "./session-loader";
 import { generateId, lacksEntryId, SessionEntryMigration, UnindexedCount } from "./session-migrations";
 import {
-	addEntryUsage,
 	buildResumeRecord,
-	emptyUsageStatistics,
-	entryUsage,
 	holdResumeRecord,
 	RESUME_RECORD_MAX_BYTES,
 	readResumeIdSet,
 	readResumeRecord,
 	refreshedResumeRecord,
-	taskUsageFrom,
 } from "./resume-record";
+import { changesBeforeCut, type SessionReducer, SessionReducerReads, sessionReducersDigest } from "./session-reducers";
+import { SessionHistoryNotLoadedError } from "./session-history-error";
+import "./core-reducers";
+import { addEntryUsage, emptyUsageStatistics, entryUsage, taskUsageFrom, usageReducer } from "./session-usage";
+import { branchFactsReducer, sessionFactsReducer } from "./open-facts";
 import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
@@ -919,6 +922,9 @@ export class SessionEntryIndex {
 	}
 
 	pathTo(id: string | null | undefined = this.#leaf): SessionEntry[] {
+		if (this.#fence && id && !this.#entriesById.has(id)) {
+			this.#fence.crossed({ id, parentId: null } as SessionEntry);
+		}
 		// The memoized default-leaf branch stays private — callers may
 		// sort/reverse/splice the result (the return type is SessionEntry[]),
 		// so hand out a copy. Explicit fromId walks (rare) bypass the cache.
@@ -926,11 +932,13 @@ export class SessionEntryIndex {
 		return this.#walk(id);
 	}
 
-	/** The memoized active-leaf branch, without copying. Callers MUST NOT mutate it. */
-	branchView(): readonly SessionEntry[] {
+	/** Internal folds can read the loaded suffix without claiming it is a whole branch. */
+	branchView(fenced = true): readonly SessionEntry[] {
+		if (fenced && this.#fence) this.#walk(this.#leaf);
 		const cache = this.#branchCache;
 		if (cache !== undefined && cache.generation === this.#generation) return cache.branch;
-		const branch = this.#walk(this.#leaf);
+		const leaf = this.#leaf ? this.#entriesById.get(this.#leaf) : undefined;
+		const branch = leaf ? branchPath(leaf, this.#entriesById) : [];
 		this.#branchCache = { leaf: this.#leaf, generation: this.#generation, branch };
 		return branch;
 	}
@@ -1006,6 +1014,9 @@ export type ReadonlySessionManager = Pick<
 	| "getEntries"
 	| "getTree"
 	| "getUsageStatistics"
+	| "readReducer"
+	| "isHistoryLoaded"
+	| "loadHistory"
 	| "putBlob"
 	| "putBlobSync"
 >;
@@ -1103,6 +1114,8 @@ interface SessionHistory {
 	readonly cutEntry: { readonly id: string; readonly parentId: string | null };
 	/** The compaction the read stopped at. */
 	readonly compactionId: string;
+	/** Structurally checked at the byte-window read; declarations are checked before reducer use. */
+	readonly record: ResumeRecord;
 	/** Entries before the cut, by the compaction's resume record: a read of them that finds another count fails. */
 	readonly entryCount: number;
 	/** Whether `id` may be the id of an entry before the cut: the record's id set. */
@@ -1258,7 +1271,7 @@ function findTailCut(records: readonly FileEntry[], sessionId: string): TailCut 
 		const entry = records[cursor] as SessionEntry;
 		if (!compaction) {
 			if (entry.type === "compaction") {
-				const record = readResumeRecord(entry, sessionId);
+				const record = readResumeRecord(entry, sessionId, { deferDeclarations: true });
 				const ids = record?.ids;
 				if (!record || !ids || Buffer.byteLength(JSON.stringify(entry.resume), "utf8") > RESUME_RECORD_MAX_BYTES) {
 					return "full";
@@ -1333,6 +1346,7 @@ function sessionHistoryOf(
 		cutOffset,
 		cutEntry: { id: cutEntry.id, parentId: cutEntry.parentId },
 		compactionId: (records[cut.compactionIndex] as SessionEntry).id,
+		record: cut.record,
 		entryCount: cut.record.entryCount,
 		mayHoldId: readResumeIdSet(cut.ids),
 	};
@@ -1703,22 +1717,6 @@ export class ForkSourceNotFoundError extends Error {
 }
 
 /**
- * The fence of a session read from its newest compaction on: thrown where a read or a write needs the entries before
- * that compaction's cut, which {@link SessionManager.loadHistory} has not read. The session's entry accessors throw it
- * (`getEntries`, `getBranch` and every path walk that reaches the cut, `getEntry` for an id the record's id set may
- * hold, `getTree`, the usage totals, a context build), and so do a full rewrite, a branch copy and a replication
- * snapshot, which write nothing. `SessionManager.historyFenceHits` counts each.
- */
-export class SessionHistoryNotLoadedError extends Error {
-	constructor(operation: string) {
-		super(
-			`Cannot ${operation}: the session was read from its newest compaction on, and its older entries are not loaded (SessionManager.loadHistory).`,
-		);
-		this.name = "SessionHistoryNotLoadedError";
-	}
-}
-
-/**
  * What {@link SessionManager.createWithSessionId} did with a launcher-chosen id. Only `created`
  * wrote anything.
  * - `held`: a stored session already holds the id.
@@ -1759,7 +1757,9 @@ export class SessionManager {
 	 * newest compaction on, with the older entries left for {@link loadHistory}; `full` the whole transcript. For
 	 * tests and measurements of resume reads.
 	 */
-	static readonly transcriptLoads = { partial: 0, full: 0 };
+	static readonly transcriptLoads = { partial: 0, full: 0, history: 0 };
+	/** Full-history retries by the reason the bounded reader could not answer. */
+	static readonly historyFallbacks: Record<string, number> = {};
 
 	/**
 	 * Each time a session read from its newest compaction on met its fence in this process
@@ -1801,6 +1801,8 @@ export class SessionManager {
 	#bodyRevision = 0;
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
+	/** The session reducers' states over this session's entries ({@link readReducer}). */
+	readonly #reducerReads = new SessionReducerReads();
 	#sessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
@@ -3737,55 +3739,29 @@ export class SessionManager {
 	 * under its id ({@link maskEntryPatchRecord}). Without its patches (a full
 	 * rewrite, which writes each patch into its target's line), a compaction's
 	 * resume record copies again each entry this manager holds, as that entry's
-	 * line now holds it ({@link refreshedResumeRecord}), or, `withoutRecord`, is
-	 * left out ({@link #staleResumeRecords}).
+	 * line now holds it ({@link refreshedResumeRecord}), unless a later patch or prune changed its pre-cut state.
 	 */
-	#lineFor(entry: FileEntry, mask = this.storeMask(), withoutPatches = false, withoutRecord = false): string {
+	#lineFor(entry: FileEntry, mask = this.storeMask(), withoutPatches = false): string {
 		const record = coldEntryForPersistence(entry);
 		const read = record ?? entry;
 		let source = withoutPatches ? withoutEntryPatches(read) : read;
 		if (withoutPatches && source.type === "compaction" && source.resume) {
-			if (withoutRecord) {
-				const { resume: _resume, ...rest } = source;
-				source = rest as FileEntry;
-			} else {
-				const resume = refreshedResumeRecord(
-					source.resume,
-					id => this.#index.get(id),
-					target => JSON.parse(this.#lineFor(target, mask)) as SessionEntry,
-				);
-				source = { ...source, resume };
-			}
+			const stored = source.resume;
+			const cut = this.#entries.findIndex(candidate => candidate.id === stored.cutEntryId);
+			const resume = refreshedResumeRecord(
+				stored,
+				id => this.#index.get(id),
+				target => JSON.parse(this.#lineFor(target, mask)) as SessionEntry,
+				cut === -1 || changesBeforeCut(this.#entries, cut),
+			);
+			const { resume: _stale, ...compaction } = source;
+			source = resume ? { ...compaction, resume } : compaction;
 		}
 		const form = record === undefined ? "live" : "record";
 		const masked = isEntryPatchRecord(source)
 			? maskEntryPatchRecord(source, this.#index, mask, form)
 			: maskSessionEntry(source, mask, form);
 		return `${persistedEntryText(masked, this.#blobs)}\n`;
-	}
-
-	/**
-	 * The compactions whose resume record a full rewrite leaves out: those a patch or prune record after them changed
-	 * an entry before them for. The record describes that entry as it was; the rewrite writes the patch into the
-	 * entry's line and empties the patch record, so no later read could tell, and the next resume reads the session
-	 * whole instead.
-	 */
-	#staleResumeRecords(): ReadonlySet<string> {
-		const entries = this.#entries;
-		const position = new Map<string, number>();
-		const recorded: number[] = [];
-		const stale = new Set<string>();
-		for (let index = 0; index < entries.length; index++) {
-			const entry = entries[index]!;
-			position.set(entry.id, index);
-			if (entry.type === "compaction" && entry.resume !== undefined) recorded.push(index);
-			for (const id of patchedEntryIds(entry)) {
-				const target = position.get(id);
-				if (target === undefined) continue;
-				for (const at of recorded) if (at > target) stale.add(entries[at]!.id);
-			}
-		}
-		return stale;
 	}
 
 	/**
@@ -3923,7 +3899,6 @@ export class SessionManager {
 		const headerLine = this.#lineFor(this.#header, mask);
 		const entries = this.#entries;
 		const entryCount = entries.length;
-		const staleRecords = this.#staleResumeRecords();
 		const manager = this;
 		let bytes = 0;
 		let oversizedLines = new Set<string>();
@@ -3940,7 +3915,7 @@ export class SessionManager {
 				}
 				for (let index = 0; index < entryCount; index++) {
 					const entry = entries[index]!;
-					const line = manager.#lineFor(entry, mask, true, staleRecords.has(entry.id));
+					const line = manager.#lineFor(entry, mask, true);
 					const lineBytes = Buffer.byteLength(line, "utf8");
 					bytes += lineBytes;
 					if (lineBytes > TRANSCRIPT_READ_CAP) oversizedLines.add(entry.id);
@@ -4685,11 +4660,11 @@ export class SessionManager {
 	 * The fence of a session read from its newest compaction on: counts a read or a write of `operation` that needs the
 	 * entries before the cut ({@link SessionManager.historyFenceHits}) and throws {@link SessionHistoryNotLoadedError}.
 	 */
-	#fence(operation: string): never {
+	#fence(operation: string, error?: SessionHistoryNotLoadedError): never {
 		const hits = SessionManager.historyFenceHits;
 		hits.total++;
 		hits.byOperation[operation] = (hits.byOperation[operation] ?? 0) + 1;
-		throw new SessionHistoryNotLoadedError(operation);
+		throw error ?? new SessionHistoryNotLoadedError(operation);
 	}
 
 	/** {@link #fence} for `operation` while {@link #history} is not loaded. */
@@ -4791,7 +4766,7 @@ export class SessionManager {
 			this.#coldCutStale = true;
 		}
 		if (!this.#coldCutStale) return undefined;
-		return coldBoundary(this.#entries, this.#index.branchView(), this.#coldCutModel);
+		return coldBoundary(this.#entries, this.#index.branchView(false), this.#coldCutModel);
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -4956,7 +4931,13 @@ export class SessionManager {
 		return this.#blobs.putSync(data, options);
 	}
 
+	/** Capture complete entry history for external rollback readers; clones use the internal partial-state snapshot. */
 	captureState(): SessionManagerStateSnapshot {
+		this.#assertHistoryLoaded("capture the session's entry history");
+		return this.#captureState();
+	}
+
+	#captureState(): SessionManagerStateSnapshot {
 		return {
 			cwd: this.#cwd,
 			sessionDir: this.#sessionDir,
@@ -5000,7 +4981,7 @@ export class SessionManager {
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#coldStoreEnabled);
 		clone.#storeMasking = this.#storeMasking;
 		clone.#suppressBreadcrumb = true;
-		clone.restoreState(this.captureState());
+		clone.restoreState(this.#captureState());
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#expectedDiskSize = null;
@@ -5573,6 +5554,7 @@ export class SessionManager {
 			const cut = findTailCut(records, header.id);
 			if (cut === "full") return undefined;
 			if (cut !== "wider") {
+				if (cut.record.cutEntryId !== (records[cut.cutIndex] as SessionEntry).id) return undefined;
 				if (patchesBeforeCut(records, cut.cutIndex)) return undefined;
 				return {
 					header,
@@ -5595,6 +5577,35 @@ export class SessionManager {
 		return this.#history === undefined;
 	}
 
+	/** Admit the stored states only after the host has bound its final extension declarations. */
+	async admitHistory(): Promise<void> {
+		const history = this.#history;
+		if (!history) return;
+		const compaction = this.#index.get(history.compactionId);
+		const reason =
+			this.storeMask() !== null
+				? "store masking"
+				: Date.now() < history.record.builtAt
+					? "clock before record"
+					: compaction?.type !== "compaction" || !readResumeRecord(compaction, history.sessionId)
+						? "resume declarations or states changed"
+						: undefined;
+		if (reason) {
+			await this.loadHistory(reason);
+		}
+	}
+
+	/** Retry only a side-effect-free reader after it asks for history outside the loaded tail. */
+	async withHistory<T>(read: () => T): Promise<T> {
+		try {
+			return read();
+		} catch (error) {
+			if (!(error instanceof SessionHistoryNotLoadedError) || this.isHistoryLoaded()) throw error;
+			await this.loadHistory(error.message);
+			return read();
+		}
+	}
+
 	/**
 	 * Read the entries before the newest compaction's cut of a session a resume read from that cut on, once per
 	 * manager: the bytes before the line of the cut's first entry in one chunked read, built as a load builds them
@@ -5605,11 +5616,12 @@ export class SessionManager {
 	 * rewrite, a replication snapshot) waits for it first. Resolves at once for a session read whole. Rejects,
 	 * changing nothing, when the read fails or does not match the record; a later call reads again.
 	 */
-	loadHistory(): Promise<void> {
+	loadHistory(reason?: string): Promise<void> {
 		const history = this.#history;
 		if (!history) return Promise.resolve();
 		let load = this.#historyLoad;
 		if (!load) {
+			if (reason) SessionManager.historyFallbacks[reason] = (SessionManager.historyFallbacks[reason] ?? 0) + 1;
 			load = this.#readHistory(history).catch((error: unknown) => {
 				if (this.#historyLoad === load) this.#historyLoad = undefined;
 				throw error;
@@ -5629,6 +5641,7 @@ export class SessionManager {
 		// A switch to another session meanwhile leaves this one's entries unread.
 		if (this.#history !== history) return;
 		this.#spliceHistory(older);
+		SessionManager.transcriptLoads.history++;
 	}
 
 	/**
@@ -7568,14 +7581,43 @@ export class SessionManager {
 		await this.#persistWorkspaceDirectoriesChange();
 	}
 
-	/**
-	 * The usage totals of every entry. Of a session read from its newest compaction on, the fence
-	 * ({@link SessionHistoryNotLoadedError}) until {@link loadHistory} has read the entries before the cut, which count
-	 * too. A turn's budget counts what changed since the turn began, which the entries from the cut on give.
-	 */
+	/** Usage of every entry, including the totals stored before a partial open's cut. */
 	getUsageStatistics(): UsageStatistics {
-		this.#assertHistoryLoaded("read the usage totals");
-		return this.#index.usageSnapshot();
+		return this.readReducer(usageReducer).totals;
+	}
+
+	/** Read a reducer from its stored state and loaded tail, or from every entry after a full load. */
+	readReducer<State, Answer>(reducer: SessionReducer<State, Answer, void>, query?: void, now?: number): Answer;
+	readReducer<State, Answer, Query>(reducer: SessionReducer<State, Answer, Query>, query: Query, now?: number): Answer;
+	readReducer<State, Answer, Query>(
+		reducer: SessionReducer<State, Answer, Query>,
+		query: Query,
+		now = Date.now(),
+	): Answer {
+		const useRecords = this.storeMask() === null;
+		const revision = `${this.#bodyRevision}:${this.#loadRevision}:${sessionReducersDigest()}:${useRecords}`;
+		const branch = this.#index.branchView(false);
+		const unmasked = () => useRecords;
+		try {
+			const record = this.#history?.record;
+			if (record && (record.rules !== carryRulesDigest() || now < record.builtAt)) {
+				throw new SessionHistoryNotLoadedError("read a resume record after its rules or clock changed");
+			}
+			return this.#reducerReads.read(
+				reducer,
+				this.#entries,
+				branch,
+				revision,
+				now,
+				query,
+				this.#history === undefined,
+				unmasked,
+				this.#header.id,
+			);
+		} catch (error) {
+			if (this.#history && error instanceof SessionHistoryNotLoadedError) this.#fence(error.message, error);
+			throw error;
+		}
 	}
 
 	/**
@@ -8291,6 +8333,18 @@ export class SessionManager {
 			tokensAfter?: number;
 		} = {},
 	): string {
+		if (this.#history) {
+			const kept = firstKeptEntryId || options.providerReplayThroughEntryId;
+			if (kept && !this.#index.has(kept)) this.#fence("compact from an entry before the loaded cut");
+			const previous = this.#index.get(this.#history.compactionId);
+			if (
+				this.storeMask() !== null ||
+				Date.now() < this.#history.record.builtAt ||
+				previous?.type !== "compaction" ||
+				!readResumeRecord(previous, this.#header.id)
+			)
+				this.#fence("compact without a usable previous reducer state");
+		}
 		const entry: CompactionEntry<T> = {
 			type: "compaction",
 			...this.#freshEntryFields(),
@@ -8316,19 +8370,20 @@ export class SessionManager {
 	 * the header names: each entry it copies as this manager writes the entry's line, with its patches. Undefined
 	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
 	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
-	 * record, with a warning naming the cause, and a resume reads the whole session. Undefined too for a session read
-	 * from its newest compaction on whose older entries are not loaded ({@link #history}): a record describes every
-	 * entry before its cut, which the session holds none of, so the next resume reads the session whole.
+	 * record, with a warning naming the cause, and a resume reads the whole session. A partial manager composes the
+	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed.
 	 */
 	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
-		if (this.#released || this.#entriesReleased || this.#history) return undefined;
+		if (this.#released || this.#entriesReleased) return undefined;
+		const mask = this.storeMask();
 		return buildResumeRecord({
 			sessionId: this.#header.id,
 			entries: this.#entries,
-			path: this.#index.branchView(),
+			path: this.#index.branchView(false),
 			compaction,
-			copy: entry => JSON.parse(this.#lineFor(entry)) as SessionEntry,
+			copy: entry => JSON.parse(this.#lineFor(entry, mask)) as SessionEntry,
 			held: id => this.#index.get(id),
+			holdsEveryEntry: this.#history === undefined,
 		});
 	}
 
@@ -8486,12 +8541,7 @@ export class SessionManager {
 
 	/** All unique TTSR rule names injected on the current branch (root → leaf). */
 	getInjectedTtsrRules(): string[] {
-		const names = new Set<string>();
-		for (const entry of this.getBranch()) {
-			if (entry.type !== "ttsr_injection") continue;
-			for (const name of entry.injectedRules) names.add(name);
-		}
-		return [...names];
+		return this.readReducer(modelContextReducer, undefined).injectedTtsrRules;
 	}
 
 	/** Append a credential pin recording which OAuth account served `provider`. */
@@ -8517,16 +8567,7 @@ export class SessionManager {
 	 * the last turn seeds a warm sticky instead of a stale one.
 	 */
 	getCredentialPins(): Map<string, { hash: string; lastUsedAt: number }> {
-		const pins = new Map<string, { hash: string; lastUsedAt: number }>();
-		for (const entry of this.getBranch()) {
-			if (entry.type === "credential_pin") {
-				pins.set(entry.provider, { hash: entry.hash, lastUsedAt: new Date(entry.timestamp).getTime() });
-			} else if (entry.type === "message" && entry.message.role === "assistant") {
-				const pin = pins.get(entry.message.provider);
-				if (pin) pin.lastUsedAt = Math.max(pin.lastUsedAt, entry.message.timestamp);
-			}
-		}
-		return pins;
+		return this.readReducer(branchFactsReducer).credentialPins;
 	}
 
 	getLeafId(): string | null {
@@ -8544,7 +8585,8 @@ export class SessionManager {
 	 * role the session was last assigned.
 	 */
 	getLastModelChangeRole(options?: { skipEphemeral?: boolean }): string | undefined {
-		return lastModelChangeRole(this.#index.branchView(), options);
+		const facts = this.readReducer(branchFactsReducer);
+		return options?.skipEphemeral ? facts.assignedRole : facts.lastModelChangeRole;
 	}
 
 	/**
@@ -8553,13 +8595,7 @@ export class SessionManager {
 	 * newest change assigned a role, was a retry fallback hop, or none was recorded.
 	 */
 	getSessionLocalModelChange(): ModelChangeEntry | undefined {
-		const branch = this.getBranch();
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index];
-			if (entry.type !== "model_change") continue;
-			return entry.role === "temporary" || entry.role === PREWALK_MODEL_CHANGE_ROLE ? entry : undefined;
-		}
-		return undefined;
+		return this.readReducer(branchFactsReducer).sessionLocalModelChange;
 	}
 
 	/**
@@ -8575,10 +8611,12 @@ export class SessionManager {
 
 	/** All direct children of an entry. */
 	getChildren(parentId: string): SessionEntry[] {
+		this.#assertHistoryLoaded("read entry children");
 		return this.#index.childrenOf(parentId);
 	}
 
 	getLabel(id: string): string | undefined {
+		this.#assertHistoryLoaded("read an entry label");
 		return this.#index.labelFor(id);
 	}
 
@@ -8622,7 +8660,8 @@ export class SessionManager {
 	 * The whole branch when the context uses no compaction.
 	 */
 	getBranchFromCut(): SessionEntry[] {
-		const branch = this.#index.branchView();
+		if (this.#history) this.readReducer(modelContextReducer, { model: this.#coldCutModel });
+		const branch = this.#index.branchView(false);
 		return branch.slice(coldCutPathIndex(branch, readCompactions(branch, this.#coldCutModel)));
 	}
 
@@ -8638,11 +8677,13 @@ export class SessionManager {
 		// the ones it leaves behind go cold once the context no longer holds them.
 		const boundary = this.#staleColdBoundary(options);
 		if (boundary) this.#applyColdBoundary(boundary, "hydrate");
-		const context = buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
-			resolveFrameData: data => this.resolveFrameData(data),
-			...options,
-			fence: this.#index.fence(),
-		});
+		const buildOptions = { resolveFrameData: (data: string) => this.resolveFrameData(data), ...options };
+		const context = options?.transcript
+			? buildSessionContext(this.#entries, this.#index.leafId(), this.#index.entriesById(), {
+					...buildOptions,
+					fence: this.#index.fence(),
+				})
+			: this.readReducer(modelContextReducer, buildOptions);
 		if (boundary) {
 			// Applied: a hydration or a build that throws leaves the cut stale, so
 			// the next build applies it again instead of reading the entries it
@@ -8661,7 +8702,7 @@ export class SessionManager {
 	 * session) gets them without reading an entry before the compaction.
 	 */
 	buildTranscriptSinceCompaction(): SessionContext["messages"] {
-		const branch = this.#index.branchView();
+		const branch = this.#index.branchView(false);
 		const start = branch.findLastIndex(entry => entry.type === "compaction");
 		if (start < 0) return this.buildSessionContext({ transcript: true }).messages;
 		return buildSessionContext(branch.slice(start), this.#index.leafId(), undefined, {
@@ -8796,7 +8837,7 @@ export class SessionManager {
 
 	/** {@link conversationTip} of the session at its active leaf. */
 	getConversationTip(): SessionEntry | undefined {
-		return conversationTip(this.#entries, this.#index.branchView());
+		return this.readReducer(sessionFactsReducer).conversationTip;
 	}
 
 	/**
@@ -9853,7 +9894,7 @@ export async function cleanupEmptyMoveSession(
 	const sessionFile = sessionManager.getSessionFile();
 	if (!sessionFile || !movedFromEmptySessionFile) return;
 	if (path.resolve(sessionFile) !== path.resolve(movedFromEmptySessionFile)) return;
-	if (hasConversationalHistory(sessionManager.getEntries())) return;
+	if (sessionManager.readReducer(sessionFactsReducer).conversationalHistory) return;
 	try {
 		await sessionManager.dropSession(sessionFile);
 	} catch (err) {

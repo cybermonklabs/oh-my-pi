@@ -11,6 +11,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -29,6 +30,8 @@ import {
 	type GeneratedSession,
 	KiB,
 	MiB,
+	openAgentSession,
+	type OpenedSession,
 	pathSince,
 	recordsWithOffsets,
 	rewriteCompaction,
@@ -66,7 +69,13 @@ class Counter {
 			values: unknown[] | undefined,
 		): Promise<SqlSessionStorageResult> => {
 			const rows = await executor.unsafe(query, values);
-			if (!this.counting) return rows;
+			if (
+				!this.counting ||
+				!query.includes("_parts") ||
+				!/\bselect\b/i.test(query) ||
+				/\b(insert|update|delete)\b/i.test(query)
+			)
+				return rows;
 			this.statements++;
 			const results = rows.length > 0 && rows.every(Array.isArray) ? (rows as unknown[][]) : [rows];
 			for (const result of results) {
@@ -207,9 +216,9 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 		await newest("a record of an older format", resume => ({ ...resume, version: 0 }));
 		await newest("an unreadable record", resume => ({ ...resume, entryCount: -1 }));
 		await newest("a record built under other carry rules", resume => ({ ...resume, rules: "other rules" }));
-		await newest("a record built under other memory settings", resume => ({
+		await newest("a record built under other reducer settings", resume => ({
 			...resume,
-			memory: { ...(resume.memory as Record<string, unknown>), recallTurns: 99 },
+			reducers: { ...(resume.reducers as Record<string, unknown>), digest: "other settings" },
 		}));
 		fallback(
 			"no usable compaction in the second half",
@@ -237,6 +246,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 						await store(storage, item.session.file, target);
 						const records = await recordsWithOffsets(item.session.file);
 						const size = Bun.file(item.session.file).size;
+						const beforeFences = SessionManager.historyFenceHits.total;
 						const reader = await db.open();
 						const before = { ...SessionManager.transcriptLoads };
 						db.counter.reset();
@@ -244,11 +254,41 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 						const manager = await SessionManager.open(target, "/sessions/m6", reader, {
 							suppressBreadcrumb: true,
 						});
+						let opened: OpenedSession | undefined;
+						const phases: unknown[] = [];
+						const capture = (phase: string) =>
+							phases.push({
+								phase,
+								loaded: manager.isHistoryLoaded(),
+								partial: SessionManager.transcriptLoads.partial - before.partial,
+								full: SessionManager.transcriptLoads.full - before.full,
+								history: SessionManager.transcriptLoads.history - before.history,
+								fences: SessionManager.historyFenceHits.total - beforeFences,
+							});
+						if (item.partial) {
+							opened = await openAgentSession(target, root.path(), reader, { sessionManager: manager });
+							capture("SDK");
+							const errors: unknown[] = [];
+							await initializeExtensions(opened.session, {
+								reportSendError: (_action, error) => errors.push(error),
+								reportRuntimeError: error => errors.push(error),
+							});
+							expect(errors).toEqual([]);
+							capture("hooks");
+							await opened.session.prompt("one measured turn");
+							expect(opened.requests).toHaveLength(1);
+							capture("first request");
+							expect(manager.isHistoryLoaded()).toBe(false);
+							expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+							expect(SessionManager.historyFenceHits.total - beforeFences).toBe(0);
+						}
+						if (!item.partial) await manager.admitHistory();
 						db.counter.counting = false;
-						const took = pathSince(before);
+						const took = manager.isHistoryLoaded() ? "full" : pathSince(before);
 						const { rows, bytes, statements } = db.counter;
+						expect(rows).toBeGreaterThan(0);
 						report.push(
-							`${adapter} | ${item.name} | ${size} bytes | ${took} | ${rows} rows | ${bytes} bytes | ${statements} statements`,
+							`${adapter} | ${item.name} | ${size} bytes | ${took} | ${rows} rows | ${bytes} bytes | ${statements} statements | phases ${JSON.stringify(phases)}`,
 						);
 						const entries = records.slice(1).map(record => record.entry as SessionEntry);
 						if (item.partial) {
@@ -286,7 +326,29 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							});
 							expected.push({ name: item.name, took: "full", loaded: true, entries: shapeOf(entries) });
 						}
-						await manager.close();
+						if (opened) await opened.close();
+						else await manager.close();
+						if (item.partial) {
+							const baselineWriter = await db.open();
+							await store(baselineWriter, item.session.file, target);
+							const baselineReader = await db.open();
+							Object.defineProperty(baselineReader, "readChunks", { value: undefined });
+							db.counter.reset();
+							db.counter.counting = true;
+							const baselineBefore = { ...SessionManager.transcriptLoads };
+							const baseline = await SessionManager.open(target, "/sessions/m6", baselineReader, {
+								suppressBreadcrumb: true,
+							});
+							db.counter.counting = false;
+							expect(pathSince(baselineBefore)).toBe("full");
+							expect(baseline.isHistoryLoaded()).toBe(true);
+							expect(db.counter.rows).toBeGreaterThan(0);
+							expect(db.counter.bytes).toBeGreaterThanOrEqual(size);
+							report.push(
+								`${adapter} | ${item.name} full reference | ${size} bytes | full | ${db.counter.rows} rows | ${db.counter.bytes} bytes | ${db.counter.statements} statements`,
+							);
+							await baseline.close();
+						}
 					}
 				} finally {
 					console.log(

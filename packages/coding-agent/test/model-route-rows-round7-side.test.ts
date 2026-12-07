@@ -6,12 +6,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import {
-	type AssistantMessage,
-	type Context,
-	type Model,
-	streamSimple,
-} from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -706,7 +701,9 @@ describe("c-member-tests rows: review round 7 triage (e23d9142), side requests",
 			expectedNonEmpty: request.route === EYE_ROUTE,
 		}));
 		expect(observed.length).toBeGreaterThan(0);
-		expect(observed.every(entry => entry.hasTools && entry.descriptionsNonEmpty === entry.expectedNonEmpty)).toBe(true);
+		expect(observed.every(entry => entry.hasTools && entry.descriptionsNonEmpty === entry.expectedNonEmpty)).toBe(
+			true,
+		);
 	});
 
 	it("round 7, earlier finding 17 (side-request content: owned-dialect history): a side turn routed to an owned-dialect model (GLM) does not send native tool-call history", async () => {

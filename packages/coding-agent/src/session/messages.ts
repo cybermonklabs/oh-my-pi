@@ -80,6 +80,11 @@ export {
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { titleTextFromSkillPrompt } from "@oh-my-pi/pi-tui/chat/skill-title-input";
 
+/** Custom message type of the plan mode instructions. */
+export const PLAN_MODE_CONTEXT_MESSAGE_TYPE = "plan-mode-context";
+/** Custom message type of the goal mode instructions. */
+export const GOAL_MODE_CONTEXT_MESSAGE_TYPE = "goal-mode-context";
+
 export function inputThinkingOwner(message: AgentMessage | Message): object | undefined {
 	return (message as InputThinkingOwner)[INPUT_THINKING_OWNER];
 }

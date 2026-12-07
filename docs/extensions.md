@@ -120,7 +120,7 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `registerCarryRule`, `exec`
+- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `registerCarryRule`, `registerSessionReducer`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools`
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -1299,7 +1299,13 @@ pi.on("session_start", async (_event, ctx) => {
 });
 ```
 
-Each compaction entry carries a resume record ([`compaction`](./session.md#compaction)): copies of the older entries a resume needs, so a resume can later read only the entries from the newest compaction on. Declare what it copies of your entries with `pi.registerCarryRule(name, rule, options?)` at load, one rule per name: `name` is a `customType` you write (`appendEntry`, `sendMessage`) or the name of one of your tools, whose results it then covers:
+For an open-time reader, declare a reducer with `pi.registerSessionReducer(reducer, settings?)`. It has an `id`, a positive integer `version`, a `scope` of `"path"` or `"file"`, a `retains` text saying what its stored state keeps, `init()`, `step(state, entry, { onPath })`, an optional `bound(state, builtAt)`, `read(state, now, query)` and a `validate(state)` type guard. State must survive a JSON round trip. `step` mutates its own state and must not read the clock or settings; capture dependent settings when registering and apply expiry in `read`. Read its answer through `ctx.sessionManager.readReducer(reducer, query)`.
+
+Reducer ids belong to the extension's resolved module path. Another extension cannot register the same id; the error names both owners. The same module bytes loaded from another path are another owner. Rebinding the same prepared extension, including in another thread or session, keeps its ownership and module hash. An inline extension (a host's factory) owns ids by factory identity, not display name: a child session in the same process that rebinds the same factory keeps its ownership, and another factory under the same display name cannot take the id. That identity lasts only for the process. Only that reducer or a rebind under the same declaration may read its recorded state. Changing a registered setting invalidates warmed reducer reads as well as stored records.
+
+The compaction record ([`compaction`](./session.md#compaction)) stores each reducer's state independently, after `bound` where you give one: keep only what your reader can name inside its window and give back a bounded state unchanged. A fold from `init()` over every entry is never bounded. A `read` that needs what the bound dropped must throw `SessionHistoryNotLoadedError`, exported with `SessionReducer` from `@oh-my-pi/pi-coding-agent`, naming your reducer and what it needed. A caller holding complete history can fold it from init; a partial-history caller must obtain that history before retrying. Neither may answer from the shorter history. The digest includes each reducer's id, owner, version, scope, `retains`, captured settings and the extension module's hash. The loader captures that hash when importing the module and keeps it on a prepared factory when rebinding it; changing the file after import does not change the identity of the running code. A record built under another digest is refused whole: every reducer, the core ones included, then reads complete history. Moving an extension to another path therefore refuses the records built before the move, and a record built while an inline factory's reducer is registered is refused in every other process. The `"core."` id prefix is reserved. Synchronous reducer reads are unavailable across tool-worker thread boundaries, as transcript reads are.
+
+Each compaction entry carries a resume record ([`compaction`](./session.md#compaction)): the reducers' states, and copies of the older entries your carry rules keep, so a resume can later read only the entries from the newest compaction on. Declare what it copies of your entries with `pi.registerCarryRule(name, rule, options?)` at load, one rule per name: `name` is a `customType` you write (`appendEntry`, `sendMessage`) or the name of one of your tools, whose results it then covers:
 
 | Rule               | What the record copies of the entries before the compaction's cut |
 | ------------------ | ----------------------------------------------------------------- |
@@ -1315,55 +1321,94 @@ The reconstruction above reads only the newest state entry on the branch, so it 
 pi.registerCarryRule("com.example.my-extension.state", "newest-on-path");
 ```
 
-A newest rule keeps one entry for each value of the `data` (or `details`) field `options.key` names, such as one record per peer. Of each key the newest entry counts; where it is out of force at the compaction, nothing of its key is copied: `options.maxAgeMs` after its `timestamp`, or at the Unix ms its `data` field `options.untilField` holds, whichever comes first, such as a ledger of the last 72 hours:
+A newest rule keeps one entry for each value of the `data` (or `details`) field `options.key` names, such as one record per peer. Of each key the newest entry counts. When it is out of force at the compaction, older entries of its key stay ended: `options.maxAgeMs` after its `timestamp`, or at the Unix ms its `data` field `options.untilField` holds, whichever comes first. If a copied entry names several keys, the record also keeps the newest entries of its other keys, even expired ones, so another compaction cannot revive an ended key. Readers must choose the newest entry per key before applying expiry:
 
 ```ts
 pi.registerCarryRule("com.example.my-extension.peer-cursor", "newest", { key: "peer" });
 pi.registerCarryRule("com.example.my-extension.delivered", "all", { maxAgeMs: 72 * 60 * 60 * 1000 });
 ```
 
-Where your readers take only some entries, read entries by a key that spans fields, read a few fields of large entries, or derive state from many entries, pass a `CarryRuleSpec` instead of a rule name:
+Where your readers take only some entries, or read entries by a key that spans fields, pass a `CarryRuleSpec` instead of a rule name:
 
-| Field                        | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rule`                       | one of the rules above                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `accepts(entry, context)`    | the entries your readers take; one they pass over (malformed, another session's) is neither copied nor hides an older one                                                                                                                                                                                                                                                                                                                                                                                        |
-| `key`                        | a field name, or `(entry, context) => string \| string[]`: a newest rule keeps one entry per value, and an entry with several keys while it is the newest of any                                                                                                                                                                                                                                                                                                                                                 |
-| `untilField`, `maxAgeMs`     | as above                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `limit`                      | at most this many entries of the name, the newest. With `untilField` or `maxAgeMs`, an older entry is copied too while fewer than `limit` newer copied ones stay in force as long as it does (with a newest rule, every newest in force), since it is among your readers' newest again once they end: your readers apply the limit                                                                                                                                                                               |
-| `project(entry)`             | the copy holds what it returns (the entry's `type`, `id`, `parentId`, `timestamp` and `customType` stay); a later record projects its copy again, so it must return its own output unchanged                                                                                                                                                                                                                                                                                                                     |
-| `fold(kept, entry, context)` | for a newest rule, the record keeps, for each key, the fold of the key's entries in file order (`kept` is the previous result, undefined at first): derived state your readers read in place of those entries, framed as the newest entry; a later record folds newer entries onto it, so `fold` must take its own output as `kept`, and an undefined result keeps nothing. The fold is kept when its newest entry is out of force, as a later entry folds onto every earlier one: your readers apply the expiry |
-| `version`                    | a number or string you raise whenever what a function gives changes while neither its source text nor your module file does (code in another file your module imports, captured configuration): it goes into the rules' digest, so a record built under the old behavior is not read. A change to your module file needs no version: the digest holds a hash of the file's bytes                                                                                                                                 |
+| Field                     | What it does                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rule`                    | one of the rules above                                                                                                                                                                                                                                                                                                                                                           |
+| `accepts(entry, context)` | the entries your readers take; one they pass over (malformed, another session's) is neither copied nor hides an older one                                                                                                                                                                                                                                                        |
+| `key`                     | a field name, or `(entry, context) => string \| string[]`: a newest rule keeps one entry per value, and an entry with several keys while it is the newest of any                                                                                                                                                                                                                 |
+| `untilField`, `maxAgeMs`  | as above                                                                                                                                                                                                                                                                                                                                                                         |
+| `version`                 | a number or string you raise whenever what a function gives changes while neither its source text nor your module file does (code in another file your module imports, captured configuration): it goes into the rules' digest, so a record built under the old behavior is not read. A change to your module file needs no version: the digest holds a hash of the file's bytes |
 
-A projected or folded copy keeps the key and expiry of the entry it was made from, whatever fields your function returns. A function that throws leaves the compaction's record out, with a warning naming the name and the function; the compaction itself is written, and a resume reads the whole session.
+A function that throws leaves the compaction's record out, with a warning naming the name and the function; the compaction itself is written, and a resume reads the whole session. A reader that folds many entries, keeps a bounded number of them or reads a few fields of large ones declares a reducer instead, and the rule `"none"` for its names.
 
-`context` holds the record's `sessionId`, the compaction's time `now`, whether the entry lies on the branch the compaction is on (`onPath`), and for such an entry `pathTime`, the newest time of a message or custom message on that branch up to it. For example, records of the current session keyed on two fields, and a ledger folded into one entry:
+`context` holds the record's `sessionId`, the compaction's time `now`, and whether the entry lies on the branch the compaction is on (`onPath`). This self-contained extension keeps receipts keyed on two fields and the latest delivery time of each event in the last 72 hours. It does not claim to recover first deliveries: forgetting an old delivery is safe for a maximum, not for a first-seen ledger.
 
 ```ts
-pi.registerCarryRule("com.example.my-extension.receipt", {
-	rule: "newest",
-	accepts: (entry, context) =>
-		entry.type === "custom" && (entry.data as { session?: string }).session === context.sessionId,
-	key: entry => {
-		const data = (entry as { data: { message: string; attempt: number } }).data;
-		return `${data.message}#${data.attempt}`;
+// delivery-window.ts
+import { type ExtensionAPI, SessionHistoryNotLoadedError, type SessionReducer } from "@oh-my-pi/pi-coding-agent";
+
+const WINDOW = 72 * 60 * 60 * 1000;
+interface DeliveryState {
+	latest: [string, number][];
+	from: number | null;
+}
+const deliveries: SessionReducer<DeliveryState, [string, number][], number | undefined> = {
+	id: "com.example.my-extension.deliveries",
+	version: 1,
+	scope: "file",
+	retains: "each event's latest delivery time in the last 72 hours",
+	init: () => ({ latest: [], from: null }),
+	step(state, entry) {
+		if (entry.type !== "custom" || entry.customType !== "com.example.my-extension.delivered") return;
+		const data = entry.data;
+		if (typeof data !== "object" || data === null || !("event" in data) || !("at" in data)) return;
+		if (typeof data.event !== "string" || typeof data.at !== "number" || !Number.isFinite(data.at)) return;
+		const known = state.latest.find(item => item[0] === data.event);
+		if (known) known[1] = Math.max(known[1], data.at);
+		else state.latest.push([data.event, data.at]);
 	},
-	maxAgeMs: 72 * 60 * 60 * 1000,
-});
-pi.registerCarryRule("com.example.my-extension.delivered", {
-	rule: "newest",
-	fold: (kept, entry, context) => {
-		const ledger = { ...((kept as { data?: { ledger?: Record<string, number> } })?.data?.ledger ?? {}) };
-		const data = (entry as { data: { event: string; at: number } }).data;
-		ledger[data.event] ??= data.at;
-		for (const [event, at] of Object.entries(ledger))
-			if (at <= context.now - 72 * 60 * 60 * 1000) delete ledger[event];
-		return { ...entry, data: { ledger } } as typeof entry;
+	bound: (state, builtAt) => ({
+		latest: state.latest.filter(([, at]) => at > builtAt - WINDOW),
+		from: Math.max(state.from ?? -Infinity, builtAt - WINDOW),
+	}),
+	read(state, now, since = now - WINDOW) {
+		if (state.from !== null && since < state.from) {
+			throw new SessionHistoryNotLoadedError("read com.example.my-extension.deliveries (deliveries before its window)");
+		}
+		// Sorting keeps the answer independent of when a dropped event was first encountered.
+		return state.latest.filter(([, at]) => at > since).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 	},
-});
+	validate: (state): state is DeliveryState =>
+		typeof state === "object" && state !== null &&
+		"from" in state && (state.from === null || (typeof state.from === "number" && Number.isFinite(state.from))) &&
+		"latest" in state && Array.isArray(state.latest) &&
+		state.latest.every(item => Array.isArray(item) && item.length === 2 &&
+			typeof item[0] === "string" && typeof item[1] === "number" && Number.isFinite(item[1])),
+};
+
+export default function deliveryWindow(pi: ExtensionAPI) {
+	pi.registerCarryRule("com.example.my-extension.receipt", {
+		rule: "newest",
+		accepts: (entry, context) => entry.type === "custom" &&
+			typeof entry.data === "object" && entry.data !== null &&
+			"session" in entry.data && entry.data.session === context.sessionId,
+		key: entry => {
+			const data = entry.type === "custom" ? entry.data : undefined;
+			if (typeof data !== "object" || data === null || !("message" in data) || !("attempt" in data)) return [];
+			return `${data.message}#${data.attempt}`;
+		},
+		maxAgeMs: WINDOW,
+	});
+	pi.registerCarryRule("com.example.my-extension.delivered", "none");
+	pi.registerSessionReducer(deliveries);
+}
 ```
 
+
 A `custom` entry or `custom_message` of a type with no rule is copied wherever it lies, which a type written on every turn soon makes larger than the record's 256 KiB cap, and so are the results of a tool with an `onSession` handler that declares no rule; a record over the cap is left out, and a resume then reads the whole session. The rule applies in every session of the process; a later call for the name replaces an earlier one, and the next compaction then builds its record from every older entry (the record holds a digest of every rule, each function's source text and the rule's `version` included). The call throws for any other rule or option and for a type omp itself writes.
+
+Unknown options, including the removed `fold`, `project`, `limit` and `pathTime`, raise a `TypeError` naming the option and directing the extension to `registerSessionReducer`, even when their value is `undefined`. They are never silently ignored. The `options` argument takes only `key`, `untilField`, `maxAgeMs` and `version`: `rule` and `accepts` belong to a `CarryRuleSpec`, so passing them as options raises the same error instead of replacing the rule name.
+
+Passing `null` as the `options` argument raises a `TypeError` that names `CarryRuleOptions`.
 
 ### Session-entry roles (`message.role` is camelCase)
 

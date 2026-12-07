@@ -27,6 +27,11 @@ flag bypasses each package's `check` script. Stable TypeScript is retained only
 for publishing declarations and JavaScript, which `bun check` does not emit.
 Use `bun run check` for the full typecheck/lint gate.
 
+A deferred session or model binding can start with an explicit `= undefined` before
+a callback captures it.
+Keep its later assignment and the callback's guards in place.
+This preserves the initial state without a `prefer-const` suppression.
+
 After changing export HTML/CSS/JS, web themes, or the shared tool/trace renderers, run
 `bun run gen:export-viewer` and include `src/export/html/viewer.generated.json`
 with the change. The generated JS lives in ignored `export-assets/`; CI verifies

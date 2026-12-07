@@ -1,4 +1,4 @@
-import { describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import * as path from "node:path";
 import { compactionKeptStart } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
@@ -10,19 +10,20 @@ import {
 	persistAppendMarker,
 } from "@oh-my-pi/pi-coding-agent/hindsight/append-entry";
 import { toCodes } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
+import { memoryTranscriptReducer } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { countUserTurns } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
-import {
-	type CarryRuleSpec,
-	carryRulesDigest,
-	registerCarryRule,
-} from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { carryRulesDigest, registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import {
 	collectPendingToolCalls,
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
 	hasRestorableTurn,
+	interruptedTurnAbortOf,
+	restorableTurnReducer,
+	turnTailReducer,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import {
 	buildResumeRecord,
 	RESUME_RECORD_MAX_BYTES,
@@ -31,9 +32,19 @@ import {
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { CompactionEntry, ResumeRecord, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SessionStatsTracker, type SessionStatsTrackerHost } from "@oh-my-pi/pi-coding-agent/session/session-stats";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { modelContextReducer } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import {
+	decodeReducerState,
+	registerSessionReducer,
+	type SessionReducer,
+} from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { sequenceReducer } from "./fixture-reducers";
+import { activeModelUsage, readFromRecord } from "./reducer-readers";
+import { tokenTotals } from "./resumed-readers";
 
+afterEach(() => setSystemTime());
 const NOW = Date.now();
 const HOUR = 3_600_000;
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -75,31 +86,70 @@ function result(toolCallId: string, toolName = "bash", details?: unknown): ToolR
 }
 const NATIVE_KEPT_NONE = { anthropicCompaction: { provider: "anthropic", content: "native summary", exactTail: true } };
 
-// Rules declared before any record is built: a record is read only under the rules it was built under.
+// Rules and reducers declared before any record is built: a record is read only under the ones it was built under.
+/** A custom message kind that bounds the usage window (it took a `limit` before reducers; no reader reads it). */
 const CARD = "r3.card";
-registerCarryRule(CARD, { rule: "all", limit: 2 });
+registerCarryRule(CARD, "none");
 const TOOL_PATH = "r3.tool.path";
 registerCarryRule(TOOL_PATH, "newest-on-path");
+const seqOf = (value: unknown): number[] =>
+	isRecord(value)
+		? Array.isArray(value.seq)
+			? (value.seq as number[])
+			: typeof value.n === "number"
+				? [value.n]
+				: []
+		: [];
+/** Sequences whose answer depends on the order of their entries (each once a carry rule's `fold`), and its reducer. */
 const SEQ = "r3.seq";
-/** A fold whose state depends on the order of its entries: the list of values in the order folded. */
-const seqFold: CarryRuleSpec = {
-	rule: "newest",
-	fold: (kept, entry) => {
-		const before = kept?.type === "custom" ? ((kept.data as { seq?: number[] }).seq ?? []) : [];
-		const data = entry.type === "custom" ? (entry.data as { n?: number; seq?: number[] }) : {};
-		return {
-			...entry,
-			data: { seq: [...before, ...(data.seq ?? (data.n === undefined ? [] : [data.n]))] },
-		} as SessionEntry;
-	},
-};
-registerCarryRule(SEQ, seqFold);
+const SEQ_REDUCER = sequenceReducer(SEQ, SEQ, "file", seqOf);
+registerCarryRule(SEQ, "none");
+registerSessionReducer(SEQ_REDUCER);
 const SEQ_PATH = "r3.seq.path";
-registerCarryRule(SEQ_PATH, { ...seqFold, rule: "newest-on-path" });
+const SEQ_PATH_REDUCER = sequenceReducer(SEQ_PATH, SEQ_PATH, "path", seqOf);
+registerCarryRule(SEQ_PATH, "none");
+registerSessionReducer(SEQ_PATH_REDUCER);
+/** The sequence of a kind, read only while its newest entry is under 72 hours old. */
 const AGED_FOLD = "r3.aged.fold";
-registerCarryRule(AGED_FOLD, { ...seqFold, maxAgeMs: 72 * HOUR });
+const AGED_FOLD_REDUCER: SessionReducer<{ seq: number[]; newest: number | null }, number[]> = {
+	id: AGED_FOLD,
+	version: 1,
+	scope: "file",
+	retains: "every number the kind's entries hold, and the newest entry's time",
+	init: () => ({ seq: [], newest: null }),
+	step(state, entry) {
+		if (entry.type !== "custom" || entry.customType !== AGED_FOLD) return;
+		state.seq.push(...seqOf(entry.data));
+		state.newest = Date.parse(entry.timestamp);
+	},
+	read: (state, now) => (state.newest === null || state.newest + 72 * HOUR <= now ? [] : [...state.seq]),
+	validate: (state): state is { seq: number[]; newest: number | null } => isRecord(state) && Array.isArray(state.seq),
+};
+registerCarryRule(AGED_FOLD, "none");
+registerSessionReducer(AGED_FOLD_REDUCER);
+/** The newest four entries of a kind still in force (once a `limit` with an `untilField`): the reducer keeps those in force. */
 const LIMITED = "r3.limited";
-registerCarryRule(LIMITED, { rule: "all", untilField: "untilMs", limit: 4 });
+const LIMITED_REDUCER: SessionReducer<{ entries: { n: number; untilMs: number }[] }, number[]> = {
+	id: LIMITED,
+	version: 1,
+	scope: "file",
+	retains: "the kind's entries still in force",
+	init: () => ({ entries: [] }),
+	step(state, entry) {
+		if (entry.type !== "custom" || entry.customType !== LIMITED || !isRecord(entry.data)) return;
+		state.entries.push({ n: entry.data.n as number, untilMs: entry.data.untilMs as number });
+	},
+	bound: (state, builtAt) => ({ entries: state.entries.filter(item => item.untilMs > builtAt) }),
+	read: (state, now) =>
+		state.entries
+			.filter(item => item.untilMs > now)
+			.slice(-4)
+			.map(item => item.n),
+	validate: (state): state is { entries: { n: number; untilMs: number }[] } =>
+		isRecord(state) && Array.isArray(state.entries),
+};
+registerCarryRule(LIMITED, "none");
+registerSessionReducer(LIMITED_REDUCER);
 const UNTIL = "r3.until";
 registerCarryRule(UNTIL, "all", { untilField: "untilMs" });
 const AGED = "r3.aged";
@@ -140,11 +190,11 @@ function builtAnew(session: SessionManager, compaction: CompactionEntry, now?: n
 		now,
 	});
 }
-const tokens = (path: readonly SessionEntry[]) =>
-	new SessionStatsTracker({
-		agent: { state: { messages: [] } },
-		sessionManager: { getBranchView: () => path },
-	} as unknown as SessionStatsTrackerHost).getTokenTotals();
+/** The token totals of the usage window over `path` (`SessionStatsTracker.getTokenTotals` with no agent messages). */
+const tokens = (path: readonly SessionEntry[]) => tokenTotals(activeModelUsage(path));
+/** The same, read from `compactionId`'s record plus the entries from its cut on. */
+const resumedTokens = (session: SessionManager, compactionId: string) =>
+	tokenTotals(readFromRecord(session, compactionId, usageReducer, undefined).activeModelUsage);
 const dataOf = (entries: readonly SessionEntry[], customType: string) =>
 	entries.flatMap(entry => (entry.type === "custom" && entry.customType === customType ? [entry.data] : []));
 const carriedData = (record: ResumeRecord | undefined, customType: string) =>
@@ -169,13 +219,14 @@ describe("P-A interrupted tool batch", () => {
 			recordedAt: new Date(NOW).toISOString(),
 		});
 		const v = view(s, c);
-		expect(hasRestorableTurn(v.resumedPath)).toBe(hasRestorableTurn(v.path));
-		expect(createInterruptedTurnAbortMessage(v.resumedPath)?.stopReason).toBe(
+		const restorable = readFromRecord(s, c, restorableTurnReducer, undefined);
+		expect(restorable.restorable).toBe(hasRestorableTurn(v.path));
+		expect(interruptedTurnAbortOf(restorable)?.stopReason).toBe(
 			createInterruptedTurnAbortMessage(v.path)?.stopReason,
 		);
-		expect(createInterruptedToolResults(v.resumedPath).map(r => r.toolCallId)).toEqual(
-			createInterruptedToolResults(v.path).map(r => r.toolCallId),
-		);
+		expect(
+			readFromRecord(s, c, turnTailReducer, "process-exit").interruptedToolResults.map(r => r.toolCallId),
+		).toEqual(createInterruptedToolResults(v.path).map(r => r.toolCallId));
 	});
 	it("A3 one call still running (its start marker before the compaction)", () => {
 		const s = SessionManager.inMemory();
@@ -197,10 +248,11 @@ describe("P-A interrupted tool batch", () => {
 			recordedAt: new Date(NOW).toISOString(),
 		});
 		const v = view(s, c);
-		expect(createInterruptedToolResults(v.resumedPath).map(r => r.toolCallId)).toEqual(
+		const tail = readFromRecord(s, c, turnTailReducer, "process-exit");
+		expect(tail.interruptedToolResults.map(r => r.toolCallId)).toEqual(
 			createInterruptedToolResults(v.path).map(r => r.toolCallId),
 		);
-		expect(collectPendingToolCalls(v.resumedPath)).toEqual(collectPendingToolCalls(v.path));
+		expect(tail.pendingToolCalls).toEqual(collectPendingToolCalls(v.path));
 	});
 });
 
@@ -243,19 +295,26 @@ describe("P-B hindsight append mode / user turn counts", () => {
 		const c = s.appendCompaction("summary", undefined, kept, 100);
 		const v = view(s, c);
 		const options = { cwd: "/w", excludePatterns: [], editMode: "none" as const };
-		const window = (entries: readonly SessionEntry[]) =>
-			nextAppendWindow(entries, bank, 3, options).map(record => ({
+		const shape = (
+			records: readonly { entryId: string; messages: { role: string; content: string }[]; files: unknown }[],
+		) =>
+			records.map(record => ({
 				id: record.entryId,
 				messages: record.messages.map(m => `${m.role}:${m.content}`),
 				files: record.files,
 			}));
-		console.log("B1 full", JSON.stringify(window(v.all)));
-		console.log("B1 resumed", JSON.stringify(window(v.resumed)));
-		expect(window(v.resumed)).toEqual(window(v.all));
-		expect(findAppendState(v.resumed, bank, doc)).toEqual(findAppendState(v.all, bank, doc));
-		expect(appendRequestText(v.resumed, bank, doc, true, ["own"])).toBe(
-			appendRequestText(v.all, bank, doc, true, ["own"]),
-		);
+		const appendWindow = readFromRecord(s, c, memoryTranscriptReducer, {
+			scope: bank,
+			append: { everyNTurns: 3, options },
+		}).appendWindow;
+		expect(shape(appendWindow ?? [])).toEqual(shape(nextAppendWindow(v.all, bank, 3, options)));
+		const document = readFromRecord(s, c, memoryTranscriptReducer, {
+			scope: bank,
+			documentId: doc,
+			documentText: true,
+		});
+		expect(document.appendState).toEqual(findAppendState(v.all, bank, doc));
+		expect(document.documentText).toBe(appendRequestText(v.all, bank, doc, true, []));
 	});
 	it("B2 countUserTurns", () => {
 		const s = SessionManager.inMemory();
@@ -267,13 +326,7 @@ describe("P-B hindsight append mode / user turn counts", () => {
 		const kept = s.appendMessage(user("kept"));
 		const c = s.appendCompaction("summary", undefined, kept, 100);
 		const v = view(s, c);
-		console.log(
-			"B2 full",
-			countUserTurns({ getEntries: () => [...v.all] }),
-			"resumed",
-			countUserTurns({ getEntries: () => [...v.resumed] }),
-		);
-		expect(countUserTurns({ getEntries: () => [...v.resumed] })).toBe(
+		expect(readFromRecord(s, c, memoryTranscriptReducer, {}).userTurns).toBe(
 			countUserTurns({ getEntries: () => [...v.all] }),
 		);
 	});
@@ -317,8 +370,8 @@ describe("P-D limit over named entries", () => {
 		const kept = s.appendMessage(user("kept"));
 		const c = s.appendCompaction("summary", undefined, kept, 100);
 		const v = view(s, c);
-		console.log("D1 tokens full", JSON.stringify(tokens(v.path)), "resumed", JSON.stringify(tokens(v.resumedPath)));
-		expect(tokens(v.resumedPath)).toEqual(tokens(v.path));
+		console.log("D1 tokens full", JSON.stringify(tokens(v.path)), "resumed", JSON.stringify(resumedTokens(s, c)));
+		expect(resumedTokens(s, c)).toEqual(tokens(v.path));
 	});
 });
 
@@ -367,8 +420,8 @@ describe("P-D2 limit over a named boundary with a carried refresh before it", ()
 				.map(i => `${i.entry.type}:${"customType" in i.entry ? i.entry.customType : ""}:${i.onPath}`)
 				.join(" "),
 		);
-		console.log("D2 tokens full", JSON.stringify(tokens(v.path)), "resumed", JSON.stringify(tokens(v.resumedPath)));
-		expect(tokens(v.resumedPath)).toEqual(tokens(v.path));
+		console.log("D2 tokens full", JSON.stringify(tokens(v.path)), "resumed", JSON.stringify(resumedTokens(s, c)));
+		expect(resumedTokens(s, c)).toEqual(tokens(v.path));
 	});
 });
 
@@ -429,8 +482,8 @@ describe("P-J fold order", () => {
 		s.appendCustomEntry(SEQ_PATH, { n: 3 });
 		const kept1 = s.appendMessage(user("kept 1"));
 		const c1 = s.getEntry(s.appendCompaction("one", undefined, kept1, 100)) as CompactionEntry;
-		expect(carriedData(c1.resume, SEQ)).toEqual([{ seq: [1, 2, 3] }]);
-		expect(carriedData(c1.resume, SEQ_PATH)).toEqual([{ seq: [1, 3] }]);
+		expect(readFromRecord(s, c1.id, SEQ_REDUCER, undefined)).toEqual([1, 2, 3]);
+		expect(readFromRecord(s, c1.id, SEQ_PATH_REDUCER, undefined)).toEqual([1, 3]);
 		// A side branch from the kept entry gets entries, then the main line goes on.
 		const tip1 = s.getLeafId()!;
 		s.branch(kept1);
@@ -448,16 +501,11 @@ describe("P-J fold order", () => {
 			JSON.stringify(carriedData(c2.resume, SEQ_PATH)),
 		);
 		console.log("J1 anew", JSON.stringify(carriedData(anew, SEQ)), JSON.stringify(carriedData(anew, SEQ_PATH)));
-		expect(carriedData(c2.resume, SEQ)).toEqual([{ seq: [1, 2, 3, 4, 5] }]);
-		expect(carriedData(c2.resume, SEQ_PATH)).toEqual([{ seq: [1, 3, 5] }]);
-		expect(carriedData(c2.resume, SEQ)).toEqual(carriedData(anew, SEQ));
-		expect(carriedData(c2.resume, SEQ_PATH)).toEqual(carriedData(anew, SEQ_PATH));
-		// The derived copies' flags.
-		const flags = (record: ResumeRecord | undefined) =>
-			record?.carried
-				.filter(i => i.entry.type === "custom" && (i.entry.customType === SEQ || i.entry.customType === SEQ_PATH))
-				.map(i => `${i.entry.id}:${i.onPath}:${i.derived}`);
-		expect(flags(c2.resume)).toEqual(flags(anew));
+		expect(readFromRecord(s, c2.id, SEQ_REDUCER, undefined)).toEqual([1, 2, 3, 4, 5]);
+		expect(readFromRecord(s, c2.id, SEQ_PATH_REDUCER, undefined)).toEqual([1, 3, 5]);
+		for (const id of [SEQ, SEQ_PATH]) {
+			expect(decodeReducerState(c2.resume!.reducers, id)).toEqual(decodeReducerState(anew!.reducers, id));
+		}
 	});
 	it("J2 a fold whose newest entry went out of force at the first compaction", () => {
 		setSystemTime(new Date(NOW - 100 * HOUR));
@@ -482,7 +530,13 @@ describe("P-J fold order", () => {
 			"anew",
 			JSON.stringify(carriedData(anew, AGED_FOLD)),
 		);
-		expect(carriedData(c2.resume, AGED_FOLD)).toEqual(carriedData(anew, AGED_FOLD));
+		expect(decodeReducerState(c2.resume!.reducers, AGED_FOLD)).toEqual(decodeReducerState(anew!.reducers, AGED_FOLD));
+		const reader = (entries: readonly SessionEntry[]) => {
+			const matching = entries.filter(e => e.type === "custom" && e.customType === AGED_FOLD);
+			if (!matching.length || Date.parse(matching.at(-1)!.timestamp) + 72 * HOUR <= NOW) return [];
+			return matching.flatMap(e => seqOf(e.type === "custom" ? e.data : undefined));
+		};
+		expect(readFromRecord(s, c2.id, AGED_FOLD_REDUCER, undefined, NOW)).toEqual(reader(s.getEntries()));
 	});
 	it("J3 limit over entries in force, some of which end between two compactions", () => {
 		setSystemTime(new Date(NOW - 10 * HOUR));
@@ -503,8 +557,9 @@ describe("P-J fold order", () => {
 				.filter(d => (d as { untilMs: number }).untilMs > NOW)
 				.slice(-4)
 				.map(d => (d as { n: number }).n);
-		console.log("J3 full", read(v.all), "resumed", read(v.resumed));
-		expect(read(v.resumed)).toEqual(read(v.all));
+		const resumed = readFromRecord(s, c2, LIMITED_REDUCER, undefined, NOW);
+		console.log("J3 full", read(v.all), "resumed", resumed);
+		expect(resumed).toEqual(read(v.all));
 	});
 });
 
@@ -533,9 +588,14 @@ describe("P-H expiry exactly at the compaction's time", () => {
 				const until = d.untilMs ?? Date.parse(e.timestamp) + HOUR;
 				return until > at ? [d.n ?? d.route] : [];
 			});
-		for (const type of [UNTIL, AGED, "model-cooldown"]) {
+		for (const type of [UNTIL, AGED]) {
 			expect(inForce(v.resumed, type, NOW)).toEqual(inForce(v.all, type, NOW));
 		}
+		// The cooldowns are the session facts reducer's, read from the record at the compaction's time.
+		const routes: unknown[] = readFromRecord(s, c, sessionFactsReducer, undefined, NOW).cooldowns.map(
+			cooldown => cooldown.data.route,
+		);
+		expect(routes).toEqual(inForce(v.all, "model-cooldown", NOW));
 		// A reader that takes an entry through its last millisecond (end >= now) differs at exactly that time.
 		const inclusive = (entries: readonly SessionEntry[]) =>
 			dataOf(entries, UNTIL)
@@ -551,10 +611,12 @@ describe("P-L near the cap", () => {
 	it("L1 records just under and just over the cap, with and without the id set", () => {
 		const s = SessionManager.inMemory();
 		s.appendModelChange("anthropic/claude-sonnet-4-5");
-		// Many small entries so the id set has weight, then big unruled entries up to near the cap.
+		// Many small entries so the id set has weight, then big unruled entries up to near the cap. The reducers' states
+		// take about 50 KB here (Hindsight's transcript state holds the one turn the 3,000 tool start markers lie in), so
+		// 19 big entries leave the record about 18 KB under the cap with its id set.
 		for (let n = 0; n < 3000; n++)
 			s.appendCustomEntry("tool_execution_start", { toolCallId: `c${n}`, toolName: "bash" });
-		for (let n = 0; n < 25; n++) s.appendCustomEntry(BIG, { n, text: blob(9_700) });
+		for (let n = 0; n < 19; n++) s.appendCustomEntry(BIG, { n, text: blob(9_700) });
 		const kept1 = s.appendMessage(user("kept 1"));
 		const c1 = s.getEntry(s.appendCompaction("one", undefined, kept1, 100)) as CompactionEntry;
 		console.log(
@@ -567,29 +629,31 @@ describe("P-L near the cap", () => {
 		);
 		expect(c1.resume?.ids).toBeDefined();
 		// Push it over only with the id set.
-		s.appendCustomEntry(BIG, { n: 100, text: blob(6_000) });
+		s.appendCustomEntry(BIG, { n: 100, text: blob(20_900) });
 		const kept2 = s.appendMessage(user("kept 2"));
 		const c2 = s.getEntry(s.appendCompaction("two", undefined, kept2, 100)) as CompactionEntry;
 		console.log("L1 c2 bytes", size(c2.resume), "has ids", c2.resume?.ids !== undefined);
+		expect(c2.resume).toBeDefined();
+		expect(c2.resume?.ids).toBeUndefined();
 		// One more: is a record without ids built on, and does a reader over it agree?
 		s.appendCustomEntry(BIG, { n: 101, text: blob(10) });
 		const kept3 = s.appendMessage(user("kept 3"));
 		const c3 = s.getEntry(s.appendCompaction("three", undefined, kept3, 100)) as CompactionEntry;
 		console.log("L1 c3 bytes", size(c3.resume), "has ids", c3.resume?.ids !== undefined);
 		for (const c of [c1, c2, c3]) {
-			if (!c.resume) continue;
+			expect(c.resume, `compaction ${c.id} must retain a record`).toBeDefined();
 			expect(size(c.resume)).toBeLessThanOrEqual(RESUME_RECORD_MAX_BYTES);
 			const v = view(s, c.id);
 			expect(dataOf(v.resumed, BIG).length).toBe(dataOf(v.all, BIG).length);
 			const anew = builtAnew(s, c);
-			expect(c.resume.carried.map(i => i.entry.id)).toEqual(anew?.carried.map(i => i.entry.id) ?? []);
-			expect(c.resume.entryCount).toBe(v.fileCut);
+			expect(c.resume!.carried.map(i => i.entry.id)).toEqual(anew?.carried.map(i => i.entry.id) ?? []);
+			expect(c.resume!.entryCount).toBe(v.fileCut);
 		}
 		// Over the cap without the id set: no record, and the next compaction's record still counts every entry.
 		for (let n = 0; n < 3; n++) s.appendCustomEntry(BIG, { n: 200 + n, text: blob(10_000) });
 		const kept4 = s.appendMessage(user("kept 4"));
 		const c4 = s.getEntry(s.appendCompaction("four", undefined, kept4, 100)) as CompactionEntry;
-		console.log("L1 c4 has record", c4.resume !== undefined);
+		expect(c4.resume).toBeUndefined();
 	});
 });
 
@@ -619,9 +683,13 @@ describe("P-C context after a compaction right after /clear", () => {
 						: s.appendCompaction("s", undefined, a, 100);
 			s.appendMessage(user("next"));
 			const v = view(s, c);
-			expect(texts(v.resumedPath)).toEqual(texts(v.path));
-			expect(hasRestorableTurn(v.resumedPath)).toBe(hasRestorableTurn(v.path));
-			expect(tokens(v.resumedPath)).toEqual(tokens(v.path));
+			expect(
+				readFromRecord(s, c, modelContextReducer, undefined).messages.map(
+					m => `${m.role}:${JSON.stringify("content" in m ? m.content : "")}`,
+				),
+			).toEqual(texts(v.path));
+			expect(readFromRecord(s, c, restorableTurnReducer, undefined).restorable).toBe(hasRestorableTurn(v.path));
+			expect(resumedTokens(s, c)).toEqual(tokens(v.path));
 		}
 	});
 });
@@ -659,15 +727,12 @@ describe("P-E rules registered or changed between compactions (last: they change
 			"v2",
 			`(entry: ${entryType}) => entry.type === "custom" && (entry.data.ok === true || entry.data.v2 === true)`,
 		);
-		console.log("E1 digest same", carryRulesDigest() === before);
-		const record = readResumeRecord(s.getEntry(c) as CompactionEntry, s.getSessionId());
-		console.log("E1 record read under the changed rule", record !== undefined);
-		if (record) {
-			const v = view(s, c);
-			const newest = (entries: readonly SessionEntry[]) => dataOf(entries.filter(valid), TYPE).at(-1);
-			console.log("E1 full", JSON.stringify(newest(v.all)), "resumed", JSON.stringify(newest(v.resumed)));
-			expect(newest(v.resumed)).toEqual(newest(v.all));
-		}
+		expect(carryRulesDigest()).not.toBe(before);
+		expect(readResumeRecord(s.getEntry(c) as CompactionEntry, s.getSessionId())).toBeUndefined();
+		const next = s.getEntry(s.appendCompaction("updated rule", undefined, kept, 100)) as CompactionEntry;
+		const v = view(s, next.id);
+		const newest = (entries: readonly SessionEntry[]) => dataOf(entries.filter(valid), TYPE).at(-1);
+		expect(newest(v.resumed)).toEqual(newest(v.all));
 	});
 	it("E2 a rule registered between two compactions", () => {
 		const TYPE = "r3.late";
@@ -690,6 +755,8 @@ describe("P-E rules registered or changed between compactions (last: they change
 		const anew = builtAnew(s, c2);
 		expect(c2.resume?.carried.map(i => i.entry.id)).toEqual(anew?.carried.map(i => i.entry.id));
 		expect(c2.resume?.entryCount).toBe(anew?.entryCount);
-		expect(JSON.stringify(c2.resume?.usage)).toBe(JSON.stringify(anew?.usage));
+		expect(decodeReducerState(c2.resume!.reducers, usageReducer.id)).toEqual(
+			decodeReducerState(anew!.reducers, usageReducer.id),
+		);
 	});
 });

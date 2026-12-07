@@ -203,7 +203,13 @@ describe("c-member-tests rows: GPT-6.1 Sol's verdict on the member (e23d9142, 2f
 				steerAnswered: outcome.steer !== undefined,
 				sessionSettled: outcome.sessionSettled,
 				streaming: outcome.streaming,
-			}).toEqual({ steerQueued: true, firstAnswered: true, steerAnswered: true, sessionSettled: true, streaming: false });
+			}).toEqual({
+				steerQueued: true,
+				firstAnswered: true,
+				steerAnswered: true,
+				sessionSettled: true,
+				streaming: false,
+			});
 		}, 20_000);
 	});
 
