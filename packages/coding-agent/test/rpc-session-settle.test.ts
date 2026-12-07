@@ -476,6 +476,70 @@ describe("RPC session settlement over RpcClient", () => {
 		}
 	}, 30_000);
 
+	// A follow-up sent to an idle session starts a queue drain. Taking it back while the
+	// usage preflight is held leaves only the in-flight continuation busy; aborting that
+	// continuation must close the busy report even though no agent_start or agent_end follows.
+	test("waitForSettled resolves after abort skips a queued-message drain held in the usage preflight", async () => {
+		await client.start();
+		const followUp = "hold-preflight: take me back";
+		let followUpSent = false;
+		let abortSent = false;
+		let agentStartedAfterFollowUp = false;
+		let settledBeforeAbort = false;
+		let settledAfterAbort = false;
+		const firstRunSettled = Promise.withResolvers<void>();
+		const preflightHeld = Promise.withResolvers<void>();
+
+		const unsubEvent = client.onEvent(event => {
+			if (event.type === "agent_start" && followUpSent) agentStartedAfterFollowUp = true;
+		});
+		const unsubSession = client.onSessionEvent(event => {
+			if (event.type === "notice" && event.message === "preflight held") preflightHeld.resolve();
+		});
+		const unsubSettled = client.onSessionSettled(() => {
+			if (abortSent) settledAfterAbort = true;
+			else if (followUpSent) settledBeforeAbort = true;
+			else firstRunSettled.resolve();
+		});
+
+		try {
+			// A finished turn leaves an assistant tail, which the idle drain continues from.
+			await client.prompt("say hello");
+			// That run's own stretch closes first, so a later session_settled belongs to the drain.
+			await withTimeout(firstRunSettled.promise, 10_000, "the first run never settled");
+
+			followUpSent = true;
+			await client.followUp(followUp);
+			await withTimeout(preflightHeld.promise, 10_000, "the drain never reached the usage preflight");
+			expect(await client.removeQueuedMessage(followUp, "followUp")).toEqual({ removed: true });
+			// Nothing is queued and no background work is pending: only the in-flight continuation is busy.
+			expect(await client.getState()).toMatchObject({
+				isSettled: false,
+				isStreaming: true,
+				queuedMessageCount: 0,
+				hasPendingAsyncWork: false,
+			});
+			expect(agentStartedAfterFollowUp).toBe(false);
+
+			const settled = client.waitForSettled(3000);
+			// Ensure waitForSettled's own get_state has already been answered before aborting.
+			expect((await client.getState()).isSettled).toBe(false);
+			void settled.catch(() => {});
+
+			// Set before sending: the client can read the response and the session_settled behind it in one chunk.
+			abortSent = true;
+			await client.abort();
+			await settled;
+			expect(settledBeforeAbort).toBe(false);
+			expect(settledAfterAbort).toBe(true);
+			expect(agentStartedAfterFollowUp).toBe(false);
+		} finally {
+			unsubEvent();
+			unsubSession();
+			unsubSettled();
+		}
+	}, 30_000);
+
 	// `resume` on an idle session schedules a continuation that streams before agent_start while
 	// its usage preflight runs; an RPC abort there skips the continuation and no agent_end follows.
 	test("waitForSettled resolves after abort skips a resume held in the usage preflight", async () => {
@@ -854,6 +918,26 @@ describe("RPC session changes over RpcClient", () => {
 		expect(framesAtSettle?.at(-1)).toEqual({ type: "session_settled" });
 		expect((await rpc.getState()).isSettled).toBe(true);
 	}
+
+	// The kept context starts its change after the command returns. Its setup step runs
+	// after the session transition, so only the RPC session-change hold keeps it unsettled.
+	test("waitForSettled waits out newSession({ setup }) from a kept extension context held in setup after its transition ended, and settles once", async () => {
+		const rpc = await startClient({ SESSION_CHANGE_HOLD: "setup" });
+		using watch = watchFrames(rpc);
+		const before = await rpc.getState();
+		const keepId = await rpc.prompt("/keep-context");
+		await watch.reported(keepId);
+		// With no hold open, the fixture starts the change from the kept context; its setup step holds it.
+		await rpc.abortBranchSummary();
+		await watch.noticed("change held");
+
+		await expectBusyUntilReleased(rpc, watch.frames);
+		expect(watch.frames).toMatchObject([
+			{ type: "prompt_result", id: keepId, status: "completed", agentInvoked: false },
+			{ type: "session_settled" },
+		]);
+		expect((await rpc.getState()).sessionId).not.toBe(before.sessionId);
+	}, 30_000);
 
 	// A builtin runs outside session.prompt(), so no admitted submission covers its session change, and the
 	// RPC command queue does not order a get_state behind the prompt that runs it. A new provider session id

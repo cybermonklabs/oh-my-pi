@@ -23,6 +23,8 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 //   the next authStorage.health.model call notifies the client and settles only when
 //   its signal aborts, so a resumed continuation waits there, before agent_start,
 //   until the next abort; every other call reports unknown usage health at once;
+// - input containing "hold-preflight" arms the same hold immediately, so an idle
+//   queued-message drain can be aborted before agent_start;
 // - a prompt containing "agent-followup" queues an agent-attributed follow-up on
 //   turn_start and notifies the client once it is queued;
 // - a model call whose last user message contains "long turn" stays open until the
@@ -70,6 +72,7 @@ const extension = await loadExtensionFromFactory(
 		});
 		pi.on("input", event => {
 			if (event.text.includes("hold-resume")) resumeHoldRequested = true;
+			if (event.text.includes("hold-preflight")) preflightHoldArmed = true;
 			if (event.text.includes("agent-followup")) agentFollowUpRequested = true;
 			return undefined;
 		});
