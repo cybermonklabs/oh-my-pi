@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The status line's event-triggered git reads now back off when `git status` stays slow across consecutive calls, instead of using a fixed minimum interval regardless of cost ([#13405](https://github.com/can1357/oh-my-pi/pull/13405) by [@sjawhar](https://github.com/sjawhar)).
+
 ### Added
 
 - `Host.renew()`: the main region shows another document from the next frame on, so Tern starts the view at its end instead of keeping the old reading position on the nodes that replaced the old ones.

@@ -151,3 +151,55 @@ describe("status line VCS refresh", () => {
 		expect(await paint(line)).not.toContain("branch-");
 	});
 });
+
+describe("status line git-status refresh backs off on sustained cost", () => {
+	it("keeps a one-off slow call at the floor, widens on sustained cost, and resets on invalidation", async () => {
+		let now = 10_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const warn = vi.spyOn(utils.logger, "warn").mockImplementation(() => {});
+		const statusSummary = vi.fn<() => Promise<GitStatus | null>>();
+		const { line, emit } = gitLine("/repo/slow", "main", statusSummary);
+
+		const runSlowCall = async (durationMs: number) => {
+			const before = statusSummary.mock.calls.length;
+			const deferred = Promise.withResolvers<GitStatus | null>();
+			statusSummary.mockReturnValueOnce(deferred.promise);
+			await emit("turn_end");
+			expect(statusSummary.mock.calls.length).toBe(before + 1);
+			now += durationMs;
+			deferred.resolve({ staged: 0, unstaged: 0, untracked: 0 });
+			await flushStatus();
+		};
+		const expectCached = async () => {
+			const before = statusSummary.mock.calls.length;
+			await emit("turn_end");
+			expect(statusSummary.mock.calls.length).toBe(before);
+		};
+
+		// The replacement model reads on events, not on repaint. Its 5 s floor is measured from the start.
+		await runSlowCall(4_000);
+		now += 999;
+		await expectCached();
+		now += 2;
+		await runSlowCall(4_000);
+
+		// Two 4 s calls defer further status work until 20 s after the second completes.
+		now += 15_000;
+		await expectCached();
+		now += 5_001;
+		await runSlowCall(4_000);
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(warn).toHaveBeenCalledWith("status-line.git-status-slow", {
+			cwd: "/repo/slow",
+			elapsedMs: 4_000,
+			nextRefreshMs: READ_INTERVAL_MS - 4_000,
+		});
+
+		// Explicit checkout invalidation bypasses the delay and drops the previous cost sample.
+		line.invalidateVcs();
+		await runSlowCall(4_000);
+		now += 1_001;
+		await runSlowCall(0);
+		expect(warn).toHaveBeenCalledTimes(1);
+	});
+});
