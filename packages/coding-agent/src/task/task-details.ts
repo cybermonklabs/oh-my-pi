@@ -267,10 +267,7 @@ export interface AgentProgress extends WireAgentProgress {
 	 * the final error so the parent UI can render "blocked: rate-limited"
 	 * instead of waiting for a status that never arrives.
 	 */
-	retryFailure?: {
-		attempt: number;
-		errorMessage: string;
-	};
+	retryFailure?: TaskRetryFailure;
 	/**
 	 * Snapshot of the most recent `task` tool call's in-flight `TaskToolDetails`,
 	 * captured from `tool_execution_update`. Lets the parent UI surface live
@@ -292,6 +289,16 @@ const WAITING_TOOLS: Readonly<Record<string, true>> = { wait: true, vibe_wait: t
 export function isWaitingOnOwnWork(progress: AgentProgress | undefined): boolean {
 	const tool = progress?.status === "running" ? progress.currentTool : undefined;
 	return tool !== undefined && WAITING_TOOLS[tool] === true;
+}
+
+/** How a subagent's auto-retry gave up: copied from its failing `auto_retry_end`. */
+export interface TaskRetryFailure {
+	attempt: number;
+	errorMessage: string;
+	/** Error labels joined by `|`, or `status:<code>` for an HTTP-only error; test membership, not equality. */
+	kind?: string;
+	/** Provider-stated reset epoch ms for the failing account; another account may become usable sooner. */
+	resetAtMs?: number;
 }
 
 /** Result from a single agent execution */
@@ -382,10 +389,7 @@ export interface SingleResult {
 	 * Lets the parent task tool surface a "blocked: rate-limited" outcome
 	 * instead of a generic failure.
 	 */
-	retryFailure?: {
-		attempt: number;
-		errorMessage: string;
-	};
+	retryFailure?: TaskRetryFailure;
 	/** Output metadata for agent:// URL integration */
 	outputMeta?: { lineCount: number; charCount: number };
 	/** Bash jobs still running when the agent finished, now the parent's (`task.pendingJobs: handoff`). */

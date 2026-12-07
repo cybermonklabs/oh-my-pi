@@ -6,6 +6,9 @@
 {% if error %}
 <error>{{error}}</error>
 {% endif %}
+{% if retryFailure %}
+<retry-failure kind="{{retryFailure.kind}}"{% if retryFailure.resetAt %} reset-at="{{retryFailure.resetAt}}"{% endif %} />
+{% endif %}
 {% if truncated %}
 <preview full-output="agent://{{id}}">
 {{preview}}
