@@ -5,6 +5,9 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ResponsesWebSocketConnection } from "../src/providers/responses-websocket-connection";
 import { chatSse, recordingFetch, responsesSse } from "./helpers/tai12";
 import { userMessage } from "./helpers/uai7";
+import { withOfficialVendorEndpoints } from "./helpers";
+
+withOfficialVendorEndpoints();
 
 const context = { messages: [userMessage("Say hello")] };
 const apiKey = "test-key";

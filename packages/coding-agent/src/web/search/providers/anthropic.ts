@@ -38,8 +38,9 @@ import {
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
+import { resolveAnthropicVendorBaseUrl, withAnthropicVendorTls } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
-import { $env } from "@oh-my-pi/pi-utils";
+import { $env, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 // The model decides whether to search and answers from its weights when a query
 // reads as stable knowledge; a search backend must always search.
 import searchInstruction from "../../../prompts/system/web-search-anthropic.md" with { type: "text" };
@@ -186,7 +187,9 @@ function resolveSearchEndpoint(
 		};
 	}
 
-	const auth = buildAnthropicAuthConfig(key, model.baseUrl, { isOAuth: model.isOAuth });
+	const baseUrl = resolveAnthropicVendorBaseUrl(model.provider, model.baseUrl);
+	const auth = buildAnthropicAuthConfig(key, baseUrl, { isOAuth: model.isOAuth });
+	fetchImpl = withAnthropicVendorTls(fetchImpl, model.provider, baseUrl);
 	// Only Anthropic's own endpoint runs the fallback chain, and only models with
 	// a refusal classifier have targets to fall back to (Haiku 5.5 has none).
 	const serverSideFallback = isOfficialAnthropicApiUrl(auth.baseUrl) && fallbackCreditTargets(model).length > 0;
@@ -468,7 +471,7 @@ export async function searchAnthropic(params: SearchParams): Promise<SearchRespo
 				configuredHeaders,
 				plan.query,
 				params.sessionId,
-				params.fetch ?? fetch,
+				params.fetch ?? wrapFetchForExtraCa(fetch),
 			);
 			// Mirror the main Messages path: OAuth requests need a Claude-Code-shaped
 			// metadata.user_id (`{session_id, account_uuid?, device_id}`) so the

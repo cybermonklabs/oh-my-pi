@@ -56,6 +56,7 @@ import { streamKimi } from "./providers/kimi";
 import type { KiroOptions } from "./providers/kiro/stream";
 import type { OllamaChatOptions } from "./providers/ollama";
 import type { OpenAICompletionsOptions } from "./providers/openai-completions";
+import { withOpenAIVendorBaseUrl } from "./providers/openai-vendor-model";
 import { streamPiNative } from "./providers/pi-native-client";
 import { streamSynthetic } from "./providers/synthetic";
 import {
@@ -425,6 +426,7 @@ function streamUnguarded<TApi extends Api>(
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
 ): AssistantMessageEventStream {
+	model = withOpenAIVendorBaseUrl(model);
 	if (model.resolveHeaders) {
 		return withResolvedModelHeaders(model, options?.signal, resolvedModel =>
 			streamUnguarded(resolvedModel, context, options),
@@ -823,6 +825,7 @@ function streamSimpleRequest<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	model = withOpenAIVendorBaseUrl(model);
 	const requestOptions = withSupportedSamplingParams(
 		model,
 		withTransportFetch(model, (options || {}) as SimpleStreamOptions),

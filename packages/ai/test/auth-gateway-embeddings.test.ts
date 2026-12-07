@@ -3,6 +3,9 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type Gateway, startGateway } from "./helpers/tai7";
+import { withOfficialVendorEndpoints } from "./helpers";
+
+withOfficialVendorEndpoints();
 
 const embeddingModel = (provider: string, id: string, api: Api = "openai-embeddings"): Model<Api> =>
 	buildModel({

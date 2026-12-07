@@ -6,6 +6,9 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { type Gateway, GW_TOKEN, startGateway, type UpstreamCall } from "./helpers/tai7";
+import { withOfficialVendorEndpoints } from "./helpers";
+
+withOfficialVendorEndpoints();
 
 const REQUEST = {
 	state: "Help! My payouts have been failing for 3 days.",

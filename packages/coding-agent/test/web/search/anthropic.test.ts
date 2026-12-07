@@ -7,6 +7,9 @@ import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/provider
 import { searchAnthropic } from "@oh-my-pi/pi-coding-agent/web/search/providers/anthropic";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 import { rejectionOf } from "../../helpers/rejection";
+import { withOfficialVendorEndpoints } from "../../helpers/anthropic-endpoint";
+
+withOfficialVendorEndpoints();
 
 const SELECTED_BASE_URL = "https://anthropic-grounding.example.test/v1";
 const OFFICIAL_BASE_URL = "https://api.anthropic.com";
