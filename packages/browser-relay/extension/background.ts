@@ -36,6 +36,8 @@ const REMOVE_TAB_RETRY_MS = 500;
 declare const OMP_INSTALL_VERSION: string | undefined;
 
 let ws: WebSocket | null = null;
+/** The dial in flight; `ws` is set only once it has read the settings. */
+let dialing: Promise<void> | null = null;
 let reconnectDelay = RECONNECT_MIN_MS;
 let pingTimer: NodeJS.Timeout | null = null;
 const relayInitiatedDetachTabs = new Set<number>();
@@ -174,8 +176,20 @@ async function restoreGroups(): Promise<void> {
 	}
 }
 
+/** How many tab events each socket has sent; its hello says how many of them came before it read the tabs. */
+const tabEventsSent = new WeakMap<WebSocket, number>();
+
 function post(msg: ExtToRelayMessage): void {
-	if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+	if (ws?.readyState !== WebSocket.OPEN) return;
+	ws.send(JSON.stringify(msg));
+	if (msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved") {
+		tabEventsSent.set(ws, (tabEventsSent.get(ws) ?? 0) + 1);
+	}
+}
+
+/** Answers only on this extension's own attachment: `getTargets` reports DevTools' and other extensions' too. */
+function probeDebugger(tabId: number): Promise<unknown> {
+	return chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo");
 }
 
 /** Chrome can refuse a tab close for a moment (a tab being dragged, an unload in progress); try again before failing. */
@@ -204,17 +218,24 @@ async function setBadge(connected: boolean): Promise<void> {
 	}
 }
 
-async function buildHello(): Promise<ExtToRelayMessage> {
-	const [tabs, targets] = await Promise.all([chrome.tabs.query({}), chrome.debugger.getTargets()]);
+/** The hello that `socket` sends: the tabs, and which of them this extension's debugger holds. */
+async function buildHello(socket: WebSocket): Promise<ExtToRelayMessage> {
+	// The tab events the socket sent before Chrome answered the query are older than its answer. Count them in the
+	// answer's own reaction, a microtask: no tab listener can post first, since each runs in a task of its own.
+	let tabEventsBeforeSnapshot = 0;
+	const [tabs, targets] = await Promise.all([
+		chrome.tabs.query({}).then(tabs => {
+			tabEventsBeforeSnapshot = tabEventsSent.get(socket) ?? 0;
+			return tabs;
+		}),
+		chrome.debugger.getTargets(),
+	]);
 	const snapshots: TabSnapshot[] = [];
 	for (const tab of tabs) {
 		const snap = snapshot(tab);
 		if (snap) snapshots.push(snap);
 	}
-	// `attached` is true for DevTools or another extension too; only our own attachment answers a command.
-	const attachedTabIds = await ownedDebuggerTabs(targets, tabId =>
-		chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo"),
-	);
+	const attachedTabIds = await ownedDebuggerTabs(targets, probeDebugger);
 	const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
 	return {
 		t: "hello",
@@ -228,6 +249,7 @@ async function buildHello(): Promise<ExtToRelayMessage> {
 		downloadsProtocol: DOWNLOADS_PROTOCOL_VERSION,
 		tabs: snapshots,
 		attachedTabIds,
+		tabEventsBeforeSnapshot,
 	};
 }
 
@@ -236,7 +258,18 @@ async function runRpc(msg: Extract<RelayToExtMessage, { t: "rpc" }>, origin: Web
 	switch (msg.op) {
 		case "attach": {
 			const attach = () => chrome.debugger.attach({ tabId: msg.tabId }, "1.3");
-			await (msg.clearForeignFrames ? pastForeignFrames(msg.tabId, attach) : attach());
+			try {
+				await (msg.clearForeignFrames ? pastForeignFrames(msg.tabId, attach) : attach());
+			} catch (error) {
+				// An attach whose socket closed still runs, and can attach after a newer socket's hello read the tab as
+				// unattached: Chrome then refuses the relay's retry of it. Take that attachment, which is ours when the
+				// probe answers. Where the probe fails, as on a tab only another debugger holds, Chrome's refusal stands.
+				const ours = await probeDebugger(msg.tabId).then(
+					() => true,
+					() => false,
+				);
+				if (!ours) throw error;
+			}
 			return {};
 		}
 		case "detach":
@@ -320,8 +353,19 @@ function scheduleReconnect(): void {
 	setTimeout(() => void connect(), delay);
 }
 
-async function connect(): Promise<void> {
-	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+/**
+ * Dial the relay unless a socket is open or opening. A call while another dial reads the settings joins that dial:
+ * on first start the script's own call and `onInstalled` both connect, and each would otherwise open a socket.
+ */
+function connect(): Promise<void> {
+	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return Promise.resolve();
+	dialing ??= dial().finally(() => {
+		dialing = null;
+	});
+	return dialing;
+}
+
+async function dial(): Promise<void> {
 	const settings = await loadSettings();
 	const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
 	const socket = new WebSocket(url);
@@ -329,7 +373,11 @@ async function connect(): Promise<void> {
 	socket.onopen = () => {
 		reconnectDelay = RECONNECT_MIN_MS;
 		void setBadge(true);
-		void buildHello().then(hello => post(hello));
+		// The hello describes this connection as it opened: send it on this socket only, never on one dialed since, where
+		// it would arrive after that socket's own, newer hello.
+		void buildHello(socket).then(hello => {
+			if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(hello));
+		});
 		clearInterval(pingTimer ?? undefined);
 		pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
 	};
@@ -409,11 +457,17 @@ chrome.alarms.onAlarm.addListener(alarm => {
 	if (alarm.name === "omp-relay-keepalive") void connect();
 });
 
-chrome.storage.onChanged.addListener((_changes, areaName) => {
-	if (areaName !== "local") return;
-	// Settings changed: drop the current connection and re-dial with new ones.
-	ws?.close();
-	void connect();
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	// Only the settings the options page saves: this worker's own first write of its instance id is no reason to redial.
+	if (areaName !== "local" || !("port" in changes || "token" in changes)) return;
+	// Settings changed: once a dial in flight (which may have read the old ones) has opened its socket, drop the
+	// connection and re-dial with the new ones.
+	void Promise.resolve(dialing)
+		.catch(() => {})
+		.then(() => {
+			ws?.close();
+			return connect();
+		});
 });
 
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
