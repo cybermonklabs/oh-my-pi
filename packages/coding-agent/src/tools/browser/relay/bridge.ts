@@ -392,9 +392,10 @@ export class RelayBridge {
 	#socketInstance = new Map<RelaySocket, string>();
 	/**
 	 * Events each extension socket sent before its hello, applied right after it, but for the tab events the hello's
-	 * `tabs` already shows ({@link EARLY_EVENTS_MAX}).
+	 * `tabs` already shows ({@link EARLY_EVENTS_MAX}). `null` marks a socket closed for sending too many: the relay
+	 * ignores all it sends after that, its hello included, until the socket closes.
 	 */
-	#earlyEvents = new Map<RelaySocket, EarlyEvent[]>();
+	#earlyEvents = new Map<RelaySocket, EarlyEvent[] | null>();
 	/** Chrome extension id each extension socket's upgrade named in its `Origin`. */
 	#socketExtensionId = new Map<RelaySocket, string>();
 	/** Rewrites the files of the extension with this id to this omp's; resolves whether it did (see {@link RelayBridgeExtensionUpdater}). */
@@ -641,6 +642,7 @@ export class RelayBridge {
 	}
 
 	extMessage(socket: RelaySocket, raw: string): void {
+		if (this.#earlyEvents.get(socket) === null) return;
 		let msg: ExtToRelayMessage;
 		try {
 			msg = JSON.parse(raw) as ExtToRelayMessage;
@@ -707,7 +709,7 @@ export class RelayBridge {
 	#keepEarlyEvent(socket: RelaySocket, event: EarlyEvent): void {
 		const early = this.#earlyEvents.get(socket) ?? [];
 		if (early.length >= EARLY_EVENTS_MAX) {
-			this.#earlyEvents.delete(socket);
+			this.#earlyEvents.set(socket, null);
 			this.#log("closing extension socket", { reason: `${EARLY_EVENTS_MAX} events and no hello` });
 			socket.close();
 			return;
