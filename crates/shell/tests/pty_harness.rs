@@ -6,9 +6,13 @@
 
 mod pty_support;
 
-use std::{io, time::Duration};
+use std::{
+	io,
+	time::{Duration, Instant},
+};
 
-use pty_support::{Screen, Spawn, TIMEOUT, differential, have_real_zsh};
+use omp_shell::sys::proc;
+use pty_support::{Pty, Screen, Spawn, TIMEOUT, differential, have_real_zsh};
 
 #[test]
 fn the_screen_model_prints_wraps_and_erases() {
@@ -112,12 +116,74 @@ fn a_resize_is_seen_by_both() -> io::Result<()> {
 	if !have_real_zsh() {
 		return Ok(());
 	}
-	let script = "read x; stty size";
+	// The first size shows the shell has started and run a child: the
+	// resize comes while it runs, not before it has seen the terminal.
+	let script = "stty size; read x; stty size";
 	let (obash, zsh) = differential(
 		Spawn::zsh().args(["-f", "-c", script]),
 		Spawn::real_zsh().args(["-f", "-c", script]),
 		|pty| {
-			pty.settle(Duration::from_millis(200), TIMEOUT)?;
+			pty.read_until("24 80", TIMEOUT)?;
+			pty.resize(30, 100)?;
+			pty.write("\r")?;
+			pty.read_until("30 100", TIMEOUT)?;
+			pty.wait(TIMEOUT).map(drop)
+		},
+	)?;
+	assert_eq!(obash, zsh);
+	Ok(())
+}
+
+/// A resize that comes while each shell waits in `read` reaches the child
+/// that runs after it. The resize waits for that state, not for a time:
+/// the first `stty` has printed and been reaped (the shell has no child
+/// left) and the shell is blocked, which past that point only the `read`
+/// can be. Both waits read `/proc` here, in the test, so that this file
+/// needs nothing beyond its own harness; `blocked` reads the state that
+/// `pty_support::wait_blocked` reads where a tree has that helper.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_resize_while_the_shell_waits_in_read_is_seen_by_both() -> io::Result<()> {
+	if !have_real_zsh() {
+		return Ok(());
+	}
+	/// Whether a thread of `pid` has a child.
+	fn has_children(pid: i32) -> bool {
+		std::fs::read_dir(format!("/proc/{pid}/task"))
+			.into_iter()
+			.flatten()
+			.flatten()
+			.any(|task| {
+				std::fs::read_to_string(task.path().join("children"))
+					.is_ok_and(|c| !c.trim().is_empty())
+			})
+	}
+	/// Whether `pid` is blocked, stopped or gone: not running and not in an
+	/// uninterruptible wait (state `R` or `D` in `/proc/PID/stat`).
+	fn blocked(pid: i32) -> bool {
+		let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+			return true;
+		};
+		let state = stat
+			.rfind(')')
+			.and_then(|close| stat[close + 1..].split_whitespace().next());
+		!matches!(state, Some("R" | "D"))
+	}
+	let script = "stty size; read x; stty size";
+	let (obash, zsh) = differential(
+		Spawn::zsh().args(["-f", "-c", script]),
+		Spawn::real_zsh().args(["-f", "-c", script]),
+		|pty| {
+			pty.read_until("24 80\r\n", TIMEOUT)?;
+			let deadline = std::time::Instant::now() + TIMEOUT;
+			while has_children(pty.pid()) {
+				assert!(std::time::Instant::now() < deadline, "the first stty was never reaped");
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			while !blocked(pty.pid()) {
+				assert!(std::time::Instant::now() < deadline, "the shell never blocked in its read");
+				std::thread::sleep(Duration::from_millis(5));
+			}
 			pty.resize(30, 100)?;
 			pty.write("\r")?;
 			pty.read_until("30 100", TIMEOUT)?;
@@ -138,10 +204,30 @@ fn ctrl_c_ends_a_foreground_command_like_zsh() -> io::Result<()> {
 	let mut statuses = Vec::new();
 	for spawn in [Spawn::zsh(), Spawn::real_zsh()] {
 		let mut pty = spawn.args(["-f", "-c", "sleep 100"]).spawn()?;
-		std::thread::sleep(Duration::from_millis(300));
+		wait_for_sleep(&pty)?;
 		pty.write("\x03")?;
 		statuses.push(std::os::unix::process::ExitStatusExt::signal(&pty.wait(TIMEOUT)?));
 	}
 	assert_eq!(statuses, [Some(libc::SIGINT), Some(libc::SIGINT)]);
+	Ok(())
+}
+
+/// Wait until `sleep` has exec'd in the terminal's session (forked by the
+/// shell or exec'd in its place): `^C` then comes while the command runs,
+/// not while a shell starts. It looks 1 ms apart at first, at most 20 ms
+/// apart later.
+fn wait_for_sleep(pty: &Pty) -> io::Result<()> {
+	let deadline = Instant::now() + TIMEOUT;
+	let mut pause = Duration::from_millis(1);
+	while !proc::session_members(pty.pid())?
+		.iter()
+		.any(|p| p.name == "sleep" && p.state != proc::ProcState::Zombie)
+	{
+		if Instant::now() >= deadline {
+			return Err(io::Error::new(io::ErrorKind::TimedOut, "sleep never ran on the terminal"));
+		}
+		std::thread::sleep(pause);
+		pause = (pause * 2).min(Duration::from_millis(20));
+	}
 	Ok(())
 }
