@@ -14,7 +14,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
-import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
+import { renderMarkdown, renderMarkdownHead } from "@oh-my-pi/pi-tui/text/markdown/index";
 import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { terminalPaddingX } from "../terminal-padding";
@@ -74,11 +74,18 @@ function previewRows(cx: PaintContext, preview: ReadTermPreview, width: number):
 	const theme = cx.theme;
 	const head = preview.head.path ? `Read ${readPath(cx, preview.head)}` : "Read";
 	const status = preview.status === "success" ? "complete" : preview.status;
+	const markdown =
+		preview.markdown && preview.text.trim()
+			? preview.expanded
+				? { rows: renderMarkdown(preview.text, frameInner(width), { theme }), truncated: false }
+				: renderMarkdownHead(preview.text, frameInner(width), { theme }, READ_PREVIEW_LINES)
+			: { rows: [], truncated: false };
 	const rows = preview.markdown
 		? markdownCellRows(
 				cx,
 				{
-					rendered: preview.text.trim() ? renderMarkdown(preview.text, frameInner(width), { theme }) : [],
+					rendered: markdown.rows,
+					truncated: markdown.truncated,
 					title: head,
 					status,
 					expanded: preview.expanded,

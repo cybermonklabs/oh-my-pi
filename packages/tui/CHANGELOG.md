@@ -4,10 +4,12 @@
 
 ### Added
 
+- Added `renderMarkdownHead` and `MarkdownHead` to `text/markdown`, which render only the leading rows of a Markdown document and report whether it was cut ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
 - `Host.renew()`: the main region shows another document from the next frame on, so Tern starts the view at its end instead of keeping the old reading position on the nodes that replaced the old ones.
 
 ### Fixed
 
+- Fixed long Markdown files and skills being slow to appear in read previews: a collapsed preview now renders only the start of the document, so its footer gives the rows it hides as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.8] - 2026-12-07
