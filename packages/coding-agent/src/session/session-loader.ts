@@ -72,7 +72,7 @@ const STREAM_YIELD_ENTRIES = 8_192;
 const RECOVERY_PARSE_WINDOW = 64 * 1024;
 const BLOB_READ_CONCURRENCY = 8;
 /** Hash for snapshot freshness digests; collisions must not be producible by ordinary edits. */
-const SNAPSHOT_DIGEST_ALGORITHM = "sha256";
+export const SNAPSHOT_DIGEST_ALGORITHM = "sha256";
 
 /**
  * Complete optional accounting fields from persisted/imported assistant turns.
@@ -165,7 +165,10 @@ export interface VisitEntriesFromFileStreamOptions {
 export interface LoadSessionOptions {
 	/** Propagate ENOENT instead of treating the path as a new empty session. */
 	throwIfMissing?: boolean;
-	/** Record {@link SessionLoadResult.sourceDigest} for a later {@link sessionContentDigest} comparison. */
+	/**
+	 * Record {@link SessionLoadResult.sourceDigest} for a later {@link sessionContentDigest} comparison, and
+	 * {@link SessionLoadResult.sourceFingerprint} for a later {@link sessionSnapshotFingerprint} one.
+	 */
 	digest?: boolean;
 	/** Storage holding the transcript; defaults to the configured storage. */
 	storage?: SessionStorage;
@@ -180,6 +183,11 @@ export interface SessionLoadResult {
 	sourceSize?: number | null;
 	/** {@link sessionContentDigest} of the parsed snapshot, when the load was asked for one. */
 	sourceDigest?: string;
+	/**
+	 * {@link sessionSnapshotFingerprint} of the parsed snapshot, when the load was asked for a digest: what
+	 * a fail-closed open compares to tell whether this parse still describes the stored session.
+	 */
+	sourceFingerprint?: string;
 	/** Whether non-empty session data was found without a valid leading session header. */
 	invalidHeader: boolean;
 }
@@ -687,7 +695,13 @@ export async function loadEntriesFromFileStream(
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
-	const hasher = options?.digest ? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) : undefined;
+	// The stored bytes' digest, and the display bytes' once the read's start record lays a title slot over their head
+	// (`onChunk` gets that slot before any stored byte); without one the display bytes are the stored bytes, hashed
+	// once (see {@link snapshotFingerprint}).
+	const digests: { stored: Bun.CryptoHasher; display?: Bun.CryptoHasher } | undefined = options?.digest
+		? { stored: new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) }
+		: undefined;
+	let storedSeen = false;
 	let titleSlot: SessionTitleUpdate | undefined;
 	try {
 		titleSlot = await visitEntriesFromFileStream(
@@ -702,11 +716,14 @@ export async function loadEntriesFromFileStream(
 				throwIfMissing: true,
 				chunks: options?.chunks,
 				onStoredChunk: chunk => {
+					storedSeen = true;
 					bytesConsumed += chunk.byteLength;
+					digests?.stored.update(chunk);
 				},
-				onChunk: hasher
+				onChunk: digests
 					? chunk => {
-							hasher.update(chunk);
+							if (!storedSeen) digests.display ??= new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+							digests.display?.update(chunk);
 						}
 					: undefined,
 				storage: options?.storage,
@@ -716,12 +733,20 @@ export async function loadEntriesFromFileStream(
 		throwIfReadCutShort(err, filePath, bytesConsumed);
 		if (options?.throwIfMissing || !isEnoent(err)) throw err;
 	}
+	let sourceDigest: string | undefined;
+	let sourceFingerprint: string | undefined;
+	if (digests) {
+		const stored = digests.stored.digest("hex");
+		sourceDigest = digests.display?.digest("hex") ?? stored;
+		sourceFingerprint = snapshotFingerprint(stored, sourceDigest);
+	}
 	return {
 		entries,
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
-		sourceDigest: hasher?.digest("hex"),
+		sourceDigest,
+		sourceFingerprint,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
@@ -748,17 +773,15 @@ function shouldStreamEntries(storage: SessionStorage, filePath: string, size: nu
 }
 
 /**
- * Digest of `filePath`'s current bytes, hashed chunk by chunk as
+ * Digest of `filePath`'s current display bytes, hashed chunk by chunk as
  * {@link transcriptByteChunks} yields them, so a transcript the storage
- * streams is never held whole. Equal to a load's
- * {@link SessionLoadResult.sourceDigest} only when the content is unchanged, so
- * it is a freshness check that trusts no size, mtime, or inode. Throws ENOENT
- * when the session is gone, including a row an indexed backend no longer holds.
- *
- * A file transcript under the 8 MiB streaming threshold is digested at load
- * from the text `readText` decodes, which differs from the file's bytes only
- * when the file has a byte-order mark or invalid UTF-8. Such a file reads as
- * changed here and costs one extra parse, never a wrong answer.
+ * streams is never held whole: a load's {@link SessionLoadResult.sourceDigest}
+ * while those bytes are unchanged. On SQL and Redis storage they are the
+ * stored bytes with the title the store keeps beside them laid over the first
+ * 256, so a change to stored bytes the title slot covers leaves this digest as
+ * it was; a fail-closed open compares {@link sessionSnapshotFingerprint},
+ * which covers the stored bytes too. Throws ENOENT when the session is gone,
+ * including a row an indexed backend no longer holds.
  *
  * A full rewrite or delete that races the read (`SessionReadConflictError`)
  * is hashed again from its start through {@link retryRacedRead}, never as one
@@ -780,6 +803,97 @@ async function hashTranscriptPass(filePath: string, storage: SessionStorage): Pr
 	return hasher.digest("hex");
 }
 
+/**
+ * The freshness fingerprint of one read of a session snapshot, from the
+ * SHA-256 digests of its stored bytes and of its display bytes: the stored
+ * bytes with the title the storage keeps beside them laid over their head
+ * ({@link SessionLoadResult.sourceDigest}). A load parses the stored bytes and
+ * takes its title from that title ({@link storedTranscriptChunks}), so the
+ * two digests cover all a parse reads: a change to a header the title slot
+ * hides from the display bytes changes the first, and a title update that
+ * leaves the stored bytes as they are changes the second. A storage that
+ * keeps no title beside its bytes reads the same bytes both ways.
+ */
+export function snapshotFingerprint(storedSha256: string, displaySha256: string): string {
+	return `${storedSha256}:${displaySha256}`;
+}
+
+/**
+ * The {@link snapshotFingerprint} of one stored read ({@link storedTranscriptChunks}), hashed item by item
+ * without holding any: the stored bytes, and, once its start record lays a title over their head, the display
+ * bytes ({@link titledBytes}); without one those are the stored bytes.
+ */
+export class SessionSnapshotHasher {
+	readonly #stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+	/** The display bytes' hasher, made by a start record with a title. */
+	#display: Bun.CryptoHasher | undefined;
+	readonly #shown = titledBytes(0);
+	#bytes = 0;
+
+	/** The stored bytes hashed so far. */
+	get bytes(): number {
+		return this.#bytes;
+	}
+
+	/** Hash the read's next item. */
+	update(item: SessionStorageChunk): void {
+		const shown = this.#shown(item);
+		if (!(item instanceof Uint8Array)) {
+			if (shown) {
+				const display = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+				display.update(shown);
+				this.#display = display;
+			}
+			return;
+		}
+		this.#bytes += item.byteLength;
+		this.#stored.update(item);
+		if (shown) this.#display?.update(shown);
+	}
+
+	/** The fingerprint of the items hashed; call it once, after the read's last item. */
+	digest(): string {
+		const stored = this.#stored.digest("hex");
+		return snapshotFingerprint(stored, this.#display?.digest("hex") ?? stored);
+	}
+}
+
+/**
+ * The {@link SessionLoadResult.sourceFingerprint} `filePath` has now, from
+ * one read of its stored bytes and the title the storage keeps beside them,
+ * in the parts {@link storedTranscriptChunks} yields, holding one part at a
+ * time. Equal to a load's only while neither changed since, so a fail-closed
+ * open that compares it trusts no size, mtime or inode, nor display bytes
+ * that a title slot keeps as they were over a changed stored header. Throws
+ * ENOENT when the session is gone, including a row an indexed backend no
+ * longer holds.
+ *
+ * A transcript under the 8 MiB streaming threshold is fingerprinted at load
+ * from the text its whole read decodes, which differs from the stored bytes
+ * only when they start with a byte-order mark or hold invalid UTF-8. Such a
+ * transcript reads as changed here and costs one extra parse, never a wrong
+ * answer.
+ *
+ * A full rewrite or delete that races the read (`SessionReadConflictError`)
+ * is read again from its start through {@link retryRacedRead}, never as one
+ * whole-text read.
+ */
+export async function sessionSnapshotFingerprint(filePath: string, storage: SessionStorage): Promise<string> {
+	return retryRacedRead(() => fingerprintTranscriptPass(filePath, storage));
+}
+
+/** One read of {@link sessionSnapshotFingerprint}, from the transcript's start. */
+async function fingerprintTranscriptPass(filePath: string, storage: SessionStorage): Promise<string> {
+	if (isArchivedSessionPath(filePath)) {
+		// An archived (gzipped) transcript loads through `readText`, which inflates it; it keeps no title beside it.
+		const hex = await hashTranscriptPass(filePath, storage);
+		return snapshotFingerprint(hex, hex);
+	}
+	const hasher = new SessionSnapshotHasher();
+	for await (const item of storedTranscriptChunks(filePath, storage)) hasher.update(item);
+	return hasher.digest();
+}
+
 async function loadWithKnownSize(
 	filePath: string,
 	storage: SessionStorage,
@@ -796,13 +910,19 @@ async function loadWithKnownSize(
 		const sourceSize = loaded.sourceSize ?? 0;
 		return { loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded, sourceSize };
 	}
-	// Parse and count the stored bytes; only the freshness digest uses the display projection, as
-	// `sessionContentDigest` does. A title can project a short stored transcript to a whole 256-byte slot.
+	// Parse and count the stored bytes, with the title the storage keeps beside them. The digest is that of the
+	// display bytes, as `sessionContentDigest` reads them (a title can project a short stored transcript to a whole
+	// 256-byte slot); the fingerprint covers the stored bytes too, as `sessionSnapshotFingerprint` reads them.
 	const { text, title } = await readStoredText(storage, filePath);
-	const content = options?.digest && title ? overlayTitleSlotContent(text, title) : text;
 	const loaded = parseSessionContent(text, title);
-	if (options?.digest)
-		loaded.sourceDigest = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(content).digest("hex");
+	if (options?.digest) {
+		const stored = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(text).digest("hex");
+		const display = title
+			? new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM).update(overlayTitleSlotContent(text, title)).digest("hex")
+			: stored;
+		loaded.sourceDigest = display;
+		loaded.sourceFingerprint = snapshotFingerprint(stored, display);
+	}
 	return {
 		loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded,
 		sourceSize: loaded.sourceSize ?? 0,
