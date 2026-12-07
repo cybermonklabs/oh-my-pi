@@ -292,19 +292,6 @@ thread_local! {
 	static ON_READINESS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Watches forgotten after their descriptor had closed (tests only). A
-/// holder forgets its watch before it closes the descriptor: closed first,
-/// the number is free while the readiness thread may still poll it, so its
-/// next wait can hold whatever file another open gave that number.
-#[cfg(test)]
-pub(crate) static FORGOTTEN_AFTER_CLOSE: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-	/// This is the readiness thread, which is between waits whenever it runs
-	/// code that may drop a watch.
-	static ON_READINESS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 /// The readiness thread could not be started (no threads or no pipes left).
 #[derive(Debug, thiserror::Error)]
 #[error("readiness poller thread is not running")]

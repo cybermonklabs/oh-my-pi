@@ -315,7 +315,7 @@ impl SpawnLog {
 			.lock()
 			.spawns
 			.iter()
-			.filter(|s| labels.contains(&s.label) && running(s.pid))
+			.filter(|s| labels.contains(&s.label) && may_run(s.pid))
 			.map(|s| s.pid)
 			.collect()
 	}
@@ -389,7 +389,7 @@ impl SpawnLog {
 		let _ = proc::signal_each(doomed, libc::SIGKILL);
 	}
 
-	/// Off Unix externals are not watched ([`running`]).
+	/// Off Unix externals are not watched ([`may_run`]).
 	#[cfg(not(unix))]
 	#[allow(
 		clippy::unused_self,
@@ -1047,7 +1047,13 @@ mod tests {
 			.unwrap();
 		let pid = child.id();
 		let log = SpawnLog::default();
-		log.record(Lineage { label: 7, detached: false }, pid);
+		log.0.lock().spawns.push(Spawn {
+			label: 7,
+			pid,
+			group: None,
+			detached: false,
+			released: None,
+		});
 		let running = log.live(&[7]);
 		let probed = short_of_descriptors::run("tools::tests::live_with_no_descriptor_left", pid);
 		// SAFETY: plain syscall; the test's own child.
@@ -1075,7 +1081,13 @@ mod tests {
 			return;
 		};
 		let log = SpawnLog::default();
-		log.record(Lineage { label: 7, detached: false }, pid as u32);
+		log.0.lock().spawns.push(Spawn {
+			label:    7,
+			pid:      pid as u32,
+			group:    None,
+			detached: false,
+			released: None,
+		});
 		short_of_descriptors::leave_none();
 		assert!(crate::sys::proc::info(pid).is_none(), "/proc/{pid}/stat could still be read");
 		assert_eq!(

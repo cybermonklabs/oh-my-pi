@@ -178,7 +178,6 @@ const STUCK_SLAVE_IDLE: Duration = Duration::from_secs(2);
 /// child) and SIGKILL, so a child with a TERM/HUP handler can clean up. Same
 /// grace a blocking `Child::kill` would spend stalling the control loop.
 /// Windows has no polite signal: `TerminateProcess` is immediate.
-const PIN_ATTEMPTS: u32 = 3;
 #[cfg(not(windows))]
 const KILL_GRACE: Duration = Duration::from_millis(200);
 #[cfg(windows)]
@@ -192,6 +191,10 @@ const KILL_GRACE: Duration = Duration::ZERO;
 const CANCEL_EXIT_WAIT: Duration = Duration::from_millis(800);
 #[cfg(windows)]
 const CANCEL_EXIT_WAIT: Duration = POST_CANCEL_DRAIN_TIMEOUT;
+/// How often the stop pins the PTY command before it gives up: a failure
+/// that proves nothing (no descriptor left) passes, as other work releases
+/// what it held.
+const PIN_ATTEMPTS: u32 = 3;
 
 struct PtySessionCore {
 	control_tx: flume::Sender<ControlMessage>,

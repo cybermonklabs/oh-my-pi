@@ -2663,7 +2663,10 @@ fn spawned_external(
 			s.stage = Stage::Await;
 			k.emit_op(cx, vp, op.node, EventData::Spawn { pid, argv });
 		},
-		Err(err) if let Some(too_long) = refusal_to_host(vp, &err, &path, argv) => {
+		Err(err)
+			if let Some(too_long) =
+				refusal_to_host(vp, &err, &path, argv, k.engine.config().platform) =>
+		{
 			// The host reports it (`xargs` retries a line too long with fewer
 			// arguments, and reports any other refusal as GNU's does): no
 			// diagnostic, and the `exec` fails as a refused one does.
@@ -2752,6 +2755,7 @@ fn refusal_to_host(
 	err: &std::io::Error,
 	path: &[u8],
 	argv: &[BString],
+	platform: crate::bash::ids::Platform,
 ) -> Option<bool> {
 	if !matches!(st(vp).control, Some(Transfer::Exec)) {
 		return None;
@@ -2760,8 +2764,10 @@ fn refusal_to_host(
 	if refused_as_too_long(err, path, argv, &vp.cwd) {
 		return Some(true);
 	}
-	let refused =
-		refusals_to_host(vp) && err.raw_os_error().is_some() && !is_enoexec(err) && cfg!(unix);
+	let refused = refusals_to_host(vp)
+		&& err.raw_os_error().is_some()
+		&& !is_enoexec(err, platform)
+		&& cfg!(unix);
 	refused.then_some(false)
 }
 

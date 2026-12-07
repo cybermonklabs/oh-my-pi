@@ -24,6 +24,7 @@ mod platform {
 		os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
 		path::PathBuf,
 		sync::Arc,
+		time::Duration,
 	};
 
 	use omp_builtins::proc_sys as sys;
