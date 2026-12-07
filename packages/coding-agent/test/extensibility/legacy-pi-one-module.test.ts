@@ -1910,6 +1910,106 @@ async function hostImport(file: string): Promise<Record<string, unknown>> {
 	return got;
 }
 
+/**
+ * pkg-f/index.ts, an ES module under test that index.ts reaches only by
+ * package name, and only in functions that it calls after its load returned:
+ * index.ts imports pkg-p, pkg-p re-exports pkg-q, and pkg-q exports
+ * importTarget, its `import("pkg-f")`, and requireTarget, its Bun
+ * `require("pkg-f")`, which the entry re-exports. Both name the file by a
+ * literal, so that index.ts's walk holds the file and counts it as a package
+ * dependency, no tag rule reaches pkg-q or pkg-f, and index.ts's load does
+ * not evaluate the file. second.ts imports the file by the relative path
+ * "./node_modules/pkg-f/index.ts", so that its walk counts the file as the
+ * extension's own and its load tags it, publishes the file's object and
+ * requireTarget, its own require of the file, and holds ({@link heldEntry}).
+ * With `importsD`, pkg-f/index.ts imports pkg-d/index.ts, an ES module that
+ * logs under `<fixtureId>.d`, by package name and exports its object as dObj;
+ * pkg-q imports pkg-d too, so that index.ts's load evaluates pkg-d by its
+ * plain path, and index.ts exports that object as directD; second.ts
+ * publishes the pkg-d object of its pkg-f as directD.
+ */
+function lateReachPackageDependencyFiles(fixtureId: string, importsD: boolean): Record<string, string> {
+	const fromQ = importsD ? "objFromD, importTarget, requireTarget" : "importTarget, requireTarget";
+	return {
+		"package.json": rootPackageJson("late-reach-package-dependency"),
+		"node_modules/pkg-f/package.json": packageJson("pkg-f", { ".": "./index.ts" }),
+		"node_modules/pkg-f/index.ts": importsD
+			? [
+					'import { obj as d } from "pkg-d";',
+					recordEvaluation(fixtureId),
+					"export const obj = { evaluatedAs: import.meta.url };",
+					"export const dObj = d;",
+				].join("\n")
+			: esmFileUnderTest(fixtureId),
+		...(importsD
+			? {
+					"node_modules/pkg-d/package.json": packageJson("pkg-d", { ".": "./index.ts" }),
+					"node_modules/pkg-d/index.ts": esmFileUnderTest(`${fixtureId}.d`),
+				}
+			: {}),
+		"node_modules/pkg-p/package.json": packageJson("pkg-p", { ".": "./index.ts" }),
+		"node_modules/pkg-p/index.ts": `export { ${fromQ} } from "pkg-q";`,
+		"node_modules/pkg-q/package.json": packageJson("pkg-q", { ".": "./index.ts" }),
+		"node_modules/pkg-q/index.ts": [
+			...(importsD ? ['import { obj as d } from "pkg-d";', "export const objFromD = d;"] : []),
+			'export function importTarget() { return import("pkg-f"); }',
+			'export function requireTarget() { return require("pkg-f"); }',
+		].join("\n"),
+		"index.ts": [
+			`import { ${fromQ} } from "pkg-p";`,
+			...(importsD ? ["export const directD = objFromD;"] : []),
+			"export { importTarget, requireTarget };",
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n"),
+		"second.ts": heldEntry(
+			fixtureId,
+			[
+				`import { ${importsD ? "obj, dObj" : "obj"} } from "./node_modules/pkg-f/index.ts";`,
+				"export const direct = obj;",
+				...(importsD ? ["export const directD = dObj;"] : []),
+				'export function requireTarget() { return require("./node_modules/pkg-f/index.ts"); }',
+			],
+			importsD ? "direct, directD, requireTarget" : "direct, requireTarget",
+		),
+	};
+}
+
+/**
+ * pkg-m/index.ts, an ES module that imports pkg-f/index.ts, the ES module
+ * under test, by package name, and that two `reload: false` loads share as a
+ * package dependency. index.ts reaches pkg-f only by package name, so that its
+ * walk counts the file as a package dependency: by a static import when
+ * `directFirst`, else by importF, its `import("pkg-f")`; and it reaches pkg-m
+ * by importM, its `import("pkg-m")`. It calls neither during its load.
+ * second.ts imports pkg-f by the relative path "./node_modules/pkg-f/index.ts",
+ * so that its walk counts the file as the extension's own, and pkg-m by
+ * package name; it exports pkg-f's object as each import got it, as direct
+ * and viaM.
+ */
+function sharedPackageDependencyFiles(fixtureId: string, directFirst: boolean): Record<string, string> {
+	return {
+		"package.json": rootPackageJson("shared-package-dependency"),
+		"node_modules/pkg-f/package.json": packageJson("pkg-f", { ".": "./index.ts" }),
+		"node_modules/pkg-f/index.ts": esmFileUnderTest(fixtureId),
+		"node_modules/pkg-m/package.json": packageJson("pkg-m", { ".": "./index.ts" }),
+		"node_modules/pkg-m/index.ts": ['import { obj } from "pkg-f";', "export const objFromF = obj;"].join("\n"),
+		"index.ts": [
+			...(directFirst
+				? ['import { obj } from "pkg-f";', "export const direct = obj;"]
+				: ['export function importF() { return import("pkg-f"); }']),
+			'export function importM() { return import("pkg-m"); }',
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n"),
+		"second.ts": [
+			'import { obj } from "./node_modules/pkg-f/index.ts";',
+			'import { objFromF } from "pkg-m";',
+			"export const direct = obj;",
+			"export const viaM = objFromF;",
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n"),
+	};
+}
+
 describe("one legacy extension load evaluates each source file once", () => {
 	describe("a file two imports reach", () => {
 		it("evaluates once a file that a relative import and a package-name import reach", async () => {
@@ -5480,6 +5580,244 @@ describe("one legacy extension load evaluates each source file once", () => {
 				all.h,
 				`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-h/index.ts once each, and no other reach may evaluate it; ${observedH}`,
 			).toHaveLength(2);
+		});
+	});
+
+	describe("a package-dependency file that a load first reaches after another load's walk counts the file as the extension's own", () => {
+		// "Oh My Pi gives every reach of that file in that load one module record:
+		// an import that gets the load's `?mtime=` tag, an import that does not,
+		// and a `require()`." "A call through an owned function always uses its
+		// own load's record for a known graph target." "Only a call through an
+		// excluded, unowned function uses the record of the one load that tags
+		// its target, or of the load that started first. It makes no third
+		// record."
+		it("gives a load's first import() and owned require of an ES module that its walk counts as a package dependency the load's own record, while and after another load that counts the file as the extension's own and tags it holds at its top-level await", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+			/** Whether host code's require of pkg-f/index.ts's plain path while second.ts's load held got second.ts's object, by fixture. */
+			const hostGotSecondsObject: Record<string, boolean> = {};
+			const hostObservations: string[] = [];
+			for (const [fixtureId, importsD] of [
+				["I92", false],
+				["I92-non-leaf", true],
+			] as const) {
+				const dir = await fs.realpath(await writePackage(lateReachPackageDependencyFiles(fixtureId, importsD)));
+				const target = path.join(dir, "node_modules/pkg-f/index.ts");
+				/** How many evaluations of pkg-f/index.ts (`f`) and of pkg-d/index.ts (`d`) the logs hold. */
+				const logged = () => ({ f: evaluations(fixtureId).length, d: evaluations(`${fixtureId}.d`).length });
+				/** The evaluations of each file that the logs gained since `mark`. */
+				const addedSince = (mark: { f: number; d: number }) => ({
+					f: evaluations(fixtureId).slice(mark.f),
+					d: evaluations(`${fixtureId}.d`).slice(mark.d),
+				});
+				const start = logged();
+
+				// index.ts's walk counts pkg-f/index.ts as a package dependency; its load does not reach the file yet.
+				const first = await loadRecord(path.join(dir, "index.ts"));
+				const byFirst = addedSince(start);
+				// second.ts's walk counts the file as the extension's own; its load tags the file and holds at its top-level await.
+				const beforeSecond = logged();
+				const held = await holdLoad(fixtureId, path.join(dir, "second.ts"));
+				const bySecond = addedSince(beforeSecond);
+				let secondRequiredDuring: Record<string, unknown>;
+				let bySecondRequireDuring: { f: string[]; d: string[] };
+				let importedDuring: Record<string, unknown>;
+				let requiredDuring: Record<string, unknown>;
+				let byFirstDuring: { f: string[]; d: string[] };
+				let hostDuring: Record<string, unknown>;
+				let byHostDuring: { f: string[]; d: string[] };
+				try {
+					const beforeSecondRequire = logged();
+					secondRequiredDuring = requireTargetAfterLoad(held.pending);
+					bySecondRequireDuring = addedSince(beforeSecondRequire);
+					// index.ts's load first reaches pkg-f/index.ts while second.ts's load waits: by pkg-q's import(), then by its require.
+					const beforeFirstReaches = logged();
+					importedDuring = await importTargetAfterLoad(first);
+					requiredDuring = requireTargetAfterLoad(first);
+					byFirstDuring = addedSince(beforeFirstReaches);
+					// Host code requires the plain path while second.ts's load waits.
+					const beforeHost = logged();
+					hostDuring = hostRequire(target);
+					byHostDuring = addedSince(beforeHost);
+				} finally {
+					held.release();
+				}
+				const second = await held.settled;
+				const beforeOwnedAfter = logged();
+				const importedAfter = await importTargetAfterLoad(first);
+				const requiredAfter = requireTargetAfterLoad(first);
+				const secondRequiredAfter = requireTargetAfterLoad(second);
+				const byOwnedAfter = addedSince(beforeOwnedAfter);
+				// Host code requires the plain path again after second.ts's load settled.
+				const beforeHostAfter = logged();
+				const hostAfter = hostRequire(target);
+				const byHostAfter = addedSince(beforeHostAfter);
+
+				const all = addedSince(start);
+				// What index.ts's load and host code got, and every evaluation, for the messages of the checks.
+				const named = {
+					"second.ts's object": held.pending.direct,
+					"the object of index.ts's first import()": importedDuring.obj,
+				};
+				const observed = [
+					`${fixtureId}: index.ts's first import("pkg-f"), while second.ts's load held, got ${observedObject(importedDuring.obj, { "second.ts's object": held.pending.direct })}, and its require("pkg-f") then got ${observedObject(requiredDuring.obj, named)}`,
+					`after second.ts's load settled, its import() got ${observedObject(importedAfter.obj, named)} and its require ${observedObject(requiredAfter.obj, named)}`,
+					`host code got ${observedObject(hostDuring.obj, named)} while second.ts's load held and ${observedObject(hostAfter.obj, named)} after it settled`,
+					`evaluations of pkg-f/index.ts: ${JSON.stringify(all.f)}`,
+					...(importsD
+						? [
+								`pkg-f/index.ts's import of pkg-d in index.ts's load got ${observedObject(importedDuring.dObj, { "index.ts's load's pkg-d object": first.directD, "second.ts's pkg-d object": held.pending.directD })}`,
+								`evaluations of pkg-d/index.ts: ${JSON.stringify(all.d)}`,
+							]
+						: []),
+				].join("; ");
+				expect(
+					byFirst.f,
+					`${oneRecord}: index.ts's load, whose walk counts pkg-f/index.ts as a package dependency and which reaches it only in functions it calls later, evaluated it while it loaded; ${observed}`,
+				).toEqual([]);
+				expect(
+					bySecond.f,
+					`${taggedOnce}: second.ts's load, whose walk counts pkg-f/index.ts as the extension's own and which tags it, must evaluate it once, for its own record; ${observed}`,
+				).toHaveLength(1);
+				expect(
+					secondRequiredDuring.obj,
+					`${ownedRecord}: second.ts's pending require("./node_modules/pkg-f/index.ts") got another pkg-f/index.ts object than its tagged import; ${observed}`,
+				).toBe(held.pending.direct);
+				expect(
+					bySecondRequireDuring,
+					`${ownedRecord}: second.ts's pending require("./node_modules/pkg-f/index.ts") evaluated a file again; ${observed}`,
+				).toEqual({ f: [], d: [] });
+				expect(
+					requiredDuring.obj,
+					`${ownedRecord}: index.ts's load first reached pkg-f/index.ts while second.ts's load, which tags it, held, and pkg-q's require("pkg-f") in index.ts's requireTarget got second.ts's object instead of its own load's record; ${observed}`,
+				).not.toBe(held.pending.direct);
+				expect(
+					requiredDuring.obj,
+					`${oneRecord}: pkg-q's require("pkg-f") in index.ts's requireTarget got another pkg-f/index.ts object than pkg-q's import("pkg-f") in index.ts's importTarget; ${observed}`,
+				).toBe(importedDuring.obj);
+				expect(
+					byFirstDuring.f,
+					`${oneRecord}: index.ts's import() and require of pkg-f/index.ts, its load's first reaches of the file, must evaluate it once, for its own record; ${observed}`,
+				).toHaveLength(1);
+				if (importsD) {
+					expect(
+						byFirst.d,
+						`${oneRecord}: index.ts's load, which reaches pkg-d/index.ts by pkg-q's import, must evaluate it once; ${observed}`,
+					).toHaveLength(1);
+					expect(
+						importedDuring.dObj,
+						`${oneRecord}: pkg-f/index.ts's import of pkg-d in index.ts's load got another pkg-d/index.ts object than pkg-q's import of pkg-d in the same load; ${observed}`,
+					).toBe(first.directD);
+					expect(
+						byFirstDuring.d,
+						`${oneRecord}: index.ts's first reaches of pkg-f/index.ts evaluated pkg-d/index.ts again; ${observed}`,
+					).toEqual([]);
+					expect(
+						bySecond.d,
+						`${taggedOnce}: second.ts's load, which tags pkg-d/index.ts, must evaluate it once, for its own record; ${observed}`,
+					).toHaveLength(1);
+					expect(
+						held.pending.directD,
+						`${oneRecord}: second.ts's load got index.ts's load's pkg-d/index.ts object instead of its own record; ${observed}`,
+					).not.toBe(first.directD);
+					expect(
+						all.d,
+						`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-d/index.ts once each, and no other reach may evaluate it; ${observed}`,
+					).toHaveLength(2);
+				}
+				expect(
+					second.direct,
+					`${oneRecord}: second.ts's import changed objects when its await settled; ${observed}`,
+				).toBe(held.pending.direct);
+				expect(
+					secondRequiredAfter.obj,
+					`${ownedRecord}: second.ts's settled require("./node_modules/pkg-f/index.ts") got another pkg-f/index.ts object than its import; ${observed}`,
+				).toBe(held.pending.direct);
+				expect(
+					importedAfter.obj,
+					`${oneRecord}: after second.ts's load settled, pkg-q's import("pkg-f") in index.ts's load got another pkg-f/index.ts object than its first import(); ${observed}`,
+				).toBe(importedDuring.obj);
+				expect(
+					requiredAfter.obj,
+					`${ownedRecord}: after second.ts's load settled, pkg-q's require("pkg-f") in index.ts's load got another pkg-f/index.ts object than its first import(); ${observed}`,
+				).toBe(importedDuring.obj);
+				expect(
+					byOwnedAfter,
+					`${ownedRecord}: the owned reaches of pkg-f/index.ts after second.ts's load settled evaluated a file again; ${observed}`,
+				).toEqual({ f: [], d: [] });
+				expect(
+					byHostDuring,
+					`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path while second.ts's load was in flight evaluated a file; ${observed}`,
+				).toEqual({ f: [], d: [] });
+				expect(
+					byHostAfter,
+					`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path after second.ts's load settled evaluated a file; ${observed}`,
+				).toEqual({ f: [], d: [] });
+				expect(
+					hostAfter.obj === importedDuring.obj || hostAfter.obj === held.pending.direct,
+					`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path after second.ts's load settled got the pkg-f/index.ts object of neither load; ${observed}`,
+				).toBe(true);
+				expect(
+					all.f,
+					`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-f/index.ts once each, and no other reach may evaluate it; ${observed}`,
+				).toHaveLength(2);
+				hostGotSecondsObject[fixtureId] = hostDuring.obj === held.pending.direct;
+				hostObservations.push(observed);
+			}
+			// The package-dependency observation, checked once every fixture's checks above passed.
+			expect(
+				hostGotSecondsObject,
+				`${unownedTagger}: the package-dependency observation: host code's require of pkg-f/index.ts by its plain path while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import, after index.ts's load, whose walk counts the file as a package dependency, first reached that path; ${hostObservations.join("; ")}`,
+			).toEqual({ I92: true, "I92-non-leaf": true });
+		});
+	});
+
+	describe("a file that an untagged package-dependency module shared by two loads imports, which one load's walk counts as a package dependency and the other's as the extension's own", () => {
+		// "When one load reaches a source file of the extension in two or more of
+		// these ways, Oh My Pi gives every reach of that file in that load one
+		// module record: an import that gets the load's `?mtime=` tag, an import
+		// that does not, and a `require()`."
+		it("gives a reload: false load's own reach of the file and its reach through the module that another reload: false load shares one record, when the module's untagged record is first served after the other load's walk", async () => {
+			const { oneRecord } = OVERLAP_PROMISES;
+			/** Whether index.ts's reach of pkg-f/index.ts through pkg-m got the object of its own reach, by fixture. */
+			const oneObject: Record<string, boolean> = {};
+			const observations: string[] = [];
+			for (const [fixtureId, directFirst, ownReach] of [
+				["I93-direct-later", false, 'import("pkg-f"), called after second.ts\'s load'],
+				["I93", true, 'static import of "pkg-f", run before second.ts\'s walk'],
+			] as const) {
+				const dir = await fs.realpath(await writePackage(sharedPackageDependencyFiles(fixtureId, directFirst)));
+				const start = evaluations(fixtureId).length;
+
+				// index.ts's walk counts pkg-f/index.ts and pkg-m/index.ts as package dependencies.
+				const { result: first, added: addedByFirst } = await counting(fixtureId, () =>
+					loadUntaggedRecord(path.join(dir, "index.ts")),
+				);
+				// second.ts's walk counts pkg-f/index.ts as the extension's own; its load serves pkg-m's untagged record first.
+				const second = await loadUntaggedRecord(path.join(dir, "second.ts"));
+				// index.ts's load reaches pkg-f/index.ts by its own reach, then through pkg-m.
+				const { result: direct, added: addedByDirect } = await counting(fixtureId, async () =>
+					directFirst ? first.direct : (await callImport(first, "importF")).obj,
+				);
+				const { result: throughM, added: addedByImportM } = await counting(
+					fixtureId,
+					async () => (await callImport(first, "importM")).objFromF,
+				);
+
+				/** The URL of the evaluation that allocated `got`, a pkg-f/index.ts object. */
+				const evaluatedAs = (got: unknown): string => (isRecord(got) ? String(got.evaluatedAs) : "no object");
+				const observed = `${fixtureId}: index.ts's ${ownReach} got the pkg-f/index.ts object evaluated as ${evaluatedAs(direct)}, and its import("pkg-m") the one evaluated as ${evaluatedAs(throughM)}; second.ts's relative import got ${evaluatedAs(second.direct)} and its import of pkg-m ${evaluatedAs(second.viaM)}; evaluations of pkg-f/index.ts: ${JSON.stringify(evaluations(fixtureId).slice(start))}`;
+				expect(
+					addedByFirst.length + addedByDirect.length + addedByImportM.length,
+					`${oneRecord}: index.ts's reload: false load and its reaches of pkg-f/index.ts evaluated the file more than once; ${observed}`,
+				).toBeLessThanOrEqual(1);
+				oneObject[fixtureId] = throughM === direct;
+				observations.push(observed);
+			}
+			// Checked once both fixtures ran, so that the message records each one's objects.
+			expect(
+				oneObject,
+				`${oneRecord}: index.ts's reload: false load got another pkg-f/index.ts object through pkg-m, the untagged module that it shares with second.ts's reload: false load, than by its own reach of the file; ${observations.join("; ")}`,
+			).toEqual({ "I93-direct-later": true, I93: true });
 		});
 	});
 });
