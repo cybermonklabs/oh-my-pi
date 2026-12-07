@@ -1217,7 +1217,7 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 						signal: options?.signal,
 						prepareInit: () => {
 							clearWatchdog?.();
-							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs);
+							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs, stream);
 							clearWatchdog = watchdog.clear;
 							watchdogSignal = watchdog.signal;
 							return { signal: watchdog.signal };

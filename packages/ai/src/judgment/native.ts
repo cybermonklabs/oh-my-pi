@@ -37,6 +37,7 @@ import { validateImageInput } from "../images/shared";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { getRetryAfterMsFromHeaders } from "../utils/retry-after";
 import { googleDecisionsWire } from "./google-decisions";
 import { openaiDecisionsWire } from "./openai-decisions";
@@ -496,6 +497,7 @@ export class NativeJudge implements Judge {
 						signal,
 						imageAssets: chunkAssets,
 						priceUsage: options?.priceUsage,
+						beforeDispatch: options?.beforeDispatch,
 					});
 				} catch (error) {
 					failed.abort(error);
@@ -546,7 +548,7 @@ export class NativeJudge implements Judge {
 		const signal = options?.signal;
 		const { payload, headers } = await withAuth(
 			this.#apiKey,
-			key => this.#attempt(body, key, signal, requestHeaders),
+			key => this.#attempt(body, key, signal, requestHeaders, options?.beforeDispatch),
 			{ signal },
 		);
 		const decoded = this.#wire.decode(payload, request);
@@ -592,6 +594,7 @@ export class NativeJudge implements Judge {
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
+		hold: JudgeOptions["beforeDispatch"],
 	): Promise<{ payload: unknown; headers: Headers }> {
 		const target = this.#wire.target(this.baseUrl, this.model, key);
 		const headers: Record<string, string> = {
@@ -605,20 +608,31 @@ export class NativeJudge implements Judge {
 		};
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
-			const timeout = AbortSignal.timeout(this.#timeoutMs);
 			let response: Response;
+			let sent = false;
 			try {
-				response = await this.#fetch(
-					target.url,
-					withInferenceUserAgent(target.url, {
-						method: "POST",
-						headers,
-						body,
-						signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-					}),
-				);
+				// Each attempt, retries included, holds before its timeout is armed:
+				// the timeout bounds the endpoint, not a caller's hold (`/pause`).
+				// The fetch starts in the same synchronous step as the last read of
+				// the hold's probe, so a gate that closed after the hold answered
+				// still holds the attempt.
+				response = await dispatchWhenOpen(hold, signal, () => {
+					sent = true;
+					const timeout = AbortSignal.timeout(this.#timeoutMs);
+					return this.#fetch(
+						target.url,
+						withInferenceUserAgent(target.url, {
+							method: "POST",
+							headers,
+							body,
+							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+						}),
+					);
+				});
 			} catch (error) {
-				if (signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
+				// A hold that failed or was cancelled fails the judgment as itself:
+				// nothing was sent, so there is nothing to retry.
+				if (!sent || signal?.aborted || attempt + 1 >= MAX_ATTEMPTS) throw error;
 				await Bun.sleep(backoffMs(attempt, undefined));
 				continue;
 			}

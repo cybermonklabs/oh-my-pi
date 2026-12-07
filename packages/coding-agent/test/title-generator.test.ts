@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -61,8 +62,22 @@ const titleWith = (model: Model<Api>, message: string) =>
 const attemptedIds = (spy: { mock: { calls: Array<[Model<Api>, ...unknown[]]> } }) =>
 	spy.mock.calls.map(call => call[0].id);
 
+/** Sentinel that wins a race against a title request the pause gate parks. */
+const PARKED = "parked" as const;
+
+/**
+ * Flush the microtask queue. Under these mocks the whole path from
+ * `generateSessionTitle` to the provider request is microtasks — no timer, no
+ * real I/O — so once it is drained, anything that was not waiting on something
+ * has already run.
+ */
+async function drainMicrotasks(): Promise<void> {
+	for (let tick = 0; tick < 50; tick++) await Promise.resolve();
+}
+
 afterEach(() => {
 	vi.restoreAllMocks();
+	agentPauseGate.resume();
 });
 
 describe("title generator", () => {
@@ -94,6 +109,116 @@ describe("title generator", () => {
 		expect(title).toBe(localResult);
 		expect(generate).toHaveBeenCalledWith(localModel.id, "Investigate the resolver");
 		expect(complete).not.toHaveBeenCalled();
+	});
+
+	// `/pause` freezes every agent loop, but titles are generated outside
+	// `agentLoop`: before the hold, a paused session still called the provider.
+	it("calls no provider while the pause gate is engaged, then titles after the resume", async () => {
+		const pausedAtRequest: boolean[] = [];
+		const complete = mockComplete(() => {
+			pausedAtRequest.push(agentPauseGate.paused);
+			return textReply("<title>Held Title</title>");
+		});
+
+		agentPauseGate.pause();
+		const pending = titleWith(sonnet(), "Investigate the resolver");
+		// The request is parked, not merely late: the promise does not settle
+		// while the gate holds, and nothing reached the provider.
+		await drainMicrotasks();
+		expect(await Promise.race([pending, Promise.resolve(PARKED)])).toBe(PARKED);
+		expect(complete).not.toHaveBeenCalled();
+
+		agentPauseGate.resume();
+
+		expect(await pending).toBe("Held Title");
+		expect(pausedAtRequest).toEqual([false]);
+	});
+
+	it("holds the local tiny worker too while the pause gate is engaged", async () => {
+		const generate = vi.spyOn(tinyTitleClient, "generate").mockResolvedValue("Local Title");
+
+		agentPauseGate.pause();
+		const pending = titleWith(bundled("local", "lfm2.5-230m"), "Investigate the resolver");
+		await drainMicrotasks();
+		expect(await Promise.race([pending, Promise.resolve(PARKED)])).toBe(PARKED);
+		expect(generate).not.toHaveBeenCalled();
+
+		agentPauseGate.resume();
+
+		expect(await pending).toBe("Local Title");
+		expect(generate).toHaveBeenCalledTimes(1);
+	});
+
+	it("drops a title request cancelled while the pause gate holds it", async () => {
+		const model = sonnet();
+		const complete = mockComplete("<title>Never Asked</title>");
+		const controller = new AbortController();
+
+		agentPauseGate.pause();
+		const pending = generateSessionTitle(
+			"Investigate the resolver",
+			registry([model]),
+			tinySettings(model),
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			controller.signal,
+		);
+		await drainMicrotasks();
+		expect(await Promise.race([pending, Promise.resolve(PARKED)])).toBe(PARKED);
+		// Session disposal, not a resume: the wait releases, the gate does not.
+		controller.abort();
+
+		expect(await pending).toBeNull();
+		expect(complete).not.toHaveBeenCalled();
+		expect(agentPauseGate.paused).toBe(true);
+	});
+
+	// The check at the top of the attempt is passed before the credential is
+	// resolved, so a `/pause` entered during an OAuth refresh — or during the
+	// retry wrapper's backoff — has to be caught at the request itself.
+	it("calls no provider for a pause entered while the credential resolves", async () => {
+		const model = sonnet();
+		const complete = mockComplete("<title>Late Hold</title>");
+		const pausingRegistry = registry([model], async () => {
+			agentPauseGate.pause();
+			return "test-key";
+		});
+
+		const pending = generateSessionTitle("Investigate the resolver", pausingRegistry, tinySettings(model));
+		await drainMicrotasks();
+		expect(await Promise.race([pending, Promise.resolve(PARKED)])).toBe(PARKED);
+		expect(complete).not.toHaveBeenCalled();
+
+		agentPauseGate.resume();
+
+		expect(await pending).toBe("Late Hold");
+		expect(complete).toHaveBeenCalledTimes(1);
+	});
+
+	// `completeSimple` re-dispatches on its own (thinking-loop re-sample,
+	// rotated credential) without re-entering the retry callback, so the
+	// request carries a hook those attempts go through.
+	it("holds a provider-made redispatch of the title request at the gate", async () => {
+		const complete = mockComplete("<title>Hooked Title</title>");
+
+		expect(await titleWith(sonnet(), "Investigate the resolver")).toBe("Hooked Title");
+		const options = complete.mock.calls[0]?.[2] as { beforeDispatch?: () => Promise<void> } | undefined;
+		const beforeDispatch = options?.beforeDispatch;
+		if (!beforeDispatch) throw new Error("the title request carries no dispatch hold");
+
+		agentPauseGate.pause();
+		let released = false;
+		const held = beforeDispatch().then(() => {
+			released = true;
+		});
+		await drainMicrotasks();
+		expect(released).toBe(false);
+
+		agentPauseGate.resume();
+		await held;
+		expect(released).toBe(true);
 	});
 
 	it("reports a produced local title as an unmetered request, and a null result as nothing", async () => {

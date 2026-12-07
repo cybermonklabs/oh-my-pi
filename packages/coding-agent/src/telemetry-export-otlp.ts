@@ -42,7 +42,7 @@ import { detectResources, envDetector, resourceFromAttributes } from "@opentelem
 import { BatchLogRecordProcessor, LoggerProvider } from "@opentelemetry/sdk-logs";
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
 import { BatchSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
-import type { TelemetryModelPricingResolver, TelemetrySignalConfig } from "./telemetry-export";
+import type { TelemetryDestinations, TelemetryModelPricingResolver } from "./telemetry-export";
 
 /**
  * Periodic flush interval. A long-lived `omp` process (the ACP server is
@@ -150,7 +150,9 @@ export function createTelemetryExportConfig(
 }
 
 /**
- * Register global trace/log/meter providers for the enabled signals.
+ * Register global trace/log/meter providers, each exporting to its signal's
+ * destination. Synchronous, so the bootstrap's last check of those destinations
+ * and the exporters built from them happen in one step.
  *
  * The OpenTelemetry SDK reads its `OTEL_*` configuration (exporter endpoint,
  * headers, timeouts, compression, resource attributes) from
@@ -160,7 +162,7 @@ export function createTelemetryExportConfig(
  * SDK reads no `OTEL_*` setting at export time; `test/otel-env-window.test.ts`
  * guards the latter.
  */
-export async function registerProviders(signalConfig: TelemetrySignalConfig): Promise<void> {
+export function registerProviders(destinations: TelemetryDestinations): void {
 	withOmpOtelEnv(() => {
 		// `envDetector` parses OTEL_RESOURCE_ATTRIBUTES (percent-decoded, per spec) and
 		// OTEL_SERVICE_NAME; merged last so both take precedence over the fallback
@@ -170,8 +172,9 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 			detectResources({ detectors: [envDetector] }),
 		);
 
-		if (signalConfig.trace) {
-			const exporter = new OTLPTraceExporter();
+		// Use the destinations the bootstrap resolved and checked.
+		if (destinations.trace) {
+			const exporter = new OTLPTraceExporter({ url: destinations.trace });
 			traceProvider = new TracerProvider({
 				resource,
 				spanProcessors: [new BatchSpanProcessor({ exporter })],
@@ -180,8 +183,8 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 			context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 		}
 
-		if (signalConfig.metric) {
-			const exporter = new OTLPMetricExporter();
+		if (destinations.metric) {
+			const exporter = new OTLPMetricExporter({ url: destinations.metric });
 			meterProvider = new MeterProvider({
 				resource,
 				readers: [new PeriodicExportingMetricReader({ exporter })],
@@ -190,8 +193,8 @@ export async function registerProviders(signalConfig: TelemetrySignalConfig): Pr
 			metricRecorder = new AgentMetricRecorder(metrics.getMeter("@oh-my-pi/pi-coding-agent"));
 		}
 
-		if (signalConfig.log) {
-			const exporter = new OTLPLogExporter();
+		if (destinations.log) {
+			const exporter = new OTLPLogExporter({ url: destinations.log });
 			logProvider = new LoggerProvider({
 				resource,
 				processors: [new BatchLogRecordProcessor({ exporter })],

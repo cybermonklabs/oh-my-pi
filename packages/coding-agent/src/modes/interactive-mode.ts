@@ -33,6 +33,7 @@ import {
 	formatNumber,
 	getActiveProfile,
 	getProjectDir,
+	isBunTestRuntime,
 	isEnoent,
 	logger,
 	postmortem,
@@ -1590,7 +1591,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Active subagent descriptions the todo HUD last rendered with (joined). */
 	#todoHudSubagentKey: string | undefined;
 	#runningSubagentCount = 0;
-	readonly #wordCompletion = new WordCompletionProvider(textPredictionBackend);
+	readonly #wordCompletion = new WordCompletionProvider(method =>
+		isBunTestRuntime() ? undefined : textPredictionBackend(method),
+	);
 	/** Bumped when state the composer hint reads may have changed. */
 	readonly #composerHintRevision = signal(0);
 	/** Agents the hub can show, running or not. */

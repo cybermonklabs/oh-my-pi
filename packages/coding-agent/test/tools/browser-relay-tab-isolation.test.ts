@@ -5,9 +5,10 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BrowserDownload } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
+	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
+	DEFAULT_VIEWPORT,
 	ensureChromiumExecutable,
-	RENDERER_PRIORITY_ARGS,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { type BrowserHandle, acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
@@ -215,7 +216,15 @@ async function launchRelayFixture(
 			userDataDir,
 			enableExtensions: true,
 			env: { ...process.env, PI_CODING_AGENT_DIR: path.join(root, "omp") },
-			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain", ...RENDERER_PRIORITY_ARGS],
+			// The product's own argv, sandbox flags included: on a host that forbids unprivileged
+			// user namespaces Chrome aborts at startup without them, though `chromiumAvailable`
+			// (which launches with `--no-sandbox`) reported it usable.
+			args: [
+				...buildHeadlessLaunchArgs(DEFAULT_VIEWPORT),
+				"--no-first-run",
+				"--no-default-browser-check",
+				"--use-mock-keychain",
+			],
 		});
 		browsers.push(browser);
 		// Puppeteer's `enableExtensions` list does not wait for its installs, so a page could load before a stand-in

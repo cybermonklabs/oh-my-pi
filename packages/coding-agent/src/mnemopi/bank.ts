@@ -19,7 +19,7 @@ import type {
 import { logger } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { MNEMOPI_STORE_WORKER_ARG } from "../cli/worker-selectors";
-import { type RpcFrame, RpcLink, remoteClass } from "../thread/rpc";
+import { type RpcFrame, RpcLink, remoteClass, rpcSync } from "../thread/rpc";
 import {
 	MNEMOPI_BANK_KIND,
 	type MnemopiBankProtocol,
@@ -119,7 +119,9 @@ class MnemopiStoreWorker {
 	}
 
 	async open(options: MnemopiOptions): Promise<RemoteMnemopiBank> {
-		const bank = await this.hold(() => this.link.call("open", options));
+		const hold = options.beforeDispatch;
+		const probe = hold?.isClosed;
+		const bank = await this.hold(() => this.link.call("open", options, probe ? rpcSync(probe) : undefined));
 		if (!(bank instanceof RemoteMnemopiBank)) throw new Error("Mnemopi store worker answered open without a bank");
 		return bank;
 	}
@@ -197,8 +199,8 @@ export class MnemopiBank {
 	}
 
 	/** The query vector recall would derive; null when embeddings are off or failed. */
-	embedQuery(query: string): Promise<number[] | null> {
-		return this.#run(bank => bank.embedQuery(query));
+	embedQuery(query: string, signal?: AbortSignal): Promise<number[] | null> {
+		return this.#run(bank => bank.embedQuery(query, signal));
 	}
 
 	formatContext(results: readonly RecallResult[], format: "bullet" | "json"): Promise<string> {

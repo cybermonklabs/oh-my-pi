@@ -1516,3 +1516,66 @@ describe("native events", () => {
 		]);
 	});
 });
+
+describe("accepting a dismissal frame", () => {
+	it("waits through credit blocking and the dismissal's acknowledgement", async () => {
+		const shown = signal(true);
+		const body = signal("one");
+		const h = await mount(
+			() => ({ main: <text text={body} />, layer: <Show when={shown}>{() => <text text="Paused" />}</Show> }),
+			{ credits: 1, autoAck: false },
+		);
+		h.tern.ackAll();
+		h.settle();
+		body.set("two");
+		h.settle();
+		const before = h.frames();
+		shown.set(false);
+		let accepted = false;
+		const wait = h.backend.accepted().then(() => {
+			accepted = true;
+		});
+		await Promise.resolve();
+		expect(h.frames()).toBe(before);
+		expect(accepted).toBe(false);
+		h.tern.ackAll();
+		h.settle();
+		expect(h.frames()).toBeGreaterThan(before);
+		await Promise.resolve();
+		expect(accepted).toBe(false);
+		h.tern.ackAll();
+		h.settle();
+		await wait;
+		expect(accepted).toBe(true);
+	});
+
+	it("ends a dismissal wait after the stall span when no ack arrives", async () => {
+		const shown = signal(true);
+		const h = await mount(() => ({ layer: <Show when={shown}>{() => <text text="Paused" />}</Show> }), {
+			credits: 1,
+			autoAck: false,
+		});
+		shown.set(false);
+		const wait = h.backend.accepted();
+		h.clock.advance(5_000);
+		h.settle();
+		await wait;
+	});
+
+	it("does not wait for frames sent after the dismissal", async () => {
+		const body = signal("Paused");
+		const h = await mount(() => ({ main: <text text={body} /> }), { credits: 4, autoAck: false });
+		h.tern.ackAll();
+		h.settle();
+		body.set("dismissed");
+		const wait = h.backend.accepted();
+		h.settle();
+		const dismissal = h.tern.frames.at(-1)!;
+		body.set("later");
+		h.settle();
+		expect(h.tern.frames.at(-1)!.s).toBeGreaterThan(dismissal.s);
+		h.fire({ ev: "ack", sf: dismissal.sf, s: dismissal.s });
+		await wait;
+		expect(h.backend.unacknowledged).toBeGreaterThan(0);
+	});
+});

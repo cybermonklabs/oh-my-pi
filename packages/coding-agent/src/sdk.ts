@@ -5,6 +5,7 @@ import { cfgDisasmBackend } from "./disasm/active";
 import { createDsmPrelude, releaseDsmReferences } from "./disasm/prelude-definition";
 import {
 	Agent,
+	agentPauseGate,
 	type AgentEvent,
 	type AgentMessage,
 	type AgentOptions,
@@ -36,7 +37,6 @@ import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { isJudgmentApi } from "@oh-my-pi/pi-ai/judgment";
 import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { isOpenAICodexWebSocketPreferred } from "@oh-my-pi/pi-ai/providers/openai-codex-transport";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -509,6 +509,7 @@ import {
 	cfgSnapcompactToolResults,
 	cfgWorkspaceAdditionalDirectories,
 } from "./session/context-settings";
+import { codexPrewarmHold, prewarmUnlessPaused } from "./session/connection-prewarm";
 import { cfgTaskBatch, cfgTaskCrossInstance, cfgTaskDisabledAgents, cfgTaskEager, ovnfsCommand } from "./task/settings";
 
 const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
@@ -2580,7 +2581,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			resolveConfiguredThinkingLevel(resolvedModel, thinkingLevel),
 		);
 		if (!options.deferInteractiveStartupWork) {
-			void prewarmModelConnection(resolvedModel);
+			prewarmUnlessPaused(resolvedModel);
 			prefetchCredentialUsage(resolvedModel, providerSessionId);
 		}
 	}
@@ -3550,7 +3551,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// model: any value derived from the earlier fallback model's
 						// `thinking.defaultLevel` must not become sticky.
 						adoptThinkingForModel(restoredModel);
-						void prewarmModelConnection(restoredModel);
+						prewarmUnlessPaused(restoredModel);
 						return true;
 					}
 				}
@@ -3885,7 +3886,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					);
 					modelFallbackMessage = `Fallback: ${usageFallbackReason.from} -> ${target}\n${usageFallbackReason.reason}`;
 				}
-				void prewarmModelConnection(selectedModel);
+				prewarmUnlessPaused(selectedModel);
 				break;
 			}
 			if (!model) {
@@ -3907,7 +3908,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					model = parentFallback.model;
 					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
 					adoptThinkingForModel(parentFallback.model);
-					void prewarmModelConnection(parentFallback.model);
+					prewarmUnlessPaused(parentFallback.model);
 					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
 				}
 			}
@@ -3947,7 +3948,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// `pickInitialThinkingLevel` closes over `defaultRoleSpec`,
 				// so the role's explicit selector (e.g. `:max`) now applies.
 				adoptThinkingForModel(resolvedDefaultModel);
-				void prewarmModelConnection(resolvedDefaultModel);
+				prewarmUnlessPaused(resolvedDefaultModel);
 				return true;
 			};
 
@@ -4021,7 +4022,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						restoredSessionThinkingLevel = retryFallback.originalThinkingLevel;
 					}
 					adoptThinkingForModel(resolved.model);
-					void prewarmModelConnection(resolved.model);
+					prewarmUnlessPaused(resolved.model);
 					return true;
 				}
 				return false;
@@ -6544,7 +6545,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		if (prewarmModel?.api === "openai-codex-responses") {
 			// `.api` equality doesn't narrow the generic; the guard makes this cast sound.
 			const codexModel = prewarmModel as Model<"openai-codex-responses">;
-			if (isOpenAICodexWebSocketPreferred(codexModel, { preferWebsockets: session.preferWebsockets })) {
+			if (
+				!agentPauseGate.paused &&
+				isOpenAICodexWebSocketPreferred(codexModel, { preferWebsockets: session.preferWebsockets })
+			) {
 				void (async () => {
 					try {
 						// Resolve as the first request will, tier included, so the
@@ -6570,6 +6574,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							providerSessionState: session.providerSessionState,
 							captureResponseHeaders: extensionRunner.hasHandlers("after_provider_response"),
 							serviceTier,
+							beforeDispatch: codexPrewarmHold,
 						});
 					} catch (error) {
 						const errorMessage = error instanceof Error ? error.message : String(error);

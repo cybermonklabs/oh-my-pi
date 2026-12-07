@@ -3,6 +3,7 @@ import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { type ApiKey, getOpenRouterHeaders, withAuth } from "@oh-my-pi/pi-ai";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { holdBeforeDispatch } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	$env,
@@ -16,7 +17,9 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel } from "fastembed";
 import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
+import { fetchBehindHold } from "./remote-dispatch";
 import {
+	activeDispatchHold,
 	type EmbeddingOutput,
 	getMnemopiRuntimeOptions,
 	mnemopiDebugEnabled,
@@ -468,11 +471,15 @@ interface InputRejection {
 	oversize: boolean;
 }
 
-async function embedApi(texts: readonly string[], role: EmbeddingRole): Promise<EmbeddingResult | null> {
+async function embedApi(
+	texts: readonly string[],
+	role: EmbeddingRole,
+	signal?: AbortSignal,
+): Promise<EmbeddingResult | null> {
 	const size = embeddingBatchSize();
 	const rows: EmbeddingResult = [];
 	for (let offset = 0; offset < texts.length; offset += size) {
-		const part = await embedApiFitted(texts.slice(offset, offset + size), role);
+		const part = await embedApiFitted(texts.slice(offset, offset + size), role, false, signal);
 		if (part === null) {
 			return null;
 		}
@@ -496,11 +503,12 @@ async function embedApiFitted(
 	texts: readonly string[],
 	role: EmbeddingRole,
 	endpointAnswers = false,
+	signal?: AbortSignal,
 ): Promise<EmbeddingResult | null> {
-	const result = await embedApiBatch(texts, role);
+	const result = await embedApiBatch(texts, role, signal);
 	if (result === null || Array.isArray(result)) return result;
 	if (!result.oversize && !endpointAnswers) {
-		const probe = await embedApiBatch([EMBEDDING_PROBE_TEXT], role);
+		const probe = await embedApiBatch([EMBEDDING_PROBE_TEXT], role, signal);
 		if (!Array.isArray(probe)) {
 			// A failed probe request (`null`) was reported where it failed; a refused one comes back unreported.
 			if (probe !== null) reportRequestFailure(embeddingBaseUrl(), result.status, result.detail);
@@ -510,9 +518,9 @@ async function embedApiFitted(
 	}
 	if (texts.length > 1) {
 		const mid = texts.length >>> 1;
-		const head = await embedApiFitted(texts.slice(0, mid), role, endpointAnswers);
+		const head = await embedApiFitted(texts.slice(0, mid), role, endpointAnswers, signal);
 		if (head === null) return null;
-		const tail = await embedApiFitted(texts.slice(mid), role, endpointAnswers);
+		const tail = await embedApiFitted(texts.slice(mid), role, endpointAnswers, signal);
 		return tail === null ? null : [...head, ...tail];
 	}
 	const text = texts[0] ?? "";
@@ -522,7 +530,7 @@ async function embedApiFitted(
 			length: text.length,
 			maxInputChars: max,
 		});
-		return embedApiFitted([clipToWindow(text, max)], role, endpointAnswers);
+		return embedApiFitted([clipToWindow(text, max)], role, endpointAnswers, signal);
 	}
 	// The rest of the request embedded, so this is no failed request: the host's "embeddings failed, recall
 	// falls back to keyword search" report would be wrong for every other memory.
@@ -540,6 +548,7 @@ async function embedApiFitted(
 async function embedApiBatch(
 	texts: readonly string[],
 	role: EmbeddingRole,
+	signal?: AbortSignal,
 ): Promise<EmbeddingMatrix | InputRejection | null> {
 	let chars = 0;
 	for (const text of texts) chars += text.length;
@@ -557,12 +566,24 @@ async function embedApiBatch(
 		input: texts,
 		...(sendInputType() ? { input_type: role === "query" ? "query" : "passage" } : {}),
 	});
+	const hold = activeDispatchHold();
+	const beforeDispatch = Object.assign(
+		async () => {
+			await hold?.();
+			if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
+		},
+		{ isClosed: () => hold?.isClosed?.() === true },
+	);
+	const fetchImpl = fetchBehindHold(fetch, beforeDispatch);
 	try {
 		// withAuth re-resolves the key on 401 (force-refresh, then sibling
 		// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
 		// the attempt via fetchWithRetry. An empty static key attempts without
 		// an Authorization header (local/proxy setups).
 		const response = await withAuth(apiKey, async key => {
+			// Held before the deadline is armed, like a remote completion; the
+			// send itself is gated by `fetchImpl`, in the same step as the fetch.
+			await holdBeforeDispatch(hold, signal);
 			const headers: Record<string, string> = {
 				"Content-Type": "application/json",
 				...getOpenRouterHeaders(),
@@ -574,14 +595,16 @@ async function embedApiBatch(
 				method: "POST",
 				headers,
 				body,
-				signal: AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR),
+				signal: signal
+					? AbortSignal.any([
+							signal,
+							AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR),
+						])
+					: AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR),
 				maxAttempts: 3,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
 				shouldRetryResponse: (_response, detail) => !OVERSIZE_INPUT_PATTERN.test(detail),
-				fetch: (input, init) => {
-					if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
-					return fetch(input, init);
-				},
+				fetch: fetchImpl,
 			});
 			if (res.status === 401) {
 				// Keep the provider's denial text: the log can only show what the error carries.
@@ -715,7 +738,7 @@ export function availableApi(): boolean {
  * `MNEMOPI_EMBEDDING_QUERY_PREFIX`) is prepended, and with `input_type` on the query is sent
  * as a `query`. Results are cached per prefixed text and embedding source.
  */
-export async function embedQuery(text: string): Promise<Vector | null> {
+export async function embedQuery(text: string, signal?: AbortSignal): Promise<Vector | null> {
 	if (text === "" || embeddingsDisabled()) {
 		return null;
 	}
@@ -725,7 +748,7 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 	if (cached !== undefined) {
 		return cached;
 	}
-	const vectors = await embed([input], "query");
+	const vectors = await embed([input], "query", signal);
 	const vector = vectors?.[0] ?? null;
 	if (vector !== null) {
 		queryCache.set(key, vector);
@@ -740,6 +763,7 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 export async function embed(
 	texts: readonly string[],
 	role: EmbeddingRole = "document",
+	signal?: AbortSignal,
 ): Promise<EmbeddingResult | null> {
 	if (texts.length === 0 || embeddingsDisabled()) {
 		return null;
@@ -766,7 +790,7 @@ export async function embed(
 		}
 	}
 	if (isApiModel(defaultModel())) {
-		return embedApi(texts, role);
+		return embedApi(texts, role, signal);
 	}
 	if (texts.length === 1) {
 		const key = queryCacheKey(texts[0] ?? "");

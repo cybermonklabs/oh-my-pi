@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `MnemopiOptions.beforeDispatch`, awaited before every remote completion and embedding attempt and handed to a custom completion function, and `RecallOptions.signal`, which cancels a recall's query embedding ([#17399](https://github.com/can1357/oh-my-pi/pull/17399) by [@sjawhar](https://github.com/sjawhar))
+
+### Fixed
+
+- Remote memory completions do not send if provider access is revoked while dispatch is paused.
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

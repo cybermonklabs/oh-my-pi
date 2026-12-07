@@ -33,6 +33,7 @@ import type {
 	AssistantMessage,
 	CodexCompactionRequestContext,
 	Context,
+	DispatchHold,
 	FetchImpl,
 	Model,
 	ProviderSessionState,
@@ -61,6 +62,7 @@ import {
 	stripOpenAIResponsesComputerLinkedReasoningIdsForReplay,
 } from "../utils";
 import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJson } from "../utils/block-symbols";
+import { dispatchWhenOpen } from "../utils/dispatch-hold";
 import { hasVisibleAssistantContent } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { escapeHarmonyControlTokens, isHarmonyDialectModel } from "../utils/harmony-leak";
@@ -70,12 +72,14 @@ import {
 	getOpenAIStreamFirstEventTimeoutMs,
 	getOpenAIStreamIdleTimeoutMs,
 	iterateWithIdleTimeout,
+	type PreResponseTimeout,
 } from "../utils/idle-iterator";
 import { getProxyForUrl } from "../utils/proxy";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, type HeadersLike } from "../utils/retry-after";
 import { adaptSchemaForStrict, NO_STRICT, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
+import { fetchAuthorizedAtWire, type WireAuthorization } from "../utils/transport-fetch";
 import { toWebSocketHeaders, toWebSocketUrl } from "../utils/websocket";
 import { compactGrammarDefinition } from "./grammar";
 import {
@@ -743,7 +747,15 @@ interface CodexRequestContext {
 
 interface CodexRequestSetup {
 	requestSignal: AbortSignal;
-	wrapCodexSseStream: (source: AsyncGenerator<Record<string, unknown>>) => AsyncGenerator<Record<string, unknown>>;
+	/**
+	 * Wraps an opened SSE body in the stream watchdogs. `firstEventBudgetLeftMs`
+	 * is what the attempt's pre-response guard left at headers: headers do not
+	 * renew the first-event budget (see `armPreResponseTimeout`).
+	 */
+	wrapCodexSseStream: (
+		source: AsyncGenerator<Record<string, unknown>>,
+		firstEventBudgetLeftMs: number | undefined,
+	) => AsyncGenerator<Record<string, unknown>>;
 	requestAbortController: AbortController;
 	firstEventTimeoutMs: number | undefined;
 	websocketIdleTimeoutMs: number | undefined;
@@ -1245,10 +1257,11 @@ function createRequestSetup(options: OpenAICodexResponsesOptions | undefined): C
 	const websocketFirstEventTimeoutMs = options?.streamFirstEventTimeoutMs ?? CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS;
 	const wrapCodexSseStream = (
 		source: AsyncGenerator<Record<string, unknown>>,
+		firstEventBudgetLeftMs: number | undefined,
 	): AsyncGenerator<Record<string, unknown>> =>
 		iterateWithIdleTimeout(source, {
 			idleTimeoutMs,
-			firstItemTimeoutMs: firstEventTimeoutMs,
+			firstItemTimeoutMs: firstEventBudgetLeftMs,
 			firstItemErrorMessage: "OpenAI Codex SSE stream timed out while waiting for the first event",
 			errorMessage: "OpenAI Codex SSE stream stalled while waiting for the next event",
 			onIdle: () => requestAbortController.abort(),
@@ -1718,9 +1731,9 @@ async function openCodexWebSocketTransport(
 		requestContext.turnState,
 		requestContext.responsesLite,
 		requestContext.requestMetadata,
-		await getCodexAttestationHeader(requestContext.accountId),
 		requestContext.transformedBody,
 	);
+	const attest = () => getCodexAttestationHeader(requestContext.accountId);
 	// One socket carries one request at a time. While another request on this
 	// session streams over it, reusing, replacing, or closing it would cut that
 	// request off, so this one goes over SSE instead.
@@ -1733,6 +1746,10 @@ async function openCodexWebSocketTransport(
 	const onOwned = () => {
 		if (websocketState.acceptedSteering === steered) websocketState.acceptedSteering = undefined;
 	};
+	// Opening a socket is this transport's first traffic: each socket
+	// `getOrCreateCodexWebSocketConnection` opens passes the hold immediately
+	// before it, here and after a discarded steer. Reusing an open socket sends
+	// nothing yet, and `response.create` holds again before its own send.
 	let websocketConnection = await getOrCreateCodexWebSocketConnection(
 		websocketState,
 		requestContext.turnState,
@@ -1740,6 +1757,8 @@ async function openCodexWebSocketTransport(
 		websocketHeaders,
 		model.provider,
 		{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
+		options?.beforeDispatch,
+		attest,
 	);
 	let releaseReservation = websocketConnection.reserveForRequest();
 	try {
@@ -1768,6 +1787,8 @@ async function openCodexWebSocketTransport(
 				chainedBody.previous_response_id ? chainedBody.input : undefined,
 				liveSteers.flatMap(steer => steer.items),
 			);
+			// The server already started the successor from steering it accepted;
+			// reading it puts nothing on the wire, so it passes no hold.
 			if (plan.kind === "attach") {
 				const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 				if (notification) await notification;
@@ -1807,6 +1828,8 @@ async function openCodexWebSocketTransport(
 					websocketHeaders,
 					model.provider,
 					{ signal: requestSetup.requestSignal, captureResponseHeaders: options?.onResponse !== undefined },
+					options?.beforeDispatch,
+					attest,
 				);
 				releaseReservation = websocketConnection.reserveForRequest();
 			}
@@ -1871,7 +1894,7 @@ async function openCodexWebSocketTransport(
 		const notification = websocketConnection.notifyHandshake(options?.onResponse, model);
 		if (notification) await notification;
 		const eventStream = websocketConnection.streamRequest(
-			{ send: withCodexRoutingFieldsFirst(websocketRequest) },
+			{ send: withCodexRoutingFieldsFirst(websocketRequest), hold: options?.beforeDispatch },
 			timeouts,
 			requestSetup.requestSignal,
 			onSseEvent,
@@ -1929,29 +1952,31 @@ async function openCodexSseTransport(
 	const open = async (wireBody: RequestBody) => {
 		// Keep the 400 dump honest: record the body actually sent on the wire.
 		requestContext.rawRequestDump.body = wireBody;
-		return requestSetup.wrapCodexSseStream(
-			await openCodexSseEventStream(
-				requestContext.url,
-				requestContext.requestHeaders,
-				requestContext.accountId,
-				requestContext.apiKey,
-				requestContext.transportSessionId,
-				wireBody,
-				state,
-				requestContext.turnState,
-				requestContext.responsesLite,
-				requestContext.codexClientVersion,
-				requestContext.requestMetadata,
-				requestSetup.requestSignal,
-				requestSetup.firstEventTimeoutMs,
-				options?.codexSseMaxAttempts,
-				event => options?.onSseEvent?.(event, model),
-				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
-				options?.onResponse
-					? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
-					: undefined,
+		const { events, firstEventBudgetLeftMs } = await openCodexSseEventStream(
+			requestContext.url,
+			requestContext.requestHeaders,
+			requestContext.accountId,
+			requestContext.apiKey,
+			requestContext.transportSessionId,
+			wireBody,
+			state,
+			requestContext.turnState,
+			requestContext.responsesLite,
+			requestContext.codexClientVersion,
+			requestContext.requestMetadata,
+			requestSetup.requestSignal,
+			requestSetup.firstEventTimeoutMs,
+			options?.codexSseMaxAttempts,
+			event => options?.onSseEvent?.(event, model),
+			wrapFetchForRequestCompression(
+				withCodexAttestationAtWire(options?.fetch ?? fetch, requestContext.accountId),
+				model,
 			),
+			options?.onResponse
+				? response => notifyProviderResponse(options, response, model, response.headers.get("x-request-id"))
+				: undefined,
 		);
+		return requestSetup.wrapCodexSseStream(events, firstEventBudgetLeftMs);
 	};
 	const canAppendBeforeRequest = state?.canAppend === true;
 	let wireBody = body;
@@ -2375,8 +2400,13 @@ class CodexStreamProcessor {
 			return;
 		}
 		this.#steerConnection = connection;
-		this.#steerPump = new CodexSteerPump(source, connection, messages =>
-			toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+		// Each steer is new input that can start a successor response, so it
+		// passes this request's hold; an attach to that successor sends nothing.
+		this.#steerPump = new CodexSteerPump(
+			source,
+			connection,
+			messages => toSteerInputItems(convertMessages(this.model, { messages: [...messages] })),
+			{ hold: this.options?.beforeDispatch, signal: this.requestSetup.requestSignal },
 		);
 		this.#steerPump.start(responseId);
 	}
@@ -3292,6 +3322,7 @@ export async function prewarmOpenAICodexResponses(
 		| "headers"
 		| "sessionId"
 		| "signal"
+		| "beforeDispatch"
 		| "preferWebsockets"
 		| "providerSessionState"
 		| "responsesLite"
@@ -3322,7 +3353,6 @@ export async function prewarmOpenAICodexResponses(
 	const turnState = getOrCreateCodexTurnState(metadataSession, sessionKey);
 	const codexClientVersion = getCodexClientVersion();
 	const requestIdentity = createCodexCompatibilityIdentity(metadataSession);
-	const attestation = await getCodexAttestationHeader(accountId);
 	const routedRequest: Pick<RequestBody, "model" | "service_tier"> = {
 		model: model.requestModelId ?? model.id,
 	};
@@ -3341,7 +3371,6 @@ export async function prewarmOpenAICodexResponses(
 		turnState,
 		responsesLite,
 		requestIdentity,
-		attestation,
 		routedRequest,
 	);
 	const existing = state.connection;
@@ -3372,6 +3401,8 @@ export async function prewarmOpenAICodexResponses(
 			headers,
 			model.provider,
 			{ signal: options?.signal, captureResponseHeaders: options?.captureResponseHeaders },
+			options?.beforeDispatch,
+			() => getCodexAttestationHeader(accountId),
 		);
 	} catch (error) {
 		if (error instanceof CodexWebSocketBusyError) return;
@@ -3770,8 +3801,16 @@ interface CodexWebSocketRequestTimeouts {
 
 /** What {@link CodexWebSocketConnection.streamRequest} puts on the wire before reading a response. */
 type CodexWebSocketExchange =
-	| { send: Record<string, unknown> }
-	/** Read the successor the server creates from accepted steering; nothing is sent. */
+	/**
+	 * Send this request. `hold` is the caller's dispatch hold, awaited after the
+	 * handshake and the request-debug dump — the two awaits a `/pause` used to
+	 * slip through — and immediately before the payload goes out.
+	 */
+	| { send: Record<string, unknown>; hold?: DispatchHold }
+	/**
+	 * Read the successor the server creates from accepted steering; nothing is
+	 * sent, so nothing is held: that response is already running and paid for.
+	 */
 	| { attachSteerIds: readonly string[] };
 
 interface CodexSteerWaiter {
@@ -3901,10 +3940,21 @@ class CodexWebSocketConnection {
 		this.#channel.close(reason);
 	}
 
+	/**
+	 * Open the socket, or join the handshake another caller already started.
+	 * `signal` ends only this caller's part: a cancelled caller opens nothing,
+	 * and one that joined leaves the shared handshake running for its owner.
+	 * The channel constructs its socket before its first await, and nothing of
+	 * ours runs before that: a caller that opens a socket right after a dispatch
+	 * hold's last check (see {@link getOrCreateCodexWebSocketConnection}) starts
+	 * the handshake in that same step, so the log below comes after it.
+	 */
 	async connect(signal?: AbortSignal): Promise<void> {
-		logger.time(this.#channel.isConnecting() ? "codexWs:awaitSharedHandshake" : "codexWs:awaitTcpHandshake");
+		const label = this.#channel.isConnecting() ? "codexWs:awaitSharedHandshake" : "codexWs:awaitTcpHandshake";
+		const connected = this.#channel.connect(signal);
+		logger.time(label);
 		try {
-			await this.#channel.connect(signal);
+			await connected;
 		} catch (error) {
 			throw translateCodexWebSocketError(error);
 		}
@@ -3967,7 +4017,13 @@ class CodexWebSocketConnection {
 		}
 	}
 
-	/** Submit steering on the current socket, even between response readers. */
+	/**
+	 * Submit steering on the current socket, even between response readers.
+	 * The frame goes out at once: a steer is new input, unlike an attach, so its
+	 * {@link CodexSteerPump} has already passed the request's dispatch hold and
+	 * calls this in the same synchronous step as the hold's last check, and the
+	 * raw-stream observer hears of the frame only after the send.
+	 */
 	steer(previousResponseId: string, input: InputItem[]): Promise<CodexSteerAck> {
 		if (!this.#channel.isOpen()) {
 			return Promise.reject(new CodexWebSocketTransportError("websocket connection is unavailable"));
@@ -4042,6 +4098,18 @@ function translateCodexWebSocketError(error: unknown): unknown {
 	return new CodexWebSocketTransportError(message, { cause: error.cause ?? error });
 }
 
+/**
+ * The session's open socket, or a fresh one. Opening a socket is traffic of
+ * its own, so each one opened here passes `hold`, the caller's dispatch hold,
+ * and is constructed in the same synchronous step as the hold's last check.
+ * Joining a handshake another caller started, or reusing an open socket, opens
+ * nothing and is not held.
+ *
+ * `attest` mints the DeviceCheck attestation the handshake carries. It is
+ * minted after the hold has answered, on every round a closed gate sends the
+ * connect back to wait, because the token is ephemeral and a pause outlasts
+ * any one minted before it. `headers` therefore carry none.
+ */
 async function getOrCreateCodexWebSocketConnection(
 	state: CodexWebSocketSessionState,
 	turnState: CodexTurnStateCell,
@@ -4049,61 +4117,117 @@ async function getOrCreateCodexWebSocketConnection(
 	headers: Headers,
 	provider: string,
 	options: { signal?: AbortSignal; captureResponseHeaders?: boolean },
+	hold: DispatchHold | undefined,
+	attest: () => Promise<string | undefined>,
 ): Promise<CodexWebSocketConnection> {
+	const { signal } = options;
 	const proxy = getProxyForUrl(provider, new URL(url));
 	const headerRecord = headersToRecord(headers);
-	// Join an in-flight handshake instead of tearing it down: closing a
-	// CONNECTING socket rejects the concurrent caller (prewarm racing the first
-	// request) with a fatal "websocket closed before open", which would disable
-	// websockets for the entire session.
-	// Bounded re-join: a fresh handshake may have been started by yet another
-	// caller while we awaited the previous one.
-	for (let joinAttempt = 0; joinAttempt < 3; joinAttempt += 1) {
-		const pending = state.connection;
-		if (!pending || pending.isOpen() || !pending.isConnecting()) break;
-		try {
-			await pending.connect();
-		} catch {
-			// The handshake owner surfaces its own failure; re-evaluate below
-			// (state.connection may have been replaced or cleared).
+	for (let round = 0; ; round += 1) {
+		// Join an in-flight handshake instead of tearing it down: closing a
+		// CONNECTING socket rejects the concurrent caller (prewarm racing the first
+		// request) with a fatal "websocket closed before open", which would disable
+		// websockets for the entire session.
+		// Bounded re-join: a fresh handshake may have been started by yet another
+		// caller while we awaited the previous one.
+		for (let joinAttempt = 0; joinAttempt < 3 && !signal?.aborted; joinAttempt += 1) {
+			const pending = state.connection;
+			if (!pending || pending.isOpen() || !pending.isConnecting()) break;
+			try {
+				await pending.connect(signal);
+			} catch {
+				// The handshake owner surfaces its own failure; re-evaluate below
+				// (state.connection may have been replaced or cleared).
+			}
 		}
-	}
-	if (state.connection?.hasActiveRequest()) {
-		throw new CodexWebSocketBusyError("websocket request already in progress");
-	}
-	if (state.connection?.isOpen()) {
-		if (!state.connection.matchesAuth(headerRecord)) {
-			state.connection.close("token-refresh");
-			resetCodexWebSocketAppendState(state);
-		} else if (!state.canAppend && !state.connection.isBusy() && !state.connection.matchesRoutingHint(headerRecord)) {
-			state.connection.close("routing-change");
-			resetCodexWebSocketAppendState(state);
-		} else if (state.connection.isHealthyForReuse()) {
-			logger.time("codexWs:reuseOpenSocket");
-			return state.connection;
-		} else {
-			// Open in readyState but no inbound traffic recently — likely server-
-			// evicted (issue #1450). Force a fresh handshake instead of writing
-			// `response.create` into a half-open buffer and waiting out the
-			// first-event timeout. Drop append state because the new socket
-			// won't carry the prior `previous_response_id` context.
-			CODEX_DEBUG && logger.debug("[codex] codex websocket reuse rejected by health check", {});
-			state.connection.close("stale-reuse");
-			resetCodexWebSocketAppendState(state);
+		// Cancelled while it waited on another caller's handshake: this caller
+		// fails here rather than open a socket of its own once that one is over.
+		if (signal?.aborted) throw signal.reason ?? new AIError.AbortError("Request aborted before connect");
+		if (state.connection?.hasActiveRequest()) {
+			throw new CodexWebSocketBusyError("websocket request already in progress");
 		}
+		if (state.connection?.isOpen()) {
+			if (!state.connection.matchesAuth(headerRecord)) {
+				state.connection.close("token-refresh");
+				resetCodexWebSocketAppendState(state);
+			} else if (
+				!state.canAppend &&
+				!state.connection.isBusy() &&
+				!state.connection.matchesRoutingHint(headerRecord)
+			) {
+				state.connection.close("routing-change");
+				resetCodexWebSocketAppendState(state);
+			} else if (state.connection.isHealthyForReuse()) {
+				logger.time("codexWs:reuseOpenSocket");
+				return state.connection;
+			} else {
+				// Open in readyState but no inbound traffic recently — likely server-
+				// evicted (issue #1450). Force a fresh handshake instead of writing
+				// `response.create` into a half-open buffer and waiting out the
+				// first-event timeout. Drop append state because the new socket
+				// won't carry the prior `previous_response_id` context.
+				CODEX_DEBUG && logger.debug("[codex] codex websocket reuse rejected by health check", {});
+				state.connection.close("stale-reuse");
+				resetCodexWebSocketAppendState(state);
+			}
+		}
+		// After every wait above, so a pause or a cancellation that landed while
+		// this caller waited on someone else's handshake still stops this one.
+		let connectHeaders = headerRecord;
+		const opened = await dispatchWhenOpen<CodexWebSocketConnection | undefined>(
+			hold,
+			signal,
+			() => {
+				// Another caller may have opened or started a socket during the hold;
+				// join or reuse it rather than tear it down.
+				const current = state.connection;
+				if (round < 2 && (current?.isOpen() || current?.isConnecting())) return undefined;
+				const connection = new CodexWebSocketConnection(url, connectHeaders, {
+					onHandshakeHeaders: handshakeHeaders => {
+						updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
+					},
+					proxy,
+					captureResponseHeaders: options.captureResponseHeaders,
+				});
+				// `connect` constructs the socket before its first await, so the
+				// handshake starts right after the hold's last check. Retiring the
+				// old socket comes after it, because closing one can log, and a log
+				// sink is code this step must not run before the wire.
+				const connected = connection.connect(signal).then(() => connection);
+				current?.close("reconnect");
+				state.connection = connection;
+				resetCodexWebSocketAppendState(state);
+				logger.time("codexWs:newSocket");
+				return connected;
+			},
+			async () => {
+				const attestation = await attest();
+				connectHeaders = attestation
+					? { ...headerRecord, [OPENAI_HEADERS.ATTESTATION]: attestation }
+					: headerRecord;
+			},
+		);
+		if (opened) return opened;
 	}
-	state.connection?.close("reconnect");
-	resetCodexWebSocketAppendState(state);
-	logger.time("codexWs:newSocket");
-	state.connection = new CodexWebSocketConnection(url, headerRecord, {
-		onHandshakeHeaders: handshakeHeaders => {
-			updateCodexSessionMetadataFromHeaders(turnState, state, handshakeHeaders);
-		},
-		captureResponseHeaders: options.captureResponseHeaders,
-		proxy,
-	});
-	await state.connection.connect(options.signal);
-	return state.connection;
+}
+
+/**
+ * `fetchImpl` with the DeviceCheck attestation added where the request leaves:
+ * through a transport fetch, inside its dispatch barrier after the holds
+ * answer, and again on every round a closed gate sends the request back to
+ * wait (see `fetchAuthorizedAtWire`). The token is ephemeral, and a pause
+ * outlasts one minted while the request was built.
+ */
+function withCodexAttestationAtWire(fetchImpl: FetchImpl, accountId: string | undefined): FetchImpl {
+	const authorize: WireAuthorization = async init => {
+		const attestation = await getCodexAttestationHeader(accountId);
+		if (!attestation) return init;
+		const headers = new Headers(init.headers);
+		headers.set(OPENAI_HEADERS.ATTESTATION, attestation);
+		return { ...init, headers };
+	};
+	const attested: FetchImpl = (input, init) => fetchAuthorizedAtWire(fetchImpl, input, init ?? {}, authorize);
+	return Object.assign(attested, fetchImpl.preconnect ? { preconnect: fetchImpl.preconnect } : {});
 }
 
 async function openCodexSseEventStream(
@@ -4124,7 +4248,7 @@ async function openCodexSseEventStream(
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
 	onResponse?: (response: Response) => Promise<void>,
-): Promise<AsyncGenerator<Record<string, unknown>>> {
+): Promise<{ events: AsyncGenerator<Record<string, unknown>>; firstEventBudgetLeftMs: number | undefined }> {
 	const headers = createCodexHeaders(
 		requestHeaders,
 		accountId,
@@ -4136,7 +4260,6 @@ async function openCodexSseEventStream(
 		turnState,
 		responsesLite,
 		requestMetadata,
-		await getCodexAttestationHeader(accountId),
 		body,
 	);
 	// `wrapCodexSseStream` arms the iterator-level idle watchdog only after this
@@ -4144,6 +4267,9 @@ async function openCodexSseEventStream(
 	// the retry loop's base signal remains reserved for caller cancellation, so
 	// an internal timeout stays retryable while an explicit abort fails fast.
 	let clearPreResponseTimeout: (() => void) | undefined;
+	// The guard of the attempt that got headers: what it left of the budget is
+	// all the wait for the first event gets.
+	let attemptGuard: PreResponseTimeout | undefined;
 	const fetchAttempt: FetchImpl = async (input, init) => {
 		let response: Response | undefined;
 		try {
@@ -4184,6 +4310,7 @@ async function openCodexSseEventStream(
 				// body read; disarm it before arming the next attempt's guard.
 				clearPreResponseTimeout?.();
 				const watchdog = armPreResponseTimeout(signal, firstEventTimeoutMs);
+				attemptGuard = watchdog;
 				clearPreResponseTimeout = watchdog.clear;
 				return { signal: watchdog.signal };
 			},
@@ -4224,13 +4351,16 @@ async function openCodexSseEventStream(
 	if (onResponse) await onResponse(response);
 	// Attach the observer only when a diagnostic listener exists: any observer
 	// turns on per-line raw capture in `readSseJson`.
-	return readSseJson<Record<string, unknown>>(
-		response.body,
-		signal,
-		onSseEvent
-			? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, undefined)
-			: undefined,
-	);
+	return {
+		events: readSseJson<Record<string, unknown>>(
+			response.body,
+			signal,
+			onSseEvent
+				? event => onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, undefined)
+				: undefined,
+		),
+		firstEventBudgetLeftMs: attemptGuard?.remaining() ?? firstEventTimeoutMs,
+	};
 }
 
 function createCodexHeaders(
@@ -4244,7 +4374,6 @@ function createCodexHeaders(
 	turnState?: CodexTurnStateCell,
 	responsesLite = false,
 	requestMetadata?: CodexCompatibilityIdentity,
-	attestation?: string,
 	routedRequest?: Pick<RequestBody, "model" | "service_tier">,
 ): Headers {
 	const headers = new Headers(initHeaders ?? {});
@@ -4264,11 +4393,11 @@ function createCodexHeaders(
 	// already carries it, so this needs no configuration. A caller-supplied
 	// header still wins: a proxy fronting Codex may want a different value.
 	applyCodexResidencyHeader(headers, accessToken);
-	if (attestation) {
-		headers.set(OPENAI_HEADERS.ATTESTATION, attestation);
-	} else {
-		headers.delete(OPENAI_HEADERS.ATTESTATION);
-	}
+	// The DeviceCheck attestation is ephemeral, so it is minted where the request
+	// leaves, after the dispatch hold (see `withCodexAttestationAtWire` and
+	// `getOrCreateCodexWebSocketConnection`), never with the headers it is built
+	// from here.
+	headers.delete(OPENAI_HEADERS.ATTESTATION);
 	// codex-rs sends `OpenAI-Beta` only on the WebSocket handshake; HTTP carries none.
 	headers.delete(OPENAI_HEADERS.BETA);
 	if (transport === "websocket") {

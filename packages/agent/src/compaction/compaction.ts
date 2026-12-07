@@ -12,6 +12,7 @@ import {
 	type AssistantMessage,
 	type CodexCompactionContext,
 	type Context,
+	type DispatchHold,
 	Effort,
 	type FetchImpl,
 	type Message,
@@ -829,6 +830,16 @@ export interface SummaryOptions {
 	 */
 	onRemoteUsage?: (message: AssistantMessage) => void;
 	/**
+	 * Awaited immediately before every request this compaction puts on the
+	 * wire: each summarization oneshot and the stream layer's own re-dispatches,
+	 * the provider-native request, and each attempt of a remote compaction
+	 * (Responses V1 and V2, and `remoteEndpoint`). Only the oneshots reach
+	 * {@link completeImpl}; the remote requests fetch on their own, so a host
+	 * that gates its requests (omp's `/pause`) must hold them here rather than
+	 * in a completion wrapper. See `StreamOptions.beforeDispatch`.
+	 */
+	beforeDispatch?: DispatchHold;
+	/**
 	 * Transient-failure retry for the summarization oneshots (`generateSummary`,
 	 * `generateShortSummary`, `generateTurnPrefixSummary`).
 	 *
@@ -1072,7 +1083,13 @@ async function requestRemoteSummary(
 				endpoint,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, prompt: promptText, maxTokens },
 				signal,
-				{ fetch: options.fetch, model, apiKey: key, onPayload: options.onPayload },
+				{
+					fetch: options.fetch,
+					model,
+					apiKey: key,
+					beforeDispatch: options.beforeDispatch,
+					onPayload: options.onPayload,
+				},
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 	);
@@ -1107,6 +1124,7 @@ function completeSummaryPrompt(
 			promptCacheKey: options?.promptCacheKey,
 			providerSessionState: options?.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
+			beforeDispatch: options?.beforeDispatch,
 		},
 		{
 			telemetry: options?.telemetry,
@@ -1391,6 +1409,7 @@ async function generateShortSummary(
 					promptCacheKey: options?.promptCacheKey,
 					providerSessionState: options?.providerSessionState,
 					codexCompaction: localCodexCompaction(options),
+					beforeDispatch: options?.beforeDispatch,
 				},
 				{
 					telemetry: options?.telemetry,
@@ -1933,6 +1952,7 @@ export async function compact(
 		onPayload: options?.onPayload,
 		completeImpl: options?.completeImpl,
 		onRemoteUsage: options?.onRemoteUsage,
+		beforeDispatch: options?.beforeDispatch,
 		// The caller's opt-out must reach every summarization oneshot, otherwise
 		// an outer retry loop multiplies with the inner one (see SummaryOptions).
 		oneshotRetry: options?.oneshotRetry,
@@ -2250,6 +2270,7 @@ export async function compact(
 						preferWebsockets: summaryOptions.preferWebsockets,
 						codexAccessPrograms: summaryOptions.codexAccessPrograms,
 						codexCompaction: summaryOptions.codexCompaction,
+						beforeDispatch: summaryOptions.beforeDispatch,
 					}),
 				{ signal },
 			);
@@ -2322,6 +2343,7 @@ export async function compact(
 						providerSessionState: summaryOptions.providerSessionState,
 						codexCompaction: summaryOptions.codexCompaction,
 						rewriteOutputs,
+						beforeDispatch: summaryOptions.beforeDispatch,
 					}),
 				{ signal },
 			);
@@ -2488,6 +2510,7 @@ export async function compact(
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
 					completeImpl: summaryOptions.completeImpl,
+					beforeDispatch: summaryOptions.beforeDispatch,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),
 				},

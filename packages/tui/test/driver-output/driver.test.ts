@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
@@ -506,5 +507,72 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(input.log).toContain("stop");
 		expect(delivered.split("<restore>").length - 1).toBe(1);
 		expect(delivered).not.toContain("<input-restore>");
+	});
+});
+
+describe("accepting a row dismissal", () => {
+	it("paints through backlog and waits for the dismissal's bytes, not later writes", async () => {
+		vi.useFakeTimers();
+		let pending = 0;
+		const writes: string[] = [];
+		const { driver } = await setup(
+			{},
+			{
+				pending: () => pending,
+				write: data => {
+					writes.push(data);
+					pending += Buffer.byteLength(data);
+				},
+				onDrain: () => {},
+			},
+		);
+		try {
+			pending = 100_000;
+			let accepted = false;
+			const wait = driver
+				.renderAccepted(() => {
+					driver.present({ viewport: [], cursor: null, fullscreen: ["dismissed"] });
+				})
+				.then(() => {
+					accepted = true;
+				});
+			const mark = pending;
+			driver.writeRaw("later");
+			vi.advanceTimersByTime(10);
+			await scheduler.yield();
+			expect(accepted).toBe(false);
+			pending -= mark;
+			vi.advanceTimersByTime(10);
+			await scheduler.yield();
+			await wait;
+			expect(pending).toBe(Buffer.byteLength("later"));
+			expect(writes.join("")).toContain("dismissed");
+		} finally {
+			pending = 0;
+			await driver.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it("bounds the acceptance wait when the writer never delivers", async () => {
+		vi.useFakeTimers();
+		const { driver } = await setup({}, { pending: () => 1, onDrain: () => {} });
+		try {
+			let accepted = false;
+			const wait = driver
+				.renderAccepted(() => driver.writeRaw("dismissed"))
+				.then(() => {
+					accepted = true;
+				});
+			vi.advanceTimersByTime(4_990);
+			await scheduler.yield();
+			expect(accepted).toBe(false);
+			vi.advanceTimersByTime(10);
+			await scheduler.yield();
+			await wait;
+		} finally {
+			await driver.stop();
+			vi.useRealTimers();
+		}
 	});
 });
