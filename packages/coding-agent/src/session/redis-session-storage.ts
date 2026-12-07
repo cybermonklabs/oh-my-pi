@@ -1,14 +1,23 @@
-import * as path from "node:path";
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 	type SessionStorageIndexEntry,
 } from "./indexed-session-storage";
-import { type SessionStorageScope, SessionWriteConflictError } from "./session-storage";
+import { SessionWriteConflictError } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
 
-/** The Redis client surface used by this storage; compatible with Bun's RedisClient. */
+/**
+ * Minimal subset of the `bun:redis` `RedisClient` surface used by
+ * {@link RedisSessionStorage}. Keeping the contract narrow (and accepting any
+ * client that conforms) lets callers swap in test doubles or shared clients
+ * without dragging the entire Bun typings into this module. `send` must forward
+ * `EVAL` with the storage's Lua scripts, each named on its first line: a write
+ * (`OMP_WRITE_FULL`), append (`OMP_APPEND`), title update (`OMP_UPDATE_TITLE`),
+ * move (`OMP_MOVE`) or delete (`OMP_REMOVE`) is one script on every prefix.
+ * Listing an enabled path index sends `OMP_READ_INDEX` with `EVAL_RO` (or
+ * `EVAL`), and the operator methods send their own scripts.
+ */
 export interface RedisSessionStorageClient {
 	send(command: string, args: string[]): Promise<unknown>;
 	get(key: string): Promise<string | null>;
@@ -25,11 +34,18 @@ export interface RedisSessionStorageClient {
 }
 
 export interface RedisSessionStorageOptions {
-	/** A connected Bun RedisClient or compatible adapter. */
+	/** A connected `bun:redis` RedisClient (or any compatible adapter). */
 	client: RedisSessionStorageClient;
-	/** Key prefix, preserved verbatim. Default `omp:sessions:`. Cluster prefixes must share a hash tag. */
+	/**
+	 * Key prefix applied to every Redis key this storage owns. Default `omp:sessions:`.
+	 * Trailing colon is preserved verbatim — set to a project-scoped prefix to share
+	 * one Redis instance between multiple agents.
+	 */
 	prefix?: string;
-	/** SCAN COUNT hint for legacy listings and the operator's fill. Default 500. */
+	/**
+	 * Maximum number of keys returned per SCAN batch when warming the metadata index.
+	 * Default 500.
+	 */
 	scanCount?: number;
 }
 
@@ -54,44 +70,14 @@ if state ~= ARGV[1] then return 0 end
 redis.call("SET", KEYS[1], "done:" .. string.sub(ARGV[1], 9))
 return 1`;
 
-/** Shared by the read scripts: reject an invalid marker, and return false unless the marker is done. */
-const DONE_ONLY_LUA = `local state = redis.call("GET", KEYS[1])
+/** Reads only, so Redis 7 and later run it with `EVAL_RO`. Returns false unless the marker is done. */
+const READ_INDEX_SCRIPT = `-- OMP_READ_INDEX
+local state = redis.call("GET", KEYS[1])
 if state and not string.match(state, "^done:.+") and not string.match(state, "^filling:.+") then
 	return redis.error_reply("ERR invalid Redis path index state")
 end
-if not state or not string.match(state, "^done:.+") then return false end`;
-
-const READ_INDEX_SCRIPT = `-- OMP_READ_INDEX
-${DONE_ONLY_LUA}
+if not state or not string.match(state, "^done:.+") then return false end
 return {redis.call("ZRANGE", KEYS[2], 0, -1), redis.call("HGETALL", KEYS[3])}`;
-
-// One marker-fenced command: one bounded directory range (or one exact-path
-// membership read), then three HMGETs per 500-path metadata batch.
-const READ_SCOPE_SCRIPT = `-- OMP_READ_SCOPE
-${DONE_ONLY_LUA}
-local members = {}
-if ARGV[1] == "directory" then
-	members = redis.call("ZRANGEBYLEX", KEYS[2], "(" .. ARGV[2], "(" .. ARGV[2] .. "\\255")
-else
-	for i = 2, #ARGV do
-		if redis.call("ZSCORE", KEYS[2], ARGV[i]) then members[#members + 1] = ARGV[i] end
-	end
-end
-local sizes, mtimes, titles = {}, {}, {}
-for first = 1, #members, 500 do
-	local last = math.min(first + 499, #members)
-	local batch = {}
-	for i = first, last do batch[#batch + 1] = members[i] end
-	local s = redis.call("HMGET", KEYS[3], unpack(batch))
-	local m = redis.call("HMGET", KEYS[4], unpack(batch))
-	local t = redis.call("HMGET", KEYS[5], unpack(batch))
-	for i = 1, #batch do
-		sizes[#sizes + 1] = s[i]
-		mtimes[#mtimes + 1] = m[i]
-		titles[#titles + 1] = t[i]
-	end
-end
-return {members, sizes, mtimes, titles}`;
 
 const STATE_LUA = `local function failed(reply)
 	return type(reply) == "table" and reply.err ~= nil
@@ -206,15 +192,19 @@ local function run(index, writes)
 	return nil
 end`;
 
+// Each mutation script ends its reply table with 1 when it maintained the
+// index (the marker was filling or done) and 0 when the marker was absent.
+
 const WRITE_FULL_SCRIPT = `-- OMP_WRITE_FULL
 ${INDEX_LUA}
 local active = #KEYS > 3 and enabled(KEYS[4])
 if active == "get-denied" then return {"${MARKER_GET_DENIED}"} end
+local indexed = active and 1 or 0
 local expected = ARGV[6]
 if expected ~= "" then
 	local actual = -1
 	if redis.call("EXISTS", KEYS[1]) == 1 then actual = redis.call("STRLEN", KEYS[1]) end
-	if actual ~= tonumber(expected) then return {0, actual} end
+	if actual ~= tonumber(expected) then return {0, actual, indexed} end
 end
 if active then
 	local index = {KEYS[4], KEYS[5], KEYS[6]}
@@ -230,7 +220,7 @@ else
 	if ARGV[4] == "1" then redis.call("HSET", KEYS[3], ARGV[2], ARGV[5])
 	else redis.call("HDEL", KEYS[3], ARGV[2]) end
 end
-return {1, string.len(ARGV[1])}`;
+return {1, string.len(ARGV[1]), indexed}`;
 
 const APPEND_SCRIPT = `-- OMP_APPEND
 ${INDEX_LUA}
@@ -249,7 +239,7 @@ else
 	size = redis.call("APPEND", KEYS[1], ARGV[1])
 	redis.call("HSET", KEYS[2], ARGV[2], ARGV[3])
 end
-return size`;
+return {size, active and 1 or 0}`;
 
 const UPDATE_TITLE_SCRIPT = `-- OMP_UPDATE_TITLE
 ${INDEX_LUA}
@@ -264,7 +254,7 @@ else
 	redis.call("HSET", KEYS[1], ARGV[1], ARGV[2])
 	redis.call("HSET", KEYS[2], ARGV[1], ARGV[3])
 end
-return 1`;
+return {1, active and 1 or 0}`;
 
 const MOVE_SCRIPT = `-- OMP_MOVE
 ${INDEX_LUA}
@@ -273,7 +263,7 @@ if active == "get-denied" then return {"${MARKER_GET_DENIED}"} end
 if not active then
 	local reply = redis.pcall("RENAME", KEYS[1], KEYS[2])
 	if failed(reply) then return reply end
-	return 0
+	return {0}
 end
 if redis.call("EXISTS", KEYS[1]) == 0 then return redis.error_reply("ERR no such key") end
 local size = redis.call("STRLEN", KEYS[1])
@@ -289,7 +279,7 @@ local writes = {
 if title then writes[#writes + 1] = {"HSET", KEYS[4], ARGV[2], title} end
 local failure = run(index, writes)
 if failure then return failure end
-return 1`;
+return {1}`;
 
 const REMOVE_SCRIPT = `-- OMP_REMOVE
 ${INDEX_LUA}
@@ -313,7 +303,7 @@ if not active then
 		local reply = redis.pcall(unpack(command))
 		if failed(reply) then return reply end
 	end
-	return 0
+	return {0}
 end
 local writes = {}
 for _, path in ipairs(ARGV) do
@@ -327,7 +317,7 @@ for _, path in ipairs(ARGV) do
 end
 local failure = run(index, writes)
 if failure then return failure end
-return 1`;
+return {1}`;
 
 const FILL_INDEX_SCRIPT = `-- OMP_FILL_INDEX
 ${INDEX_LUA}
@@ -359,26 +349,35 @@ function keyPermissionRefused(error: unknown): boolean {
 	);
 }
 
-/** Applied only to a direct, side-effect-free GET of the marker, never to an EVAL error. */
-function getCommandPermissionRefused(error: unknown): boolean {
-	return /^NOPERM (?:this user|User [^\r\n]+) has no permissions to run the 'get' command(?: or its subcommand)?$/i.test(
-		toError(error).message,
-	);
+/** The dispatch-time refusal of `command` itself (Redis 6 and 7.0 wording, then 7.2 and later). */
+function commandPermissionRefused(error: unknown, command: string): boolean {
+	return new RegExp(
+		`^NOPERM (?:this user|User [^\\r\\n]+) has no permissions to run the '${command}' command(?: or its subcommand)?$`,
+		"i",
+	).test(toError(error).message);
 }
 
-/** Escape Redis SCAN MATCH glob syntax so a key prefix or directory name matches literally. */
+/**
+ * The flag that ends a mutation script's reply table of `length` elements.
+ * Any other shape, such as an adapter's own reply, says nothing.
+ */
+function indexedFlag(reply: unknown, length: number): boolean | undefined {
+	return Array.isArray(reply) && reply.length === length ? Number(reply[length - 1]) === 1 : undefined;
+}
+
+/** Escape Redis glob syntax so a SCAN pattern matches `text` literally. */
 function literalGlob(text: string): string {
 	return text.replace(/[\\*?[\]]/g, "\\$&");
-}
-
-function optionalString(value: unknown): string | undefined {
-	return value === null || value === undefined || value === false ? undefined : String(value);
 }
 
 function indexedSize(path: string, row: string): number {
 	const size = Number(row);
 	if (!/^\d+$/.test(row) || !Number.isSafeInteger(size)) throw new Error(`Invalid Redis index size for ${path}`);
 	return size;
+}
+
+function encodeTitleMeta(title: SessionTitleUpdate): string {
+	return JSON.stringify(title);
 }
 
 function decodeTitleMeta(raw: string | undefined): SessionTitleUpdate | undefined {
@@ -400,13 +399,19 @@ function decodeTitleMeta(raw: string | undefined): SessionTitleUpdate | undefine
 }
 
 /**
- * One Redis STRING per file, with an eager in-memory metadata mirror.
- * The optional path/size index is OFF by default. The operator methods
- * {@link RedisSessionStorage.enablePathIndex} and {@link RedisSessionStorage.disablePathIndex}
- * affect one prefix and state the required order. No file path is reserved.
+ * Redis-backed implementation of {@link SessionStorage}. Each session JSONL
+ * file maps to a Redis STRING key, with per-key metadata (mtime) tracked in a
+ * single sibling HASH. This process keeps only a metadata index (`size`,
+ * `mtimeMs`) in memory so synchronous `existsSync` / `statSync` /
+ * `listFilesSync` calls remain available without mirroring full content.
  */
 export class RedisSessionStorage extends IndexedSessionStorage {
-	/** Load metadata for synchronous lookups. This never enables or fills the Redis index. */
+	/**
+	 * Warm the metadata index with every existing session key under the configured
+	 * prefix and return the ready-to-use storage. Must be awaited before passing
+	 * the storage into `SessionManager.create()` so synchronous lookups (session
+	 * resume, recent sessions, EPERM-backup recovery) see the existing keyspace.
+	 */
 	static async create(options: RedisSessionStorageOptions): Promise<RedisSessionStorage> {
 		const storage = new RedisSessionStorage(new RedisSessionStorageBackend(options));
 		await storage.initialize();
@@ -414,33 +419,31 @@ export class RedisSessionStorage extends IndexedSessionStorage {
 	}
 
 	/**
-	 * Operator action, run only in this order: grant the index keys to every
-	 * writer's Redis user, and grant read access to them plus `EVAL` to every
-	 * reader's Redis user that can read `<prefix>path-index`; restart every
-	 * writer process of the prefix, or wait until each has finished every
-	 * operation it began before the grant; then call this. Readers need `EVAL`
-	 * on every supported Redis version: without it, or without the index keys,
-	 * such a reader's `create()` and `refresh()` reject once the index is done.
-	 * An operation refused the index keys when it began writes only the original
-	 * keys, even after the grant. Every writer must keep that access throughout
-	 * filling and enabled use. Rerun after an interrupted fill.
+	 * Operator action: build and enable the optional path/size index of one prefix.
+	 * Run it only in the order docs/session.md gives; rerun it to finish an interrupted fill.
 	 */
 	static async enablePathIndex(options: RedisSessionStorageOptions): Promise<void> {
 		await new RedisSessionStorageBackend(options).enablePathIndex();
 	}
 
-	/** Operator action: cancel prior fills and return readers/writers to legacy behavior before using older builds. */
+	/** Operator action: cancel any fill and disable the index of one prefix, before older builds write it. */
 	static async disablePathIndex(options: RedisSessionStorageOptions): Promise<void> {
 		await new RedisSessionStorageBackend(options).disablePathIndex();
 	}
 }
 
-/** Redis metadata backend, including the optional scoped-load capability. */
-export class RedisSessionStorageBackend implements SessionStorageBackend {
+class RedisSessionStorageBackend implements SessionStorageBackend {
 	readonly #client: RedisSessionStorageClient;
 	readonly #prefix: string;
 	readonly #scanCount: number;
-	#indexCapable = false;
+	/**
+	 * Whether the marker this store last read, or the last declared-key script it
+	 * ran, found the prefix filling or done. A refusal then propagates instead of
+	 * writing only the original keys.
+	 */
+	#indexSeen = false;
+	/** Redis 6 has no `EVAL_RO`; Redis 7 and later do. */
+	#evalRoMissing = false;
 
 	constructor(options: RedisSessionStorageOptions) {
 		this.#client = options.client;
@@ -452,7 +455,6 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 		return Promise.resolve();
 	}
 
-	/** Operator action; see {@link RedisSessionStorage.enablePathIndex} for the required order. */
 	async enablePathIndex(): Promise<void> {
 		const filling = await this.#client.send("EVAL", [
 			ENABLE_INDEX_SCRIPT,
@@ -464,7 +466,8 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 		if (typeof filling !== "string" || !filling.startsWith("filling:"))
 			throw new Error("Unexpected Redis index enable reply");
 		const filePrefix = this.#fileKey("");
-		for await (const keys of this.#scanFileKeys()) {
+		// The index holds exactly this prefix's file keys, the keys its writers maintain.
+		for await (const keys of this.#scanKeys(`${literalGlob(filePrefix)}*`)) {
 			if (keys.length === 0) continue;
 			const result = await this.#client.send("EVAL", [
 				FILL_INDEX_SCRIPT,
@@ -485,163 +488,99 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 		await this.#client.del(...this.#indexKeys());
 	}
 
-	/** One guarded attempt, with no negative capability cache or cached prefix state. */
+	/**
+	 * One attempt with the index keys declared; the script reads the marker in the
+	 * same command. Only a refusal Redis gives before running it, or the script's
+	 * report that it may not GET the marker, selects the original keys, and only
+	 * while `#indexSeen` is false. Any other error propagates, so nothing is published twice.
+	 */
 	async #sendMutation(
 		script: string,
 		baseKeys: string[],
 		args: string[],
-		legacy?: () => Promise<unknown>,
+		replyLength: number,
+		base: () => Promise<unknown> = () =>
+			this.#client.send("EVAL", [script, String(baseKeys.length), ...baseKeys, ...args]),
 	): Promise<unknown> {
 		const keys = [...baseKeys, ...this.#indexKeys()];
+		let reply: unknown;
 		try {
-			const result = await this.#client.send("EVAL", [script, String(keys.length), ...keys, ...args]);
-			if (!(Array.isArray(result) && result.length === 1 && result[0] === MARKER_GET_DENIED)) {
-				this.#indexCapable = true;
-				return result;
-			}
-			if (this.#indexCapable) throw new Error("NOPERM Redis path-index marker GET is not permitted");
+			reply = await this.#client.send("EVAL", [script, String(keys.length), ...keys, ...args]);
 		} catch (error) {
-			// A script-body error, transport failure or a refusal after positive
-			// capability must never trigger a second, base-only publication.
-			if (this.#indexCapable || !keyPermissionRefused(error)) throw error;
+			if (this.#indexSeen || !keyPermissionRefused(error)) throw error;
+			return base();
 		}
-		if (legacy) return legacy();
-		return this.#client.send("EVAL", [script, String(baseKeys.length), ...baseKeys, ...args]);
+		if (Array.isArray(reply) && reply.length === 1 && reply[0] === MARKER_GET_DENIED) {
+			if (this.#indexSeen) throw new Error("NOPERM Redis path-index marker GET is not permitted");
+			return base();
+		}
+		const indexed = indexedFlag(reply, replyLength);
+		if (indexed !== undefined) this.#indexSeen = indexed;
+		return reply;
 	}
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		const [metaRaw, titleRaw] = await Promise.all([
-			this.#client.hgetall(this.#metaKey()),
-			this.#client.hgetall(this.#titleMetaKey()),
-		]);
-		const meta = metaRaw ?? {};
-		const titles = titleRaw ?? {};
-		let sizes: Map<string, number> | null = null;
-		if (await this.#markerIsDone()) sizes = await this.#indexedSizes();
-		if (sizes === null) sizes = await this.#scannedSizes();
-		const fallbackMtimeMs = Date.now();
-		return Array.from(sizes, ([path, size]) => this.#entry(path, size, meta[path], titles[path], fallbackMtimeMs));
-	}
+		const filePrefix = this.#fileKey("");
+		const metaRaw = await this.#client.hgetall(this.#metaKey());
+		const titleRaw = await this.#client.hgetall(this.#titleMetaKey());
+		const meta: Record<string, string> = metaRaw ?? {};
+		const titles: Record<string, string> = titleRaw ?? {};
+		const entry = (path: string, size: number, fallbackMtimeMs: number): SessionStorageIndexEntry => {
+			const rawMtime = meta[path];
+			const parsedMtime = rawMtime === undefined ? Number.NaN : Number(rawMtime);
+			const title = decodeTitleMeta(titles[path]);
+			return {
+				path,
+				size,
+				mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : fallbackMtimeMs,
+				title: title?.title,
+				titleSource: title?.source,
+				titleUpdatedAt: title?.updatedAt,
+			};
+		};
+		const indexed = await this.#indexedSizes();
+		if (indexed) {
+			const fallbackMtimeMs = Date.now();
+			return Array.from(indexed, ([path, size]) => entry(path, size, fallbackMtimeMs));
+		}
+		const seen = new Set<string>();
+		for await (const batch of this.#scanKeys(`${filePrefix}*`)) for (const key of batch) seen.add(key);
 
-	/**
-	 * Load only one exact path key or the recursive descendants of a directory.
-	 * A done prefix uses one marker-fenced script; any other prefix reads the
-	 * base keys directly (SCAN MATCH for a directory, EXISTS/STRLEN for paths).
-	 */
-	async loadIndexScope(scope: Exclude<SessionStorageScope, { type: "all" }>): Promise<SessionStorageIndexEntry[]> {
-		const { type, path: scopePath } = scope;
-		let directory: string | undefined;
-		if (type === "directory") {
-			const resolved = path.resolve(scopePath);
-			directory = resolved.endsWith(path.sep) ? resolved : `${resolved}${path.sep}`;
-		}
-		let paths = type === "path" ? [scopePath] : [];
 		const fallbackMtimeMs = Date.now();
-		if (await this.#markerIsDone()) {
-			const result = await this.#client.send("EVAL", [
-				READ_SCOPE_SCRIPT,
-				"5",
-				...this.#indexKeys(),
-				this.#metaKey(),
-				this.#titleMetaKey(),
-				type,
-				...(directory === undefined ? paths : [directory]),
-			]);
-			if (result !== null && result !== false) {
-				if (!Array.isArray(result) || result.length !== 4 || !result.every(Array.isArray)) {
-					throw new Error("Unexpected Redis scoped index reply");
-				}
-				this.#indexCapable = true;
-				const [members, sizes, mtimes, titles]: unknown[][] = result;
-				const entries: SessionStorageIndexEntry[] = [];
-				const missing: Promise<void>[] = [];
-				for (let i = 0; i < members.length; i++) {
-					const member = String(members[i]);
-					const row = optionalString(sizes[i]);
-					const entry = this.#entry(
-						member,
-						row === undefined ? 0 : indexedSize(member, row),
-						optionalString(mtimes[i]),
-						optionalString(titles[i]),
-						fallbackMtimeMs,
-					);
-					entries.push(entry);
-					if (row === undefined) {
-						missing.push(
-							this.#client.strlen(this.#fileKey(member)).then(size => {
-								entry.size = size;
-							}),
-						);
-					}
-				}
-				await Promise.all(missing);
-				return entries;
-			}
-		}
-		if (directory !== undefined) {
-			const filePrefix = this.#fileKey("");
-			for await (const batch of this.#scanFileKeys(directory)) {
-				for (const key of batch) {
-					const candidate = key.slice(filePrefix.length);
-					if (candidate.startsWith(directory) && candidate !== directory) paths.push(candidate);
-				}
-			}
-			paths = [...new Set(paths)];
-		} else {
-			if (Number(await this.#client.send("EXISTS", [this.#fileKey(scopePath)])) !== 1) return [];
-		}
-		if (paths.length === 0) return [];
-		const [sizes, mtimes, titles] = await Promise.all([
-			Promise.all(paths.map(p => this.#client.strlen(this.#fileKey(p)))),
-			this.#client.send("HMGET", [this.#metaKey(), ...paths]),
-			this.#client.send("HMGET", [this.#titleMetaKey(), ...paths]),
-		]);
-		if (!Array.isArray(mtimes) || !Array.isArray(titles)) throw new Error("Unexpected Redis metadata reply");
-		return paths.map((p, i) =>
-			this.#entry(p, sizes[i], optionalString(mtimes[i]), optionalString(titles[i]), fallbackMtimeMs),
+		return Promise.all(
+			Array.from(seen, async key =>
+				entry(key.slice(filePrefix.length), await this.#client.strlen(key), fallbackMtimeMs),
+			),
 		);
 	}
 
-	#entry(
-		path: string,
-		size: number,
-		rawMtime: string | undefined,
-		rawTitle: string | undefined,
-		fallbackMtimeMs: number,
-	): SessionStorageIndexEntry {
-		const parsedMtime = rawMtime === undefined ? Number.NaN : Number(rawMtime);
-		const title = decodeTitleMeta(rawTitle);
-		return {
-			path,
-			size,
-			mtimeMs: Number.isFinite(parsedMtime) ? parsedMtime : fallbackMtimeMs,
-			title: title?.title,
-			titleSource: title?.source,
-			titleUpdatedAt: title?.updatedAt,
-		};
-	}
-
-	/** A hint only: the index read must check the marker again in its own command. */
-	async #markerIsDone(): Promise<boolean> {
-		let hint: unknown;
-		try {
-			hint = await this.#client.send("GET", [this.#markerKey()]);
-		} catch (error) {
-			if (this.#indexCapable || !(keyPermissionRefused(error) || getCommandPermissionRefused(error))) throw error;
-			return false;
-		}
-		if (hint === null || hint === undefined) return false;
-		if (typeof hint !== "string" || !/^(?:filling|done):.+$/.test(hint))
-			throw new Error("Invalid Redis path index state");
-		return hint.startsWith("done:");
-	}
-
+	/**
+	 * Index rows when the marker is done, else null for the scan. The marker read
+	 * here is only a hint: the read script checks done in its own command. A user
+	 * refused the marker, the script or the index keys reads by scan. The marker is
+	 * read with `getrange`, since warming never sends the content read `get`.
+	 */
 	async #indexedSizes(): Promise<Map<string, number> | null> {
-		const result = await this.#client.send("EVAL", [READ_INDEX_SCRIPT, "3", ...this.#indexKeys()]);
+		let state: string;
+		try {
+			state = await this.#client.getrange(this.#markerKey(), 0, -1);
+		} catch (error) {
+			if (keyPermissionRefused(error) || commandPermissionRefused(error, "getrange")) return null;
+			throw error;
+		}
+		if (state !== "" && !/^(?:filling|done):.+$/s.test(state)) throw new Error("Invalid Redis path index state");
+		this.#indexSeen = state !== "";
+		if (!state.startsWith("done:")) return null;
+		let result: unknown;
+		try {
+			result = await this.#readIndex();
+		} catch (error) {
+			if (keyPermissionRefused(error) || commandPermissionRefused(error, "eval")) return null;
+			throw error;
+		}
 		if (result === null || result === false) return null;
 		if (!Array.isArray(result) || result.length !== 2 || !Array.isArray(result[0]) || !Array.isArray(result[1]))
 			throw new Error("Unexpected Redis path index reply");
-		this.#indexCapable = true;
 		const paths: unknown[] = result[0];
 		const fields: unknown[] = result[1];
 		const rows = new Map<string, string>();
@@ -663,28 +602,31 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 		return sizes;
 	}
 
-	async #scannedSizes(): Promise<Map<string, number>> {
-		const filePrefix = this.#fileKey("");
-		const seen = new Set<string>();
-		for await (const batch of this.#scanFileKeys()) for (const key of batch) seen.add(key);
-		return new Map(
-			await Promise.all(
-				Array.from(seen, async (key): Promise<[string, number]> => [
-					key.slice(filePrefix.length),
-					await this.#client.strlen(key),
-				]),
-			),
-		);
+	/**
+	 * The read script is side-effect free. `EVAL_RO` lets a read-only key grant run it;
+	 * `EVAL` serves Redis 6, which has no `EVAL_RO`, and a user refused `EVAL_RO`.
+	 */
+	async #readIndex(): Promise<unknown> {
+		const args = [READ_INDEX_SCRIPT, "3", ...this.#indexKeys()];
+		if (!this.#evalRoMissing) {
+			try {
+				return await this.#client.send("EVAL_RO", args);
+			} catch (error) {
+				if (/^ERR unknown command [`']?EVAL_RO\b/i.test(toError(error).message)) this.#evalRoMissing = true;
+				else if (!commandPermissionRefused(error, "eval_ro")) throw error;
+			}
+		}
+		return this.#client.send("EVAL", args);
 	}
 
-	/** SCAN batches of this prefix's file keys under `directory`; the default covers every file key. */
-	async *#scanFileKeys(directory = ""): AsyncGenerator<string[]> {
+	/** SCAN batches of the keys that match `pattern`. */
+	async *#scanKeys(pattern: string): AsyncGenerator<string[]> {
 		let cursor = "0";
 		do {
 			const [next, batch] = await this.#client.scan(
 				cursor,
 				"MATCH",
-				`${literalGlob(this.#fileKey(directory))}*`,
+				pattern,
 				"COUNT",
 				String(this.#scanCount),
 			);
@@ -719,26 +661,29 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 				path,
 				String(mtimeMs),
 				title ? "1" : "0",
-				title ? JSON.stringify(title) : "",
+				title ? encodeTitleMeta(title) : "",
 				expectedSize === undefined ? "" : String(expectedSize ?? -1),
 			],
+			3,
 		);
 		if (expectedSize === undefined) return;
-		if (Array.isArray(result) && Number(result[0]) === 1) return;
+		const written = Array.isArray(result) && Number(result[0]) === 1;
+		if (written) return;
 		const encodedActual = Array.isArray(result) ? Number(result[1]) : Number.NaN;
 		const actualSize = encodedActual === -1 ? null : Number.isFinite(encodedActual) ? encodedActual : null;
 		throw new SessionWriteConflictError(path, expectedSize, actualSize);
 	}
 
 	async append(path: string, line: string, mtimeMs: number): Promise<void> {
-		await this.#sendMutation(APPEND_SCRIPT, [this.#fileKey(path), this.#metaKey()], [line, path, String(mtimeMs)]);
+		await this.#sendMutation(APPEND_SCRIPT, [this.#fileKey(path), this.#metaKey()], [line, path, String(mtimeMs)], 2);
 	}
 
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
 		await this.#sendMutation(
 			UPDATE_TITLE_SCRIPT,
 			[this.#metaKey(), this.#titleMetaKey()],
-			[path, String(mtimeMs), JSON.stringify(title)],
+			[path, String(mtimeMs), encodeTitleMeta(title)],
+			2,
 		);
 	}
 
@@ -753,12 +698,10 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 			REMOVE_SCRIPT,
 			[this.#metaKey(), this.#titleMetaKey(), ...fileKeys],
 			paths,
-			async () => {
-				await this.#client.del(...fileKeys);
-				return 0;
-			},
+			1,
+			() => this.#client.del(...fileKeys),
 		);
-		if (Number(result) === 1) return;
+		if (indexedFlag(result, 1)) return;
 		await this.#client.hdel(this.#metaKey(), ...paths);
 		await this.#client.hdel(this.#titleMetaKey(), ...paths);
 	}
@@ -768,12 +711,10 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 			MOVE_SCRIPT,
 			[this.#fileKey(src), this.#fileKey(dst), this.#metaKey(), this.#titleMetaKey()],
 			[src, dst, String(mtimeMs)],
-			async () => {
-				await this.#client.rename(this.#fileKey(src), this.#fileKey(dst));
-				return 0;
-			},
+			1,
+			() => this.#client.rename(this.#fileKey(src), this.#fileKey(dst)),
 		);
-		if (Number(result) === 1) return;
+		if (indexedFlag(result, 1)) return;
 		try {
 			const titleMeta = await this.#client.hgetall(this.#titleMetaKey());
 			await this.#client.hdel(this.#metaKey(), src);
@@ -781,29 +722,39 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 			await this.#client.hdel(this.#titleMetaKey(), src);
 			const title = titleMeta[src];
 			if (title !== undefined) await this.#client.hset(this.#titleMetaKey(), dst, title);
-		} catch (error) {
-			logger.warn("Redis session storage meta rename failed", { src, dst, error: toError(error).message });
+		} catch (err) {
+			logger.warn("Redis session storage meta rename failed", {
+				src,
+				dst,
+				error: toError(err).message,
+			});
 		}
 	}
 
 	#fileKey(path: string): string {
 		return `${this.#prefix}file:${path}`;
 	}
+
 	#metaKey(): string {
 		return `${this.#prefix}meta`;
 	}
+
 	#titleMetaKey(): string {
 		return `${this.#prefix}title`;
 	}
+
 	#markerKey(): string {
 		return `${this.#prefix}path-index`;
 	}
+
 	#pathsKey(): string {
 		return `${this.#prefix}paths`;
 	}
+
 	#sizesKey(): string {
 		return `${this.#prefix}sizes`;
 	}
+
 	#indexKeys(): string[] {
 		return [this.#markerKey(), this.#pathsKey(), this.#sizesKey()];
 	}

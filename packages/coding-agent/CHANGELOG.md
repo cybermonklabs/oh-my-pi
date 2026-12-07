@@ -16,9 +16,6 @@
 - In ACP plan mode, `propose` now waits for the plan approval as long as the user takes instead of being backgrounded after 60 s, which made the agent propose again every minute and pile up approval dialogs ([#21296](https://github.com/can1357/oh-my-pi/issues/21296))
 - Home and End in `/resume` jump to the first and last session
 - `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
-
-### Changed
-
 - Added an opt-in Redis session path and size index, with explicit enable and disable operations and unchanged behavior for disabled prefixes
 
 ### Fixed
@@ -30,7 +27,6 @@
 - Fixed an extension shortcut whose async handler rejects crashing omp with an unhandled rejection; the failure is now reported like any other extension error ([#22052](https://github.com/can1357/oh-my-pi/pull/22052) by [@jorgoose](https://github.com/jorgoose))
 - Fixed `--mode json`, RPC and ACP output lines splitting for readers that split lines like Python's `str.splitlines()`: U+0085, U+2028 and U+2029 in tool output are now written as `\u` escapes ([#22062](https://github.com/can1357/oh-my-pi/pull/22062) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed quitting right after an idle goal-mode prompt sometimes sending a hidden goal-continuation turn into the closing session ([#22040](https://github.com/can1357/oh-my-pi/pull/22040) by [@jorgoose](https://github.com/jorgoose))
-- Fixed Redis session storage listing another prefix's sessions, or missing its own, when its prefix contains `*`, `?`, `[`, `]` or `\`
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
 - Fixed the bash trace view repeating a variable once per run of the same assignment (a command prefix in a loop, a function called in many subshells); each row now shows its latest value ([#22057](https://github.com/can1357/oh-my-pi/pull/22057) by [@JustasMasiulis](https://github.com/JustasMasiulis))
 - Fixed a backgrounded bash card on a plain terminal flickering between the plain command and its live trace view while the job ran ([#22055](https://github.com/can1357/oh-my-pi/pull/22055) by [@JustasMasiulis](https://github.com/JustasMasiulis))
