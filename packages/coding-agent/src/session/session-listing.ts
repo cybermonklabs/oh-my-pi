@@ -62,7 +62,11 @@ export interface SessionInfo {
 	created: Date;
 	modified: Date;
 	messageCount: number;
-	/** Persisted assistant turns; zero means the agent never replied (0-turn session). */
+	/**
+	 * Persisted assistant turns; zero means the agent never replied (0-turn session).
+	 * A whole-id candidate scan in a project session directory leaves this unset when the file runs
+	 * past its first 4 KiB and the prefix holds no turn.
+	 */
 	assistantTurns?: number;
 	/** File size in bytes on disk; used for compact list rendering. */
 	size: number;
@@ -70,7 +74,8 @@ export interface SessionInfo {
 	allMessagesText: string;
 	/**
 	 * Coarse lifecycle status from the session's last persisted message. Optional:
-	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) leave it unset.
+	 * synthesized {@link SessionInfo}s (cross-project stubs, tests) and the match a
+	 * whole session id finds in the session directories leave it unset.
 	 */
 	status?: SessionStatus;
 }
@@ -462,11 +467,14 @@ function getSessionListWorkerCount(fileCount: number): number {
 
 /**
  * Scan a single session file into a {@link SessionInfo}. Reads the 4 KB
- * prefix, plus the 32 KB tail when `withStatus` is set; a record the windows
- * miss is recovered by one {@link SessionStorage.scanLines} pass. A full
- * rewrite between two chunks of that pass fails it: the scan then runs again
- * from a new stat, so every field of the result, and the stat it is cached
- * under, come from one body.
+ * prefix, plus the 32 KB tail when `withStatus` is set; unless `lineScan` is
+ * false, a record the windows miss is recovered by one
+ * {@link SessionStorage.scanLines} pass. A full rewrite between two chunks of
+ * that pass fails it: the scan then runs again from a new stat, so every
+ * field of the result, and the stat it is cached under, come from one body.
+ * Without the pass, what the windows miss stays unknown: the prompt falls
+ * back as on a storage without `scanLines`, and `assistantTurns` is unset
+ * when the windows hold no turn of a file longer than the prefix.
  *
  * `entry_patch` records apply as follows. The records of the prefix and of
  * the tail window apply to the entries the prefix holds and to the last turn
@@ -485,6 +493,7 @@ async function scanSessionFile(
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
+	lineScan = true,
 ): Promise<SessionInfo | undefined> {
 	let passes = 0;
 	try {
@@ -492,6 +501,7 @@ async function scanSessionFile(
 			passes++;
 			return scanSessionFileOnce(file, storage, withStatus, passes === 1 ? knownStat : undefined, {
 				lastPass: passes > RACED_READ_RETRIES,
+				lineScan,
 			});
 		});
 	} catch {
@@ -502,14 +512,15 @@ async function scanSessionFile(
 /**
  * One pass of {@link scanSessionFile}. A full rewrite that races its line
  * scan fails the pass with `SessionReadConflictError`, except on the
- * `lastPass`, which keeps the bounded windows' evidence instead.
+ * `lastPass`, which keeps the bounded windows' evidence instead. Without
+ * `lineScan` the pass reads the windows alone.
  */
 async function scanSessionFileOnce(
 	file: string,
 	storage: SessionStorage,
 	withStatus: boolean,
 	knownStat: SessionStorageStat | undefined,
-	options: { lastPass: boolean },
+	options: { lastPass: boolean; lineScan: boolean },
 ): Promise<SessionInfo | undefined> {
 	let stat: SessionStorageStat;
 	try {
@@ -519,9 +530,9 @@ async function scanSessionFileOnce(
 		return undefined;
 	}
 	const cache = getSessionScanCache(storage);
-	// `withStatus` changes what a scan reads (tail window) and returns, so the
-	// two variants are cached under distinct keys.
-	const cacheKey = withStatus ? `s\0${file}` : `h\0${file}`;
+	// `withStatus` (the tail window) and `lineScan` (the line pass) change what a
+	// scan reads and returns, so each variant is cached under its own key.
+	const cacheKey = `${withStatus ? "s" : "h"}${options.lineScan ? "" : "w"}\0${file}`;
 	const cached = cache.get(cacheKey);
 	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
 		return cached.info ? { ...cached.info } : undefined;
@@ -583,7 +594,7 @@ async function scanSessionFileOnce(
 		// window. Recover both in one line-boundary pass rather than trusting the gap.
 		const needPrompt = !firstMessage;
 		const needTurn = assistantTurns === 0;
-		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES && storage.scanLines) {
+		if ((needPrompt || needTurn) && size > SESSION_LIST_PREFIX_BYTES && options.lineScan && storage.scanLines) {
 			let promptEntry: TurnEntry | undefined;
 			// The records the scan read while it looked for the prompt, in file order.
 			const scannedRecords: EntryPatchRecord[] = [];
@@ -643,7 +654,8 @@ async function scanSessionFileOnce(
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
 			messageCount,
-			assistantTurns,
+			// Without the line pass a turn the windows miss is unknown, not absent.
+			assistantTurns: needTurn && size > SESSION_LIST_PREFIX_BYTES && !options.lineScan ? undefined : assistantTurns,
 			size,
 			firstMessage: firstMessage || "(no messages)",
 			allMessagesText: allMessages.length > 0 ? allMessages.join(" ") : firstMessage,
@@ -666,11 +678,12 @@ async function collectSessionsFromFileStride(
 	startIndex: number,
 	stride: number,
 	withStatus: boolean,
+	lineScan: boolean,
 ): Promise<SessionInfo[]> {
 	const sessions: SessionInfo[] = [];
 
 	for (let i = startIndex; i < files.length; i += stride) {
-		const session = await scanSessionFile(files[i], storage, withStatus);
+		const session = await scanSessionFile(files[i], storage, withStatus, undefined, lineScan);
 		if (session) sessions.push(session);
 	}
 
@@ -681,15 +694,16 @@ async function collectSessionsFromFiles(
 	files: string[],
 	storage: SessionStorage,
 	withStatus: boolean,
+	lineScan = true,
 ): Promise<SessionInfo[]> {
 	const workerCount = getSessionListWorkerCount(files.length);
 	const sessions =
 		workerCount === 1
-			? await collectSessionsFromFileStride(files, storage, 0, 1, withStatus)
+			? await collectSessionsFromFileStride(files, storage, 0, 1, withStatus, lineScan)
 			: (
 					await Promise.all(
 						Array.from({ length: workerCount }, (_, workerIndex) =>
-							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, withStatus),
+							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, withStatus, lineScan),
 						),
 					)
 				).flat();
@@ -1867,7 +1881,10 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
  * are read first; when none of them holds it, the unnamed files are read too
  * (a session resumed by path keeps writing `current.jsonl`). A file named for
  * another id is never read, and a file named for the id that holds another
- * session, or no session, is no match.
+ * session, or no session, is no match. Of each file it reads only the 4 KB
+ * prefix, which holds the header: no tail window, since no caller of a
+ * lookup reads the status, and no line pass, so a large first entry or
+ * prompt is not read through. The match holds what that prefix shows.
  */
 async function findSessionByIdName(
 	sessionArg: string,
@@ -1883,8 +1900,8 @@ async function findSessionByIdName(
 		else if (name.id.toLowerCase() === id) named.push(file);
 	}
 	return (
-		findResumeMatch(await collectSessionsFromFiles(named, storage, true), sessionArg, true) ??
-		findResumeMatch(await collectSessionsFromFiles(unnamed, storage, true), sessionArg, true)
+		findResumeMatch(await collectSessionsFromFiles(named, storage, false, false), sessionArg, true) ??
+		findResumeMatch(await collectSessionsFromFiles(unnamed, storage, false, false), sessionArg, true)
 	);
 }
 
@@ -1946,9 +1963,10 @@ async function resolveWholeSessionId(
  *
  * A whole session id ({@link WHOLE_SESSION_ID_RE}, or any key under
  * `exactId`) is found in the project directories by the file name that
- * records it, reading no other session ({@link resolveWholeSessionId}), and
- * there and among the archive copies only the session whose id is that id
- * matches it, with or without `exactId`: the newest archive named for the id
+ * records it, reading no other session and of that one only the 4 KB that
+ * hold its header ({@link resolveWholeSessionId}), so a match there has no
+ * `status`. There and among the archive copies only the session whose id is
+ * that id matches it, with or without `exactId`: the newest archive named for the id
  * whose header holds it. When none does, the newest of them that does not
  * read as a session is handed back by its name. Any other key is matched
  * against every session a scope lists, and takes the newest archive it

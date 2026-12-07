@@ -142,3 +142,58 @@ describe("real prefix reads observed before history visibility", () => {
 		}, 120_000);
 	}
 });
+
+describe("a read that asks for no bytes", () => {
+	// If this regresses, the proof counts a claim's check of the stored size as a suffix read: a near-end
+	// fallback that reads one genuine suffix reports two, and a resume's tail total holds a read of no tail.
+	it("is reported as metadata, while a read of bytes from an offset stays a suffix read", async () => {
+		using dir = TempDir.createSync("@omp-metadata-read-");
+		const file = dir.join("session.jsonl");
+		const at = Date.UTC(2026, 10, 1);
+		const timestamp = new Date(at).toISOString();
+		const header = {
+			type: "session",
+			version: 3,
+			id: "019ea530-5e55-7000-8000-00000000a11d",
+			cwd: dir.path(),
+			timestamp,
+		};
+		const prompt = {
+			type: "message",
+			id: "m1",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: "a prompt", timestamp: at },
+		};
+		await Bun.write(file, `${JSON.stringify(header)}\n${JSON.stringify(prompt)}\n`);
+		const output = dir.join("host.jsonl");
+		process.env.OMP_TEST_RESUME_HOST_TRACE = output;
+		const storage = new FileSessionStorage();
+		const restoreStorage = instrumentResumeHostStorage(storage);
+		let manager: SessionManager | undefined;
+		try {
+			manager = await resumeHostOpen(file, storage, () =>
+				SessionManager.open(file, dir.path(), storage, { suppressBreadcrumb: true }),
+			);
+			const text = await Bun.file(file).text();
+			const second = text.indexOf("\n") + 1;
+			// The read `SessionManager` makes once it holds a claim, to see whether another holder wrote meanwhile.
+			expect(await storage.readTextFrom(file, Number.MAX_SAFE_INTEGER, 0)).toEqual({
+				text: "",
+				size: Buffer.byteLength(text),
+			});
+			expect((await storage.readTextFrom(file, second, 8)).text).toBe(text.slice(second, second + 8));
+			const reads = (Bun.JSONL.parse(await Bun.file(output).text()) as ResumeHostEvent[]).filter(
+				event =>
+					event.event === "read.end" && (event.offset === Number.MAX_SAFE_INTEGER || event.offset === second),
+			);
+			expect(reads.map(({ operation, offset, bytes }) => ({ operation, offset, bytes }))).toEqual([
+				{ operation: "metadata", offset: Number.MAX_SAFE_INTEGER, bytes: 0 },
+				{ operation: "suffix", offset: second, bytes: 8 },
+			]);
+		} finally {
+			restoreStorage();
+			await manager?.close();
+		}
+	});
+});

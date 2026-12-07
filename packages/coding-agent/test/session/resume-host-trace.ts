@@ -23,7 +23,11 @@ export interface ResumeHostEvent {
 	fallbacks: Readonly<Record<string, number>>;
 	hook?: string;
 	extension?: string;
-	operation?: "head" | "suffix" | "prefix" | "full";
+	/**
+	 * `metadata`: a read that asks for no bytes (`readTextFrom` with `maxBytes` 0), such as the claim's check of the
+	 * stored size. It returns none and is no head, suffix, prefix or full read.
+	 */
+	operation?: "head" | "suffix" | "prefix" | "full" | "metadata";
 	file?: string;
 	offset?: number;
 	bytes?: number;
@@ -164,7 +168,8 @@ function startRead(storage: SessionStorage, file: string, operation: Operation, 
 	const scope: ReadScope = {
 		storage,
 		file,
-		operation: load?.file === file ? "prefix" : operation,
+		// A metadata read returns no bytes, so even inside a load it reads none of the prefix.
+		operation: load?.file === file && operation !== "metadata" ? "prefix" : operation,
 		load: load?.file === file ? load : undefined,
 		partRows: {},
 		partBytes: {},
@@ -364,7 +369,9 @@ export function instrumentResumeHostStorage(storage: SessionStorage): () => void
 	if (from && !wrappedReads.has(from))
 		replace("readTextFrom", async function (this: SessionStorage, file, offset, maxBytes) {
 			if (!enabled() || reads.getStore()?.storage === this) return from.call(this, file, offset, maxBytes);
-			const scope = startRead(this, file, offset > 0 ? "suffix" : maxBytes === undefined ? "full" : "head", offset);
+			const operation =
+				maxBytes === 0 ? "metadata" : offset > 0 ? "suffix" : maxBytes === undefined ? "full" : "head";
+			const scope = startRead(this, file, operation, offset);
 			let bytes = 0;
 			try {
 				const result = await reads.run(scope, () => from.call(this, file, offset, maxBytes));

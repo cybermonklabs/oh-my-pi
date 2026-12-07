@@ -4,7 +4,7 @@
  * (`current.jsonl`, which a session resumed by path keeps writing), and it refreshes a shared
  * store's index once, or not at all when the caller says the index it holds is fresh. Only a
  * session whose header holds the id matches, and the launch directory is looked in before every
- * other project's.
+ * other project's. Of each file it reads it reads only the first 4 KiB, which hold the header.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -35,6 +35,8 @@ const SESSIONS_PER_DIR = 4;
 /** An id no stored session holds. */
 const NEW_ID = "019ea530-5e55-7000-8000-00000000f00d";
 const OTHER_ID = "019ea530-5e55-7000-8000-00000000beef";
+/** The first bytes of a session file, which hold its header: all a whole-id lookup reads of a file. */
+const HEADER_WINDOW_BYTES = 4096;
 /** The storage methods that read a session file's content. */
 const CONTENT_READS: Record<string, true> = {
 	readText: true,
@@ -53,6 +55,8 @@ interface Counted {
 	storage: SessionStorage;
 	/** The file each content read read, in order. */
 	reads: string[];
+	/** The bytes each `readTextSlices` call returned, in order. */
+	slices: number[];
 	/** Calls of `refresh`, which on SQL storage loads the whole index. */
 	refreshes: number;
 }
@@ -93,7 +97,7 @@ afterEach(async () => {
 
 /** `storage` behind a proxy that records every content read and every `refresh` call made through it. */
 function counting(storage: SessionStorage): Counted {
-	const counted: Counted = { storage, reads: [], refreshes: 0 };
+	const counted: Counted = { storage, reads: [], slices: [], refreshes: 0 };
 	counted.storage = new Proxy(storage, {
 		get(target, key) {
 			if (key === "refresh") {
@@ -107,7 +111,12 @@ function counting(storage: SessionStorage): Counted {
 			if (typeof key === "string" && Object.hasOwn(CONTENT_READS, key)) {
 				return (file: string, ...rest: unknown[]) => {
 					counted.reads.push(file);
-					return value.call(target, file, ...rest);
+					const result = value.call(target, file, ...rest);
+					if (key !== "readTextSlices") return result;
+					return (result as Promise<[string, string]>).then(slices => {
+						counted.slices.push(Buffer.byteLength(slices[0]) + Buffer.byteLength(slices[1]));
+						return slices;
+					});
 				};
 			}
 			return value.bind(target);
@@ -177,6 +186,58 @@ async function storeCurrent(storage: SessionStorage, dir: string, id: string, cw
 	return file;
 }
 
+/**
+ * A session file in `dir` named for and holding session `id`, started in `cwd`, whose first prompt and
+ * its reply lie past the first {@link HEADER_WINDOW_BYTES}: behind a large first `entry`, or in a
+ * large first `prompt`.
+ */
+async function storeLargeFirst(
+	storage: SessionStorage,
+	dir: string,
+	id: string,
+	cwd: string,
+	large: "entry" | "prompt",
+): Promise<string> {
+	const at = new Date(Date.UTC(2026, 10, 1, 11));
+	const stamp = at.toISOString();
+	const filler = "x".repeat(16 * HEADER_WINDOW_BYTES);
+	const entries: object[] = [{ type: "session", version: 3, id, cwd, timestamp: stamp }];
+	if (large === "entry") {
+		entries.push({
+			type: "custom",
+			customType: "notes",
+			id: "c1",
+			parentId: null,
+			timestamp: stamp,
+			data: { filler },
+		});
+	}
+	entries.push(
+		{
+			type: "message",
+			id: "m1",
+			parentId: large === "entry" ? "c1" : null,
+			timestamp: stamp,
+			message: { role: "user", content: large === "prompt" ? filler : "the prompt", timestamp: at.getTime() },
+		},
+		{
+			type: "message",
+			id: "m2",
+			parentId: "m1",
+			timestamp: stamp,
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "the reply" }],
+				stopReason: "stop",
+				timestamp: at.getTime(),
+			},
+		},
+	);
+	const file = path.join(dir, `${stamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+	await storage.writeText(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	return file;
+}
+
 /** Sessions in the launch directory and in three other projects, on a counting `kind` storage that is the default. */
 async function seed(kind: Kind): Promise<Fixture> {
 	if (!tempDir) throw new Error("no temporary directory");
@@ -195,6 +256,7 @@ async function seed(kind: Kind): Promise<Fixture> {
 		}
 	}
 	counted.reads.length = 0;
+	counted.slices.length = 0;
 	counted.refreshes = 0;
 	return { counted, cwd, localDir, sessions };
 }
@@ -231,6 +293,30 @@ for (const kind of ["file", "memory", "sql"] as const) {
 				fx.counted.reads.length = 0;
 			}
 		});
+
+		// If this regresses, `--resume <id>` reads into the session's history before it opens it: its last
+		// 32 KiB for a status no caller of the lookup reads, and the file from its start up to the first
+		// prompt or reply that its first 4 KiB miss.
+		for (const large of ["entry", "prompt"] as const) {
+			it(`reads only the header window of the session it finds after a large first ${large}`, async () => {
+				const fx = await seed(kind);
+				const file = await storeLargeFirst(fx.counted.storage, fx.localDir, NEW_ID, fx.cwd, large);
+				fx.counted.reads.length = 0;
+				fx.counted.slices.length = 0;
+				const match = await resolveResumableSession(NEW_ID, fx.cwd, undefined, fx.counted.storage);
+				expect([match?.scope, match?.session.path, match?.session.id, match?.session.cwd]).toEqual([
+					"local",
+					file,
+					NEW_ID,
+					fx.cwd,
+				]);
+				expect(fx.counted.reads, "one content read, of the match").toEqual([file]);
+				expect(fx.counted.slices).toHaveLength(1);
+				expect(fx.counted.slices[0]).toBeLessThanOrEqual(HEADER_WINDOW_BYTES);
+				// `isEmptySession` keeps an unknown count; a zero would call the answered session empty.
+				expect(match?.session.assistantTurns, "a reply past the window is unknown").toBeUndefined();
+			});
+		}
 
 		it("reads no session for an id no file is named for", async () => {
 			const fx = await seed(kind);
