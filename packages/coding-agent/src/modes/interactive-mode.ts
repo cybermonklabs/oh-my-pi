@@ -316,6 +316,7 @@ import {
 	cfgDisplayCacheMissMarker,
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
+	cfgDisplayReduceMotion,
 	cfgDisplayShellVisualization,
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
@@ -347,7 +348,7 @@ import {
 	cfgTerminalProgramStatus,
 	cfgTerminalShowImages,
 	cfgTuiHyperlinks,
-	cfgTuiMaxFps,
+	cfgFrameInterval,
 	cfgTuiImeSafeCursor,
 	cfgTuiMaxInlineImages,
 	cfgTuiAutoGraph,
@@ -512,6 +513,7 @@ const cfgLiveUiSettings = combine({
 	"tui.vimStartMode": cfgTuiVimStartMode,
 	"display.pinnedAgents": cfgDisplayPinnedAgents,
 	"display.subagentLivePreview": cfgDisplaySubagentLivePreview,
+	"display.reduceMotion": cfgDisplayReduceMotion,
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
@@ -1689,7 +1691,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			vibeWorkerTokenRate: () => aggregateVibeWorkerTokensPerSecond(this.session.getAgentId() ?? MAIN_AGENT_ID),
 		});
 		this.statusLine.onCodexResetFireworks = event => {
-			if (this.#fireworks) return;
+			if (this.#fireworks || cfgDisplayReduceMotion.get(this.settings) !== "off") return;
 			const startedAt = Date.now();
 			this.#fireworks = showSheet(
 				this.shell,
@@ -2034,10 +2036,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#syncFrameSettings(): void {
-		this.#frame.frameInterval.set(1000 / cfgTuiMaxFps.get(this.settings));
+		this.#frame.frameInterval.set(cfgFrameInterval.get(this.settings));
 		const motion = cfgMotionResolved.get(this.settings);
 		this.#frame.spinnerInterval.set(motion.spinnerInterval);
 		this.#frame.reduceMotion.set(!motion.effects);
+		if (!motion.effects) this.#frame.welcome.stopIntro();
 		this.#frame.screen.set(cfgTuiScreen.get(this.settings));
 		this.#frame.copyOnSelect.set(cfgTuiCopyOnSelect.get(this.settings));
 		this.#frame.wheelLines.set(cfgTuiWheelLines.get(this.settings));
@@ -2051,7 +2054,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Follow the started host: terminal appearance, mouse, link routing, the tray, frame settings. */
 	#bindShellHost(): void {
-		this.#eventBusUnsubscribers.push(cfgTuiMaxFps.listen(this.settings, () => this.#syncFrameSettings()));
+		this.#eventBusUnsubscribers.push(cfgFrameInterval.listen(this.settings, () => this.#syncFrameSettings()));
 		this.shell.transcript.onSelect = href => this.#onTranscriptSelect(href);
 		// Fleet buttons (an unfolded agent's, a job thread's, a receipt's, a wait tile) act on their item.
 		this.shell.transcript.onAction = (act, value) => {
@@ -2251,7 +2254,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	playWelcomeIntro(): void {
-		this.#frame.playWelcomeIntro();
+		if (cfgMotionResolved.get(this.settings).effects) this.#frame.playWelcomeIntro();
+		else this.#frame.welcome.stopIntro();
 	}
 
 	async init(options: InteractiveModeInitOptions = {}): Promise<void> {
@@ -3531,6 +3535,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (anyPrefixed("tui.vim")) this.#applyVimModeSetting();
 		if (any("display.pinnedAgents")) this.applyPinnedAgentsSetting();
 		if (any("display.subagentLivePreview")) this.#renderSubagentList();
+		if (any("display.reduceMotion")) this.#eventController.applyAssistantTextRenderers();
 		const composerPrediction = this.#eventController.composerPrediction;
 		if (
 			(any("composer.predictions") && !next["composer.predictions"]) ||

@@ -171,6 +171,7 @@ import {
 	cfgAutoResume,
 	cfgColorBlindMode,
 	cfgComposerShape,
+	cfgDisplayReduceMotion,
 	cfgImagesNoAutoResize,
 	cfgMarketplaceAutoUpdate,
 	cfgMotionResolved,
@@ -1892,6 +1893,7 @@ export async function runRootCommand(
 		if (approvalMode) cfgToolsApprovalMode.override(settingsInstance, approvalMode);
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
+		if (parsedArgs.reduceMotion) cfgDisplayReduceMotion.override(settingsInstance, parsedArgs.reduceMotion);
 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
 		if (parsedArgs.noSpotlight) cfgNoSpotlight.override(settingsInstance, true);
 		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);

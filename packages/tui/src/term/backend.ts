@@ -901,9 +901,13 @@ export class TermBackend {
 
 	#scheduleTick(smooth: boolean): void {
 		if (!this.#running || this.#options.clock) return;
-		const delay = smooth
+		const cadence = smooth
 			? SMOOTH_TICK_MS
 			: Math.min(untrack(this.#env.spinnerInterval) || DEFAULT_SPINNER_INTERVAL_MS, DEFAULT_SPINNER_INTERVAL_MS);
+		const delay = Math.max(
+			cadence,
+			untrack(() => read(this.#options.frameInterval ?? 16)),
+		);
 		if (this.#tick !== undefined) {
 			if (this.#tickDelay <= delay) return;
 			clearTimeout(this.#tick);

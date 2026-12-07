@@ -217,6 +217,12 @@ export const STRING_SETTERS: Record<string, StringSetter> = {
 			`Invalid --service-tier value: ${JSON.stringify(value)}. Expected one of: ${SERVICE_TIER_OPENAI_VALUES.join(", ")}.`,
 		);
 	}),
+	"--reduce-motion": assign("reduceMotion", value => {
+		if (value === "off" || value === "on" || value === "strict") return value;
+		throw new CliUsageError(
+			`Invalid --reduce-motion value: ${JSON.stringify(value)}. Expected one of: off, on, strict.`,
+		);
+	}),
 	"--spinner-interval": assign("spinnerInterval", withFlagError(parseSpinnerInterval)),
 	"--max-fps": assign("maxFps", withFlagError(parseMaxFps)),
 	"--motion": assign("motion", withFlagError(parseMotionMode)),

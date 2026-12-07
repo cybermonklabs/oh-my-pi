@@ -247,6 +247,7 @@ export async function runProviderSetupWizard(ctx: InteractiveModeContext): Promi
 
 /** The startup splash (`startup.splash`), until a key, a click or its time-out. */
 export async function runStartupSplash(ctx: InteractiveModeContext): Promise<void> {
+	if (!cfgMotionResolved.get(ctx.settings).effects) return;
 	const clock = setupClock();
 	await presentFullscreen<void>(ctx.shell, () => {
 		const { promise, resolve } = Promise.withResolvers<void>();

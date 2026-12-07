@@ -4,6 +4,7 @@
 
 ### Added
 
+- Configured terminal frame intervals now also limit clock-driven repaints, so accessibility modes can cap every scheduled repaint ([#8336](https://github.com/can1357/oh-my-pi/issues/8336)).
 - `Host.renew()`: the main region shows another document from the next frame on, so Tern starts the view at its end instead of keeping the old reading position on the nodes that replaced the old ones.
 
 ### Fixed

@@ -63,6 +63,7 @@ import {
 	cfgDisplayShowTokenUsage,
 	cfgDisplayShowTurnTime,
 	cfgDisplaySmoothStreaming,
+	cfgDisplayReduceMotion,
 	cfgErrorNotify,
 	cfgTerminalShowImages,
 	cfgTerminalShowProgress,
@@ -475,13 +476,15 @@ export class EventController {
 			// paces streamed `md` itself (Tern) gets the text as it arrives: pacing it here too is wasted work.
 			getSmoothStreaming: () =>
 				cfgDisplaySmoothStreaming.get(this.ctx.settings) &&
+				cfgDisplayReduceMotion.get(this.ctx.settings) === "off" &&
 				!this.ctx.shell.native() &&
 				!this.ctx.viewSession.extensionRunner?.getAssistantTextRenderers?.().length,
 			getHideThinkingBlock: () => this.ctx.effectiveHideThinkingBlock,
 			getProseOnlyThinking: () => this.ctx.proseOnlyThinking,
 		});
 		this.#toolArgsReveal = new ToolArgsRevealController({
-			getSmoothStreaming: () => cfgDisplaySmoothStreaming.get(this.ctx.settings),
+			getSmoothStreaming: () =>
+				cfgDisplaySmoothStreaming.get(this.ctx.settings) && cfgDisplayReduceMotion.get(this.ctx.settings) === "off",
 		});
 		this.composerPrediction = new ComposerPredictionController(ctx);
 		this.#handlers = {

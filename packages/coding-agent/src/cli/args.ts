@@ -53,6 +53,7 @@ export interface Args extends TableFlagFields {
 	/** `--motion <full|reduced|none>`: ephemeral `tui.motion` override — one switch over every animation. */
 	motion?: MotionMode;
 	approvalMode?: ApprovalMode;
+	reduceMotion?: "off" | "on" | "strict";
 	messages: string[];
 	fileArgs: string[];
 	/** Extension-registered flags this parse recognized — name to value. */

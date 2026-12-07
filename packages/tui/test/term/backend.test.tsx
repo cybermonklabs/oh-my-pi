@@ -18,6 +18,7 @@ afterEach(() => {
 		surface.dispose();
 	}
 	vi.useRealTimers();
+	vi.restoreAllMocks();
 });
 
 type MountOptions = Partial<Omit<TermBackendOptions, "surface" | "driver">> & { readonly rows?: number };
@@ -50,6 +51,30 @@ defineRolePainter("rows", "test.image", node => {
 });
 
 describe("TermBackend animation", () => {
+	it.each(["content", "input", "clock"] as const)("keeps %s-driven frames at least 250ms apart", source => {
+		vi.useFakeTimers({ now: 0 });
+		vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+		const value = signal("initial");
+		const role = `test.repaint-floor.${source}`;
+		defineRolePainter("rows", role, (_node, cx) => ({
+			rows: [source === "clock" ? String(cx.now()) : value()],
+		}));
+		const { driver } = mount(() => ({ dock: <rows role={role} lines={[]} /> }), {
+			frameInterval: 250,
+			onKey: () => {
+				value.set("typed");
+				return true;
+			},
+		});
+		if (source === "content") value.set("streamed");
+		else if (source === "input") driver.input?.({ type: "key", key: { id: "a", raw: "a", kind: "press" } });
+		vi.advanceTimersByTime(249);
+		expect(driver.frames.length).toBe(1);
+		vi.advanceTimersByTime(1);
+		expect(driver.frames.length).toBe(2);
+		expect(driver.viewport).toEqual([source === "clock" ? "250" : source === "input" ? "typed" : "streamed"]);
+	});
+
 	it("keeps ticking past identical output and presents cursor-only changes", () => {
 		vi.useFakeTimers();
 		const start = Date.now();
