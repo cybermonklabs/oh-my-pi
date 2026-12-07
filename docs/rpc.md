@@ -31,7 +31,8 @@ Behavior notes:
 - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
 - A startup resume (`--continue`, `--resume`) whose saved models can no longer be resolved (a provider was renamed or removed, a model id changed, or credentials are missing) fails closed rather than send the transcript to another model: the process writes `{ type: "notice", level: "error", message: "Could not restore model <provider/id>", source: "session-model-restore" }` to stdout, then exits with code `1` without a `ready` frame. `--model` at startup picks the model explicitly and skips the check. A host that needs to recover in-process should start without `--continue`/`--resume` and bind the session with [`open_session`](#open_session-payload) or `switch_session`, which fail as a recoverable command error on the same condition and accept an explicit `provider`/`modelId`.
-- Extension startup (`session_start`) runs after `ready`. While it runs, only `extension_ui_response` (an extension may be waiting on a dialog) and `set_ask_dialog` are handled; every other valid frame is read and waits, in order, until startup finishes (a malformed line still gets its `parse` failure at once). If stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
+- Extension startup (`session_start`) runs after `ready`. Frames dispatch as they arrive, so read-only commands answer during startup and malformed lines still receive a `parse` failure immediately. Commands that start turns (`prompt`, `steer`, `follow_up`, `abort_and_prompt`, `resume`, `abort_and_deliver_queue`), change sessions (`clear_context`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`), rewrite history (`compact`, `navigate_tree`, `handoff`), change goal state (`goal` except `get`), or drive live voice (`live_start`, `live_connect`, `live_stop`, `live_mute`) wait for startup. All four live commands bypass the serial queue and begin their wait in read order, so a stop cancels an earlier start and a later start survives an earlier stop. They bypass that queue after startup too. A serial command behind a held inline command waits with it; commands behind background admissions (`prompt`, `steer`, `follow_up`, `resume`, `abort_and_deliver_queue`, `handoff`) or live commands can still answer. User-input and session-change frames, plus `navigate_tree`, are numbered when read. An `abort`, `abort_and_prompt` or `abort_and_restore_queue` can withdraw earlier user input; for `abort_and_prompt`, only its prompt half is withdrawn and its abort half still runs. Those aborts also withdraw a `new_session`, `switch_session`, `fork` or `navigate_tree` read during startup: once startup ends, it answers `cancelled` instead of running. This withdrawal includes frames that reach the serial queue's head only after startup ends, but never applies to session-change frames read after startup. `branch` and `open_session` still run because their responses require branch text or session identity besides `cancelled`; held `compact`, `handoff`, state-changing `goal` and live commands also run after startup even if an abort followed them. `set_ask_dialog` is an ordinary serialized command: send it before the prompt that needs it, since an earlier held command delays its effect. `extension_ui_response` still bypasses the queue to answer a startup dialog. If stdin closes during startup, pending dialogs are rejected so startup can finish.
+- A shutdown an extension requests during startup takes effect once startup finishes, even if no later command arrives. Tracked background tasks are drained before exit; a held serial command is answered first, and later serial commands are not run, as for a shutdown requested later.
 - When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
 - Responses/events are written as one JSON object per line.
 
@@ -774,6 +775,14 @@ The corresponding `get_state` result reports the same computed state:
 
 `set_ask_dialog` opts the host in to the `ask` extension UI request for extension `ui.askDialog` calls (see [Extension UI Sub-Protocol](#extension-ui-sub-protocol)). It is off by default; until enabled, those calls use `select` and `editor`. This setting does not affect the `ask` tool, which always sends a whole `form`. Builds without the command answer with a failed `response`, so hosts should keep handling extension dialogs through `select` and `editor` when enabling fails.
 
+The `ask` tool reads the setting when it asks, so a `set_ask_dialog` applies to
+every ask that starts after it, including one in a turn already running. The
+frame is ordered with every other command rather than answered out of band, so
+a command queued ahead of it — one still waiting for startup included — delays
+when it takes effect. Send it before the prompt it applies to: a frame still
+queued when that turn reaches its ask leaves that ask with the `select`
+fallback.
+
 ```json
 { "id": "req_ask", "type": "set_ask_dialog", "enabled": true }
 ```
@@ -1287,10 +1296,17 @@ such notice and dropped, and the `btw` or session change proceeds.
 
 Ordinary commands run on a serialized queue. Extension UI responses and host
 tool/URI updates/results bypass that queue, so they can complete a request
-while its command handler is waiting. `bash` also bypasses the serial queue and
-is tracked as background command work; its response may arrive out of order.
-`prompt` and `steer_subagent` start in queue order but await admission in the
-background, so their responses may also arrive after later commands'.
+while its command handler is waiting. `bash`, `predict_word`, `btw_cancel`,
+`abort_branch_summary` and the four live commands (`live_start`,
+`live_connect`, `live_stop` and `live_mute`) also bypass the serial queue and
+are tracked as background command work; their responses may arrive out of
+order. A `live_stop` or `live_mute` therefore takes effect without waiting for
+a command queued ahead of it, or for the connect a `live_start` is still
+running.
+`prompt`, `steer`, `follow_up`, `resume`, `abort_and_deliver_queue`, `handoff` and
+`steer_subagent` start in queue order but await admission in the background, and
+`dictation_start` likewise answers only once recording has started, so their
+responses may also arrive after later commands'.
 
 ### Immediate ack vs completion
 
