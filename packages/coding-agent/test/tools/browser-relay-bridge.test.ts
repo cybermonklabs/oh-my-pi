@@ -1440,6 +1440,64 @@ describe("RelayBridge attachment release", () => {
 		).toEqual([]);
 	});
 });
+
+describe("RelayBridge events a socket sends before its hello", () => {
+	/** A hello without `tabEventsBeforeSnapshot`, as an extension that predates the count sends it. */
+	const uncountedHello = (tabs: TabSnapshot[]) =>
+		JSON.stringify({
+			t: "hello",
+			userAgent: "test",
+			browserVersion: "Chrome/151.0.0.0",
+			discardedTabsProtocol: 1,
+			tabs,
+			attachedTabIds: [],
+		});
+
+	// Predicted: passes at the fix head. Control: `superseded = 0`, the default of `#applyEarlyEvents` (bridge.ts), made
+	// `Number.POSITIVE_INFINITY`, so a hello without the count drops every early tab event: fails. (Removing the default
+	// alone changes nothing, since `undefined > 0` is false.)
+	it("applies every early tab event, in order, after a hello that does not count them", () => {
+		const bridge = new RelayBridge({});
+		const ext = new FakeExtSocket();
+		bridge.extConnected(ext);
+		for (const event of [
+			{ t: "tabCreated", tab: tab({ tabId: 2, url: "https://example.com/a" }) },
+			{ t: "tabUpdated", tab: tab({ tabId: 2, url: "https://example.com/b" }) },
+			{ t: "tabRemoved", tabId: 1 },
+			{ t: "tabCreated", tab: tab({ tabId: 3 }) },
+		]) {
+			bridge.extMessage(ext, JSON.stringify(event));
+		}
+		bridge.extMessage(ext, uncountedHello([tab({ tabId: 1 })]));
+		expect(bridge.listTargets().map(target => [target.id, target.url])).toEqual([
+			[pageId(2), "https://example.com/b"],
+			[pageId(3), "https://example.com/"],
+		]);
+	});
+
+	// Predicted: passes at the fix head. Control: `isEarlyEvent` (bridge.ts) without its `cdpEvent` and `detached` tests,
+	// so the relay drops those uncounted, as it did before: the socket stays open, and the row fails.
+	it("closes a socket whose early messages, debugger ones counted, pass the bound, and applies none of them", () => {
+		const logged: Array<[string, Record<string, unknown> | undefined]> = [];
+		const bridge = new RelayBridge({ log: (message, data) => logged.push([message, data]) });
+		const ext = new FakeExtSocket();
+		bridge.extConnected(ext);
+		const send = (message: Record<string, unknown>) => bridge.extMessage(ext, JSON.stringify(message));
+		const cdpEvent = { t: "cdpEvent", tabId: 1, method: "Page.frameNavigated", params: {} };
+		// The relay keeps 1,000 early messages (`EARLY_EVENTS_MAX`): here a tab event, a detach and debugger events.
+		send({ t: "tabCreated", tab: tab({ tabId: 2 }) });
+		send({ t: "detached", tabId: 1, reason: "canceled_by_user" });
+		for (let sent = 2; sent < 1_000; sent++) send(cdpEvent);
+		expect(ext.closed).toBeFalse();
+		send(cdpEvent);
+		expect(ext.closed).toBeTrue();
+		expect(logged).toContainEqual(["closing extension socket", { reason: "1000 events and no hello" }]);
+		// A hello the extension sent before it learned of the close applies none of what the socket sent before it.
+		bridge.extMessage(ext, uncountedHello([tab({ tabId: 1 })]));
+		expect(bridge.listTargets().map(target => target.id)).toEqual([pageId(1)]);
+	});
+});
+
 describe("RelayBridge multiple extension instances", () => {
 	it("keeps each browser's tabs listed when two instances connect", () => {
 		const bridge = new RelayBridge({});

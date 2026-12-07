@@ -13,6 +13,7 @@ import {
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
+import { FOREIGN_FRAME_REFUSAL } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import type {
 	WorkerInbound,
@@ -1030,6 +1031,47 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
 			await fixture.close();
+		}
+	}, 60_000);
+
+	// Predicted: passes at the fix head. Control: `if (!ours) throw error;` removed from the extension's attach
+	// (background.ts), so an attach Chrome refused answers success although the probe finds no attachment of the
+	// extension's: the relay takes the tab as attached and keeps listing it, and the row fails.
+	it("records Chrome's refusal of an attach on a tab the extension holds no debugger on", async () => {
+		// Chrome lets another debugger share a tab with this extension (each fixture tab already has the test's own CDP
+		// session), but another extension's page in a frame of the tab makes it refuse this extension's debugger there.
+		const otherDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-other-"));
+		await fs.writeFile(
+			path.join(otherDir, "manifest.json"),
+			JSON.stringify({
+				manifest_version: 3,
+				name: "Other extension",
+				version: "1.0",
+				web_accessible_resources: [{ resources: ["frame.html"], matches: ["http://127.0.0.1/*"] }],
+			}),
+		);
+		await fs.writeFile(path.join(otherDir, "frame.html"), "<p>Other</p>");
+		const fixture = await launchRelayFixture(undefined, [otherDir]);
+		const client = relayClient(fixture);
+		try {
+			const page = await fixture.browser.newPage();
+			await page.goto(`${fixture.origin}/second`);
+			const frameUrl = `chrome-extension://${await unpackedExtensionId(otherDir)}/frame.html`;
+			await page.evaluate(
+				`document.body.append(Object.assign(document.createElement("iframe"), { src: ${JSON.stringify(frameUrl)} }))`,
+			);
+			await page.waitForFrame(frame => frame.url() === frameUrl);
+			const tabId = (await secondTabId(fixture)) as number;
+			const target = fixture.server.bridge.listTargets().find(target => chromeTabId(target.id) === tabId);
+			const reply = await client.call("Target.attachToTarget", { targetId: target?.id, flatten: true });
+			expect(reply.error?.message).toMatch(FOREIGN_FRAME_REFUSAL);
+			expect(fixture.server.bridge.listTargets().map(target => target.url)).not.toContain(
+				`${fixture.origin}/second`,
+			);
+		} finally {
+			client.close();
+			await fixture.close();
+			await fs.rm(otherDir, { recursive: true, force: true });
 		}
 	}, 60_000);
 
