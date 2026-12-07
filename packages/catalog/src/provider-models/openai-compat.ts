@@ -1,4 +1,5 @@
 import { USER_AGENT, getInstallId, untilAborted } from "@oh-my-pi/pi-utils";
+import { nextSlice, parseJsonBytesInSlices, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { toClinePassPublicModelId } from "../cline-pass-model-id";
 import {
@@ -210,8 +211,7 @@ async function fetchCatalogPayload(
 	if (!response.ok) throw new Error(`models catalog fetch failed: ${response.status}`);
 	const bytes = new Uint8Array(await response.arrayBuffer());
 	const isZstd = bytes.length >= 4 && new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true) === ZSTD_MAGIC;
-	const text = new TextDecoder().decode(isZstd ? await Bun.zstdDecompress(bytes) : bytes);
-	const payload: unknown = JSON.parse(text);
+	const payload = await parseJsonBytesInSlices(isZstd ? await Bun.zstdDecompress(bytes) : bytes);
 	session.payload = payload;
 	session.etag = response.headers.get("etag");
 	session.hasPayload = true;
@@ -513,7 +513,7 @@ async function fetchOllamaNativeModels(
 		return null;
 	}
 	if (!response.ok) return null;
-	const payload = (await response.json()) as { models?: Array<{ name?: string; model?: string }> };
+	const payload = (await readJsonInSlices(response)) as { models?: Array<{ name?: string; model?: string }> };
 	const resolved = await Promise.all(
 		(payload.models ?? []).map(async (entry): Promise<ModelSpec<"openai-responses"> | null> => {
 			const id = entry.model ?? entry.name;
@@ -563,7 +563,10 @@ async function fetchOllamaShowMetadata(
 			body: JSON.stringify({ model: modelId }),
 		});
 		if (!response.ok) return undefined;
-		const payload = (await response.json()) as { capabilities?: unknown; model_info?: Record<string, unknown> };
+		const payload = (await readJsonInSlices(response)) as {
+			capabilities?: unknown;
+			model_info?: Record<string, unknown>;
+		};
 		const capabilities = Array.isArray(payload.capabilities)
 			? payload.capabilities.filter((item): item is string => typeof item === "string")
 			: undefined;
@@ -858,7 +861,7 @@ async function fetchUmansModelsInfo(
 			headers,
 		});
 		if (!response.ok) return null;
-		payload = await response.json();
+		payload = await readJsonInSlices(response);
 	} catch (error) {
 		throw new Error("Failed to fetch Umans models info", { cause: error });
 	}
@@ -1206,7 +1209,7 @@ async function fetchDeepinfraModels(
 			signal => fetchImpl(`${baseUrl}/models${DEEPINFRA_MODELS_QUERY}`, { method: "GET", headers, signal }),
 		);
 		if (!response.ok) return null;
-		payload = await response.json();
+		payload = await readJsonInSlices(response);
 	} catch {
 		return null;
 	}
@@ -1649,7 +1652,7 @@ async function fetchFireworksServerlessModels(
 				headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
 			});
 			if (!response.ok) return null;
-			payload = await response.json();
+			payload = await readJsonInSlices(response);
 		} catch {
 			return null;
 		}
@@ -1785,7 +1788,7 @@ async function fetchClinePassLiveCatalog(fetchImpl: FetchImpl): Promise<ClinePas
 			fetchImpl("https://openrouter.ai/api/v1/models", { signal }),
 		);
 		if (!response.ok) return undefined;
-		const payload: unknown = await response.json();
+		const payload: unknown = await readJsonInSlices(response);
 		if (!isRecord(payload) || !Array.isArray(payload.data)) return undefined;
 		const byId = new Map<string, ClinePassLiveCatalogEntry>();
 		const bySlug = new Map<string, ClinePassLiveCatalogEntry>();
@@ -1941,7 +1944,7 @@ async function fetchClinePassModels(
 	if (!response.ok) {
 		throw new Error(`Failed to fetch ClinePass models: HTTP ${response.status}`);
 	}
-	const payload: unknown = await response.json();
+	const payload: unknown = await readJsonInSlices(response);
 	if (!isRecord(payload) || !Array.isArray(payload.clinePass)) {
 		throw new Error("ClinePass model catalog response is missing clinePass");
 	}
@@ -2888,7 +2891,7 @@ export async function fetchLmStudioNativeModelMetadata(
 				headers: { Accept: "application/json", ...options?.headers },
 				signal,
 			});
-			return response.ok ? await response.json() : null;
+			return response.ok ? await readJsonInSlices(response) : null;
 		} catch {
 			return null;
 		}
@@ -4173,7 +4176,7 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 				: { failure: { endpoint, reason: "http-status", status: response.status } };
 		}
 		try {
-			return { payload: await response.json(), status: response.status };
+			return { payload: await readJsonInSlices(response), status: response.status };
 		} catch (error) {
 			return { failure: { endpoint, reason: "invalid-json", status: response.status, error } };
 		}
@@ -4225,6 +4228,7 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 	const deduped = new Map<string, LiteLLMRichEndpointModel<TApi>>();
 	const excludedModelIds = new Set<string>();
 	for (const entry of entries) {
+		while (sliceExpired()) await nextSlice();
 		if (isLiteLLMUnusableSentinelPlaceholder(entry)) continue;
 		const modelId = getLiteLLMRichModelId(entry);
 		if (!isSelectableLiteLLMModelMode(getLiteLLMMetadataValue(entry, "mode"))) {

@@ -22,6 +22,9 @@
 
 ### Fixed
 
+- Starting omp no longer freezes timers, network handshakes and the terminal for seconds while model discovery merges the cached model catalog: discovery now gives the event loop a turn after each 10 ms slice of its work (a slice can overrun by one step, such as one provider catalog's parse or write) ([#17121](https://github.com/can1357/oh-my-pi/issues/17121))
+- Discovery for providers configured in models.yml (openai-models-list, litellm, lm-studio, proxy, ollama, llama.cpp) decodes, parses, maps and builds each fetched model list in slices, ollama, llama.cpp and lm-studio rows are rebuilt in slices after their refresh, and a shared catalog discovered under another provider id is relabelled in slices
+- A discovery pass over a composed model catalog rebuilds the catalog in slices after its commit, and reads each configured provider's cache row and looks up each built-in provider's key in a slice of its own; until the rebuilt catalog is ready, lookups see the catalog from before the commit
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { nextSlice, readJsonInSlices, sliceExpired } from "@oh-my-pi/pi-utils/event-loop-slice";
 import type { Api, FetchImpl, ModelSpec, Provider } from "../types";
 import { discoveryFetch } from "../utils";
 
@@ -202,7 +203,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		}
 
 		try {
-			const payload: unknown = await response.json();
+			const payload = await readJsonInSlices(response);
 			if (payload !== null) return payload;
 		} catch (error) {
 			return failRequest(signal, "GET /models returned invalid JSON", error);
@@ -233,6 +234,7 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 
 	const deduped = new Map<string, ModelSpec<TApi>>();
 	for (const entry of entries) {
+		while (sliceExpired()) await nextSlice();
 		const reasoning: unknown = Reflect.get(entry, "reasoning");
 		const supportsReasoning: unknown = Reflect.get(entry, "supports_reasoning");
 		const defaults: ModelSpec<TApi> = {
