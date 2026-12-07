@@ -197,6 +197,16 @@ export interface SessionStorage {
 	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	listFilesSync(dir: string, pattern: string): string[];
+	/**
+	 * The files matching `pattern` (by the {@link listFilesSync} rule) in every directory directly under `root`:
+	 * the project buckets of a sessions root, which the listings and lookups across all projects read. A storage
+	 * that keeps sessions outside the local filesystem implements it, so those listings find its sessions. Each
+	 * call answers with the files as they are now, other processes' writes included, plus this storage's own
+	 * queued writes and updates the storage's synchronous metadata view; unlike {@link drain}, it neither waits for
+	 * nor reports their publication.
+	 * Optional: without it, the listings scan the local filesystem under `root`.
+	 */
+	listBucketFiles?(root: string, pattern: string): Promise<string[]>;
 
 	exists(path: string): Promise<boolean>;
 	readText(path: string): Promise<string>;
@@ -1593,6 +1603,11 @@ function matchesPattern(name: string, pattern: string): boolean {
 	return name === pattern;
 }
 
+function keyFileName(key: string): string | undefined {
+	const name = path.basename(key);
+	return !name || name.includes("/") || name.includes("\\") ? undefined : name;
+}
+
 /**
  * Name of `key` when it sits directly inside `resolvedDir` (a `path.resolve`d
  * directory), else `undefined`. Key-indexed storages keep whatever spelling
@@ -1600,9 +1615,21 @@ function matchesPattern(name: string, pattern: string): boolean {
  * `path.join`-built `\sessions\x\…` keys must list as the same directory.
  */
 export function directChildKeyName(resolvedDir: string, key: string): string | undefined {
-	const name = path.basename(key);
-	if (!name || name.includes("/") || name.includes("\\")) return undefined;
+	const name = keyFileName(key);
+	if (name === undefined) return undefined;
 	return path.resolve(path.dirname(key)) === resolvedDir ? name : undefined;
+}
+
+/**
+ * Name of `key` when it sits directly inside a directory one level below `resolvedRoot` (a `path.resolve`d
+ * sessions root, whose subdirectories are project buckets), else `undefined`. The directory is placed by the
+ * same rule as {@link directChildKeyName}, so a key lists under the bucket that {@link SessionStorage.listFilesSync}
+ * lists it in.
+ */
+export function bucketChildKeyName(resolvedRoot: string, key: string): string | undefined {
+	const bucket = path.resolve(path.dirname(key));
+	if (bucket === resolvedRoot || path.dirname(bucket) !== resolvedRoot) return undefined;
+	return keyFileName(key);
 }
 
 class MemorySessionStorageWriter implements SessionStorageWriter {
@@ -1867,6 +1894,17 @@ export class MemorySessionStorage implements SessionStorage {
 			files.push(key);
 		}
 		return files;
+	}
+
+	listBucketFiles(root: string, pattern: string): Promise<string[]> {
+		const resolvedRoot = path.resolve(root);
+		const files: string[] = [];
+		for (const key of this.#files.keys()) {
+			const name = bucketChildKeyName(resolvedRoot, key);
+			if (name === undefined || !matchesPattern(name, pattern)) continue;
+			files.push(key);
+		}
+		return Promise.resolve(files);
 	}
 
 	exists(path: string): Promise<boolean> {

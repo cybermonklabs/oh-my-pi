@@ -954,7 +954,10 @@ export function listSessionsReadOnly(sessionDir: string, storage: SessionStorage
 	return scanSessionDirReadOnly(sessionDir, storage, true);
 }
 
-/** List the terminal's sessions across all project directories (newest first); see {@link isForeignSession}. */
+/**
+ * List the terminal's sessions across all project directories of `storage` (newest first); see
+ * {@link isForeignSession}.
+ */
 export async function listAllSessions(
 	storage: SessionStorage = new FileSessionStorage(),
 	sessionsRoot: string = getSessionsDir(),
@@ -968,7 +971,7 @@ async function scanAllSessions(
 	sessionsRoot: string = getSessionsDir(),
 ): Promise<SessionInfo[]> {
 	try {
-		const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, "*.jsonl"));
+		const files = await listBucketSessionFiles(storage, sessionsRoot, "*.jsonl");
 		return await collectSessionsFromFiles(files, storage, true);
 	} catch {
 		return [];
@@ -1051,7 +1054,7 @@ export async function listIndexedSessions(sessionDir: string): Promise<SessionIn
 	return indexedSessions(await statNewestFirst(titled), titles).sort(compareNewestFirst);
 }
 
-/** {@link listSessionsForPicker} across every project directory under `sessionsRoot`. */
+/** {@link listSessionsForPicker} across every project directory of `storage` under `sessionsRoot`. */
 export async function listAllSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
@@ -1059,11 +1062,14 @@ export async function listAllSessionsForPicker(
 ): Promise<PickerListing> {
 	let files: string[];
 	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
+		files = storage.listBucketFiles
+			? await storage.listBucketFiles(sessionsRoot, "*.jsonl")
+			: await scanBucketFiles(sessionsRoot, "*.jsonl");
 	} catch {
 		return settledListing([]);
 	}
-	return pickerListing(files, storage, pinnedIds, true);
+	// A storage's keys name each session once; only a filesystem scan reaches one transcript by two names.
+	return pickerListing(files, storage, pinnedIds, !storage.listBucketFiles);
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
@@ -1457,20 +1463,21 @@ export interface ResumeTarget {
  * records, so a file that now holds another session is followed to the copies
  * that continue the named one. A file that no longer reads as a session is
  * not listed at all; it is found here by its generated name, in the same
- * scopes the listing searched.
+ * scopes the listing searched. Every scope is read through `storage`.
  */
 export async function resolveResumeTarget(
 	sessionArg: string,
 	cwd: string,
 	sessionDir?: string,
 	options: ResolveResumableSessionOptions = {},
+	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<ResumeTarget | undefined> {
-	const match = await resolveResumableSession(sessionArg, cwd, sessionDir, new FileSessionStorage(), options);
+	const match = await resolveResumableSession(sessionArg, cwd, sessionDir, storage, options);
 	const continuation = match
-		? await findSessionContinuation(match.session.path, undefined, {
+		? await findSessionContinuation(match.session.path, storage, {
 				matchedByFileName: !match.session.id.toLowerCase().startsWith(sessionArg.toLowerCase()),
 			})
-		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, options);
+		: await findUnlistedSessionContinuation(sessionArg, cwd, sessionDir, options, storage);
 	const session = continuation?.session ?? match?.session;
 	return session ? { session, continuation } : undefined;
 }
@@ -1482,14 +1489,15 @@ export async function resolveResumeTarget(
  * The session listing skips such a file, but the copies that continue it
  * still name its id. Looks in `sessionDir` (else `cwd`'s default session
  * directory) and then, when the global fallback applies, in every project
- * directory, as {@link resolveResumableSession} does.
+ * directory, as {@link resolveResumableSession} does. A directory is listed by
+ * `*.jsonl`, the pattern every storage matches, and its names are picked here.
  */
 async function findUnlistedSessionContinuation(
 	idPrefix: string,
 	cwd: string,
 	sessionDir: string | undefined,
 	options: ResolveResumableSessionOptions,
-	storage: SessionStorage = new FileSessionStorage(),
+	storage: SessionStorage,
 ): Promise<SessionContinuation | undefined> {
 	const prefix = idPrefix.toLowerCase();
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
@@ -1497,7 +1505,9 @@ async function findUnlistedSessionContinuation(
 	const globalToo = !sessionDir || options.allowGlobalFallback === true;
 	for (const scope of globalToo ? ["local", "global"] : ["local"]) {
 		const files =
-			scope === "local" ? storage.listFilesSync(localDir, `*_${prefix}*.jsonl`) : await findSessionFiles(prefix);
+			scope === "local"
+				? storage.listFilesSync(localDir, "*.jsonl")
+				: await findSessionFiles(prefix, undefined, storage);
 		for (const file of files) {
 			if (!parseSessionFileName(file)?.id.startsWith(prefix)) continue;
 			const continuation = await findSessionContinuation(file, storage, { matchedByFileName: true });
@@ -1594,16 +1604,19 @@ export async function findRecentSessionContinuation(
  * The session with id `id` in directory `dir`. A session file is named
  * `<time>_<id>.jsonl`, except one a session resumed by path keeps writing
  * (`current.jsonl`), so only files with other names are read when that name misses.
+ * The directory is listed by `*.jsonl`, the pattern every storage matches, and the
+ * `*_<id>.jsonl` name is picked here.
  */
 async function findSessionInDirectory(
 	dir: string,
 	id: string,
 	storage: SessionStorage,
 ): Promise<SessionInfo | undefined> {
-	const [namedFile] = storage.listFilesSync(dir, `*_${id}.jsonl`);
+	const files = storage.listFilesSync(dir, "*.jsonl");
+	const namedFile = files.find(file => path.basename(file).endsWith(`_${id}.jsonl`));
 	const named = namedFile ? await scanSessionFile(path.resolve(namedFile), storage, false) : undefined;
 	if (named?.id === id) return named;
-	const otherNames = storage.listFilesSync(dir, "*.jsonl").filter(file => !parseSessionFileName(file));
+	const otherNames = files.filter(file => !parseSessionFileName(file));
 	return (await collectSessionsFromFiles(otherNames, storage, false)).find(session => session.id === id);
 }
 
@@ -1782,6 +1795,16 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 		}),
 	);
 	return buckets.flat();
+}
+
+/**
+ * Files matching `pattern` in every project bucket of `root`, one name per session: the storage's own keys
+ * when it lists them ({@link SessionStorage.listBucketFiles}), else {@link scanBucketFiles} with the names
+ * that reach one transcript through a symlink collapsed ({@link dedupeRealPaths}).
+ */
+async function listBucketSessionFiles(storage: SessionStorage, root: string, pattern: string): Promise<string[]> {
+	if (storage.listBucketFiles) return storage.listBucketFiles(root, pattern);
+	return dedupeRealPaths(await scanBucketFiles(root, pattern));
 }
 
 /** A session file with its stat identity, before any content scan. */
@@ -2005,12 +2028,19 @@ export async function listRecentProjects(
 
 /**
  * Session files under every project directory whose session id starts with
- * `idPrefix`, located by filename without reading content. Prefixes outside
- * `[A-Za-z0-9_-]` match nothing, so the prefix is never interpreted as a glob.
+ * `idPrefix`, located through `storage` by filename without reading content.
+ * Prefixes outside `[A-Za-z0-9_-]` match nothing, so the prefix is never
+ * interpreted as a glob.
  */
-export async function findSessionFiles(idPrefix: string, sessionsRoot: string = getSessionsDir()): Promise<string[]> {
+export async function findSessionFiles(
+	idPrefix: string,
+	sessionsRoot: string = getSessionsDir(),
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<string[]> {
 	if (!/^[\w-]+$/.test(idPrefix)) return [];
-	const files = await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`));
+	// A storage matches a name only literally or by its suffix (see `listFilesSync`), so it lists every transcript.
+	const pattern = storage.listBucketFiles ? "*.jsonl" : `*_${idPrefix}*.jsonl`;
+	const files = await listBucketSessionFiles(storage, sessionsRoot, pattern);
 	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
 	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
 }
@@ -2039,7 +2069,7 @@ export function assertSessionIdFormat(sessionId: string): void {
 
 /**
  * Decide whether to resume an exact caller-chosen id or create it. Check the named directory before scanning
- * all project buckets; `resume` controls which hits may be opened, never where collisions are rejected.
+ * all project buckets of `storage`; `resume` controls which hits may be opened, never where collisions are rejected.
  * @throws SessionIdError for a malformed id, a saved session outside the allowed scope, or an unwritten live session.
  */
 export async function resolveExplicitSessionId(
@@ -2049,9 +2079,14 @@ export async function resolveExplicitSessionId(
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
 	const { sessionDir, resume } = options;
-	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
+	if (
+		sessionDir !== undefined &&
+		storage.listFilesSync(sessionDir, "*.jsonl").some(file => path.basename(file).endsWith(`_${sessionId}.jsonl`))
+	) {
 		if (resume !== "never") return "resume";
-	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
+	} else if (
+		(await findSessionFiles(sessionId, undefined, storage)).some(file => sessionIdFromSessionPath(file) === sessionId)
+	) {
 		if (resume === "global") return "resume";
 	} else if (isSessionLeaseHeld(sessionId) !== true) {
 		return "create";
@@ -2128,8 +2163,8 @@ function isSessionStorage(value: SessionStorage | ResolveResumableSessionOptions
 
 /**
  * The session a resume key (an id, id prefix, or file name prefix) names: first in `sessionDir` (else `cwd`'s
- * default session directory), then, without `sessionDir` or with `allowGlobalFallback`, in every project directory.
- * An explicit key also opens {@link isForeignSession}s, which the listings hide.
+ * default session directory), then, without `sessionDir` or with `allowGlobalFallback`, in every project directory,
+ * each read through `storage`. An explicit key also opens {@link isForeignSession}s, which the listings hide.
  */
 export async function resolveResumableSession(
 	sessionArg: string,

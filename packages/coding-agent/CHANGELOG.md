@@ -5,6 +5,8 @@
 ### Fixed
 
 - Fixed omp crashing while a pasted-text chip whose preview has Indic conjuncts (such as `रक्षा`) sat in the composer ([#22037](https://github.com/can1357/oh-my-pi/issues/22037))
+- Fixed SDK hosts on `SqlSessionStorage`, `RedisSessionStorage` or `MemorySessionStorage` not finding stored sessions across projects: all-projects listings, resume by id from another project, RPC `switch_session`/`open_session`, `/pin` and ACP list/load now read the store as it is now (ACP through the new `sessionStorage` option), and a new session can no longer take a stored session's id
+- Fixed ACP `session/load` leaving user messages saved with plain-string content out of the replayed conversation
 
 ## [19.4.7] - 2026-12-06
 

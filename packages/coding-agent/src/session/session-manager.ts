@@ -3735,6 +3735,15 @@ export class SessionManager {
 		return this.#sessionStorageDirs;
 	}
 
+	/**
+	 * Where saved sessions are looked up for this manager (by id, in a directory, across projects): its own storage
+	 * when it persists sessions. A manager that persists nothing holds no saved session in its storage, so its
+	 * lookups read the session files, as they do for every non-persistent session.
+	 */
+	getLookupStorage(): SessionStorage {
+		return this.#persist ? this.#storage : new FileSessionStorage();
+	}
+
 	#rememberSessionStorageDir(dir: string): void {
 		if (this.#persist && !this.#sessionStorageDirs.includes(dir)) {
 			this.#sessionStorageDirs = [...this.#sessionStorageDirs, dir];
@@ -3747,13 +3756,14 @@ export class SessionManager {
 
 	/**
 	 * Check a caller-chosen id for a session this manager would start: in `sessionDir`, else its own
-	 * directory, listed through its storage. Session-starting entry points run it before taking a caller's id.
+	 * directory, then in every project directory, listed through {@link getLookupStorage}.
+	 * Session-starting entry points run it before taking a caller's id.
 	 */
 	async assertSessionIdAvailable(sessionId: string, sessionDir?: string): Promise<void> {
 		await resolveExplicitSessionId(
 			sessionId,
 			{ sessionDir: this.#persist ? (sessionDir ?? this.#sessionDir) : undefined, resume: "never" },
-			this.#storage,
+			this.getLookupStorage(),
 		);
 	}
 

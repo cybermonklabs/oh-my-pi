@@ -19,7 +19,7 @@ import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { $env, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
+import { $env, getSessionsDir, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionAskDialogQuestion,
@@ -73,7 +73,7 @@ import {
 	findRecentSessionContinuation,
 	resolveResumeTarget,
 } from "../../session/session-listing";
-import { probeSessionLeases } from "../../session/session-storage";
+import { FileSessionStorage, probeSessionLeases, type SessionStorage } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -968,6 +968,7 @@ export interface RpcOpenSessionTarget {
  * - `sessionId`: the session with that id, found as `switch_session` finds it (only in `sessionDir` when given),
  *   or a fresh session under that id, in `sessionDir` when given — so a host can key conversations by its own ids.
  *
+ * `storage` defaults to local files; the RPC server passes `SessionManager.getLookupStorage()`.
  * The active session is already open when it is the target, or for `sessionDir` alone, a still-empty fresh session
  * in that directory.
  *
@@ -978,6 +979,7 @@ export interface RpcOpenSessionTarget {
 export async function findRpcOpenSessionTarget(
 	session: RpcOpenSessionSession,
 	params: { sessionDir?: string; sessionId?: string },
+	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<RpcOpenSessionTarget> {
 	if (!session.sessionFile) throw new Error("open_session requires session persistence (omit --no-session)");
 	const { sessionId } = params;
@@ -985,8 +987,10 @@ export async function findRpcOpenSessionTarget(
 	const current = path.resolve(session.sessionFile);
 	if (sessionId === undefined) {
 		if (dir === undefined) throw new Error("sessionDir or sessionId is required");
-		const recent = await findMostRecentNonEmptySession(dir);
-		const resume = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
+		// Reconcile the full store before the directory-only scan; do not drain its queued writes.
+		await storage.listBucketFiles?.(getSessionsDir(), "*.jsonl");
+		const recent = await findMostRecentNonEmptySession(dir, storage);
+		const resume = recent ? ((await findRecentSessionContinuation(recent, storage))?.session.path ?? recent) : null;
 		const alreadyOpen = resume
 			? current === path.resolve(resume)
 			: path.dirname(current) === dir && session.messages.length === 0;
@@ -994,7 +998,7 @@ export async function findRpcOpenSessionTarget(
 	}
 	assertSessionIdFormat(sessionId);
 	const manager = session.sessionManager;
-	const resume = (await findSessionFileById(manager, sessionId, dir)) ?? null;
+	const resume = (await findSessionFileById(manager, sessionId, storage, dir)) ?? null;
 	if (resume) return { resume, alreadyOpen: current === path.resolve(resume) };
 	// A session started under this id has no file to find until its first write.
 	if (manager.getSessionId() === sessionId) return { resume: null, alreadyOpen: true };
@@ -1061,6 +1065,7 @@ async function findRpcModel(session: RpcModelLookupSession, provider: string, mo
 async function resolveRpcSessionPath(
 	sessionManager: RpcSessionLookup,
 	command: { sessionPath?: string; sessionId?: string },
+	storage: SessionStorage,
 ): Promise<string> {
 	const { sessionPath, sessionId } = command;
 	if (sessionPath !== undefined) {
@@ -1068,25 +1073,30 @@ async function resolveRpcSessionPath(
 		return sessionPath;
 	}
 	if (sessionId === undefined) throw new Error("sessionPath or sessionId is required");
-	const found = await findSessionFileById(sessionManager, sessionId);
+	const found = await findSessionFileById(sessionManager, sessionId, storage);
 	if (!found) throw new Error(`Session ${JSON.stringify(sessionId)} not found`);
 	return found;
 }
 
 /**
  * The file of the session `sessionId` names, resolved as `--resume <id>` resolves it and followed to the copy its
- * conversation went on in: only in `sessionDir` when given, else in this session's directory, then every project's.
+ * conversation went on in: only in `sessionDir` when given, else in this session's directory, then every project's,
+ * each read through `storage`. The RPC server passes `SessionManager.getLookupStorage()`.
  */
 async function findSessionFileById(
 	sessionManager: RpcSessionLookup,
 	sessionId: string,
+	storage: SessionStorage,
 	sessionDir?: string,
 ): Promise<string | undefined> {
+	// The local match must also reflect another process's create, rename or delete before global fallback.
+	await storage.listBucketFiles?.(getSessionsDir(), "*.jsonl");
 	const target = await resolveResumeTarget(
 		sessionId,
 		sessionManager.getCwd(),
 		sessionDir ?? (sessionManager.getSessionDir() || undefined),
 		{ allowGlobalFallback: sessionDir === undefined },
+		storage,
 	);
 	return target?.session.path;
 }
@@ -2486,7 +2496,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
 				const change: RpcSessionChangeCommand =
 					command.type === "switch_session"
-						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
+						? {
+								...command,
+								sessionPath: await resolveRpcSessionPath(
+									session.sessionManager,
+									command,
+									session.sessionManager.getLookupStorage(),
+								),
+							}
 						: command;
 				if (command.type === "new_session" && command.sessionId !== undefined) {
 					await session.sessionManager.assertSessionIdAvailable(command.sessionId);
@@ -2586,7 +2603,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			case "open_session": {
 				const requestedModel = await resolveRequestedRpcModel(session, command);
 				// Validation first, as for the other session changes.
-				const target = await findRpcOpenSessionTarget(session, command);
+				const target = await findRpcOpenSessionTarget(session, command, session.sessionManager.getLookupStorage());
 				await stopDictationForSessionChange();
 				const fileBeforeOpen = session.sessionFile;
 				await btw.close();

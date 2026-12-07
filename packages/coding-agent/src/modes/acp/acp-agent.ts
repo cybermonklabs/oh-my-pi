@@ -2,7 +2,16 @@ import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDir,
+	getBlobsDir,
+	getSessionsDir,
+	isEnoent,
+	logger,
+	type postmortem,
+	prompt,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -77,6 +86,7 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { FileSessionStorage, type SessionStorage } from "../../session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
@@ -471,6 +481,15 @@ type CreateAcpSession = (
 	cwd: string,
 	options?: { interactivePrompts?: boolean },
 ) => Promise<AgentSession | AcpSessionHandle>;
+
+/** What an embedder tells an {@link AcpAgent} besides its session factory. */
+export interface AcpAgentOptions {
+	/**
+	 * The storage the factory's sessions keep their files in. `session/list`, the `_omp/*` session listings, and
+	 * load, resume and fork by id find stored sessions through it. Default: the local session files.
+	 */
+	sessionStorage?: SessionStorage;
+}
 
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
 	session: AgentSession;
@@ -1053,11 +1072,18 @@ export class AcpAgent implements Agent {
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
+	readonly #sessionStorage: SessionStorage;
 
-	constructor(connection: AgentSideConnection, createSession: CreateAcpSession, initialSession?: AgentSession) {
+	constructor(
+		connection: AgentSideConnection,
+		createSession: CreateAcpSession,
+		initialSession?: AgentSession,
+		options: AcpAgentOptions = {},
+	) {
 		this.#connection = connection;
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
+		this.#sessionStorage = options.sessionStorage ?? new FileSessionStorage();
 	}
 
 	setCancelCleanupTimeoutForTesting(timeoutMs: number): void {
@@ -1680,15 +1706,15 @@ export class AcpAgent implements Agent {
 				return buildAcpSpeechModelsCatalog();
 			case "_omp/sessions/listAll": {
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
-				const sessions = await SessionManager.listAll();
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
+				const sessions = await this.#listStoredSessions();
+				const page = sessions.slice(0, limit);
 				return {
-					sessions: sorted.map(s => this.#toSessionInfo(s)),
+					sessions: page.map(s => this.#toSessionInfo(s)),
 					total: sessions.length,
 				};
 			}
 			case "_omp/projects/list": {
-				const sessions = await SessionManager.listAll();
+				const sessions = await SessionManager.listAll(this.#sessionStorage);
 				const buckets = new Map<
 					string,
 					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
@@ -1719,9 +1745,9 @@ export class AcpAgent implements Agent {
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
 				if (!cwd) throw new Error("cwd required");
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(500, params.limit as number)) : 100;
-				const sessions = await SessionManager.list(cwd);
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
-				return { sessions: sorted.map(s => this.#toSessionInfo(s)) };
+				const sessions = await this.#listStoredSessions(cwd);
+				const page = sessions.slice(0, limit);
+				return { sessions: page.map(s => this.#toSessionInfo(s)) };
 			}
 			case "_omp/usage": {
 				const [firstRecord] = this.#sessions.values();
@@ -2988,7 +3014,12 @@ export class AcpAgent implements Agent {
 	}
 
 	async #listStoredSessions(cwd?: string): Promise<StoredSessionInfo[]> {
-		const sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+		// Reconcile the store's full metadata before a cwd-only scan, without draining pending writes.
+		// File storage has no cached index and keeps its existing directory scan.
+		if (cwd) await this.#sessionStorage.listBucketFiles?.(getSessionsDir(), "*.jsonl");
+		const sessions = cwd
+			? await SessionManager.list(cwd, undefined, this.#sessionStorage)
+			: await SessionManager.listAll(this.#sessionStorage);
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
 	}
 
@@ -3055,9 +3086,14 @@ export class AcpAgent implements Agent {
 			message.role === "custom" ||
 			message.role === "hookMessage"
 		) {
+			// A saved user turn may hold its text as a plain string; the other roles replay their content blocks only.
+			const content =
+				message.role === "user" && typeof message.content === "string"
+					? [{ type: "text", text: message.content }]
+					: message.content;
 			return this.#wrapReplayContent(
 				sessionId,
-				this.#extractReplayContent(message.content, undefined),
+				this.#extractReplayContent(content, undefined),
 				"user_message_chunk",
 				crypto.randomUUID(),
 			);
