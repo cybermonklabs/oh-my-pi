@@ -4293,8 +4293,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#agentInitiatedTurnsSuppressed()) return undefined;
 		const jobs = new Set<string>();
 		const manager = this.#asyncJobManager;
-		if (manager) {
-			const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
+		if (manager && this.#agentId) {
+			const ownerFilter = { ownerId: this.#agentId };
 			for (const job of manager.getRunningJobs(ownerFilter)) {
 				if (!manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
 			}
@@ -8321,10 +8321,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.servingModel;
 	}
 
-	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
+	/**
+	 * Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn.
+	 *
+	 * The wait ends when `signal` aborts even if the dialog itself never settles
+	 * — a wedged or signal-deaf UI must not leave the session reported as
+	 * blocked after the turn has stopped waiting for it.
+	 */
 	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined): void {
 		this.#usageFallbackConfirmer = confirmer
-			? (confirmation, signal) => this.waitForUser(() => confirmer(confirmation, signal))
+			? async (confirmation, signal) => {
+					if (signal.aborted) return false;
+					try {
+						return await this.waitForUser(() => untilAborted(signal, () => confirmer(confirmation, signal)));
+					} catch (error) {
+						if (signal.aborted) return false;
+						throw error;
+					}
+				}
 			: undefined;
 	}
 

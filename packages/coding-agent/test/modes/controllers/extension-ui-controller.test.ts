@@ -15,6 +15,7 @@ import type {
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
+import { EventController } from "../../../src/modes/controllers/event-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
 import { initTheme } from "../../../src/ui/theme/service";
@@ -847,6 +848,58 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		if (ttyDescriptor) Object.defineProperty(process.stdout, "isTTY", ttyDescriptor);
 		else Reflect.deleteProperty(process.stdout, "isTTY");
 		setTerminalHeadless(prevHeadless);
+	});
+
+	it("reports a startup dialog before any run event and restores idle after its answer", async () => {
+		setRunStatus({ state: "idle" });
+		writes.length = 0;
+		const h = makeHarness();
+		const ui = await h.init();
+		const pending = ui.input("Sign in before startup continues?");
+		expect(writes).toEqual([blocked("question", "Sign in before startup continues?")]);
+		h.press("escape");
+		expect(await pending).toBeUndefined();
+		expect(writes.at(-1)).toBe(report("state=idle:app=omp"));
+	});
+
+	it("keeps a dialog's operation across transcript resets and run transitions until it is answered", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const events = new EventController(h.ctx);
+		const abort = new AbortController();
+		const pending = ui.approve!(
+			{ full: "Allow tool: deploy", compact: "Deploy production?" },
+			{ signal: abort.signal },
+		);
+		try {
+			// Focus switches reset transcript anchors; run starts and ends update only the flow status.
+			events.resetTranscriptAnchors();
+			setRunStatus({ state: "working" });
+			events.resetTranscriptAnchors();
+			setRunStatus({ state: "done" });
+			expect(writes).toEqual([blocked("permission", "Deploy production?")]);
+			abort.abort();
+			expect(await pending).toBe("deny");
+			expect(writes.at(-1)).toBe(report("state=done:app=omp"));
+		} finally {
+			abort.abort();
+			await pending;
+			events.dispose();
+		}
+	});
+
+	it("drops a queued dialog answered by cancellation without changing the visible dialog's report", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const abort = new AbortController();
+		const first = ui.confirm("Approve deployment?", "production");
+		const second = ui.input("Queued question?", undefined, { signal: abort.signal });
+		abort.abort();
+		expect(await second).toBeUndefined();
+		expect(writes).toEqual([blocked("permission", "Approve deployment? production")]);
+		h.press("enter");
+		expect(await first).toBe(true);
+		expect(writes.at(-1)).toBe(report("state=working:app=omp"));
 	});
 
 	it("reports a hook confirm as blocked on permission until answered, also across a settled run", async () => {

@@ -556,21 +556,20 @@ function buildAcpSpeechModelsCatalog(): Record<string, unknown> {
  * Bridge an ExtensionUIContext form to ACP `unstable_createElicitation`.
  *
  * `dialogOptions.signal` short-circuits the elicitation if it is already
- * aborted and races the in-flight request against the abort event. The SDK
- * exposes no `cancel_elicitation` surface for form-mode elicitations
- * (`unstable_completeElicitation` is URL-mode only), so the ACP request itself
- * keeps running on the client side until the user dismisses it — but
- * resolving the local promise unblocks the caller (matches the RPC mode
- * pattern in `requestRpcEditor`). The abort listener is removed once the
+ * aborted and races the in-flight request against the abort event. The
+ * elicitation is sent cancellable, so an abort or a timeout both cancel the
+ * client's dialog over the wire (`$/cancel_request`) instead of leaving it
+ * standing while the caller moves on. The abort listener is removed once the
  * elicitation settles so that callers which reuse the same signal across many
  * elicitations don't accumulate listeners and trip Node's `MaxListeners`
  * warning.
  *
  * `dialogOptions.timeout` mirrors `RpcExtensionUIContext.#createDialogPromise`:
- * when the timer fires before the client responds, `onTimeout` is invoked and
- * the caller's promise resolves to the stub fallback. Late SDK responses that
- * arrive after abort/timeout — both rejections and successful `accept`s —
- * are dropped silently (no `logger.warn`) to keep operator logs clean.
+ * when the timer fires before the client responds, `onTimeout` is invoked, the
+ * client dialog is cancelled, and the caller's promise resolves to the stub
+ * fallback. Late SDK responses that arrive after abort/timeout — both
+ * rejections and successful `accept`s — are dropped silently (no
+ * `logger.warn`) to keep operator logs clean.
  *
  * A client that rejects the request (JSON-RPC error, unrenderable schema,
  * closed transport) rejects the returned promise with that error as `cause`:
@@ -593,11 +592,23 @@ async function elicitFormFromAcpClient(
 	const { promise, resolve, reject } = Promise.withResolvers<CreateElicitationResponse | undefined>();
 	let settled = false;
 	let timeoutId: NodeJS.Timeout | undefined;
+	const elicitation = connection.unstable_createElicitationWithCancel({
+		mode: "form",
+		sessionId,
+		message,
+		requestedSchema: {
+			type: "object",
+			properties,
+			required,
+		},
+	});
 	const settle = (done: () => void) => {
 		if (settled) return;
 		settled = true;
 		clearTimeout(timeoutId);
 		signal?.removeEventListener("abort", onAbort);
+		// Tell the client to close the dialog; a no-op once the request settled.
+		elicitation.cancel();
 		done();
 	};
 	const finish = (value: CreateElicitationResponse | undefined) => settle(() => resolve(value));
@@ -621,24 +632,13 @@ async function elicitFormFromAcpClient(
 		// loop alive on the happy path.
 		timeoutId.unref();
 	}
-	connection
-		.unstable_createElicitation({
-			mode: "form",
-			sessionId,
-			message,
-			requestedSchema: {
-				type: "object",
-				properties,
-				required,
-			},
-		})
-		.then(finish, error => {
-			// Caller may already have moved on via abort/timeout; suppress noise.
-			if (settled) return;
-			logger.warn("ACP elicitation failed", { acpSessionId: sessionId, method, error });
-			const reason = error instanceof Error ? error.message : String(error);
-			settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
-		});
+	elicitation.promise.then(finish, error => {
+		// Caller may already have moved on via abort/timeout; suppress noise.
+		if (settled) return;
+		logger.warn("ACP elicitation failed", { acpSessionId: sessionId, method, error });
+		const reason = error instanceof Error ? error.message : String(error);
+		settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
+	});
 	const response = await promise;
 	if (!response) return undefined;
 	if (isAcceptedElicitation(response) && response.content) return response.content;

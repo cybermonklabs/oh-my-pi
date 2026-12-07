@@ -1124,6 +1124,85 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([]);
 	});
 
+	it("keeps the reserve-bound model after an unanswered deadline, then falls back on depletion without asking", async () => {
+		let health: ModelUsageHealth = reserveUsage();
+		stubAnthropicUsage(h.registry, () => health);
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: { ...RESERVE_CONFIRM, "retry.usageReserveConfirmTimeout": 1 },
+		});
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice") notices.push(event.message);
+		});
+		let confirmationSignal: AbortSignal | undefined;
+		const confirm = vi.fn((_confirmation: unknown, signal: AbortSignal) => {
+			confirmationSignal = signal;
+			return Promise.withResolvers<boolean>().promise;
+		});
+		session.setUsageFallbackConfirmer(confirm);
+
+		// Exercise the native unreferenced sleepLong deadline together with a signal-deaf
+		// confirmer. The disabled and month-long deadline cases below use deterministic time.
+		await turn(session, "Keep working on the primary if nobody answers");
+		expect(confirmationSignal?.aborted).toBe(true);
+		expect(requested).toEqual([SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(notices.some(message => message.includes("Nobody answered the reserve prompt"))).toBe(true);
+
+		await turn(session, "Use the already-approved reserve");
+		expect(confirm).toHaveBeenCalledTimes(1);
+		health = { state: "depleted", accounts: [account(1, "depleted", { selected: true, remainingFraction: 0 })] };
+		await turn(session, "Fall back once the plan is depleted");
+		expect(requested).toEqual([SONNET, SONNET, MINI]);
+		expect(confirm).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
+		{ name: "by default", timeout: undefined },
+		{ name: "when explicitly disabled", timeout: 0 },
+		{ name: "with a month-long deadline", timeout: 2_592_000 },
+	])("keeps waiting for the reserve answer $name", async ({ timeout }) => {
+		stubAnthropicUsage(h.registry, reserveUsage);
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: {
+				...RESERVE_CONFIRM,
+				...(timeout === undefined ? {} : { "retry.usageReserveConfirmTimeout": timeout }),
+			},
+		});
+		const answer = Promise.withResolvers<boolean>();
+		const opened = Promise.withResolvers<void>();
+		let confirmationSignal: AbortSignal | undefined;
+		session.setUsageFallbackConfirmer((_confirmation, signal) => {
+			confirmationSignal = signal;
+			opened.resolve();
+			return answer.promise;
+		});
+		const notices: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "notice") notices.push(event.message);
+		});
+
+		vi.useFakeTimers();
+		const pending = session.prompt("Wait for a person to choose the fallback");
+		try {
+			await opened.promise;
+			// An overflowing month-long timer would have expired long before this.
+			vi.advanceTimersByTime(5 * 60_000);
+			for (let i = 0; i < 50; i++) await Promise.resolve();
+			expect(confirmationSignal?.aborted).toBe(false);
+			expect(requested).toEqual([]);
+			expect(notices.filter(message => message.includes("Nobody answered the reserve prompt"))).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+			answer.resolve(true);
+			await pending;
+			await session.waitForRunEnd();
+		}
+		expect(requested).toEqual([MINI]);
+	});
+
 	it("defers usage fallback for a queued steer until the active stream finishes", async () => {
 		const streamStarted = Promise.withResolvers<void>();
 		const firstReply = Promise.withResolvers<string>();

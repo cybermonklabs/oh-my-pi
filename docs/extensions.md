@@ -1065,6 +1065,13 @@ before and performs no extra syscalls.
 
 `ctx.ui` implements the `ExtensionUIContext` interface. Support differs by mode.
 
+In interactive mode, the dialog on screen reports the run as blocked, using
+its own question or approval text. Queued dialogs take over that report when
+the preceding dialog settles; a tool that continues after approval does not
+keep the run blocked. This report belongs to the dialog, so changing the viewed
+agent or rebuilding its transcript does not clear it. Dialog waits are not
+persisted and are not session events on the RPC wire.
+
 ### Interactive mode (`extension-ui-controller.ts`)
 
 Supported:

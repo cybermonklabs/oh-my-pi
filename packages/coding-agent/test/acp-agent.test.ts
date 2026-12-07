@@ -587,7 +587,12 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 			options.permissionHandler?.(request);
 			return { promise: Promise.resolve({ outcome: { outcome: "cancelled" } }), cancel: () => {} };
 		},
-		unstable_createElicitation: options.elicitationHandler,
+		unstable_createElicitationWithCancel: options.elicitationHandler
+			? (req: CreateElicitationRequest) => ({
+					promise: Promise.resolve(options.elicitationHandler!(req)),
+					cancel: () => {},
+				})
+			: undefined,
 		signal: abortController.signal,
 		closed: Promise.withResolvers<void>().promise,
 	} as unknown as AgentSideConnection;
@@ -2420,9 +2425,12 @@ describe("ACP elicitation bridge", () => {
 	function bridge(response: ElicitationReply, capabilities: ClientCapabilities = FORM_CAPABILITIES) {
 		const calls: CreateElicitationRequest[] = [];
 		const connection = {
-			unstable_createElicitation: async (req: CreateElicitationRequest) => {
+			unstable_createElicitationWithCancel: (req: CreateElicitationRequest) => {
 				calls.push(req);
-				return typeof response === "function" ? response(req) : response;
+				return {
+					promise: Promise.resolve().then(() => (typeof response === "function" ? response(req) : response)),
+					cancel: () => {},
+				};
 			},
 		} as unknown as AgentSideConnection;
 		return { ctx: createAcpExtensionUiContext(connection, () => "acp-session", capabilities), calls };
@@ -2436,6 +2444,31 @@ describe("ACP elicitation bridge", () => {
 
 	const submitted = (result: ExtensionAskDialogResult | undefined) =>
 		result?.kind === "submit" ? result.results : undefined;
+
+	it.each(["abort", "timeout"] as const)("cancels the client's form when its wait ends by %s", async reason => {
+		const cancel = vi.fn();
+		const connection = {
+			unstable_createElicitationWithCancel: () => ({
+				promise: never(),
+				cancel,
+			}),
+		} as unknown as AgentSideConnection;
+		const ctx = createAcpExtensionUiContext(connection, () => "session-abort", FORM_CAPABILITIES);
+		const abort = new AbortController();
+		if (reason === "timeout") vi.useFakeTimers();
+		const pending = ctx.confirm("Trust?", "startup", {
+			signal: abort.signal,
+			...(reason === "timeout" ? { timeout: 1 } : {}),
+		});
+		try {
+			if (reason === "abort") abort.abort();
+			else vi.advanceTimersByTime(1);
+			expect(await pending).toBe(false);
+			expect(cancel).toHaveBeenCalledTimes(1);
+		} finally {
+			if (reason === "timeout") vi.useRealTimers();
+		}
+	});
 
 	it("translates a recommended single-choice ask into one form", async () => {
 		const { ctx, calls } = bridge({ action: "accept", content: { q0: "Approach B" } });
