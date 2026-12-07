@@ -6,8 +6,14 @@
 
 - Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
 
+### Changed
+
+- `spawn(cmd, { subreaper: true })` on Linux now starts the subreaper as the leader of its own process group and session, as `detached: true` does, and `subreaper` with `detached: false` is refused on every platform. The new session has no controlling terminal, so such a command cannot open `/dev/tty`, and terminal job control (Ctrl-C, Ctrl-Z) and a terminal hangup (SIGHUP) no longer reach it directly; stop it with `kill()`, `signal` or `timeout`
+
 ### Fixed
 
+- Fixed `ChildProcess.kill()` and disposing a `ChildProcess` reporting the process's exit as an unhandled rejection when the process exits before anyone waits on it
+- Fixed a kill of a command run with `spawn(cmd, { subreaper: true })` (Linux, not `detached`) letting the command run on when the kill came while the subreaper was launching it. SIGSTOP does not end a fork in progress, and the stop signalled only the subreaper, so a command the fork added after the stop's last look survived the kill. The stop's freeze and kill now also reach the process group the subreaper leads, and Linux delivers a group signal to a child that a fork in progress adds. One gap remains: a command that leaves the group with `setsid()` or `setpgid()` (as coreutils `timeout` and job-control shells do) after its fork and before the kill escapes it, which needs another process to resume the frozen subreaper in that window
 - Retry `ECONNRESET` and related socket errno errors in `fetchWithRetry` even when the error message omits the errno name ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.8] - 2026-12-07
