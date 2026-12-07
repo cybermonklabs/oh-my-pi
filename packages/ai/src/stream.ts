@@ -258,12 +258,13 @@ export const __providerInFlightForTesting = {
 
 /**
  * How long a key an {@link ApiKeyResolver} resolved is sent as it is. omp's
- * OAuth refresher hands out an access token only while it has at least
- * `OAUTH_REFRESH_SKEW_MS` (60 s, `auth/refresh.ts`) of life left, a margin it
- * sizes for the trip to the provider and clock skew. Half of it is spent
- * between resolving and dispatching; the other half stays for what the margin
- * was sized for. Past it the chokepoint asks the resolver again, which returns
- * the same cached token when it is still good and refreshes it when not.
+ * OAuth refresher hands out an access token only while it has at least its
+ * provider's refresh window of life left (`oauthRefreshSkewMs`, 60 s by
+ * default, `auth/refresh.ts`), a margin it sizes for the trip to the provider
+ * and clock skew. Half of the default is spent between resolving and
+ * dispatching; the other half stays for what the margin was sized for. Past it
+ * the chokepoint asks the resolver again, which returns the same cached token
+ * when it is still good and refreshes it when not.
  */
 export const RESOLVED_CREDENTIAL_REUSE_MS = 30_000;
 
@@ -299,14 +300,16 @@ function resolvedCredentialOf(options: object | undefined): ResolvedCredential |
 
 /**
  * `options` carrying `credential` as it now stands; the same object while
- * nothing in it changed. All three fields are compared: a refresh can move a
- * bearer to another organization or residency without changing the bearer or
- * its row, and the provider builds its host, organization and upstream from
- * the identity alone.
+ * nothing in it changed. The bearer, its row and its OAuth identity are all
+ * compared: a refresh can move a bearer to another organization or residency
+ * without changing the bearer or its row, and the provider builds its host,
+ * organization and upstream from the identity alone. The requested service
+ * tier is withheld while the credential does not offer it, so a refresh that
+ * moves the request to a credential that does offer it sends it again.
  */
 function withCurrentCredential<TOptions extends object>(options: TOptions, credential: ResolvedCredential): TOptions {
 	const current = options as Partial<
-		Pick<ResolvedCredential, "apiKey" | "credentialId" | "oauthIdentity"> & Pick<StreamOptions, "serviceTier">
+		Pick<ResolvedCredential, "apiKey" | "credentialId" | "oauthIdentity"> & Pick<SimpleStreamOptions, "serviceTier">
 	>;
 	const serviceTier = credential.serviceTierUnavailable ? undefined : current.serviceTier;
 	if (
@@ -317,7 +320,8 @@ function withCurrentCredential<TOptions extends object>(options: TOptions, crede
 	) {
 		return options;
 	}
-	// Every options type that reaches the chokepoint carries these three fields.
+	// Every options type that reaches the chokepoint carries the three credential
+	// fields; `serviceTier` keeps its value or becomes `undefined`.
 	const refreshed = {
 		...options,
 		apiKey: credential.apiKey,

@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Remote memory completions do not send if provider access is revoked while dispatch is paused.
+- Remote memory completions and embeddings do not send, and end without retrying, if provider access is revoked while dispatch is paused.
 
 ## [19.4.8] - 2026-12-07
 

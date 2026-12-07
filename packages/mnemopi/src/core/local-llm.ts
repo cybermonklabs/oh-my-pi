@@ -219,8 +219,15 @@ export async function callRemoteLlm(
 	});
 	const hold = activeDispatchHold();
 	const send = options.fetch ?? fetch;
+	// A refusal is the host's policy, not a network failure: aborting the
+	// request ends fetchWithRetry at once instead of retrying it with backoff.
+	const refused = new AbortController();
 	const fetchImpl = fetchBehindHold((input, init) => {
-		if (activeLlmOptions()?.allowRemote?.() === false) throw new Error("Remote LLM is not allowed");
+		if (activeLlmOptions()?.allowRemote?.() === false) {
+			const error = new Error("Remote LLM is not allowed");
+			refused.abort(error);
+			throw error;
+		}
 		return send(input, init);
 	}, hold);
 	try {
@@ -242,7 +249,7 @@ export async function callRemoteLlm(
 				method: "POST",
 				headers,
 				body,
-				signal: AbortSignal.timeout(60000),
+				signal: AbortSignal.any([refused.signal, AbortSignal.timeout(60000)]),
 				fetch: fetchImpl,
 			});
 			if (res.status === 401) {

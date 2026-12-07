@@ -180,6 +180,8 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 
 		expect(await pending).toBeNull();
 		expect(sent).toEqual([]);
+		// Refused, the request ends: a retry would ask the hold again.
+		expect(holdCalls).toBe(2);
 	});
 
 	it("holds a remote embedding until the hold opens", async () => {
@@ -210,6 +212,46 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 		const rows = await pending;
 		expect(rows?.map(row => Array.from(row))).toEqual([[1, 2, 3]]);
 		expect(sent).toEqual([false]);
+	});
+
+	it("rechecks embedding permission after the final hold opens", async () => {
+		const g = gate();
+		let allowed = true;
+		let holdCalls = 0;
+		const sent: boolean[] = [];
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				sent.push(g.closed);
+				const { input } = (await request.json()) as { input: string[] };
+				return Response.json({ data: input.map(() => ({ embedding: [1, 2, 3] })) });
+			},
+		});
+		servers.push(server);
+		const memory = memoryWith({
+			embeddings: {
+				model: "openai/text-embedding-3-small",
+				apiUrl: server.url.href,
+				apiKey: "sk-test",
+				allowRemote: () => allowed,
+			},
+			beforeDispatch: () => {
+				// The pre-deadline hold was open; pause only at the final transport hold.
+				if (++holdCalls === 2) g.close();
+				return g.hold();
+			},
+		});
+
+		const pending = withMnemopiRuntimeOptions(memory.runtimeOptions, () => embed(["revoked memory"]));
+		await g.parked;
+		allowed = false;
+		g.open();
+
+		expect(await pending).toBeNull();
+		expect(sent).toEqual([]);
+		// Refused, the request ends: a retry would ask the hold again.
+		expect(holdCalls).toBe(2);
 	});
 
 	it("ends a recall's held query embedding on the recall's own signal, without sending it", async () => {

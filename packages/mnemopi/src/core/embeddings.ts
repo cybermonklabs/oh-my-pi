@@ -567,14 +567,17 @@ async function embedApiBatch(
 		...(sendInputType() ? { input_type: role === "query" ? "query" : "passage" } : {}),
 	});
 	const hold = activeDispatchHold();
-	const beforeDispatch = Object.assign(
-		async () => {
-			await hold?.();
-			if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
-		},
-		{ isClosed: () => hold?.isClosed?.() === true },
-	);
-	const fetchImpl = fetchBehindHold(fetch, beforeDispatch);
+	// A refusal is the host's policy, not a network failure: aborting the
+	// request ends fetchWithRetry at once instead of retrying it with backoff.
+	const refused = new AbortController();
+	const fetchImpl = fetchBehindHold((input, init) => {
+		if (allowRemote?.(baseUrl) === false) {
+			const error = new Error("Remote embedding provider is not allowed");
+			refused.abort(error);
+			throw error;
+		}
+		return fetch(input, init);
+	}, hold);
 	try {
 		// withAuth re-resolves the key on 401 (force-refresh, then sibling
 		// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
@@ -591,16 +594,12 @@ async function embedApiBatch(
 			if (key !== "") {
 				headers.Authorization = `Bearer ${key}`;
 			}
+			const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR);
 			const res = await fetchWithRetry(`${baseUrl.replace(/\/+$/, "")}/embeddings`, {
 				method: "POST",
 				headers,
 				body,
-				signal: signal
-					? AbortSignal.any([
-							signal,
-							AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR),
-						])
-					: AbortSignal.timeout(REQUEST_TIMEOUT_BASE_MS + chars * REQUEST_TIMEOUT_MS_PER_CHAR),
+				signal: AbortSignal.any(signal ? [signal, refused.signal, timeout] : [refused.signal, timeout]),
 				maxAttempts: 3,
 				defaultDelayMs: attempt => 2 ** attempt * 1000,
 				shouldRetryResponse: (_response, detail) => !OVERSIZE_INPUT_PATTERN.test(detail),
