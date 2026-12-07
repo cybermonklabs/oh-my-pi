@@ -2142,6 +2142,73 @@ function nativeSharedRecordFiles(fixtureId: string): Record<string, string> {
 	};
 }
 
+/**
+ * node_modules/dual/shared.js, a script under test with no import or export
+ * declaration, no global require() call and no exports member, which a walk
+ * classes by the edge that reaches it. dual has no "type", and its "module"
+ * entry, esm.js, imports shared.js by the relative path "./shared.js".
+ * esm-user.ts imports "dual", so that its walk reaches esm.js on the
+ * package's ESM branch and classes shared.js as an ES module. cjs-user.ts
+ * imports "dual/shared.js", which is not that entry, and helper.cjs, which
+ * requires "dual/shared.js", so that its walk classes shared.js as CommonJS.
+ * Both walks count the file as a package dependency, and a tagged load of
+ * either entry tags it. shared.js exports nothing: it logs "commonjs
+ * context" when the loader's CommonJS evaluator runs it, and "es record"
+ * when Bun's module loader does. esm-user.ts exports the module of shared.js
+ * as esm.js's import got it, as `imported`; cjs-user.ts exports it as its
+ * import got it, as `imported`, and as helper.cjs's require got it, as
+ * `required`. With `heldCommonJsUser`, cjs-user.ts publishes both and holds
+ * ({@link heldEntry}). With `esmUserRequires`, esm-user.ts exports
+ * requireShared, its Bun `require("dual/shared.js")`, which leaves its
+ * walk's class of shared.js as esm.js's import set it.
+ *
+ * Bun runs only the first registered load hook whose filter matches a path,
+ * the hooks stay for the process, and each filter matches exact real paths.
+ * Each row writes its own fixture with {@link writePackage}, which makes a
+ * new directory, so no hook of an earlier row matches its files, and the
+ * row's first walk registers the first hook for its shared.js.
+ */
+function splitKindFiles(
+	fixtureId: string,
+	options: { readonly heldCommonJsUser?: boolean; readonly esmUserRequires?: boolean } = {},
+): Record<string, string> {
+	const commonJsUserLines = [
+		'import * as shared from "dual/shared.js";',
+		'import helper from "./helper.cjs";',
+		"export const imported = shared;",
+		"export const required = helper.shared;",
+	];
+	return {
+		"package.json": rootPackageJson("split-kind"),
+		"node_modules/dual/package.json": JSON.stringify({ name: "dual", version: "1.0.0", module: "./esm.js" }),
+		"node_modules/dual/esm.js": ['import * as shared from "./shared.js";', "export { shared };"].join("\n"),
+		"node_modules/dual/shared.js": recordEvaluation(
+			fixtureId,
+			'typeof arguments === "object" ? "commonjs context" : "es record"',
+		),
+		"helper.cjs": 'exports.shared = require("dual/shared.js");',
+		"esm-user.ts": [
+			'import { shared } from "dual";',
+			"export const imported = shared;",
+			...(options.esmUserRequires ? ['export function requireShared() { return require("dual/shared.js"); }'] : []),
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n"),
+		"cjs-user.ts": options.heldCommonJsUser
+			? heldEntry(fixtureId, commonJsUserLines, "imported, required")
+			: [...commonJsUserLines, ENTRY_DEFAULT_EXPORT].join("\n"),
+	};
+}
+
+/**
+ * The record of shared.js ({@link splitKindFiles}) behind a module that a
+ * reach got: the `module.exports` of a CommonJS context, which the namespace
+ * of its object module holds as its default; else the module itself, the
+ * namespace of an ES record, which a `require` of that record gives too.
+ */
+function sharedRecord(got: unknown): unknown {
+	return isRecord(got) && "default" in got ? got.default : got;
+}
+
 describe("one legacy extension load evaluates each source file once", () => {
 	describe("a file two imports reach", () => {
 		it("evaluates once a file that a relative import and a package-name import reach", async () => {
@@ -6640,6 +6707,380 @@ describe("one legacy extension load evaluates each source file once", () => {
 				all.length,
 				`${noThirdRecord}: host code's import(), index.ts's load and second.ts's load may evaluate g.ts once each at most, and no other reach may evaluate it; ${observed}`,
 			).toBeLessThanOrEqual(3);
+		});
+	});
+
+	describe("a file that an earlier load's walk classes as an ES module and a later tagged load's walk classes as CommonJS, which the later load imports and requires", () => {
+		// "When one load reaches a source file of the extension in two or more of
+		// these ways, Oh My Pi gives every reach of that file in that load one
+		// module record: an import that gets the load's `?mtime=` tag, an import
+		// that does not, and a `require()`."
+		// The row's paths are its own (splitKindFiles), so esm-user.ts's walk, the
+		// row's first, registers the first hook for shared.js: an ES module hook.
+		// Predicted at 445a9ceedcf9: fails at the check that cjs-user.ts's load
+		// evaluates shared.js once: it evaluates it twice, an "es record" and a
+		// "commonjs context". Bun runs only the first hook whose filter matches
+		// the path, so the load's tagged import gets an ES record from
+		// esm-user.ts's hook, and helper.cjs's require gets the load's CommonJS
+		// context. The check before it passes.
+		// Predicted at d23523483a7a: fails at the same check, the same way.
+		it("gives a tagged load whose walk classes a file as CommonJS one record of it through its import and its require, when an earlier load's walk classed the file as an ES module", async () => {
+			const { oneRecord, taggedOnce } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(splitKindFiles("I101")));
+			const start = evaluations("I101").length;
+
+			// esm-user.ts's walk reaches shared.js on dual's ESM branch and classes it as an ES module; its load tags the file.
+			const { result: first, added: byFirst } = await counting("I101", () =>
+				loadRecord(path.join(dir, "esm-user.ts")),
+			);
+			// cjs-user.ts's walk classes shared.js as CommonJS; its load tags the file, imports it, and requires it through helper.cjs.
+			const { result: second, added: bySecond } = await counting("I101", () =>
+				loadRecord(path.join(dir, "cjs-user.ts")),
+			);
+
+			const all = evaluations("I101").slice(start);
+			const firstRecord = sharedRecord(first.imported);
+			const importRecord = sharedRecord(second.imported);
+			const requireRecord = sharedRecord(second.required);
+			const observed = `cjs-user.ts's import of shared.js got ${observedObject(importRecord, { "esm-user.ts's record": firstRecord })} and helper.cjs's require ${observedObject(requireRecord, { "the record of cjs-user.ts's import": importRecord, "esm-user.ts's record": firstRecord })}; evaluations of shared.js: ${JSON.stringify(all)}`;
+			expect(
+				byFirst,
+				`${taggedOnce}: esm-user.ts's load, which tags shared.js, must evaluate it once; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				bySecond,
+				`${taggedOnce}: cjs-user.ts's load, which tags shared.js, must evaluate it once, for its own record; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				requireRecord,
+				`${oneRecord}: in cjs-user.ts's load, helper.cjs's require of shared.js got another record than the load's tagged import of it; ${observed}`,
+			).toBe(importRecord);
+			expect(
+				importRecord,
+				`${oneRecord}: cjs-user.ts's load got esm-user.ts's load's record of shared.js instead of its own; ${observed}`,
+			).not.toBe(firstRecord);
+			expect(
+				all,
+				`${taggedOnce}: the two tagged loads must evaluate shared.js once each, and no other reach may evaluate it; ${observed}`,
+			).toHaveLength(2);
+		});
+	});
+
+	describe("a file that an earlier reload: false load's walk classes as an ES module and a later reload: false load's walk classes as CommonJS, which the later load imports and requires", () => {
+		// "When one load reaches a source file of the extension in two or more of
+		// these ways, Oh My Pi gives every reach of that file in that load one
+		// module record: an import that gets the load's `?mtime=` tag, an import
+		// that does not, and a `require()`."
+		// The row's paths are its own (splitKindFiles), so esm-user.ts's walk, the
+		// row's first, registers the first hook for shared.js: an ES module hook.
+		// Predicted at 445a9ceedcf9: fails at the check that cjs-user.ts's load
+		// evaluates shared.js at most once: it evaluates it twice, an "es record"
+		// and a "commonjs context". Its import carries the untagged marker, as
+		// its walk marks each CommonJS file of its graph, and esm-user.ts's hook
+		// serves that key as a second ES record; helper.cjs's require gets the
+		// untagged CommonJS context. The check before it passes.
+		// Predicted at d23523483a7a: fails at the next check, that helper.cjs's
+		// require gets the record of cjs-user.ts's import: the import, by the
+		// file's plain path, gets esm-user.ts's ES record, and the require gets
+		// the untagged CommonJS context, the load's one evaluation. The checks
+		// before it pass.
+		it("gives a reload: false load whose walk classes a file as CommonJS one record of it through its import and its require, when an earlier reload: false load's walk classed the file as an ES module", async () => {
+			const { oneRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(splitKindFiles("I102")));
+			const start = evaluations("I102").length;
+
+			// esm-user.ts's reload: false walk classes shared.js as an ES module and counts it as a package dependency; esm.js's import reaches it by its plain path.
+			const { result: first, added: byFirst } = await counting("I102", () =>
+				loadUntaggedRecord(path.join(dir, "esm-user.ts")),
+			);
+			// cjs-user.ts's reload: false walk classes shared.js as CommonJS; its load imports it and requires it through helper.cjs.
+			const { result: second, added: bySecond } = await counting("I102", () =>
+				loadUntaggedRecord(path.join(dir, "cjs-user.ts")),
+			);
+
+			const all = evaluations("I102").slice(start);
+			const firstRecord = sharedRecord(first.imported);
+			const importRecord = sharedRecord(second.imported);
+			const requireRecord = sharedRecord(second.required);
+			const observed = `cjs-user.ts's import of shared.js got ${observedObject(importRecord, { "esm-user.ts's record": firstRecord })} and helper.cjs's require ${observedObject(requireRecord, { "the record of cjs-user.ts's import": importRecord, "esm-user.ts's record": firstRecord })}; evaluations of shared.js: ${JSON.stringify(all)}`;
+			expect(
+				byFirst,
+				`${oneRecord}: esm-user.ts's reload: false load, the first to reach shared.js, must evaluate it once; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				bySecond.length,
+				`${oneRecord}: cjs-user.ts's reload: false load evaluated shared.js more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				requireRecord,
+				`${oneRecord}: in cjs-user.ts's reload: false load, helper.cjs's require of shared.js got another record than the load's import of it; ${observed}`,
+			).toBe(importRecord);
+		});
+	});
+
+	describe("a file that a held tagged load's walk classes as CommonJS and a later reload: false load's walk classes as an ES module, which the later load imports while the held load is in flight", () => {
+		// "When one load reaches a source file of the extension in two or more of
+		// these ways, Oh My Pi gives every reach of that file in that load one
+		// module record" "Only a call through an excluded, unowned function uses
+		// the record of the one load that tags its target, or of the load that
+		// started first."
+		// The row's paths are its own (splitKindFiles), so cjs-user.ts's walk, the
+		// row's first, registers the first hook for shared.js: a CommonJS hook.
+		// Predicted at 445a9ceedcf9: fails at the check that esm-user.ts's load
+		// got a record of shared.js that is not cjs-user.ts's: esm.js's import, by
+		// the file's plain path, goes to cjs-user.ts's CommonJS hook, which gives
+		// a plain path the context of the in-flight load that tags the file,
+		// cjs-user.ts's, and esm-user.ts's load evaluates nothing. The checks
+		// before it pass.
+		// Predicted at d23523483a7a: fails at the same check, the same way.
+		it("gives a reload: false load whose walk classes a file as an ES module its own record of it, not the record of a held load whose walk classed the file as CommonJS first and which tags it", async () => {
+			const { oneRecord, taggedOnce } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(splitKindFiles("I103", { heldCommonJsUser: true })));
+			const start = evaluations("I103").length;
+
+			// cjs-user.ts's walk classes shared.js as CommonJS; its load tags the file, imports it, requires it through helper.cjs, and holds at its top-level await.
+			const { result: held, added: byHeld } = await counting("I103", () =>
+				holdLoad("I103", path.join(dir, "cjs-user.ts")),
+			);
+			let first: Record<string, unknown>;
+			let byFirst: string[];
+			try {
+				// esm-user.ts's reload: false walk classes shared.js as an ES module and counts it as a package dependency; esm.js's import reaches it by its plain path while cjs-user.ts's load holds.
+				({ result: first, added: byFirst } = await counting("I103", () =>
+					loadUntaggedRecord(path.join(dir, "esm-user.ts")),
+				));
+			} finally {
+				held.release();
+			}
+			const second = await held.settled;
+
+			const all = evaluations("I103").slice(start);
+			const heldRecord = sharedRecord(held.pending.imported);
+			const requireRecord = sharedRecord(held.pending.required);
+			const firstRecord = sharedRecord(first.imported);
+			const observed = `in cjs-user.ts's load, helper.cjs's require of shared.js got ${observedObject(requireRecord, { "the record of cjs-user.ts's import": heldRecord })}; esm-user.ts's import got ${observedObject(firstRecord, { "cjs-user.ts's record": heldRecord })}; evaluations of shared.js: ${JSON.stringify(all)}`;
+			expect(
+				byHeld,
+				`${taggedOnce}: cjs-user.ts's load, which tags shared.js, must evaluate it once; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				requireRecord,
+				`${oneRecord}: in cjs-user.ts's load, helper.cjs's require of shared.js got another record than the load's tagged import of it; ${observed}`,
+			).toBe(heldRecord);
+			expect(
+				byFirst.length,
+				`${oneRecord}: esm-user.ts's reload: false load evaluated shared.js more than once; ${observed}`,
+			).toBeLessThanOrEqual(1);
+			expect(
+				firstRecord,
+				`${oneRecord}: esm-user.ts's reload: false load got the record of cjs-user.ts's load, which tags shared.js and was in flight, instead of its own; ${observed}`,
+			).not.toBe(heldRecord);
+			expect(
+				sharedRecord(second.imported),
+				`${oneRecord}: cjs-user.ts's import changed records when its await settled; ${observed}`,
+			).toBe(heldRecord);
+			expect(
+				all.length,
+				`${oneRecord}: cjs-user.ts's load and esm-user.ts's load may evaluate shared.js once each at most, and no other reach may evaluate it; ${observed}`,
+			).toBeLessThanOrEqual(2);
+		});
+	});
+
+	describe("a file that an earlier load's walk classes as CommonJS and a later tagged load's walk classes as an ES module", () => {
+		// "In one extension load, Oh My Pi evaluates each source file of the
+		// extension once, however the load reaches it" "Oh My Pi gives every
+		// reach of that file in that load one module record: an import that gets
+		// the load's `?mtime=` tag, an import that does not, and a `require()`."
+		// The row's paths are its own (splitKindFiles), so cjs-user.ts's walk, the
+		// row's first, registers the first hook for shared.js: a CommonJS hook.
+		// Predicted at 445a9ceedcf9: fails at the check that esm-user.ts's load
+		// loads: it rejects with "Missing graph-owned CommonJS definition:
+		// <dir>/node_modules/dual/shared.js". esm.js's tagged import goes to
+		// cjs-user.ts's CommonJS hook, and esm-user.ts's walk prepared no
+		// CommonJS definition of the file. The check before it passes.
+		// Predicted at d23523483a7a: fails at the same check, the same way.
+		it("loads a tagged load whose walk classes a file as an ES module, and gives its import and its require of the file one record of its own, when an earlier load's walk classed the file as CommonJS", async () => {
+			const { oneRecord, ownedRecord, taggedOnce } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(splitKindFiles("I104", { esmUserRequires: true })));
+			const start = evaluations("I104").length;
+
+			// cjs-user.ts's walk classes shared.js as CommonJS; its load tags the file, imports it, and requires it through helper.cjs.
+			const { result: first, added: byFirst } = await counting("I104", () =>
+				loadRecord(path.join(dir, "cjs-user.ts")),
+			);
+			// esm-user.ts's walk classes shared.js as an ES module; its load tags the file and imports it through esm.js.
+			const { result: outcome, added: bySecond } = await counting("I104", () =>
+				loadRecord(path.join(dir, "esm-user.ts")).then(
+					mod => ({ mod, error: undefined }),
+					(error: unknown) => ({ mod: undefined, error }),
+				),
+			);
+			expect(
+				byFirst,
+				`${taggedOnce}: cjs-user.ts's load, which tags shared.js, must evaluate it once; evaluations of shared.js: ${JSON.stringify(evaluations("I104").slice(start))}`,
+			).toHaveLength(1);
+			expect(
+				outcome.error === undefined ? "loaded" : String(outcome.error),
+				`${oneRecord}: esm-user.ts's tagged load, whose walk classes shared.js as an ES module, must load, so that its reaches of the file get a record; evaluations of shared.js: ${JSON.stringify(evaluations("I104").slice(start))}`,
+			).toBe("loaded");
+			const second = outcome.mod;
+			assert(second, `${oneRecord}: esm-user.ts's load returned no module`);
+			// esm-user.ts's load reaches shared.js once more, by its own require.
+			const { result: required, added: byRequire } = await counting("I104", async () =>
+				callReach(second, "requireShared"),
+			);
+
+			const all = evaluations("I104").slice(start);
+			const firstRecord = sharedRecord(first.imported);
+			const importRecord = sharedRecord(second.imported);
+			const requireRecord = sharedRecord(required);
+			const observed = `esm-user.ts's import of shared.js got ${observedObject(importRecord, { "cjs-user.ts's record": firstRecord })} and its require ${observedObject(requireRecord, { "the record of esm-user.ts's import": importRecord, "cjs-user.ts's record": firstRecord })}; evaluations of shared.js: ${JSON.stringify(all)}`;
+			expect(
+				bySecond,
+				`${taggedOnce}: esm-user.ts's load, which tags shared.js, must evaluate it once, for its own record; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				importRecord,
+				`${oneRecord}: esm-user.ts's load got cjs-user.ts's load's record of shared.js instead of its own; ${observed}`,
+			).not.toBe(firstRecord);
+			expect(
+				requireRecord,
+				`${ownedRecord}: esm-user.ts's own require of shared.js got another record than its tagged import; ${observed}`,
+			).toBe(importRecord);
+			expect(
+				byRequire,
+				`${ownedRecord}: esm-user.ts's own require of shared.js evaluated it again; ${observed}`,
+			).toEqual([]);
+			expect(
+				all,
+				`${taggedOnce}: the two tagged loads must evaluate shared.js once each, and no other reach may evaluate it; ${observed}`,
+			).toHaveLength(2);
+		});
+	});
+
+	describe("a file whose plain-path ES record an earlier reload: false load made, which a later tagged load's walk classes as CommonJS, and which host code then imports and requires", () => {
+		// "Only a call through an excluded, unowned function uses the record of the
+		// one load that tags its target, or of the load that started first. It
+		// makes no third record."
+		// The row's paths are its own (splitKindFiles), so esm-user.ts's walk, the
+		// row's first, registers the first hook for shared.js: an ES module hook.
+		// esm.js's import reaches the file by its plain path, so require.cache
+		// lists esm-user.ts's ES record of it under that path.
+		// Predicted at 445a9ceedcf9: fails at the check that host code's reaches
+		// evaluate nothing: its import() evaluates shared.js again, an "es
+		// record". cjs-user.ts's walk installs the first CommonJS hook for
+		// shared.js and keeps the plain path's entry, esm-user.ts's ES record, as
+		// a native CommonJS record. Its tagged load deletes that entry while in
+		// flight, which drops the record from Bun's ES module registry, and
+		// assigns it back when it ends: host code's require then gets
+		// esm-user.ts's record, and its import() a new one. The check before it
+		// passes.
+		// Predicted at d23523483a7a: passes: no load changes the plain path's
+		// entry, so host code's import() and require get esm-user.ts's record.
+		it("gives host code's import() and require of a file's plain path the record that an earlier reload: false load made of it, and evaluates nothing, after a tagged load whose walk classes the file as CommonJS", async () => {
+			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(splitKindFiles("I105")));
+			const shared = path.join(dir, "node_modules/dual/shared.js");
+			const start = evaluations("I105").length;
+
+			// esm-user.ts's reload: false walk classes shared.js as an ES module and counts it as a package dependency; esm.js's import reaches it by its plain path.
+			const { result: first, added: byFirst } = await counting("I105", () =>
+				loadUntaggedRecord(path.join(dir, "esm-user.ts")),
+			);
+			// cjs-user.ts's walk classes shared.js as CommonJS; its load tags the file, imports it, and requires it through helper.cjs.
+			const { added: bySecond } = await counting("I105", () => loadRecord(path.join(dir, "cjs-user.ts")));
+			// Host code imports shared.js's plain path, then requires it, while no load is in flight.
+			const { result: hostImported, added: byHostImport } = await counting("I105", () => hostImport(shared));
+			const { result: hostRequired, added: byHostRequire } = await counting("I105", async () => hostRequire(shared));
+
+			const all = evaluations("I105").slice(start);
+			const firstRecord = sharedRecord(first.imported);
+			const importRecord = sharedRecord(hostImported);
+			const requireRecord = sharedRecord(hostRequired);
+			const observed = `host code's import() of shared.js got ${observedObject(importRecord, { "esm-user.ts's record": firstRecord })} and its require ${observedObject(requireRecord, { "esm-user.ts's record": firstRecord, "the record of host code's import()": importRecord })}; evaluations of shared.js by cjs-user.ts's load: ${JSON.stringify(bySecond)}, in all: ${JSON.stringify(all)}`;
+			expect(
+				byFirst,
+				`${oneRecord}: esm-user.ts's reload: false load, the first to reach shared.js, must evaluate it once; ${observed}`,
+			).toHaveLength(1);
+			expect(
+				[...byHostImport, ...byHostRequire],
+				`${noThirdRecord}: host code's import() or require of shared.js's plain path, while no load was in flight, evaluated it; ${observed}`,
+			).toEqual([]);
+			expect(
+				importRecord,
+				`${noThirdRecord}: host code's import() of shared.js's plain path got another record than the one esm-user.ts's load made of that path; ${observed}`,
+			).toBe(firstRecord);
+			expect(
+				requireRecord,
+				`${noThirdRecord}: host code's require of shared.js's plain path got another record than the one esm-user.ts's load made of that path; ${observed}`,
+			).toBe(firstRecord);
+		});
+	});
+
+	describe("a file that a tagged load's walk classes as CommonJS by its own syntax, which an edit turns into an ES module before a reload", () => {
+		// "A reload in the same process still evaluates an edited file again."
+		// "After a reload, each of these calls to an edited file gets the edited
+		// export."
+		// The package has no "type", so every walk classes lib.js by its own
+		// syntax: CommonJS before the edit, an ES module after it. The first
+		// load's walk registers the first hook for lib.js, a CommonJS hook, and
+		// Bun keeps it for the process.
+		// Predicted at 445a9ceedcf9: fails at the check that the reload loads: it
+		// rejects with "Missing graph-owned CommonJS definition: <dir>/lib.js".
+		// The reload's walk classes lib.js as an ES module and prepares no
+		// CommonJS definition of it, and the reload's tagged import of lib.js
+		// goes to the first load's CommonJS hook. The checks before it pass.
+		// Predicted at d23523483a7a: fails at the same check, the same way.
+		it("reloads an extension whose file an edit turns from CommonJS into an ES module, and gives the reload's import and require of the file the edited module", async () => {
+			const { oneRecord, taggedOnce } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(
+				await writePackage({
+					"package.json": JSON.stringify({ name: "kind-edit", version: "1.0.0" }),
+					"lib.js": commonJsFileUnderTest("I106"),
+					"helper.cjs": 'exports.lib = require("./lib.js");',
+					"index.ts": [
+						'import { obj, version } from "./lib.js";',
+						'import helper from "./helper.cjs";',
+						"export const direct = obj;",
+						"export const directVersion = version;",
+						"export const viaRequire = helper.lib.obj;",
+						"export const viaRequireVersion = helper.lib.version;",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+				}),
+			);
+			const entry = path.join(dir, "index.ts");
+			const reaches: Reaches = {
+				file: "lib.js",
+				tagged: 'index.ts\'s relative import "./lib.js"',
+				other: 'helper.cjs\'s require("./lib.js")',
+			};
+
+			// The first load's walk classes lib.js as CommonJS by its syntax; the load tags it, imports it, and requires it through helper.cjs.
+			const { result: first, added: byFirst } = await counting("I106", () => loadRecord(entry));
+			expect(
+				byFirst,
+				`${taggedOnce}: the first load must evaluate lib.js once: ${JSON.stringify(byFirst)}`,
+			).toHaveLength(1);
+			expect(
+				first.viaRequire,
+				`${oneRecord}: in the first load, ${reaches.other} got another lib.js object than ${reaches.tagged}: ${JSON.stringify(byFirst)}`,
+			).toBe(first.direct);
+			// The edit gives lib.js ES module syntax; the reload's walk classes it as an ES module, and the reload tags it, imports it, and requires it through helper.cjs.
+			await editFile(path.join(dir, "lib.js"), esmFileUnderTest("I106", "v2"));
+			const { result: outcome, added } = await counting("I106", () =>
+				loadRecord(entry).then(
+					mod => ({ mod, error: undefined }),
+					(error: unknown) => ({ mod: undefined, error }),
+				),
+			);
+			expect(
+				outcome.error === undefined ? "loaded" : String(outcome.error),
+				`R1, a reload in the same process evaluates an edited file again: the reload must load after the edit of lib.js; evaluations of lib.js in the reload: ${JSON.stringify(added)}`,
+			).toBe("loaded");
+			const second = outcome.mod;
+			assert(second, "the reload returned no module");
+			expectOneEditedModule(added, second, reaches);
 		});
 	});
 });
