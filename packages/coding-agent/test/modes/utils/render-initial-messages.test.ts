@@ -554,6 +554,7 @@ describe("UiHelpers.renderInitialMessages — extension sendMessage(display:true
 			initialChatRendered: false,
 			setToolUIContext: vi.fn(),
 			session: {
+				getAgentId: () => undefined,
 				messages,
 				extensionRunner: fakeRunner as unknown as ExtensionRunner,
 				buildTranscriptSessionContext: () => sessionManager.buildSessionContext(),

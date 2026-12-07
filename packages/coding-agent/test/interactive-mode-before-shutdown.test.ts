@@ -293,6 +293,7 @@ async function createShutdownHost() {
 			syncComposerShape() {},
 			syncExtensionLinks() {},
 			session: {
+				getAgentId: () => undefined,
 				extensionRunner: runner,
 				get isStreaming() {
 					return state.streaming;

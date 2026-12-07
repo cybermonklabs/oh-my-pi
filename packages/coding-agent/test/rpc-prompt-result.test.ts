@@ -73,6 +73,7 @@ async function extensionActions(
 ): Promise<ExtensionActions> {
 	const captured = Promise.withResolvers<ExtensionActions>();
 	const session = {
+		getAgentId: () => undefined,
 		extensionRunner: { initialize: captured.resolve, onError: () => {}, emit: async () => {} },
 		...members,
 	} as unknown as AgentSession;

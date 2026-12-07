@@ -82,6 +82,7 @@ function createMockSession(onPrompt: (ctx: PromptCtx) => void | Promise<void>, e
 	const session = {
 		...createSessionDefaults(),
 		state,
+		getAgentId: () => undefined,
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
 		extensionRunner: undefined,
