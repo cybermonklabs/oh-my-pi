@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+- `grep` of a file over 4 MiB that a URL scheme serves (such as `pr://…/diff/all`) streams it in 64 KiB reads, as it streams a host file, instead of holding a whole copy of the file for each call.
 
 ## [19.4.8] - 2026-12-07
 

@@ -7,17 +7,21 @@
  * synchronous refresh falls back to the row on failure; past hard TTL is a miss. Diff rows
  * are reused only while their probed live revision matches. Generations pinned by `/review`
  * are insert-only and expire by the hard TTL counted from when they were retained.
+ *
+ * Concurrent lookups of one row share one fetch, which no caller's AbortSignal reaches (an
+ * abort ends only that caller's wait). Warm reads of an unchanged stored row share one
+ * decoded copy while a caller holds its payload, so lookup results are read-only.
  */
 
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getGithubCacheDbPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { getGithubCacheDbPath, isEnoent, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import { defaultGhHost, parseRepoRef } from "./gh-common";
 import { cfgGithubCacheEnabled, cfgGithubCacheHardTtlSec, cfgGithubCacheSoftTtlSec } from "./settings";
-import { ToolAbortError } from "./tool-errors";
+import { ToolAbortError, throwIfAborted } from "./tool-errors";
 
 export type CacheKind = "issue" | "pr" | "pr-diff" | "mr" | "mr-diff" | "gl-issue";
 
@@ -326,6 +330,47 @@ function toView<T>(row: Row, label: string): CachedView<T> | null {
 	};
 }
 
+/**
+ * The shared decoded copy of a live row: a weak reference to its payload, the
+ * object every caller keeps while it uses the copy, and the `rowid` and
+ * `fetched_at` of the row it was decoded from.
+ */
+interface DecodedRow {
+	payload: WeakRef<object>;
+	stamp: { rowid: number; fetchedAt: number };
+}
+
+/**
+ * The decoded copy of each live row that {@link getCached} last returned, by
+ * row key (its {@link rowKey} columns joined by `|`). Warm reads of an unchanged
+ * row share it while a caller holds its payload: the entry refers to the payload
+ * weakly, and {@link decodedViews} keeps the rest of the copy exactly as long as
+ * the payload. A read takes it only while the row's `rowid` and `fetched_at`
+ * still match, so another process's write is seen; this process's writes drop
+ * the row's entry, and its invalidations drop every entry.
+ */
+const decodedRows = new Map<string, DecodedRow>();
+const decodedRowsCleanup = new FinalizationRegistry<{ key: string; ref: WeakRef<object> }>(({ key, ref }) => {
+	if (decodedRows.get(key)?.payload === ref) decodedRows.delete(key);
+});
+
+/** The whole decoded view of each shared payload; a `WeakMap` keeps it only while the payload is reachable. */
+const decodedViews = new WeakMap<object, CachedView<unknown>>();
+
+/** The shared payload each {@link keepSharedCopy} holder was built from. */
+const sharedCopyHolders = new WeakMap<object, unknown>();
+
+/** Keeps a lookup's shared decoded copy alive for as long as `holder`, an object built from it, is reachable. */
+export function keepSharedCopy<T extends object>(holder: T, shared: unknown): T {
+	sharedCopyHolders.set(holder, shared);
+	return holder;
+}
+
+/**
+ * Read a live row. Warm reads of an unchanged row return one shared decoded
+ * copy while a caller holds its payload, so the result is read-only. A payload
+ * that is not an object is returned unshared.
+ */
 export function getCached<T = unknown>(
 	repo: string,
 	kind: CacheKind,
@@ -334,10 +379,30 @@ export function getCached<T = unknown>(
 	authKey: string = DEFAULT_CACHE_AUTH_KEY,
 ): CachedView<T> | null {
 	return withDb("read", null, db => {
-		const row = db
-			.query(`SELECT * FROM github_view_cache WHERE ${KEY_WHERE}`)
-			.get(...rowKey({ repo, kind, number, includeComments, authKey })) as Row | undefined;
-		return row ? toView<T>(row, "payload") : null;
+		const key = rowKey({ repo, kind, number, includeComments, authKey });
+		const stamp = db.query(`SELECT rowid, fetched_at FROM github_view_cache WHERE ${KEY_WHERE}`).get(...key) as
+			| { rowid: number; fetched_at: number }
+			| undefined;
+		if (!stamp) return null;
+		const identity = key.join("|");
+		const decoded = decodedRows.get(identity);
+		if (decoded && decoded.stamp.rowid === stamp.rowid && decoded.stamp.fetchedAt === stamp.fetched_at) {
+			const shared = decoded.payload.deref();
+			const held = shared && decodedViews.get(shared);
+			if (held) return held as CachedView<T>;
+		}
+		const row = db.query(`SELECT rowid, * FROM github_view_cache WHERE ${KEY_WHERE}`).get(...key) as
+			| (Row & { rowid: number })
+			| undefined;
+		const view = row ? toView<T>(row, "payload") : null;
+		if (row && view && typeof view.payload === "object" && view.payload !== null) {
+			const payload: object = view.payload;
+			const ref = new WeakRef(payload);
+			decodedRows.set(identity, { payload: ref, stamp: { rowid: row.rowid, fetchedAt: row.fetched_at } });
+			decodedViews.set(payload, view);
+			decodedRowsCleanup.register(payload, { key: identity, ref });
+		}
+		return view;
 	});
 }
 
@@ -554,15 +619,17 @@ export function putCached<T = unknown>(input: PutCachedInput<T>): void {
 			input.sourceUrl ?? null,
 			input.revision ?? null,
 		);
+		decodedRows.delete(key.join("|"));
 		const summary = extractForgeIndexSummary(input.kind, input.number, input.payload);
 		if (summary) upsertForgeIndexRows(db, key[0], key[1], [summary], fetchedAt);
 		protectDbFiles();
 	});
 }
 
-/** Bump the invalidation epoch, then run a best-effort delete. */
+/** Bump the invalidation epoch and drop every shared decoded copy, then run a best-effort delete. */
 function invalidateRows(action: string, fn: (db: Database) => void): void {
 	invalidationEpoch++;
+	decodedRows.clear();
 	withDb(action, undefined, fn);
 }
 
@@ -618,6 +685,7 @@ export function invalidatePullRequestsForRepo(repo: string): void {
 /** Close and forget the connection so the next access reopens (possibly at a different DB path). */
 export function resetForTests(): void {
 	invalidationEpoch++;
+	decodedRows.clear();
 	try {
 		cachedDb?.close();
 	} catch {
@@ -634,9 +702,19 @@ export type FreshResult<T> = Pick<CachedView<T>, "rendered" | "sourceUrl" | "pay
 export interface CacheLookupOptions<T> extends Omit<RowKeyInput, "authKey"> {
 	/** Credential namespace for rows: omit only in storage tests; `null` bypasses the persistent cache. */
 	authKey?: string | null;
-	fetchFresh: () => Promise<FreshResult<T>>;
-	/** Live key identifying both the base and head revisions of a diff. */
-	fetchRevision?: () => Promise<string | undefined>;
+	/**
+	 * Fetches the live view. A lookup that concurrent calls share runs with no
+	 * signal; only an unshared fetch (cache disabled, no auth key, or a diff whose
+	 * revision probe failed) gets `signal`.
+	 */
+	fetchFresh: (signal?: AbortSignal) => Promise<FreshResult<T>>;
+	/**
+	 * Live key identifying both the base and head revisions of a diff. A call's own
+	 * probe gets `signal`; the probe that closes a shared fetch gets none.
+	 */
+	fetchRevision?: (signal?: AbortSignal) => Promise<string | undefined>;
+	/** The caller's signal. An abort ends this call's wait, never a shared fetch. */
+	signal?: AbortSignal;
 	settings?: Settings | undefined;
 	now?: number;
 }
@@ -659,9 +737,9 @@ export function resolveCacheTtl(settings?: Settings): { softMs: number; hardMs: 
 }
 
 /** Live diff revision, or undefined when the probe cannot identify one (aborts still throw). */
-async function probeRevision<T>(options: CacheLookupOptions<T>): Promise<string | undefined> {
+async function probeRevision<T>(options: CacheLookupOptions<T>, signal?: AbortSignal): Promise<string | undefined> {
 	try {
-		return await options.fetchRevision?.();
+		return await options.fetchRevision?.(signal);
 	} catch (err) {
 		if (err instanceof ToolAbortError) throw err;
 		logger.debug("github cache: diff revision probe failed; fetching live without cache", {
@@ -699,6 +777,45 @@ async function fetchAndStore<T>(
 	return { ...fresh, status, fetchedAt };
 }
 
+/**
+ * Lookups in flight, by row identity, the invalidation epoch they started in,
+ * and the diff revision they fetch, so concurrent misses and refreshes of one
+ * row run one fetch, a call that starts after an invalidation never joins a
+ * fetch from before it, and a call never gets the diff of a revision it did not
+ * probe. A lookup leaves the map once it settles, so a failure is never kept.
+ */
+const inflightLookups = new Map<string, Promise<CacheLookupResult<unknown>>>();
+
+/**
+ * Join the row's lookup in flight, or start it with no caller's signal, and
+ * wait for it under the caller's signal: an abort ends only this call.
+ */
+async function sharedFetchAndStore<T>(
+	options: CacheLookupOptions<T>,
+	authKey: string,
+	status: "miss" | "refreshed",
+	revision?: string,
+): Promise<CacheLookupResult<T>> {
+	throwIfAborted(options.signal);
+	const key = `${rowKey({ ...options, authKey }).join("|")}|${invalidationEpoch}|${revision ?? ""}`;
+	let lookup = inflightLookups.get(key) as Promise<CacheLookupResult<T>> | undefined;
+	if (!lookup) {
+		const started = fetchAndStore(options, authKey, status, revision);
+		inflightLookups.set(key, started);
+		const settled = () => {
+			if (inflightLookups.get(key) === started) inflightLookups.delete(key);
+		};
+		void started.then(settled, settled);
+		lookup = started;
+	}
+	try {
+		return await untilAborted(options.signal, lookup);
+	} catch (err) {
+		throwIfAborted(options.signal);
+		throw err;
+	}
+}
+
 /** Soft TTL for open issues/PRs: they can be merged, closed or reopened at any moment, often by the agent itself. */
 const OPEN_STATE_SOFT_TTL_MS = 15_000;
 
@@ -722,7 +839,7 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 	const authKey = options.authKey === undefined ? DEFAULT_CACHE_AUTH_KEY : options.authKey;
 
 	if (!ttl.enabled || authKey === null) {
-		return { ...(await options.fetchFresh()), status: "disabled", fetchedAt: now };
+		return { ...(await options.fetchFresh(options.signal)), status: "disabled", fetchedAt: now };
 	}
 
 	// Enforce the *configured* hard TTL against on-disk rows.
@@ -735,9 +852,9 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 		});
 
 	if ((kind === "pr-diff" || kind === "mr-diff") && options.fetchRevision) {
-		const revision = await probeRevision(options);
+		const revision = await probeRevision(options, options.signal);
 		if (revision === undefined) {
-			return { ...(await options.fetchFresh()), status: "miss", fetchedAt: Date.now() };
+			return { ...(await options.fetchFresh(options.signal)), status: "miss", fetchedAt: Date.now() };
 		}
 		let cached = getCached<T>(repo, kind, number, includeComments, authKey);
 		if (cached && (options.now ?? Date.now()) - cached.fetchedAt > ttl.hardMs) {
@@ -745,7 +862,7 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 			cached = null;
 		}
 		if (cached?.revision === revision) return fromCache(cached, "fresh");
-		return fetchAndStore(options, authKey, cached ? "refreshed" : "miss", revision);
+		return sharedFetchAndStore(options, authKey, cached ? "refreshed" : "miss", revision);
 	}
 
 	const cached = getCached<T>(repo, kind, number, includeComments, authKey);
@@ -759,7 +876,7 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 			return fromCache(cached, "fresh");
 		} else {
 			try {
-				return await fetchAndStore(options, authKey, "refreshed");
+				return await sharedFetchAndStore(options, authKey, "refreshed");
 			} catch (err) {
 				if (err instanceof ToolAbortError) throw err;
 				logger.debug("github cache: synchronous refresh failed; returning stale view", {
@@ -773,7 +890,7 @@ export async function getOrFetchView<T>(options: CacheLookupOptions<T>): Promise
 		}
 	}
 
-	return fetchAndStore(options, authKey, "miss");
+	return sharedFetchAndStore(options, authKey, "miss");
 }
 
 /** Human-friendly freshness note for protocol-handler `notes[]` rendering. */
