@@ -1,14 +1,20 @@
 import { expect, it } from "bun:test";
 import * as path from "node:path";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
-import { listSessions, listSessionsForPicker } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import {
+	getRecentSessions,
+	listAllSessions,
+	listRecentSessions,
+	listSessions,
+	listSessionsForPicker,
+} from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { serializeTitleSlot, type SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import type { AgentSideConnection } from "@oh-my-pi/pi-utils/acp";
 import { configs, fixture, header, turn, X, Y } from "./sol8-fixture";
 
@@ -17,6 +23,9 @@ const STREAMED_BYTES = 8 * 1024 * 1024;
 
 /** A short physical title line, not the 256-byte slot a store lays over the head for display. */
 const SHORT_TITLE = JSON.stringify({ type: "title", v: 1, title: "s", updatedAt: "t0", pad: "" }) + "\n";
+
+/** The title {@link titledSession} sets beside the stored bytes unless told otherwise. */
+const OVERRIDE: SessionTitleUpdate = { title: "explicit override", source: "user", updatedAt: "t1" };
 
 /**
  * A transcript of {@link STREAMED_BYTES} whose stored bytes start with a byte-order mark, the short title line and
@@ -40,8 +49,28 @@ function headerless(): string {
 	return lead + " ".repeat(255 - Buffer.byteLength(lead)) + "\n" + header(Y, "/") + turn("edge turn");
 }
 
-/** `body` stored as `name` in the default session directory of `/`, with a title the store keeps beside it. */
-async function titledSession(scope: AsyncDisposableStack, kind: string, url: string, name: string, body: string) {
+/**
+ * A transcript whose header X ends within its first 256 stored bytes, after `lead`, and whose first turn runs past
+ * them: the slot a title kept beside the bytes lays over the head covers the whole header, so the display shows none.
+ */
+function coveredHeader(lead: string): string {
+	const head = lead + header(X, "/");
+	if (Buffer.byteLength(head) >= 256) throw new Error("the header must end within the title slot");
+	return head + turn(`first turn ${"z".repeat(256)}`);
+}
+
+/**
+ * `body` stored as `name` in the default session directory of `/`, with `title` set beside it; with `title` null, the
+ * store keeps beside it the title it reads from the bytes themselves, if any.
+ */
+async function titledSession(
+	scope: AsyncDisposableStack,
+	kind: string,
+	url: string,
+	name: string,
+	body: string,
+	title: SessionTitleUpdate | null = OVERRIDE,
+) {
 	const { storage } = await fixture(scope, kind, url);
 	const previous = defaultSessionStorage();
 	setDefaultSessionStorage(storage);
@@ -49,7 +78,7 @@ async function titledSession(scope: AsyncDisposableStack, kind: string, url: str
 	const dir = SessionManager.getDefaultSessionDir("/", undefined, storage),
 		file = path.join(dir, name);
 	await storage.writeText(file, body);
-	await storage.updateSessionTitle(file, { title: "explicit override", source: "user", updatedAt: "t1" });
+	if (title) await storage.updateSessionTitle(file, title);
 	await storage.drain();
 	return { storage, dir, file };
 }
@@ -70,6 +99,29 @@ async function acpLoads(ids: readonly string[]): Promise<Record<string, string>>
 		}
 	}
 	return loads;
+}
+
+/**
+ * What ACP answers for the session `id`: whether `session/list` of `/` lists it, and what its `session/load`,
+ * `session/resume` and `session/fork` answer, each stopped once it picked a source, before it makes a session.
+ */
+async function acpReach(id: string) {
+	const marker = new Error("LOOKUP_REACHED_FACTORY");
+	const acp = new AcpAgent({} as AgentSideConnection, async () => {
+		throw marker;
+	});
+	const answer = (call: Promise<unknown>) =>
+		call.then(
+			() => "unexpected success",
+			(e: unknown) => (e === marker ? "selected" : String(e)),
+		);
+	const request = { sessionId: id, cwd: "/", mcpServers: [] };
+	return {
+		listed: (await acp.listSessions({ cwd: "/" })).sessions.some(session => session.sessionId === id),
+		load: await answer(acp.loadSession(request)),
+		resume: await answer(acp.resumeSession(request)),
+		fork: await answer(acp.unstable_forkSession(request)),
+	};
 }
 
 /** The id `SessionManager.open` opens `file` as, or the error it opens none with. */
@@ -140,6 +192,8 @@ for (const [kind, url] of configs) {
 	);
 	// If this regresses, the listing and the picker leave out a session whose header line runs past the 1 MiB stored
 	// head they read, though its title slot shows that header and its open adopts it: ACP's load of X finds nothing.
+	// The 4 KiB display head cuts that header line too: if the title regresses, the listing names the session by no
+	// title, though its title slot names one and its open takes it.
 	it.skipIf(!url)(
 		`a listing on ${kind} names a session whose header runs past 1 MiB by the header its load adopts`,
 		async () => {
@@ -156,12 +210,13 @@ for (const [kind, url] of configs) {
 			const picked = (await picker.complete).find(session => session.path === file);
 			const loads = await acpLoads([X]);
 			const opened = await openedAs(scope, file, dir, storage);
-			const actual = { kind, listed: listed?.id, picked: picked?.id, opened, loads };
+			const actual = { kind, listed: listed?.id, title: listed?.title, picked: picked?.id, opened, loads };
 			console.log("LOAD_IDENTITY_LONG", JSON.stringify(actual));
 			expect(opened).toEqual({ id: X });
 			expect(actual).toEqual({
 				kind,
 				listed: X,
+				title: "explicit override",
 				picked: X,
 				opened: { id: X },
 				loads: { [X]: "selected" },
@@ -169,4 +224,57 @@ for (const [kind, url] of configs) {
 		},
 		60_000,
 	);
+	for (const { shape, body, title, shown } of [
+		// Renaming a session that starts with its header keeps a title beside the bytes, whose slot covers the header.
+		{ shape: "a renamed header-first session", body: coveredHeader(""), title: OVERRIDE, shown: "explicit override" },
+		// A short title line as written gives the store a title it keeps beside the bytes, with no rename.
+		{ shape: "a short title line as written", body: coveredHeader(SHORT_TITLE), title: null, shown: "s" },
+	]) {
+		// If this regresses, a session whose header the title slot covers is listed nowhere, though it opens as X and
+		// `--resume X` finds it: the listings, the picker, recent sessions and their titles leave it out, ACP's
+		// `session/list` omits it, and ACP's load, resume and fork of X answer that no session X exists.
+		it.skipIf(!url)(
+			`a listing on ${kind} names ${shape}, whose header its title slot covers, by the header its load adopts`,
+			async () => {
+				await using scope = new AsyncDisposableStack();
+				const { storage, dir, file } = await titledSession(scope, kind, url!, "covered.jsonl", body, title);
+				const listed = (await listSessions(dir, storage)).find(session => session.path === file);
+				const all = (await listAllSessions(storage)).find(session => session.path === file);
+				const picker = await listSessionsForPicker(dir, storage, new Set());
+				const picked = (await picker.complete).find(session => session.path === file);
+				const recents = await listRecentSessions({ sessionDir: dir, limit: 5 });
+				const recent = recents.find(session => session.path === file);
+				const named = (await getRecentSessions(dir, 5, storage)).find(session => session.path === file)?.name;
+				const acp = await acpReach(X);
+				const opened = await openedAs(scope, file, dir, storage);
+				const actual = {
+					kind,
+					shape,
+					listed: listed?.id,
+					title: listed?.title,
+					all: all?.id,
+					picked: picked?.id,
+					recent: recent?.id,
+					named,
+					acp,
+					opened,
+				};
+				console.log("LOAD_IDENTITY_COVERED", JSON.stringify(actual));
+				expect(opened).toEqual({ id: X });
+				expect(actual).toEqual({
+					kind,
+					shape,
+					listed: X,
+					title: shown,
+					all: X,
+					picked: X,
+					recent: X,
+					named: shown,
+					acp: { listed: true, load: "selected", resume: "selected", fork: "selected" },
+					opened: { id: X },
+				});
+			},
+			60_000,
+		);
+	}
 }

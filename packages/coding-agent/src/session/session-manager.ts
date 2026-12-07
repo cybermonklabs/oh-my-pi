@@ -320,6 +320,17 @@ function refusedByTakenKey(err: unknown): unknown {
 	);
 }
 
+/**
+ * Whether `a` and `b` name one stored path in `storage` (a session file, or
+ * the artifacts directory its stored tree goes by): one path in file storage,
+ * which resolves each against the cwd, and one key in any other storage,
+ * which keeps a key it holds exactly as given, so a relative key and the
+ * absolute key it resolves to can hold two sessions (see `#sessionKey`).
+ */
+function sameSessionKey(storage: SessionStorage, a: string, b: string): boolean {
+	return storage instanceof FileSessionStorage ? path.resolve(a) === path.resolve(b) : a === b;
+}
+
 function nowIso(): string {
 	return new Date().toISOString();
 }
@@ -3755,12 +3766,18 @@ export class SessionManager {
 	/**
 	 * Live path for concurrent completed appends during {@link moveTo}.
 	 * Prefers destination once rename has landed (source gone); otherwise
-	 * source. Never invents a path that does not already exist.
+	 * source. Never invents a path that does not already exist. On a store
+	 * whose rename never replaces (`renameNoReplace`), a destination that
+	 * exists while the source does holds another session, which the rename
+	 * refuses to replace: the source stays the live path until it is gone, as
+	 * it does while a cross-device copy runs. File storage's rename replaces
+	 * what it moves onto, and writes go to an existing destination there.
 	 */
 	#liveRelocationWritePath(): string | null {
 		const relocating = this.#sessionFileRelocating;
 		if (!relocating) return null;
-		if (relocating.copying && this.#storage.existsSync(relocating.source)) return relocating.source;
+		const sourceUntilGone = relocating.copying || this.#storage.renameNoReplace !== undefined;
+		if (sourceUntilGone && this.#storage.existsSync(relocating.source)) return relocating.source;
 		if (this.#storage.existsSync(relocating.dest)) return relocating.dest;
 		if (this.#storage.existsSync(relocating.source)) return relocating.source;
 		// Rename in flight with neither path visible (rare cross-device edge):
@@ -5808,11 +5825,14 @@ export class SessionManager {
 		const expectedSessionFile = this.#sessionFile
 			? path.join(nextSessionDir, path.basename(this.#sessionFile))
 			: undefined;
+		// The source and the destination are one file only when they are one key (`sameSessionKey`): on a store that
+		// keeps keys as given, a relative key and the absolute key it resolves to are two files, and the destination
+		// key, which can hold another session, is claimed, checked and moved onto with a rename that never replaces.
 		if (
 			resolvedCwd === path.resolve(this.#cwd) &&
 			!this.#fallbackRuntimeOnly &&
 			(!resolvedTargetDir || resolvedTargetDir === path.resolve(this.#sessionDir)) &&
-			(!expectedSessionFile || path.resolve(this.#sessionFile!) === path.resolve(expectedSessionFile))
+			(!expectedSessionFile || sameSessionKey(this.#storage, this.#sessionFile!, expectedSessionFile))
 		) {
 			return;
 		}
@@ -5877,7 +5897,7 @@ export class SessionManager {
 					`Cannot move session "${this.#sessionFile}": another live omp process writes it. Nothing was moved.`,
 				);
 			}
-			if (expectedSessionFile && path.resolve(this.#sessionFile) !== path.resolve(expectedSessionFile)) {
+			if (expectedSessionFile && !sameSessionKey(this.#storage, this.#sessionFile, expectedSessionFile)) {
 				await claimDestination(expectedSessionFile);
 			}
 		}
@@ -5904,11 +5924,20 @@ export class SessionManager {
 				const newSessionFile = path.join(nextSessionDir, path.basename(oldSessionFile));
 				const oldArtifactsDir = artifactsDirectoryFor(oldSessionFile);
 				const newArtifactsDir = artifactsDirectoryFor(newSessionFile);
-				const sessionPathChanged = path.resolve(oldSessionFile) !== path.resolve(newSessionFile);
-				const artifactPathChanged =
+				const sessionPathChanged = !sameSessionKey(this.#storage, oldSessionFile, newSessionFile);
+				// Two things go by the artifacts directory's name: the tool artifacts, in a directory on local disk
+				// whatever holds the transcript, and what the storage keeps under that name (the subagent transcripts
+				// and, on a key-indexed store, the unsent draft). The directory moves when it resolves to another one;
+				// the stored tree moves when its key does (`sameSessionKey`). A relative key moving to the absolute key
+				// it resolves to moves the stored tree and leaves the directory, which is already there, where it is.
+				const artifactDirChanged =
 					oldArtifactsDir !== null &&
 					newArtifactsDir !== null &&
 					path.resolve(oldArtifactsDir) !== path.resolve(newArtifactsDir);
+				const artifactKeysChanged =
+					oldArtifactsDir !== null &&
+					newArtifactsDir !== null &&
+					!sameSessionKey(this.#storage, oldArtifactsDir, newArtifactsDir);
 				sessionFileExisted = this.#storage.existsSync(oldSessionFile);
 				let sessionMoved = false;
 				let artifactsRenamed = false;
@@ -5934,7 +5963,7 @@ export class SessionManager {
 						}
 					}
 
-					if (artifactPathChanged) {
+					if (artifactDirChanged) {
 						let artifactStat: fs.Stats | null = null;
 						try {
 							artifactStat = await fs.promises.stat(oldArtifactsDir);
@@ -5950,6 +5979,8 @@ export class SessionManager {
 							artifactsRenamed =
 								(await relocateArtifactsDirectory(oldArtifactsDir, newArtifactsDir)) === "renamed";
 						}
+					}
+					if (artifactKeysChanged) {
 						// What the directory move did not carry: under `session.storage:
 						// sql` the subagent transcripts and the unsent draft are rows keyed
 						// under the old directory, whatever the disk holds. Under file

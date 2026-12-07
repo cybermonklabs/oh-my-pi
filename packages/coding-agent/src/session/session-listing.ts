@@ -457,7 +457,12 @@ function parseSessionListHeader(
 		const line = rawLine.trim();
 		if (!line) continue;
 		if (firstNonEmpty && extractStringProperty(line, "type") === "title") {
-			slotTitle = normalizeTitleOverride(extractStringProperty(line, "title"));
+			// A title line the lenient parse read whole is its first entry, whose `title` it already parsed: a scan
+			// of the line for `"title"` meets its type's value (`"type":"title"`) first, which names no title.
+			slotTitle =
+				firstEntry?.type === "title"
+					? parsedSlotTitle
+					: normalizeTitleOverride(extractStringProperty(line, "title"));
 			firstNonEmpty = false;
 			continue;
 		}
@@ -536,12 +541,15 @@ async function readListSlices(
  * display head (`content`, parsed as `entries`) gives its title, and with no
  * title laid over the stored head its identity too: the display bytes are
  * then the stored bytes. A title laid over the stored head (`stored`) can
- * cover the header a load adopts and show another line as the header, so
- * then the identity (id, cwd, parent, continuation, created) is the header
- * the file's load adopts ({@link adoptedSessionHeader}): a row names the
- * session `SessionManager.open` opens the file as, the one ACP's load by the
- * listed id and the picker's claim of it meet. A file whose load adopts no
- * header is not listed, whatever the display bytes show.
+ * cover the header a load adopts and show another line as the header, or
+ * cover or cut it and show none, so then the identity (id, cwd, parent,
+ * continuation, created) is the header the file's load adopts
+ * ({@link adoptedSessionHeader}): a row names the session
+ * `SessionManager.open` opens the file as, the one ACP's load by the listed
+ * id and the picker's claim of it meet. Its title is the display parse's,
+ * or, where that finds no header, the title of the slot laid over the head
+ * ({@link slottedTitle}), the one the display bytes show. A file whose load
+ * adopts no header is not listed, whatever the display bytes show.
  */
 async function listedHeader(
 	file: string,
@@ -552,11 +560,13 @@ async function listedHeader(
 	size: number,
 ): Promise<SessionListHeader | undefined> {
 	const display = parseSessionListHeader(content, entries);
-	if (!display || !stored) return display;
+	if (!stored) return display;
 	const adopted = sessionListHeaderFromRecord(
 		await adoptedSessionHeader(file, storage, size, stored.head, SESSION_LIST_PREFIX_BYTES),
+		display ? undefined : normalizeTitleOverride(slottedTitle(stored.title).title),
 	);
-	return adopted && { ...adopted, title: display.title };
+	if (!adopted || !display) return adopted;
+	return { ...adopted, title: display.title };
 }
 
 function getSessionListWorkerCount(fileCount: number): number {
