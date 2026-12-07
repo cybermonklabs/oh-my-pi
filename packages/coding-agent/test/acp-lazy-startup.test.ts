@@ -27,6 +27,7 @@ import { cfgAsyncEnabled, cfgAsyncMaxJobs } from "@oh-my-pi/pi-coding-agent/tool
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type Client, ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { closeTransport } from "./helpers/protocol-session";
 
 const STOP = "stop test ACP mode";
 const OPENROUTER = "openrouter/z-ai/glm-4.7";
@@ -159,18 +160,6 @@ class LazyFakeSession {
 	result(): CreateAgentSessionResult {
 		return { session: this, setToolUIContext: () => {} } as unknown as CreateAgentSessionResult;
 	}
-}
-
-/**
- * Close one direction of the in-memory transport. `ndJsonStream` acquires a transient writer per message, so right
- * after the final response the writer-release is still a queued microtask; closing while it is held rejects and
- * leaves the peer's readable open, hanging `connection.closed`. Wait (bounded) for the lock to clear first.
- */
-async function closeTransport(writable: WritableStream<unknown>): Promise<void> {
-	for (let i = 0; i < 100 && writable.locked; i++) {
-		await new Promise<void>(resolve => setImmediate(resolve));
-	}
-	await Promise.allSettled([writable.close()]);
 }
 
 /** Runs a protocol-mode startup and returns what `observe` saw when the mode began. */

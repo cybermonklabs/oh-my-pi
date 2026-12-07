@@ -32,7 +32,7 @@ export function sessionOver(manager: SessionManager): { session: RpcOpenSessionS
 	return { session, transitions };
 }
 
-/** Wait (bounded) for `RpcConnection`'s writer lock to clear before closing; closing while held rejects. */
+/** Wait (bounded) for the transport's per-message writer lock to clear before closing; closing while held rejects. */
 export async function closeTransport(writable: WritableStream<unknown>): Promise<void> {
 	for (let i = 0; i < 100 && writable.locked; i++) {
 		const { promise, resolve } = Promise.withResolvers<void>();
