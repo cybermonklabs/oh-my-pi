@@ -2,6 +2,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { PtySession } from "@oh-my-pi/pi-natives";
+import { filterProcessEnv } from "@oh-my-pi/pi-utils";
 
 const PROBE = path.join(import.meta.dir, "fixtures/tty-backlog-probe.ts");
 
@@ -14,7 +15,8 @@ describe.skipIf(process.platform === "win32")("terminal output backlog", () => {
 				application: process.execPath,
 				args: [PROBE],
 				cwd: import.meta.dir,
-				env: process.env,
+				// The PTY takes string values only; this keeps every inherited variable a spawn can take.
+				env: filterProcessEnv(process.env),
 				cols: 100,
 				rows: 30,
 			},
