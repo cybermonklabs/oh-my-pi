@@ -1174,8 +1174,11 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		it("keeps its claim through close's last publish, so nothing lands after another holder acquires the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;
-			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's `WITH s AS (INSERT …`).
-			const sessionRowWrite = new RegExp(`^(?:WITH s AS \\()?INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(`);
+			// Close's last publish is a full write, or an append past what storage holds (PostgreSQL's one statement,
+			// `WITH size AS MATERIALIZED (SELECT byte_len FROM …`, which grows the row inside it).
+			const sessionRowWrite = new RegExp(
+				`^(?:INSERT (IGNORE )?INTO (?:"[^"]+"\\.)?${db.table} \\(|WITH size AS MATERIALIZED \\(SELECT byte_len FROM (?:"[^"]+"\\.)?${db.table} )`,
+			);
 			const storage = await db.open({
 				lease: STILL,
 				wrap: client => {

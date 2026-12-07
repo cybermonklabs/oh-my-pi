@@ -921,6 +921,17 @@ const READ_OPENING = pgOpening("read", NONE);
 const WRITE_OPENING = [pgOpening("write", NONE), READ_ONLY_READ];
 /** What every PostgreSQL start-up transaction sends before its work. */
 const START_UP_OPENING = [...WRITE_OPENING, expect.stringMatching(/^SELECT pg_advisory_xact_lock\(\d+\)$/)];
+/**
+ * An append's check of the read-only default: on one the store honours it casts its mark to an integer, which
+ * fails with SQLSTATE 22P02 and a message that quotes the mark.
+ */
+const READ_ONLY_MARK = "omp_read_only_default";
+const READ_ONLY_CHECK =
+	"SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' " +
+	`THEN '${READ_ONLY_MARK}' ELSE '0' END AS integer) FROM pg_catalog.pg_settings ` +
+	"WHERE name = 'default_transaction_read_only'";
+/** An append's first round trip on a store that claims nothing: its opening and its read-only check, in one query. */
+const APPEND_OPENING = `${pgOpening("write", NONE)}; ${READ_ONLY_CHECK}`;
 
 function capturingClient(
 	adapter: "postgres" | "mysql",
@@ -931,30 +942,51 @@ function capturingClient(
 } {
 	const queries: CapturedQuery[] = [];
 	let transactions = 0;
-	const handle = (transaction: number | null): SqlSessionStorageTransaction => ({
-		async unsafe(sql, values) {
-			queries.push({ sql, values, transaction });
-			if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
-				return [{ setting: server.setting, reset_val: server.resetVal }];
-			}
-			// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
-			// as docs/session.md gives them.
-			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-				const table = String(values?.[0]);
-				if (table.endsWith("_ids")) return [{ name: "path" }];
-				return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
-			}
-			if (sql.includes("information_schema.columns") && String(values?.[0]).endsWith("_ids")) {
-				return [{ column_name: "path" }, { column_name: "session_id" }];
-			}
-			if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
-			// A PostgreSQL title update answers the row it updated: the path it was bound.
-			if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
-				return [{ path: values?.at(-1) }];
-			}
-			return [];
-		},
-	});
+	const handle = (transaction: number | null): SqlSessionStorageTransaction => {
+		// Whether an error aborted this transaction: its COMMIT then answers ROLLBACK, as PostgreSQL's does.
+		let aborted = false;
+		return {
+			async unsafe(sql, values) {
+				queries.push({ sql, values, transaction });
+				if (sql === "COMMIT" && aborted) return Object.assign([], { command: "ROLLBACK" });
+				// An append's first round trip: a simple query of several statements answers one result each.
+				if (values === undefined && sql.startsWith(APPEND_OPENING)) {
+					if (server.setting === "on" && server.resetVal === "on") {
+						aborted = true;
+						throw Object.assign(new Error(`invalid input syntax for type integer: "${READ_ONLY_MARK}"`), {
+							name: "PostgresError",
+							errno: "22P02",
+							severity: "ERROR",
+						});
+					}
+					return sql.split("; ").map(() => []);
+				}
+				// The append statement: values path, the expected size (null), mtime and the bytes' length first.
+				if (sql.startsWith("WITH size AS MATERIALIZED ")) {
+					return [{ size: null, byte_len: Number(values?.[3]), locked: null }];
+				}
+				if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
+					return [{ setting: server.setting, reset_val: server.resetVal }];
+				}
+				// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
+				// as docs/session.md gives them.
+				if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
+					const table = String(values?.[0]);
+					if (table.endsWith("_ids")) return [{ name: "path" }];
+					return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
+				}
+				if (sql.includes("information_schema.columns") && String(values?.[0]).endsWith("_ids")) {
+					return [{ column_name: "path" }, { column_name: "session_id" }];
+				}
+				if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
+				// A PostgreSQL title update answers the row it updated: the path it was bound.
+				if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
+					return [{ path: values?.at(-1) }];
+				}
+				return [];
+			},
+		};
+	};
 	const bare = handle(null);
 	const client: SqlSessionStorageClient = {
 		options: { adapter },
@@ -1029,18 +1061,18 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		const writer = storage.openWriter("/s/p.jsonl");
 		await writer.append("chunk\n");
 		await writer.close();
-		// The append runs in one transaction: the write opening, then one
-		// statement that grows the row and inserts the part, binding only the
-		// appended line and never concatenating onto stored content.
+		// The append runs in one transaction: its opening and read-only check in one simple query, then one
+		// statement that grows the row and inserts the part, binding only the appended line (its one slot) and never
+		// concatenating onto stored content.
 		const appended = queries.slice(appendStart);
 		expect(inOneTransaction(appended)).toEqual([
-			...WRITE_OPENING,
+			APPEND_OPENING,
 			expect.stringContaining('INSERT INTO "public".omp_session_files_parts'),
 			"COMMIT",
 		]);
-		const append = appended[WRITE_OPENING.length];
+		const append = appended[1];
 		expect(append?.sql).not.toContain("||");
-		expect(append?.values).toEqual(["/s/p.jsonl", expect.any(Number), 6, "chunk\n"]);
+		expect(append?.values).toEqual(["/s/p.jsonl", null, expect.any(Number), 6, 0, "chunk\n", []]);
 
 		// A title update is one statement, alone in a transaction behind the write opening.
 		await storage.writeText("/s/titled.jsonl", "titled\n");
@@ -1082,7 +1114,8 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 		const writer = storage.openWriter("/s/refused-append.jsonl");
 		await expect(writer.append("chunk\n")).rejects.toThrow("default_transaction_read_only");
 		await expect(writer.close()).rejects.toThrow("default_transaction_read_only");
-		expect(inOneTransaction(queries.slice(appendStart))).toEqual([...WRITE_OPENING, "ROLLBACK"]);
+		// The COMMIT after the check's error ends the transaction it aborted, answering ROLLBACK.
+		expect(inOneTransaction(queries.slice(appendStart))).toEqual([APPEND_OPENING, "COMMIT"]);
 	});
 
 	// Neither answer is a read-only default the session keeps, so the store
@@ -1125,7 +1158,7 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			await writer.append("chunk\n");
 			await writer.close();
 			expect(inOneTransaction(queries.slice(appendStart))).toEqual([
-				...WRITE_OPENING,
+				APPEND_OPENING,
 				expect.stringContaining('INSERT INTO "public".omp_session_files_parts'),
 				"COMMIT",
 			]);

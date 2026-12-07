@@ -1295,7 +1295,8 @@ export class TurnRecovery {
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
-		if (requestProvider !== undefined && this.#sessionLeftProvider(requestProvider, message, activeModel)) return false;
+		if (requestProvider !== undefined && this.#sessionLeftProvider(requestProvider, message, activeModel))
+			return false;
 
 		let recorded = this.#usageLimitOutcomes.get(message);
 		if (!recorded) {

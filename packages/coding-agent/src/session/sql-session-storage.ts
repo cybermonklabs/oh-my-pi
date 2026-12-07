@@ -16,11 +16,14 @@ import {
 	type SessionStorageStoredWindow,
 	type SessionStorageWindowRead,
 } from "./indexed-session-storage";
-import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
+import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
+import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
 	isCanonicalSessionIdPrefix,
+	MAX_SESSION_HEADER_NESTING,
+	MAX_STORED_SESSION_ID_CHARS,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
@@ -198,6 +201,14 @@ export interface SqlSessionStorageOptions {
 	 * {@link SESSION_LEASE_HEARTBEAT_MS}; `expiryMs` must exceed `heartbeatMs`.
 	 */
 	lease?: { expiryMs: number; heartbeatMs: number };
+	/**
+	 * @internal Most bytes of parts and named hashes one PostgreSQL append
+	 * statement binds; the parts past them go in after it, in the same
+	 * transaction. Default: 1 MiB under PostgreSQL's 1 GiB message limit
+	 * (`PG_APPEND_STATEMENT_BYTES`). A test sets less, to split a batch
+	 * without a gigabyte of data.
+	 */
+	pgAppendStatementBytes?: number;
 }
 
 /** A lease whose heartbeat is older than this, by the database clock, may be taken over. */
@@ -227,7 +238,9 @@ interface Statement {
 	readonly params: readonly string[];
 }
 
-type StatementValues = Readonly<Record<string, string | number | bigint | Uint8Array | null>>;
+type StatementValues = Readonly<
+	Record<string, string | number | bigint | boolean | Uint8Array | readonly string[] | null>
+>;
 
 interface DialectQueries {
 	createTable: string;
@@ -243,27 +256,80 @@ interface DialectQueries {
 	/** Warm the synchronous index from session rows only: path, size and time, never content or title. */
 	loadIndex: string;
 	/**
-	 * One append: grow the session row's `byte_len` (taking its row lock), then
-	 * insert the line as a part at the old length, on SQLite with a rowid from
-	 * `@now` (see {@link partRowids}). PostgreSQL does both in one statement;
-	 * every dialect runs its list in one transaction. Where the line landed, for
-	 * the id row rule: PostgreSQL's statement returns the part's `start_offset`
-	 * (no row for an empty line), with `newlines`, the newlines of the bytes
-	 * before it when it starts inside the header window and the statement's
-	 * snapshot holds the row version it locked, else null (see
-	 * {@link IdQueries.newlinesBefore}); SQLite's first one the new `byte_len`;
-	 * MySQL's return nothing.
+	 * One append on MySQL and SQLite (PostgreSQL's is {@link pgAppend}, and
+	 * this list is empty there): grow the session row's `byte_len` (taking
+	 * its row lock), then insert the line as a part at the old length, on
+	 * SQLite with a rowid from `@now` (see {@link partRowids}), in one
+	 * transaction. Where the line landed, for the id row rule: SQLite's first
+	 * statement returns the new `byte_len`; MySQL's return nothing.
 	 */
 	append: readonly Statement[];
 	/**
-	 * A batch of appends' row: grow the session row's `byte_len` by `@len`
-	 * (taking its row lock, inserting the row when it is missing) and set its
-	 * `mtime_ms`. PostgreSQL and SQLite return the new `byte_len`, PostgreSQL
-	 * with `newlines` as {@link append} returns it; on MySQL, which returns no
-	 * rows from a write, {@link lockSize} reads it after. The batch then inserts
-	 * its parts ({@link insertPart}) from the old length.
+	 * A batch of appends' row on MySQL and SQLite (PostgreSQL's batch is
+	 * {@link pgAppend}): grow the session row's `byte_len` by `@len` (taking
+	 * its row lock, inserting the row when it is missing) and set its
+	 * `mtime_ms`. SQLite returns the new `byte_len`; on MySQL, which returns
+	 * no rows from a write, {@link lockSize} reads it after. The batch then
+	 * inserts its parts ({@link insertPart}) from the old length.
 	 */
 	growRow: Statement;
+	/**
+	 * PostgreSQL's append and batch of appends: one statement, every value
+	 * bound, the second of the transaction's three round trips (see
+	 * `SqlSessionStorageBackend.#appendTransaction`). Its steps:
+	 * - `size`, when `@expected` is not null (a store that claims sessions):
+	 *   the session row's `byte_len`, row-locked, waiting for another
+	 *   writer's lock of the row as {@link lockSize} does;
+	 * - `grown`: the session row grown by `@len` bytes, with `mtime_ms` set to
+	 *   `@mtime` (inserted when missing), when no size was expected or `size`
+	 *   found it (a missing row counting as 0);
+	 * - `appended`: the parts, part `n` at `@o<n>` bytes past the old length,
+	 *   holding `@c<n>`, in `rung` slots (`v`, one of {@link PG_APPEND_RUNGS}),
+	 *   each slot past the parts bound as NULL and left out;
+	 * - with `idRows`, the id row rule: bytes that land at offset 0 (the grown
+	 *   `byte_len` is `@len`, which is more than 0) set the row of `@path` to
+	 *   `@sid`, or delete it when `@sid` is null, where the store read `@sid`
+	 *   (`@sid_read`, true where it expected the bytes there); where it did
+	 *   not, the statement answers `undecided`. Bytes that land past 0 and
+	 *   within the first {@link SESSION_HEADER_PREFIX_BYTES} read the bytes
+	 *   before them (`earlier`: the row's own content and the parts before
+	 *   them) and count their newlines; when they hold fewer than two (two
+	 *   hold a title slot's and a header's end) and leave the header line
+	 *   incomplete (no newline, or one that ends a title slot), and the new
+	 *   bytes complete it within that window, the row is set to the id that
+	 *   line names, or deleted when it names none, as `storedSessionHeader`
+	 *   reads it ({@link pgSessionHeader}). Those bytes, and their newlines,
+	 *   are read from the snapshot, which the statement takes before it waits
+	 *   for the session row's lock, so they count only when the snapshot holds
+	 *   the version of the row `grown` updated (`fresh`: that version's `xmax`
+	 *   is this transaction's). Otherwise another writer changed the file
+	 *   meanwhile, and the statement answers `stale`; where a line the rule
+	 *   reads is one the statement cannot read as `JSON.parse` does (nested
+	 *   more than {@link PG_HEADER_PARSE_NESTING} levels, or JSON `jsonb`
+	 *   refuses), or names an id whose length it cannot tell, and on a
+	 *   database whose encoding is not UTF8, it answers `undecided`. Either
+	 *   way it sets no row for those bytes, and the store applies the rule in
+	 *   statements of its own, after it, under the row's lock;
+	 * - `locked`: the rows of the blobs `@hashes` names that the table holds,
+	 *   share-locked in `sha256` order (as {@link lockBlobs} locks them), and
+	 *   `referenced`: the references of `@path` to those blobs.
+	 * A step runs after each step it reads. The row it returns reads `size`,
+	 * `grown` and `locked`, in that order, so the session row's lock comes
+	 * first and the blob rows' share locks next; the steps no other step reads
+	 * (`appended`, the id row's and `referenced`) run after it, in an order
+	 * PostgreSQL leaves open (PostgreSQL 18 runs `referenced`, then the id
+	 * row's, then `appended`). So the references follow the blob locks, and
+	 * the id row and the parts follow the session row's lock, as the store's
+	 * lock order asks (docs/session.md, "Races"), and come after the blob
+	 * locks too: every writer of a path's id row and parts holds the path's
+	 * session row first, which the statement holds, so it never waits for them.
+	 * Nothing changes when the row did not grow. The one row it returns holds
+	 * `size` (null with no size check, or no row), `byte_len` (the grown
+	 * size, null when the size check refused the append), `locked` (the
+	 * hashes it locked, null for none) and, with `idRows`, `stale` and
+	 * `undecided` (null for bytes outside the header window).
+	 */
+	pgAppend: ((rung: number, idRows: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
 	/** Insert or replace the session row of a full write. */
@@ -603,9 +669,9 @@ interface IdQueries {
 	 * content and its parts that start before it), the one a whole read gives
 	 * them: whether an append from there can complete the file's header line
 	 * (fewer than two). Read in the append's transaction after the session
-	 * row's lock. PostgreSQL's append statements return it themselves when
-	 * their snapshot holds the version of the row they locked (see
-	 * `newlinesInWindow` in {@link buildQueries}).
+	 * row's lock. PostgreSQL's append statement counts them itself when its
+	 * snapshot holds the version of the row it locked, and the store reads
+	 * them with this only when it does not ({@link DialectQueries.pgAppend}).
 	 */
 	newlinesBefore: Statement;
 	/** Every stored file whose row names `@sid`: its path, `mtime_ms` and `byte_len`, from the session table. */
@@ -706,6 +772,20 @@ interface LeaseQueries {
 	 */
 	foreign: Statement;
 	/**
+	 * PostgreSQL: a write's fence statements as an append sends them, in the
+	 * simple query that opens its transaction, which carries no bound value:
+	 * {@link held} for a session this store claimed, else {@link fenceLock}
+	 * then {@link foreign}, with the session id and the holder written in as
+	 * string literals. Only the store's own identifiers go in, each checked
+	 * first against its form: `sid` a canonical session id
+	 * (`CANONICAL_SESSION_ID_RE`) and `holder` a holder token
+	 * ({@link HOLDER_RE}), neither of which can hold a quote; `undefined`
+	 * when one fails, and the write binds them instead, in statements of their
+	 * own. The rows of the last statement decide the fence, as those of
+	 * `held` and `foreign` do.
+	 */
+	fenceText: ((claimed: boolean, sid: string, holder: string) => string[] | undefined) | undefined;
+	/**
 	 * MySQL's and MariaDB's lease locks, by the form the store found at
 	 * start-up: the claim's `lock` of the row, the fences' `held` and
 	 * `foreign` (share-locked: a plain read would fix the transaction's
@@ -768,22 +848,47 @@ interface SizeRow {
 	byte_len: number | bigint | string;
 }
 
-/** A newline count as a statement returns it (see `IdQueries.newlinesBefore`); null outside the header window. */
+/** What one PostgreSQL append statement writes (see `SqlSessionStorageBackend.#pgAppendRows`). */
+interface PgAppend {
+	readonly path: string;
+	/** The parts it inserts: each one's offset from where the bytes land, and its text. */
+	readonly parts: ReadonlyArray<{ readonly offset: number; readonly content: string }>;
+	/** The UTF-8 bytes of every part. */
+	readonly len: number;
+	readonly mtimeMs: number;
+	readonly expectedSize: number | undefined;
+	/** The blobs the bytes name. */
+	readonly named: ReadonlySet<string>;
+	readonly allowGone: boolean;
+	/** The start of the bytes, where a session header would be: read only for the id row rule. */
+	readonly head: () => string;
+}
+
+/** `pgAppend` row. */
+interface PgAppendRow {
+	size: number | bigint | string | null;
+	byte_len: number | bigint | string | null;
+	locked: string[] | null;
+	/**
+	 * With `idRows`, for bytes that land past 0 within the header window: true when the statement's snapshot did
+	 * not hold the session row it locked, so it applied no id row rule to them; null for bytes outside the window.
+	 */
+	stale?: boolean | null;
+	/**
+	 * With `idRows`, true where the statement applied no id row rule to the bytes: for bytes it read the header
+	 * of, when it could not read a line the rule reads as `JSON.parse` does, or tell an id's length
+	 * ({@link pgSessionHeader}), or the database is not encoded in UTF8; for bytes that landed at offset 0, when
+	 * the store read no id for them.
+	 */
+	undecided?: boolean | null;
+}
+
+/** A newline count as a statement returns it (see `IdQueries.newlinesBefore`). */
 type NewlinesValue = number | bigint | string | null | undefined;
 
 /** `value` as a number, `undefined` when the statement gave none. */
 function newlinesOf(value: NewlinesValue): number | undefined {
 	return value === null || value === undefined ? undefined : rowNumber(value);
-}
-
-/**
- * Where an append landed, for the id row rule: its start offset, and the
- * newlines of the bytes before it when a statement of the append read them
- * (PostgreSQL's, inside the header window).
- */
-interface AppendLanding {
-	at: number;
-	newlines: number | undefined;
 }
 
 interface BusyTimeoutRow {
@@ -1017,6 +1122,8 @@ const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
 const NOWAIT_RETRY_MS = 50;
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
 const PG_SESSION_LOCK_CLASS = 0x6f6d70;
+/** A store's lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex. */
+const HOLDER_RE = /^[0-9a-f]{32}$/;
 
 /**
  * Another transaction held the lock a statement waited for past its bound:
@@ -1200,6 +1307,162 @@ const READ_ONLY_REFUSAL =
 	"SqlSessionStorage: this session keeps a read-only default (default_transaction_read_only = on) " +
 	"that a database, role, server or connection-start setting gives it; the store overrides only " +
 	"a read-only value that a session set over a default that is off, so nothing was written.";
+/**
+ * The part counts PostgreSQL's append statement is written for (see
+ * `DialectQueries.pgAppend`): an append of `n` parts takes the smallest rung
+ * that holds them, its other slots bound as NULL, so a connection prepares
+ * at most these six texts of it. The statement carries parts only up to
+ * {@link PG_APPEND_STATEMENT_BYTES}; the parts of a batch past that bound or
+ * past the largest rung go in after the statement, one statement each.
+ */
+const PG_APPEND_RUNGS = [1, 4, 16, 64, 256, 1024] as const;
+/**
+ * Most bytes one PostgreSQL append statement binds as parts and named hashes
+ * (see `#pgAppendRows`): 1 MiB under the most one message from a client may
+ * hold, `PQ_LARGE_MESSAGE_LIMIT` (1 GiB less one byte), past which the server
+ * ends the connection. The 1 MiB is for the rest of its Bind message: its
+ * other values, and each value's length and format.
+ */
+const PG_APPEND_STATEMENT_BYTES = 1023 * 1024 * 1024;
+/** The most one named hash takes in a bound array: its 64 hex digits, and its length or its quotes and comma. */
+const PG_HASH_BOUND_BYTES = 68;
+/**
+ * Most levels of arrays and objects a line may nest for an append's statement
+ * to parse it ({@link pgSessionHeader}). PostgreSQL parses JSON recursively,
+ * on the server's stack, and fails the statement on a nesting past it:
+ * measured on PostgreSQL 18 at the smallest `max_stack_depth`, 100 kB, 669
+ * levels parse (as `json` or `jsonb`) and 670 do not. A real header nests a
+ * few levels; a line nested deeper than this, up to
+ * {@link MAX_SESSION_HEADER_NESTING}, is left to the store's own rule.
+ */
+const PG_HEADER_PARSE_NESTING = 64;
+/**
+ * The decimals `JSON.parse` reads as the double 1, both ends included: the
+ * halfway points to the doubles on each side round to 1, whose last bit is
+ * even. A title slot's `v` is 1 there, as `parseTitleSlotObject` reads it.
+ */
+const PG_DOUBLE_ONE = {
+	low: "0.999999999999999944488848768742172978818416595458984375",
+	high: "1.00000000000000011102230246251565404236316680908203125",
+} as const;
+/**
+ * PostgreSQL, on a UTF8 database: whether the text expression `text` is at
+ * most `units` UTF-16 code units long, as a JavaScript string counts it, where
+ * the statement can tell without naming a character past U+FFFF (a constant
+ * the planner would fold, and fail on, in any other database encoding): true
+ * when its UTF-8 bytes are at most `units` (no character takes fewer bytes
+ * than units), false when its characters are more (none takes fewer units
+ * than one), and null between, which the statement answers as undecided.
+ */
+function pgUtf16Within(text: string, units: number): string {
+	return `CASE WHEN octet_length(${text}) <= ${units} THEN true WHEN length(${text}) > ${units} THEN false END`;
+}
+
+/**
+ * PostgreSQL: {@link storedSessionHeader} for a file whose bytes from offset
+ * 0 are the text expression `text`, where the statement can read it as that
+ * rule does, as a subquery of one row: `slot`, whether its first line is a
+ * title slot (`parseTitleSlotLine`, its `v` compared as `JSON.parse` reads a
+ * number, see {@link PG_DOUBLE_ONE}); `complete`, whether it holds the whole
+ * header line (its first line, or its second past a title slot), its newline
+ * within the first {@link SESSION_HEADER_PREFIX_BYTES} bytes; `sid`, the key
+ * of the id that line names ({@link sessionIdRowKey}), null for none; and
+ * `first_undecided` and `line_undecided`, whether the first line, or the
+ * header line, is one the statement cannot read as `JSON.parse` does, or
+ * names an id whose length it cannot tell ({@link pgUtf16Within}), so the
+ * store applies the rule itself (see {@link DialectQueries.pgAppend}). The
+ * one place an append's statement reads a header, and only on a UTF8
+ * database, where `length` counts characters and `octet_length` UTF-8 bytes.
+ *
+ * A line within the window is read here as `jsonb` when its arrays and
+ * objects nest at most {@link PG_HEADER_PARSE_NESTING} levels, brackets
+ * counted outside its strings first, and `jsonb` takes it. A line nested more
+ * than {@link MAX_SESSION_HEADER_NESTING} levels, or that is no JSON at all
+ * (`json` refuses it), is no title slot and names no id, as in the rule. A
+ * line nested between the two, or JSON that `jsonb` refuses (an escaped
+ * U+0000 or lone surrogate, a number `numeric` cannot hold), is undecided.
+ * No backslash is in a literal: `chr(92)` writes it. Each step is a subquery
+ * of its own (`OFFSET 0` keeps the planner from folding it into the next), so
+ * each line is read once.
+ */
+function pgSessionHeader(text: string): string {
+	// A JSON string: a quote, then characters other than a quote or a backslash, or a backslash and the next one.
+	const jsonString = `'"(?:[^"' || repeat(chr(92), 2) || ']|' || repeat(chr(92), 2) || '.)*"'`;
+	// The nesting of `l.line`'s arrays and objects, brackets counted outside its strings, or 0 where it is surely no
+	// deeper than PG_HEADER_PARSE_NESTING: a line no longer, or with no more opening brackets outside its strings.
+	const depth =
+		`CASE WHEN length(l.line) <= ${PG_HEADER_PARSE_NESTING} THEN 0 ELSE (SELECT CASE WHEN ` +
+		`length(o.s) - length(translate(o.s, '[{', '')) <= ${PG_HEADER_PARSE_NESTING} THEN 0 ELSE ` +
+		"(SELECT coalesce(max(r.depth), 0) FROM (SELECT sum(CASE WHEN c.ch IN ('[', '{') THEN 1 ELSE -1 END) " +
+		"OVER (ORDER BY c.n) AS depth FROM string_to_table(regexp_replace(o.s, '[^][{}]', '', 'g'), NULL) " +
+		"WITH ORDINALITY AS c (ch, n)) AS r) END " +
+		`FROM (SELECT regexp_replace(l.line, ${jsonString}, '', 'g') AS s OFFSET 0) AS o) END`;
+	// How the statement reads `line` (null for none), as `r`: `kind` 'jsonb' where it parses it, 'none' where the rule
+	// finds no JSON in it, 'undecided' where only the store's rule can say; `j` the line parsed.
+	const read = (line: string): string =>
+		"(SELECT k.kind, CASE WHEN k.kind = 'jsonb' THEN CAST(k.line AS jsonb) END AS j FROM (SELECT l.line, " +
+		"CASE WHEN l.line IS NULL THEN 'none' ELSE (SELECT CASE " +
+		`WHEN d.depth > ${MAX_SESSION_HEADER_NESTING} THEN 'none' WHEN d.depth > ${PG_HEADER_PARSE_NESTING} ` +
+		"THEN 'undecided' WHEN pg_input_is_valid(l.line, 'jsonb') THEN 'jsonb' " +
+		"WHEN pg_input_is_valid(l.line, 'json') THEN 'undecided' ELSE 'none' END " +
+		`FROM (SELECT ${depth} AS depth) AS d) END AS kind ` +
+		`FROM (SELECT ${line} AS line OFFSET 0) AS l OFFSET 0) AS k) AS r`;
+	const windowBytes = SESSION_HEADER_PREFIX_BYTES;
+	const firstLine =
+		`CASE WHEN n.nl1 > 0 AND octet_length(left(${text}, n.nl1)) <= ${windowBytes} ` +
+		`THEN left(${text}, n.nl1 - 1) END`;
+	// The second line, read when a title slot comes first and the line is whole.
+	const secondLine = `CASE WHEN f.slot AND c.complete THEN substr(${text}, a.at, b.nl - 1) END`;
+	return (
+		"(SELECT f.slot, c.complete, f.kind = 'undecided' AS first_undecided, " +
+		"g.kind = 'undecided' OR s.unsure AS line_undecided, s.sid " +
+		`FROM (SELECT strpos(${text}, chr(10)) AS nl1) AS n, ` +
+		// The first line, when it ends within the window: a title slot moves the header line to the second.
+		"LATERAL (SELECT r.kind, r.j, coalesce(jsonb_typeof(r.j) = 'object' " +
+		`AND r.j->'type' = '"${SESSION_TITLE_SLOT_ENTRY_TYPE}"' AND CASE WHEN jsonb_typeof(r.j->'v') = 'number' ` +
+		`THEN CAST(r.j->'v' AS numeric) BETWEEN ${PG_DOUBLE_ONE.low} AND ${PG_DOUBLE_ONE.high} END ` +
+		"AND jsonb_typeof(r.j->'title') = 'string' AND jsonb_typeof(r.j->'updatedAt') = 'string' " +
+		"AND jsonb_typeof(r.j->'pad') = 'string' " +
+		`AND (r.j->'source' IS NULL OR r.j->'source' IN ('"auto"', '"user"')), false) AS slot ` +
+		`FROM ${read(firstLine)} OFFSET 0) AS f, ` +
+		"LATERAL (SELECT CASE WHEN f.slot THEN n.nl1 + 1 ELSE 1 END AS at OFFSET 0) AS a, " +
+		`LATERAL (SELECT strpos(substr(${text}, a.at), chr(10)) AS nl OFFSET 0) AS b, ` +
+		`LATERAL (SELECT b.nl > 0 AND octet_length(left(${text}, a.at + b.nl - 1)) <= ${windowBytes} ` +
+		"AS complete OFFSET 0) AS c, " +
+		// The header line: the first line, read above, or the second past a title slot.
+		"LATERAL (SELECT CASE WHEN f.slot THEN r.kind ELSE f.kind END AS kind, " +
+		`CASE WHEN f.slot THEN r.j ELSE f.j END AS j FROM ${read(secondLine)} OFFSET 0) AS g, ` +
+		// The id the header line names, and whether it is one whose length the statement cannot tell.
+		"LATERAL (SELECT CASE WHEN length(i.id) > 0 AND i.within " +
+		"THEN translate(i.id, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') END AS sid, " +
+		"i.id IS NOT NULL AND length(i.id) > 0 AND i.within IS NULL AS unsure " +
+		`FROM (SELECT x.id, ${pgUtf16Within("x.id", MAX_STORED_SESSION_ID_CHARS)} AS within ` +
+		"FROM (SELECT CASE WHEN jsonb_typeof(g.j) = 'object' AND g.j->'type' = '\"session\"' " +
+		"AND jsonb_typeof(g.j->'id') = 'string' THEN g.j->>'id' END AS id) AS x) AS i OFFSET 0) AS s)"
+	);
+}
+/**
+ * The text {@link PG_READ_ONLY_CHECK} casts to an integer on a read-only
+ * default the session keeps. Its error, SQLSTATE 22P02, quotes the text in
+ * every message language, so it tells the check's refusal from any other;
+ * the store throws {@link READ_ONLY_REFUSAL} in its place.
+ */
+const PG_READ_ONLY_MARK = "omp_read_only_default";
+/**
+ * {@link READ_ONLY_SETTINGS} as a statement that fails on a read-only
+ * default the session keeps (both `setting` and `reset_val` on): it casts
+ * {@link PG_READ_ONLY_MARK} to an integer there, and `'0'` otherwise. An
+ * append's first round trip sends it after its opening and before its
+ * fence, so that refusal comes before the fence runs, as it does where the
+ * read is a round trip of its own. It uses no procedural language, which a
+ * login may not be allowed, and the text it casts comes from the row, so
+ * the planner folds no cast that would fail. Written with no `"; "`, the
+ * separator of the statements of one simple query.
+ */
+const PG_READ_ONLY_CHECK =
+	"SELECT CAST(CASE WHEN setting = 'on' AND reset_val = 'on' " +
+	`THEN '${PG_READ_ONLY_MARK}' ELSE '0' END AS integer) FROM pg_catalog.pg_settings ` +
+	"WHERE name = 'default_transaction_read_only'";
 /** Why `init()` refuses a PostgreSQL client that has no `reserve()` (see {@link SqlSessionStorageReservedConnection}). */
 const PG_NO_RESERVE =
 	"SqlSessionStorage: a PostgreSQL client must provide reserve(), which Bun.SQL does: " +
@@ -1245,6 +1508,59 @@ function pgErrorCode(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
 	const code = "code" in error ? error.code : undefined;
 	return typeof code === "string" ? code : undefined;
+}
+/** Whether `error` is {@link PG_READ_ONLY_CHECK}'s refusal. */
+function isPgReadOnlyRefusal(error: unknown): boolean {
+	return pgSqlstate(error) === "22P02" && error instanceof Error && error.message.includes(PG_READ_ONLY_MARK);
+}
+/**
+ * What a failure leaves of a PostgreSQL transaction of the store (see
+ * `#postgres`): `unopened` before the opening's answer, `open` in the
+ * transaction, `over` once an append's first round trip failed after `BEGIN`
+ * and the store's `COMMIT` ended the transaction, `ended` when the
+ * connection ended in an append's first round trip, which committed nothing,
+ * and `refused` when it ended there with the read-only check's refusal.
+ */
+type PgTransactionState = "unopened" | "open" | "over" | "ended" | "refused";
+/**
+ * Where an error in answer to an append's first round trip (see `#postgres`)
+ * leaves its transaction. The read-only check's refusal is read first: it is
+ * the store's own, today's read-only refusal, never an ended connection to
+ * run again, though under `exit_on_error` it arrives as a `FATAL` that ended
+ * the connection (`refused`). Otherwise a `FATAL` (a backend the server ended
+ * with `pg_terminate_backend`, a shutdown or an idle session timeout, a
+ * pooler's own end of a connection such as PgBouncer's `08P01` on
+ * `query_wait_timeout`) and a connection that closed with no answer are
+ * `ended`: the first round trip commits nothing, so nothing of the append is
+ * left behind. Any other server error, which may have left the connection
+ * open, makes the store send `COMMIT`: in the transaction block the error
+ * aborted it ends the block, and PostgreSQL answers `ROLLBACK` (`over`:
+ * `BEGIN` had run, and the error is the opening's `SET LOCAL`'s, the
+ * read-only check's or the fence's); with no block open it answers `COMMIT`
+ * (`unopened`: the error answered `BEGIN` itself, as a pooler's own refusal
+ * does). A connection that cannot run that `COMMIT` has ended too (`ended`,
+ * or `refused` after the check's refusal). SQLSTATE 25006 or 42501, which
+ * close the connection wherever they come from, and an error that is neither
+ * the server's nor a closed connection's are `open`: handled as errors after
+ * an opening.
+ */
+async function pgFirstRoundTripEnd(
+	reserved: SqlSessionStorageReservedConnection,
+	error: unknown,
+): Promise<PgTransactionState> {
+	const sqlstate = pgSqlstate(error);
+	if (sqlstate === undefined) return pgErrorCode(error) === "ERR_POSTGRES_CONNECTION_CLOSED" ? "ended" : "open";
+	const refused = isPgReadOnlyRefusal(error);
+	if (error instanceof Error && "severity" in error && (error.severity === "FATAL" || error.severity === "PANIC")) {
+		return refused ? "refused" : "ended";
+	}
+	if (sqlstate === "25006" || sqlstate === "42501") return "open";
+	try {
+		const ended = await reserved.unsafe("COMMIT");
+		return ended.command === "ROLLBACK" ? "over" : "unopened";
+	} catch {
+		return refused ? "refused" : "ended";
+	}
 }
 const utf8Decoder = new TextDecoder("utf-8");
 /** A read from an offset: a U+FEFF there is the text's own character, not a byte order mark. */
@@ -1889,12 +2205,12 @@ function buildQueries(
 	const bigint = (expr: string): string => (adapter === "postgres" ? `CAST(${expr} AS bigint)` : expr);
 	const rowColumns = "path, content, mtime_ms, title, title_source, title_updated_at, byte_len";
 	const rowValues = "@path, '', @mtime, @title, @title_source, @title_updated_at, @len";
+	// How PostgreSQL and SQLite grow an existing session row by the new row's `byte_len` and set its time.
+	const growOnConflict = `ON CONFLICT (path) DO UPDATE SET byte_len = ${table}.byte_len + excluded.byte_len, mtime_ms = excluded.mtime_ms`;
 	// Grow the session row by `@len` bytes, inserting it when missing: the first step of an append and of a batch.
 	const growRow =
 		`INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', @mtime, @len) ` +
-		(mysql
-			? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime"
-			: `ON CONFLICT (path) DO UPDATE SET byte_len = ${table}.byte_len + excluded.byte_len, mtime_ms = excluded.mtime_ms`);
+		(mysql ? "ON DUPLICATE KEY UPDATE byte_len = byte_len + @len, mtime_ms = @mtime" : growOnConflict);
 	// Scalar subqueries rather than a CTE, so MySQL 5.7 runs this too.
 	const tailStart = `(SELECT byte_len FROM ${table} WHERE path = @path) - @suffix`;
 	// The parts of `r`'s session that start at or before where a chunked read
@@ -1971,16 +2287,81 @@ function buildQueries(
 		`coalesce((SELECT ${newlineCount("r.content")} FROM ${table} AS r WHERE r.path = @path), 0) + ` +
 		`coalesce((SELECT sum(${newlineCount("p.content")}) FROM ${parts} AS p ` +
 		`WHERE p.path = @path AND p.start_offset < ${start}), 0)`;
-	// PostgreSQL: the newlines before an append's start when it starts inside the header window, in the statement,
-	// counted only when the statement's snapshot holds the session row version its upsert locked and updated: that
-	// version's `xmax` is then this transaction's. The snapshot is taken before the upsert waits for the row's lock,
-	// so a full write another store commits meanwhile changes bytes the snapshot still shows: then the version it
-	// shows was updated by that store (or it shows none), the count is null, and the store reads the newlines in a
-	// statement of their own, after the lock (IdQueries.newlinesBefore).
-	const newlinesInWindow = (start: string): string =>
-		`CASE WHEN ${start} > 0 AND ${start} <= ${SESSION_HEADER_PREFIX_BYTES} AND EXISTS (SELECT 1 FROM ${table} AS v ` +
-		"WHERE v.path = @path AND v.xmax = pg_catalog.pg_current_xact_id()::pg_catalog.xid) " +
-		`THEN ${newlinesBefore(start)} END`;
+	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule (see
+	// DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
+	const pgAppends = new Map<string, Statement>();
+	const pgAppend = (rung: number, idRows: boolean): Statement => {
+		const key = `${rung}:${idRows}`;
+		const built = pgAppends.get(key);
+		if (built) return built;
+		const len = bigint("@len");
+		const expected = bigint("@expected");
+		const start = `grown.byte_len - ${len}`;
+		const slots = Array.from({ length: rung }, (_unused, n) => `(${bigint(`@o${n}`)}, CAST(@c${n} AS text))`);
+		// The id row rule, for bytes that land inside the header window, read after `grown` locked and updated the
+		// session row: the bytes before them as the statement's snapshot holds them (the row's own content, then its
+		// parts), and their newlines, which count only when that snapshot holds the version of the row `grown`
+		// updated (`fresh`: that version's `xmax` is this transaction's). The snapshot is taken before the upsert
+		// waits for the row's lock, so a write another store commits meanwhile changes bytes it still shows; then
+		// the statement answers `stale` and the store reads them in statements of their own, after the lock. With
+		// fewer than two newlines, the header they and the start of the new bytes (the parts that start within the
+		// window) make, read on a UTF8 database only (see pgSessionHeader), unless a line the rule reads is one the
+		// statement cannot read as `JSON.parse` does: then, as on any other database, it answers `undecided`, and
+		// the store applies the rule after it, as for `stale`. `named` is the id the bytes give the file: the
+		// store's `@sid` for bytes that land at offset 0 where it read one (`@sid_read`: it expected them there),
+		// else the header's when they complete the header line the bytes before them left incomplete (no newline
+		// in them, or one that ends a title slot). Bytes that land at offset 0 where the store read no `@sid`
+		// answer `undecided` too.
+		const sidRead = "CAST(@sid_read AS boolean)";
+		const idRule =
+			`earlier AS (SELECT b.fresh, b.bytes, ${newlineCount("b.bytes")} AS newlines FROM (SELECT ` +
+			`EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = @path ` +
+			"AND r.xmax = pg_catalog.pg_current_xact_id()::pg_catalog.xid) AS fresh, " +
+			`coalesce((SELECT r.content FROM ${table} AS r WHERE r.path = @path), '') || ` +
+			`coalesce((SELECT string_agg(p.content, '' ORDER BY p.start_offset) FROM ${parts} AS p ` +
+			`WHERE p.path = @path AND p.start_offset < ${start}), '') AS bytes FROM grown WHERE ${len} > 0 ` +
+			`AND grown.byte_len > ${len} AND grown.byte_len <= ${len} + ${SESSION_HEADER_PREFIX_BYTES}) AS b), ` +
+			"header AS (SELECT e.newlines, h.slot, h.complete, h.sid, w.head IS NULL OR h.first_undecided " +
+			"OR (h.complete AND h.line_undecided AND (e.newlines = 0 OR h.slot)) AS undecided FROM earlier AS e, " +
+			"LATERAL (SELECT CASE WHEN pg_catalog.getdatabaseencoding() = 'UTF8' THEN e.bytes || " +
+			`coalesce((SELECT string_agg(v.c, '' ORDER BY v.o) FROM v WHERE v.o < ${SESSION_HEADER_PREFIX_BYTES}), '') ` +
+			"END AS head OFFSET 0) AS w, " +
+			`LATERAL ${pgSessionHeader("w.head")} AS h WHERE e.fresh AND e.newlines < 2), ` +
+			`named AS (SELECT CAST(@sid AS text) AS sid FROM grown WHERE grown.byte_len = ${len} AND ${len} > 0 ` +
+			`AND ${sidRead} UNION ALL SELECT h.sid FROM header AS h WHERE (h.newlines = 0 OR h.slot) AND h.complete ` +
+			"AND NOT h.undecided), " +
+			`id_set AS (INSERT INTO ${ids} (path, session_id) SELECT CAST(@path AS text), n.sid FROM named AS n ` +
+			"WHERE n.sid IS NOT NULL ON CONFLICT (path) DO UPDATE SET session_id = excluded.session_id " +
+			`WHERE ${ids}.session_id IS DISTINCT FROM excluded.session_id), ` +
+			`id_gone AS (DELETE FROM ${ids} WHERE path = @path ` +
+			"AND EXISTS (SELECT 1 FROM named AS n WHERE n.sid IS NULL)), ";
+		const made = sql(
+			`WITH size AS MATERIALIZED (SELECT byte_len FROM ${table} WHERE path = @path AND ${expected} IS NOT NULL ` +
+				"FOR UPDATE), " +
+				`grown AS (INSERT INTO ${table} (path, content, mtime_ms, byte_len) ` +
+				`SELECT CAST(@path AS text), '', ${bigint("@mtime")}, ${len} ` +
+				`WHERE ${expected} IS NULL OR coalesce((SELECT byte_len FROM size), 0) = ${expected} ` +
+				`${growOnConflict} RETURNING byte_len), ` +
+				// A slot past the parts holds NULL.
+				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
+				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
+				`SELECT CAST(@path AS text), ${start} + v.o, v.c FROM grown, v WHERE v.c IS NOT NULL), ` +
+				(idRows ? idRule : "") +
+				`locked AS (SELECT sha256 FROM ${blobs} WHERE sha256 = ANY (CAST(@hashes AS text[])) ` +
+				"AND EXISTS (SELECT 1 FROM grown) ORDER BY sha256 FOR SHARE), " +
+				`referenced AS (INSERT INTO ${refs} (path, sha256) SELECT CAST(@path AS text), sha256 FROM locked ` +
+				"ON CONFLICT (path, sha256) DO NOTHING) " +
+				"SELECT (SELECT byte_len FROM size) AS size, (SELECT byte_len FROM grown) AS byte_len, " +
+				"(SELECT array_agg(sha256) FROM locked) AS locked" +
+				(idRows
+					? ", (SELECT NOT e.fresh FROM earlier AS e) AS stale, (SELECT h.undecided FROM header AS h " +
+						`UNION ALL SELECT true FROM grown WHERE grown.byte_len = ${len} AND ${len} > 0 AND NOT ${sidRead}) ` +
+						"AS undecided"
+					: ""),
+		);
+		pgAppends.set(key, made);
+		return made;
+	};
 	// `readFrom` binds two windows: `@offset`, `@end`, `@take` and `@row_from` for a session without a title time,
 	// from the caller's offset, and `@titled_*` for a titled one, the window its title slot needs. The session row's
 	// title time picks one, in the statement that reads the bytes, by its byte length: a title time is one when it
@@ -2052,14 +2433,7 @@ function buildQueries(
 		loadIndex: `SELECT path, mtime_ms, byte_len FROM ${table}`,
 		append:
 			adapter === "postgres"
-				? [
-						sql(
-							`WITH s AS (${growRow} RETURNING byte_len), ` +
-								`i AS (INSERT INTO ${parts} (path, start_offset, content) ` +
-								`SELECT @path, s.byte_len - @len, @content FROM s WHERE @len > 0 RETURNING start_offset) ` +
-								`SELECT i.start_offset AS start_offset, ${newlinesInWindow("i.start_offset")} AS newlines FROM i`,
-						),
-					]
+				? []
 				: [
 						sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
 						sql(
@@ -2071,15 +2445,8 @@ function buildQueries(
 										`FROM ${table} WHERE path = @path AND @len > 0`,
 						),
 					],
-		growRow: sql(
-			{
-				postgres:
-					`WITH g AS (${growRow} RETURNING byte_len) SELECT g.byte_len AS byte_len, ` +
-					`${newlinesInWindow("g.byte_len - @len")} AS newlines FROM g`,
-				mysql: growRow,
-				sqlite: `${growRow} RETURNING byte_len`,
-			}[adapter],
-		),
+		growRow: sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
+		pgAppend: adapter === "postgres" ? pgAppend : undefined,
 		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
@@ -2562,6 +2929,16 @@ function buildLeaseQueries(
 		fenceLock: mysql ? undefined : sql(sessionLock("pg_advisory_xact_lock_shared")),
 		held: sql(`${heldRow} FOR SHARE`),
 		foreign: sql(foreignRow),
+		fenceText: mysql
+			? undefined
+			: (claimed, sid, holder) => {
+					if (!CANONICAL_SESSION_ID_RE.test(sid) || !HOLDER_RE.test(holder)) return undefined;
+					const literal = (template: string): string =>
+						template.replaceAll("@sid", `'${sid}'`).replaceAll("@holder", `'${holder}'`);
+					return claimed
+						? [literal(`${heldRow} FOR SHARE`)]
+						: [literal(sessionLock("pg_advisory_xact_lock_shared")), literal(foreignRow)];
+				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
 		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT.
 		nowait: mysql
@@ -2750,6 +3127,20 @@ function* appendedParts(lines: readonly string[]): Generator<{ content: string; 
 		size = encoded.byteLength - start;
 	}
 	if (size > 0) yield { content: pieces.join(""), bytes: size };
+}
+
+/**
+ * The first {@link SESSION_HEADER_PREFIX_BYTES} characters that appending `lines` writes, where a header would be:
+ * each line's well-formed text, as {@link appendedParts} stores it, so a surrogate pair cut across two lines reads
+ * as the two U+FFFD the stored bytes hold, not as the character the joined text would make.
+ */
+function appendedHead(lines: readonly string[]): string {
+	let head = "";
+	for (const line of lines) {
+		head += line.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length).toWellFormed();
+		if (head.length >= SESSION_HEADER_PREFIX_BYTES) break;
+	}
+	return head;
 }
 
 /**
@@ -3395,6 +3786,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#maxBlobBytes: Promise<number> | undefined;
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
 	readonly #maxRowBlobBytes: number;
+	/** The `pgAppendStatementBytes` option, or {@link PG_APPEND_STATEMENT_BYTES}. */
+	readonly #pgStatementBytes: number;
 	/**
 	 * The read and the write opening of every PostgreSQL transaction (see
 	 * {@link #postgres}): without the conditional statements until the probe
@@ -3437,6 +3830,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, this.#schema);
 		this.#createTable = options.createTable !== false;
 		this.#maxRowBlobBytes = options.maxBlobBytes ?? MAX_BLOB_BYTES;
+		this.#pgStatementBytes = options.pgAppendStatementBytes ?? PG_APPEND_STATEMENT_BYTES;
 		this.#sqliteQueue = this.#adapter === "sqlite" ? sqliteQueue(options.client) : undefined;
 		this.#sqliteWrites = this.#adapter === "sqlite" ? sqliteWrites(options.client) : undefined;
 		const filename = options.client.options.filename;
@@ -4235,7 +4629,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		const postgres = this.#adapter === "postgres";
 		if (postgres) await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
-		for (const { claim, sessionId, file } of fences) {
+		for (const fence of fences) {
+			const { claim, sessionId } = fence;
 			const values = { sid: sessionId, holder: this.#holder };
 			try {
 				if (claim) {
@@ -4250,10 +4645,76 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!postgres && performance.now() < deadline) throw new FenceLockRefused(err);
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId });
 			}
-			if (claim) this.#markLost(claim);
-			throw new SessionLeaseLostError(file, sessionId);
+			throw this.#fenceRefusal(fence);
 		}
 		if (postgres) await transaction.unsafe("SET LOCAL lock_timeout TO DEFAULT");
+	}
+
+	/** A fence's refusal of a write: its claim, if this store holds one, is lost. */
+	#fenceRefusal({ claim, sessionId, file }: LeaseFence): SessionLeaseLostError {
+		if (claim) this.#markLost(claim);
+		return new SessionLeaseLostError(file, sessionId);
+	}
+
+	/**
+	 * Run an append's or a batch of appends' `work` behind the fence of its
+	 * path, `fences` ({@link #fencesOf} of that one path, so at most one), as
+	 * {@link #fencedTransaction} runs a write. On PostgreSQL the transaction
+	 * takes three round trips: the first is one simple query
+	 * ({@link #postgres}'s `after`) of the opening, the read-only read and,
+	 * for a store that claims sessions, the fence under its lock bound (`SET
+	 * LOCAL lock_timeout = 2000`, the fence statements with the session id and
+	 * the holder written in, see {@link LeaseQueries.fenceText}, then `SET
+	 * LOCAL lock_timeout TO DEFAULT`, so the append waits for the session
+	 * row's lock as the login's default says); `work` sends the second, the
+	 * append statement ({@link DialectQueries.pgAppend}); `COMMIT` is the
+	 * third. Within its bound the fence refuses as {@link #runFences} does,
+	 * and a fence whose wait passed it refuses the write the same way. A fence
+	 * of a session id that is not canonical runs as {@link #fencedTransaction}
+	 * runs it, its values bound, in round trips of its own.
+	 */
+	async #appendTransaction(
+		operation: "append" | "appendBatch",
+		fences: readonly LeaseFence[],
+		work: (transaction: SqlSessionStorageTransaction) => Promise<void>,
+	): Promise<void> {
+		const lease = this.#q.lease;
+		if (this.#adapter !== "postgres") return this.#fencedTransaction(operation, fences, work);
+		const fence = lease && this.#gate === "row" ? fences[0] : undefined;
+		let after: string[] = [];
+		if (lease && fence) {
+			const text = lease.fenceText?.(fence.claim !== undefined, fence.sessionId, this.#holder);
+			if (!text) return this.#fencedTransaction(operation, fences, work);
+			after = [
+				`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`,
+				...text,
+				"SET LOCAL lock_timeout TO DEFAULT",
+			];
+		}
+		return this.#retryConflicts(async () => {
+			let fenced = false;
+			try {
+				await this.#postgres(
+					operation,
+					"write",
+					async (transaction, answers) => {
+						fenced = true;
+						if (fence) {
+							// The fence's last statement, before the bound goes back: a held row, or another holder's.
+							const found = (answers.at(-2) ?? []).length > 0;
+							if (fence.claim ? !found : found) throw this.#fenceRefusal(fence);
+						}
+						await work(transaction);
+					},
+					after,
+				);
+			} catch (err) {
+				// In the first round trip only the fence waits for a lock.
+				if (!fence || fenced || !isLockTimeoutError(err)) throw err;
+				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
+				throw this.#fenceRefusal(fence);
+			}
+		});
 	}
 
 	/**
@@ -4539,20 +5000,47 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * 5. `COMMIT`, then `release()`. A `COMMIT` that answers `ROLLBACK` fails
 	 *    with an error naming `operation`.
 	 *
+	 * With `after`, a write (an append, see {@link #appendTransaction}) sends
+	 * step 2, step 3 as {@link PG_READ_ONLY_CHECK} and the statements of
+	 * `after` in one simple query, its first round trip, and hands `work` the
+	 * results of `after`, one per statement. The check fails on a default the
+	 * store honours, before any statement of `after` runs: the transaction
+	 * fails with {@link READ_ONLY_REFUSAL} as in step 3. An error in that
+	 * query's answer is a failed opening only when it answered `BEGIN`
+	 * itself; after `BEGIN` (from a `SET LOCAL` of the opening, the check or
+	 * a statement of `after`) the transaction is ended and the error thrown,
+	 * once. A connection that ended in that query (any `FATAL`, a `COMMIT`
+	 * after its error that cannot run, or no answer at all) left nothing
+	 * behind, since the query commits nothing: the store runs the attempt
+	 * once more on a new connection, whose fence is read again. Which one it
+	 * was, {@link pgFirstRoundTripEnd} tells.
+	 *
 	 * A failure:
 	 * - Repairless: an error in answer to the opening (a pooler's own refusal
-	 *   included), a connection that ended before that answer, or SQLSTATE
-	 *   25006 (`read_only_sql_transaction`) or 42501 (`insufficient_privilege`)
-	 *   from a later statement: the connection carries something no
-	 *   transaction sets back (`cloudsql_session_read_only = locked`, a `SET
-	 *   SESSION AUTHORIZATION`). The store sends no `ROLLBACK`, closes the
+	 *   included; with `after`, one in answer to `BEGIN`), a connection that
+	 *   ended before that answer (with `after`, see the next case), or
+	 *   SQLSTATE 25006 (`read_only_sql_transaction`) or 42501
+	 *   (`insufficient_privilege`) from a later statement: the connection
+	 *   carries something no transaction sets back
+	 *   (`cloudsql_session_read_only = locked`, a `SET SESSION
+	 *   AUTHORIZATION`). The store sends no `ROLLBACK`, closes the
 	 *   connection, so no caller gets it again, writes
 	 *   {@link PG_REPAIR_WARNING}, and runs the attempt again on a new one, at
 	 *   most {@link PG_REPAIR_RETRIES} times. The last attempt's error is
 	 *   thrown, marked for {@link repairsSpent}.
+	 * - With `after`, a connection that ended in the first round trip (any
+	 *   `FATAL`, or no answer): the store closes it and runs the attempt once
+	 *   more on a new one, which reads its fence again, so a lease that no
+	 *   longer holds refuses it; a second connection that ends there is
+	 *   closed and its error thrown. The read-only check's refusal is no
+	 *   such end, though under `exit_on_error` it arrives as a `FATAL`: the
+	 *   store closes the connection and throws {@link READ_ONLY_REFUSAL}, once.
 	 * - The connection ended after the opening's answer, `COMMIT` included:
 	 *   the store closes it and throws, and runs nothing again, since whether
 	 *   `work` committed is unknown and an append is not idempotent.
+	 * - With `after`, a server error after `BEGIN` in the first round trip:
+	 *   the `COMMIT` that told so ended the transaction, so `release()`, and
+	 *   the error thrown ({@link READ_ONLY_REFUSAL} for the check's).
 	 * - Any other error, `work`'s own included: `ROLLBACK`, `release()`, and
 	 *   the error thrown. When the `ROLLBACK` fails, the store closes the
 	 *   connection and throws the first error.
@@ -4563,29 +5051,62 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #postgres<T>(
 		operation: PgOperation,
 		mode: "read" | "write" | "start-up",
-		work: (transaction: SqlSessionStorageTransaction) => Promise<T>,
+		work: (transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>,
+		after?: readonly string[],
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
-		for (let attempt = 1; ; attempt++) {
+		// Whether the attempt ran again once already because its connection ended in the first round trip.
+		let endedOnce = false;
+		for (let attempt = 1; ;) {
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new Error(PG_NO_RESERVE);
 			const reserved = await reserving;
-			let opened = false;
+			// What a failure leaves of this attempt's transaction.
+			let state: PgTransactionState = "unopened";
 			let result: T;
 			let committed: SqlSessionStorageResult;
 			try {
-				await reserved.unsafe(opening);
-				opened = true;
-				if (mode !== "read") {
-					const [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
-					if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
-					if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
+				let readOnly: ReadOnlySettingsRow | undefined;
+				let answers: SqlSessionStorageResult[] = [];
+				if (after === undefined) {
+					await reserved.unsafe(opening);
+					state = "open";
+					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
+				} else {
+					let first: SqlSessionStorageResult;
+					try {
+						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...after].join("; "));
+					} catch (err) {
+						state = await pgFirstRoundTripEnd(reserved, err);
+						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
+							throw new Error(READ_ONLY_REFUSAL);
+						}
+						throw err;
+					}
+					state = "open";
+					// A simple query of several statements answers one result each.
+					const results = first as unknown as SqlSessionStorageResult[];
+					answers = results.slice(results.length - after.length);
 				}
-				result = await work(reserved);
+				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
+				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
+				result = await work(reserved, answers);
 				committed = await reserved.unsafe("COMMIT");
 			} catch (err) {
 				const sqlstate = pgSqlstate(err);
-				if (!opened || sqlstate === "25006" || sqlstate === "42501") {
+				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
+				const left = state as PgTransactionState;
+				if (left === "ended") {
+					await reserved.close();
+					if (endedOnce) throw err;
+					endedOnce = true;
+					logger.debug("SqlSessionStorage runs an append again: its connection ended in the first round trip", {
+						operation,
+						sqlstate: sqlstate ?? pgErrorCode(err),
+					});
+					continue;
+				}
+				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
 					logger.warn(PG_REPAIR_WARNING, {
 						operation,
@@ -4593,11 +5114,18 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						message: toError(err).message,
 						attempt,
 					});
-					if (attempt <= PG_REPAIR_RETRIES) continue;
+					if (attempt <= PG_REPAIR_RETRIES) {
+						attempt++;
+						continue;
+					}
 					if (typeof err === "object" && err !== null) this.#spentRepairs.add(err);
 					throw err;
 				}
-				if (pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
+				if (left === "over") {
+					await reserved.release();
+					throw err;
+				}
+				if (left === "refused" || pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
 					await reserved.close();
 					throw err;
 				}
@@ -5815,7 +6343,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("append", fences, async transaction => {
+			this.#appendTransaction("append", fences, async transaction => {
+				if (this.#adapter === "postgres") {
+					// A line appended alone is one part of its own length.
+					const parts = values.len > 0 ? [{ offset: 0, content: line }] : [];
+					await this.#pgAppendRows(transaction, {
+						path,
+						parts,
+						len: values.len,
+						mtimeMs,
+						expectedSize,
+						named,
+						allowGone,
+						head: () => line,
+					});
+					return;
+				}
 				this.#wrote(path);
 				await this.#checkAppendSize(transaction, path, expectedSize);
 				// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see partRowids).
@@ -5825,7 +6368,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
 				if (this.#ids && values.len > 0) {
 					const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
-					if (landed) await this.#idRowOfAppend(transaction, path, landed, line);
+					if (landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, line);
 				}
 				await this.#addRefs(transaction, path, named, allowGone);
 			}),
@@ -5833,15 +6376,85 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * PostgreSQL's append statement ({@link DialectQueries.pgAppend}), the
+	 * second round trip of an append's or a batch's transaction (see
+	 * {@link #appendTransaction}): the parts go in from the session's old
+	 * length, after the size check of a store that claims sessions, with the
+	 * id row of bytes that land at offset 0 (the session id their header
+	 * names is read here only where the caller expected them there:
+	 * `expectedSize` 0) or of bytes that complete the header line, and the
+	 * references of the blobs of `named` that the table holds. The statement
+	 * carries the parts from the first while they and the named hashes take
+	 * at most {@link #pgStatementBytes}, and at most the largest rung of
+	 * {@link PG_APPEND_RUNGS}, in the slots of the smallest rung that holds
+	 * them; the parts past those go in after it, each in a statement of its
+	 * own. Where the statement's snapshot did not hold the session row it
+	 * locked (`stale`), or it could not read the header as the rule does, or
+	 * the bytes landed at offset 0 unexpected (`undecided`), the id row rule
+	 * runs after it, in statements of its own ({@link #idRowOfAppend}).
+	 * Throws, so the transaction rolls back: {@link SessionWriteConflictError}
+	 * when the size check found another size, as {@link #checkAppendSize}
+	 * does, and {@link BlobsGoneError} for a blob of this store's that a
+	 * delete took, unless `allowGone`, as {@link #addRefs} does.
+	 */
+	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<void> {
+		const { path, parts, len, expectedSize, named } = append;
+		const build = this.#q.pgAppend;
+		if (!build) throw new Error("SqlSessionStorage: a PostgreSQL append statement on another engine");
+		const values: Record<string, string | number | boolean | readonly string[] | null> = {
+			path,
+			mtime: append.mtimeMs,
+			len,
+			expected: this.#gate !== undefined && expectedSize !== undefined ? expectedSize : null,
+			hashes: [...named],
+		};
+		if (this.#ids) {
+			values.sid_read = len > 0 && expectedSize === 0;
+			values.sid = values.sid_read ? (storedSessionId(append.head()) ?? null) : null;
+		}
+		// The parts the statement carries: from the first, whose bytes hold the header window, while they fit.
+		const largest = PG_APPEND_RUNGS[PG_APPEND_RUNGS.length - 1];
+		let carried = 0;
+		let bound = named.size * PG_HASH_BOUND_BYTES;
+		while (carried < parts.length && carried < largest) {
+			const bytes = (parts[carried + 1]?.offset ?? len) - (parts[carried]?.offset ?? 0);
+			if (carried > 0 && bound + bytes > this.#pgStatementBytes) break;
+			bound += bytes;
+			carried++;
+		}
+		const rung = PG_APPEND_RUNGS.find(count => count >= carried) ?? largest;
+		for (let n = 0; n < rung; n++) {
+			const part = n < carried ? parts[n] : undefined;
+			values[`o${n}`] = part?.offset ?? null;
+			values[`c${n}`] = part?.content ?? null;
+		}
+		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
+		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
+		if (row.byte_len === null) {
+			throw new SessionWriteConflictError(
+				path,
+				expectedSize ?? null,
+				row.size === null ? null : rowNumber(row.size),
+			);
+		}
+		// The parts the statement could not carry, after the row grew.
+		const landed = rowNumber(row.byte_len) - len;
+		for (const part of parts.slice(carried)) {
+			await run(transaction, this.#q.insertPart, { path, offset: landed + part.offset, content: part.content });
+		}
+		if (row.stale || row.undecided) await this.#idRowOfAppend(transaction, path, landed, append.head());
+		this.#refsGone(path, named, new Set(row.locked ?? []), append.allowGone);
+	}
+
+	/**
 	 * Where an append of `len` bytes to `path` landed, for the id row rule, in
-	 * the append's transaction: PostgreSQL's append statement returns the
-	 * part's start, with the newlines before it in the header window, and
-	 * SQLite's first statement the grown `byte_len` (`first`, see
-	 * {@link DialectQueries.append}). MySQL's return nothing: on a store that
-	 * claims sessions the size check before the append already read the size
-	 * under the row lock and found `expectedSize` (see {@link #checkAppendSize});
-	 * on any other the size is read here, under the row lock the append took,
-	 * one statement more. `undefined` when not known.
+	 * the append's transaction on SQLite and MySQL: SQLite's first statement
+	 * returns the grown `byte_len` (`first`, see {@link DialectQueries.append}).
+	 * MySQL's return nothing: on a store that claims sessions the size check
+	 * before the append already read the size under the row lock and found
+	 * `expectedSize` (see {@link #checkAppendSize}); on any other the size is
+	 * read here, under the row lock the append took, one statement more.
+	 * `undefined` when not known.
 	 */
 	async #appendedAt(
 		transaction: SqlSessionStorageTransaction,
@@ -5849,56 +6462,47 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		len: number,
 		expectedSize: number | undefined,
 		first: SqlSessionStorageResult | undefined,
-	): Promise<AppendLanding | undefined> {
-		if (this.#adapter === "postgres") {
-			const [row] = (first ?? []) as Array<{ start_offset: number | bigint | string; newlines: NewlinesValue }>;
-			return row ? { at: rowNumber(row.start_offset), newlines: newlinesOf(row.newlines) } : undefined;
-		}
+	): Promise<number | undefined> {
 		if (this.#adapter === "sqlite") {
 			const [row] = (first ?? []) as SizeRow[];
-			return row ? { at: rowNumber(row.byte_len) - len, newlines: undefined } : undefined;
+			return row ? rowNumber(row.byte_len) - len : undefined;
 		}
-		if (this.#gate && expectedSize !== undefined) return { at: expectedSize, newlines: undefined };
+		if (this.#gate && expectedSize !== undefined) return expectedSize;
 		const size = await this.#lockSize(transaction, path);
-		return size === null ? undefined : { at: size - len, newlines: undefined };
+		return size === null ? undefined : size - len;
 	}
 
 	/**
-	 * The id row rule for `text`, appended to `path` where `landed` says: from
-	 * offset 0 it starts the file, and its head names the file's row; from
-	 * inside the header window ({@link SESSION_HEADER_PREFIX_BYTES} bytes) it
-	 * names the row when it completes the header line the bytes before it left
-	 * incomplete, wherever it starts: a title slot appended alone, then the
-	 * header, or a header line cut across appends. Both are read by
-	 * {@link storedSessionHeader}, the rule every write uses. Bytes that hold
-	 * two newlines or more hold the whole header (a title slot's and a
-	 * header's end one each), so they are read only when they hold fewer, as
+	 * The id row rule for `text`, appended to `path` from byte `at`, on SQLite
+	 * and MySQL, and on PostgreSQL where the append's statement could not
+	 * apply it (`stale` or `undecided`, see {@link DialectQueries.pgAppend}):
+	 * from offset 0 it starts the file, and its head names the file's row;
+	 * from inside the header window ({@link SESSION_HEADER_PREFIX_BYTES}
+	 * bytes) it names the row when it completes the header line the bytes
+	 * before it left incomplete, wherever it starts: a title slot appended
+	 * alone, then the header, or a header line cut across appends. Both are
+	 * read by {@link storedSessionHeader}, the rule every write uses. Bytes
+	 * that hold two newlines or more hold the whole header (a title slot's and
+	 * a header's end one each), so they are read only when they hold fewer, as
 	 * their newline count says, counted after the session row's lock
-	 * (PostgreSQL's append statement returns it when its snapshot holds the
-	 * row it locked; else {@link IdQueries.newlinesBefore} reads it), and then
-	 * at most the window. Past the window an append changes no row: a header
-	 * line that long gives none.
+	 * ({@link IdQueries.newlinesBefore}), and then at most the window. Past
+	 * the window an append changes no row: a header line that long gives none.
 	 */
 	async #idRowOfAppend(
 		transaction: SqlSessionStorageTransaction,
 		path: string,
-		landed: AppendLanding,
+		at: number,
 		text: string,
 	): Promise<void> {
-		const { at } = landed;
 		if (at === 0) {
 			await this.#setIdRow(transaction, path, storedSessionId(text));
 			return;
 		}
 		if (at < 0 || at > SESSION_HEADER_PREFIX_BYTES) return;
-		let newlines = landed.newlines;
-		if (newlines === undefined) {
-			const [row] = (await run(transaction, this.#q.ids.newlinesBefore, { path, start: at })) as Array<{
-				newlines: NewlinesValue;
-			}>;
-			newlines = newlinesOf(row?.newlines) ?? 0;
-		}
-		if (newlines >= 2) return;
+		const [counted] = (await run(transaction, this.#q.ids.newlinesBefore, { path, start: at })) as Array<{
+			newlines: NewlinesValue;
+		}>;
+		if ((newlinesOf(counted?.newlines) ?? 0) >= 2) return;
 		const rows = (await run(transaction, this.#q.readSlices, { path, prefix: at, suffix: 0 })) as SliceRow[];
 		// The file's bytes from offset 0, as a full write passes them to the rule: a leading U+FEFF stays.
 		const before = utf8DecoderKeepingBom.decode(
@@ -6016,6 +6620,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (!named.has(sha256) || !locked.has(sha256)) await run(transaction, this.#q.deleteRef, { path, sha256 });
 		}
 		for (const sha256 of named) if (locked.has(sha256)) await run(transaction, this.#q.insertRef, { path, sha256 });
+		this.#refsGone(path, named, locked, allowGone);
+	}
+
+	/**
+	 * After a write referenced, from `path`, the blobs of `named` whose rows
+	 * it locked (`locked`): the blobs of this store's that it names and a
+	 * delete took throw {@link BlobsGoneError}, or with `allowGone` only warn.
+	 */
+	#refsGone(path: string, named: ReadonlySet<string>, locked: ReadonlySet<string>, allowGone: boolean): void {
 		const gone = [...named].filter(hash => !locked.has(hash) && this.blobs.knows(hash));
 		if (gone.length === 0) return;
 		if (!allowGone) throw new BlobsGoneError(gone);
@@ -6294,7 +6907,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * one line, the blobs the lines name land first, then one transaction
 	 * behind the write fence checks the size once, grows the session row by
 	 * the bytes of every line, inserts the lines from its old length as parts
-	 * ({@link appendedParts}) and references the blobs they name. It throws
+	 * ({@link appendedParts}) and references the blobs they name; on
+	 * PostgreSQL in one statement, the second of three round trips (see
+	 * {@link #appendTransaction}). It throws
 	 * {@link SessionAppendBatchRolledBackError} when a statement of the
 	 * transaction failed, which rolled it back before COMMIT. Any other
 	 * failure (the COMMIT's own, which may have landed; the fence's or the
@@ -6307,20 +6922,41 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
+		let len = 0;
+		for (const line of lines) len += Buffer.byteLength(line, "utf8");
+		// PostgreSQL binds every part in one statement, each at its offset from where the batch lands.
+		let pgParts: Array<{ offset: number; content: string }> | undefined;
+		if (this.#adapter === "postgres") {
+			pgParts = [];
+			let offset = 0;
+			for (const part of appendedParts(lines)) {
+				pgParts.push({ offset, content: part.content });
+				offset += part.bytes;
+			}
+		}
 		// What a statement of the transaction's last attempt threw, which rolled it back before COMMIT.
 		let statementFailure: { error: unknown } | undefined;
 		try {
 			await this.#withBlobRefs(named, allowGone =>
-				this.#fencedTransaction("appendBatch", fences, async transaction => {
+				this.#appendTransaction("appendBatch", fences, async transaction => {
 					statementFailure = undefined;
 					try {
+						if (pgParts) {
+							await this.#pgAppendRows(transaction, {
+								path,
+								parts: pgParts,
+								len,
+								mtimeMs,
+								expectedSize,
+								named,
+								allowGone,
+								head: () => appendedHead(lines),
+							});
+							return;
+						}
 						this.#wrote(path);
 						await this.#checkAppendSize(transaction, path, expectedSize);
-						let len = 0;
-						for (const line of lines) len += Buffer.byteLength(line, "utf8");
-						const [grown] = (await run(transaction, this.#q.growRow, { path, mtime: mtimeMs, len })) as Array<
-							SizeRow & { newlines?: NewlinesValue }
-						>;
+						const [grown] = (await run(transaction, this.#q.growRow, { path, mtime: mtimeMs, len })) as SizeRow[];
 						const size =
 							this.#adapter === "mysql"
 								? await this.#lockSize(transaction, path)
@@ -6346,8 +6982,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						}
 						// The id row rule: a batch that lands at offset 0, or completes the header line, names the row.
 						if (inWindow) {
-							const landing = { at: size - len, newlines: newlinesOf(grown?.newlines) };
-							await this.#idRowOfAppend(transaction, path, landing, head);
+							await this.#idRowOfAppend(transaction, path, size - len, head);
 						}
 						await this.#addRefs(transaction, path, named, allowGone);
 					} catch (err) {
