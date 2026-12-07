@@ -6,6 +6,7 @@ import { describe, expect, it } from "bun:test";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { RedisClient } from "bun";
+import { rejectionOf } from "../helpers/rejection";
 import { createFakeRedis, type FakeRedis } from "../helpers/session-dirs-2";
 
 const redisUrl = process.env.OMP_TEST_REDIS_URL || undefined;
@@ -27,6 +28,14 @@ type Listing = Record<string, { size: number; content: string }>;
 const expected: Listing = Object.fromEntries(
 	Object.entries(legacy).map(([p, content]) => [p, { size: Buffer.byteLength(content), content }]),
 );
+
+/** The path set and size hash that index `files`: sorted paths and decimal byte sizes. */
+function indexOf(files: Listing): { paths: string[]; sizes: Record<string, string> } {
+	return {
+		paths: Object.keys(files).sort(),
+		sizes: Object.fromEntries(Object.entries(files).map(([p, file]) => [p, String(file.size)])),
+	};
+}
 
 /** Every path a store lists under `dirs`, with the size it reports and the content it reads. */
 async function listed(storage: RedisSessionStorage): Promise<Listing> {
@@ -187,6 +196,11 @@ async function openRedis(options: OpenOptions = {}) {
 				}
 				return out;
 			},
+			/** The prefix's keys other than the original file, mtime and title keys. */
+			unexpectedKeys: async () =>
+				((await admin.send("KEYS", [`${prefix}*`])) as string[]).filter(
+					key => !key.startsWith(`${prefix}file:`) && key !== `${prefix}meta` && key !== `${prefix}title`,
+				),
 			[Symbol.asyncDispose]: dispose,
 		};
 	} catch (err) {
@@ -226,25 +240,17 @@ function pausingOperator(admin: RedisClient, stage: "fill" | "finish") {
 	};
 }
 
-/** The error `running` rejects with, else undefined. */
-async function failure(running: Promise<unknown>): Promise<Error | undefined> {
-	try {
-		await running;
-		return undefined;
-	} catch (error) {
-		return error as Error;
-	}
-}
-
 /**
  * The refusal docs/session.md gives a writer that read the prefix as filling or enabled and then lost the path
  * index: a NOPERM error that names the prefix and says to restart the writer, with Redis's refusal as its cause.
  */
-function expectRestartRefusal(error: Error | undefined, prefix: string): void {
-	expect(error?.message).toMatch(/^NOPERM /);
-	expect(error?.message).toContain(prefix);
-	expect(error?.message).toMatch(/restart the writer/i);
-	expect((error?.cause as Error | undefined)?.message).toMatch(/^NOPERM /);
+function expectRestartRefusal(error: unknown, prefix: string): void {
+	expect(error).toBeInstanceOf(Error);
+	if (!(error instanceof Error)) return;
+	expect(error.message).toMatch(/^NOPERM /);
+	expect(error.message).toContain(prefix);
+	expect(error.message).toMatch(/restart the writer/i);
+	expect(error.cause).toMatchObject({ message: expect.stringMatching(/^NOPERM /) });
 }
 
 describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
@@ -437,10 +443,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 			await running;
 
 			const stored = await s.stored();
-			const keys = Object.keys(stored).sort();
-			const { paths, sizes } = await s.indexed();
-			expect(paths).toEqual(keys);
-			expect(sizes).toEqual(Object.fromEntries(Object.entries(stored).map(([p, file]) => [p, String(file.size)])));
+			expect(await s.indexed()).toEqual(indexOf(stored));
 		});
 	}
 
@@ -465,9 +468,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		expect(stored["/s/a/2/sub.jsonl"]).toBeUndefined();
 		expect(stored["/s/c/6.jsonl"]).toBeUndefined();
 		expect(stored["/s/b/4.jsonl"]).toEqual({ size: Buffer.byteLength("new ✓\n"), content: "new ✓\n" });
-		const { paths, sizes } = await s.indexed();
-		expect(paths).toEqual(Object.keys(stored).sort());
-		expect(sizes).toEqual(Object.fromEntries(Object.entries(stored).map(([p, file]) => [p, String(file.size)])));
+		expect(await s.indexed()).toEqual(indexOf(stored));
 		const { client, calls } = tracked(s.reader);
 		const reader = await RedisSessionStorage.create({ client, prefix: s.prefix, scanCount });
 		expect(await listed(reader)).toEqual(stored);
@@ -502,12 +503,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 			files["/s/c/5.jsonl"] = { size: 0, content: "" };
 			files["/s/c/moved.jsonl"] = expected["/s/c/6.jsonl"];
 			expect((await s.readerListing()).files).toEqual(files);
-			const keys = (await s.admin.send("KEYS", [`${s.prefix}*`])) as string[];
-			expect(
-				keys.every(
-					key => key.startsWith(`${s.prefix}file:`) || key === `${s.prefix}meta` || key === `${s.prefix}title`,
-				),
-			).toBe(true);
+			expect(await s.unexpectedKeys()).toEqual([]);
 		});
 	}
 
@@ -522,12 +518,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		expect(await s.admin.get(`${s.prefix}file:/s/a/first.jsonl`)).toBe("one\n");
 		expect(await s.admin.get(`${s.prefix}file:/s/a/second.jsonl`)).toBe("two\nmore\n");
 		expect((await s.readerListing()).files["/s/a/second.jsonl"]).toEqual({ size: 9, content: "two\nmore\n" });
-		const keys = (await s.admin.send("KEYS", [`${s.prefix}*`])) as string[];
-		expect(
-			keys.every(
-				key => key.startsWith(`${s.prefix}file:`) || key === `${s.prefix}meta` || key === `${s.prefix}title`,
-			),
-		).toBe(true);
+		expect(await s.unexpectedKeys()).toEqual([]);
 	});
 
 	it("a read-only user with a documented grant lists a completed index without per-file commands", async () => {
@@ -587,11 +578,9 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		await expect(refused).rejects.toThrow("NOPERM");
 		expect(await s.admin.get(`${s.prefix}file:/s/a/forbidden.jsonl`)).toBeNull();
 		expect(await s.indexed()).toEqual(before);
-		expectRestartRefusal(await failure(refused), s.prefix);
+		expectRestartRefusal(await rejectionOf(refused), s.prefix);
 		// The set and the size hash still equal the keys.
-		const stored = await s.stored();
-		const sizes = Object.fromEntries(Object.entries(stored).map(([p, file]) => [p, String(file.size)]));
-		expect(before).toEqual({ paths: Object.keys(stored).sort(), sizes });
+		expect(before).toEqual(indexOf(await s.stored()));
 	});
 
 	it("a writer that maintained the index after enablement reports a later key refusal", async () => {
@@ -601,7 +590,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		await s.setWriterIndexAccess(false);
 		const refused = s.storage.writeText("/s/a/forbidden.jsonl", "forbidden\n");
 		await expect(refused).rejects.toThrow("NOPERM");
-		expectRestartRefusal(await failure(refused), s.prefix);
+		expectRestartRefusal(await rejectionOf(refused), s.prefix);
 		expect(await s.admin.get(`${s.prefix}file:/s/a/forbidden.jsonl`)).toBeNull();
 		await s.setWriterIndexAccess(true);
 		const listing = await s.readerListing();
@@ -613,7 +602,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		await using s = await openRedis({ enable: true });
 		await s.denyWriter("get");
 		const before = await s.snapshot();
-		const refused = await failure(s.storage.writeText("/s/a/refused.jsonl", "refused\n"));
+		const refused = await rejectionOf(s.storage.writeText("/s/a/refused.jsonl", "refused\n"));
 		expect(await s.snapshot()).toEqual(before);
 		expectRestartRefusal(refused, s.prefix);
 	});
@@ -625,7 +614,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		await RedisSessionStorage.disablePathIndex({ client: s.admin, prefix: s.prefix });
 		await s.setWriterIndexAccess(false);
 		const before = await s.snapshot();
-		const refused = await failure(s.storage.writeText("/s/a/refused.jsonl", "refused\n"));
+		const refused = await rejectionOf(s.storage.writeText("/s/a/refused.jsonl", "refused\n"));
 		expect(await s.snapshot()).toEqual(before);
 		expectRestartRefusal(refused, s.prefix);
 
@@ -640,12 +629,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		expect(await s.stored()).toEqual(files);
 		expect((await s.readerListing()).files).toEqual(files);
 		expect(await listed(reopened)).toEqual(files);
-		const keys = (await s.admin.send("KEYS", [`${s.prefix}*`])) as string[];
-		expect(
-			keys.every(
-				key => key.startsWith(`${s.prefix}file:`) || key === `${s.prefix}meta` || key === `${s.prefix}title`,
-			),
-		).toBe(true);
+		expect(await s.unexpectedKeys()).toEqual([]);
 	});
 
 	it("a writer that read the prefix as filling during a paused fill and is then narrowed writes nothing and says to restart it", async () => {
@@ -658,7 +642,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 			const writer = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix, scanCount });
 			await s.setWriterIndexAccess(false);
 			const before = await s.snapshot();
-			const refused = await failure(writer.writeText("/s/a/refused.jsonl", "refused\n"));
+			const refused = await rejectionOf(writer.writeText("/s/a/refused.jsonl", "refused\n"));
 			expect(await s.snapshot()).toEqual(before);
 			expectRestartRefusal(refused, s.prefix);
 		} finally {
@@ -674,7 +658,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		// A store opened anew, as a restarted writer opens it, while its user still holds every key; then the narrowing.
 		const reopened = await RedisSessionStorage.create({ client: s.writer, prefix: s.prefix, scanCount });
 		await s.setWriterIndexAccess(false);
-		expect(await failure(reopened.writeText("/s/a/narrowed.jsonl", "narrowed\n"))).toBeUndefined();
+		await reopened.writeText("/s/a/narrowed.jsonl", "narrowed\n");
 		const files: Listing = {
 			...expected,
 			"/s/a/enabled.jsonl": { size: 8, content: "enabled\n" },
@@ -685,12 +669,7 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 		expect(await listed(reopened)).toEqual(files);
 		const operator = await RedisSessionStorage.create({ client: s.admin, prefix: s.prefix, scanCount });
 		expect(await listed(operator)).toEqual(files);
-		const keys = (await s.admin.send("KEYS", [`${s.prefix}*`])) as string[];
-		expect(
-			keys.every(
-				key => key.startsWith(`${s.prefix}file:`) || key === `${s.prefix}meta` || key === `${s.prefix}title`,
-			),
-		).toBe(true);
+		expect(await s.unexpectedKeys()).toEqual([]);
 	});
 
 	it("an enabled replacement move transfers the source title and mtime with its bytes", async () => {
@@ -735,10 +714,8 @@ describe.skipIf(!redisUrl)("RedisSessionStorage path index on Redis", () => {
 				await RedisSessionStorage.enablePathIndex({ client: admin, prefix, scanCount });
 			for (const { prefix, files } of owned) {
 				const paths = (await admin.send("ZRANGE", [`${prefix}paths`, "0", "-1"])) as string[];
-				expect(paths.sort()).toEqual(Object.keys(files).sort());
-				expect({ ...(await admin.hgetall(`${prefix}sizes`)) }).toEqual(
-					Object.fromEntries(Object.entries(files).map(([p, file]) => [p, String(file.size)])),
-				);
+				const sizes = { ...(await admin.hgetall(`${prefix}sizes`)) };
+				expect({ paths: paths.sort(), sizes }).toEqual(indexOf(files));
 				expect(await listed(await RedisSessionStorage.create({ client: admin, prefix, scanCount }))).toEqual(files);
 			}
 		} finally {

@@ -43,8 +43,8 @@ export interface RedisSessionStorageOptions {
 	 */
 	prefix?: string;
 	/**
-	 * Maximum number of keys returned per SCAN batch when warming the metadata index.
-	 * Default 500.
+	 * Maximum number of keys returned per SCAN batch when warming the metadata index
+	 * and when the operator fill (`enablePathIndex`) scans file keys. Default 500.
 	 */
 	scanCount?: number;
 }
@@ -65,9 +65,10 @@ return filling`;
 
 const FINISH_INDEX_SCRIPT = `-- OMP_FINISH_INDEX
 local state = redis.call("GET", KEYS[1])
-if state == "done:" .. string.sub(ARGV[1], 9) then return 1 end
+local done = "done:" .. string.sub(ARGV[1], 9)
+if state == done then return 1 end
 if state ~= ARGV[1] then return 0 end
-redis.call("SET", KEYS[1], "done:" .. string.sub(ARGV[1], 9))
+redis.call("SET", KEYS[1], done)
 return 1`;
 
 /** Reads only, so Redis 7 and later run it with `EVAL_RO`. Returns false unless the marker is done. */
@@ -135,9 +136,9 @@ end
 local function fileCommand(command)
 	return command == "SET" or command == "APPEND" or command == "RENAME" or command == "DEL"
 end
-local function run(index, writes)
+local function run(marker, writes)
 	local hashTypes, setTypes, checked = {}, {}, {}
-	local prefix = index[1] .. ":permission-probe"
+	local prefix = marker .. ":permission-probe"
 	for _, write in ipairs(writes) do
 		local command, key = write[1], write[2]
 		if (command == "HSET" or command == "HDEL") and not hashTypes[key] then
@@ -209,7 +210,7 @@ end
 if active then
 	local index = {KEYS[4], KEYS[5], KEYS[6]}
 	local title = ARGV[4] == "1" and {"HSET", KEYS[3], ARGV[2], ARGV[5]} or {"HDEL", KEYS[3], ARGV[2]}
-	local failure = run(index, {
+	local failure = run(index[1], {
 		{"ZADD", index[2], 0, ARGV[2]}, {"HSET", index[3], ARGV[2], string.len(ARGV[1])},
 		{"SET", KEYS[1], ARGV[1]}, {"HSET", KEYS[2], ARGV[2], ARGV[3]}, title,
 	})
@@ -230,7 +231,7 @@ local size
 if active then
 	local index = {KEYS[3], KEYS[4], KEYS[5]}
 	size = redis.call("STRLEN", KEYS[1]) + string.len(ARGV[1])
-	local failure = run(index, {
+	local failure = run(index[1], {
 		{"ZADD", index[2], 0, ARGV[2]}, {"HSET", index[3], ARGV[2], size},
 		{"APPEND", KEYS[1], ARGV[1]}, {"HSET", KEYS[2], ARGV[2], ARGV[3]},
 	})
@@ -246,7 +247,7 @@ ${INDEX_LUA}
 local active = #KEYS > 2 and enabled(KEYS[3])
 if active == "get-denied" then return {"${MARKER_GET_DENIED}"} end
 if active then
-	local failure = run({KEYS[3], KEYS[4], KEYS[5]}, {
+	local failure = run(KEYS[3], {
 		{"HSET", KEYS[1], ARGV[1], ARGV[2]}, {"HSET", KEYS[2], ARGV[1], ARGV[3]},
 	})
 	if failure then return failure end
@@ -277,7 +278,7 @@ local writes = {
 	{"HDEL", KEYS[4], ARGV[1]},
 }
 if title then writes[#writes + 1] = {"HSET", KEYS[4], ARGV[2], title} end
-local failure = run(index, writes)
+local failure = run(index[1], writes)
 if failure then return failure end
 return {1}`;
 
@@ -315,7 +316,7 @@ for _, path in ipairs(ARGV) do
 	writes[#writes + 1] = {"HDEL", KEYS[1], path}
 	writes[#writes + 1] = {"HDEL", KEYS[2], path}
 end
-local failure = run(index, writes)
+local failure = run(index[1], writes)
 if failure then return failure end
 return {1}`;
 
@@ -335,7 +336,7 @@ for i = 4, #KEYS do
 		writes[#writes + 1] = {"HDEL", KEYS[3], path}
 	end
 end
-local failure = run({KEYS[1], KEYS[2], KEYS[3]}, writes)
+local failure = run(KEYS[1], writes)
 if failure then return failure end
 return 1`;
 
@@ -372,7 +373,7 @@ function indexedFlag(reply: unknown, length: number): boolean | undefined {
  */
 function indexAccessLost(prefix: string, cause: unknown): Error {
 	return new Error(
-		`NOPERM this writer last read prefix ${prefix} as filling or enabled, and Redis now refuses its user the path index, so it wrote nothing. Restart the writer; to narrow writers to the original keys, disable the index, restart every writer, then narrow (docs/session.md).`,
+		`NOPERM Redis refused this writer the path index of prefix ${prefix}, which it last read as filling or enabled. It wrote nothing. Restart the writer. To narrow writers to the original keys, disable the index, restart every writer, then narrow (docs/session.md).`,
 		{ cause },
 	);
 }
