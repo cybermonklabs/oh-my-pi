@@ -102,6 +102,23 @@ export interface SlashCommandRuntime {
 }
 
 /**
+ * Host hooks shared by typed built-ins and extension `sendUserInput`. Request-scoped
+ * cancellation and turn ownership stay with the request.
+ */
+export type SlashCommandHost = Pick<
+	SlashCommandRuntime,
+	| "output"
+	| "report"
+	| "refreshCommands"
+	| "reloadPlugins"
+	| "notifyTitleChanged"
+	| "notifySessionPinChanged"
+	| "notifyConfigChanged"
+	| "mcpManager"
+	| "reconnectMcpServer"
+>;
+
+/**
  * Runtime for TUI-only handlers (`handleTui`). The TUI dispatcher synthesizes a
  * `SlashCommandRuntime` from `ctx` when a spec has only `handle`.
  */
