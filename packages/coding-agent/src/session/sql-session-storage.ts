@@ -19,6 +19,8 @@ import {
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
+	canonicalSessionIdPrefixEnd,
+	isCanonicalSessionIdPrefix,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
@@ -27,7 +29,10 @@ import {
 	type SessionStorage,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
+	sessionIdRowKey,
 	sessionLeaseId,
+	storedSessionHeader,
+	storedSessionId,
 	tryAcquireSessionLease,
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
@@ -139,9 +144,11 @@ export interface SqlSessionStorageOptions {
 	adapter?: SqlSessionStorageAdapter;
 	/**
 	 * Session table name. Default: `omp_session_files`; appended parts live in
-	 * `<table>_parts`, and blobs a session cannot draw again in `<table>_blobs`.
+	 * `<table>_parts`, blobs a session cannot draw again in `<table>_blobs`,
+	 * and the session id each stored file's header names in `<table>_ids`.
 	 * Must match `[A-Za-z_][A-Za-z0-9_]{0,56}`: at most 57 characters, so
-	 * `<table>_parts` and `<table>_blobs` fit the 63-character identifier limit.
+	 * `<table>_parts`, `<table>_blobs` and the other derived names, whose
+	 * suffixes are at most 6 characters, fit the 63-character identifier limit.
 	 * Both names are inlined into prepared statements, so we accept
 	 * identifier-safe inputs only (no quoted/dotted names).
 	 */
@@ -149,10 +156,13 @@ export interface SqlSessionStorageOptions {
 	/**
 	 * If true, create the tables (the session table, `<table>_parts`, and on
 	 * PostgreSQL and MySQL the lease table) and migrate an older session
-	 * table during `create()`. Default: true. With false, `create()` runs no
-	 * DDL and refuses to start unless the schema docs/session.md ("SQL
-	 * session storage") describes is in place; use it when the tables are
-	 * owned by an external migration.
+	 * table during `create()`; the id table, `<table>_ids`, and its index go
+	 * in statements of their own, and a login that may not make them leaves
+	 * the store without them (no-ids mode, see `SqlSessionStorageBackend`).
+	 * Default: true. With false, `create()` runs no DDL and refuses to start
+	 * unless the schema docs/session.md ("SQL session storage") describes is
+	 * in place, the id table aside: a store that finds none runs in no-ids
+	 * mode. Use it when the tables are owned by an external migration.
 	 */
 	createTable?: boolean;
 	/**
@@ -236,15 +246,22 @@ interface DialectQueries {
 	 * One append: grow the session row's `byte_len` (taking its row lock), then
 	 * insert the line as a part at the old length, on SQLite with a rowid from
 	 * `@now` (see {@link partRowids}). PostgreSQL does both in one statement;
-	 * every dialect runs its list in one transaction.
+	 * every dialect runs its list in one transaction. Where the line landed, for
+	 * the id row rule: PostgreSQL's statement returns the part's `start_offset`
+	 * (no row for an empty line), with `newlines`, the newlines of the bytes
+	 * before it when it starts inside the header window and the statement's
+	 * snapshot holds the row version it locked, else null (see
+	 * {@link IdQueries.newlinesBefore}); SQLite's first one the new `byte_len`;
+	 * MySQL's return nothing.
 	 */
 	append: readonly Statement[];
 	/**
 	 * A batch of appends' row: grow the session row's `byte_len` by `@len`
 	 * (taking its row lock, inserting the row when it is missing) and set its
-	 * `mtime_ms`. PostgreSQL and SQLite return the new `byte_len`; on MySQL,
-	 * which returns no rows from a write, {@link lockSize} reads it after. The
-	 * batch then inserts its parts ({@link insertPart}) from the old length.
+	 * `mtime_ms`. PostgreSQL and SQLite return the new `byte_len`, PostgreSQL
+	 * with `newlines` as {@link append} returns it; on MySQL, which returns no
+	 * rows from a write, {@link lockSize} reads it after. The batch then inserts
+	 * its parts ({@link insertPart}) from the old length.
 	 */
 	growRow: Statement;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
@@ -287,9 +304,12 @@ interface DialectQueries {
 	 * `substr(path, 1, n) = @dir`, as a key range from `@dir` in PAD SPACE
 	 * order would not. PostgreSQL takes the range only
 	 * under a code-point collation (see
-	 * {@link pathCollationKeepsDirectoryRange}). SQLite runs its statements
-	 * inside `BEGIN IMMEDIATE`, where no other writer runs; its parts delete
-	 * takes every part under `@dir`.
+	 * {@link pathCollationKeepsDirectoryRange}). PostgreSQL's first statement
+	 * returns the paths of the rows it deleted (`path`), those of rows another
+	 * client committed under `@dir` after the delete's lock among them, whose
+	 * id rows the delete then takes too (see `#deleteGoneIdRows`). SQLite runs
+	 * its statements inside `BEGIN IMMEDIATE`, where no other writer runs; its
+	 * parts delete takes every part under `@dir`.
 	 */
 	deleteUnder: Statement[];
 	/**
@@ -349,14 +369,14 @@ interface DialectQueries {
 	readFrom: Statement;
 	/**
 	 * The session's size and title columns, the byte length of the row's own
-	 * content and its bytes from `@offset` on, and the part the read starts
-	 * at: its start (`first_part`, -1 when there is none) and its row identity
-	 * (`first_id`, see {@link partRowids}; null on MySQL, which has none).
-	 * That part is the last one starting at or before `@offset`, or, for a
-	 * read from inside the row's own content, the first one. On MySQL also the
-	 * session's last part, the last one starting before the size: its start
-	 * (`tail_part`) and the SHA-256 in hex of its start in decimal, ":" and
-	 * its bytes (`tail_digest`), both null when there is none.
+	 * content and its bytes from `@offset` on, at most `@take` of them, and the
+	 * part the read starts at: its start (`first_part`, -1 when there is none)
+	 * and its row identity (`first_id`, see {@link partRowids}; null on MySQL,
+	 * which has none). That part is the last one starting at or before
+	 * `@offset`, or, for a read from inside the row's own content, the first
+	 * one. On MySQL also the session's last part, the last one starting before
+	 * the size: its start (`tail_part`) and the SHA-256 in hex of its start in
+	 * decimal, ":" and its bytes (`tail_digest`), both null when there is none.
 	 */
 	readChunksStart: Statement;
 	/**
@@ -366,23 +386,32 @@ interface DialectQueries {
 	 * `@anchor_id`, checked in the same statement. On SQLite it is also empty
 	 * unless the part at `@last` (the last one the read has fetched, -1 before
 	 * the first page) still holds `@last_content`. MySQL checks neither; its
-	 * read checks the session's last part against `tail_digest` when it fetches
-	 * it, and what it yielded, when it ends or is closed, with
+	 * read checks the session's last part against `tail_digest` when it
+	 * fetches it, and what it yielded, when it ends or is closed, with
 	 * {@link readChunksDigest}.
 	 */
 	readParts: Statement;
+	/**
+	 * {@link readParts} for a read with a limit, whose page ends at or before
+	 * `@cut`, the byte the read stops at: the part that runs past it comes back
+	 * as its bytes before it (`cut`, with no `content`), so no byte past the
+	 * limit is fetched; every other part comes back whole as its `content`.
+	 */
+	readPartsTo: Statement;
 	/**
 	 * MySQL only, which has no row identity: the digest of what a chunked read
 	 * yielded, as the parts table holds it now, which the read computes the
 	 * same way over what it fetched ({@link addChunkDigest}). Its items are the
 	 * row's own content from `@offset` on (`@row_from` as in
-	 * {@link readChunksStart}), when `@offset` is inside it, and the parts that
-	 * start from `@first` up to, not including, `@end`: the end of the last
-	 * part the read yielded. An item's digest is the first 128 bits of the
-	 * SHA-256 of its offset in decimal, ":" and its bytes; the digest is their
-	 * XOR, in 32 upper-case hex digits (`digest`). One aggregate, so the server
-	 * never holds the session whole. SHA-256 rather than MD5, which a MySQL
-	 * server in FIPS mode answers with NULL.
+	 * {@link readChunksStart}), at most `@take` bytes of it, when `@offset` is
+	 * inside it, and the parts that start from `@first` up to, not including,
+	 * `@end`, the end of the last part the read yielded, each cut at `@end`: a
+	 * read with a limit fetched the part that holds its limit up to there. An
+	 * item's digest is the first 128 bits of the SHA-256 of its offset in
+	 * decimal, ":" and its bytes; the digest is their XOR, in 32 upper-case
+	 * hex digits (`digest`). One aggregate, so the server never holds the
+	 * session whole. SHA-256 rather than MD5, which a MySQL server in FIPS mode
+	 * answers with NULL.
 	 */
 	readChunksDigest: Statement | undefined;
 	/**
@@ -492,6 +521,116 @@ interface DialectQueries {
 	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
 	/** The lease table's statements: PostgreSQL and MySQL only; a SQLite claim is an OS lock. */
 	lease: LeaseQueries | undefined;
+	/** The id table's statements. */
+	ids: IdQueries;
+}
+
+/**
+ * Statements on the id table, `<table>_ids`: one row per stored file whose
+ * session header names an id, the file's `path` and that id in lower case
+ * (`session_id`, see `storedSessionHeader`), with the index `<table>_sid` on
+ * `session_id`. Every write that sets a file's bytes from offset 0 sets the
+ * file's row, or deletes it when the header names no id; every move moves it
+ * and every delete deletes it, each in the transaction that changes the
+ * session row and after that row's lock. No foreign key ties it to the
+ * session table: the store refuses a session table another table's foreign
+ * key references (see {@link PG_TABLE_OBJECTS}).
+ */
+interface IdQueries {
+	/** The table; on MySQL with its `session_id` index. */
+	createTable: string;
+	/** The `session_id` index, `<table>_sid` (PostgreSQL and SQLite; MySQL's is in its `CREATE TABLE`). */
+	createIndex: string | undefined;
+	/**
+	 * PostgreSQL: the index on `path COLLATE "C"`, `<table>_ids_cpath` (cut to
+	 * 63 characters, as PostgreSQL cuts a longer name), whose range a directory
+	 * delete takes ({@link deleteGoneUnder}). Made only with a new id table.
+	 */
+	createPathIndex: string | undefined;
+	/** Set the row of `@path` to `@sid`; on PostgreSQL a row that holds `@sid` already is left as it is. */
+	upsert: Statement;
+	/** Delete the row of `@path`. */
+	delete: Statement;
+	/** Move the row of `@src` to `@dst`. */
+	move: Statement;
+	/**
+	 * MySQL: which of `count` paths, bound as `@p0` to `@p<count - 1>`, have a
+	 * row, read without a lock: a delete or an update that finds no row still
+	 * locks a gap there, so the store looks first (see `#deleteParts`).
+	 */
+	rowsOf: ((count: number) => Statement) | undefined;
+	/**
+	 * PostgreSQL and SQLite: delete the row of `@path` where no session row of
+	 * `@path` exists, so a delete never takes the row of a file that another
+	 * store committed there after the delete's own session statements. On
+	 * PostgreSQL it returns the row it took (`path`, `session_id`): one it
+	 * waited for is the version the writer it waited for left, whose session
+	 * row its guard, read before that writer committed, did not see (see
+	 * {@link restoreLive}).
+	 */
+	deleteGone: Statement | undefined;
+	/**
+	 * {@link deleteGone} for every row under `@dir`, the prefix compared
+	 * exactly as {@link DialectQueries.deleteUnder} compares it: on PostgreSQL
+	 * within the range of `path COLLATE "C"` from `@stem` up to `@dir_end`,
+	 * which only an index on `path COLLATE "C"` serves, so it runs only where
+	 * the store found one ({@link PG_C_PATH_INDEXED}); on SQLite within that
+	 * range of the primary key, whose `BINARY` collation compares by code point.
+	 * Returns the rows it took on PostgreSQL, as {@link deleteGone} does.
+	 */
+	deleteGoneUnder: Statement | undefined;
+	/**
+	 * MySQL: {@link rowsOf} for the rows a delete takes, those of the paths that
+	 * have no session row, read without a lock as {@link rowsOf} reads; the
+	 * delete then deletes each by its key.
+	 */
+	goneOf: ((count: number) => Statement) | undefined;
+	/**
+	 * MySQL: the paths of the rows under `@dir` that have no session row, read
+	 * without a lock by the key range a directory delete reads (from `@stem` up
+	 * to `@dir_end`, see {@link DialectQueries.deleteUnder}, which `utf8mb4_bin`
+	 * orders by code point) with the prefix compared exactly; the delete then
+	 * deletes each by its key.
+	 */
+	goneUnder: Statement | undefined;
+	/**
+	 * PostgreSQL: put back the rows bound as `@p0`/`@s0` to
+	 * `@p<count - 1>`/`@s<count - 1>` (path, id), rows a delete took, each
+	 * whose path has a session row now, as this statement reads them (a writer
+	 * the delete's statement waited for has committed). It locks each session
+	 * row it reads `FOR KEY SHARE` until the delete commits: a third store's
+	 * delete or move of that file waits for it and then takes the row put
+	 * back, and one that holds the session row already makes this statement
+	 * wait and then read the row gone, or a deadlock that one of the two runs
+	 * again. A row there already is left as it is.
+	 */
+	restoreLive: ((count: number) => Statement) | undefined;
+	/** MySQL: the row of `@path` (`path`, `session_id`), locked for the rest of the transaction. */
+	lockRow: Statement | undefined;
+	/**
+	 * The newlines of the bytes of `@path` before byte `@start` (its row's own
+	 * content and its parts that start before it), the one a whole read gives
+	 * them: whether an append from there can complete the file's header line
+	 * (fewer than two). Read in the append's transaction after the session
+	 * row's lock. PostgreSQL's append statements return it themselves when
+	 * their snapshot holds the version of the row they locked (see
+	 * `newlinesInWindow` in {@link buildQueries}).
+	 */
+	newlinesBefore: Statement;
+	/** Every stored file whose row names `@sid`: its path, `mtime_ms` and `byte_len`, from the session table. */
+	byId: Statement;
+	/**
+	 * {@link byId} for the rows whose id starts with `@low` (`@len` characters,
+	 * compared exactly), read by the `session_id` index's range from `@low` up
+	 * to `@high`.
+	 */
+	byPrefix: Statement;
+	/** {@link byPrefix} for a prefix whose range has no upper bound (only `f`s and hyphens). */
+	byPrefixFrom: Statement;
+	/** MySQL and SQLite: the names of the indexes of `@table` led by `session_id` (PostgreSQL: {@link PG_SID_INDEXES}). */
+	sidIndexes: Statement | undefined;
+	/** MySQL: statements that change no row and need, each, one privilege the id row rule needs on the table. */
+	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
 }
 
 /**
@@ -638,6 +777,24 @@ interface SizeRow {
 	byte_len: number | bigint | string;
 }
 
+/** A newline count as a statement returns it (see `IdQueries.newlinesBefore`); null outside the header window. */
+type NewlinesValue = number | bigint | string | null | undefined;
+
+/** `value` as a number, `undefined` when the statement gave none. */
+function newlinesOf(value: NewlinesValue): number | undefined {
+	return value === null || value === undefined ? undefined : rowNumber(value);
+}
+
+/**
+ * Where an append landed, for the id row rule: its start offset, and the
+ * newlines of the bytes before it when a statement of the append read them
+ * (PostgreSQL's, inside the header window).
+ */
+interface AppendLanding {
+	at: number;
+	newlines: number | undefined;
+}
+
 interface BusyTimeoutRow {
 	timeout: number | bigint | string;
 }
@@ -696,10 +853,15 @@ interface ChunksStartRow extends TitleColumns {
 	tail_digest?: string | null;
 }
 
-/** `readParts` row. */
+/**
+ * `readParts` and `readPartsTo` row: `content` holds a whole part; `cut`, which
+ * only `readPartsTo` has, the bytes before the limit of the part a read with
+ * one stops in, whose `content` is then null (see `DialectQueries.readPartsTo`).
+ */
 interface PartRow {
 	start_offset: number | bigint | string;
-	content: string;
+	content: string | null;
+	cut?: Uint8Array | null;
 }
 
 /** `stagedBytes` row. */
@@ -724,7 +886,10 @@ interface DataVersionRow {
 
 /** What one pass of a chunked read read (see `SqlSessionStorageBackend.readChunks`), which the checks at its end compare. */
 interface ChunksPass {
-	/** MySQL: the digest of the head and of every part the pass read, each part whole (see `DialectQueries.readChunksDigest`). */
+	/**
+	 * MySQL: the digest of the head and of every part the pass read, each part whole, or up to the pass's limit
+	 * where the part holds it (see `DialectQueries.readChunksDigest`).
+	 */
 	readonly digest?: Buffer;
 	/** SQLite, the read's own pass: the SHA-256 of the bytes the pass yielded. */
 	readonly hash?: Bun.CryptoHasher;
@@ -783,6 +948,12 @@ interface PathRow {
 	path: string;
 }
 
+/** An id row (see `IdQueries`). */
+interface IdRow {
+	path: string;
+	session_id: string;
+}
+
 /** The values a directory delete binds (see `DialectQueries.deleteUnder`); a type, so it binds as statement values. */
 type UnderDirectory = {
 	/** The directory, with its final "/". */
@@ -799,7 +970,10 @@ type UnderDirectory = {
 interface LockedSessionRows {
 	/** MySQL and MariaDB without `under`: the paths whose rows it locked, the only ones the caller changes. Elsewhere `undefined`. */
 	present: ReadonlySet<string> | undefined;
-	/** PostgreSQL and MySQL with `under`: every row it locked, of the paths named and under the directory. Elsewhere none. */
+	/**
+	 * PostgreSQL, and MySQL with `under`: every row it locked, of the paths named and under the directory, the
+	 * session rows the caller deletes. Elsewhere none.
+	 */
 	locked: readonly PathRow[];
 }
 
@@ -1064,6 +1238,8 @@ type PgOperation =
 	| "updateSessionTitle"
 	| "remove"
 	| "move"
+	| "findPathsById"
+	| "findPathsByIdPrefix"
 	| "claim"
 	| "heartbeat"
 	| "release"
@@ -1096,7 +1272,7 @@ const utf8DecoderKeepingBom = new TextDecoder("utf-8", { ignoreBOM: true });
  */
 const MAX_PIECE_BYTES = 0x7fff_ffff;
 
-/** What `readFrom` binds for one window: see {@link readFromBounds}. */
+/** What `readFrom` binds for one window, and a chunked read its row's piece: see {@link readFromBounds}. */
 interface ReadFromBounds {
 	offset: number;
 	end: number;
@@ -1109,7 +1285,9 @@ interface ReadFromBounds {
  * `maxBytes` bytes (to the end without them), both whole numbers, the
  * offset signed: `take`, the bytes each piece reads and the window holds;
  * `end`, at or past which no part is read; and `row_from`, the session row's
- * 1-based position of `offset`, clamped where the row cannot reach.
+ * 1-based position of `offset`, clamped where the row cannot reach. A
+ * chunked read (`readChunks`) takes `take` and `row_from` for the row's own
+ * bytes its first query and its MySQL digest read.
  */
 function readFromBounds(offset: number, maxBytes: number | undefined): ReadFromBounds {
 	const take = Math.min(maxBytes ?? MAX_PIECE_BYTES, MAX_PIECE_BYTES);
@@ -1369,6 +1547,67 @@ const PG_RHASH_INDEXES = statement(
 		"AND i.indexprs IS NULL AND i.indpred IS NULL AND a.attname = 'sha256'",
 );
 /**
+ * The id table's indexes led by `session_id`, whatever their names: an id
+ * read finds its rows by `session_id` (the primary key is `path`). Found
+ * through `pg_index`, as {@link PG_RHASH_INDEXES} are.
+ */
+const PG_SID_INDEXES = statement(
+	"postgres",
+	"SELECT i.indexrelid::text AS oid FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a " +
+		"ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] WHERE i.indrelid = pg_catalog.to_regclass(@table) " +
+		"AND i.indexprs IS NULL AND i.indpred IS NULL AND a.attname = 'session_id'",
+);
+/**
+ * Whether the table `@table` has an index whose first key is `path` in the
+ * `C` collation and its default operator class, on no expression and with
+ * no predicate, valid and a B-tree, whatever its name: a range of
+ * `path COLLATE "C"` reads by it (the planner takes an index only in the
+ * comparison's own collation, so not one in `POSIX`, nor the primary key of
+ * a column in the database's default one, whatever that compares like; and
+ * only with the operator class of `<` and `>=`, so not `text_pattern_ops`,
+ * whose `~<~` the range does not use). On the id table the directory delete
+ * takes the rows under a directory by that range
+ * ({@link IdQueries.deleteGoneUnder}) only where it finds one. The store
+ * makes it as `<table>_ids_cpath` with a new id table; the database's owner
+ * may make it under another name, `CONCURRENTLY`, which leaves an invalid
+ * index when it fails.
+ */
+const PG_C_PATH_INDEXED = statement(
+	"postgres",
+	"SELECT EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a " +
+		"ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid " +
+		"JOIN pg_catalog.pg_am m ON m.oid = c.relam JOIN pg_catalog.pg_opclass o ON o.oid = i.indclass[0] " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND i.indexprs IS NULL AND i.indpred IS NULL " +
+		"AND i.indisvalid AND a.attname = 'path' AND m.amname = 'btree' AND o.opcdefault " +
+		`AND i.indcollation[0] = 'pg_catalog."C"'::pg_catalog.regcollation) AS indexed`,
+);
+/**
+ * What a store that makes its tables may do about the id table, read before
+ * it tries: whether the login may create a table in the store's schema
+ * (`CREATE` on it), whether it may act as the owner of the id table, which
+ * PostgreSQL asks of `CREATE INDEX` even with `IF NOT EXISTS` (false when the
+ * table does not exist), and whether the table has an index led by
+ * `session_id` ({@link PG_SID_INDEXES}). A login that may not is never sent
+ * the statement: PostgreSQL's refusal, 42501, closes the connection it meets
+ * (see `#postgres`).
+ */
+const PG_ID_TABLE_RIGHTS = statement(
+	"postgres",
+	"SELECT pg_catalog.has_schema_privilege(@schema, 'CREATE') AS can_create, " +
+		"coalesce((SELECT pg_catalog.pg_has_role(c.relowner, 'USAGE') FROM pg_catalog.pg_class c " +
+		"WHERE c.oid = pg_catalog.to_regclass(@table)), false) AS owns, " +
+		"EXISTS (SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a " +
+		"ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] WHERE i.indrelid = pg_catalog.to_regclass(@table) " +
+		"AND i.indexprs IS NULL AND i.indpred IS NULL AND a.attname = 'session_id') AS indexed",
+);
+
+/** {@link PG_ID_TABLE_RIGHTS} row. */
+interface IdTableRightsRow {
+	can_create: boolean;
+	owns: boolean;
+	indexed: boolean;
+}
+/**
  * Whether each of the store's PostgreSQL tables exists, by name, as
  * `CREATE TABLE IF NOT EXISTS` finds it (any relation of that name counts;
  * the table check refuses one that is not an ordinary table),
@@ -1382,6 +1621,7 @@ const PG_TABLES_PRESENT = statement(
 	"SELECT pg_catalog.to_regclass(@session) IS NOT NULL AS session, " +
 		"pg_catalog.to_regclass(@parts) IS NOT NULL AS parts, pg_catalog.to_regclass(@lease) IS NOT NULL AS lease, " +
 		"pg_catalog.to_regclass(@blobs) IS NOT NULL AS blobs, pg_catalog.to_regclass(@refs) IS NOT NULL AS refs, " +
+		"pg_catalog.to_regclass(@ids) IS NOT NULL AS ids, " +
 		"s.setting AS read_only_setting, s.reset_val AS read_only_reset_val, " +
 		"pg_catalog.pg_is_in_recovery() AS in_recovery " +
 		"FROM pg_catalog.pg_settings s WHERE s.name = 'default_transaction_read_only'",
@@ -1394,6 +1634,7 @@ interface TablesPresentRow {
 	lease: boolean;
 	blobs: boolean;
 	refs: boolean;
+	ids: boolean;
 	read_only_setting: string;
 	read_only_reset_val: string;
 	in_recovery: boolean;
@@ -1506,6 +1747,12 @@ const BLOB_TABLE_NEEDS = {
 	blobs: { key: ["sha256"], privileges: ["INSERT", "UPDATE", "DELETE"] },
 	refs: { key: ["path", "sha256"], privileges: ["INSERT", "DELETE", "UPDATE"] },
 } as const;
+/**
+ * What the id row rule and the id reads need of the id table: the key its
+ * `ON CONFLICT` names, and the privileges they use (the reads `SELECT`, the
+ * row rule `INSERT`, `UPDATE` and `DELETE`, a move `UPDATE`).
+ */
+const ID_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
 
 /** What is wrong with a table's primary key `found`, compared as a set with `wanted`; undefined when nothing. */
 function primaryKeyProblem(found: readonly string[], wanted: readonly string[]): string | undefined {
@@ -1531,6 +1778,7 @@ const PG_DECLARED_COLUMNS = {
 	parts: { path: "text", start_offset: "bigint", content: "text" },
 	blobs: { sha256: "text", content: "bytea", byte_len: "bigint", mime_type: "text", created_ms: "bigint" },
 	refs: { path: "text", sha256: "text" },
+	ids: { path: "text", session_id: "text" },
 	lease: {
 		session_id: "text",
 		holder: "text",
@@ -1625,6 +1873,7 @@ function buildQueries(
 	const parts = relation(`${name}_parts`);
 	const blobs = relation(`${name}_blobs`);
 	const refs = relation(`${name}_refs`);
+	const ids = relation(`${name}_ids`);
 	const sql = (template: string): Statement => statement(adapter, template);
 	const blobByteLength = adapter === "postgres" ? "octet_length(content)" : "length(content)";
 	const mysql = adapter === "mysql";
@@ -1704,8 +1953,8 @@ function buildQueries(
 		({
 			postgres: [
 				sql(
-					`WITH gone AS (DELETE FROM ${table} WHERE ${startsWith("path", "@dir")} RETURNING path) ` +
-						`DELETE FROM ${parts} WHERE path IN (SELECT path FROM gone)`,
+					`WITH gone AS (DELETE FROM ${table} WHERE ${startsWith("path", "@dir")} RETURNING path), ` +
+						`parted AS (DELETE FROM ${parts} WHERE path IN (SELECT path FROM gone)) SELECT path FROM gone`,
 				),
 				sql(
 					`DELETE FROM ${parts} AS p WHERE ${underDirectory("p.path", range)} ` +
@@ -1728,6 +1977,29 @@ function buildQueries(
 				sql(`DELETE FROM ${table} WHERE ${startsWith("path", "@dir")}`),
 			],
 		})[adapter];
+	// PostgreSQL: the id rows a delete takes, which it may have to put back (IdQueries.restoreLive).
+	const takenRows = adapter === "postgres" ? " RETURNING path, session_id" : "";
+	// The newlines of `@path`'s bytes before byte `start` (an expression): its row's own content, then its parts.
+	const newlineCount = (column: string): string =>
+		({
+			postgres: `length(${column}) - length(replace(${column}, chr(10), ''))`,
+			mysql: `CHAR_LENGTH(${column}) - CHAR_LENGTH(REPLACE(${column}, CHAR(10 USING utf8mb4), ''))`,
+			sqlite: `length(${column}) - length(replace(${column}, char(10), ''))`,
+		})[adapter];
+	const newlinesBefore = (start: string): string =>
+		`coalesce((SELECT ${newlineCount("r.content")} FROM ${table} AS r WHERE r.path = @path), 0) + ` +
+		`coalesce((SELECT sum(${newlineCount("p.content")}) FROM ${parts} AS p ` +
+		`WHERE p.path = @path AND p.start_offset < ${start}), 0)`;
+	// PostgreSQL: the newlines before an append's start when it starts inside the header window, in the statement,
+	// counted only when the statement's snapshot holds the session row version its upsert locked and updated: that
+	// version's `xmax` is then this transaction's. The snapshot is taken before the upsert waits for the row's lock,
+	// so a full write another store commits meanwhile changes bytes the snapshot still shows: then the version it
+	// shows was updated by that store (or it shows none), the count is null, and the store reads the newlines in a
+	// statement of their own, after the lock (IdQueries.newlinesBefore).
+	const newlinesInWindow = (start: string): string =>
+		`CASE WHEN ${start} > 0 AND ${start} <= ${SESSION_HEADER_PREFIX_BYTES} AND EXISTS (SELECT 1 FROM ${table} AS v ` +
+		"WHERE v.path = @path AND v.xmax = pg_catalog.pg_current_xact_id()::pg_catalog.xid) " +
+		`THEN ${newlinesBefore(start)} END`;
 	// `readFrom` binds two windows: `@offset`, `@end`, `@take` and `@row_from` for a session without a title time,
 	// from the caller's offset, and `@titled_*` for a titled one, the window its title slot needs. The session row's
 	// title time picks one, in the statement that reads the bytes, by its byte length: a title time is one when it
@@ -1737,6 +2009,25 @@ function buildQueries(
 	const untitledSession = `coalesce((SELECT ${titleTimeBytes} FROM ${table} WHERE path = @path), 0) = 0`;
 	const windowBound = (name: string, cast: (expr: string) => string): string =>
 		`CASE WHEN ${untitledSession} THEN ${cast(`@${name}`)} ELSE ${cast(`@titled_${name}`)} END`;
+	// One page of a chunked read (see DialectQueries.readParts): the parts from `@next` up to `@end`, with the checks
+	// of the part the read started at and, on SQLite, of the last part it fetched.
+	const pageOfParts =
+		`FROM ${parts} WHERE path = @path AND start_offset >= ${bigint("@next")} ` +
+		`AND start_offset < ${bigint("@end")} ` +
+		(partId
+			? `AND EXISTS (SELECT 1 FROM ${parts} AS p WHERE p.path = @path ` +
+				`AND p.start_offset = ${bigint("@anchor")} AND ${partId} = @anchor_id) `
+			: "") +
+		// PostgreSQL's `xmin` changes with every insert, so the first part's identity is enough there. SQLite
+		// also finds the last part fetched unchanged, as a writer older than its rowid rule reuses rowids, and so
+		// does SQLite for a part the rule has no room for (see DialectQueries.partRowids).
+		(adapter === "sqlite"
+			? `AND (@last < 0 OR EXISTS (SELECT 1 FROM ${parts} AS q WHERE q.path = @path AND q.start_offset = @last ` +
+				"AND q.content = @last_content)) "
+			: "") +
+		"ORDER BY start_offset";
+	// A part of a limited page whose stored bytes run past `@cut`: it comes back as its bytes before the cut.
+	const pastCut = `start_offset + ${contentByteLength} > ${bigint("@cut")}`;
 
 	return {
 		createTable: mysql
@@ -1801,13 +2092,14 @@ function buildQueries(
 			adapter === "postgres"
 				? [
 						sql(
-							`WITH s AS (${growRow} RETURNING byte_len) ` +
-								`INSERT INTO ${parts} (path, start_offset, content) ` +
-								`SELECT @path, s.byte_len - @len, @content FROM s WHERE @len > 0`,
+							`WITH s AS (${growRow} RETURNING byte_len), ` +
+								`i AS (INSERT INTO ${parts} (path, start_offset, content) ` +
+								`SELECT @path, s.byte_len - @len, @content FROM s WHERE @len > 0 RETURNING start_offset) ` +
+								`SELECT i.start_offset AS start_offset, ${newlinesInWindow("i.start_offset")} AS newlines FROM i`,
 						),
 					]
 				: [
-						sql(growRow),
+						sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
 						sql(
 							mysql
 								? `INSERT INTO ${parts} (path, start_offset, content) ` +
@@ -1817,7 +2109,15 @@ function buildQueries(
 										`FROM ${table} WHERE path = @path AND @len > 0`,
 						),
 					],
-		growRow: sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
+		growRow: sql(
+			{
+				postgres:
+					`WITH g AS (${growRow} RETURNING byte_len) SELECT g.byte_len AS byte_len, ` +
+					`${newlinesInWindow("g.byte_len - @len")} AS newlines FROM g`,
+				mysql: growRow,
+				sqlite: `${growRow} RETURNING byte_len`,
+			}[adapter],
+		),
 		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
@@ -1917,7 +2217,8 @@ function buildQueries(
 		readChunksStart: sql(
 			`SELECT byte_len, ${contentByteLength} AS content_len, title, title_source, title_updated_at, ` +
 				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
-				`THEN substr(${contentBytes}, ${position("@row_from")}) ELSE ${emptyBytes} END AS head, ` +
+				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ` +
+				`ELSE ${emptyBytes} END AS head, ` +
 				`(SELECT coalesce(max(p.start_offset), -1) ${startPart}) AS first_part, ` +
 				`${partId ? `(SELECT ${partId} ${startPart} ORDER BY p.start_offset DESC LIMIT 1)` : "NULL"} AS first_id` +
 				(mysql
@@ -1926,21 +2227,11 @@ function buildQueries(
 					: "") +
 				` FROM ${table} AS r WHERE r.path = @path`,
 		),
-		readParts: sql(
-			`SELECT start_offset, content FROM ${parts} WHERE path = @path AND start_offset >= ${bigint("@next")} ` +
-				`AND start_offset < ${bigint("@end")} ` +
-				(partId
-					? `AND EXISTS (SELECT 1 FROM ${parts} AS p WHERE p.path = @path ` +
-						`AND p.start_offset = ${bigint("@anchor")} AND ${partId} = @anchor_id) `
-					: "") +
-				// PostgreSQL's `xmin` changes with every insert, so the first part's identity is enough there. SQLite
-				// also finds the last part fetched unchanged, as a writer older than its rowid rule reuses rowids, and so
-				// does SQLite for a part the rule has no room for (see DialectQueries.partRowids).
-				(adapter === "sqlite"
-					? `AND (@last < 0 OR EXISTS (SELECT 1 FROM ${parts} AS q WHERE q.path = @path AND q.start_offset = @last ` +
-						"AND q.content = @last_content)) "
-					: "") +
-				"ORDER BY start_offset",
+		readParts: sql(`SELECT start_offset, content ${pageOfParts}`),
+		readPartsTo: sql(
+			`SELECT start_offset, CASE WHEN ${pastCut} THEN NULL ELSE content END AS content, ` +
+				`CASE WHEN ${pastCut} THEN substr(${contentBytes}, 1, ${position(`${bigint("@cut")} - start_offset`)}) ` +
+				`END AS cut ${pageOfParts}`,
 		),
 		// The halves of each item's SHA-256 in hex, read as unsigned 64-bit integers, XORed and printed in hex
 		// again. `CAST(content AS binary)` keeps the bytes (utf8mb4_bin's PAD SPACE only affects comparisons).
@@ -1948,10 +2239,10 @@ function buildQueries(
 			? sql(
 					"SELECT CONCAT(LPAD(HEX(BIT_XOR(CAST(CONV(SUBSTR(d.h, 1, 16), 16, 10) AS UNSIGNED))), 16, '0'), " +
 						"LPAD(HEX(BIT_XOR(CAST(CONV(SUBSTR(d.h, 17, 16), 16, 10) AS UNSIGNED))), 16, '0')) AS digest FROM (" +
-						`SELECT ${partDigestOf("CAST(@offset AS SIGNED)", `substr(${contentBytes}, @row_from)`)} AS h ` +
-						`FROM ${table} WHERE path = @path AND @offset < ${contentByteLength} ` +
-						`UNION ALL SELECT ${partDigestOf("start_offset", contentBytes)} FROM ${parts} ` +
-						"WHERE path = @path AND start_offset >= @first AND start_offset < @end) AS d",
+						`SELECT ${partDigestOf("CAST(@offset AS SIGNED)", `substr(${contentBytes}, @row_from, @take)`)} ` +
+						`AS h FROM ${table} WHERE path = @path AND @offset < ${contentByteLength} ` +
+						`UNION ALL SELECT ${partDigestOf("start_offset", `substr(${contentBytes}, 1, @end - start_offset)`)} ` +
+						`FROM ${parts} WHERE path = @path AND start_offset >= @first AND start_offset < @end) AS d`,
 				)
 			: undefined,
 		partRowids:
@@ -2094,6 +2385,120 @@ function buildQueries(
 						leaseName,
 						leaseExpiryMs,
 					),
+		ids: {
+			createTable: mysql
+				? `CREATE TABLE IF NOT EXISTS ${ids} (` +
+					`path VARCHAR(512) NOT NULL PRIMARY KEY, session_id VARCHAR(255) NOT NULL, ` +
+					`INDEX ${name}_sid (session_id)` +
+					mysqlTable
+				: `CREATE TABLE IF NOT EXISTS ${ids} (path TEXT PRIMARY KEY, session_id TEXT NOT NULL)`,
+			createIndex: mysql ? undefined : `CREATE INDEX IF NOT EXISTS ${name}_sid ON ${ids} (session_id)`,
+			createPathIndex:
+				adapter === "postgres"
+					? `CREATE INDEX IF NOT EXISTS ${`${name}_ids_cpath`.slice(0, 63)} ON ${ids} (path COLLATE "C")`
+					: undefined,
+			upsert: sql(
+				`INSERT INTO ${ids} (path, session_id) VALUES (@path, @sid) ` +
+					{
+						postgres:
+							"ON CONFLICT (path) DO UPDATE SET session_id = excluded.session_id " +
+							`WHERE ${ids}.session_id IS DISTINCT FROM excluded.session_id`,
+						mysql: "ON DUPLICATE KEY UPDATE session_id = @sid",
+						sqlite:
+							"ON CONFLICT (path) DO UPDATE SET session_id = excluded.session_id " +
+							`WHERE ${ids}.session_id IS NOT excluded.session_id`,
+					}[adapter],
+			),
+			delete: sql(`DELETE FROM ${ids} WHERE path = @path`),
+			move: sql(`UPDATE ${ids} SET path = @dst WHERE path = @src`),
+			rowsOf: mysql ? count => sql(`SELECT path FROM ${ids} WHERE path IN (${inList("p", count)})`) : undefined,
+			// The row goes only where its path has no session row: one another store committed there after this
+			// delete's session statements keeps it (PostgreSQL reads at each statement's start; SQLite has one writer).
+			deleteGone: mysql
+				? undefined
+				: sql(
+						`DELETE FROM ${ids} WHERE path = @path ` +
+							`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = @path)${takenRows}`,
+					),
+			deleteGoneUnder: mysql
+				? undefined
+				: sql(
+						`DELETE FROM ${ids} WHERE ` +
+							(adapter === "postgres"
+								? `path COLLATE "C" >= @stem AND path COLLATE "C" < @dir_end AND ${startsWith("path", "@dir")}`
+								: underDirectory("path", true)) +
+							` AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = ${ids}.path)${takenRows}`,
+					),
+			// MySQL reads which rows go without a lock, then deletes each by its key: a locking read or a delete
+			// that finds no row still locks a gap.
+			goneOf: mysql
+				? count =>
+						sql(
+							`SELECT i.path AS path FROM ${ids} AS i WHERE i.path IN (${inList("p", count)}) ` +
+								`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = i.path)`,
+						)
+				: undefined,
+			goneUnder: mysql
+				? sql(
+						`SELECT i.path AS path FROM ${ids} AS i WHERE ${underDirectory("i.path", true)} ` +
+							`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = i.path)`,
+					)
+				: undefined,
+			restoreLive:
+				adapter === "postgres"
+					? count =>
+							sql(
+								`INSERT INTO ${ids} (path, session_id) SELECT r.path, r.session_id FROM (VALUES ` +
+									Array.from({ length: count }, (_unused, index) => `(@p${index}, @s${index})`).join(", ") +
+									") AS r (path, session_id) WHERE EXISTS " +
+									`(SELECT 1 FROM ${table} AS f WHERE f.path = r.path FOR KEY SHARE) ON CONFLICT (path) DO NOTHING`,
+							)
+					: undefined,
+			lockRow: mysql ? sql(`SELECT path, session_id FROM ${ids} WHERE path = @path FOR UPDATE`) : undefined,
+			newlinesBefore: sql(`SELECT ${newlinesBefore("@start")} AS newlines`),
+			byId: sql(
+				`SELECT f.path AS path, f.mtime_ms AS mtime_ms, f.byte_len AS byte_len FROM ${ids} AS i ` +
+					`JOIN ${table} AS f ON f.path = i.path WHERE i.session_id = @sid`,
+			),
+			byPrefix: sql(
+				`SELECT f.path AS path, f.mtime_ms AS mtime_ms, f.byte_len AS byte_len FROM ${ids} AS i ` +
+					`JOIN ${table} AS f ON f.path = i.path WHERE i.session_id >= @low AND i.session_id < @high ` +
+					`AND ${startsWith("i.session_id", "@low")}`,
+			),
+			byPrefixFrom: sql(
+				`SELECT f.path AS path, f.mtime_ms AS mtime_ms, f.byte_len AS byte_len FROM ${ids} AS i ` +
+					`JOIN ${table} AS f ON f.path = i.path WHERE i.session_id >= @low ` +
+					`AND ${startsWith("i.session_id", "@low")}`,
+			),
+			sidIndexes: {
+				postgres: undefined,
+				mysql: sql(
+					"SELECT INDEX_NAME AS name FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() " +
+						"AND TABLE_NAME = @table AND COLUMN_NAME = 'session_id' AND SEQ_IN_INDEX = 1",
+				),
+				sqlite: sql(
+					"SELECT l.name AS name FROM pragma_index_list(@table) AS l, pragma_index_info(l.name) AS c " +
+						"WHERE c.seqno = 0 AND c.name = 'session_id' AND l.partial = 0",
+				),
+			}[adapter],
+			privilegeProbes: mysql
+				? [
+						{
+							table: `${name}_ids`,
+							privilege: "INSERT",
+							probe: sql(
+								`INSERT INTO ${ids} (path, session_id) SELECT path, session_id FROM ${ids} WHERE 1 = 0`,
+							),
+						},
+						{
+							table: `${name}_ids`,
+							privilege: "UPDATE",
+							probe: sql(`UPDATE ${ids} SET path = path WHERE 1 = 0`),
+						},
+						{ table: `${name}_ids`, privilege: "DELETE", probe: sql(`DELETE FROM ${ids} WHERE 1 = 0`) },
+					]
+				: [],
+		},
 	};
 }
 
@@ -2268,6 +2673,21 @@ function isPrimaryKeyViolation(error: unknown): boolean {
 	const code = "code" in error ? error.code : undefined;
 	return errno === "23505" || errno === 1062 || code === "SQLITE_CONSTRAINT_PRIMARYKEY";
 }
+/**
+ * A statement refused for want of a privilege, as each dialect reports it:
+ * PostgreSQL `insufficient_privilege` (SQLSTATE 42501); MySQL and MariaDB
+ * `ER_DBACCESS_DENIED_ERROR` (errno 1044), `ER_TABLEACCESS_DENIED_ERROR`
+ * (1142) and `ER_SPECIFIC_ACCESS_DENIED_ERROR` (1227); SQLite
+ * `SQLITE_READONLY` (a database this connection may not write, with its
+ * extended codes) and `SQLITE_AUTH`.
+ */
+function isPrivilegeRefusal(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	const code = "code" in error ? error.code : undefined;
+	if (errno === "42501" || errno === 1044 || errno === 1142 || errno === 1227) return true;
+	return typeof code === "string" && (code.startsWith("SQLITE_READONLY") || code === "SQLITE_AUTH");
+}
 
 /**
  * A replacing rename met, on every one of its `attempts`, a destination row
@@ -2382,7 +2802,7 @@ function* appendedParts(lines: readonly string[]): Generator<{ content: string; 
  */
 export class SqlSessionStorage extends IndexedSessionStorage {
 	/** Always set: the SQL backend reads a session part by part. */
-	declare readonly readChunks: (path: string, fromByte?: number) => AsyncIterable<Uint8Array>;
+	declare readonly readChunks: NonNullable<IndexedSessionStorage["readChunks"]>;
 	readonly #backend: SqlSessionStorageBackend;
 	/**
 	 * Set only when the store claims sessions (`claims` on a database other
@@ -2422,6 +2842,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			};
 		};
 		// One writer slot per session in this store; it goes first and comes back last, and a refused claim gives it back at once.
+		// A claim, its writer slot and its lease paths take the session's key as given, the key SessionManager chose
+		// from the store's index: a relative key the store holds is claimed as itself, never as the absolute key it
+		// resolves to, which can be another row that holds another session.
 		const writers: SqlWriterSlots = new Map();
 		const withWriterSlot =
 			(free: () => void, release: () => void): (() => void) =>
@@ -2429,8 +2852,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				release();
 				free();
 			};
-		this.claimSession = (sessionId, sessionPath, options) => {
-			const file = path.resolve(sessionPath);
+		this.claimSession = (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
 			const claim = backend.claim(sessionId, file, options?.onLost);
@@ -2440,8 +2862,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			}
 			return withWriterSlot(free, releaser(claim, file, options?.onLost));
 		};
-		this.acquireSessionClaim = async (sessionId, sessionPath, options) => {
-			const file = path.resolve(sessionPath);
+		this.acquireSessionClaim = async (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
 			const claim = await backend.acquire(sessionId, file, options ?? {}, settle).catch((err: unknown) => {
@@ -2456,9 +2877,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
-		this.retargetWriterClaim = (sessionId, sessionPath) => {
+		this.retargetWriterClaim = (sessionId, file) => {
 			const slot = writers.get(sessionId);
-			if (slot && slot.count > 0) slot.path = path.resolve(sessionPath);
+			if (slot && slot.count > 0) slot.path = file;
 		};
 		this.releaseHeldClaims = async () => {
 			await withinBound(backend.releaseHeld(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS);
@@ -2982,6 +3403,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * from the `path` column's collation ({@link pathCollationKeepsDirectoryRange}).
 	 */
 	#directoryRange = true;
+	/**
+	 * PostgreSQL: whether the id table has an index on `path COLLATE "C"`
+	 * ({@link PG_C_PATH_INDEXED}, read at start-up by {@link #checkTables}),
+	 * so a directory delete takes the id rows under the directory by its range
+	 * ({@link IdQueries.deleteGoneUnder}). Without one the delete takes the id
+	 * rows of the paths it found, each by its key, and reads no other: no scan
+	 * of the id table. An id row a build that kept none left under the
+	 * directory then stays, and an id read passes over it (its file is gone).
+	 */
+	#idsPathIndexed = false;
+	/**
+	 * Whether this store keeps the id table, `<table>_ids` ({@link IdQueries}):
+	 * set at start-up, once the table is found or made. Unset is no-ids mode:
+	 * the database has no id table (an external migration made none) or the
+	 * store may not make it, so the store writes no id row and its id reads
+	 * answer `undefined`; every other answer is as with the table.
+	 */
+	#ids = false;
 	/** The largest blob the table takes on this server, once read (see {@link maxBlobBytes}). */
 	#maxBlobBytes: Promise<number> | undefined;
 	/** The `maxBlobBytes` option, or {@link MAX_BLOB_BYTES}. */
@@ -3103,6 +3542,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (!this.#createTable) {
 				await this.#assertSchema();
+				this.#ids = await this.#hasTable(`${this.#table}_ids`);
 				await this.#checkTables();
 				await this.#readPathCollation();
 				await this.#checkLockSyntax();
@@ -3112,7 +3552,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// is made here with the others, by the same login, whether or not this
 			// store claims: never at a first claim.
 			const lease = this.#q.lease;
-			const indexMade = await this.#createTables(look);
+			const { indexMade, ids } = await this.#createTables(look);
+			this.#ids = ids;
 			// Probe before altering: PostgreSQL's ALTER TABLE waits for every open
 			// transaction on the table even when the column exists. PostgreSQL also
 			// checks that the caller owns the table before it reads IF NOT EXISTS, so
@@ -3422,7 +3863,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async releaseHeld(): Promise<void> {
 		const settle = this.#exitSettle ?? (async () => {});
-		for (const claim of [...this.#leases.values()]) {
+		for (const claim of this.#leases.values()) {
 			// A claim whose last reference is gone is releasing already.
 			if (claim.refs <= 0) continue;
 			const [file] = claim.paths.keys();
@@ -3728,14 +4169,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * The lease each of `files` is written under, once each: this store's
-	 * claim on the path, else the session the path belongs to by its name (see
-	 * {@link sessionLeaseId}), which this store may hold no claim on. A path
-	 * with neither (no session's file or artifact) is under no lease.
+	 * claim on the path, by the key it was claimed under (a relative key is
+	 * its own path, not the absolute one it resolves to), else the session the
+	 * path belongs to by its name (see {@link sessionLeaseId}), which this
+	 * store may hold no claim on. A path with neither (no session's file or
+	 * artifact) is under no lease.
 	 */
 	#fencesOf(files: readonly string[]): LeaseFence[] {
 		const fences: LeaseFence[] = [];
 		for (const file of files) {
-			const claim = this.#leasedPaths.get(path.resolve(file));
+			const claim = this.#leasedPaths.get(file);
 			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
 			if (sessionId === undefined || fences.some(fence => fence.sessionId === sessionId)) continue;
 			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file });
@@ -3846,45 +4289,56 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * After a move: the claim that holds `src` now covers `dst`. A path its
-	 * claim no longer holds (released, its claim's last release settling)
-	 * leaves the claim instead, and `dst` is left under no claim of this store's.
+	 * After a move: the claim that holds `src` now covers `dst`, each by its
+	 * key as the move names it. A path its claim no longer holds (released,
+	 * its claim's last release settling) leaves the claim instead, and `dst`
+	 * is left under no claim of this store's.
 	 */
 	#moveLease(src: string, dst: string): void {
-		const from = path.resolve(src);
-		const to = path.resolve(dst);
-		const claim = this.#leasedPaths.get(from);
+		const claim = this.#leasedPaths.get(src);
 		if (!claim) return;
-		this.#leasedPaths.delete(from);
-		const count = claim.paths.get(from);
+		this.#leasedPaths.delete(src);
+		const count = claim.paths.get(src);
 		if (count === undefined) return;
-		const header = claim.headers.get(from);
-		claim.paths.delete(from);
-		claim.headers.delete(from);
-		claim.paths.set(to, (claim.paths.get(to) ?? 0) + count);
-		if (header !== undefined) claim.headers.set(to, header);
-		this.#leasedPaths.set(to, claim);
+		const header = claim.headers.get(src);
+		claim.paths.delete(src);
+		claim.headers.delete(src);
+		claim.paths.set(dst, (claim.paths.get(dst) ?? 0) + count);
+		if (header !== undefined) claim.headers.set(dst, header);
+		this.#leasedPaths.set(dst, claim);
 	}
 
 	/**
 	 * Make whichever of the store's tables are missing, and the lease
 	 * table's holder index with a lease table this start-up makes; returns
-	 * whether it made that index. On PostgreSQL one look at which tables exist
-	 * goes first, outside any lock: when all of them do, nothing more runs, so a
-	 * store starting on made tables never queues on the database-wide start-up
-	 * lock (see {@link #setup}), where a busy database makes every turn slow.
-	 * Else one start-up transaction takes that lock, looks again under it
-	 * (another store may have made them meanwhile), and makes what is still
-	 * missing in one round trip. The index goes with the lease table only when
+	 * whether it made that index, and whether the store keeps the id table
+	 * (see {@link #ids}). On PostgreSQL one look at which tables exist goes
+	 * first, outside any lock, with one read of what this login may make of
+	 * the id table ({@link #pgIdStatements}): when all of them exist, nothing
+	 * more runs, so a store starting on made tables never queues on the
+	 * database-wide start-up lock (see {@link #setup}), where a busy database
+	 * makes every turn slow. Else one start-up transaction takes that lock,
+	 * looks again under it (another store may have made them meanwhile), and
+	 * makes what is still missing in one round trip, then the id table and its
+	 * index in statements of their own behind a savepoint, so a refusal of
+	 * those for want of a privilege leaves the store without the id table and
+	 * the other tables made. The index goes with the lease table only when
 	 * this transaction makes that table, so this login owns it; on a lease
 	 * table that was there, init looks for the index first. The look (init's,
 	 * `look`) also reads the connection's read-only default, and refuses to
 	 * start on one the session keeps, as a write would (see
 	 * {@link #postgres}), though it makes nothing. On MySQL and SQLite each
-	 * table is made on its own, as before.
+	 * table is made on its own, as before, the id table and its index last: a
+	 * refusal of those for want of a privilege (MySQL errors 1044, 1142, 1227;
+	 * SQLite `SQLITE_READONLY`, `SQLITE_AUTH`) leaves the store without the id
+	 * table, unless the table is there with its index (MySQL refuses
+	 * `CREATE TABLE IF NOT EXISTS` without its privilege even for a table that
+	 * exists).
 	 */
-	async #createTables(look: TablesPresentRow | undefined): Promise<boolean> {
+	async #createTables(look: TablesPresentRow | undefined): Promise<{ indexMade: boolean; ids: boolean }> {
 		const lease = this.#q.lease;
+		const ids = this.#q.ids;
+		const idTable = `${this.#table}_ids`;
 		if (this.#adapter !== "postgres") {
 			await this.#setup(this.#q.createTable);
 			await this.#setup(this.#q.createPartsTable);
@@ -3892,13 +4346,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#setup(this.#q.createRefsTable);
 			if (this.#q.createRefsIndex) await this.#setup(this.#q.createRefsIndex);
 			if (lease) await this.#setup(lease.createTable);
-			return false;
+			try {
+				await this.#setup(ids.createTable);
+				if (ids.createIndex) await this.#setup(ids.createIndex);
+				return { indexMade: false, ids: true };
+			} catch (err) {
+				if (!isPrivilegeRefusal(err)) throw err;
+				const indexes = ids.sidIndexes;
+				const kept =
+					indexes !== undefined &&
+					(await this.#hasTable(idTable)) &&
+					(await this.#readOne("open", indexes, { table: idTable })).length > 0;
+				if (!kept)
+					logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
+				return { indexMade: false, ids: kept };
+			}
 		}
 		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
-		if (look?.session && look.parts && look.lease && look.blobs && look.refs) {
-			return false;
+		const idStatements = await this.#pgIdStatements(look);
+		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
+		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
+			return { indexMade: false, ids: idStatements !== undefined };
 		}
 		let indexMade = false;
+		let idsMade = idStatements !== undefined;
 		await this.#postgres("open", "start-up", async transaction => {
 			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
 			const missing: string[] = [];
@@ -3918,11 +4389,66 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 			if (missing.length > 0) await transaction.unsafe(missing.join("; "));
+			if (!idStatements?.length) return;
+			// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
+			await transaction.unsafe("SAVEPOINT omp_session_ids");
+			try {
+				for (const idStatement of idStatements) await transaction.unsafe(idStatement);
+				await transaction.unsafe("RELEASE SAVEPOINT omp_session_ids");
+			} catch (err) {
+				if (!isPrivilegeRefusal(err)) throw err;
+				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
+				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
+				idsMade = false;
+			}
 		});
-		return indexMade;
+		return { indexMade, ids: idsMade };
 	}
 
-	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob and reference tables (the session table without a lease table). */
+	/**
+	 * PostgreSQL, `createTable` on: the statements that make what is missing
+	 * of the id table and its index, read before the start-up transaction that
+	 * runs them (see {@link #createTables}); `undefined` when this login may
+	 * not make a missing one ({@link PG_ID_TABLE_RIGHTS}): no `CREATE` on the
+	 * store's schema, or not the owner of an id table that has no index, which
+	 * PostgreSQL asks of `CREATE INDEX` even with `IF NOT EXISTS`. Such a login
+	 * is never sent the statement, and the store runs without the id table.
+	 * The index on `path COLLATE "C"` ({@link IdQueries.createPathIndex}) goes
+	 * only with a new id table: on one that was there, an index build would
+	 * hold every writer of the table for its length, so a store without one
+	 * takes the id rows of a directory delete by their keys.
+	 */
+	async #pgIdStatements(look: TablesPresentRow | undefined): Promise<string[] | undefined> {
+		const ids = this.#q.ids;
+		const name = `${this.#table}_ids`;
+		const index = ids.createIndex === undefined ? [] : [ids.createIndex];
+		const [rights] = (await this.#readOne("open", PG_ID_TABLE_RIGHTS, {
+			schema: this.#schema ?? PG_SCHEMA,
+			table: this.#relation(name),
+		})) as IdTableRightsRow[];
+		let reason: string;
+		if (!(look?.ids ?? (await this.#hasTable(name)))) {
+			if (rights?.can_create === true) {
+				return [ids.createTable, ...index, ...(ids.createPathIndex === undefined ? [] : [ids.createPathIndex])];
+			}
+			reason = "this login may not create a table in the schema";
+		} else if (rights?.indexed === true) {
+			return [];
+		} else if (rights?.owns === true) {
+			return index;
+		} else {
+			reason = "the table has no index led by session_id, which only its owner may make";
+		}
+		logger.debug("SqlSessionStorage keeps no id table", { table: name, reason });
+		return undefined;
+	}
+
+	/** Whether `name`, one of the store's tables, exists: it has columns. */
+	async #hasTable(name: string): Promise<boolean> {
+		return (await this.#columns(name)).size > 0;
+	}
+
+	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob, reference and id tables (the session table without a lease table). */
 	#pgTableNames(): StatementValues {
 		return {
 			session: this.#relation(this.#table),
@@ -3930,6 +4456,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			lease: this.#relation(this.#q.lease ? this.#leaseTable : this.#table),
 			blobs: this.#relation(`${this.#table}_blobs`),
 			refs: this.#relation(`${this.#table}_refs`),
+			ids: this.#relation(`${this.#table}_ids`),
 		};
 	}
 
@@ -4335,8 +4862,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * other column to its default, which the store cannot vet cheaply, and the
 	 * store reads none of them. The blob table must also have its `sha256`
 	 * primary key and let this login insert: every transcript write waits for
-	 * the blobs it names to land there. Runs whatever `createTable` is; a table
-	 * that does not exist is `#assertSchema`'s to report, or one this store never reads.
+	 * the blobs it names to land there. The id table, when the store keeps it
+	 * ({@link #ids}), must have its `path` key, an index led by `session_id`
+	 * and the privileges the id row rule and the id reads use; whether it has
+	 * an index on `path COLLATE "C"` is read here too ({@link #idsPathIndexed}).
+	 * Runs whatever `createTable` is; a table that does not exist is
+	 * `#assertSchema`'s to report, or one this store never reads.
 	 */
 	async #checkTables(): Promise<void> {
 		if (this.#adapter !== "postgres") {
@@ -4350,6 +4881,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			[`${this.#table}_refs`, PG_DECLARED_COLUMNS.refs],
 		];
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
+		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
 		const problems: string[] = [];
 		await this.#read("open", async executor => {
 			for (const [name, declared] of tables) {
@@ -4396,7 +4928,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						? BLOB_TABLE_NEEDS.blobs
 						: declared === PG_DECLARED_COLUMNS.refs
 							? BLOB_TABLE_NEEDS.refs
-							: undefined;
+							: declared === PG_DECLARED_COLUMNS.ids
+								? ID_TABLE_NEEDS
+								: undefined;
 				if (needs) {
 					const key = ((await run(executor, PG_PRIMARY_KEY, { table: relation })) as TableObjectRow[]).map(
 						row => row.name,
@@ -4415,6 +4949,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const indexes = (await run(executor, PG_RHASH_INDEXES, { table: relation })) as unknown[];
 					if (indexes.length === 0) found.push("no index on column sha256");
 				}
+				// An id read finds its rows by session_id; without the index each read scans the table.
+				if (declared === PG_DECLARED_COLUMNS.ids) {
+					const indexes = (await run(executor, PG_SID_INDEXES, { table: relation })) as unknown[];
+					if (indexes.length === 0) found.push("no index on column session_id");
+					const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: relation })) as Array<{
+						indexed: boolean;
+					}>;
+					this.#idsPathIndexed = cpath?.indexed === true;
+				}
 				// The lease entry by its role, not its name: a lease table that names another of the store's is one table.
 				if (declared === PG_DECLARED_COLUMNS.lease) {
 					const { indexed, nameTakenBy } = await this.#holderIndex(executor);
@@ -4431,7 +4974,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (problems.length === 0) return;
 		throw new Error(
 			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on tables as ${SCHEMA_DOCS} gives them, ` +
-				"with nothing else on them that could run code on its writes, and blob and reference tables " +
+				"with nothing else on them that could run code on its writes, and blob, reference and id tables " +
 				"this login can write.",
 		);
 	}
@@ -4442,26 +4985,46 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * proved by a statement that changes no row ({@link DialectQueries.privilegeProbes}).
 	 * A table without its key would take duplicate rows (MySQL) or refuse
 	 * every insert (`ON CONFLICT` names the key); a missing grant would fail
-	 * every write that names an image, or every session delete.
+	 * every write that names an image, or every session delete. The id table,
+	 * when the store keeps it ({@link #ids}), the same way, with its columns
+	 * and an index led by `session_id`.
 	 */
 	async #checkKeysAndGrants(): Promise<void> {
 		const problems: string[] = [];
 		const keyQuery = this.#q.primaryKey;
+		const idTable = `${this.#table}_ids`;
+		const keyed: Array<[string, readonly string[]]> = Object.entries(BLOB_TABLE_NEEDS).map(([suffix, needs]) => [
+			`${this.#table}_${suffix}`,
+			needs.key,
+		]);
+		if (this.#ids) keyed.push([idTable, ID_TABLE_NEEDS.key]);
 		if (keyQuery) {
-			for (const [suffix, needs] of Object.entries(BLOB_TABLE_NEEDS)) {
-				const table = `${this.#table}_${suffix}`;
+			for (const [table, key] of keyed) {
 				// Start-up already holds the SQLite queue (see init), so this reads straight through.
 				const rows = (await this.#read("open", executor => run(executor, keyQuery, { table }))) as Array<{
 					name: unknown;
 				}>;
 				const keyProblem = primaryKeyProblem(
 					rows.map(row => String(row.name).toLowerCase()),
-					needs.key,
+					key,
 				);
 				if (keyProblem) problems.push(`table ${table} has ${keyProblem}`);
 			}
 		}
-		for (const { table, privilege, probe } of this.#q.privilegeProbes) {
+		const probes = [...this.#q.privilegeProbes];
+		const indexes = this.#q.ids.sidIndexes;
+		if (this.#ids) {
+			probes.push(...this.#q.ids.privilegeProbes);
+			const columns = await this.#columns(idTable);
+			const found = Object.keys(PG_DECLARED_COLUMNS.ids)
+				.filter(column => !columns.has(column))
+				.map(column => `no column ${column}`);
+			if (indexes && (await this.#readOne("open", indexes, { table: idTable })).length === 0) {
+				found.push("no index on column session_id");
+			}
+			if (found.length > 0) problems.push(`table ${idTable} has ${found.join(", ")}`);
+		}
+		for (const { table, privilege, probe } of probes) {
 			try {
 				await this.#fencedTransaction("open", [], transaction => run(transaction, probe, {}).then(() => undefined));
 			} catch (err) {
@@ -4470,13 +5033,54 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (problems.length === 0) return;
 		throw new Error(
-			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob and reference tables as ` +
+			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
 				`${SCHEMA_DOCS} gives them, which this login can write.`,
 		);
 	}
 
 	async loadIndex(): Promise<SessionStorageIndexEntry[]> {
-		const rows = (await this.#exclusive(() => this.#readOne("loadIndex", this.#q.loadIndex))) as IndexRow[];
+		return this.#indexRows("loadIndex", this.#q.loadIndex);
+	}
+
+	/**
+	 * The stored files whose id row names `id`, in lower case, with their size
+	 * and time from the session table (a row whose file is gone is left out);
+	 * none for an id no row holds ({@link sessionIdRowKey}: PostgreSQL would
+	 * refuse a U+0000 in the read), `undefined` in no-ids mode ({@link #ids}).
+	 */
+	async findPathsById(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (!this.#ids) return undefined;
+		const sid = sessionIdRowKey(id);
+		return sid === undefined ? [] : this.#indexRows("findPathsById", this.#q.ids.byId, { sid });
+	}
+
+	/**
+	 * The stored files whose id row's id starts with `prefix`, read by a range
+	 * of the `session_id` index from `prefix` up to its
+	 * {@link canonicalSessionIdPrefixEnd}, with the prefix compared exactly too.
+	 * PostgreSQL's `session_id` takes the database's collation, which can order
+	 * other strings otherwise than code points (`en_US.UTF-8` ignores a hyphen
+	 * at its first level), so that range holds every id with the prefix only
+	 * for lower-case canonical ids: `undefined` for a `prefix` that is no
+	 * lower-case prefix of one ({@link isCanonicalSessionIdPrefix}), and in
+	 * no-ids mode.
+	 */
+	async findPathsByIdPrefix(prefix: string): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (!this.#ids || !isCanonicalSessionIdPrefix(prefix)) return undefined;
+		const high = canonicalSessionIdPrefixEnd(prefix);
+		const ids = this.#q.ids;
+		return high === undefined
+			? this.#indexRows("findPathsByIdPrefix", ids.byPrefixFrom, { low: prefix, len: prefix.length })
+			: this.#indexRows("findPathsByIdPrefix", ids.byPrefix, { low: prefix, high, len: prefix.length });
+	}
+
+	/** The rows `query` reads (path, `mtime_ms`, `byte_len`) as index entries; a row with no `byte_len` is refused. */
+	async #indexRows(
+		operation: PgOperation,
+		query: Statement | string,
+		values: StatementValues = {},
+	): Promise<SessionStorageIndexEntry[]> {
+		const rows = (await this.#exclusive(() => this.#readOne(operation, query, values))) as IndexRow[];
 		return rows.map(row => {
 			if (row.byte_len === null) throw this.#unmeasured(row.path);
 			return { path: row.path, size: rowNumber(row.byte_len), mtimeMs: rowNumber(row.mtime_ms) };
@@ -4500,6 +5104,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		path: string,
 		prefixBytes: number,
 		suffixBytes: number,
+		keepBom = false,
 	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
 		const rows = (await this.#exclusive(() =>
 			this.#readOne("readSlices", this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
@@ -4515,7 +5120,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (!session) throw enoent(path);
 		return [
-			utf8Decoder.decode(joinSliceBytes(session.head, headParts)),
+			(keepBom ? utf8DecoderKeepingBom : utf8Decoder).decode(joinSliceBytes(session.head, headParts)),
 			utf8DecoderKeepingBom.decode(joinSliceBytes(session.tail, tailParts)),
 			rowTitle(session),
 		];
@@ -4572,6 +5177,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * stops early fetches little past where it stopped. The read stops at the
 	 * size its first query saw, so an append made meanwhile, which only adds
 	 * parts past it, is left out.
+	 *
+	 * With `maxBytes` the read stops after that many bytes, or at that size
+	 * when it is sooner, and fetches no byte past its stop: the first query
+	 * takes at most that many of the row's own bytes, no page asks for a part
+	 * that starts at or after the stop, and the part that holds the stop comes
+	 * back only up to it (`DialectQueries.readParts`). A read whose stop comes
+	 * before the size fetches nothing of the session's end, so only the checks
+	 * of the session's end that a read to the size makes (its parts reach the
+	 * size; on MySQL, it fetched the last part the first query saw) do not
+	 * apply to it; the page checks and the checks at its end apply as below,
+	 * over the bytes it yielded, so it yields one body's bytes or fails.
 	 *
 	 * A full write or a delete replaces every part of the session, the one the
 	 * read starts at included. So on PostgreSQL and SQLite the query of each
@@ -4657,7 +5273,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * check at the read's end runs after it, outside the snapshot, so a
 	 * rewrite made during the read still fails the read.
 	 */
-	async *readChunks(path: string, fromByte: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
 		const pass: ChunksPass = {
 			digest: digestQuery ? Buffer.alloc(CHUNKS_DIGEST_BYTES) : undefined,
@@ -4671,9 +5287,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let failed = false;
 		try {
 			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
-				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, pass, snapshot));
+				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot));
 			} else {
-				yield* this.#readChunksIn(path, fromByte, pass, undefined);
+				yield* this.#readChunksIn(path, fromByte, maxBytes, pass, undefined);
 			}
 		} catch (err) {
 			failed = true;
@@ -4683,10 +5299,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// snapshot transaction ended, when it has one (MySQL), so the check reads what the database holds now.
 			if (!failed && pass.sources > 1) {
 				if (digestQuery && pass.digest) {
+					const { row_from, take } = readFromBounds(fromByte, maxBytes);
 					await this.#confirmChunksDigest(path, pass.digest, digestQuery, {
 						path,
 						offset: fromByte,
-						row_from: Math.min(fromByte, MAX_PIECE_BYTES - 1) + 1,
+						row_from,
+						take,
 						first: pass.first,
 						end: pass.next,
 					});
@@ -4698,20 +5316,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * The start record and the bytes of {@link readChunks}, recorded in `pass`;
-	 * its statements in `snapshot` while it has one (MySQL).
+	 * The start record and the bytes of {@link readChunks}, at most `maxBytes` of them with a limit, recorded in
+	 * `pass`; its statements in `snapshot` while it has one (MySQL).
 	 */
 	async *#readChunksIn(
 		path: string,
 		fromByte: number,
+		maxBytes: number | undefined,
 		pass: ChunksPass,
 		snapshot: SqlSessionStorageTransaction | undefined,
 	): AsyncGenerator<SessionStorageChunk> {
 		pass.snapshot = snapshot;
 		try {
-			const start = await this.#startPass(path, fromByte, pass);
+			const start = await this.#startPass(path, fromByte, pass, maxBytes);
 			yield { title: pass.title };
-			yield* this.#passBytes(path, fromByte, pass, start);
+			yield* this.#passBytes(path, fromByte, pass, start, maxBytes);
 		} finally {
 			// The snapshot transaction ends right after this; nothing at the read's end runs in it.
 			pass.snapshot = undefined;
@@ -4817,15 +5436,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * The first query of a pass of {@link readChunks} over `path` from
-	 * `fromByte`: its row, with the session's size, and the title it read,
-	 * recorded in `pass`.
+	 * `fromByte`, of at most `maxBytes` bytes when given ({@link readFromBounds}):
+	 * its row, with the session's size, and the title it read, recorded in
+	 * `pass`.
 	 */
-	async #startPass(path: string, fromByte: number, pass: ChunksPass): Promise<{ row: ChunksStartRow; size: number }> {
-		const rowFrom = Math.min(fromByte, MAX_PIECE_BYTES - 1) + 1;
+	async #startPass(
+		path: string,
+		fromByte: number,
+		pass: ChunksPass,
+		maxBytes?: number,
+	): Promise<{ row: ChunksStartRow; size: number }> {
+		const { row_from, take } = readFromBounds(fromByte, maxBytes);
 		const [row] = (await this.#exclusive(async () => {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
 			if (pass.hash) pass.mark = await this.#sqliteMark(path);
-			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from: rowFrom });
+			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from, take });
 		})) as ChunksStartRow[];
 		if (!row) throw enoent(path);
 		if (row.byte_len === null) throw this.#unmeasured(path);
@@ -4835,15 +5460,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** A pass of {@link readChunks} without its start record: what the SQLite end check reads again. */
 	async *#readPass(path: string, fromByte: number, pass: ChunksPass, length: number): AsyncGenerator<Uint8Array> {
-		yield* this.#passBytes(path, fromByte, pass, await this.#startPass(path, fromByte, pass), length);
+		yield* this.#passBytes(path, fromByte, pass, await this.#startPass(path, fromByte, pass, length), length);
 	}
 
 	/**
 	 * The bytes of one pass of {@link readChunks} over `path` from `fromByte`,
 	 * after its first query (`start`), with the checks of every page,
 	 * recording in `pass` what the checks at the read's end compare. It ends
-	 * at the size its first query saw; with `length` (the SQLite end check),
-	 * after `length` bytes, or where the session ends when that is sooner.
+	 * at the size its first query saw; with `length` (a read's limit, or the
+	 * SQLite end check's range), after `length` bytes, or where the session
+	 * ends when that is sooner, and then fetches no byte past its end: no page
+	 * asks for a part that starts there or later, and the part that holds it
+	 * comes back only up to it. Only a pass that ends at the size checks the
+	 * session's end: that its parts reach the size, and on MySQL that it
+	 * fetched the last part the first query saw.
 	 */
 	async *#passBytes(
 		path: string,
@@ -4852,10 +5482,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		{ row, size }: { row: ChunksStartRow; size: number },
 		length?: number,
 	): AsyncGenerator<Uint8Array> {
-		if (row.tail_digest && row.tail_part !== null && row.tail_part !== undefined) {
+		const stop = length === undefined ? size : Math.min(size, fromByte + length);
+		const toEnd = stop === size;
+		// With `length`, the byte no page fetches a part from or a byte past (`DialectQueries.readPartsTo`).
+		const cut = length === undefined ? null : stop;
+		const page = cut === null ? this.#q.readParts : this.#q.readPartsTo;
+		if (toEnd && row.tail_digest && row.tail_part !== null && row.tail_part !== undefined) {
 			pass.tail = { start: rowNumber(row.tail_part), digest: Buffer.from(row.tail_digest, "hex"), fetched: false };
 		}
-		const stop = length === undefined ? size : Math.min(size, fromByte + length);
 		const firstPart = rowNumber(row.first_part);
 		const anchor = { anchor: firstPart, anchor_id: row.first_id };
 		pass.first = firstPart < 0 ? rowNumber(row.content_len) : firstPart;
@@ -4877,9 +5511,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (fromByte >= stop) return;
 		for (let span = FIRST_PAGE_SPAN_BYTES; pass.next < stop; span = Math.min(span * 2, PAGE_SPAN_BYTES)) {
 			// The first page starts at the part `fromByte` lies in, but spans from `fromByte` itself.
-			const end = Math.max(pass.next, fromByte) + span;
+			const reach = Math.max(pass.next, fromByte) + span;
+			const end = cut === null ? reach : Math.min(reach, cut);
 			const parts = (await this.#exclusive(() =>
-				this.#readChunksOne(pass, this.#q.readParts, { path, next: pass.next, end, ...anchor, ...last }),
+				this.#readChunksOne(pass, page, { path, next: pass.next, end, cut, ...anchor, ...last }),
 			)) as PartRow[];
 			if (parts.length === 0) throw new SessionReadConflictError(path);
 			pass.sources++;
@@ -4887,8 +5522,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const start = rowNumber(part.start_offset);
 				if (start !== pass.next) throw new SessionReadConflictError(path);
 				if (start >= stop) break;
-				if (last) last = { last: start, last_content: part.content };
-				const bytes = Buffer.from(part.content, "utf8");
+				// The part that holds the cut, the pass's last, comes back as its bytes before it, which no page follows.
+				if (last && part.content !== null) last = { last: start, last_content: part.content };
+				const bytes: Uint8Array = part.cut ?? Buffer.from(part.content!, "utf8");
 				// MySQL: the part's digest, computed once when the tail check and the read's digest both take it.
 				let digest: Buffer | undefined;
 				if (pass.tail?.start === start) {
@@ -4896,7 +5532,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (!digest.equals(pass.tail.digest)) throw new SessionReadConflictError(path);
 					pass.tail.fetched = true;
 				}
-				// Whole, before the part goes out: the read may be closed at its `yield`.
+				// As fetched (whole, or up to the cut), before the part goes out: the read may be closed at its `yield`.
 				if (pass.digest) addChunkDigest(pass.digest, digest ?? partDigest(start, bytes));
 				pass.next = start + bytes.byteLength;
 				if (skip >= bytes.byteLength) {
@@ -4911,7 +5547,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				yield out;
 			}
 		}
-		if (length === undefined && pass.next !== size) throw new SessionReadConflictError(path);
+		if (toEnd && pass.next !== size) throw new SessionReadConflictError(path);
 		// MySQL: a read that reached the size through another last part than the first query saw read another body.
 		if (pass.tail && !pass.tail.fetched) throw new SessionReadConflictError(path);
 	}
@@ -5011,12 +5647,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.blobs.land(named);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
+		const sid = this.#ids ? storedSessionId(content) : undefined;
 		await this.#withBlobRefs(named, allowGone =>
 			this.#fencedTransaction("writeFull", fences, async transaction => {
 				this.#wrote(path);
 				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
 				// A created session also drops parts orphaned under its path.
 				await this.#replaceParts(transaction, path, bytes);
+				await this.#setIdRow(transaction, path, sid);
 				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 				await this.#addRefs(transaction, path, named, allowGone, true);
 			}),
@@ -5058,6 +5696,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			let batch: Array<{ offset: number; content: string }> = [];
 			// The blobs the content names, as writeFull finds them in its whole text.
 			const named = new StreamedBlobHashes();
+			// The content's head, as much of it as the id row rule reads (see storedSessionId).
+			let head = "";
 			const insertBatch = async (): Promise<void> => {
 				const parts = batch;
 				batch = [];
@@ -5069,6 +5709,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			};
 			for await (const part of utf8Parts(chunks, PART_BYTES)) {
 				named.add(part.text);
+				if (this.#ids && head.length < SESSION_HEADER_PREFIX_BYTES) {
+					head += part.text.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
+				}
 				batch.push({ offset: staged, content: part.text });
 				staged += part.byteLength;
 				if (batch.length === STAGING_PARTS_PER_TRANSACTION) await insertBatch();
@@ -5080,6 +5723,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// As in writeFull, the blobs this content names land first (see SqlBlobTier), and a blob queued before
 			// them whose write's repairs are spent ends that land's pass.
 			await this.blobs.land(named.hashes);
+			const sid = this.#ids ? storedSessionId(head) : undefined;
 			await this.#withBlobRefs(named.hashes, allowGone =>
 				fenced(async transaction => {
 					this.#wrote(path);
@@ -5096,6 +5740,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// As a rename moves `src`'s parts (see #moveOnce), only when there are some: on MySQL an update
 					// that finds no row still locks a gap.
 					if (stagedParts.length > 0) await run(transaction, this.#q.renameParts, { src: staging, dst: path });
+					await this.#setIdRow(transaction, path, sid);
 					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
 					// the blob rows' locks.
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
@@ -5236,10 +5881,137 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#wrote(path);
 				await this.#checkAppendSize(transaction, path, expectedSize);
 				// On SQLite the part's rowid comes from the clock read here, after any delete it follows (see partRowids).
-				for (const query of this.#q.append) await run(transaction, query, { ...values, now: Date.now() });
+				const answers: SqlSessionStorageResult[] = [];
+				for (const query of this.#q.append)
+					answers.push(await run(transaction, query, { ...values, now: Date.now() }));
+				// The id row rule: a line that lands at offset 0, or completes the header line, names the file's row.
+				if (this.#ids && values.len > 0) {
+					const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
+					if (landed) await this.#idRowOfAppend(transaction, path, landed, line);
+				}
 				await this.#addRefs(transaction, path, named, allowGone);
 			}),
 		);
+	}
+
+	/**
+	 * Where an append of `len` bytes to `path` landed, for the id row rule, in
+	 * the append's transaction: PostgreSQL's append statement returns the
+	 * part's start, with the newlines before it in the header window, and
+	 * SQLite's first statement the grown `byte_len` (`first`, see
+	 * {@link DialectQueries.append}). MySQL's return nothing: on a store that
+	 * claims sessions the size check before the append already read the size
+	 * under the row lock and found `expectedSize` (see {@link #checkAppendSize});
+	 * on any other the size is read here, under the row lock the append took,
+	 * one statement more. `undefined` when not known.
+	 */
+	async #appendedAt(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		len: number,
+		expectedSize: number | undefined,
+		first: SqlSessionStorageResult | undefined,
+	): Promise<AppendLanding | undefined> {
+		if (this.#adapter === "postgres") {
+			const [row] = (first ?? []) as Array<{ start_offset: number | bigint | string; newlines: NewlinesValue }>;
+			return row ? { at: rowNumber(row.start_offset), newlines: newlinesOf(row.newlines) } : undefined;
+		}
+		if (this.#adapter === "sqlite") {
+			const [row] = (first ?? []) as SizeRow[];
+			return row ? { at: rowNumber(row.byte_len) - len, newlines: undefined } : undefined;
+		}
+		if (this.#gate && expectedSize !== undefined) return { at: expectedSize, newlines: undefined };
+		const size = await this.#lockSize(transaction, path);
+		return size === null ? undefined : { at: size - len, newlines: undefined };
+	}
+
+	/**
+	 * The id row rule for `text`, appended to `path` where `landed` says: from
+	 * offset 0 it starts the file, and its head names the file's row; from
+	 * inside the header window ({@link SESSION_HEADER_PREFIX_BYTES} bytes) it
+	 * names the row when it completes the header line the bytes before it left
+	 * incomplete, wherever it starts: a title slot appended alone, then the
+	 * header, or a header line cut across appends. Both are read by
+	 * {@link storedSessionHeader}, the rule every write uses. Bytes that hold
+	 * two newlines or more hold the whole header (a title slot's and a
+	 * header's end one each), so they are read only when they hold fewer, as
+	 * their newline count says, counted after the session row's lock
+	 * (PostgreSQL's append statement returns it when its snapshot holds the
+	 * row it locked; else {@link IdQueries.newlinesBefore} reads it), and then
+	 * at most the window. Past the window an append changes no row: a header
+	 * line that long gives none.
+	 */
+	async #idRowOfAppend(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		landed: AppendLanding,
+		text: string,
+	): Promise<void> {
+		const { at } = landed;
+		if (at === 0) {
+			await this.#setIdRow(transaction, path, storedSessionId(text));
+			return;
+		}
+		if (at < 0 || at > SESSION_HEADER_PREFIX_BYTES) return;
+		let newlines = landed.newlines;
+		if (newlines === undefined) {
+			const [row] = (await run(transaction, this.#q.ids.newlinesBefore, { path, start: at })) as Array<{
+				newlines: NewlinesValue;
+			}>;
+			newlines = newlinesOf(row?.newlines) ?? 0;
+		}
+		if (newlines >= 2) return;
+		const rows = (await run(transaction, this.#q.readSlices, { path, prefix: at, suffix: 0 })) as SliceRow[];
+		// The file's bytes from offset 0, as a full write passes them to the rule: a leading U+FEFF stays.
+		const before = utf8DecoderKeepingBom.decode(
+			joinSliceBytes(
+				rows.find(row => rowNumber(row.kind) === 0)?.head ?? null,
+				rows
+					.filter(row => rowNumber(row.kind) === 1)
+					.map(row => ({ offset: rowNumber(row.start_offset), bytes: row.head })),
+			),
+		);
+		if (storedSessionHeader(before) !== undefined) return;
+		const header = storedSessionHeader(before + text.slice(0, SESSION_HEADER_PREFIX_BYTES));
+		if (header !== undefined) await this.#setIdRow(transaction, path, header.id);
+	}
+
+	/**
+	 * The id row rule, for a write that set `path`'s bytes from offset 0 to
+	 * bytes whose header names `sid` ({@link storedSessionId}): in the write's
+	 * transaction, after `path`'s session row and parts, so a transaction takes
+	 * an id row's lock only after the session row's (docs/session.md, "Races"),
+	 * `path`'s row is set to `sid`, or, with no `sid`, deleted. A write that
+	 * rolls back leaves the row as it was. Nothing in no-ids mode ({@link #ids}).
+	 */
+	async #setIdRow(transaction: SqlSessionStorageTransaction, path: string, sid: string | undefined): Promise<void> {
+		if (!this.#ids) return;
+		if (sid !== undefined) {
+			await run(transaction, this.#q.ids.upsert, { path, sid });
+			return;
+		}
+		for (const there of await this.#idRowsThere(transaction, [path])) {
+			await run(transaction, this.#q.ids.delete, { path: there });
+		}
+	}
+
+	/**
+	 * Of `paths`, those whose id row a delete or a move may change: on MySQL
+	 * and MariaDB those that have one, read without a lock
+	 * ({@link IdQueries.rowsOf}) after the caller locked their session rows,
+	 * which every writer of an id row takes first, so the look misses none;
+	 * elsewhere all of them.
+	 */
+	async #idRowsThere(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<readonly string[]> {
+		const look = this.#q.ids.rowsOf;
+		if (!look) return paths;
+		const there: string[] = [];
+		for (const batch of batches(paths, BLOB_READ_BATCH)) {
+			for (const row of (await run(transaction, look(batch.length), listValues("p", batch))) as PathRow[]) {
+				there.push(row.path);
+			}
+		}
+		return there;
 	}
 
 	/**
@@ -5608,7 +6380,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						await this.#checkAppendSize(transaction, path, expectedSize);
 						let len = 0;
 						for (const line of lines) len += Buffer.byteLength(line, "utf8");
-						const [grown] = (await run(transaction, this.#q.growRow, { path, mtime: mtimeMs, len })) as SizeRow[];
+						const [grown] = (await run(transaction, this.#q.growRow, { path, mtime: mtimeMs, len })) as Array<
+							SizeRow & { newlines?: NewlinesValue }
+						>;
 						const size =
 							this.#adapter === "mysql"
 								? await this.#lockSize(transaction, path)
@@ -5617,7 +6391,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 									: null;
 						if (size === null) throw new Error(`SqlSessionStorage: an append batch found no row of ${path}`);
 						let offset = size - len;
+						const inWindow = this.#ids && len > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
+						let head = "";
 						for (const part of appendedParts(lines)) {
+							if (inWindow && head.length < SESSION_HEADER_PREFIX_BYTES) {
+								head += part.content.slice(0, SESSION_HEADER_PREFIX_BYTES - head.length);
+							}
 							// On SQLite each part's rowid comes from the clock read here (see partRowids).
 							await run(transaction, this.#q.insertPart, {
 								path,
@@ -5626,6 +6405,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								now: Date.now(),
 							});
 							offset += part.bytes;
+						}
+						// The id row rule: a batch that lands at offset 0, or completes the header line, names the row.
+						if (inWindow) {
+							const landing = { at: size - len, newlines: newlinesOf(grown?.newlines) };
+							await this.#idRowOfAppend(transaction, path, landing, head);
 						}
 						await this.#addRefs(transaction, path, named, allowGone);
 					} catch (err) {
@@ -5679,34 +6463,183 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// all their locks are then held before the first parts look (see #deleteParts).
 			const { present, locked } = await this.#lockSessionRowsForWrite(transaction, paths, there, under);
 			const ordered = [...new Set(paths)].sort();
-			// Only rows there are: a delete that finds no row still locks a gap on MySQL.
-			for (const path of ordered) {
-				this.#wrote(path);
-				if (!present || present.has(path)) await run(transaction, this.#q.deleteRow, { path });
-			}
+			// Only the paths whose session rows this attempt locked lose their row, parts and references: a file
+			// another store commits at a path whose row the lock did not find (absent from `there`, read before the
+			// first attempt, or missing at the lock) keeps them all, as no lock orders this delete after that store's
+			// write; a parts delete there would empty it. SQLite runs one writer at a time: every path.
+			const mine = this.#q.lockSessionRowsForWrite
+				? (present ?? new Set(locked.map(({ path }) => path)))
+				: undefined;
+			const owned = mine ? ordered.filter(path => mine.has(path)) : ordered;
+			for (const path of ordered) this.#wrote(path);
+			for (const path of owned) await run(transaction, this.#q.deleteRow, { path });
 			// The staging sets the directory delete does not take: those of a path not under `dir`, and on
 			// MySQL those of a path too long for `<path>#staging-` names, named by its hash instead
 			// (#stagingPrefix): the explicit paths', and those of every row under `dir`, locked above.
 			const staged = new Set(
 				paths.filter(path => !under || !path.startsWith(under.dir) || this.#hashesStaging(path)),
 			);
+			// PostgreSQL's directory delete returns the paths whose rows it deleted (DialectQueries.deleteUnder).
+			const removed: string[] = [];
 			if (under) {
 				if (this.#sqliteWrites) this.#sqliteWrites.every++;
 				for (const { path } of locked) {
 					if (path.startsWith(under.dir) && this.#hashesStaging(path)) staged.add(path);
 				}
 				const deletes = this.#directoryRange ? this.#q.deleteUnder : this.#q.deleteUnderScan;
-				for (const query of deletes) await run(transaction, query, under);
+				for (const query of deletes) {
+					for (const row of (await run(transaction, query, under)) as PathRow[]) removed.push(row.path);
+				}
 			}
-			for (const path of ordered) await this.#deleteParts(transaction, path);
+			for (const path of owned) await this.#deleteParts(transaction, path);
 			// In ascending order of the key ranges they lock, each from a path's staging prefix (#stagingPrefix),
 			// as every other delete of this transaction takes its locks.
 			for (const prefix of [...staged].map(path => this.#stagingPrefix(path)).sort()) {
 				await this.#deleteStagingFrom(transaction, prefix);
 			}
+			// The id rows of the deleted paths, after their session rows and parts (see #deleteGoneIdRows).
+			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present, removed);
 			// Then the blobs only the deleted sessions named: their rows are locked before their references go.
-			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, ordered, under));
+			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, owned, under));
 		});
+	}
+
+	/**
+	 * The id rows a delete takes, in its transaction after its session rows
+	 * and parts: those of `paths` and, with `under`, those under the directory,
+	 * each only where no session row of its path exists. A file another store
+	 * commits at such a path after this delete's session statements (a
+	 * subagent's new file under the directory) keeps its session row and its
+	 * parts, so it keeps its id row too. No statement scans the id table:
+	 * - PostgreSQL deletes the rows under the directory by the range of an
+	 *   index on `path COLLATE "C"` where the id table has one
+	 *   ({@link #idsPathIndexed}), with an id row a build that kept none left
+	 *   there; without one, the rows of `paths`, of the rows the delete locked
+	 *   under the directory (`locked`) and of the rows its directory delete
+	 *   deleted (`removed`, those of files another store committed there after
+	 *   the lock among them), each by its key.
+	 * - SQLite deletes the rows under the directory by the primary key's
+	 *   range, the rows of `paths` by key.
+	 * - MySQL and MariaDB read the rows that go without a lock, by key and by
+	 *   the primary key's range, and delete each by its key: a delete that
+	 *   finds no row would lock a gap.
+	 *
+	 * The session rows the delete locked or deleted (`locked`, `present`,
+	 * `removed`) are its own: a writer of one of those paths waits for the
+	 * delete to commit. Any other row it takes is a path whose session row it
+	 * found missing (an older build's delete left the id row), where another
+	 * store may be writing a file again: its statement waits for that writer's
+	 * id row, and the look at the session table its guard made is older than
+	 * that writer's commit. Such a row is kept, or put back, when its session
+	 * row is there after the wait (see {@link #restoreIdRows},
+	 * {@link #deleteOlderIdRows}).
+	 */
+	async #deleteGoneIdRows(
+		transaction: SqlSessionStorageTransaction,
+		paths: readonly string[],
+		under: UnderDirectory | undefined,
+		locked: readonly PathRow[],
+		present: ReadonlySet<string> | undefined,
+		removed: readonly string[],
+	): Promise<void> {
+		const ids = this.#q.ids;
+		const ours = new Set([...locked.map(({ path }) => path), ...(present ?? []), ...removed]);
+		const keyed = new Set<string>();
+		if (ids.goneOf) {
+			for (const batch of batches(paths, BLOB_READ_BATCH)) {
+				for (const row of (await run(transaction, ids.goneOf(batch.length), listValues("p", batch))) as PathRow[]) {
+					keyed.add(row.path);
+				}
+			}
+			if (under && ids.goneUnder) {
+				for (const row of (await run(transaction, ids.goneUnder, under)) as PathRow[]) keyed.add(row.path);
+			}
+			const older: string[] = [];
+			for (const path of [...keyed].sort()) {
+				if (ours.has(path)) await run(transaction, ids.delete, { path });
+				else older.push(path);
+			}
+			await this.#deleteOlderIdRows(transaction, older);
+			return;
+		}
+		const { deleteGone, deleteGoneUnder } = ids;
+		if (!deleteGone) return;
+		// The directory by its range, where a statement can take it by one.
+		const range = deleteGoneUnder && (this.#adapter !== "postgres" || this.#idsPathIndexed) ? under : undefined;
+		for (const path of paths) if (!range || !path.startsWith(range.dir)) keyed.add(path);
+		if (under && !range) for (const path of [...locked.map(row => row.path), ...removed]) keyed.add(path);
+		// PostgreSQL's deletes return the rows they took (the version a writer it waited for left); SQLite's none.
+		const taken: IdRow[] = [];
+		for (const path of [...keyed].sort()) taken.push(...((await run(transaction, deleteGone, { path })) as IdRow[]));
+		if (range && deleteGoneUnder) taken.push(...((await run(transaction, deleteGoneUnder, range)) as IdRow[]));
+		await this.#restoreIdRows(
+			transaction,
+			taken.filter(({ path }) => !ours.has(path)),
+		);
+	}
+
+	/**
+	 * PostgreSQL: put back, of the id rows a delete took at paths whose session
+	 * rows it did not lock, those whose session row is there now: a statement
+	 * of its own reads every commit before it (READ COMMITTED), so it sees the
+	 * file of a writer that held the id row while the delete waited for it.
+	 * Each goes back as the delete took it, the writer's version, its session
+	 * row locked `FOR KEY SHARE` until the delete commits, so no third store
+	 * deletes or moves that file in between ({@link IdQueries.restoreLive}).
+	 * Nothing to do in the usual delete, all of whose rows are its own.
+	 */
+	async #restoreIdRows(transaction: SqlSessionStorageTransaction, rows: readonly IdRow[]): Promise<void> {
+		const restore = this.#q.ids.restoreLive;
+		if (!restore) return;
+		for (const batch of batches(rows, BLOB_READ_BATCH)) {
+			const values: Record<string, string> = {};
+			for (const [index, row] of batch.entries()) {
+				values[`p${index}`] = row.path;
+				values[`s${index}`] = row.session_id;
+			}
+			await run(transaction, restore(batch.length), values);
+		}
+	}
+
+	/**
+	 * MySQL and MariaDB: delete the id rows of `paths`, whose session rows the
+	 * delete found missing, but the row of a file another store writes there
+	 * meanwhile. Each path's session row is locked first, one key per
+	 * statement, as every writer takes it before the id row: a writer's
+	 * uncommitted row is waited for and then found, and at REPEATABLE READ a
+	 * missing one's gap stays locked, so none is written there until this
+	 * transaction ends (only here, at the path of an older build's leftover row,
+	 * does a delete lock a missing path). The id rows of the rest are then
+	 * locked as they are now and deleted; at READ COMMITTED, which locks no
+	 * gap, a writer may have committed a session row since the first look, and
+	 * a read of its own sees it: that file's id row goes back as it was.
+	 */
+	async #deleteOlderIdRows(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<void> {
+		const lockSession = this.#q.lockSessionRowsForWrite;
+		const look = this.#q.sessionRowsOf;
+		const { lockRow, delete: deleteRow, upsert } = this.#q.ids;
+		if (paths.length === 0 || !lockSession || !look || !lockRow) return;
+		const older: string[] = [];
+		for (const path of paths) {
+			if (((await run(transaction, lockSession(1, false), listValues("p", [path]))) as PathRow[]).length === 0) {
+				older.push(path);
+			}
+		}
+		const held: IdRow[] = [];
+		for (const path of older) held.push(...((await run(transaction, lockRow, { path })) as IdRow[]));
+		for (const { path } of held) await run(transaction, deleteRow, { path });
+		const live = new Set<string>();
+		for (const batch of batches(
+			held.map(({ path }) => path),
+			BLOB_READ_BATCH,
+		)) {
+			for (const row of (await run(transaction, look(batch.length), listValues("p", batch))) as PathRow[]) {
+				live.add(row.path);
+			}
+		}
+		for (const { path, session_id } of held) {
+			if (live.has(path)) await run(transaction, upsert, { path, sid: session_id });
+		}
 	}
 
 	async move(src: string, dst: string, mtimeMs: number, noReplace = false): Promise<void> {
@@ -5770,6 +6703,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// They are parts under those paths, so they go before any blob row is locked.
 			await this.#deleteStagingFrom(transaction, this.#stagingPrefix(src));
 			if (!noReplace) await this.#deleteStagingFrom(transaction, this.#stagingPrefix(dst));
+			// The id rows, after both session rows and their parts: `dst`'s goes (a replaced file's, or one an
+			// older build left), then `src`'s moves to `dst`. On MySQL only rows there are change: an update or a
+			// delete that finds no row still locks a gap.
+			if (this.#ids) {
+				const idRows = new Set(await this.#idRowsThere(transaction, [src, dst]));
+				if (idRows.has(dst)) await run(transaction, this.#q.ids.delete, { path: dst });
+				if (idRows.has(src)) await run(transaction, this.#q.ids.move, { src, dst });
+			}
 			// The references change last, the rows of every blob they name locked first: the replaced session's
 			// (exclusive, since its blobs may go with it) and `src`'s, which move to `dst` (shared). Each moves by
 			// its key: an UPDATE of `src`'s range would lock, on MySQL, next-key ranges over it and the gap after,
@@ -5857,9 +6798,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * blob rows: a locking read of a missing path locks its gap, and an insert
 	 * into that gap at another path (a rename's destination, a new session)
 	 * would wait for it. Then it answers, as `present`, the paths whose rows
-	 * it locked, and the caller changes only those. With `under` it answers,
-	 * as `locked`, every row it locked, and no `present`: the caller changes
-	 * every path. On MySQL and MariaDB the rows under the directory are read
+	 * it locked, and the caller changes only those. Otherwise (PostgreSQL, and
+	 * MySQL with `under`) it answers, as `locked`, every row it locked, and no
+	 * `present`: the caller changes every path. On MySQL and MariaDB the rows under the directory are read
 	 * by the directory's key range (see
 	 * {@link DialectQueries.lockSessionRowsForWrite}): the lock takes those
 	 * rows, the gaps between them and the gaps at either end of the range, up
@@ -5881,7 +6822,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				...listValues("p", ordered),
 				...under,
 			})) as PathRow[];
-			return { present: undefined, locked: under ? rows : [] };
+			return { present: undefined, locked: rows };
 		}
 		// One key per statement (see #lockBlobRows): MySQL may plan an IN list as a scan, which locks other rows.
 		const present = new Set<string>();

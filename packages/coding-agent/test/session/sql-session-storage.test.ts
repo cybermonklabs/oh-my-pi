@@ -473,6 +473,89 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		await raw.end();
 	});
 
+	// If this regresses, the history load of a resumed session fetches the parts past its cut, every one a page
+	// holds, or a reader of a stored range gets bytes from outside it.
+	it("readChunks with a limit yields the stored range from any offset and fetches no byte past the limit", async () => {
+		const raw = new SQL("sqlite::memory:");
+		const path = "/sessions/p/limited.jsonl";
+		// Three-byte characters in the row an older version wrote, four-byte ones in the appended parts: limits and
+		// part ends fall inside characters.
+		const legacy = `${"€".repeat(40_000)}\n`;
+		await SqlSessionStorage.create({ client: raw });
+		await raw.unsafe(`INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, ?, ?, ?)`, [
+			path,
+			legacy,
+			1,
+			Buffer.byteLength(legacy),
+		]);
+		// Where the bytes the read's statements returned end: the row's own from the read's offset, a part's from its
+		// start, whole or cut.
+		let from = 0;
+		let reach = 0;
+		const { client } = recordQueries(raw, (query, rows) => {
+			for (const row of rows as Array<Record<string, unknown>>) {
+				// An empty head (a read from at or past the row's own bytes) returned no byte, so it reaches nowhere.
+				if (query.startsWith("SELECT byte_len, ") && row.head instanceof Uint8Array && row.head.byteLength > 0) {
+					reach = Math.max(reach, from + row.head.byteLength);
+				}
+				if (!query.startsWith("SELECT start_offset, ")) continue;
+				// A part comes back whole as its content, or cut as its bytes before the limit.
+				const returned =
+					row.cut instanceof Uint8Array ? row.cut.byteLength : Buffer.byteLength(String(row.content));
+				reach = Math.max(reach, Number(row.start_offset) + returned);
+			}
+		});
+		const storage = await SqlSessionStorage.create({ client });
+		const writer = storage.openWriter(path);
+		for (let n = 0; n < 6; n++) await writer.append(`${n}:${"😀".repeat(30_000 + n * 7)}\n`);
+		await writer.close();
+		const expected = Buffer.from(await storage.readText(path));
+		const size = expected.length;
+		const rowEnd = Buffer.byteLength(legacy);
+		const starts = (
+			(await raw.unsafe(`SELECT start_offset FROM omp_session_files_parts WHERE path = ? ORDER BY start_offset`, [
+				path,
+			])) as Array<{ start_offset: number }>
+		).map(part => Number(part.start_offset));
+		const secondPart = starts[1] ?? size;
+
+		const results: unknown[] = [];
+		const wanted: unknown[] = [];
+		for (const [fromByte, limit] of [
+			// No byte: the start record alone.
+			[0, 0],
+			// Inside the row's own bytes, and inside a character.
+			[0, 50_001],
+			// From the row's bytes into the first part.
+			[0, rowEnd + 5],
+			// To a part's end exactly: the next part is not fetched.
+			[rowEnd + 5, secondPart - rowEnd - 5],
+			// From inside one part to inside the next.
+			[secondPart - 2, 70_001],
+			// To the end exactly, and past it.
+			[100, size - 100],
+			[100, size + 1_000],
+			// At the end, and past it.
+			[size, 5],
+			[size + 3, 5],
+		] as const) {
+			from = fromByte;
+			reach = 0;
+			const items = await Array.fromAsync(storage.readChunks(path, fromByte, "stored", limit));
+			const bytes = Buffer.concat(items.filter((item): item is Uint8Array => item instanceof Uint8Array));
+			results.push({
+				fromByte,
+				limit,
+				start: items[0],
+				equal: bytes.equals(expected.subarray(fromByte, fromByte + limit)),
+				withinLimit: reach <= Math.min(size, fromByte + limit),
+			});
+			wanted.push({ fromByte, limit, start: { title: undefined }, equal: true, withinLimit: true });
+		}
+		expect(results).toEqual(wanted);
+		await raw.end();
+	});
+
 	it("readChunks from inside a row an older version wrote fetches only the row's bytes from there on", async () => {
 		const raw = new SQL("sqlite::memory:");
 		const path = "/sessions/p/legacy.jsonl";
@@ -665,10 +748,35 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		const counts: Array<{ warm: number; slice: number }> = [];
 		for (const partCount of [10, 10_000]) {
 			const sqlite = new SQL("sqlite::memory:");
-			const seeded = await SqlSessionStorage.create({ client: sqlite });
-			const writer = seeded.openWriter("/sessions/p/long.jsonl");
-			for (let part = 0; part < partCount; part++) await writer.append(`{"n":${part},"s":"😀"}\n`);
-			await writer.close();
+			await SqlSessionStorage.create({ client: sqlite });
+			// Seed the same append layout directly: one real part per line, at its UTF-8 byte offset.
+			// The query-count check below measures opening and slicing, not 10,000 append transactions.
+			const file = "/sessions/p/long.jsonl";
+			const parts: Array<{ offset: number; content: string }> = [];
+			let bytes = 0;
+			for (let part = 0; part < partCount; part++) {
+				const content = `{"n":${part},"s":"😀"}\n`;
+				parts.push({ offset: bytes, content });
+				bytes += Buffer.byteLength(content);
+			}
+			await sqlite.transaction(async transaction => {
+				await transaction.unsafe(
+					"INSERT INTO omp_session_files (path, content, mtime_ms, byte_len) VALUES (?, '', ?, ?)",
+					[file, Date.now(), bytes],
+				);
+				// Keep each statement below SQLite's conservative 999-parameter bound.
+				for (let first = 0; first < parts.length; first += 256) {
+					const batch = parts.slice(first, first + 256);
+					await transaction.unsafe(
+						`INSERT INTO omp_session_files_parts (path, start_offset, content) VALUES ${batch.map(() => "(?, ?, ?)").join(", ")}`,
+						batch.flatMap(part => [file, part.offset, part.content]),
+					);
+				}
+			});
+			const [seeded] = (await sqlite.unsafe("SELECT count(*) AS count FROM omp_session_files_parts")) as Array<{
+				count: number;
+			}>;
+			expect(Number(seeded.count)).toBe(partCount);
 
 			const { client, queries } = recordQueries(sqlite);
 			const storage = await SqlSessionStorage.create({ client });
@@ -937,12 +1045,17 @@ function capturingClient(
 			if (transaction !== null && sql === READ_ONLY_READ && server.setting && server.resetVal) {
 				return [{ setting: server.setting, reset_val: server.resetVal }];
 			}
-			// MySQL's start-up checks the blob and reference tables' keys: as docs/session.md gives them.
+			// MySQL's start-up checks the blob, reference and id tables' keys, and the id table's columns and index:
+			// as docs/session.md gives them.
 			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
-				return String(values?.[0]).endsWith("_refs")
-					? [{ name: "path" }, { name: "sha256" }]
-					: [{ name: "sha256" }];
+				const table = String(values?.[0]);
+				if (table.endsWith("_ids")) return [{ name: "path" }];
+				return table.endsWith("_refs") ? [{ name: "path" }, { name: "sha256" }] : [{ name: "sha256" }];
 			}
+			if (sql.includes("information_schema.columns") && String(values?.[0]).endsWith("_ids")) {
+				return [{ column_name: "path" }, { column_name: "session_id" }];
+			}
+			if (sql.includes("information_schema.STATISTICS")) return [{ name: "omp_session_files_sid" }];
 			// A PostgreSQL title update answers the row it updated: the path it was bound.
 			if (sql.startsWith('UPDATE "public".omp_session_files SET title = ') && sql.endsWith(" RETURNING path")) {
 				return [{ path: values?.at(-1) }];

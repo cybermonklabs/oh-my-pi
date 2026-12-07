@@ -104,13 +104,6 @@ function racedRead(path: string): AsyncIterable<Uint8Array> {
 	};
 }
 
-/** `chunks` cut into pieces of at most `size` bytes. */
-async function* smallChunks(chunks: AsyncIterable<Uint8Array>, size: number): AsyncGenerator<Uint8Array> {
-	for await (const chunk of chunks) {
-		for (let start = 0; start < chunk.byteLength; start += size) yield chunk.subarray(start, start + size);
-	}
-}
-
 describe("omp gc --blobs under session.storage: sql", () => {
 	const parent = () => path.join(getSessionsDir(root), "project", "2026-10-01_root.jsonl");
 	// Each row is a transcript position the file scan cannot prove unreferenced.
@@ -201,8 +194,8 @@ describe("omp gc --blobs under session.storage: sql", () => {
 			await storage.writeText(file, transcript("root", `blob:sha256:${hashFor("raced")}`));
 			const read = storage.readChunks;
 			let reads = 0;
-			spyOn(storage, "readChunks").mockImplementation((path, fromByte) =>
-				path === file && reads++ === 0 ? racedRead(path) : read(path, fromByte),
+			spyOn(storage, "readChunks").mockImplementation((path: string, ...rest: unknown[]) =>
+				path === file && reads++ === 0 ? racedRead(path) : Reflect.apply(read, storage, [path, ...rest]),
 			);
 
 			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
@@ -219,8 +212,8 @@ describe("omp gc --blobs under session.storage: sql", () => {
 			await storage.writeText(file, transcript("root", `blob:sha256:${hashFor("always-raced")}`));
 			const read = storage.readChunks;
 			let reads = 0;
-			spyOn(storage, "readChunks").mockImplementation((path, fromByte) => {
-				if (path !== file) return read(path, fromByte);
+			spyOn(storage, "readChunks").mockImplementation((path: string, ...rest: unknown[]) => {
+				if (path !== file) return Reflect.apply(read, storage, [path, ...rest]);
 				reads++;
 				return racedRead(path);
 			});
@@ -241,7 +234,18 @@ describe("omp gc --blobs under session.storage: sql", () => {
 			const text = `${"x".repeat(5000)} blob:sha256:${hashFor("split")} ${"y".repeat(5000)}`;
 			await storage.writeText(file, transcript("root", text));
 			const read = storage.readChunks;
-			spyOn(storage, "readChunks").mockImplementation((path, fromByte) => smallChunks(read(path, fromByte), 7));
+			spyOn(storage, "readChunks").mockImplementation((path: string, ...rest: unknown[]) =>
+				(async function* () {
+					for await (const chunk of Reflect.apply(read, storage, [path, ...rest])) {
+						// A stored read's start record goes on as it is; bytes go in pieces of at most 7 bytes.
+						if (!(chunk instanceof Uint8Array)) {
+							yield chunk;
+							continue;
+						}
+						for (let start = 0; start < chunk.byteLength; start += 7) yield chunk.subarray(start, start + 7);
+					}
+				})(),
+			);
 
 			const result = await runGcCommand({ flags: { agentDir: root, blobs: true, apply: true } });
 

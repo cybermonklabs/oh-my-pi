@@ -124,6 +124,33 @@ describe("memories over the session storage", () => {
 		]);
 	});
 
+	// If this regresses, memory startup takes a sibling's id and cwd from the title slot SQL storage lays over its
+	// first 256 stored bytes, where a later header shows, and claims the thread, or skips it as current, by that id.
+	it("names a sibling by the stored header a title slot covers on sql storage", async () => {
+		using tmp = TempDir.createSync("@omp-memories-storage-");
+		const client = new SQL("sqlite::memory:");
+		clients.push(client);
+		const storage = await SqlSessionStorage.create({ client });
+		setDefaultSessionStorage(new FileSessionStorage());
+		const sessionDir = tmp.join("sessions", "project");
+		const file = path.join(sessionDir, "hidden.jsonl");
+		// A short title line and the stored header end at byte 256, so the 256-byte slot shows the line after them.
+		const title = `${JSON.stringify({ type: "title", v: 1, title: "t", updatedAt: "now", pad: "" })}\n`;
+		const fields = { type: "session", id: "stored", cwd: "/work/stored" };
+		const unpadded = `${JSON.stringify({ ...fields, pad: "" })}\n`;
+		const stored = `${JSON.stringify({ ...fields, pad: "p".repeat(256 - Buffer.byteLength(title + unpadded)) })}\n`;
+		expect(Buffer.byteLength(title + stored)).toBe(256);
+		await storage.writeText(file, `${title}${stored}{"type":"session","id":"shown","cwd":"/work/shown"}\n`);
+		const [displayHead] = await storage.readTextSlices(file, 4096, 0);
+		expect(displayHead).toContain('"id":"shown"');
+
+		const threads = await collectThreads(sessionIn(sessionDir, storage), "shown");
+
+		expect(threads.map(thread => [thread.id, thread.cwd, thread.rolloutPath])).toEqual([
+			["stored", "/work/stored", file],
+		]);
+	});
+
 	it.each(backends)("builds stage-1 input from a rollout the %s storage holds", async (_name, open) => {
 		using tmp = TempDir.createSync("@omp-memories-storage-");
 		const storage = await open();
@@ -195,11 +222,11 @@ describe("memories over the session storage", () => {
 		await storage.writeText(rollout, body(result("first output")));
 		const readChunks = storage.readChunks.bind(storage);
 		let reads = 0;
-		spyOn(storage, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+		spyOn(storage, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 			(async function* () {
 				// The full write lands after the first read of the rollout ends, before the second starts.
 				if (chunkPath === rollout && ++reads === 2) await storage.writeText(rollout, body(result("HEAVY"), elided));
-				yield* readChunks(chunkPath, fromByte);
+				yield* Reflect.apply(readChunks, storage, [chunkPath, ...rest]);
 			})(),
 		);
 

@@ -4,7 +4,8 @@
  * (`current.jsonl`, which a session resumed by path keeps writing), and it refreshes a shared
  * store's index once, or not at all when the caller says the index it holds is fresh. Only a
  * session whose header holds the id matches, and the launch directory is looked in before every
- * other project's. Of each file it reads it reads only the first 4 KiB, which hold the header.
+ * other project's. Of each candidate file in a project session directory it reads only the first
+ * 4 KiB, which hold the header; the archive and continuation checks after it can read more.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -35,7 +36,7 @@ const SESSIONS_PER_DIR = 4;
 /** An id no stored session holds. */
 const NEW_ID = "019ea530-5e55-7000-8000-00000000f00d";
 const OTHER_ID = "019ea530-5e55-7000-8000-00000000beef";
-/** The first bytes of a session file, which hold its header: all a whole-id lookup reads of a file. */
+/** The first bytes of a session file, which hold its header: all a whole-id lookup reads of a candidate file. */
 const HEADER_WINDOW_BYTES = 4096;
 /** The storage methods that read a session file's content. */
 const CONTENT_READS: Record<string, true> = {
@@ -43,6 +44,7 @@ const CONTENT_READS: Record<string, true> = {
 	readTextSync: true,
 	readTextRangeSync: true,
 	readTextSlices: true,
+	readStoredSlices: true,
 	readTextFrom: true,
 	readChunks: true,
 	scanLines: true,
@@ -55,7 +57,7 @@ interface Counted {
 	storage: SessionStorage;
 	/** The file each content read read, in order. */
 	reads: string[];
-	/** The bytes each `readTextSlices` call returned, in order. */
+	/** The bytes each `readTextSlices` or `readStoredSlices` call returned, in order. */
 	slices: number[];
 	/** Calls of `refresh`, which on SQL storage loads the whole index. */
 	refreshes: number;
@@ -112,8 +114,9 @@ function counting(storage: SessionStorage): Counted {
 				return (file: string, ...rest: unknown[]) => {
 					counted.reads.push(file);
 					const result = value.call(target, file, ...rest);
-					if (key !== "readTextSlices") return result;
-					return (result as Promise<[string, string]>).then(slices => {
+					if (key !== "readTextSlices" && key !== "readStoredSlices") return result;
+					// Both slice reads return the head and the tail first; the stored read also its title.
+					return (result as Promise<[string, string, ...unknown[]]>).then(slices => {
 						counted.slices.push(Buffer.byteLength(slices[0]) + Buffer.byteLength(slices[1]));
 						return slices;
 					});

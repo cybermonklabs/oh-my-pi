@@ -4,7 +4,9 @@ import { CURRENT_SESSION_VERSION, type SessionHeader } from "@oh-my-pi/pi-coding
 import { loadSessionFile, probeSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 const STREAMED_BYTES = 8 * 1024 * 1024;
@@ -13,14 +15,20 @@ const STREAMED_BYTES = 8 * 1024 * 1024;
 class CountingStorage extends FileSessionStorage {
 	readonly reads: string[] = [];
 
-	override readTextSlices(file: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]> {
+	override readTextSlices(
+		file: string,
+		prefixBytes: number,
+		suffixBytes: number,
+		keepBom?: boolean,
+	): Promise<[string, string]> {
 		this.reads.push(`readTextSlices(${prefixBytes}, ${suffixBytes})`);
-		return super.readTextSlices(file, prefixBytes, suffixBytes);
+		return super.readTextSlices(file, prefixBytes, suffixBytes, keepBom);
 	}
 
-	override readChunks(file: string, fromByte?: number): AsyncIterable<Uint8Array> {
+	override readChunks(file: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncIterable<Uint8Array> {
 		this.reads.push("readChunks");
-		return super.readChunks(file, fromByte);
+		// Each view and limit as asked: the stored view takes the limit.
+		return view === "stored" ? super.readChunks(file, fromByte, view, maxBytes) : super.readChunks(file, fromByte);
 	}
 
 	override readText(file: string): Promise<string> {
@@ -89,4 +97,60 @@ describe("probeSessionFile", () => {
 		expect(probed.header).toEqual(full.entries[0] as SessionHeader);
 		expect(probed.header?.previousSessionFiles).toEqual(previousSessionFiles);
 	});
+
+	// If this regresses, a resume on SQL or Redis storage opens the session a later header line names, which the
+	// title the store lays over the stored head shows where a shorter stored title line and the header lay.
+	for (const bytes of [1024 * 1024 + 4096, STREAMED_BYTES]) {
+		it(`takes the header the load adopts from the stored bytes under a title laid over them (${bytes} bytes)`, async () => {
+			const client = new SQL("sqlite::memory:");
+			try {
+				const storage = await SqlSessionStorage.create({ client });
+				const file = "/sessions/p/covered.jsonl";
+				await storage.writeText(file, coveredSession(bytes));
+				await storage.updateSessionTitle(file, { title: "Shown", source: "user", updatedAt: TIMESTAMP });
+
+				const probed = await probeSessionFile(file, storage, { tail: true });
+				const loaded = await loadSessionFile(file, storage);
+
+				expect({
+					probed: probed.header?.id,
+					head: probed.head?.header.id,
+					loaded: (loaded.entries[0] as SessionHeader).id,
+					title: probed.header?.title,
+				}).toEqual({ probed: "stored", head: "stored", loaded: "stored", title: "Shown" });
+				expect(probed.header).toEqual(loaded.entries[0] as SessionHeader);
+			} finally {
+				await client.end();
+			}
+		});
+	}
 });
+
+/** A session header line of exactly `bytes` bytes, its newline included. */
+function headerLine(id: string, bytes: number): string {
+	const line = (pad: string) =>
+		`${JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: TIMESTAMP, cwd: "/repo", pad })}\n`;
+	return line(" ".repeat(bytes - Buffer.byteLength(line(""))));
+}
+
+/**
+ * A transcript of at least `bytes` bytes whose stored head is a 70-byte title line, then the header of session
+ * `stored` ending exactly at byte 256, then a header line of session `shown`: the 256-byte title slot a store lays
+ * over the stored head for display covers the title line and the stored header, so the display bytes show `shown`.
+ */
+function coveredSession(bytes: number): string {
+	// Short metadata, as the other short title lines carry: with a full timestamp the record alone passes 70 bytes.
+	const titleLine = (pad: string) =>
+		`${JSON.stringify({ type: "title", v: 1, title: "stored", updatedAt: "t0", pad })}\n`;
+	const lines = [titleLine(" ".repeat(70 - Buffer.byteLength(titleLine("")))), headerLine("stored", 256 - 70)];
+	lines.push(headerLine("shown", 300));
+	const body = "x".repeat(64 * 1024);
+	let size = lines.reduce((total, line) => total + Buffer.byteLength(line, "utf8"), 0);
+	for (let index = 0; size < bytes; index++) {
+		const message = { role: "user", content: body, timestamp: index };
+		const line = `${JSON.stringify({ type: "message", id: `m${index}`, parentId: null, timestamp: TIMESTAMP, message })}\n`;
+		lines.push(line);
+		size += Buffer.byteLength(line, "utf8");
+	}
+	return lines.join("");
+}

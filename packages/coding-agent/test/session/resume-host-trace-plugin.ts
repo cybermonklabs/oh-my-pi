@@ -69,8 +69,14 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 		"session/session-storage.ts": source =>
 			`import { instrumentResumeHostStorage } from ${helper};\n${source}\ninstrumentResumeHostStorage(FileSessionStorage.prototype);\n`,
 		"session/indexed-session-storage.ts": (source, file) => {
-			const before =
-				"\t\tif (backend.readChunks) this.readChunks = (path, fromByte = 0) => this.#readChunks(path, fromByte);";
+			const before = [
+				"\t\tif (backend.readChunks) {",
+				"\t\t\tthis.readChunks = chunkReads(",
+				"\t\t\t\t(path, fromByte) => this.#readChunks(path, fromByte),",
+				"\t\t\t\t(path, fromByte, maxBytes) => this.#readStoredChunks(path, fromByte, maxBytes),",
+				"\t\t\t);",
+				"\t\t}",
+			].join("\n");
 			const code = replaceOne(source, before, `${before}\n\t\tinstrumentResumeHostStorage(this);`, file);
 			return `import { instrumentResumeHostStorage } from ${helper};\n${code}`;
 		},
@@ -148,8 +154,8 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 			);
 			code = replaceOne(
 				code,
-				")) as SliceRow[];",
-				')) as SliceRow[];\n\t\tresumeHostPartRows(path, 0, 0, "head");\n\t\tresumeHostPartRows(path, 0, 0, "suffix");\n\t\tfor (const row of rows) {\n\t\t\tconst kind = rowNumber(row.kind);\n\t\t\tif (kind === 1) resumeHostPartRows(path, 1, row.head?.byteLength ?? 0, "head");\n\t\t\telse if (kind === 2) resumeHostPartRows(path, 1, row.tail?.byteLength ?? 0, "suffix");\n\t\t}',
+				"\t\t)) as SliceRow[];",
+				'\t\t)) as SliceRow[];\n\t\tresumeHostPartRows(path, 0, 0, "head");\n\t\tresumeHostPartRows(path, 0, 0, "suffix");\n\t\tfor (const row of rows) {\n\t\t\tconst kind = rowNumber(row.kind);\n\t\t\tif (kind === 1) resumeHostPartRows(path, 1, row.head?.byteLength ?? 0, "head");\n\t\t\telse if (kind === 2) resumeHostPartRows(path, 1, row.tail?.byteLength ?? 0, "suffix");\n\t\t}',
 				file,
 			);
 			code = replaceOne(
@@ -164,10 +170,11 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 				"})) as ChunksStartRow[];\n\t\tresumeHostPartRows(path, 0, 0);",
 				file,
 			);
+			// A limited page gets the part that holds its limit as the bytes before it (`cut`): count what came back.
 			code = replaceOne(
 				code,
-				"this.#readChunksOne(pass, this.#q.readParts, { path, next: pass.next, end, ...anchor, ...last }),\n\t\t\t)) as PartRow[];",
-				'this.#readChunksOne(pass, this.#q.readParts, { path, next: pass.next, end, ...anchor, ...last }),\n\t\t\t)) as PartRow[];\n\t\t\tresumeHostPartRows(path, parts.length, parts.reduce((sum, part) => sum + Buffer.byteLength(part.content, "utf8"), 0));',
+				"this.#readChunksOne(pass, page, { path, next: pass.next, end, cut, ...anchor, ...last }),\n\t\t\t)) as PartRow[];",
+				'this.#readChunksOne(pass, page, { path, next: pass.next, end, cut, ...anchor, ...last }),\n\t\t\t)) as PartRow[];\n\t\t\tresumeHostPartRows(path, parts.length, parts.reduce((sum, part) => sum + (part.cut?.byteLength ?? Buffer.byteLength(part.content!, "utf8")), 0));',
 				file,
 			);
 			return `import { resumeHostPartRows } from ${helper};\n${code}`;

@@ -388,6 +388,9 @@ export function createFakeRedis(): FakeRedis {
 			]);
 			return 1;
 		},
+		// The fake keeps no id rows (no script here writes the id keys its caller passes), so the fill of the id rows
+		// of files written before them, which an open runs once per prefix, finds none to set.
+		"-- OMP_FILL_IDS": () => 0,
 		"-- OMP_REMOVE": ([metaKey, titleKey, generationKey], [prefix, pattern, ...given]) => {
 			const paths = [...given];
 			if (pattern) for (const key of keysMatching(pattern)) paths.push(key.slice(prefix.length));

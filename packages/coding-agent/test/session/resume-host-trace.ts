@@ -1,6 +1,11 @@
 /** Test-build instrumentation only. No runtime SDK import and no production telemetry option. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
+import type {
+	SessionStorageChunk,
+	SessionStorageFullRead,
+	SessionStorageReadTitle,
+} from "../../src/session/indexed-session-storage";
 import type { SessionManager } from "../../src/session/session-manager";
 import type { SessionStorage } from "../../src/session/session-storage";
 
@@ -239,18 +244,22 @@ function endRead(scope: ReadScope, bytes: number, offset?: number, operation = s
 	}
 }
 
+/**
+ * The items of `chunks`, passed on as the read yields them; only byte chunks count as bytes read: a stored read's
+ * start record carries title metadata, no stored byte.
+ */
 async function* observedChunks(
 	scope: ReadScope,
-	chunks: AsyncIterable<Uint8Array>,
+	chunks: AsyncIterable<SessionStorageChunk>,
 	offset: number,
-): AsyncGenerator<Uint8Array> {
+): AsyncGenerator<SessionStorageChunk> {
 	const iterator = chunks[Symbol.asyncIterator]();
 	let bytes = 0;
 	let done = false;
 	let failed = false;
 	try {
 		while (true) {
-			let next: IteratorResult<Uint8Array>;
+			let next: IteratorResult<SessionStorageChunk>;
 			try {
 				next = await reads.run(scope, () => iterator.next());
 			} catch (error) {
@@ -262,7 +271,7 @@ async function* observedChunks(
 				done = true;
 				break;
 			}
-			bytes += next.value.byteLength;
+			if (next.value instanceof Uint8Array) bytes += next.value.byteLength;
 			yield next.value;
 		}
 	} finally {
@@ -333,32 +342,64 @@ export function instrumentResumeHostStorage(storage: SessionStorage): () => void
 			}
 		});
 	const text = storage.readText;
-	if (text && !wrappedReads.has(text))
-		replace("readText", async function (this: SessionStorage, file) {
-			if (!enabled() || reads.getStore()?.storage === this) return text.call(this, file);
+	if (text && !wrappedReads.has(text)) {
+		function observedText(this: SessionStorage, file: string): Promise<string>;
+		function observedText(
+			this: SessionStorage,
+			file: string,
+			view: "stored",
+		): Promise<string | SessionStorageFullRead>;
+		async function observedText(
+			this: SessionStorage,
+			file: string,
+			...rest: [view?: "stored"]
+		): Promise<string | SessionStorageFullRead> {
+			// Every argument goes on as given: a load's `"stored"` read gets the stored text and its title.
+			if (!enabled() || reads.getStore()?.storage === this) return Reflect.apply(text!, this, [file, ...rest]);
 			const scope = startRead(this, file, "full", 0);
 			let bytes = 0;
 			let success = false;
 			try {
-				const result = await reads.run(scope, () => text.call(this, file));
-				bytes = Buffer.byteLength(result, "utf8");
+				const result: string | SessionStorageFullRead = await reads.run(scope, () =>
+					Reflect.apply(text!, this, [file, ...rest]),
+				);
+				bytes = Buffer.byteLength(typeof result === "string" ? result : result.text, "utf8");
 				success = true;
 				return result;
 			} finally {
 				endRead(scope, bytes, 0);
 				if (success && scope.load && process.env.OMP_TEST_RESUME_PREFIX_GATE_URL) await holdPrefix(scope);
 			}
-		});
+		}
+		replace("readText", observedText);
+	}
 	const slices = storage.readTextSlices;
 	if (slices && !wrappedReads.has(slices))
-		replace("readTextSlices", async function (this: SessionStorage, file, head, tail) {
-			if (!enabled() || reads.getStore()?.storage === this) return slices.call(this, file, head, tail);
+		replace("readTextSlices", async function (this: SessionStorage, file, head, tail, keepBom) {
+			if (!enabled() || reads.getStore()?.storage === this) return slices.call(this, file, head, tail, keepBom);
 			const scope: ReadScope = { storage: this, file, operation: "head", partRows: {}, partBytes: {} };
 			if (head > 0) readEvent(scope, { event: "read.begin", operation: "head", file, offset: 0 });
 			if (tail > 0) readEvent(scope, { event: "read.begin", operation: "suffix", file });
 			let result: [string, string] | undefined;
 			try {
-				result = await reads.run(scope, () => slices.call(this, file, head, tail));
+				result = await reads.run(scope, () => slices.call(this, file, head, tail, keepBom));
+				return result;
+			} finally {
+				if (head > 0) endRead(scope, result ? Buffer.byteLength(result[0], "utf8") : 0, 0, "head");
+				if (tail > 0) endRead(scope, result ? Buffer.byteLength(result[1], "utf8") : 0, undefined, "suffix");
+			}
+		});
+	// The stored head and tail a claim's header check and a lookup's candidate read take: head and suffix reads too.
+	const stored = storage.readStoredSlices;
+	if (stored && !wrappedReads.has(stored))
+		replace("readStoredSlices", async function (this: SessionStorage, file: string, head: number, tail: number) {
+			if (!enabled() || reads.getStore()?.storage === this) return stored.call(this, file, head, tail);
+			const scope: ReadScope = { storage: this, file, operation: "head", partRows: {}, partBytes: {} };
+			if (head > 0) readEvent(scope, { event: "read.begin", operation: "head", file, offset: 0 });
+			if (tail > 0) readEvent(scope, { event: "read.begin", operation: "suffix", file });
+			let result: [string, string, SessionStorageReadTitle] | undefined;
+			try {
+				result = await reads.run(scope, () => stored.call(this, file, head, tail));
 				return result;
 			} finally {
 				if (head > 0) endRead(scope, result ? Buffer.byteLength(result[0], "utf8") : 0, 0, "head");
@@ -385,21 +426,37 @@ export function instrumentResumeHostStorage(storage: SessionStorage): () => void
 			}
 		});
 	const chunks = storage.readChunks;
-	if (chunks && !wrappedReads.has(chunks))
-		replace("readChunks", function (this: SessionStorage, file, offset = 0) {
-			if (!enabled() || reads.getStore()?.storage === this) return chunks.call(this, file, offset);
-			const scope = startRead(this, file, offset > 0 ? "suffix" : "full", offset);
+	if (chunks && !wrappedReads.has(chunks)) {
+		function observedRead(this: SessionStorage, file: string, offset?: number): AsyncIterable<Uint8Array>;
+		function observedRead(
+			this: SessionStorage,
+			file: string,
+			offset: number,
+			view: "stored",
+			maxBytes?: number,
+		): AsyncIterable<SessionStorageChunk>;
+		function observedRead(
+			this: SessionStorage,
+			file: string,
+			...rest: [offset?: number, view?: "stored", maxBytes?: number]
+		): AsyncIterable<SessionStorageChunk> {
+			// Every argument goes on as given: the view, and the limit the history prefix read stops at.
+			const read = (): AsyncIterable<SessionStorageChunk> => Reflect.apply(chunks!, this, [file, ...rest]);
+			if (!enabled() || reads.getStore()?.storage === this) return read();
+			const [offset = 0, , maxBytes] = rest;
+			// Classified as `readTextFrom` classifies its windows; inside a history load a read of its file is the prefix.
+			const operation =
+				maxBytes === 0 ? "metadata" : offset > 0 ? "suffix" : maxBytes === undefined ? "full" : "head";
+			const scope = startRead(this, file, operation, offset);
 			try {
-				return observedChunks(
-					scope,
-					reads.run(scope, () => chunks.call(this, file, offset)),
-					offset,
-				);
+				return observedChunks(scope, reads.run(scope, read), offset);
 			} catch (error) {
 				endRead(scope, 0, offset);
 				throw error;
 			}
-		});
+		}
+		replace("readChunks", observedRead);
+	}
 	const dispose = () => {
 		for (const undo of restore.reverse()) undo();
 		installedStorage.delete(storage);

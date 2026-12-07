@@ -133,6 +133,7 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
+import type { SessionStorageChunk } from "./indexed-session-storage";
 import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentNonEmptySession,
@@ -164,8 +165,11 @@ import {
 	type SessionFileVisit,
 	type SessionHead,
 	type SessionLoadResult,
-	sessionContentDigest,
-	transcriptByteChunks,
+	SessionSnapshotHasher,
+	sessionSnapshotFingerprint,
+	SNAPSHOT_DIGEST_ALGORITHM,
+	snapshotFingerprint,
+	storedTranscriptChunks,
 	visitEntriesFromChunksSync,
 	visitEntriesFromFile,
 	type VisitEntriesFromFileStreamOptions,
@@ -270,11 +274,14 @@ const RECORD_LINE_JSON = { bigintAsString: true, probeDepth: true } as const;
 /** Drains a switch runs for writes made while it loads its target, before it sets the new file (#setSessionFile). */
 const GAP_DRAIN_PASSES = 4;
 
-/** What a store holds at a session's path: nothing, a body (by byte length and SHA-256), or unknown. */
+/**
+ * What a store holds at a session's path: nothing, a body (by stored byte length and {@link snapshotFingerprint},
+ * which covers its stored bytes and the title the store keeps beside them), or unknown.
+ */
 type StoredTranscriptState =
 	| { kind: "absent" }
 	| { kind: "unread" }
-	| { kind: "present"; size: number; sha256: string };
+	| { kind: "present"; size: number; fingerprint: string };
 
 /** A fresh session id. */
 export function mintSessionId(): string {
@@ -1484,53 +1491,58 @@ async function fileMatchesLines(filePath: string, lines: Iterable<string>): Prom
 	return expectedOffset === expectedLength && !encodeNextWindow();
 }
 
-/** A body's UTF-8 byte length and SHA-256, which {@link chunksMatchBody} compares stored chunks with. */
+/**
+ * A body's UTF-8 byte length and {@link snapshotFingerprint}, which {@link chunksMatchBody} and a
+ * {@link StoredTranscriptState} compare a stored read with.
+ */
 interface SessionBodyDigest {
 	readonly bytes: number;
-	readonly sha256: string;
-}
-
-/** {@link SessionBodyDigest} of `body`, hashed while holding one line of it at a time. */
-function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
-	const hasher = new Bun.CryptoHasher("sha256");
-	for (const line of body.lines) hasher.update(line);
-	// Iterating `lines` counted the body's bytes again.
-	return { bytes: body.bytes, sha256: hasher.digest("hex") };
+	readonly fingerprint: string;
 }
 
 /**
- * Whether stored chunks are exactly the bytes `expected` describes, compared
- * by byte length and SHA-256 while holding one stored chunk at a time.
+ * {@link SessionBodyDigest} of `body`, hashed while holding one line of it at a time. Its display bytes are its
+ * own: it begins with the title slot a store that keeps the title beside the bytes takes that title from, so the
+ * slot the store lays over the head of the stored body is the one the body holds there.
  */
-async function chunksMatchBody(chunks: AsyncIterable<Uint8Array>, expected: SessionBodyDigest): Promise<boolean> {
-	const stored = new Bun.CryptoHasher("sha256");
-	let storedBytes = 0;
-	for await (const chunk of chunks) {
-		storedBytes += chunk.byteLength;
-		if (storedBytes > expected.bytes) return false;
-		stored.update(chunk);
-	}
-	return storedBytes === expected.bytes && stored.digest("hex") === expected.sha256;
+function sessionBodyDigest(body: SessionFileBody): SessionBodyDigest {
+	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+	for (const line of body.lines) hasher.update(line);
+	const sha256 = hasher.digest("hex");
+	// Iterating `lines` counted the body's bytes again.
+	return { bytes: body.bytes, fingerprint: snapshotFingerprint(sha256, sha256) };
 }
 
 /**
- * One read of the transcript stored at `filePath`, in the parts {@link transcriptByteChunks} yields, holding
- * one part at a time: its byte length and SHA-256, as {@link sessionBodyDigest} describes a body, and, with
- * `parseHeader`, the first entry the streamed parse finds in it, the header {@link parseSessionContent}
- * would find. A missing transcript throws ENOENT.
+ * Whether a stored read ({@link storedTranscriptChunks}) holds exactly the body `expected` describes, compared by
+ * stored byte length and {@link snapshotFingerprint} while holding one stored chunk at a time.
+ */
+async function chunksMatchBody(
+	chunks: AsyncIterable<SessionStorageChunk>,
+	expected: SessionBodyDigest,
+): Promise<boolean> {
+	const stored = new SessionSnapshotHasher();
+	for await (const item of chunks) {
+		// Stored bytes past the body's length already differ from it: stop before hashing them.
+		if (item instanceof Uint8Array && stored.bytes + item.byteLength > expected.bytes) return false;
+		stored.update(item);
+	}
+	return stored.bytes === expected.bytes && stored.digest() === expected.fingerprint;
+}
+
+/**
+ * One read of the transcript stored at `filePath`, in the parts {@link storedTranscriptChunks} yields, holding
+ * one part at a time: its stored byte length and {@link snapshotFingerprint}, which a change to its stored bytes,
+ * or to the title the store keeps beside them, changes; with `parseHeader`, the stored header a load adopts, from
+ * that same read. A missing transcript throws ENOENT.
  */
 async function readStoredTranscriptPass(
 	filePath: string,
 	storage: SessionStorage,
 	parseHeader: boolean,
-): Promise<{ size: number; sha256: string; first: FileEntry | undefined }> {
-	const hasher = new Bun.CryptoHasher("sha256");
-	let size = 0;
-	const add = (chunk: Uint8Array): void => {
-		size += chunk.byteLength;
-		hasher.update(chunk);
-	};
-	const chunks = transcriptByteChunks(filePath, storage);
+): Promise<{ size: number; fingerprint: string; first: FileEntry | undefined }> {
+	const hasher = new SessionSnapshotHasher();
+	const items = storedTranscriptChunks(filePath, storage);
 	let first: FileEntry | undefined;
 	if (parseHeader) {
 		// The parse goes on to the end, so every part is hashed; it keeps no entry but the first.
@@ -1539,12 +1551,23 @@ async function readStoredTranscriptPass(
 			entry => {
 				first ??= entry;
 			},
-			{ chunks, onChunk: add, throwIfMissing: true },
+			{ chunks: hashedStoredBytes(items, hasher), throwIfMissing: true },
 		);
 	} else {
-		for await (const chunk of chunks) add(chunk);
+		for await (const item of items) hasher.update(item);
 	}
-	return { size, sha256: hasher.digest("hex"), first };
+	return { size: hasher.bytes, fingerprint: hasher.digest(), first };
+}
+
+/** The stored bytes of a stored read's `items`, each item hashed into `hasher` as it passes. */
+async function* hashedStoredBytes(
+	items: AsyncIterable<SessionStorageChunk>,
+	hasher: SessionSnapshotHasher,
+): AsyncGenerator<Uint8Array> {
+	for await (const item of items) {
+		hasher.update(item);
+		if (item instanceof Uint8Array) yield item;
+	}
 }
 
 /** Bytes of one synchronous read of a stored transcript; see {@link transcriptByteChunksSync}. */
@@ -1633,16 +1656,18 @@ function* wholeText(readText: () => string): Generator<Uint8Array> {
  * Whether `loaded` still describes the current session object without parsing
  * it again. Size, mtime, and inode are not authoritative (an in-place rewrite
  * can keep all three, and an indexed backend's stat reads only its local
- * index), so this compares a digest of the current content with the one taken
- * while parsing. A session that is gone throws ENOENT.
+ * index), and neither are display bytes (a title slot laid over a stored
+ * header hides a change to it), so this compares the fingerprint of the
+ * current stored bytes and title with the one taken while parsing
+ * ({@link sessionSnapshotFingerprint}). A session that is gone throws ENOENT.
  */
 async function sessionSnapshotIsCurrent(
 	storage: SessionStorage,
 	filePath: string,
 	loaded: SessionLoadResult,
 ): Promise<boolean> {
-	if (loaded.sourceDigest === undefined) return false;
-	return (await sessionContentDigest(filePath, storage)) === loaded.sourceDigest;
+	if (loaded.sourceFingerprint === undefined) return false;
+	return (await sessionSnapshotFingerprint(filePath, storage)) === loaded.sourceFingerprint;
 }
 
 /**
@@ -2547,10 +2572,13 @@ export class SessionManager {
 	async #reloadIfWrittenElsewhere(): Promise<void> {
 		const sessionFile = this.#sessionFile;
 		const storage = this.#storage;
-		if (!sessionFile || !storage.readTextFrom) return;
+		if (!sessionFile) return;
 		let stored: number | null;
 		try {
-			stored = (await storage.readTextFrom(sessionFile, Number.MAX_SAFE_INTEGER, 0)).size;
+			if (storage.readStoredSize) stored = await storage.readStoredSize(sessionFile);
+			else if (storage.readTextFrom)
+				stored = (await storage.readTextFrom(sessionFile, Number.MAX_SAFE_INTEGER, 0)).size;
+			else return;
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 			stored = null;
@@ -2918,7 +2946,7 @@ export class SessionManager {
 	 */
 	#foreignEntryScan(): {
 		visit: (entry: FileEntry) => boolean;
-		options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onChunk">;
+		options: Pick<VisitEntriesFromFileStreamOptions, "onMalformedRecord" | "onStoredChunk">;
 		bytes: () => number;
 		found: () => ForeignEntries | undefined;
 	} {
@@ -2954,7 +2982,7 @@ export class SessionManager {
 				onMalformedRecord: () => {
 					malformedRecords++;
 				},
-				onChunk: chunk => {
+				onStoredChunk: chunk => {
 					bytes += chunk.byteLength;
 				},
 			},
@@ -3807,15 +3835,16 @@ export class SessionManager {
 
 	/**
 	 * Verify a failed acknowledgement chunk by chunk: file bytes exactly, other
-	 * storage by size and SHA-256. A full rewrite or delete that races the read
-	 * (`SessionReadConflictError`) is read again from its start through
-	 * {@link retryRacedRead}, never as one whole-text read; the body is hashed
-	 * once, before the first read.
+	 * storage by stored size and {@link snapshotFingerprint}, from its stored
+	 * view, so stored bytes a title slot covers are compared too. A full rewrite
+	 * or delete that races the read (`SessionReadConflictError`) is read again
+	 * from its start through {@link retryRacedRead}, never as one whole-text
+	 * read; the body is hashed once, before the first read.
 	 */
 	async #bodyMatchesStorage(sessionFile: string, body: SessionFileBody): Promise<boolean> {
 		if (this.#storage instanceof FileSessionStorage) return fileMatchesLines(sessionFile, body.lines);
 		const expected = sessionBodyDigest(body);
-		return retryRacedRead(() => chunksMatchBody(transcriptByteChunks(sessionFile, this.#storage), expected));
+		return retryRacedRead(() => chunksMatchBody(storedTranscriptChunks(sessionFile, this.#storage), expected));
 	}
 
 	/**
@@ -5147,6 +5176,19 @@ export class SessionManager {
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
+	/**
+	 * The key `file` names in `storage`. File storage resolves every path against cwd, and a path that is already
+	 * its resolved form names itself. Another storage keeps any other path it holds as a key exactly as given (a
+	 * relative key, or an absolute one spelled another way), and otherwise resolves it as file storage does: a
+	 * relative path reaches the session the store keeps under its absolute key, and a new session starts under the
+	 * absolute key. The store's record of its keys answers (`exists`); the transcript is not read.
+	 */
+	static async #sessionKey(file: string, storage: SessionStorage): Promise<string> {
+		const resolved = path.resolve(file);
+		if (storage instanceof FileSessionStorage || resolved === file) return resolved;
+		return (await storage.exists(file)) ? file : resolved;
+	}
+
 	async #setSessionFileClaiming(
 		sessionFile: string,
 		claim: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } | undefined,
@@ -5156,35 +5198,35 @@ export class SessionManager {
 		if (!claim || !storage.acquireSessionClaim || !this.#persist) {
 			return this.#setSessionFile(sessionFile, { switched });
 		}
-		const resolved = path.resolve(sessionFile);
+		const key = await SessionManager.#sessionKey(sessionFile, storage);
 		// An append to this file still running (a stopped work pool's discards, `appendCustomEntriesToFile`) writes
 		// as the journal's writer: let it land before this switch takes the writer claim, or the two meet, and the
 		// append's session or this one moves to a sibling.
-		await SessionManager.#pendingAppends.get(resolved);
-		const sessionId = await readSessionHeaderId(resolved, storage);
-		if (!sessionId) return this.#setSessionFile(resolved, { switched });
+		await SessionManager.#pendingAppends.get(path.resolve(key));
+		const sessionId = await readSessionHeaderId(key, storage);
+		if (!sessionId) return this.#setSessionFile(key, { switched });
 		// A reload of the session this manager holds keeps its own claim through the load: a write in between (a work
 		// pool's record; a reload cancels no jobs) takes that claim, not the switch's handover slot, which is the only
 		// one left once the manager gives its own back and which a write's claim cannot share. The adoption then lets
 		// the switch's duplicate slot go.
-		const rereads = this.#rereadsItsOwnSession(sessionId, resolved);
+		const rereads = this.#rereadsItsOwnSession(sessionId, key);
 		let holder: SessionClaimHolder | undefined;
 		let release: (() => void) | null;
 		for (;;) {
 			holder = undefined;
-			release = await storage.acquireSessionClaim(sessionId, resolved, {
+			release = await storage.acquireSessionClaim(sessionId, key, {
 				waitMs: claim.waitMs,
 				onWait: found => {
 					holder = found;
 					claim.onWait?.(found);
 				},
 				writer: true,
-				handover: rereads || this.#reclaimsJournalHandedToClone(sessionId, resolved),
+				handover: rereads || this.#reclaimsJournalHandedToClone(sessionId, key),
 				onLost: () => this.#onSessionClaimLost(sessionId),
 			});
 			// An append that started while the claim was taken would meet it: give the claim back, let the append
 			// land, and take it again. A refused claim holds no writer slot and waits no more: the adoption moves off.
-			const pending = SessionManager.#pendingAppends.get(resolved);
+			const pending = SessionManager.#pendingAppends.get(path.resolve(key));
 			if (!pending || !release) break;
 			release();
 			await pending;
@@ -5194,7 +5236,7 @@ export class SessionManager {
 		// there, under an id of its own).
 		const claimed = { sessionId, release, holder, adopted: false };
 		try {
-			await this.#setSessionFile(resolved, { claimed, switched, keepClaim: rereads });
+			await this.#setSessionFile(key, { claimed, switched, keepClaim: rereads });
 		} finally {
 			if (!claimed.adopted) release?.();
 		}
@@ -5285,14 +5327,12 @@ export class SessionManager {
 			// tree. Bring one back to its own path before anything reads or appends
 			// to it: the writer appends raw JSONL, so a `.jsonl.gz` must never
 			// become this manager's session file.
-			const requestedFile = path.resolve(sessionFile);
-			resolvedSessionFile = isArchivedSessionPath(requestedFile)
-				? (await restoreArchivedSession(requestedFile)).sessionPath
-				: requestedFile;
+			const key = await SessionManager.#sessionKey(sessionFile, this.#storage);
+			resolvedSessionFile = isArchivedSessionPath(key) ? (await restoreArchivedSession(key)).sessionPath : key;
 			// A session that holds a compaction is read from its newest compaction's cut on, its older entries left
 			// for loadHistory(); an archived copy, and a transcript the caller already read whole, are read whole.
 			loaded =
-				(options?.preloaded || resolvedSessionFile !== requestedFile
+				(options?.preloaded || resolvedSessionFile !== key
 					? undefined
 					: await this.#loadTranscriptTail(resolvedSessionFile, options?.head)) ??
 				(await this.#loadTranscript(resolvedSessionFile, {
@@ -5348,7 +5388,7 @@ export class SessionManager {
 				const workspace = SessionManager.#openWorkspace(
 					recordedCwd,
 					headerCwdEnterable,
-					requestedFile,
+					key,
 					reprobed.sessionDir,
 					reprobed.initialCwd,
 					this.#storage,
@@ -5358,7 +5398,7 @@ export class SessionManager {
 			}
 			// `SessionManager.open` derived the session dir from the archive path.
 			// Follow the transcript home, or /new and /branch would write there.
-			if (resolvedSessionFile !== requestedFile && this.#sessionDir === path.dirname(requestedFile)) {
+			if (resolvedSessionFile !== key && this.#sessionDir === path.dirname(key)) {
 				this.#sessionDir = path.dirname(resolvedSessionFile);
 			}
 			this.#sessionFile = resolvedSessionFile;
@@ -5494,7 +5534,8 @@ export class SessionManager {
 
 	/**
 	 * Read the session at `filePath` from the cut of its newest compaction on, as a resume reads it, in place of
-	 * {@link #loadTranscript}: the header from its first 4 KiB (`head`, when the caller read it), then windows read
+	 * {@link #loadTranscript}: the header its load adopts, from its first 4 KiB as stored (`head`, when the caller read
+	 * it; {@link readSessionHead}), then windows read
 	 * back from its end ({@link #readTranscriptTail}), and the entries from the cut's first entry on loaded as
 	 * {@link #streamTranscript} loads a transcript. The entries before the cut are fenced off until
 	 * {@link loadHistory} reads them ({@link SessionHistory}). Undefined, having kept nothing, where the session is read
@@ -5505,8 +5546,9 @@ export class SessionManager {
 	async #loadTranscriptTail(filePath: string, head: SessionHead | undefined): Promise<LoadedTranscript | undefined> {
 		const storage = this.#storage;
 		try {
-			if (!canReadSessionTail(storage, filePath, storage.statSync(filePath).size)) return undefined;
-			head ??= await readSessionHead(filePath, storage);
+			const { size } = storage.statSync(filePath);
+			if (!canReadSessionTail(storage, filePath, size)) return undefined;
+			head ??= await readSessionHead(filePath, storage, size);
 		} catch {
 			// A missing or unreadable path: the full load applies the missing-file rules.
 			return undefined;
@@ -5645,11 +5687,14 @@ export class SessionManager {
 	}
 
 	/**
-	 * The entries of `history`'s session file before its cut, read from its start in one chunked read up to the cut's
-	 * line and built as {@link #streamTranscript} builds them: migrated, their usage completed, the entries before
-	 * each compaction's kept start cold, their blob references resolved. Throws when the bytes do not match the
-	 * record: another size, a malformed record, another session's header, another entry count, or the cut's parent
-	 * missing among them.
+	 * The entries of `history`'s session file before its cut, read from its start in one chunked read of its stored
+	 * bytes that stops at the cut's line (the stored view the load parses, whose start record gives the title; the
+	 * storage fetches nothing past the cut, see {@link SessionStorage.readChunks}) and built as
+	 * {@link #streamTranscript} builds them: migrated, their usage completed, the entries before each compaction's
+	 * kept start cold, their blob references resolved. The cut's offset, which the suffix read placed, names the same
+	 * byte in the stored bytes, since the title the storage lays over a session's head covers only its first bytes.
+	 * Throws when the bytes do not match the record: another size, a malformed record, another session's header,
+	 * another entry count, or the cut's parent missing among them.
 	 */
 	async #readEntriesBeforeCut(history: SessionHistory): Promise<OlderEntries> {
 		const storage = this.#storage;
@@ -5698,13 +5743,15 @@ export class SessionManager {
 				}
 			},
 			{
-				chunks: storage.readChunks ? storage.readChunks(file, 0) : transcriptByteChunks(file, storage),
+				chunks: storage.readChunks
+					? storage.readChunks(file, 0, "stored", history.cutOffset)
+					: storedTranscriptChunks(file, storage),
 				maxBytes: history.cutOffset,
 				throwIfMissing: true,
 				onMalformedRecord: () => {
 					malformedRecords++;
 				},
-				onChunk: chunk => {
+				onStoredChunk: chunk => {
 					bytes += chunk.byteLength;
 				},
 			},
@@ -7222,10 +7269,10 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return { state: { kind: "absent" } };
 		try {
-			const { size, sha256, first } = await retryRacedRead(() =>
+			const { size, fingerprint, first } = await retryRacedRead(() =>
 				readStoredTranscriptPass(sessionFile, this.#storage, parseHeader),
 			);
-			return { state: { kind: "present", size, sha256 }, first };
+			return { state: { kind: "present", size, fingerprint }, first };
 		} catch (error) {
 			return { state: { kind: isEnoent(error) ? "absent" : "unread" } };
 		}
@@ -7240,7 +7287,7 @@ export class SessionManager {
 	#storedAsLeft(left: StoredTranscriptState, now: StoredTranscriptState, first: FileEntry | undefined): boolean {
 		if (left.kind === "absent") return now.kind === "absent";
 		if (left.kind === "present")
-			return now.kind === "present" && now.size === left.size && now.sha256 === left.sha256;
+			return now.kind === "present" && now.size === left.size && now.fingerprint === left.fingerprint;
 		if (now.kind === "absent") return this.#expectedDiskSize === null;
 		if (now.kind !== "present" || now.size !== this.#expectedDiskSize) return false;
 		return isValidSessionHeader(first) && first.id === this.#sessionId;
@@ -7272,7 +7319,7 @@ export class SessionManager {
 			const storedIsBody = (stored: StoredTranscriptState): boolean => {
 				if (stored.kind !== "present") return false;
 				digest ??= sessionBodyDigest(body);
-				return stored.size === digest.bytes && stored.sha256 === digest.sha256;
+				return stored.size === digest.bytes && stored.fingerprint === digest.fingerprint;
 			};
 			if (storedIsBody(now.state)) return this.#heldSent(body);
 			if (!this.#storedAsLeft(left, now.state, now.first))
@@ -8076,23 +8123,24 @@ export class SessionManager {
 	): Promise<CustomEntriesAppend> {
 		const resolvedPath = path.resolve(sessionPath);
 		const append = async (): Promise<CustomEntriesAppend> => {
+			const key = await SessionManager.#sessionKey(sessionPath, storage);
 			// As {@link renameSessionTitle}: SQL storage answers a claim only once the database has.
 			const release = storage.acquireSessionClaim
-				? await storage.acquireSessionClaim(sessionId, resolvedPath)
+				? await storage.acquireSessionClaim(sessionId, key)
 				: storage.claimSession
-					? storage.claimSession(sessionId, resolvedPath)
+					? storage.claimSession(sessionId, key)
 					: () => {};
 			if (!release) return "refused";
 			let manager: SessionManager | undefined;
 			try {
 				manager = await SessionManager.#open(
-					resolvedPath,
+					key,
 					undefined,
 					storage,
 					{ suppressBreadcrumb: true, throwIfMissing: true },
 					{ awaitPendingAppends: false },
 				);
-				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== resolvedPath) return "refused";
+				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== key) return "refused";
 				const holding = options?.holding;
 				if (holding && !holding.some(entryId => manager?.getEntry(entryId) !== undefined)) return "no-records";
 				for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
@@ -9445,9 +9493,11 @@ export class SessionManager {
 		internal: { awaitPendingAppends: boolean },
 	): Promise<SessionManager> {
 		if (internal.awaitPendingAppends) await SessionManager.#pendingAppends.get(path.resolve(filePath));
+		// The probe, the freshness check and the load all read the key the switch would load (#setSessionFile).
+		const key = await SessionManager.#sessionKey(filePath, storage);
 		// A streamed transcript, and one the load may read from its newest compaction on, yields only its header here
 		// (its first 4 KiB); its entries are read below.
-		const probed = await probeSessionFile(filePath, storage, {
+		const probed = await probeSessionFile(key, storage, {
 			throwIfMissing: options?.throwIfMissing,
 			digest: options?.throwIfMissing,
 			tail: true,
@@ -9456,7 +9506,7 @@ export class SessionManager {
 		const workspace = SessionManager.#openWorkspace(
 			probedCwd,
 			!!probedCwd && (await directoryIsEnterable(probedCwd)),
-			filePath,
+			key,
 			sessionDir,
 			options?.initialCwd,
 			storage,
@@ -9464,16 +9514,17 @@ export class SessionManager {
 		const manager = new SessionManager(workspace.cwd, workspace.sessionDir, true, storage, options?.coldStore);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Fail-closed callers yield while probing the recorded cwd. Before
-		// adoption, digest the current content and parse again only if it
-		// differs from the snapshot parsed above. A deleted, truncated, or
-		// replaced transcript then still fails closed, and a stable
-		// multi-gigabyte session is read once more but parsed only once. A
+		// adoption, fingerprint the current stored bytes and title, and parse
+		// again only if they differ from the snapshot parsed above. A deleted,
+		// truncated, or replaced transcript, or one whose stored header changed
+		// under a title slot that shows the same display bytes, then still fails
+		// closed, and a stable session is read once more but parsed only once. A
 		// streamed transcript was not parsed above: it streams in after the probe.
 		const preloaded =
-			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, filePath, probed.loaded))
+			probed.loaded && options?.throwIfMissing && !(await sessionSnapshotIsCurrent(storage, key, probed.loaded))
 				? undefined
 				: probed.loaded;
-		await manager.#setSessionFile(filePath, {
+		await manager.#setSessionFile(key, {
 			throwIfMissing: options?.throwIfMissing,
 			newSession: { parentSession: options?.parentSession },
 			preloaded,

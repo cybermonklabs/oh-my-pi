@@ -50,12 +50,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			await reader.refresh();
 			const readChunks = reader.readChunks.bind(reader);
 			let raced = false;
-			// The holder's full rewrite lands right after the first chunk any read of the transcript took.
-			spyOn(reader, "readChunks").mockImplementation((chunkPath: string, fromByte?: number) =>
+			// The holder's full rewrite lands right after the first chunk of bytes any read of the transcript took.
+			spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) =>
 				(async function* () {
-					for await (const chunk of readChunks(chunkPath, fromByte)) {
+					for await (const chunk of Reflect.apply(readChunks, reader, [chunkPath, ...rest])) {
 						yield chunk;
-						if (raced) continue;
+						if (raced || !(chunk instanceof Uint8Array)) continue;
 						raced = true;
 						await holder.writeLinesAtomic(file, body("b"), { expectedSize: holder.statSync(file).size });
 						await holder.drain();

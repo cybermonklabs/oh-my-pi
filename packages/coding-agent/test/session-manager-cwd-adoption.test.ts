@@ -102,12 +102,20 @@ class ReplacedAfterProbeStorage extends FileSessionStorage {
 		return slices;
 	}
 
-	override async *readChunks(filePath: string, fromByte?: number): AsyncGenerator<Uint8Array> {
+	override async *readChunks(
+		filePath: string,
+		fromByte = 0,
+		view?: "stored",
+		maxBytes?: number,
+	): AsyncGenerator<Uint8Array> {
 		if (filePath === this.file) {
 			if (fromByte) this.suffixReads++;
 			else this.reads++;
 		}
-		yield* super.readChunks(filePath, fromByte);
+		// Each view and limit as asked: the stored view takes the limit.
+		yield* view === "stored"
+			? super.readChunks(filePath, fromByte, view, maxBytes)
+			: super.readChunks(filePath, fromByte);
 	}
 }
 
