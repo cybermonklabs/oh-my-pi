@@ -46,6 +46,7 @@
 - Fixed print, RPC, ACP and SDK sessions without a UI sending background-job widget and caption model requests on `wait` or `proc://` reads (an explicit `async.widgets: true` still asks for them), and print and SDK sessions naming an untitled session after a todo replan although nothing displays the title ([#22063](https://github.com/can1357/oh-my-pi/pull/22063) by [@abilliontokens](https://github.com/abilliontokens))
 - Fixed `asyncio.run(...)` failing inside Python eval cells with "cannot be called from a running event loop" ([#21967](https://github.com/can1357/oh-my-pi/pull/21967) by [@abilliontokens](https://github.com/abilliontokens))
 - The `workflowz` notice no longer tells the model to capture work in `todo` when the session has no `todo` tool ([#21969](https://github.com/can1357/oh-my-pi/pull/21969) by [@abilliontokens](https://github.com/abilliontokens))
+- The SSH control directory and the eval runner staging directory are refused when a symlink stands in their place under gVisor releases before 20261109.0 (GKE Sandbox among them) too, whose `open` with `O_NOFOLLOW | O_DIRECTORY` follows a final symlink (google/gvisor#14786); before, there a symlink to one of your own 0700 directories passed the check
 
 ## [19.4.8] - 2026-12-07
 
