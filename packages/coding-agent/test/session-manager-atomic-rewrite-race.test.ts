@@ -20,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { UnleasedSessionStorage } from "./helpers/unleased-session-storage";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
@@ -377,7 +378,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const storage = new FileSessionStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
 		// A writer without the ownership lease appends to the same file.
-		const theirs = await openFile(file, tempDir.path());
+		const theirs = await openFile(file, tempDir.path(), new UnleasedSessionStorage());
 		theirs.appendMessage(userTurn("durable second-writer turn"));
 		await theirs.close();
 		const { notices, errors } = watch(ours);
@@ -413,7 +414,7 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		const { file } = await createSession(tempDir.path());
 		const storage = new RacedStorage();
 		const ours = await openFile(file, tempDir.path(), storage);
-		const theirs = await openFile(file, tempDir.path());
+		const theirs = await openFile(file, tempDir.path(), new UnleasedSessionStorage());
 		const racingTurns: string[] = [];
 		storage.raced = file;
 		storage.race = () => {

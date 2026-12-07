@@ -91,6 +91,7 @@ export class RemoteAgentRegistry
 		attachSession: "callSync",
 		detachSession: "callSync",
 		unregister: "callSync",
+		bindLiveName: "callSync",
 		get: "callSync",
 		list: "callSync",
 		listVisibleTo: "callSync",
@@ -130,6 +131,7 @@ export class RemoteAgentLifecycle
 		isParking: "callSync",
 		park: "call",
 		ensureLive: "call",
+		ensureLiveTarget: "call",
 		release: "call",
 	})
 	implements AgentLifecycleApi

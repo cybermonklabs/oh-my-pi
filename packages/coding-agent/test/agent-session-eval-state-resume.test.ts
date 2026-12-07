@@ -32,6 +32,7 @@ async function seedSession(content: UserMessage["content"] = "use eval"): Promis
 	await seed.flush();
 	const file = seed.getSessionFile();
 	if (!file) throw new Error("Expected a persisted session");
+	await seed.close();
 	return file;
 }
 
@@ -85,6 +86,7 @@ it("keeps every process's request as the next resumed request's prefix", async (
 		(message, index) => index > 0 && liveRequest[index - 1]?.role === "toolResult" && message.role === "developer",
 	);
 	expect(snapshot).toBeGreaterThan(0);
+	await live.manager.close();
 
 	// One `omp -p --continue` process: prompt once, optionally record an eval call.
 	const runProcess = async (label: string, evalCallId?: string): Promise<Message[]> => {
@@ -92,6 +94,7 @@ it("keeps every process's request as the next resumed request's prefix", async (
 		const request = await proc.prompt(`Reply OK ${label}.`);
 		if (evalCallId) appendEval(proc.manager, evalCallId);
 		await proc.manager.flush();
+		await proc.manager.close();
 		return request;
 	};
 	const third = await runProcess("3", "eval-3");
