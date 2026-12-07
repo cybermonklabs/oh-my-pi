@@ -28,8 +28,9 @@ use parking_lot::Mutex;
 use crate::{
 	bash::{
 		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		ModeId, NativeRef, OsHandle, ProcUsage, ResolveCtx, Resolved, Rlimit, Signal, SpawnFuture,
-		SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict,
+		Mark, ModeId, NativeRef, OsHandle, ProcUsage, ResolveCtx, Resolved, Rlimit, Signal,
+		SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo,
+		Verdict,
 	},
 	commands::{self, SessionCommands},
 	output_decode,
@@ -72,7 +73,7 @@ pub trait SpawnObserver: Send + Sync {
 #[derive(Clone, Default)]
 pub struct StdStreams {
 	slots:       Arc<Mutex<Arc<[Slot; 3]>>>,
-	write_order: Arc<Mutex<Option<Arc<Mutex<()>>>>>,
+	write_order: Arc<Mutex<Option<Arc<Mutex<WriteOrder>>>>>,
 	/// Observer and clock for the installed capture generation, registered
 	/// lazily when its engine-side files are acquired.
 	output_end:  Arc<Mutex<Option<CaptureObserver>>>,
@@ -87,6 +88,18 @@ type Slot = Mutex<Option<Box<dyn File>>>;
 struct CaptureObserver {
 	events: Arc<dyn crate::bash::EventSink>,
 	start:  Instant,
+}
+
+/// One traced capture's in-flight write and observer lifetime.
+struct WriteOrder {
+	pending: Option<(usize, Mark)>,
+	active:  Arc<Mutex<bool>>,
+}
+
+impl Default for WriteOrder {
+	fn default() -> Self {
+		Self { pending: None, active: Arc::new(Mutex::new(true)) }
+	}
 }
 
 impl StdStreams {
@@ -139,6 +152,9 @@ impl StdStreams {
 	pub fn clear(&self) {
 		let order = self.write_order.lock().clone();
 		let _order = order.as_ref().map(|order| order.lock());
+		if let Some(order) = &_order {
+			*order.active.lock() = false;
+		}
 		let slots = self.slots.lock();
 		let present = [slots[1].lock().is_some(), slots[2].lock().is_some()];
 		for slot in slots.iter() {
@@ -185,7 +201,7 @@ impl StdStreams {
 				self
 					.write_order
 					.lock()
-					.get_or_insert_with(|| Arc::new(Mutex::new(()))),
+					.get_or_insert_with(|| Arc::new(Mutex::new(WriteOrder::default()))),
 			))
 		} else {
 			None
@@ -206,7 +222,7 @@ struct StreamFile {
 	slots:       Arc<[Slot; 3]>,
 	index:       usize,
 	merged:      bool,
-	write_order: Option<Arc<Mutex<()>>>,
+	write_order: Option<Arc<Mutex<WriteOrder>>>,
 	events:      Option<Arc<dyn crate::bash::EventSink>>,
 	start:       Instant,
 }
@@ -237,20 +253,55 @@ impl File for StreamFile {
 		bytes: &[u8],
 		tag: Option<crate::bash::CmdTag>,
 	) -> Poll<io::Result<usize>> {
-		let _order = self.write_order.as_ref().map(|order| order.lock());
+		self
+			.poll_write_marked_tagged(cx, bytes, tag)
+			.map_ok(|(n, _)| n)
+	}
+
+	fn poll_write_marked_tagged(
+		&mut self,
+		cx: &mut Context<'_>,
+		bytes: &[u8],
+		tag: Option<crate::bash::CmdTag>,
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		let mut order = self.write_order.as_ref().map(|order| order.lock());
+		if let Some(order) = order.as_mut() {
+			if let Some((index, mark)) = &order.pending
+				&& !mark.is_done()
+			{
+				let mut prior = self.slots[*index].lock();
+				if let Some(file) = prior.as_mut()
+					&& file.poll_settle(cx).is_pending()
+				{
+					return Poll::Pending;
+				}
+			}
+			order.pending = None;
+		}
 		let mut slot = self.slots[self.index].lock();
 		let Some(file) = slot.as_mut() else {
-			return Poll::Ready(Ok(bytes.len()));
+			return Poll::Ready(Ok((bytes.len(), None)));
 		};
-		let result = file.poll_write(cx, bytes);
+		let result = file.poll_write_marked(cx, bytes);
 		if self.index != 0
-			&& let Poll::Ready(Ok(n)) = &result
+			&& let Poll::Ready(Ok((n, mark))) = &result
 			&& *n != 0
 			&& let Some(events) = &self.events
 		{
-			let t_ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
 			let fd = if self.merged { 1 } else { self.index as i32 };
-			events.output(tag, t_ns, fd, &bytes[..*n]);
+			if let (Some(mark), Some(order)) = (mark, order.as_mut()) {
+				mark.observe(crate::bash::fs::OutputObservation {
+					events: Arc::clone(events),
+					active: Arc::clone(&order.active),
+					tag,
+					start: self.start,
+					fd,
+				});
+				order.pending = Some((self.index, mark.clone()));
+			} else {
+				let t_ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+				events.output(tag, t_ns, fd, &bytes[..*n]);
+			}
 		}
 		result
 	}
@@ -265,6 +316,22 @@ impl File for StreamFile {
 
 	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 		self.with(Poll::Ready(Ok(())), |f| f.poll_flush(cx))
+	}
+
+	fn poll_settle(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.with(Poll::Ready(Ok(())), |f| f.poll_settle(cx))
+	}
+
+	fn poll_write_marked(
+		&mut self,
+		cx: &mut Context<'_>,
+		buf: &[u8],
+	) -> Poll<io::Result<(usize, Option<Mark>)>> {
+		self.poll_write_marked_tagged(cx, buf, None)
+	}
+
+	fn poll_settle_marked(&mut self, cx: &mut Context<'_>, marks: &[Mark]) -> Poll<io::Result<()>> {
+		self.with(Poll::Ready(Ok(())), |f| f.poll_settle_marked(cx, marks))
 	}
 
 	fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {

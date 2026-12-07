@@ -1143,7 +1143,8 @@ impl Fs {
 		match route {
 			Route::Native => {
 				self.scope.touch(path);
-				std::fs::write(path, contents)
+				let (path, contents) = (path.to_path_buf(), contents.to_vec());
+				offload(move || std::fs::write(path, contents)).await
 			},
 			Route::Provider(provider) => self.guard(provider.write(path, contents)).await,
 			Route::Mounted(file) => {

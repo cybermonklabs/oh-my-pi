@@ -411,7 +411,9 @@ fn write(
 		WriteHow::Excl => OpenFlags::EXCL,
 	});
 	// The file's position once opened, beside `sc.live` (the file).
-	let input = &mut sc.io.get_or_insert_with(Box::default).input;
+	let progress = sc.io.get_or_insert_with(Box::default);
+	let input = &mut progress.input;
+	let write_mark = &mut progress.write_mark;
 	loop {
 		match &mut sc.live {
 			Live::None => match cx.host.fs().open(BStr::new(path), flags, mode) {
@@ -425,6 +427,14 @@ fn write(
 				Poll::Pending => return Poll::Pending,
 			},
 			Live::File(f) => {
+				if let Some(mark) = write_mark.as_ref() {
+					let settled =
+						std::task::ready!(f.poll_settle_marked(tcx, std::slice::from_ref(mark)));
+					*write_mark = None;
+					if let Err(e) = settled {
+						return Poll::Ready(Err(HistErr::of(&e)));
+					}
+				}
 				let known = input
 					.get(..8)
 					.map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
@@ -452,12 +462,12 @@ fn write(
 						Poll::Pending => Poll::Pending,
 					};
 				}
-				match f.poll_write(tcx, rest) {
-					Poll::Ready(Ok(0)) => {
+				match f.poll_write_marked(tcx, rest) {
+					Poll::Ready(Ok((0, _))) => {
 						let e = io::Error::from(io::ErrorKind::WriteZero);
 						return Poll::Ready(Err(HistErr::of(&e)));
 					},
-					Poll::Ready(Ok(_)) => {},
+					Poll::Ready(Ok((_, mark))) => *write_mark = mark,
 					Poll::Ready(Err(e)) => return Poll::Ready(Err(HistErr::of(&e))),
 					Poll::Pending => return Poll::Pending,
 				}

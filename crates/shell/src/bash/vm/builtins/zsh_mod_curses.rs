@@ -342,6 +342,9 @@ fn flush_now(ctx: &Ctx<'_, '_>, c: &mut Curses) -> Result<(), Need> {
 			Poll::Pending => return Err(Need::Park(WaitKey::Write { fd: 1 })),
 		}
 	}
+	if h.poll_settle(&mut tcx).is_pending() {
+		return Err(Need::Park(WaitKey::Write { fd: 1 }));
+	}
 	Ok(())
 }
 

@@ -1159,10 +1159,43 @@ pub enum TryEnd {
 /// Bytes still to be written to an fd.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingWrite {
-	pub fd:    i32,
-	pub bytes: BString,
-	pub off:   usize,
+	pub fd:     i32,
+	pub bytes:  BString,
+	pub off:    usize,
+	/// Where the bytes handed off so far went ([`HandedOff`]).
+	#[serde(skip)]
+	pub handed: HandedOff,
 }
+
+impl PendingWrite {
+	/// `bytes` for fd `fd`, nothing written yet.
+	pub fn new(fd: i32, bytes: BString) -> Self {
+		Self { fd, bytes, off: 0, handed: HandedOff::default() }
+	}
+}
+
+/// Where a [`PendingWrite`]'s bytes went once handed off: the object that
+/// took them, and the [`Mark`](crate::bash::Mark) of the chunk its writer
+/// thread took last ([`crate::bash::File::poll_write_marked`]). The writer
+/// settles that chunk before it hands the next one to the same object, so
+/// it stops at its first failed chunk and holds one mark at most; the entry
+/// is done once its last chunk has settled. The fd may name another object
+/// by then (a redirection restored in between), and another writer on the
+/// same object may have chunks of its own in flight. Live state of one host
+/// file: not saved, and not part of the entry's value.
+#[derive(Clone, Debug, Default)]
+pub struct HandedOff {
+	pub file: Option<crate::bash::FdRef>,
+	pub mark: Option<crate::bash::Mark>,
+}
+
+impl PartialEq for HandedOff {
+	fn eq(&self, _: &Self) -> bool {
+		true
+	}
+}
+
+impl Eq for HandedOff {}
 
 /// One logged expansion step (see `expand`): replaying the log reproduces
 /// an expansion that parked on a command substitution without repeating
@@ -1274,35 +1307,38 @@ impl Scratch {
 #[derive(Default)]
 pub struct ScratchIo {
 	/// Progress of a `Redir` op or the redirection stage of an `Exec`.
-	pub redir:   RedirProgress,
+	pub redir:      RedirProgress,
 	/// fds saved by the `Exec`'s own redirections.
-	pub saved:   Vec<Saved>,
+	pub saved:      Vec<Saved>,
 	/// Results of file probes and lookups (pollable builtins, `[[ -f ]]`).
-	pub probes:  Vec<(Probe, ProbeResult)>,
+	pub probes:     Vec<(Probe, ProbeResult)>,
 	/// The probe whose fs operation is in flight (`Scratch::live`), with its
 	/// partial progress.
-	pub probing: Option<Probe>,
+	pub probing:    Option<Probe>,
 	/// PATH search of the probe in flight.
-	pub search:  Option<PathSearch>,
+	pub search:     Option<PathSearch>,
 	/// Bytes read so far by an `Input`/`Read` probe.
-	pub input:   Vec<u8>,
+	pub input:      Vec<u8>,
+	/// Last chunk of a history file write; live host state, not imaged.
+	pub write_mark: Option<crate::bash::Mark>,
 	/// The pathname-expansion walk of the `Glob` probe in flight.
-	pub walk:    Option<Box<super::glob::Walk>>,
+	pub walk:       Option<Box<super::glob::Walk>>,
 	/// The zsh part ([`ScratchZsh`]), created by zsh code on first use
 	/// ([`Self::zsh()`]): a bash op's progress neither carries nor clears it.
-	pub zsh:     Option<Box<ScratchZsh>>,
+	pub zsh:        Option<Box<ScratchZsh>>,
 }
 
 impl ScratchIo {
 	/// Clear for the next op, keeping the vectors' allocations.
 	fn clear(&mut self) {
-		let Self { redir, saved, probes, probing, search, input, walk, zsh } = self;
+		let Self { redir, saved, probes, probing, search, input, write_mark, walk, zsh } = self;
 		*redir = RedirProgress::default();
 		saved.clear();
 		probes.clear();
 		*probing = None;
 		*search = None;
 		input.clear();
+		*write_mark = None;
 		*walk = None;
 		if let Some(z) = zsh {
 			z.clear();

@@ -994,6 +994,7 @@ impl Shell {
 								probing: img.probing,
 								search: None,
 								input: img.input,
+								write_mark: None,
 								walk: None,
 								zsh: (!img.redir_more.is_empty()).then(|| {
 									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })

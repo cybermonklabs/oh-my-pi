@@ -32,7 +32,7 @@ use super::{
 };
 use crate::bash::{
 	event::WaitKey,
-	fd::{FdFlags, FdOrigin, FdRef, FdWeak},
+	fd::{FdFlags, FdOrigin, FdRef, FdWeak, WriteCall},
 	fs::{FdLock, File, FileKind, Fs, FsOp, FsPending, FsPoll, OpenFlags, Stat},
 	host::{Deadline, OsHandle, Timer},
 	socket::{Accepted, IpFamily, SockAddr},
@@ -138,7 +138,7 @@ pub enum FdAnswer {
 /// ([`Live::Fd`]).
 pub enum FdLive {
 	/// Bytes of a [`FdProbe::Write`] written so far.
-	Written(usize),
+	Written { done: usize, write: WriteCall },
 	/// [`FdProbe::Resolve`] in flight.
 	Resolve(Box<dyn FsPending<Vec<IpAddr>>>),
 	/// [`FdProbe::HostName`] in flight.
@@ -445,33 +445,37 @@ fn write_all(
 	fd: i32,
 	data: &[u8],
 ) -> Result<FdAnswer, WaitKey> {
-	let mut done = match &sc.live {
-		Live::Fd(live) => match **live {
-			FdLive::Written(n) => n,
-			_ => 0,
-		},
-		_ => 0,
+	if !matches!(&sc.live, Live::Fd(live) if matches!(**live, FdLive::Written { .. })) {
+		sc.live = Live::Fd(Box::new(FdLive::Written { done: 0, write: WriteCall::default() }));
+	}
+	let Live::Fd(live) = &mut sc.live else {
+		unreachable!("set above");
+	};
+	let FdLive::Written { done, write } = &mut **live else {
+		unreachable!("set above");
 	};
 	let h = vp.fds.handle(fd);
-	while done < data.len() {
-		match h.poll_write(tcx, &data[done..]) {
+	while *done < data.len() {
+		match write.poll(tcx, &h, &data[*done..]) {
 			Poll::Ready(Ok(0)) => {
+				let n = *done;
 				sc.live = Live::None;
 				let e = io::Error::from(io::ErrorKind::WriteZero);
-				return Ok(FdAnswer::Wrote { n: done, err: Some(FsErr::of(&e)) });
+				return Ok(FdAnswer::Wrote { n, err: Some(FsErr::of(&e)) });
 			},
-			Poll::Ready(Ok(n)) => done += n,
+			Poll::Ready(Ok(n)) => *done += n,
 			Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {},
 			Poll::Ready(Err(e)) => {
+				let n = *done;
 				sc.live = Live::None;
-				return Ok(FdAnswer::Wrote { n: done, err: Some(FsErr::of(&e)) });
+				return Ok(FdAnswer::Wrote { n, err: Some(FsErr::of(&e)) });
 			},
 			Poll::Pending => {
-				sc.live = Live::Fd(Box::new(FdLive::Written(done)));
 				return Err(WaitKey::Write { fd });
 			},
 		}
 	}
+	let done = *done;
 	sc.live = Live::None;
 	Ok(FdAnswer::Wrote { n: done, err: None })
 }
