@@ -108,6 +108,8 @@ export interface PythonPreludeSource {
 // Retain definitive results for synchronous capability advertisement. Execution
 // reuses only successes: failed probes are retried on an explicit invocation, so
 // installing Python mid-session remains discoverable without restarting.
+// Cache keys include the current filtered environment, so a shell-config refresh
+// causes a fresh probe before starting a kernel with different values.
 const availabilityCache = new Map<string, PythonKernelAvailability>();
 
 function availabilityKey(cwd: string, interpreter: string | undefined, settings: Settings): string {

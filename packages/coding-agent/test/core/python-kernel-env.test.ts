@@ -2,11 +2,14 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	enumeratePythonRuntimes,
+	envPassthroughKey,
 	filterEnv,
 	resolveExplicitPythonRuntime,
 	resolvePythonRuntime,
+	settingsPythonEnv,
 } from "@oh-my-pi/pi-coding-agent/eval/py/runtime";
 import * as piUtils from "@oh-my-pi/pi-utils";
 
@@ -41,6 +44,29 @@ describe("Python gateway environment filtering", () => {
 			{ names: [" ST_AGENT ", "OPENAI_API_KEY"], prefixes: ["ATRIUM_", "OPENAI_", "", "  "] },
 		);
 		expect(filtered).toEqual({ ST_AGENT: "agent/example/seat", ATRIUM_PANE_ID: "7", ATRIUM_WORKSPACE_ID: "ws" });
+	});
+
+	it("allows configured names and prefixes without re-exposing provider keys", () => {
+		const env: Record<string, string | undefined> = {
+			DISPATCH_HOST: "omp",
+			DISPATCH_SESSION_ID: "ses_test",
+			DISPATCH_URL: "https://dispatch.internal.example",
+			ENVOY_CONFIG_FILE: "/run/envoy.json",
+			OPENAI_API_KEY: "secret",
+			UNRELATED_VALUE: "blocked",
+		};
+
+		const filtered = filterEnv(env, {
+			names: ["DISPATCH_URL", "OPENAI_API_KEY"],
+			prefixes: ["DISPATCH_", " ENVOY_ ", "   "],
+		});
+
+		expect(filtered.DISPATCH_HOST).toBe("omp");
+		expect(filtered.DISPATCH_SESSION_ID).toBe("ses_test");
+		expect(filtered.DISPATCH_URL).toBe("https://dispatch.internal.example");
+		expect(filtered.ENVOY_CONFIG_FILE).toBe("/run/envoy.json");
+		expect(filtered.OPENAI_API_KEY).toBeUndefined();
+		expect(filtered.UNRELATED_VALUE).toBeUndefined();
 	});
 });
 
@@ -135,6 +161,26 @@ describe("enumeratePythonRuntimes", () => {
 		expect(runtime.venvPath).toBe(venvDir);
 		expect(runtime.env.VIRTUAL_ENV).toBe(venvDir);
 		expect(runtime.env.PATH).toBe(`${binDir}${path.delimiter}${usrBin}`);
+	});
+
+	it("refreshes a venv runtime after the session environment changes and keeps its venv layout", () => {
+		stubDiscovery({}, [managedPy]);
+		const settings = Settings.isolated({ "eval.envPassthrough.names": ["KERNEL_SESSION_ID"] });
+		const shell = settings.getShellConfig();
+		const shellConfig = vi.spyOn(settings, "getShellConfig");
+		shellConfig.mockReturnValue({ ...shell, env: { PATH: usrBin, KERNEL_SESSION_ID: "ses_old" } });
+		const previousKey = envPassthroughKey(settings);
+		const [previous] = enumeratePythonRuntimes(work, settingsPythonEnv(settings));
+
+		shellConfig.mockReturnValue({ ...shell, env: { PATH: usrBin, KERNEL_SESSION_ID: "ses_new" } });
+		expect(envPassthroughKey(settings)).not.toBe(previousKey);
+		const [current] = enumeratePythonRuntimes(work, settingsPythonEnv(settings));
+
+		expect(previous.env.KERNEL_SESSION_ID).toBe("ses_old");
+		expect(current.pythonPath).toBe(managedPy);
+		expect(current.env.KERNEL_SESSION_ID).toBe("ses_new");
+		expect(current.env.VIRTUAL_ENV).toBe(managedDir);
+		expect(current.env.PATH).toBe(`${managedBin}${path.delimiter}${usrBin}`);
 	});
 
 	it("expands a home-relative explicit interpreter and resolves a relative one against cwd", () => {
