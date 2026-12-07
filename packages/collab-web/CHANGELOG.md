@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Task cards in shared sessions and HTML exports now show metadata-backed missing-yield warnings without mistaking warning-looking report text for a protocol failure; outcome counts still follow the subagent's exit status ([#16928](https://github.com/can1357/oh-my-pi/pull/16928) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.3.0] - 2026-11-28
 
 ### Added

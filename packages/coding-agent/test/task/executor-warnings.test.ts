@@ -3,6 +3,7 @@ import {
 	type FinalizeSubprocessOutputArgs,
 	finalizeSubprocessOutput,
 	SUBAGENT_WARNING_MISSING_YIELD,
+	SUBAGENT_WARNING_MISSING_YIELD_WAKE,
 	SUBAGENT_WARNING_NULL_YIELD,
 	SUBAGENT_WARNING_SCHEMA_OVERRIDDEN,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -71,6 +72,24 @@ describe("subagent warning injection", () => {
 		const result = finalize({ rawOutput, outputSchema });
 		expect(result.rawOutput).toBe(expected);
 		expect(result.hasYield).toBe(false);
+	});
+
+	it.each([
+		["initial", SUBAGENT_WARNING_MISSING_YIELD],
+		["wake", SUBAGENT_WARNING_MISSING_YIELD_WAKE],
+	] as const)("records %s provenance only when the schema-bound run missed yield", (missingYield, warning) => {
+		for (const rawOutput of ["", "report"]) {
+			const result = finalize({ rawOutput, outputSchema: requiredOk, missingYield });
+			expect(result).toMatchObject({ exitCode: 1, stderr: warning, missingYield });
+			expect(result.rawOutput).toBe(rawOutput ? `${warning}\n\n${rawOutput}` : warning);
+		}
+		const fallback = finalize({ rawOutput: '{"ok":true}', outputSchema: requiredOk, missingYield });
+		expect(fallback).toMatchObject({ exitCode: 0, stderr: "", rawOutput: '{\n  "ok": true\n}' });
+		expect(fallback.missingYield).toBeUndefined();
+
+		const message = finalize({ rawOutput: "plain text notes", missingYield });
+		expect(message).toMatchObject({ exitCode: 0, stderr: "", rawOutput: "plain text notes" });
+		expect(message.missingYield).toBeUndefined();
 	});
 
 	it("does not inject missing-submit warning when execution exits non-zero", () => {

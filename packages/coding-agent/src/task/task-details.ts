@@ -308,6 +308,8 @@ export interface SingleResult {
 	output: string;
 	stderr: string;
 	truncated: boolean;
+	/** A schema-bound child bypassed its required yield protocol. */
+	missingYield?: "initial" | "wake";
 	/**
 	 * Parsed structured completion and validation metadata, when this invocation
 	 * selected an output schema or strict schema mode.

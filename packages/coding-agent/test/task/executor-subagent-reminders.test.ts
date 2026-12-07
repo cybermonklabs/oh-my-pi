@@ -18,6 +18,7 @@ import {
 	SUBAGENT_WARNING_EMPTY_MESSAGE,
 	SUBAGENT_WARNING_MISSING_YIELD,
 } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -319,6 +320,78 @@ describe("runSubprocess", () => {
 		await expect(followUp("subagent-churn", undefined)).rejects.toThrow("was replaced during every install attempt");
 		expect(ensureLive).toHaveBeenCalledTimes(4);
 	});
+
+	it.each([
+		["report", "## Review\n\nThe attestation gate has no blocking findings."],
+		["status only", "Everything verified; writing the report now."],
+	])("preserves a schema-bound %s when reminder replies only refer to it", async (_kind, report) => {
+		const reminderReply = "See the summary above.";
+		let prompts = 0;
+		const session = createMockSession(ctx => {
+			prompts++;
+			stop(ctx, ctx.promptIndex === 1 ? report : reminderReply);
+		});
+
+		const { result } = await run(session, { outputSchema: { type: "object" } });
+		const expected = `${SUBAGENT_WARNING_MISSING_YIELD}\n\n${report}${reminderReply.repeat(3)}`;
+		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+
+		expect(prompts).toBe(4);
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toBe(expected);
+		expect(result.stderr).toBe(SUBAGENT_WARNING_MISSING_YIELD);
+		expect(result.missingYield).toBe("initial");
+		expect(summary).toContain('status="failed (exit 1)"');
+		expect(summary).toContain('missing-yield="initial"');
+		expect(summary).toContain(`<output>\n${expected}\n</output>`);
+	});
+
+	it.each([
+		["line cap", "finding\n".repeat(5001)],
+		["byte cap", "x".repeat(500_001)],
+	])("keeps the missing-yield warning in a %s result", async (_kind, report) => {
+		const session = createMockSession(ctx => {
+			stop(ctx, ctx.promptIndex === 1 ? report : "See the summary above.");
+		});
+		const { result } = await run(session, { outputSchema: { type: "object" } });
+		const summary = formatTaskResultSummary(result, { totalDurationMs: result.durationMs });
+
+		expect(result.exitCode).toBe(1);
+		expect(result.truncated).toBe(true);
+		expect(result.missingYield).toBe("initial");
+		expect(result.output.startsWith(SUBAGENT_WARNING_MISSING_YIELD)).toBe(true);
+		expect(summary).toContain(SUBAGENT_WARNING_MISSING_YIELD);
+	});
+
+	it("returns only the warning line for an empty schema-bound report", async () => {
+		const session = createMockSession(ctx => stop(ctx, ""));
+		const { result } = await run(session, { outputSchema: { type: "object" } });
+		expect(result).toMatchObject({
+			exitCode: 1,
+			output: SUBAGENT_WARNING_MISSING_YIELD,
+			stderr: SUBAGENT_WARNING_MISSING_YIELD,
+			missingYield: "initial",
+			truncated: false,
+		});
+	});
+
+	it.each(["yielded", "message"] as const)(
+		"does not infer missing-yield provenance from a warning-looking %s report",
+		async kind => {
+			const report = `${SUBAGENT_WARNING_MISSING_YIELD}\n\n${"x".repeat(500_001)}`;
+			const session = createMockSession(ctx => {
+				stop(ctx, report);
+				if (kind === "yielded") ctx.emit(yieldOk(report));
+			});
+			const { result } = await run(session, kind === "yielded" ? { outputSchema: { type: "string" } } : {});
+
+			expect(result.exitCode).toBe(0);
+			expect(result.stderr).toBe("");
+			expect(result.truncated).toBe(true);
+			expect(result.missingYield).toBeUndefined();
+			expect(result.output.startsWith(SUBAGENT_WARNING_MISSING_YIELD)).toBe(false);
+		},
+	);
 
 	it("returns the final message verbatim, with no yield tool or reminders, when unstructured", async () => {
 		const report = "## Summary\nAuth lives in `src/auth.ts:10-40`.";

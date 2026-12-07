@@ -128,6 +128,39 @@ it("renders batch tasks and numbered steps and labels an unnamed flat spawn by i
 	expect(flat).not.toContain("Then more");
 });
 
+it.each([
+	["initial", "SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders."],
+	["wake", "SYSTEM WARNING: Structured subagent replied without calling yield."],
+] as const)("renders metadata-backed %s warnings and counts the real exit status", (missingYield, warning) => {
+	for (const exitCode of [0, 1]) {
+		const output = exitCode === 0 ? `${warning}\n\nreport` : warning;
+		const html = render("task", {
+			result: result({
+				results: [{ id: missingYield, agent: "task", exitCode, output, missingYield }],
+				totalDurationMs: 1,
+			}),
+		});
+		expect(html).toContain("tv-note--warn");
+		expect(html).toContain(warning);
+		expect(html.split(warning).length - 1).toBe(1);
+		expect(html).toContain(exitCode === 0 ? "1 succeeded" : "1 failed");
+		expect(html).not.toContain(exitCode === 0 ? "1 failed" : "1 succeeded");
+	}
+});
+
+it("leaves warning-looking task report text alone without provenance", () => {
+	const warning = "SYSTEM WARNING: Subagent exited without calling yield tool after 3 reminders.";
+	const html = render("task", {
+		result: result({
+			results: [{ id: "yielded", agent: "task", exitCode: 0, output: `${warning}\n\nordinary yielded report` }],
+			totalDurationMs: 1,
+		}),
+	});
+	expect(html).not.toContain("tv-note--warn");
+	expect(html).toContain(warning);
+	expect(html).toContain("1 succeeded");
+});
+
 it("outlines pending ask fields by legend and falls back to result text if no answers arrive", () => {
 	const html = `<form>
 <fieldset><legend>Storage</legend><input type="radio" name="db" value="sqlite"><input type="radio" name="db" value="pg"></fieldset>
