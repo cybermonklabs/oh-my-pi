@@ -145,8 +145,9 @@ impl Relay {
 	fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
 		for _ in 0..BURST {
 			let pending = self.text.len().max(self.raw_len);
-			// Settle each handed-off chunk before another write or flush;
-			// meanwhile the next source chunk may still be read.
+			// The chunk the sink's writer thread took last is out before the
+			// next bytes go, or the flush: its failure is a refusal. While
+			// it is written the relay goes on reading.
 			match self.settle(cx) {
 				Poll::Ready(Ok(())) => {},
 				Poll::Ready(Err(_)) => return self.refused(),

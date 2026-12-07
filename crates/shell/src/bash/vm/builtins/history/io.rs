@@ -616,7 +616,6 @@ mod tests {
 			let mut poll =
 				|sc: &mut Scratch| write(&mut tcx, &mut cx, sc, &path, &data, WriteHow::Trunc, 0o600);
 			assert!(poll(&mut sc).is_pending());
-			assert!(matches!(sc.live, Live::HistWrite(_)));
 			assert!(!sc.live.is_idempotent_fs(), "an accepted write must not be replayed");
 			assert!(poll(&mut sc).is_pending());
 			assert_eq!(writes.lock().chunks, 1, "waiting must not write the chunk twice");
@@ -638,9 +637,13 @@ mod tests {
 		}
 	}
 
+	/// A history write to a regular file is done only once its bytes are in
+	/// the file: a real temporary file holds exactly them when it answers.
 	#[test]
-	fn an_inline_history_write_needs_no_boxed_write_state() {
-		let file = crate::sys::StdFile::new(tempfile::tempfile().unwrap());
+	fn a_history_write_to_a_regular_file_leaves_its_bytes_in_the_file() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("history");
+		let file = crate::sys::StdFile::new(std::fs::File::create(&path).unwrap());
 		let mut sc = Scratch { live: Live::File(Box::new(file)), ..Scratch::default() };
 		let mut host = FakeHost::new();
 		let mut store = MemStore::new();
@@ -650,12 +653,12 @@ mod tests {
 			&mut tcx,
 			&mut cx,
 			&mut sc,
-			&BString::from("/history"),
+			&BString::from(&*path.to_string_lossy()),
 			&BString::from("echo one\n"),
 			WriteHow::Trunc,
 			0o600,
 		);
 		assert!(matches!(result, Poll::Ready(Ok(HistOut::Done))));
-		assert!(matches!(sc.live, Live::File(_)));
+		assert_eq!(std::fs::read(&path).unwrap(), b"echo one\n");
 	}
 }

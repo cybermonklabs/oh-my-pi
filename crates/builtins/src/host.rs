@@ -4473,7 +4473,7 @@ mod testing {
 		let tree = tempfile::tempdir().unwrap();
 		std::fs::write(tree.path().join("f"), "hit\n").unwrap();
 		let mut invocation = Invocation::new(
-			argv.iter().map(|arg| (*arg).to_owned()).collect(),
+			argv.iter().map(OsString::from).collect(),
 			tree.path().to_path_buf(),
 			omp_vfs::Fs::native(),
 		);
