@@ -443,6 +443,40 @@ describe("RelayBridge tab grouping", () => {
 		expect(groups).toHaveLength(1);
 		expect(groups[0]!.tabIds).toEqual([1]);
 	});
+
+	// B9 — Source-derived prediction, not a run: the answer-before-own-update guard passes at 30f6bae0, but the
+	// final no-regroup assertion fails with tab 2. bridge.ts:1966-1971 accepts the answer after the opt-out update;
+	// :1813-1816 missed that opt-out while grouped was false, so reconnect resets grouped (:630) and groups again (:885).
+	// Scripted FakeExtSocket schedule: first answer before its own update, then ordinary concurrency while
+	// chrome.tabGroups.update runs (background.ts:158): the user moves the second tab out before the answer.
+	// This does not assume Chrome reorders an answer. Predicted at the fix head: both orders preserve the opt-out.
+	it("keeps a group answer before its own update but preserves a user opt-out before the answer", async () => {
+		const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
+		const ext = new FakeExtSocket();
+		connect(bridge, ext, [tab({ tabId: 1 }), tab({ tabId: 2 })]);
+		await driveTab(bridge, ext, new FakeCdpSocket(), 1);
+		// No group update has arrived yet: accepting this answer must keep grouped and ompGroupId.
+		ack(bridge, ext, "group", { grouped: { "1": 42 } });
+		await flush();
+		bridge.extMessage(ext, JSON.stringify({ t: "tabUpdated", tab: tab({ tabId: 1, groupId: 42 }) }));
+		bridge.extMessage(ext, JSON.stringify({ t: "tabUpdated", tab: tab({ tabId: 1, groupId: -1 }) }));
+		bridge.extClosed(ext);
+		const next = new FakeExtSocket();
+		connect(bridge, next, [tab({ tabId: 1 }), tab({ tabId: 2 })], [1]);
+		expect(next.rpcs("group")).toEqual([]);
+		// The next tab is moved out while the group RPC still waits for tabGroups.update.
+		await driveTab(bridge, next, new FakeCdpSocket(), 2);
+		expect(next.pending("group").map(rpc => rpc.tabIds)).toEqual([[2]]);
+		bridge.extMessage(next, JSON.stringify({ t: "tabUpdated", tab: tab({ tabId: 2, groupId: 43 }) }));
+		bridge.extMessage(next, JSON.stringify({ t: "tabUpdated", tab: tab({ tabId: 2, groupId: -1 }) }));
+		ack(bridge, next, "group", { grouped: { "2": 43 } });
+		await flush();
+		// Reconnect before any further update could reveal the missed opt-out.
+		bridge.extClosed(next);
+		const reconnected = new FakeExtSocket();
+		connect(bridge, reconnected, [tab({ tabId: 1 }), tab({ tabId: 2 })], [1, 2]);
+		expect(reconnected.rpcs("group").map(rpc => rpc.tabIds)).toEqual([]);
+	});
 });
 
 describe("RelayBridge child targets", () => {
@@ -1493,8 +1527,48 @@ describe("RelayBridge events a socket sends before its hello", () => {
 		expect(ext.closed).toBeTrue();
 		expect(logged).toContainEqual(["closing extension socket", { reason: "1000 events and no hello" }]);
 		// A hello the extension sent before it learned of the close applies none of what the socket sent before it.
+		// Overflow is terminal for this socket: the late hello must not be adopted.
 		bridge.extMessage(ext, uncountedHello([tab({ tabId: 1 })]));
-		expect(bridge.listTargets().map(target => target.id)).toEqual([pageId(1)]);
+		expect(bridge.listTargets().map(target => target.id)).toEqual([]);
+	});
+
+	// B7 — Source-derived prediction, not a run: at 30f6bae0 the not-ready assertion fails. bridge.ts:704 starts
+	// another early buffer after overflow, and :646-648 still adopts a late hello. Injected FakeExtSocket frames
+	// fill the 1,000-event bound, overflow it, then send more events and a hello before extClosed runs.
+	// Predicted at the fix head: the later frames, hello included, are rejected, and only one overflow is logged.
+	it("rejects further events and a late hello from a socket closed for early-event overflow", () => {
+		const logged: string[] = [];
+		const bridge = new RelayBridge({ log: message => logged.push(message) });
+		const ext = new FakeExtSocket();
+		bridge.extConnected(ext);
+		const event = JSON.stringify({ t: "cdpEvent", tabId: 1, method: "Page.frameNavigated", params: {} });
+		for (let sent = 0; sent < 1_000; sent++) bridge.extMessage(ext, event);
+		expect(ext.closed).toBeFalse();
+		bridge.extMessage(ext, event);
+		expect(ext.closed).toBeTrue();
+		bridge.extMessage(ext, JSON.stringify({ t: "tabCreated", tab: tab({ tabId: 2 }) }));
+		// A second full burst must not start another buffer or close the same socket for overflow again.
+		for (let sent = 0; sent < 1_000; sent++) bridge.extMessage(ext, event);
+		bridge.extMessage(ext, JSON.stringify({ t: "tabCreated", tab: tab({ tabId: 3 }) }));
+		bridge.extMessage(
+			ext,
+			JSON.stringify({
+				t: "hello",
+				userAgent: "test",
+				browserVersion: "Chrome/151.0.0.0",
+				discardedTabsProtocol: 1,
+				tabs: [tab({ tabId: 1 })],
+				attachedTabIds: [],
+				tabEventsBeforeSnapshot: 1,
+			}),
+		);
+		expect(bridge.ready).toBeFalse();
+		expect(bridge.listTargets()).toEqual([]);
+		expect(logged.filter(message => message === "closing extension socket")).toHaveLength(1);
+		bridge.extClosed(ext);
+		const fresh = new FakeExtSocket();
+		connect(bridge, fresh, [tab({ tabId: 4 })]);
+		expect(bridge.listTargets().map(target => target.id)).toEqual([pageId(4)]);
 	});
 });
 
