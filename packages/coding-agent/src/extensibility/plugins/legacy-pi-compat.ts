@@ -12,6 +12,7 @@ import {
 	getLegacyPiExtensionCacheDbPath,
 	isCompiledBinary,
 	isRecord,
+	isStringList,
 	logger,
 	openSqliteDatabaseSync,
 	stripWindowsExtendedLengthPathPrefix,
@@ -126,7 +127,10 @@ interface ScopedAstNode {
 	/** The node that holds this one, under `parentKey`; null for the root. */
 	readonly parent: StructuralAstNode | null;
 	readonly parentKey: string | null;
-	/** Inside a binding or assignment pattern, where a name is written, not read ({@link isPatternChild}). */
+	/**
+	 * Inside a binding or assignment pattern, where a name is written, not read
+	 * ({@link isPatternChild}); a walk without names leaves it false.
+	 */
 	readonly inPattern: boolean;
 }
 
@@ -396,7 +400,8 @@ function scopeForChild(
  * Scope frames are fully populated before selected nodes are returned, so
  * hoisted and TDZ bindings behave independently of textual declaration order.
  * With `trackNames`, each scope also lists every name it declares, so that
- * {@link bindingScopeOf} resolves an identifier to its declaration.
+ * {@link bindingScopeOf} resolves an identifier to its declaration, and each
+ * node tells whether it is inside a pattern.
  */
 function collectScopedAstNodes(
 	root: unknown,
@@ -446,7 +451,7 @@ function collectScopedAstNodes(
 		for (const key in item.node) {
 			if (isAstMetadataKey(key)) continue;
 			const childScope = activeScope ? scopeForChild(item.node, key, item.scope, activeScope) : null;
-			const childInPattern = isPatternChild(item.node, key, item.inPattern);
+			const childInPattern = trackNames && isPatternChild(item.node, key, item.inPattern);
 			const value = item.node[key];
 			if (Array.isArray(value)) {
 				for (const element of value) {
@@ -493,18 +498,15 @@ function scopeHasBinding(scope: BindingScope, binding: number): boolean {
 	return false;
 }
 
-/** The scope whose declaration of `name` an identifier in `scope` refers to, as Babel binds it; null for a global. */
-function bindingScopeOf(scope: BindingScope, name: string): BindingScope | null {
+/**
+ * The scope whose declaration of `name` an identifier in `scope` refers to;
+ * null for a global. `declared` names the set of each scope to read: `names`,
+ * as Babel binds the file, or `valueNames`, as the file runs, where no erased
+ * declaration binds a name.
+ */
+function bindingScopeOf(scope: BindingScope, name: string, declared: "names" | "valueNames"): BindingScope | null {
 	for (let current: BindingScope | null = scope; current; current = current.parent) {
-		if (current.names?.has(name)) return current;
-	}
-	return null;
-}
-
-/** As {@link bindingScopeOf}, for the file as it runs, where no erased declaration binds a name. */
-function runtimeBindingScopeOf(scope: BindingScope, name: string): BindingScope | null {
-	for (let current: BindingScope | null = scope; current; current = current.parent) {
-		if (current.valueNames?.has(name)) return current;
+		if (current[declared]?.has(name)) return current;
 	}
 	return null;
 }
@@ -587,19 +589,25 @@ function staticMemberPropertyName(node: StructuralAstNode): string | null {
 	return null;
 }
 
-/** Whether a node type holds a value: no TypeScript node does, except those that wrap a value expression. */
-function isValueHolderType(type: unknown): boolean {
+/** A TypeScript expression that wraps a value and erases to it: `x as T`, `x satisfies T`, `x!`, `<T>x` and `f<T>`. */
+function isErasedValueWrapper(type: unknown): boolean {
 	switch (type) {
 		case "TSAsExpression":
 		case "TSSatisfiesExpression":
 		case "TSNonNullExpression":
 		case "TSTypeAssertion":
 		case "TSInstantiationExpression":
-		case "TSExportAssignment":
 			return true;
 		default:
-			return typeof type !== "string" || !type.startsWith("TS");
+			return false;
 	}
+}
+
+/** Whether a node type holds a value: no TypeScript node does, except those that wrap a value expression. */
+function isValueHolderType(type: unknown): boolean {
+	return (
+		isErasedValueWrapper(type) || type === "TSExportAssignment" || typeof type !== "string" || !type.startsWith("TS")
+	);
 }
 
 /**
@@ -611,10 +619,7 @@ function isValueReference({ parent, parentKey, inPattern }: ScopedAstNode): bool
 	if (!parent || inPattern) return false;
 	switch (parentKey) {
 		case "property":
-			return (
-				(parent.type === "MemberExpression" || parent.type === "OptionalMemberExpression") &&
-				parent.computed === true
-			);
+			return isMemberNode(parent) && parent.computed === true;
 		case "key":
 			return parent.computed === true;
 		case "id":
@@ -749,15 +754,7 @@ function callArgumentOrSelf(node: StructuralAstNode | null): StructuralAstNode |
 function isDirectEval(call: StructuralAstNode): boolean {
 	if (call.type !== "CallExpression") return false;
 	let callee = asAstNode(call.callee);
-	while (
-		callee?.type === "TSAsExpression" ||
-		callee?.type === "TSSatisfiesExpression" ||
-		callee?.type === "TSNonNullExpression" ||
-		callee?.type === "TSTypeAssertion" ||
-		callee?.type === "TSInstantiationExpression"
-	) {
-		callee = asAstNode(callee.expression);
-	}
+	while (callee && isErasedValueWrapper(callee.type)) callee = asAstNode(callee.expression);
 	return isIdentifier(callee, "eval");
 }
 
@@ -1028,7 +1025,7 @@ class RequireSources {
 
 	/** The scope whose declaration of `name` an identifier in `scope` refers to, in this reading. */
 	#scopeOf(scope: BindingScope, name: string): BindingScope | null {
-		return this.#atRunTime ? runtimeBindingScopeOf(scope, name) : bindingScopeOf(scope, name);
+		return bindingScopeOf(scope, name, this.#atRunTime ? "valueNames" : "names");
 	}
 
 	#binding(scope: BindingScope, name: string): BindingSource {
@@ -1249,6 +1246,9 @@ function collectExtensionSpecifierReferences(
 	let leavesNodeModule = false;
 	// The function each recorded `require()` invokes: those calls leave no `require` unfollowed.
 	const recordedCallees = new Set<StructuralAstNode>();
+	// The local name of each specifier of an `export … from`, which names an
+	// export of that other module, not a binding of this one.
+	const reexportedLocals = new Set<StructuralAstNode>();
 	const record = (kind: ExtensionSpecifierReference["kind"], literal: unknown): boolean => {
 		const node = asAstNode(literal);
 		if (
@@ -1284,8 +1284,10 @@ function collectExtensionSpecifierReferences(
 					// `export { imported as name } from "source"`; `export * as name from` names its own.
 					for (const value of nodeArray(node, "specifiers") ?? []) {
 						const specifier = asAstNode(value);
+						const local = asAstNode(specifier?.local);
+						if (local) reexportedLocals.add(local);
 						const name = moduleExportName(asAstNode(specifier?.exported));
-						const imported = moduleExportName(asAstNode(specifier?.local));
+						const imported = moduleExportName(local);
 						if (name === null) continue;
 						if (specifier?.type === "ExportSpecifier" && imported !== null && isGraphFileSpecifier(from.value)) {
 							reexports.push({ name, source: from.value, imported });
@@ -1439,12 +1441,12 @@ function collectExtensionSpecifierReferences(
 				if (isImportMeta(node) && !isOnlyInspected(parent, parentKey)) escapesRequire = true;
 				continue;
 			case "Identifier": {
-				if (typeof node.name !== "string") continue;
+				if (typeof node.name !== "string" || reexportedLocals.has(node)) continue;
 				// The CommonJS wrapper's `module`, and its `arguments` outside every
 				// function but arrows, carry its `require`.
 				const isHolder =
 					(node.name === "module" || (node.name === "arguments" && argumentsScopeOf(scope).parent === null)) &&
-					!runtimeBindingScopeOf(scope, node.name);
+					!bindingScopeOf(scope, node.name, "valueNames");
 				if ((!isHolder && !followedNames.has(node.name)) || !isValueReference(scoped)) continue;
 				if (isHolder) {
 					if (!isOnlyInspected(parent, parentKey)) escapesRequire = true;
@@ -1514,26 +1516,13 @@ function collectExtensionSpecifierReferences(
 }
 
 const EXTENSION_PARSE_CACHE_SCHEMA_VERSION = 3;
-// Part of every cache key: a change to what the analysis records for the same
-// source, a field or what one means, moves it, so an analysis cached under an
-// earlier rule is never read back. Unlike the schema version, it keeps the table,
-// its columns and the rows that other omp versions sharing the cache still read
-// under their own keys. The `references` column stores every field of
-// {@link ExtensionSourceReferences}.
-// Revision 1 records `createRequire` calls bound to the module itself, and their
-// `#imports` targets (keys before it had no revision). Revision 2 records the
-// calls through a stored `createRequire`, only factories imported from
-// `node:module`, its `createRequire` and `node:module` values and
-// `import.meta.require` reads, its exports and imported calls, and whether a
-// `require` of the module leaves the analysis. Revision 3 reads an ambient
-// declaration or a type-only import of a name as Babel binds it for the
-// references, and as erased for `declaresRequire` and `escapesRequire`.
-// Revision 4 records no reference for a call through a `createRequire` of
-// another base, only each legacy host package such a call names
-// (`hostRequires`), and marks each `createRequire` call whose base is another
-// file. Revision 5 counts a direct `eval` as a `require` of the module that
-// leaves the analysis (`escapesRequire`).
-const EXTENSION_SOURCE_ANALYSIS_REVISION = 5;
+// Part of every cache key, raised by one whenever what the analysis records
+// for the same source changes (a field, or what one means), so that an
+// analysis cached under an earlier rule is never read back. Unlike the schema
+// version, it keeps the table, its columns and the rows that other omp
+// versions sharing the cache still read under their own keys. The
+// `references` column stores every field of {@link ExtensionSourceReferences}.
+const EXTENSION_SOURCE_ANALYSIS_REVISION = 6;
 const CREATE_EXTENSION_PARSE_CACHE_TABLE =
 	"CREATE TABLE IF NOT EXISTS extension_parse_cache (cache_key TEXT PRIMARY KEY, source_type TEXT NOT NULL, [references] TEXT NOT NULL, commonjs_syntax INTEGER NOT NULL)";
 const EXTENSION_PARSE_CACHE_MAX_BYTES = 8 * 1024 * 1024;
@@ -1653,8 +1642,6 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 		} = stored;
 		const isSpan = (value: unknown): boolean =>
 			isRecord(value) && typeof value.start === "number" && typeof value.end === "number";
-		const isNameList = (value: unknown): value is string[] =>
-			Array.isArray(value) && value.every(name => typeof name === "string");
 		if (
 			!Array.isArray(references) ||
 			!references.every(
@@ -1674,7 +1661,7 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 			) ||
 			!Array.isArray(importMetaRequires) ||
 			!importMetaRequires.every(isSpan) ||
-			!isNameList(exportedRequires) ||
+			!isStringList(exportedRequires) ||
 			!Array.isArray(reexports) ||
 			!reexports.every(
 				reexport =>
@@ -1683,8 +1670,8 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 					typeof reexport.source === "string" &&
 					typeof reexport.imported === "string",
 			) ||
-			!isNameList(starReexports) ||
-			!isNameList(localExports) ||
+			!isStringList(starReexports) ||
+			!isStringList(localExports) ||
 			!Array.isArray(importedCalls) ||
 			!importedCalls.every(
 				call =>
@@ -1693,7 +1680,7 @@ function parseCachedAnalysis(row: ExtensionParseCacheRow): ExtensionSourceAnalys
 					typeof call.name === "string" &&
 					typeof call.specifier === "string",
 			) ||
-			!isNameList(hostRequires) ||
+			!isStringList(hostRequires) ||
 			typeof declaresRequire !== "boolean" ||
 			typeof escapesRequire !== "boolean"
 		) {
@@ -1725,28 +1712,11 @@ function writeExtensionSourceAnalysis(cacheKey: string, analysis: ExtensionSourc
 		.then(() => {
 			const db = getExtensionParseCacheDb();
 			if (!db) return;
-			// The `references` column holds every recorded list of the analysis.
+			// The `references` column holds every other field of the analysis.
+			const { sourceType, hasCommonJsSyntax, ...stored } = analysis;
 			db.run(
 				"INSERT OR REPLACE INTO extension_parse_cache (cache_key, source_type, [references], commonjs_syntax) VALUES (?, ?, ?, ?)",
-				[
-					cacheKey,
-					analysis.sourceType,
-					JSON.stringify({
-						references: analysis.references,
-						createRequireCallees: analysis.createRequireCallees,
-						factoryValues: analysis.factoryValues,
-						importMetaRequires: analysis.importMetaRequires,
-						exportedRequires: analysis.exportedRequires,
-						reexports: analysis.reexports,
-						starReexports: analysis.starReexports,
-						localExports: analysis.localExports,
-						importedCalls: analysis.importedCalls,
-						hostRequires: analysis.hostRequires,
-						declaresRequire: analysis.declaresRequire,
-						escapesRequire: analysis.escapesRequire,
-					}),
-					analysis.hasCommonJsSyntax ? 1 : 0,
-				],
+				[cacheKey, sourceType, JSON.stringify(stored), hasCommonJsSyntax ? 1 : 0],
 			);
 			const count =
 				db.query<{ count: number }, []>("SELECT count(*) AS count FROM extension_parse_cache").get()?.count ?? 0;
@@ -2382,6 +2352,15 @@ function untaggedLoadSpecifiers(
 }
 
 /**
+ * The tag of the load to which a rewrite binds the module's `node:module` and
+ * `createRequire` ({@link bindFactories}): that of its relative imports, else
+ * that of the load it serves.
+ */
+function factoryBindingTag(tags: GraphSpecifierTags): string | null | undefined {
+	return tags.relative ?? tags.load;
+}
+
+/**
  * What a rewrite binds: the module's imports of `node:module`, its
  * `createRequire` calls, and its `createRequire` and `node:module` values.
  */
@@ -2673,7 +2652,7 @@ function rewriteLegacyExtensionSource(
 	for (const pin of pinSpecifiers(resolveExtensionSpecifierTargets(analysis, importerPath, false, sources), tags)) {
 		edits.push(specifierEdit(pin, pin.replacement));
 	}
-	edits.push(...bindFactories(source, importerPath, analysis, tags.relative ?? tags.load));
+	edits.push(...bindFactories(source, importerPath, analysis, factoryBindingTag(tags)));
 	if (tags.load !== undefined) edits.push(...bindModuleRequire(source, importerPath, tags.load, analysis));
 	return applySourceEdits(source, edits);
 }
@@ -2716,15 +2695,6 @@ function toGraphImportSpecifier(resolvedPath: string, mtimeTag: string | null, m
 		return url.pathToFileURL(stripWindowsExtendedLengthPathPrefix(resolvedPath)).href;
 	}
 	return withLoadTag(stripWindowsExtendedLengthPathPrefix(resolvedPath), mtimeTag, mark);
-}
-
-function pathExists(p: string): boolean {
-	try {
-		fs.statSync(p);
-		return true;
-	} catch {
-		return false;
-	}
 }
 
 function hasSourceModuleExtension(p: string): boolean {
@@ -2798,7 +2768,7 @@ function resolvePackageSourceTarget(packageRoot: string, targetPath: string): st
 
 function resolvePackageFileTarget(packageRoot: string, targetPath: string): string | null {
 	const candidate = path.resolve(targetPath);
-	if (!isPathInsideRoot(path.resolve(packageRoot), candidate) || !pathExists(candidate)) {
+	if (!isPathInsideRoot(path.resolve(packageRoot), candidate) || !fs.existsSync(candidate)) {
 		return null;
 	}
 	const resolved = realpathOrSelf(candidate);
@@ -2818,7 +2788,7 @@ function findPackageRoot(importerPath: string): string | null {
 			break;
 		}
 		visited.push(dir);
-		if (pathExists(path.join(dir, "package.json"))) {
+		if (fs.existsSync(path.join(dir, "package.json"))) {
 			root = dir;
 			break;
 		}
@@ -2999,7 +2969,7 @@ function findNodePackageRootUncached(packageName: string, importerPath: string):
 	let dir = path.dirname(importerPath);
 	while (true) {
 		const candidate = path.join(dir, "node_modules", packageName);
-		if (pathExists(path.join(candidate, "package.json"))) {
+		if (fs.existsSync(path.join(candidate, "package.json"))) {
 			return candidate;
 		}
 		const workspaceMember = findWorkspaceMemberPackageRoot(dir, packageName);
@@ -3028,7 +2998,7 @@ function findNodePackageRootUncached(packageName: string, importerPath: string):
  * explicitly installed copy still shadows the workspace member.
  */
 function findWorkspaceMemberPackageRoot(dir: string, packageName: string): string | null {
-	if (!pathExists(path.join(dir, "package.json"))) {
+	if (!fs.existsSync(path.join(dir, "package.json"))) {
 		return null;
 	}
 	const manifest = readPackageManifest(dir);
@@ -3772,7 +3742,7 @@ function pinGraphCommonJsSource(
 	return {
 		source: applySourceEdits(source, [
 			...replacements.map(pin => specifierEdit(pin, pin.replacement)),
-			...bindFactories(source, modulePath, bindings, tags.relative ?? tags.load),
+			...bindFactories(source, modulePath, bindings, factoryBindingTag(tags)),
 		]),
 		specifierTargets: new Map(replacements.map(reference => [specifierTargetKey(reference), reference.replacement])),
 	};
@@ -4052,8 +4022,14 @@ const untaggedEvaluationKeys = new Map<string, "plain" | "marked">();
  */
 const taggedPlainPaths = new Set<string>();
 
-/** Bun's `require.cache`, one object for the process ({@link plainPathRecord}). */
+/** Bun's `require.cache`, one object for the process ({@link bunRequireCacheOf}). */
 let bunRequireCache: NodeJS.Require["cache"] | undefined;
+
+/** Bun's `require.cache`, which lists each ES module record too, by its key ({@link getCommonJsRequireCache}). */
+function bunRequireCacheOf(): NodeJS.Require["cache"] {
+	bunRequireCache ??= createRequire(import.meta.url).cache;
+	return bunRequireCache;
+}
 
 /**
  * The `require.cache` entry of the plain path of the graph file at
@@ -4063,8 +4039,7 @@ let bunRequireCache: NodeJS.Require["cache"] | undefined;
  */
 function plainPathRecord(realPath: string): NodeJS.Module | undefined {
 	if (isBundledVirtualSpecifier(realPath)) return undefined;
-	bunRequireCache ??= createRequire(import.meta.url).cache;
-	return bunRequireCache[stripWindowsExtendedLengthPathPrefix(realPath)];
+	return bunRequireCacheOf()[stripWindowsExtendedLengthPathPrefix(realPath)];
 }
 
 /**
@@ -4076,12 +4051,12 @@ function plainPathRecord(realPath: string): NodeJS.Module | undefined {
  */
 function setPlainPathRecord(realPath: string, record: NodeJS.Module | undefined): void {
 	if (isBundledVirtualSpecifier(realPath)) return;
-	bunRequireCache ??= createRequire(import.meta.url).cache;
+	const cache = bunRequireCacheOf();
 	const key = stripWindowsExtendedLengthPathPrefix(realPath);
 	if (record) {
-		bunRequireCache[key] = record;
+		cache[key] = record;
 	} else {
-		delete bunRequireCache[key];
+		delete cache[key];
 	}
 }
 
@@ -4136,12 +4111,14 @@ function isEsModuleRecord(record: NodeJS.Module | undefined): boolean {
 }
 
 /**
- * The real path of the graph file whose `module.exports` the hook served as
+ * The real paths of the graph files whose `module.exports` the hook served as
  * the default export of an object module ({@link serveGraphCommonJsModule}),
  * by that `module.exports`, every one it served: the namespace of such an
  * object module holds it as its default ({@link isCommonJsPlainPathRecord}).
+ * One object can be the `module.exports` of several files, as it is where a
+ * file's `module.exports` is what its `require()` of another file returned.
  */
-const servedCommonJsExports = new WeakMap<object, string>();
+const servedCommonJsExports = new WeakMap<object, Set<string>>();
 
 /**
  * Each primitive `module.exports` that the hook served as the default export
@@ -4177,7 +4154,7 @@ function isCommonJsPlainPathRecord(realPath: string, record: NodeJS.Module | und
 		return false;
 	}
 	return isObjectValue(moduleExports)
-		? servedCommonJsExports.get(moduleExports) === realPath
+		? servedCommonJsExports.get(moduleExports)?.has(realPath) === true
 		: servedCommonJsPrimitives.get(realPath)?.has(moduleExports) === true;
 }
 
@@ -4460,6 +4437,8 @@ function graphRequireCall(
 		if (load && isNodeModuleName(specifier)) {
 			return loadNodeModule(nativeRequire(specifier), load);
 		}
+		// A builtin is no file, so no graph file.
+		if (isBuiltin(specifier)) return nativeRequire(specifier);
 		const loaderResolved = basePath === undefined ? null : resolveFromBase(specifier, basePath);
 		if (loaderResolved !== null && isBundledVirtualSpecifier(loaderResolved)) {
 			return bundledCommonJsHostModule(loaderResolved);
@@ -4763,6 +4742,8 @@ function realpathOrSelf(p: string): string {
 		// A missing path keeps its own spelling.
 	}
 	realpathCache.set(p, resolved);
+	// A real path is its own real path.
+	if (resolved !== p) realpathCache.set(resolved, resolved);
 	return resolved;
 }
 
@@ -5363,7 +5344,7 @@ async function prepareGraphCommonJsModule(
 }
 
 /** The transpilers that scan a module's exports, by loader ({@link exportsDefault}). */
-const exportScanners = new Map<string, Bun.Transpiler>();
+const exportScanners = new Map<string, Bun.Transpiler>([["ts", commonJsTypeScriptTranspiler]]);
 
 /** Whether the module at `modulePath`, as it is on disk now, has a default export. */
 function exportsDefault(modulePath: string): boolean {
@@ -5377,18 +5358,30 @@ function exportsDefault(modulePath: string): boolean {
 }
 
 /**
- * A module that re-exports `specifier`, another key of the ES module at
- * `sourcePath`, so that it shares that key's record and evaluates nothing of
- * its own. It re-exports the default export too, where the file has one: Bun
- * refuses `export { default } from` a module that has none. While the
- * re-exported record waits at its top-level `await`, a `require()` of this
- * one gets Bun's own refusal of a module that waits, as a native `require()`
- * of a waiting module does, and makes no record.
+ * A module that re-exports the key of the ES module at `sourcePath` that
+ * `tag` and `mark` give ({@link toGraphImportSpecifier}), so that it shares
+ * that key's record and evaluates nothing of its own. It re-exports the
+ * default export too, where that record has one: Bun refuses
+ * `export { default } from` a module that has none. A record that the key
+ * holds already keeps the exports of the version that it evaluated, which an
+ * edit since can have changed on disk, so its namespace tells: Bun lists it
+ * in `require.cache`, a marked or tagged key's under the specifier itself.
+ * With none, the file as it is on disk now tells, which the key then
+ * evaluates. While the re-exported record waits at its top-level `await`, a
+ * `require()` of this one gets Bun's own refusal of a module that waits, as a
+ * native `require()` of a waiting module does, and makes no record.
  */
-function serveReexport(sourcePath: string, specifier: string): { contents: string; loader: "js" } {
+function serveReexport(
+	sourcePath: string,
+	tag: string | null,
+	mark?: ExtensionModuleKind,
+): { contents: string; loader: "js" } {
+	const specifier = toGraphImportSpecifier(sourcePath, tag, mark);
+	const record = tag || mark ? bunRequireCacheOf()[specifier] : plainPathRecord(realpathOrSelf(sourcePath));
+	const hasDefault = record && isEsModuleRecord(record) ? "default" in record.exports : exportsDefault(sourcePath);
 	const key = JSON.stringify(specifier);
 	const lines = [`export * from ${key};`];
-	if (exportsDefault(sourcePath)) lines.push(`export { default } from ${key};`);
+	if (hasDefault) lines.push(`export { default } from ${key};`);
 	return { contents: lines.join("\n"), loader: "js" };
 }
 
@@ -5417,7 +5410,7 @@ function serveReexport(sourcePath: string, specifier: string): { contents: strin
 function serveOwnModulePlainPath(sourcePath: string): { contents: string; loader: "js" } {
 	const tagging = inFlightLoadTagging(sourcePath);
 	if (tagging) taggedPlainPaths.add(realpathOrSelf(sourcePath));
-	return serveReexport(sourcePath, toGraphImportSpecifier(sourcePath, tagging?.tag ?? null, "esm"));
+	return serveReexport(sourcePath, tagging?.tag ?? null, "esm");
 }
 
 /**
@@ -5443,10 +5436,7 @@ function untaggedKeyReexport(served: ServedGraphModule): { contents: string; loa
 	if (ownGraphModules.has(realPath)) {
 		if (plainPathModules.has(realPath)) {
 			if (evaluated !== undefined && evaluated !== key) {
-				return serveReexport(
-					served.sourcePath,
-					toGraphImportSpecifier(served.sourcePath, null, evaluated === "marked" ? "esm" : undefined),
-				);
+				return serveReexport(served.sourcePath, null, evaluated === "marked" ? "esm" : undefined);
 			}
 		} else if (!served.mark) {
 			return serveOwnModulePlainPath(served.sourcePath);
@@ -5467,13 +5457,11 @@ function untaggedKeyReexport(served: ServedGraphModule): { contents: string; loa
  */
 function untaggedRecordSpecifiers(modulePath: string): GraphSpecifierTags {
 	const own = untaggedModuleGraphs.get(modulePath)?.own ?? new Set<string>();
-	const walkMarks = untaggedMarks(isUntaggedGraphCommonJs, own);
+	const { marks: walkMarks, ...tags } = untaggedLoadSpecifiers(isUntaggedGraphCommonJs, own);
 	return {
-		relative: null,
-		resolved: () => null,
-		load: null,
+		...tags,
 		marks: resolvedPath =>
-			walkMarks(resolvedPath) ?? (plainPathReexportsLoadRecord(realpathOrSelf(resolvedPath)) ? "esm" : undefined),
+			walkMarks?.(resolvedPath) ?? (plainPathReexportsLoadRecord(realpathOrSelf(resolvedPath)) ? "esm" : undefined),
 	};
 }
 
@@ -5585,7 +5573,12 @@ function serveGraphCommonJsModule(served: ServedGraphModule): { exports: Record<
 			: evaluateGraphCommonJsByPath(served.sourcePath, served.load);
 	const realPath = realpathOrSelf(served.sourcePath);
 	if (isObjectValue(moduleExports)) {
-		servedCommonJsExports.set(moduleExports, realPath);
+		let paths = servedCommonJsExports.get(moduleExports);
+		if (!paths) {
+			paths = new Set();
+			servedCommonJsExports.set(moduleExports, paths);
+		}
+		paths.add(realPath);
 	} else {
 		let primitives = servedCommonJsPrimitives.get(realPath);
 		if (!primitives) {
@@ -5618,7 +5611,7 @@ function servePlainPathRecord(served: ServedGraphModule) {
 	}
 	const plainPath: ServedGraphModule = { ...served, tag: null, load: undefined };
 	if (!record && servesCommonJs(plainPath)) return serveGraphCommonJsModule(plainPath);
-	return serveReexport(served.sourcePath, toGraphImportSpecifier(served.sourcePath, null));
+	return serveReexport(served.sourcePath, null);
 }
 
 /**
@@ -5861,13 +5854,16 @@ async function ensureExtensionGraphHook(
 		togglePlainPathCommonJsRecords(load, true);
 		inFlightLegacyPiLoads.add(load);
 	}
+	// The closure keeps the paths only: the graph's CommonJS modules hold each
+	// file's rewritten source.
+	const commonJsPaths = [...commonJsModules.keys()];
 	return {
 		untaggedEntryMark: marks(entryRealPath),
 		clear() {
 			for (const key of pendingKeys) {
 				pendingGraphSources.delete(key);
 			}
-			for (const modulePath of commonJsModules.keys()) {
+			for (const modulePath of commonJsPaths) {
 				untaggedCommonJs.definitions.delete(modulePath);
 			}
 			if (load) {
