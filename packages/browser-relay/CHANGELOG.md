@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the extension opening several connections to the relay when it first starts and then reconnecting once more after saving its browser id, which could make omp miss a tab opened in those first moments
+
 ## [18.18.2] - 2026-11-08
 
 ### Added

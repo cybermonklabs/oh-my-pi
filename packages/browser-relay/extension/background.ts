@@ -36,6 +36,8 @@ const REMOVE_TAB_RETRY_MS = 500;
 declare const OMP_INSTALL_VERSION: string | undefined;
 
 let ws: WebSocket | null = null;
+/** The dial in flight; `ws` is set only once it has read the settings. */
+let dialing: Promise<void> | null = null;
 let reconnectDelay = RECONNECT_MIN_MS;
 let pingTimer: NodeJS.Timeout | null = null;
 const relayInitiatedDetachTabs = new Set<number>();
@@ -320,8 +322,19 @@ function scheduleReconnect(): void {
 	setTimeout(() => void connect(), delay);
 }
 
-async function connect(): Promise<void> {
-	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+/**
+ * Dial the relay unless a socket is open or opening. A call while another dial reads the settings joins that dial:
+ * on first start the script's own call and `onInstalled` both connect, and each would otherwise open a socket.
+ */
+function connect(): Promise<void> {
+	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return Promise.resolve();
+	dialing ??= dial().finally(() => {
+		dialing = null;
+	});
+	return dialing;
+}
+
+async function dial(): Promise<void> {
 	const settings = await loadSettings();
 	const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
 	const socket = new WebSocket(url);
@@ -409,11 +422,17 @@ chrome.alarms.onAlarm.addListener(alarm => {
 	if (alarm.name === "omp-relay-keepalive") void connect();
 });
 
-chrome.storage.onChanged.addListener((_changes, areaName) => {
-	if (areaName !== "local") return;
-	// Settings changed: drop the current connection and re-dial with new ones.
-	ws?.close();
-	void connect();
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	// Only the settings the options page saves: this worker's own first write of its instance id is no reason to redial.
+	if (areaName !== "local" || !("port" in changes || "token" in changes)) return;
+	// Settings changed: once a dial in flight (which may have read the old ones) has opened its socket, drop the
+	// connection and re-dial with the new ones.
+	void Promise.resolve(dialing)
+		.catch(() => {})
+		.then(() => {
+			ws?.close();
+			return connect();
+		});
 });
 
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
