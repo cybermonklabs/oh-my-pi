@@ -4032,6 +4032,35 @@ function bunRequireCacheOf(): NodeJS.Require["cache"] {
 }
 
 /**
+ * Whether the record of each served key of an ES module has a default
+ * export. The key is its name in `require.cache` ({@link graphRecordKey}).
+ * For a serve of the file, the entry is that of the version that the serve
+ * took ({@link serveGraphSourceModule}). For a re-export, it is that of the
+ * record that the re-export forwards ({@link serveReexport}). While a record
+ * waits at its top-level `await`, Bun lists none of it in `require.cache`.
+ * A re-export of its key then reads its exports here
+ * ({@link recordExportsDefault}). The first serve of a key sets its entry. A
+ * later serve changes nothing, as when Bun runs the hook again for a native
+ * `require` of a path that an import reached first and keeps the import's
+ * record. The entry of a plain path goes whenever the loader changes that
+ * path's record ({@link setPlainPathRecord}). The entry of a tagged or marked
+ * key stays for the process, as Bun keeps its record.
+ */
+const servedDefaultExports = new Map<string, boolean>();
+
+/**
+ * The name of the `require.cache` entry of the record of the graph file at
+ * `sourcePath` that `tag` and `mark` give: the specifier of a tagged or
+ * marked key ({@link toGraphImportSpecifier}), else the real path
+ * ({@link plainPathRecord}).
+ */
+function graphRecordKey(sourcePath: string, tag: string | null, mark?: ExtensionModuleKind): string {
+	return tag || mark
+		? toGraphImportSpecifier(sourcePath, tag, mark)
+		: stripWindowsExtendedLengthPathPrefix(realpathOrSelf(sourcePath));
+}
+
+/**
  * The `require.cache` entry of the plain path of the graph file at
  * `realPath`: a CommonJS module, or an ES module, which Bun lists there too
  * ({@link getCommonJsRequireCache}); none for a bundled virtual specifier,
@@ -4047,12 +4076,15 @@ function plainPathRecord(realPath: string): NodeJS.Module | undefined {
  * file at `realPath` ({@link plainPathRecord}), or, with none, delete the
  * entry, so that the next reach of the path calls the hook: deleting an ES
  * module's entry drops its record from Bun's ES module registry, and Bun's
- * `require()` gives a CommonJS module that is assigned back.
+ * `require()` gives a CommonJS module that is assigned back. Either way the
+ * path's record changes. So the loader drops what the hook recorded of
+ * whether that record has a default export ({@link servedDefaultExports}).
  */
 function setPlainPathRecord(realPath: string, record: NodeJS.Module | undefined): void {
 	if (isBundledVirtualSpecifier(realPath)) return;
 	const cache = bunRequireCacheOf();
 	const key = stripWindowsExtendedLengthPathPrefix(realPath);
+	servedDefaultExports.delete(key);
 	if (record) {
 		cache[key] = record;
 	} else {
@@ -5346,40 +5378,82 @@ async function prepareGraphCommonJsModule(
 /** The transpilers that scan a module's exports, by loader ({@link exportsDefault}). */
 const exportScanners = new Map<string, Bun.Transpiler>([["ts", commonJsTypeScriptTranspiler]]);
 
-/** Whether the module at `modulePath`, as it is on disk now, has a default export. */
-function exportsDefault(modulePath: string): boolean {
+/**
+ * Whether each source that {@link exportsDefault} scanned has a default
+ * export, by the loader that scanned it and the key of the source's analysis
+ * ({@link extensionParseCacheKey}). The same text under the same loader and
+ * extension is scanned once. A reload that serves it again under a new tag
+ * scans nothing. A scan that throws records nothing.
+ */
+const sourceDefaultExports = new Map<string, boolean>();
+
+/** Whether `source`, a version of the module at `modulePath`, has a default export. */
+function exportsDefault(modulePath: string, source: string): boolean {
 	const loader = getLoader(modulePath);
+	const cacheKey = `${loader}:${extensionParseCacheKey(source, modulePath)}`;
+	const cached = sourceDefaultExports.get(cacheKey);
+	if (cached !== undefined) return cached;
 	let scanner = exportScanners.get(loader);
 	if (!scanner) {
 		scanner = new Bun.Transpiler({ loader });
 		exportScanners.set(loader, scanner);
 	}
-	return scanner.scan(fs.readFileSync(modulePath, "utf8")).exports.includes("default");
+	const hasDefault = scanner.scan(source).exports.includes("default");
+	sourceDefaultExports.set(cacheKey, hasDefault);
+	return hasDefault;
 }
 
 /**
- * A module that re-exports the key of the ES module at `sourcePath` that
- * `tag` and `mark` give ({@link toGraphImportSpecifier}), so that it shares
- * that key's record and evaluates nothing of its own. It re-exports the
- * default export too, where that record has one: Bun refuses
- * `export { default } from` a module that has none. A record that the key
- * holds already keeps the exports of the version that it evaluated, which an
- * edit since can have changed on disk, so its namespace tells: Bun lists it
- * in `require.cache`, a marked or tagged key's under the specifier itself.
- * With none, the file as it is on disk now tells, which the key then
- * evaluates. While the re-exported record waits at its top-level `await`, a
- * `require()` of this one gets Bun's own refusal of a module that waits, as a
- * native `require()` of a waiting module does, and makes no record.
+ * Whether the record that the key of the ES module at `sourcePath` that `tag`
+ * and `mark` give holds, or will hold once the hook serves the key, has a
+ * default export. A record that the key holds keeps the exports of the
+ * version that it evaluated, which an edit since can have changed on disk:
+ * Bun lists it in `require.cache`, a marked or tagged key's under the
+ * specifier itself, and its namespace tells. While it waits at its top-level
+ * `await`, Bun lists none, and what the hook recorded when it served the key
+ * tells ({@link servedDefaultExports}). For a key that the hook has not
+ * served, or whose plain-path record the loader has deleted since, what the
+ * key's serve will take tells: the record of the key that an untagged key
+ * will re-export ({@link untaggedReexportTarget}), else the walk's copy
+ * queued for the key, which its serve takes ({@link pendingGraphSources}),
+ * else the file as it is on disk now.
+ */
+function recordExportsDefault(sourcePath: string, tag: string | null, mark?: ExtensionModuleKind): boolean {
+	const key = graphRecordKey(sourcePath, tag, mark);
+	const record = tag || mark ? bunRequireCacheOf()[key] : plainPathRecord(realpathOrSelf(sourcePath));
+	if (record && isEsModuleRecord(record)) return "default" in record.exports;
+	const served = servedDefaultExports.get(key);
+	if (served !== undefined) return served;
+	const forwarded = tag === null ? untaggedReexportTarget(sourcePath, mark) : undefined;
+	if (forwarded) return recordExportsDefault(sourcePath, forwarded.tag, forwarded.mark);
+	const walk = pendingGraphSources.get(withLoadTag(sourcePath, tag, mark));
+	return exportsDefault(sourcePath, walk ? walk.readSync(sourcePath) : fs.readFileSync(sourcePath, "utf8"));
+}
+
+/**
+ * The module that the hook serves for `served`: a re-export of the key of the
+ * same ES module that `tag` and `mark` give ({@link toGraphImportSpecifier}).
+ * It shares that key's record and evaluates nothing of its own. It re-exports
+ * the default export too, where that record has one or will have one
+ * ({@link recordExportsDefault}). Bun refuses `export { default } from` a
+ * module that has none. It records whether this module has a default export
+ * for the key that it serves ({@link servedDefaultExports}). A re-export of
+ * this one reads that while this module waits. While the re-exported record
+ * waits at its top-level `await`, a `require()` of this one gets Bun's own
+ * refusal of a module that waits, as a native `require()` of a waiting module
+ * does. Bun keeps this re-export and does not call the hook for its key
+ * again. Once the re-exported record settles, a later reach of the key gets
+ * this re-export, and the file is not evaluated again.
  */
 function serveReexport(
-	sourcePath: string,
+	served: ServedGraphModule,
 	tag: string | null,
 	mark?: ExtensionModuleKind,
 ): { contents: string; loader: "js" } {
-	const specifier = toGraphImportSpecifier(sourcePath, tag, mark);
-	const record = tag || mark ? bunRequireCacheOf()[specifier] : plainPathRecord(realpathOrSelf(sourcePath));
-	const hasDefault = record && isEsModuleRecord(record) ? "default" in record.exports : exportsDefault(sourcePath);
-	const key = JSON.stringify(specifier);
+	const hasDefault = recordExportsDefault(served.sourcePath, tag, mark);
+	const servedKey = graphRecordKey(served.sourcePath, served.tag, served.mark);
+	if (!servedDefaultExports.has(servedKey)) servedDefaultExports.set(servedKey, hasDefault);
+	const key = JSON.stringify(toGraphImportSpecifier(served.sourcePath, tag, mark));
 	const lines = [`export * from ${key};`];
 	if (hasDefault) lines.push(`export { default } from ${key};`);
 	return { contents: lines.join("\n"), loader: "js" };
@@ -5399,7 +5473,8 @@ function serveReexport(
  * several do ({@link inFlightLoadTagging}), so it shares that load's
  * evaluation and makes no record of the file's own; with none, the record
  * under the untagged marker, which every load's untagged reach of the file
- * shares ({@link serveReexport}). It records, at once, a re-export of a
+ * shares ({@link serveReexport}): `tag` is that load's tag, or none
+ * ({@link untaggedReexportTarget}). It records, at once, a re-export of a
  * load's record ({@link taggedPlainPaths}). Bun keeps the path's record, so
  * every later reach of the path gets the record that the first one found;
  * the loader deletes a re-export of a load's record when a load whose walk
@@ -5407,10 +5482,38 @@ function serveReexport(
  * path then becomes an untagged record of the file
  * ({@link plainPathModules}).
  */
-function serveOwnModulePlainPath(sourcePath: string): { contents: string; loader: "js" } {
-	const tagging = inFlightLoadTagging(sourcePath);
-	if (tagging) taggedPlainPaths.add(realpathOrSelf(sourcePath));
-	return serveReexport(sourcePath, tagging?.tag ?? null, "esm");
+function serveOwnModulePlainPath(served: ServedGraphModule, tag: string | null): { contents: string; loader: "js" } {
+	if (tag) taggedPlainPaths.add(realpathOrSelf(served.sourcePath));
+	return serveReexport(served, tag, "esm");
+}
+
+/**
+ * The key whose record an untagged key of the ES module at `sourcePath`
+ * re-exports in place of the untagged rewrite, if any
+ * ({@link untaggedKeyReexport}). `mark` names the untagged key's marker, none
+ * for the plain path. For a file in both {@link ownGraphModules} and
+ * {@link plainPathModules}, it is the other untagged key, once one of the two
+ * holds the file's untagged evaluation ({@link untaggedEvaluationKeys}). For
+ * the plain path of a file that some walk counted as an extension's own and
+ * whose plain key no load writes, it is the key of the in-flight load that
+ * tags the file, or of the one that started first
+ * ({@link inFlightLoadTagging}), else the key under the untagged marker
+ * ({@link serveOwnModulePlainPath}). It changes nothing, so a re-export can
+ * read where a key leads before the hook serves that key
+ * ({@link recordExportsDefault}).
+ */
+function untaggedReexportTarget(
+	sourcePath: string,
+	mark: ExtensionModuleKind | undefined,
+): { readonly tag: string | null; readonly mark: ExtensionModuleKind | undefined } | undefined {
+	const realPath = realpathOrSelf(sourcePath);
+	if (!ownGraphModules.has(realPath)) return undefined;
+	if (!plainPathModules.has(realPath)) {
+		return mark ? undefined : { tag: inFlightLoadTagging(sourcePath)?.tag ?? null, mark: "esm" };
+	}
+	const evaluated = untaggedEvaluationKeys.get(realPath);
+	if (evaluated === undefined || evaluated === (mark ? "marked" : "plain")) return undefined;
+	return { tag: null, mark: evaluated === "marked" ? "esm" : undefined };
 }
 
 /**
@@ -5427,22 +5530,18 @@ function serveOwnModulePlainPath(sourcePath: string): { contents: string; loader
  * re-exports it ({@link serveReexport}), never a load's tagged record. The
  * plain path of an own file whose plain key no load writes re-exports a
  * load's record ({@link serveOwnModulePlainPath}). Every other untagged key
- * gets the rewrite.
+ * gets the rewrite. The key that each re-export names is the one that
+ * {@link untaggedReexportTarget} gives.
  */
 function untaggedKeyReexport(served: ServedGraphModule): { contents: string; loader: "js" } | undefined {
 	const realPath = realpathOrSelf(served.sourcePath);
-	const key = served.mark ? "marked" : "plain";
-	const evaluated = untaggedEvaluationKeys.get(realPath);
-	if (ownGraphModules.has(realPath)) {
-		if (plainPathModules.has(realPath)) {
-			if (evaluated !== undefined && evaluated !== key) {
-				return serveReexport(served.sourcePath, null, evaluated === "marked" ? "esm" : undefined);
-			}
-		} else if (!served.mark) {
-			return serveOwnModulePlainPath(served.sourcePath);
-		}
+	const target = untaggedReexportTarget(served.sourcePath, served.mark);
+	if (target) {
+		return plainPathReexportsLoadRecord(realPath)
+			? serveOwnModulePlainPath(served, target.tag)
+			: serveReexport(served, target.tag, target.mark);
 	}
-	if (evaluated === undefined) untaggedEvaluationKeys.set(realPath, key);
+	if (!untaggedEvaluationKeys.has(realPath)) untaggedEvaluationKeys.set(realPath, served.mark ? "marked" : "plain");
 	return undefined;
 }
 
@@ -5477,9 +5576,10 @@ function untaggedRecordSpecifiers(modulePath: string): GraphSpecifierTags {
  * walk's copy on the path's first read in that load, or of the file as it is
  * now on any later read (a lazy import after the load, a reload, a second
  * read of the path), so a later
- * import still reads its edits. An untagged key of a file that some walk
- * counted as an extension's own can re-export another record instead
- * ({@link untaggedKeyReexport}).
+ * import still reads its edits. The first serve of a key records whether the
+ * version that it serves has a default export ({@link servedDefaultExports}).
+ * An untagged key of a file that some walk counted as an extension's own can
+ * re-export another record instead ({@link untaggedKeyReexport}).
  */
 function serveGraphSourceModule(served: ServedGraphModule) {
 	if (served.tag === null) {
@@ -5497,10 +5597,17 @@ function serveGraphSourceModule(served: ServedGraphModule) {
 		(served.tag === null
 			? untaggedRecordSpecifiers(served.sourcePath)
 			: { relative: served.tag, resolved: () => null });
-	return {
-		contents: rewriteLegacyExtensionSource(raw, served.sourcePath, tags, walk),
-		loader: getLoader(served.sourcePath),
-	};
+	const contents = rewriteLegacyExtensionSource(raw, served.sourcePath, tags, walk);
+	const key = graphRecordKey(served.sourcePath, served.tag, served.mark);
+	if (!servedDefaultExports.has(key)) {
+		try {
+			servedDefaultExports.set(key, exportsDefault(served.sourcePath, raw));
+		} catch {
+			// Unparsable here: Bun reports it when it compiles the served
+			// source, which then makes no record.
+		}
+	}
+	return { contents, loader: getLoader(served.sourcePath) };
 }
 
 /**
@@ -5611,7 +5718,7 @@ function servePlainPathRecord(served: ServedGraphModule) {
 	}
 	const plainPath: ServedGraphModule = { ...served, tag: null, load: undefined };
 	if (!record && servesCommonJs(plainPath)) return serveGraphCommonJsModule(plainPath);
-	return serveReexport(served.sourcePath, null);
+	return serveReexport(served, null);
 }
 
 /**

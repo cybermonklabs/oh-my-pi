@@ -9084,18 +9084,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// imports the plain path, which must link, evaluate nothing, and get
 		// the load's record of version 1 with that record's own default export
 		// or none. Both fixtures run before the one check.
-		// Predicted at the member head: fails at its one check. In I119, host
-		// code's require throws a SyntaxError where the control gets the
-		// refusal of a module that waits: require.cache lists no record of the
-		// load's key while its top-level await waits, so serveReexport reads
-		// the edited file on disk, which has a default export, and writes
-		// `export { default } from` a record that has none. In I119-removed
-		// the require gets the refusal, but the re-export, written from the
-		// edited file, has no default export: host code's import() gets
-		// version 1's record without its default export where Bun keeps that
-		// re-export, or, where Bun drops it, a new record of the edited file
-		// under the untagged marker, as no load that tags the file is in
-		// flight then.
+		// Predicted at the member head: passes. The hook recorded whether
+		// version 1 has a default export when it served the load's key
+		// (servedDefaultExports). require.cache lists no record of that key
+		// while it waits, so serveReexport writes the plain path's re-export
+		// from version 1. The re-export links, and host code's require gets the
+		// refusal of a module that waits, as the control does, and evaluates
+		// nothing. Bun 1.4.4 keeps the plain path's re-export after that
+		// refusal and does not call the hook for the path again. So host code's
+		// import() once the load settled gets that re-export of the load's
+		// record of version 1, with its own default export or none, and
+		// evaluates nothing.
 		// Predicted at 2d2c3e339550: fails at its one check: host code's
 		// import() once the load settled evaluates the edited file again by
 		// its plain path, a record of its own, as no loader code there
@@ -9178,15 +9177,15 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// own default export or none, and the load's import() once it settled
 		// must get the same record and evaluate nothing. All four fixtures run
 		// before the one check.
-		// Predicted at the member head: fails at its one check, in both forms
-		// and both directions: serveOwnModulePlainPath re-exports the load's
-		// key, of which require.cache lists no record, so serveReexport reads
-		// the edited file on disk, while the hook serves that key from the
-		// walk's queued copy of version 1 (pendingGraphSources). Where the edit
-		// adds a default export, the require throws a SyntaxError, as the
-		// re-export names a default export that version 1 has not; where it
-		// takes one away, the require links, but its module has no default
-		// export.
+		// Predicted at the member head: passes, in both forms and both
+		// directions: serveOwnModulePlainPath re-exports the load's key, of
+		// which require.cache lists no record and the hook has served none, so
+		// serveReexport writes the re-export from the walk's copy of version 1
+		// queued for that key (pendingGraphSources), the copy that the hook
+		// then serves for that key. The require links, evaluates version 1
+		// once, under the load's key, and gets that copy's own default export
+		// or none; the load's import() once it settled gets the same record
+		// and evaluates nothing.
 		// Predicted at 2d2c3e339550: fails at its one check: the hook that
 		// serves the plain path is asynchronous there, and Bun refuses a
 		// require of what such a hook serves.
@@ -9280,16 +9279,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// require must get version 1's record, with that record's own default
 		// export or none, and evaluate nothing. Both fixtures run before the
 		// one check.
-		// Predicted at the member head: fails at its one check. In I121, the
-		// pending require throws a SyntaxError where the control gets the
-		// refusal: require.cache lists no record of the plain path while it
-		// waits, so serveReexport reads the edited file on disk, which has a
-		// default export, and writes `export { default } from` a record that
-		// has none. In I121-removed the pending require gets the refusal, and
-		// the require once both loads settled gets the marked key's re-export,
-		// written from the edited file, with no default export, where Bun keeps
-		// that re-export; where Bun drops it, the hook writes the re-export
-		// again from the settled record, and that fixture passes.
+		// Predicted at the member head: passes. The hook recorded whether
+		// version 1 has a default export when index.ts's load served the plain
+		// path (servedDefaultExports), so the marked key's re-export
+		// (untaggedKeyReexport) is written from version 1 while require.cache
+		// lists no record of the plain path: it links, and the pending require
+		// gets the refusal, as the control does, and evaluates nothing. Once
+		// both loads settled, the require gets that re-export, which evaluated
+		// once the plain path's record settled, or, where Bun dropped it, a
+		// re-export that the hook writes again from the settled record that
+		// require.cache lists: either way version 1's record, with its own
+		// default export or none.
 		// Predicted at 2d2c3e339550: fails at its one check: second.ts's
 		// require is Bun's own there, and reaches the plain path's one record,
 		// but the hook that served that record is asynchronous, and Bun refuses
