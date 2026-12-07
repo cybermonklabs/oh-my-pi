@@ -8848,4 +8848,208 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toBe(1);
 		});
 	});
+
+	describe("an own ES module whose untagged record a reload: false load holds, which an edit gives or takes away a default export before host code first imports its plain path", () => {
+		// "A `reload: false` load is evaluated once per process and shared, so it
+		// does not re-read an edited file whose key already holds a record."
+		// "Only a call through an excluded, unowned function uses the record of
+		// the one load that tags its target, or of the load that started first.
+		// It makes no third record."
+		// In each fixture (ownEsmTargetFiles), index.ts's reload: false load
+		// evaluates lib/e.ts once, under the untagged marker, as its walk counts
+		// the file as the extension's own. An edit then gives lib/e.ts a default
+		// export, in I116, or takes away the one it had, in I116-removed, and
+		// host code imports the file's plain path, of which no reach has made a
+		// record, while no load that tags the file is in flight. The hook serves
+		// that path as a re-export of the record under the untagged marker
+		// (serveOwnModulePlainPath), which writes its `export { default }` line
+		// from the file as it is on disk now (serveReexport), not from the record
+		// that it re-exports. Both fixtures run before the one check, which
+		// compares what host code's import() got in each with that record.
+		// Predicted at the member head: fails: host code's import() throws in I116, as Bun refuses `export { default }` from the v1 record, which has none, and gets no default export in I116-removed.
+		// Predicted at 2d2c3e339550: passes; index.ts's load made the v1 record under the plain path, and host code's import() gets that record as it is.
+		// Predicted at d23523483a7a: passes; index.ts's load made the v1 record under the plain path, and host code's import() gets that record as it is.
+		it("gives host code's import() of the plain path the reload: false load's record of the file, with that record's own default export or none, and evaluates nothing, after an edit adds or removes the file's default export", async () => {
+			// A version of lib/e.ts (esmFileUnderTest) that ends with this line also exports its obj as its default export.
+			const defaultExport = "export default obj;";
+			const recordObject = "index.ts's load's lib/e.ts object";
+			/** What host code's import() of lib/e.ts's plain path got after the edit, and what it must get, by fixture. */
+			const got: Record<string, unknown> = {};
+			const expected: Record<string, unknown> = {};
+			for (const [fixtureId, firstHasDefault] of [
+				["I116", false],
+				["I116-removed", true],
+			] as const) {
+				const v1 = esmFileUnderTest(fixtureId);
+				const v2 = esmFileUnderTest(fixtureId, "v2");
+				const dir = await fs.realpath(
+					await writePackage({
+						...ownEsmTargetFiles(fixtureId),
+						"lib/e.ts": firstHasDefault ? `${v1}\n${defaultExport}` : v1,
+					}),
+				);
+				const target = path.join(dir, "lib/e.ts");
+				// index.ts's reload: false load evaluates lib/e.ts under the untagged marker, as the extension's own.
+				const { result: first, added: byLoad } = await counting(fixtureId, () =>
+					loadUntaggedRecord(path.join(dir, "index.ts")),
+				);
+				// The edit gives lib/e.ts the default export that it had not, or takes away the one it had.
+				await editFile(target, firstHasDefault ? v2 : `${v2}\n${defaultExport}`);
+				// Host code imports the plain path, of which no reach has made a record.
+				const { result: reach, added: byHost } = await counting(fixtureId, () =>
+					hostImport(target).then(
+						mod => ({ mod, error: undefined }),
+						(error: unknown) => ({ mod: undefined, error }),
+					),
+				);
+				const { mod, error } = reach;
+				const named = { [recordObject]: first.direct };
+				got[fixtureId] = {
+					import: error === undefined ? "linked" : `threw ${String(error)}`,
+					evaluations: { load: byLoad.length, hostImport: byHost.length },
+					obj: mod ? observedObject(mod.obj, named) : "none",
+					version: mod?.version,
+					default: mod && "default" in mod ? observedObject(mod.default, named) : "no default export",
+				};
+				expected[fixtureId] = {
+					import: "linked",
+					evaluations: { load: 1, hostImport: 0 },
+					obj: recordObject,
+					version: "v1",
+					default: firstHasDefault ? recordObject : "no default export",
+				};
+			}
+			expect(
+				got,
+				"R1, a reload: false load's record is shared and does not re-read an edited file: host code's import() of lib/e.ts's plain path after the edit must link, evaluate nothing, and get that record's own exports, its default export included where it has one",
+			).toEqual(expected);
+		});
+	});
+
+	describe("a file of a package with no type whose CommonJS module.exports another CommonJS file also exports, which host code requires by its plain path and then the other file before a reload: false load's walk first counts it as the extension's own as an ES module", () => {
+		// "It keeps a CommonJS record of that plain path only when the file's own
+		// facts do not make it an ES module and the loader's hook served the
+		// record or a walk holds the file as CommonJS." "Only a call through an
+		// excluded, unowned function uses the record of the one load that tags
+		// its target, or of the load that started first. It makes no third
+		// record."
+		// The row runs the steps of I108's fixture (splitKindOwnFiles) in which
+		// a reload: false walk that classes shared.js as CommonJS runs first, as
+		// I112 does, with alias-user.ts as that walk's entry: it imports
+		// alias.cjs, whose module.exports is shared.js's, as alias.cjs's own
+		// require gets it. After that load, host code requires shared.js's plain
+		// path, and then alias.cjs's, and the hook serves each as a CommonJS
+		// module over the one module.exports of the untagged CommonJS context;
+		// then esm-own-user.ts's reload: false walk, which classes shared.js as
+		// an ES module, is the first to count it as the extension's own, and
+		// host code requires and imports shared.js's plain path again. The loader
+		// records one file for each module.exports that its hook served
+		// (servedCommonJsExports), alias.cjs for this one, as its serve came
+		// last, so that walk does not take host code's record of shared.js for a
+		// CommonJS one (isCommonJsPlainPathRecord) and deletes it.
+		// Predicted at the member head: fails at the check that host code's require of shared.js's plain path after esm-own-user.ts's walk gets its first record: it gets a re-export of esm-own-user.ts's ES record.
+		// Predicted at 2d2c3e339550: fails at the check that host code's reaches evaluate nothing: its first require evaluates shared.js again, as alias-user.ts's load dropped its CommonJS evaluations when it ended.
+		// Predicted at d23523483a7a: passes; no loader code changes the plain path's require.cache entry, so each of host code's reaches gets its first record.
+		it("keeps host code's CommonJS record of the file's plain path, and evaluates nothing for host code, after host code required another CommonJS file whose module.exports is the file's, when a later reload: false load's walk first counts the file as the extension's own", async () => {
+			const { noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(
+				await writePackage({
+					...splitKindOwnFiles("I117"),
+					"alias.cjs": 'module.exports = require("dual/shared.js");',
+					"alias-user.ts": [
+						'import alias from "./alias.cjs";',
+						"export const aliased = alias;",
+						ENTRY_DEFAULT_EXPORT,
+					].join("\n"),
+				}),
+			);
+			const shared = path.join(dir, "node_modules/dual/shared.js");
+			const start = evaluations("I117").length;
+			// alias-user.ts's reload: false walk classes shared.js as CommonJS and counts it as a package dependency; alias.cjs's require evaluates it in the untagged CommonJS context.
+			const aliasUser = await loadUntaggedRecord(path.join(dir, "alias-user.ts"));
+			// Host code requires shared.js's plain path, then alias.cjs's: the hook serves both over one module.exports.
+			const { result: hostFirst, added: byHostFirst } = await counting("I117", async () => ({
+				shared: hostRequire(shared),
+				alias: hostRequire(path.join(dir, "alias.cjs")),
+			}));
+			// esm-own-user.ts's reload: false walk classes shared.js as an ES module and is the first to count it as the extension's own.
+			const esmOwnUser = await loadUntaggedRecord(path.join(dir, "esm-own-user.ts"));
+			const { result: hostAfter, added: byHostAfter } = await counting("I117", async () => ({
+				required: hostRequire(shared),
+				imported: await hostImport(shared),
+			}));
+
+			const hostRecord = sharedRecord(hostFirst.shared);
+			const named = {
+				"host code's first record": hostRecord,
+				"esm-own-user.ts's record": sharedRecord(esmOwnUser.imported),
+			};
+			const observed = `alias-user.ts's import of alias.cjs got ${observedObject(aliasUser.aliased, named)} and host code's require of alias.cjs ${observedObject(sharedRecord(hostFirst.alias), named)}; after esm-own-user.ts's walk, host code's require of shared.js got ${observedObject(sharedRecord(hostAfter.required), named)} and its import() ${observedObject(sharedRecord(hostAfter.imported), named)}; evaluations of shared.js: ${JSON.stringify(evaluations("I117").slice(start))}`;
+			for (const [reach, got] of [
+				["its require of the plain path after esm-own-user.ts's walk", hostAfter.required],
+				["its import() of the plain path after esm-own-user.ts's walk", hostAfter.imported],
+			] as const) {
+				expect(
+					sharedRecord(got),
+					`${noThirdRecord}: host code must get one record of shared.js across all its reaches, the CommonJS record that the loader's hook served it, but ${reach} got another object than its first require; ${observed}`,
+				).toBe(hostRecord);
+			}
+			expect(
+				[...byHostFirst, ...byHostAfter],
+				`${noThirdRecord}: host code's require or import() of a plain path evaluated shared.js; ${observed}`,
+			).toEqual([]);
+		});
+	});
+
+	describe("a tagged load whose graph holds a barrel that re-exports a name require from another graph file, where it names no require function, and a package-dependency file that no tag rule reaches", () => {
+		// A tagged load tags the files that its tag rules reach, and leaves a
+		// package-dependency file that none reaches on its plain path, whose one
+		// record every load that reaches the file by that path shares; only a
+		// graph file that lets a require function leave the analysis makes the
+		// load tag its whole graph.
+		// The fixture is that of I81 (untaggedEsmRequirerFiles), in which
+		// index.ts reaches pkg-e only through pkg-p's package-name import of
+		// pkg-q, with an entry that also imports lib/index.ts, a barrel that
+		// re-exports the name require from lib/helper.ts, where it is a local
+		// function. No file lets a require function leave the analysis, so each
+		// of two tagged loads of index.ts reaches pkg-e by its plain path, and
+		// the second shares the record of the first. The analysis reads the
+		// local name of every export specifier as a reference, an
+		// `export … from`'s too, so it reads the barrel's re-export as an export
+		// of Bun's own require.
+		// Predicted at the member head: fails at the check that the first load evaluates pkg-e by its plain path: the load tags its whole graph, so pkg-e's import.meta.url carries its ?mtime= tag.
+		// Predicted at 2d2c3e339550: passes; pkg-p's package-name import of pkg-q carries no tag, so pkg-e keeps its plain path and one record for both loads.
+		// Predicted at d23523483a7a: fails at the same check, the same way.
+		it("evaluates once, by its plain path, a package-dependency ES module that no tag rule reaches, and gives two tagged loads its one object, when a barrel of the graph re-exports a name require that names no require function", async () => {
+			const dir = await writePackage({
+				...untaggedEsmRequirerFiles("I118"),
+				"lib/helper.ts": "export const require = (name: string) => name;",
+				"lib/index.ts": 'export { require } from "./helper.ts";',
+				"index.ts": [
+					'import { objFromE } from "pkg-p";',
+					'import "./lib/index.ts";',
+					"export const direct = objFromE;",
+					ENTRY_DEFAULT_EXPORT,
+				].join("\n"),
+			});
+			const entry = path.join(dir, "index.ts");
+
+			const { result: first, added: byFirst } = await counting("I118", () => loadRecord(entry));
+			const { result: second, added: bySecond } = await counting("I118", () => loadRecord(entry));
+
+			const log = JSON.stringify([...byFirst, ...bySecond]);
+			expect(
+				byFirst.map(url => new URL(url).search),
+				`index.ts's first tagged load must evaluate pkg-e/index.ts once, by its plain path, as no tag rule reaches it and no require function of the graph leaves the analysis. Evaluations in the two loads: ${log}`,
+			).toEqual([""]);
+			expect(
+				bySecond,
+				`index.ts's second tagged load must share the first load's record of pkg-e/index.ts and evaluate it no more. Evaluations in the two loads: ${log}`,
+			).toEqual([]);
+			expect(
+				second.direct,
+				`index.ts's second tagged load got another pkg-e/index.ts object than the first. Evaluations in the two loads: ${log}`,
+			).toBe(first.direct);
+		});
+	});
 });
