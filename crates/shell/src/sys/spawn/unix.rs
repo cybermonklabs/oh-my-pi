@@ -1829,8 +1829,7 @@ impl ExtProc for UnixProc {
 		if self.pidfd.is_some() && !(self.awaited && self.exited_now()) {
 			self.await_exit(cx.waker());
 		}
-		self.pumps.poll(cx, &self.tracker);
-		let status = self.tracker.poll(cx);
+		let status = self.pumps.poll_exit(cx, &self.tracker);
 		#[cfg(target_os = "linux")]
 		if status.is_ready() {
 			self.flush_changes();
@@ -1843,8 +1842,7 @@ impl ExtProc for UnixProc {
 		if self.pidfd.is_some() && !(self.awaited && self.exited_now()) {
 			self.await_exit(cx.waker());
 		}
-		self.pumps.poll(cx, &self.tracker);
-		let event = self.tracker.poll_event(cx);
+		let event = self.pumps.poll_event(cx, &self.tracker);
 		#[cfg(target_os = "linux")]
 		if matches!(event, Poll::Ready(ProcEvent::Exited(_))) {
 			self.flush_changes();
