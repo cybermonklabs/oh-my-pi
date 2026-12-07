@@ -66,6 +66,9 @@ export const EXTENSION_RELOAD_PROTOCOL_VERSION = 1;
 /** Chrome's refusal of a debugger request while another extension's frame (a password manager's menu) is in the tab. */
 export const FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different extension/i;
 
+/** Chrome's refusal of `chrome.debugger.attach` on a tab whose debugger this same extension already holds. */
+export const ALREADY_ATTACHED = /Another debugger is already attached/i;
+
 /** Hello capability of an extension that answers `findDownload` (it holds Chrome's `downloads` permission). */
 export const DOWNLOADS_PROTOCOL_VERSION = 1;
 /**
@@ -132,6 +135,13 @@ export type ExtToRelayMessage =
 			reloadProtocol?: number;
 			/** {@link DOWNLOADS_PROTOCOL_VERSION} when the extension answers `findDownload`. Absent in older extensions. */
 			downloadsProtocol?: number;
+			/**
+			 * How many tab events (`tabCreated`, `tabUpdated`, `tabRemoved`) this socket had sent when Chrome answered
+			 * the query that `tabs` comes from. `tabs` already shows those events, so the relay, which keeps the events
+			 * a socket sends before its hello, drops that many and applies the rest after the hello. Absent in older
+			 * extensions, whose early events the relay applies all; an older relay ignores it.
+			 */
+			tabEventsBeforeSnapshot?: number;
 	  }
 	| { t: "cdpEvent"; tabId: number; sessionId?: string; method: string; params?: Record<string, unknown> }
 	| { t: "detached"; tabId: number; reason: string; relayInitiated?: boolean }
