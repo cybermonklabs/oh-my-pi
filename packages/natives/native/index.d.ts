@@ -682,7 +682,9 @@ export declare class PowerAssertion {
 export declare class Process {
   /**
    * Open a stable process reference from a PID: `null` when the process is
-   * gone, or cannot be pinned (no descriptor left, `pidfd_open` blocked).
+   * gone, or cannot be read to pin it (no descriptor left). Where
+   * `pidfd_open` is unavailable (`ENOSYS`, or `EPERM` from a seccomp or LSM
+   * filter), the process is pinned by its start time instead.
    */
   static fromPid(pid: number): Process | null
   /** Open stable process references whose executable path matches exactly. */
