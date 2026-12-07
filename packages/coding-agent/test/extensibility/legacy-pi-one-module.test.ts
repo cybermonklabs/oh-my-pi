@@ -1125,6 +1125,7 @@ const OVERLAP_PROMISES = {
 	taggedOnce: "a tagged load evaluates a file at most once",
 	unownedTagger: "promise 2, an unowned require gets the record of the one in-flight load that tags the file",
 	noThirdRecord: "promise 2, an unowned require makes no third record",
+	packageDependency: "R1, the package-dependency exception gives an unowned require the plain-path record",
 } as const;
 
 /**
@@ -1415,6 +1416,8 @@ interface UntaggedReachFirstRow {
 	readonly ownedRequire: string;
 	/** second.ts's require of the file, as the messages name it. */
 	readonly taggedRequire: string;
+	/** Host code must keep the first load's plain-path record instead of the tagging load's record. Defaults to false. */
+	readonly hostUsesPlainPath?: boolean;
 }
 
 /**
@@ -1425,7 +1428,7 @@ interface UntaggedReachFirstRow {
  * Each step's evaluations of the file and the objects it got are checked.
  */
 async function expectUntaggedReachBeforeTaggingLoad(row: UntaggedReachFirstRow): Promise<void> {
-	const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+	const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord, packageDependency } = OVERLAP_PROMISES;
 	const { fixtureId, file, firstLoad, untaggedReach, ownedRequire, taggedRequire } = row;
 	const target = path.join(row.dir, file);
 	const start = evaluations(fixtureId).length;
@@ -1505,8 +1508,10 @@ async function expectUntaggedReachBeforeTaggingLoad(row: UntaggedReachFirstRow):
 	).toEqual([]);
 	expect(
 		hostDuring.obj,
-		`${unownedTagger}: host code's require of ${file} while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
-	).toBe(held.pending.direct);
+		row.hostUsesPlainPath
+			? `${packageDependency}: while second.ts's load held, host code's require of ${file} must get ${firstLoad}'s plain-path record, not second.ts's tagged record; ${observed}`
+			: `${unownedTagger}: host code's require of ${file} while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
+	).toBe(row.hostUsesPlainPath ? untagged : held.pending.direct);
 	expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 		held.pending.direct,
 	);
@@ -1527,8 +1532,12 @@ async function expectUntaggedReachBeforeTaggingLoad(row: UntaggedReachFirstRow):
 		`${noThirdRecord}: host code's require of ${file} after second.ts's load settled evaluated it; ${observed}`,
 	).toEqual([]);
 	expect(
-		hostAfter.obj === untagged || hostAfter.obj === held.pending.direct,
-		`${noThirdRecord}: host code's require of ${file} after second.ts's load settled got the ${file} object of neither load; ${observed}`,
+		row.hostUsesPlainPath
+			? hostAfter.obj === untagged
+			: hostAfter.obj === untagged || hostAfter.obj === held.pending.direct,
+		row.hostUsesPlainPath
+			? `${packageDependency}: after second.ts's load settled, host code's require of ${file} must keep the same plain-path record; ${observed}`
+			: `${noThirdRecord}: host code's require of ${file} after second.ts's load settled got the ${file} object of neither load; ${observed}`,
 	).toBe(true);
 	expect(
 		evaluations(fixtureId).slice(start),
@@ -1619,21 +1628,24 @@ interface HeldLoadOnlyRow {
 	readonly file: string;
 	/** second.ts's require of the file, as the messages name it. */
 	readonly taggedRequire: string;
+	/** Host code must make and keep a separate plain-path record. Defaults to false. */
+	readonly hostUsesPlainPath?: boolean;
 }
 
 /**
  * Run a {@link HeldLoadOnlyRow} and check each step: second.ts's load; while
  * it holds, its own require of the file and host code's require of the file's
- * plain path; once it settled, both again. Host code must get second.ts's
- * object, and no reach but second.ts's import may evaluate the file. Each
- * message of a check of host code's reach records which object it got and the
+ * plain path; once it settled, both again. By default, host code must get
+ * second.ts's object without evaluating the file; with hostUsesPlainPath, its
+ * first call must evaluate the plain path once and every later call must reuse it.
+ * Each message of a check of host code's reach records which object it got and the
  * evaluations of the file. Returns second.ts's object of the file and the
  * length of the file's evaluation log before the row, for later steps.
  */
 async function expectPlainPathRequireOfHeldLoadFile(
 	row: HeldLoadOnlyRow,
 ): Promise<{ readonly secondObject: unknown; readonly start: number }> {
-	const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+	const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord, packageDependency } = OVERLAP_PROMISES;
 	const { fixtureId, file, taggedRequire } = row;
 	const target = path.join(row.dir, file);
 	const start = evaluations(fixtureId).length;
@@ -1682,12 +1694,16 @@ async function expectPlainPathRequireOfHeldLoadFile(
 	).toEqual([]);
 	expect(
 		addedByHostDuring,
-		`${noThirdRecord}: host code's require of ${file} by its plain path while second.ts's load was in flight evaluated it; ${observed}`,
-	).toEqual([]);
+		row.hostUsesPlainPath
+			? `${packageDependency}: host code's first require of ${file} must evaluate its missing plain-path record once; ${observed}`
+			: `${noThirdRecord}: host code's require of ${file} by its plain path while second.ts's load was in flight evaluated it; ${observed}`,
+	).toHaveLength(row.hostUsesPlainPath ? 1 : 0);
 	expect(
-		hostDuring.obj,
-		`${unownedTagger}: host code's require of ${file} by its plain path while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
-	).toBe(held.pending.direct);
+		hostDuring.obj === held.pending.direct,
+		row.hostUsesPlainPath
+			? `${packageDependency}: while second.ts's load held, host code's require of ${file} must get a separate plain-path record, not second.ts's tagged record; ${observed}`
+			: `${unownedTagger}: host code's require of ${file} by its plain path while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
+	).toBe(!row.hostUsesPlainPath);
 	expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 		held.pending.direct,
 	);
@@ -1705,12 +1721,16 @@ async function expectPlainPathRequireOfHeldLoadFile(
 	).toEqual([]);
 	expect(
 		hostAfter.obj,
-		`${noThirdRecord}: host code's require of ${file} by its plain path after second.ts's load settled got another object than second.ts's, the only record of the file; ${observed}`,
-	).toBe(held.pending.direct);
+		row.hostUsesPlainPath
+			? `${packageDependency}: after second.ts's load settled, host code's require of ${file} must keep the plain-path record its first call made; ${observed}`
+			: `${noThirdRecord}: host code's require of ${file} by its plain path after second.ts's load settled got another object than second.ts's, the only record of the file; ${observed}`,
+	).toBe(row.hostUsesPlainPath ? hostDuring.obj : held.pending.direct);
 	expect(
 		all,
-		`${noThirdRecord}: second.ts's load must evaluate ${file} once, and no other reach may evaluate it; ${observed}`,
-	).toHaveLength(1);
+		row.hostUsesPlainPath
+			? `${packageDependency}: second.ts's load and host code's first plain-path require must evaluate ${file} once each, with no other evaluation; ${observed}`
+			: `${noThirdRecord}: second.ts's load must evaluate ${file} once, and no other reach may evaluate it; ${observed}`,
+	).toHaveLength(row.hostUsesPlainPath ? 2 : 1);
 	return { secondObject: held.pending.direct, start };
 }
 
@@ -5138,10 +5158,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 			});
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
-		it("gives an untagged ES module's import and owned require one record, and an unowned require the in-flight tagging load's record, before, while and after another load that tags the file is in flight", async () => {
+		// R1's package-dependency exception keeps host code on the plain-path record.
+		// Predicted at 01b56aacb739: passes; both loads keep their own records and host code keeps the plain-path record.
+		// Predicted at 2d2c3e339550: fails; second.ts's pending require gets the plain-path record, not its tagged import.
+		// Predicted at d23523483a7a: passes; its untagged ES-module path already keeps the plain-path record.
+		it("gives an untagged ES module's import and owned require one record, and an unowned require the package dependency's plain-path record, before, while and after another load that tags the file is in flight", async () => {
 			const dir = await fs.realpath(await writePackage(untaggedEsmRequirerFiles("I81")));
 
 			await expectUntaggedReachBeforeTaggingLoad({
@@ -5154,14 +5175,16 @@ describe("one legacy extension load evaluates each source file once", () => {
 				untaggedReach: "pkg-q's untagged import of pkg-e in index.ts's load",
 				ownedRequire: "pkg-d's require(\"pkg-e\") in index.ts's loadE",
 				taggedRequire: 'require("pkg-e")',
+				hostUsesPlainPath: true,
 			});
 		});
 
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
-		it("gives an untagged ES module's import and owned require one record, and an unowned require the in-flight tagging load's record, when the load first reaches the file while another load that tags it is in flight", async () => {
-			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+		// R1's package-dependency exception keeps host code on the plain-path record.
+		// Predicted at 01b56aacb739: passes; both loads keep their own records and host code keeps the plain-path record.
+		// Predicted at 2d2c3e339550: fails; second.ts's first pending require makes a plain-path record, not its tagged import.
+		// Predicted at d23523483a7a: passes; its untagged ES-module path already keeps the plain-path record.
+		it("gives an untagged ES module's import and owned require one record, and an unowned require the package dependency's plain-path record, when the load first reaches the file while another load that tags it is in flight", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(untaggedEsmRequirerFiles("I82")));
 			const target = path.join(dir, "node_modules/pkg-e/index.ts");
 			const start = evaluations("I82").length;
@@ -5251,8 +5274,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toEqual([]);
 			expect(
 				hostDuring.obj,
-				`${unownedTagger}: host code's require of pkg-e/index.ts while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import. Evaluations by index.ts's load and by its loadE: ${firstLog}; ${observed}`,
-			).toBe(held.pending.direct);
+				`${packageDependency}: while second.ts's load held, host code's require of pkg-e/index.ts must get index.ts's load's plain-path record, not second.ts's tagged record; ${observed}`,
+			).toBe(first.direct);
 			expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 				held.pending.direct,
 			);
@@ -5273,9 +5296,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${noThirdRecord}: host code's require of pkg-e/index.ts after second.ts's load settled evaluated it; ${observed}`,
 			).toEqual([]);
 			expect(
-				hostAfter.obj === first.direct || hostAfter.obj === held.pending.direct,
-				`${noThirdRecord}: host code's require of pkg-e/index.ts after second.ts's load settled got the pkg-e/index.ts object of neither load; ${observed}`,
-			).toBe(true);
+				hostAfter.obj,
+				`${packageDependency}: after second.ts's load settled, host code's require of pkg-e/index.ts must keep the same plain-path record; ${observed}`,
+			).toBe(first.direct);
 			const all = evaluations("I82").slice(start);
 			expect(
 				all.length,
@@ -5433,10 +5456,11 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a file that only a held load that tags it imports, which host code requires by its plain path", () => {
-		// "With one load in flight, it shares that load's evaluation, as it does at
-		// H. When two loads that tag the file are in flight, it uses the evaluation
-		// of the load that started first and makes no third evaluation."
-		it("gives host code's require of a package-dependency ES module's plain path the record of the in-flight load that tags the file, and makes no record of its own, while and after that load holds at its top-level await", async () => {
+		// R1's package-dependency exception makes the missing plain-path record once.
+		// Predicted at 01b56aacb739: passes; host code adds one evaluation and keeps its separate plain-path record.
+		// Predicted at 2d2c3e339550: fails; second.ts's pending require makes a plain-path record, not its tagged import.
+		// Predicted at d23523483a7a: passes; its untagged ES-module hook evaluates the plain path once for host code.
+		it("gives host code's require of a package-dependency ES module's plain path its own record, evaluated once and kept while and after the tagging load holds at its top-level await", async () => {
 			const dir = await fs.realpath(await writePackage(heldPackageDependencyFiles("I83")));
 
 			await expectPlainPathRequireOfHeldLoadFile({
@@ -5444,6 +5468,7 @@ describe("one legacy extension load evaluates each source file once", () => {
 				dir,
 				file: "node_modules/pkg-e/index.ts",
 				taggedRequire: 'require("pkg-e")',
+				hostUsesPlainPath: true,
 			});
 		});
 
@@ -5769,11 +5794,12 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a package-dependency file whose plain path an earlier load reaches, which host code requires while a later load that counts the file as the extension's own is in flight", () => {
-		// "Only a call through an excluded, unowned function uses the record of the
-		// one load that tags its target, or of the load that started first. It
-		// makes no third record."
-		it("gives host code's require of an ES module's plain path the record of the in-flight load that tags the file, and makes no third record, when an earlier load whose walk counts the file as a package dependency holds the record of that path", async () => {
-			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+		// R1's package-dependency exception keeps the plain key that the earlier load holds.
+		// Predicted at 01b56aacb739: passes; host code keeps index.ts's load's plain-path record without evaluating again.
+		// Predicted at 2d2c3e339550: fails; second.ts's pending require gets index.ts's plain-path record, not its tagged import.
+		// Predicted at d23523483a7a: passes; it keeps the earlier plain-path record and each load's own tagged record.
+		it("gives host code's require of an ES module's plain path the record that an earlier package-dependency load holds, without another evaluation, while and after a later load that tags the file is in flight", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldLaterOwnPackageDependencyFiles("I90")));
 			const target = path.join(dir, "node_modules/pkg-f/index.ts");
 			const start = evaluations("I90").length;
@@ -5840,8 +5866,8 @@ describe("one legacy extension load evaluates each source file once", () => {
 			).toEqual([]);
 			expect(
 				hostDuring.obj,
-				`${unownedTagger}: host code's require of pkg-f/index.ts by its plain path while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import; ${observed}`,
-			).toBe(held.pending.direct);
+				`${packageDependency}: while second.ts's load held, host code's require of pkg-f/index.ts must get index.ts's load's plain-path record, not second.ts's tagged record; ${observed}`,
+			).toBe(first.direct);
 			expect(second.direct, `${oneRecord}: second.ts's import changed objects when its await settled`).toBe(
 				held.pending.direct,
 			);
@@ -5858,9 +5884,9 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path after second.ts's load settled evaluated it; ${observed}`,
 			).toEqual([]);
 			expect(
-				hostAfter.obj === first.direct || hostAfter.obj === held.pending.direct,
-				`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path after second.ts's load settled got the pkg-f/index.ts object of neither load; ${observed}`,
-			).toBe(true);
+				hostAfter.obj,
+				`${packageDependency}: after second.ts's load settled, host code's require of pkg-f/index.ts must keep the same plain-path record; ${observed}`,
+			).toBe(first.direct);
 			expect(
 				all,
 				`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-f/index.ts once each, and no other reach may evaluate it; ${observed}`,
@@ -6132,14 +6158,15 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// "Oh My Pi gives every reach of that file in that load one module record:
 		// an import that gets the load's `?mtime=` tag, an import that does not,
 		// and a `require()`." "A call through an owned function always uses its
-		// own load's record for a known graph target." "Only a call through an
-		// excluded, unowned function uses the record of the one load that tags
-		// its target, or of the load that started first. It makes no third
-		// record."
+		// own load's record for a known graph target." R1's package-dependency
+		// exception keeps host code's unowned requires on the plain-path record.
+		// Predicted at 01b56aacb739: passes in both fixtures; host code keeps index.ts's plain-path record.
+		// Predicted at 2d2c3e339550: fails; second.ts's pending require makes a plain-path record, not its tagged import.
+		// Predicted at d23523483a7a: passes in both fixtures; each load and host code keep their records.
 		it("gives a load's first import() and owned require of an ES module that its walk counts as a package dependency the load's own record, while and after another load that counts the file as the extension's own and tags it holds at its top-level await", async () => {
-			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
-			/** Whether host code's require of pkg-f/index.ts's plain path while second.ts's load held got second.ts's object, by fixture. */
-			const hostGotSecondsObject: Record<string, boolean> = {};
+			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
+			/** Whether host code's requires keep index.ts's plain-path object rather than second.ts's tagged object, by fixture. */
+			const hostGotPlainPathObject: Record<string, boolean> = {};
 			const hostObservations: string[] = [];
 			for (const [fixtureId, importsD] of [
 				["I92", false],
@@ -6305,13 +6332,16 @@ describe("one legacy extension load evaluates each source file once", () => {
 					all.f,
 					`${noThirdRecord}: index.ts's load and second.ts's load must evaluate pkg-f/index.ts once each, and no other reach may evaluate it; ${observed}`,
 				).toHaveLength(2);
-				hostGotSecondsObject[fixtureId] = hostDuring.obj === held.pending.direct;
+				hostGotPlainPathObject[fixtureId] =
+					hostDuring.obj !== held.pending.direct &&
+					hostDuring.obj === importedDuring.obj &&
+					hostAfter.obj === hostDuring.obj;
 				hostObservations.push(observed);
 			}
 			// The package-dependency observation, checked once every fixture's checks above passed.
 			expect(
-				hostGotSecondsObject,
-				`${unownedTagger}: the package-dependency observation: host code's require of pkg-f/index.ts by its plain path while second.ts's load, the one in flight that tags it, held at its await got another object than second.ts's import, after index.ts's load, whose walk counts the file as a package dependency, first reached that path; ${hostObservations.join("; ")}`,
+				hostGotPlainPathObject,
+				`${packageDependency}: host code's requires of pkg-f/index.ts must get index.ts's load's plain-path record, not second.ts's tagged record, both while second.ts's load held and after it settled; ${hostObservations.join("; ")}`,
 			).toEqual({ I92: true, "I92-non-leaf": true });
 		});
 	});
@@ -7873,11 +7903,10 @@ describe("one legacy extension load evaluates each source file once", () => {
 	});
 
 	describe("a file that a shared untagged module bound by its plain path before a load's walk counted the file as the extension's own, which host code requires by its plain path while a later load that tags it holds", () => {
-		// "Only a call through an excluded, unowned function uses the record of the
-		// one load that tags its target, or of the load that started first. It
-		// makes no third record." "When one load reaches a source file of the
-		// extension in two or more of these ways, Oh My Pi gives every reach of
-		// that file in that load one module record"
+		// R1's package-dependency exception keeps host code on the plain-path record.
+		// "When one load reaches a source file of the extension in two or more
+		// of these ways, Oh My Pi gives every reach of that file in that load one
+		// module record"
 		// The row starts as I97 does (heldSharedPackageDependencyFiles):
 		// index.ts's load tags pkg-f/index.ts; host code's import() of pkg-m makes
 		// pkg-m's untagged record under index.ts's walk, which reaches pkg-f by
@@ -7886,17 +7915,13 @@ describe("one legacy extension load evaluates each source file once", () => {
 		// and host code requires pkg-f's plain path while it holds and after it
 		// settles. The checks that each load keeps one record and that the file
 		// runs once in each tagged load and once at most for its plain path come
-		// first; the check of promise 2 for host code's require while held.ts's
-		// load holds comes last.
-		// Predicted at e9debaa74e1d: fails at that last check: host code's
-		// require gets the plain-path record that host code's import() of pkg-m
-		// made, which the loader keeps when second.ts's walk first counts pkg-f
-		// as the extension's own and which Bun keeps under the plain path, not
-		// held.ts's record; it evaluates nothing. Every check before it passes.
-		// Predicted at d23523483a7a: fails at the same check, the same way: no
-		// load changes the plain path's entry.
-		it("gives host code's require of the plain path the record of the in-flight load that tags the file, and keeps one record in each load and one evaluation in each tagged load and for the plain path", async () => {
-			const { oneRecord, ownedRecord, taggedOnce, unownedTagger, noThirdRecord } = OVERLAP_PROMISES;
+		// first; the package-dependency check of host code's require while
+		// held.ts's load holds comes last.
+		// Predicted at 01b56aacb739: passes; host code keeps the plain-path record that its import of pkg-m made.
+		// Predicted at 2d2c3e339550: fails; held.ts's pending require gets the plain-path record, not its tagged import.
+		// Predicted at d23523483a7a: passes; it keeps that plain-path record and each load's own records.
+		it("gives host code's require of the plain path its existing record, and keeps one record in each load and one evaluation in each tagged load and for the plain path", async () => {
+			const { oneRecord, ownedRecord, taggedOnce, packageDependency, noThirdRecord } = OVERLAP_PROMISES;
 			const dir = await fs.realpath(await writePackage(heldSharedPackageDependencyFiles("I110")));
 			const target = path.join(dir, "node_modules/pkg-f/index.ts");
 			const sharedModule = path.join(dir, "node_modules/pkg-m/index.ts");
@@ -7995,17 +8020,17 @@ describe("one legacy extension load evaluates each source file once", () => {
 				`${noThirdRecord}: held.ts's settled require or host code's require of pkg-f/index.ts after held.ts's load settled evaluated it; ${observed}`,
 			).toEqual([]);
 			expect(
-				hostAfter.obj === hostShared.objFromF || hostAfter.obj === held.pending.direct,
-				`${noThirdRecord}: host code's require of pkg-f/index.ts by its plain path after held.ts's load settled got neither the plain-path object nor held.ts's; ${observed}`,
-			).toBe(true);
+				hostAfter.obj,
+				`${packageDependency}: after held.ts's load settled, host code's require of pkg-f/index.ts must keep the plain-path record that its import of pkg-m made; ${observed}`,
+			).toBe(hostShared.objFromF);
 			expect(
 				all.length,
 				`${noThirdRecord}: index.ts's load and held.ts's load evaluate pkg-f/index.ts once each, and its plain path may add one evaluation at most; ${observed}`,
 			).toBeLessThanOrEqual(3);
 			expect(
 				hostDuring.obj,
-				`${unownedTagger}: host code's require of pkg-f/index.ts by its plain path while held.ts's load, the one in flight that tags it, held at its await got another object than held.ts's import; ${observed}`,
-			).toBe(held.pending.direct);
+				`${packageDependency}: while held.ts's load held, host code's require of pkg-f/index.ts must get the plain-path record that its import of pkg-m made, not held.ts's tagged record; ${observed}`,
+			).toBe(hostShared.objFromF);
 		});
 	});
 
