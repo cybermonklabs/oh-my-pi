@@ -416,7 +416,13 @@ export function createTerminalDriver(
 							}
 						}
 					} finally {
-						release();
+						try {
+							release();
+						} finally {
+							// The restore may be queued behind an in-flight write that a discard cannot
+							// interrupt. Do not let the caller print its resume hint or exit ahead of it.
+							if (stream && stream.pending() > 0) await sink.flush();
+						}
 					}
 				} else {
 					try {

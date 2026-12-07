@@ -8,6 +8,9 @@
 
 ### Fixed
 
+- Fixed stopping the terminal driver after a large write leaving restore bytes queued behind the resume hint, including when raw-mode restoration throws ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed shell cursor placement after discarded output or a quit during an in-place resize ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
+
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
 
 ## [19.4.8] - 2026-12-07

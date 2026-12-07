@@ -326,7 +326,8 @@ export class FrameWriter {
 	#leaveAltSeq = 0;
 	/** The latest leave still needs a delivery watch once it is written. */
 	#watchLeaveAlt = false;
-	#stoppedRestore: { readonly leaveAlt: string; readonly idempotent: string } | null = null;
+	#stoppedRestore: { readonly leaveAlt: string; readonly placement: string; readonly idempotent: string } | null =
+		null;
 
 	/**
 	 * Start writing below the cursor. `cursor` is its 0-based position when
@@ -544,6 +545,7 @@ export class FrameWriter {
 		this.#epoch++;
 		this.#started = false;
 		this.#anchoring = false;
+		const resizing = this.#resize;
 		this.#resize?.cancel?.();
 		this.#resize = undefined;
 		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
@@ -551,26 +553,47 @@ export class FrameWriter {
 		this.#deferred = undefined;
 		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
 		const pendingLeaveAlt = leaveAlt || this.#unflushedLeaveAlt;
-		this.#stoppedRestore = {
-			leaveAlt: pendingLeaveAlt,
-			idempotent: `${pendingLeaveAlt ? ALT_LEAVE : ""}${AUTOWRAP_ON}${CURSOR_SHOW}`,
-		};
 		if (deferred) {
 			// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
 			// still on screen is blanked first, so the frame streams down from its top.
 			let prefix = leaveAlt;
+			// A height-only grow keeps a short viewport's known top. Recover it absolutely:
+			// Warp may have moved the hardware cursor while the in-place resize was quiet.
+			const top =
+				resizing?.top !== undefined && resizing.columns === this.#columns && !resizing.shrank
+					? Math.min(resizing.top, this.#rows - 1)
+					: undefined;
+			if (this.#stale && top !== undefined) {
+				prefix += `\x1b[${top + 1};1H`;
+				this.#cursorRow = 0;
+				this.#cursorCol = 0;
+			}
 			if (this.#stale) prefix += this.#preErase();
 			this.#stale = false;
+			if (top !== undefined) this.#topLo = this.#topHi = top;
 			this.#paintInline(deferred, prefix);
 		}
 		let out = deferred ? "" : leaveAlt;
+		const content = this.#shown.findLastIndex(row => row !== "");
+		const target = this.#topLo + content + 1;
+		const absolute =
+			!this.#partialShellLine && !this.#stale && this.#topKnown()
+				? `\x1b[${Math.min(target, this.#rows - 1) + 1};1H`
+				: "";
+		const placement = absolute ? `${absolute}${target >= this.#rows ? "\n" : ""}` : "";
+		this.#stoppedRestore = {
+			leaveAlt: pendingLeaveAlt,
+			placement,
+			idempotent: `${pendingLeaveAlt ? ALT_LEAVE : ""}${absolute}${AUTOWRAP_ON}${CURSOR_SHOW}`,
+		};
 		if (this.#partialShellLine) {
 			// Nothing took the normal-screen cursor. Even CR would move the next shell output.
 			this.#send(`${out}${AUTOWRAP_ON}${CURSOR_SHOW}`);
 			return;
 		}
-		const content = this.#shown.findLastIndex(row => row !== "");
-		if (this.#stale) {
+		if (placement) {
+			out += placement;
+		} else if (this.#stale) {
 			// Mid-resize: the cursor sits where the reflow left it.
 			out += this.#shown.length > 0 ? `${down(this.#reflowed().below)}\r\n` : "\r";
 		} else if (content >= 0) {
@@ -609,7 +632,7 @@ export class FrameWriter {
 		}
 		this.#stoppedRestore = null;
 		this.#unflushedLeaveAlt = "";
-		this.#sink.write(`${stopped.leaveAlt}${AUTOWRAP_ON}${CURSOR_SHOW}`);
+		this.#sink.write(`${stopped.leaveAlt}${stopped.placement}${AUTOWRAP_ON}${CURSOR_SHOW}`);
 	}
 
 	/** Write to the sink; a failed write stops the writer for good (fail-stop: no retry, no acknowledgement). */
