@@ -436,6 +436,10 @@ export interface SessionSuffixVisit {
 	size: number;
 	/** Lines after the first that held no JSON object. */
 	malformedRecords: number;
+	/** Start byte of the proof range, including the byte before the requested line window. */
+	from: number;
+	/** SHA-256 of the raw bytes in `[from, size)`, for a later snapshot proof. */
+	sha256: string;
 }
 
 /**
@@ -443,8 +447,8 @@ export interface SessionSuffixVisit {
  * offset its line starts at, in file order, from one chunked read ({@link SessionStorage.readChunks}) to the end:
  * the read a storage checks against a full rewrite that replaced the session meanwhile
  * (`SessionReadConflictError`), as every chunked read. The line `from` falls inside is not visited, nor are blank
- * lines; a last line without a newline is. A path removed after bytes were read rejects with
- * `SessionReadConflictError`; a missing one with ENOENT.
+ * lines; a last line without a newline is. Returns the raw window's byte range and SHA-256 as snapshot evidence.
+ * A path removed after bytes were read rejects with `SessionReadConflictError`; a missing one with ENOENT.
  */
 export async function visitSessionSuffix(
 	filePath: string,
@@ -461,6 +465,7 @@ export async function visitSessionSuffix(
 	let skipping = start > 0;
 	let size = start;
 	let malformedRecords = 0;
+	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
 	const take = (line: Uint8Array, offset: number): void => {
 		if (!hasPayload(line, 0, line.length)) return;
 		const entry = tryParseJson<FileEntry>(decoder.decode(line));
@@ -473,6 +478,7 @@ export async function visitSessionSuffix(
 	try {
 		for await (const chunk of storage.readChunks(filePath, start)) {
 			size += chunk.byteLength;
+			hasher.update(chunk);
 			for (const line of lines.appendAndFlushLines(chunk)) {
 				const offset = position;
 				position += line.byteLength + 1;
@@ -489,7 +495,7 @@ export async function visitSessionSuffix(
 	}
 	const rest = lines.flush();
 	if (rest && !skipping) take(rest, position);
-	return { size, malformedRecords };
+	return { size, malformedRecords, from: start, sha256: hasher.digest("hex") };
 }
 
 /**

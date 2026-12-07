@@ -22,7 +22,7 @@ export interface ResumeHostEvent {
 		| "load.end";
 	sessionId: string;
 	loaded: boolean;
-	loads: { partial: number; full: number; history: number };
+	loads: { partial: number; full: number; history: number; recovery: number };
 	fences: number;
 	fenceOperations: Readonly<Record<string, number>>;
 	fallbacks: Readonly<Record<string, number>>;
@@ -100,6 +100,7 @@ export function resumeHostEvent(manager: SessionManager, details: Details): void
 		typeof host.transcriptLoads?.partial !== "number" ||
 		typeof host.transcriptLoads.full !== "number" ||
 		typeof host.transcriptLoads.history !== "number" ||
+		typeof host.transcriptLoads.recovery !== "number" ||
 		typeof host.historyFenceHits?.total !== "number" ||
 		!host.historyFenceHits.byOperation ||
 		typeof host.historyFenceHits.byOperation !== "object" ||

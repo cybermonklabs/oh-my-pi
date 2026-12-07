@@ -12,7 +12,15 @@ import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-ti
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import { deterministic, type GeneratedSession, generateSession, MiB, pathSince } from "./resume-tail-fixture";
+import {
+	damageOlderLines,
+	deterministic,
+	FullReadStorage,
+	type GeneratedSession,
+	generateSession,
+	MiB,
+	pathSince,
+} from "./resume-tail-fixture";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 const STREAMED_BYTES = 8 * 1024 * 1024;
@@ -202,6 +210,43 @@ describe("SessionManager.open of a session it may read from its newest compactio
 			});
 		} finally {
 			await manager.close();
+		}
+	}, 120_000);
+
+	it("recovers damaged older lines against the corrected fail-closed header, not the stale probe", async () => {
+		using before = TempDir.createSync("@omp-probe-before-");
+		using after = TempDir.createSync("@omp-probe-after--");
+		const undo = deterministic();
+		let manager: SessionManager | undefined;
+		let full: SessionManager | undefined;
+		try {
+			const fixture = await generateSession(before.path(), 2 * MiB, { lastBefore: 32 * 1024 });
+			await damageOlderLines(fixture.file, "inserted junk");
+			const moved = (await Bun.file(fixture.file).text()).replace(
+				JSON.stringify(before.path()),
+				JSON.stringify(after.path()),
+			);
+			const storage = new RewrittenAfterProbeStorage(fixture.file, moved);
+			const loads = { ...SessionManager.transcriptLoads };
+			manager = await SessionManager.open(fixture.file, undefined, storage, {
+				throwIfMissing: true,
+				suppressBreadcrumb: true,
+			});
+			expect(pathSince(loads)).toBe("partial");
+			expect(manager.getHeader()?.cwd).toBe(after.path());
+			expect(manager.getCwd()).toBe(after.path());
+			full = await SessionManager.open(fixture.file, undefined, new FullReadStorage(), { suppressBreadcrumb: true });
+			await manager.loadHistory();
+			expect(JSON.stringify(manager.getEntries())).toBe(JSON.stringify(full.getEntries()));
+			expect(manager.getLeafId()).toBe(full.getLeafId());
+			expect(manager.getHeader()).toEqual(full.getHeader());
+			expect(manager.loadedMalformedRecords).toBe(full.loadedMalformedRecords);
+			expect(SessionManager.transcriptLoads.recovery - loads.recovery).toBe(1);
+			expect(await Bun.file(fixture.file).text()).toBe(moved);
+		} finally {
+			await manager?.close();
+			await full?.close();
+			undo();
 		}
 	}, 120_000);
 

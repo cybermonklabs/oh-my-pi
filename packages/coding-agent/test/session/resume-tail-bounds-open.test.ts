@@ -55,8 +55,10 @@ for (const reason of [
 							? { preserveData: ANTHROPIC_NATIVE_KEPT_NONE, providerReplayThroughEntryId: fixture.olderRequest }
 							: {},
 					);
-					const entry = host.getEntry(id) as CompactionEntry;
-					manager.ingestReplicatedEntry(withoutResumeRecord(entry) as CompactionEntry);
+					const entry = withoutResumeRecord(host.getEntry(id) as CompactionEntry) as CompactionEntry;
+					// The copied host has the same session id: release its writer claim before the guest appends.
+					await host.close();
+					manager.ingestReplicatedEntry(entry);
 					manager.appendMessage(user("a request after the host compacted"));
 					await manager.flush();
 					expect(manager.isHistoryLoaded()).toBe(false);

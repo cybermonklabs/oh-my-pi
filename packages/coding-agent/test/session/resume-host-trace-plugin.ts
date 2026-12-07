@@ -25,7 +25,10 @@ const PRE_HOOK_ADMISSION = [
 const BROADCAST_HANDLER =
 	"\t\t\t\t\tconst handlerResult = await this.#runHandlerWithTimeout(handler, event, ctx, ext, timeoutMs);";
 const BROADCAST_END = "\t\t\tif (turns) for (const turn of turns.values()) turn.release();\n\t\t}";
-const HISTORY_READ = "\t\tconst older = await retryRacedRead(() => this.#readEntriesBeforeCut(history));";
+const HISTORY_READ_END = [
+	"\t\t});",
+	"\t\t// A confirmation of an append in flight counts entries from the cut: let those settle before the counts move.",
+].join("\n");
 
 export interface ResumeHostTracePluginOptions {
 	/**
@@ -61,7 +64,12 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 			const imports = ["instrumentResumeHostStorage", "bindResumeHostManager", "installResumeHostManager"];
 			if (lateAdmission) {
 				// The prefix is read and built; the splice that makes it visible waits for the control's release.
-				code = replaceOne(code, HISTORY_READ, `${HISTORY_READ}\n\t\tawait resumeHostLateHold(this);`, file);
+				code = replaceOne(
+					code,
+					HISTORY_READ_END,
+					HISTORY_READ_END.replace("\n", "\n\t\tawait resumeHostLateHold(this);\n"),
+					file,
+				);
 				imports.push("resumeHostLateHold");
 			}
 			return `import { ${imports.join(", ")} } from ${helper};\n${code}\ninstallResumeHostManager(SessionManager);\n`;

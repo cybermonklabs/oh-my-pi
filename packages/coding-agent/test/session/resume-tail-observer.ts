@@ -35,7 +35,7 @@ export interface ResumeHistoryObservation {
 	phase: string;
 	sessionId: string;
 	loaded: boolean;
-	loads: { partial: number; full: number; history: number };
+	loads: { partial: number; full: number; history: number; recovery: number };
 	fences: number;
 	fenceOperations: Record<string, number>;
 	fallbacks: Record<string, number>;
@@ -53,6 +53,7 @@ export default function resumeHistoryObserver(pi: ExtensionAPI): void {
 			typeof host.transcriptLoads?.partial !== "number" ||
 			typeof host.transcriptLoads.full !== "number" ||
 			typeof host.transcriptLoads.history !== "number" ||
+			typeof host.transcriptLoads.recovery !== "number" ||
 			typeof host.historyFenceHits?.total !== "number"
 		) {
 			throw new Error("The actual host SessionManager does not expose the required history counters");

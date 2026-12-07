@@ -16,6 +16,7 @@ import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { CompactionEntry, FileEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { registerSessionReducer, type SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
@@ -79,7 +80,6 @@ export async function openAgentSession(
 	try {
 		({ session } = await createAgentSession({
 			...gatewaySessionOptions({ path: () => dir }),
-			sessionManager: manager,
 			authStorage,
 			modelRegistry,
 			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
@@ -88,6 +88,8 @@ export async function openAgentSession(
 			skills: [],
 			preloadedExtensionPaths: RESUME_EXTENSIONS.map(file => ({ path: file, scope: "explicit" })),
 			...options,
+			// An explicitly undefined option still means the manager opened above, not a new SDK session.
+			sessionManager: manager,
 		}));
 	} catch (error) {
 		await manager.close();
@@ -471,6 +473,35 @@ export async function recordsWithOffsets(file: string): Promise<{ entry: FileEnt
 		offset += lineBytes;
 	}
 	return records;
+}
+
+export type OlderLineDamage = "inserted junk" | "overwritten record";
+
+/** Damage an older line outside the head and suffix windows, without changing the compaction's record. */
+export async function damageOlderLines(file: string, damage: OlderLineDamage): Promise<Uint8Array<ArrayBuffer>> {
+	const records = await recordsWithOffsets(file);
+	const bytes = await Bun.file(file).bytes();
+	// The side branch's last label has no children. Removing it changes the tree but no main-branch parent.
+	const target =
+		damage === "overwritten record"
+			? records.find(record => record.entry.type === "label" && record.entry.label === "label 2")
+			: records.find(record => record.offset > 16 * KiB && record.offset < MiB / 2);
+	if (!target || target.offset <= 4096 || target.offset >= bytes.length - SESSION_TAIL_FIRST_WINDOW_BYTES - 1) {
+		throw new Error("The damaged line must lie outside the partial open's head and suffix windows");
+	}
+	let damaged: Uint8Array<ArrayBuffer>;
+	if (damage === "inserted junk") {
+		const junk = new TextEncoder().encode("not-json\n");
+		damaged = new Uint8Array(bytes.length + junk.length);
+		damaged.set(bytes.subarray(0, target.offset));
+		damaged.set(junk, target.offset);
+		damaged.set(bytes.subarray(target.offset), target.offset + junk.length);
+	} else {
+		damaged = bytes;
+		damaged.fill(0x78, target.offset, target.offset + Buffer.byteLength(target.line, "utf8"));
+	}
+	await Bun.write(file, damaged);
+	return damaged;
 }
 
 /** Rewrite the line of the compaction `id` in `file` with `change` applied to its entry. */

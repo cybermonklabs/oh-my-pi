@@ -1123,10 +1123,17 @@ interface SessionHistory {
 	readonly compactionId: string;
 	/** Structurally checked at the byte-window read; declarations are checked before reducer use. */
 	readonly record: ResumeRecord;
-	/** Entries before the cut, by the compaction's resume record: a read of them that finds another count fails. */
+	/** Entries before the cut, by the resume record: the normal bounded prefix must have this count. */
 	readonly entryCount: number;
 	/** Whether `id` may be the id of an entry before the cut: the record's id set. */
 	readonly mayHoldId: (id: string) => boolean;
+	/** Immutable evidence of the successful open window; appends never extend it. */
+	readonly basis: {
+		readonly from: number;
+		readonly end: number;
+		readonly sha256: string;
+		readonly header: SessionHeader;
+	};
 }
 
 /** The entries of a session from a compaction's cut on, as `SessionManager.#loadTranscriptTail` read them. */
@@ -1345,6 +1352,7 @@ function sessionHistoryOf(
 	records: readonly FileEntry[],
 	cutOffset: number,
 	cut: TailCut,
+	basis: SessionHistory["basis"],
 ): SessionHistory {
 	const cutEntry = records[cut.cutIndex] as SessionEntry;
 	return {
@@ -1356,7 +1364,50 @@ function sessionHistoryOf(
 		record: cut.record,
 		entryCount: cut.record.entryCount,
 		mayHoldId: readResumeIdSet(cut.ids),
+		basis,
 	};
+}
+
+/** The adopted header, independent of the two presentation fields owned by the title slot. */
+function historyProofHeader(header: SessionHeader): SessionHeader {
+	const copy = structuredCloneDeep(header);
+	delete copy.title;
+	delete copy.titleSource;
+	return copy;
+}
+
+/**
+ * One stored snapshot through the open window's end, yielding only the prefix the history parser consumes.
+ * Hold its last prefix chunk until the entire proof range has been read: the parser's byte cap closes this
+ * iterator as soon as it receives that chunk, which must not skip the rest of the window or its storage checks.
+ */
+async function* historyRecoveryChunks(
+	history: SessionHistory,
+	storage: SessionStorage,
+	proof: { matches: boolean },
+): AsyncGenerator<SessionStorageChunk> {
+	const { basis, cutOffset } = history;
+	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+	let position = 0;
+	let last: Uint8Array | undefined;
+	for await (const item of storedTranscriptChunks(history.file, storage, basis.end)) {
+		if (!(item instanceof Uint8Array)) {
+			yield item;
+			continue;
+		}
+		const end = position + item.byteLength;
+		const from = Math.max(position, basis.from);
+		const to = Math.min(end, basis.end);
+		if (from < to) hasher.update(item.subarray(from - position, to - position));
+		if (position < cutOffset) {
+			const prefix = end > cutOffset ? item.subarray(0, cutOffset - position) : item;
+			if (end >= cutOffset) last = prefix;
+			else yield prefix;
+		}
+		position = end;
+	}
+	proof.matches = position === basis.end && hasher.digest("hex") === basis.sha256;
+	if (last) yield last;
 }
 
 /** The entries before a session's cut as `SessionManager.loadHistory` read them. */
@@ -1370,6 +1421,8 @@ interface OlderEntries {
 	repairedUsage: number;
 	/** Whether a migration changed the entries. */
 	migrated: boolean;
+	/** Malformed prefix records skipped, as on a full open; the next write must repair them. */
+	malformedRecords: number;
 }
 
 /** Entries another writer added to the session file, and where they sit in it (see `#foreignEntryScan`). */
@@ -1778,11 +1831,11 @@ export type SessionIdCreation =
  */
 export class SessionManager {
 	/**
-	 * Which way the loads of session transcripts in this process went, counted once per load: `partial` from the
-	 * newest compaction on, with the older entries left for {@link loadHistory}; `full` the whole transcript. For
-	 * tests and measurements of resume reads.
+	 * Which way the loads of session transcripts in this process went: `partial` from the newest compaction on,
+	 * `full` the whole transcript, `history` a completed on-demand splice, and `recovery` a snapshot-proof read
+	 * attempted after the ordinary prefix disagreed with its record. For tests and measurements of resume reads.
 	 */
-	static readonly transcriptLoads = { partial: 0, full: 0, history: 0 };
+	static readonly transcriptLoads = { partial: 0, full: 0, history: 0, recovery: 0 };
 	/** Full-history retries by the reason the bounded reader could not answer. */
 	static readonly historyFallbacks: Record<string, number> = {};
 
@@ -5624,7 +5677,12 @@ export class SessionManager {
 					titleSlot,
 					entries: records.slice(cut.cutIndex),
 					size: read.size,
-					history: sessionHistoryOf(filePath, header.id, records, offsets[cut.cutIndex]!, cut),
+					history: sessionHistoryOf(filePath, header.id, records, offsets[cut.cutIndex]!, cut, {
+						from: read.from,
+						end: read.size,
+						sha256: read.sha256,
+						header: historyProofHeader(header),
+					}),
 				};
 			}
 			size = read.size;
@@ -5675,9 +5733,10 @@ export class SessionManager {
 	 * (migrated, their usage completed, cold), checked against the compaction's resume record (the entry count, and
 	 * the parent of the cut's first entry among them), then put before the entries the manager holds, with the prune
 	 * and patch records of the whole session applied to them, and the entry index built again without its fence.
-	 * Every feature that reads older entries (a tree, a branch switch onto an older entry, an export, a fork, a
-	 * rewrite, a replication snapshot) waits for it first. Resolves at once for a session read whole. Rejects,
-	 * changing nothing, when the read fails or does not match the record; a later call reads again.
+	 * On a record disagreement only, read through the original open window and validate its raw-byte proof and
+	 * adopted header before accepting the full parser's older entries, including malformed lines it skipped.
+	 * Every feature that reads older entries waits for this load first. Resolves at once for a session read whole.
+	 * Rejects without splicing when a read fails or the snapshot proof fails; a later call reads again.
 	 */
 	loadHistory(reason?: string): Promise<void> {
 		const history = this.#history;
@@ -5696,7 +5755,16 @@ export class SessionManager {
 
 	/** {@link loadHistory}'s read of `history`, then the splice into this manager's entries. */
 	async #readHistory(history: SessionHistory): Promise<void> {
-		const older = await retryRacedRead(() => this.#readEntriesBeforeCut(history));
+		const older = await retryRacedRead(async () => {
+			const bounded = await this.#readEntriesBeforeCut(history);
+			if (bounded) return bounded;
+			SessionManager.transcriptLoads.recovery++;
+			const recovered = await this.#readEntriesBeforeCut(history, true);
+			if (recovered) return recovered;
+			throw new Error(
+				`The entries before the newest compaction's cut of ${history.file} do not match its resume record: the session was rewritten since it was read.`,
+			);
+		});
 		// A confirmation of an append in flight counts entries from the cut: let those settle before the counts move.
 		while (this.#pendingAppendConfirmations.size > 0) {
 			await Promise.allSettled(this.#pendingAppendConfirmations);
@@ -5714,10 +5782,12 @@ export class SessionManager {
 	 * {@link #streamTranscript} builds them: migrated, their usage completed, the entries before each compaction's
 	 * kept start cold, their blob references resolved. The cut's offset, which the suffix read placed, names the same
 	 * byte in the stored bytes, since the title the storage lays over a session's head covers only its first bytes.
-	 * Throws when the bytes do not match the record: another size, a malformed record, another session's header,
-	 * another entry count, or the cut's parent missing among them.
+	 * Undefined when the normal read disagrees with the record: another size, a malformed record, another session's
+	 * header, another entry count, or the cut's parent missing. With `recover`, one snapshot through the open window's
+	 * end proves the window's raw bytes and the adopted header instead; its full parse may skip damaged older lines
+	 * without retaining their count or parent. Both paths keep the parser cap, and use the same entry construction.
 	 */
-	async #readEntriesBeforeCut(history: SessionHistory): Promise<OlderEntries> {
+	async #readEntriesBeforeCut(history: SessionHistory, recover = false): Promise<OlderEntries | undefined> {
 		const storage = this.#storage;
 		const file = history.file;
 		let header: SessionHeader | undefined;
@@ -5732,12 +5802,15 @@ export class SessionManager {
 		let malformedRecords = 0;
 		let bytes = 0;
 		let cooled = 0;
+		const proof = { matches: false };
+		let headerMatches = false;
 		const openStore = () => this.#openColdStore();
 		await visitEntriesFromFileStream(
 			file,
 			raw => {
 				if (!header) {
 					header = raw as SessionHeader;
+					if (recover) headerMatches = Bun.deepEquals(historyProofHeader(header), history.basis.header, true);
 					migration = new SessionEntryMigration(header, false);
 					migration.migrate(header);
 					return;
@@ -5764,7 +5837,9 @@ export class SessionManager {
 				}
 			},
 			{
-				chunks: storedTranscriptChunks(file, storage, history.cutOffset),
+				chunks: recover
+					? historyRecoveryChunks(history, storage, proof)
+					: storedTranscriptChunks(file, storage, history.cutOffset),
 				maxBytes: history.cutOffset,
 				throwIfMissing: true,
 				onMalformedRecord: () => {
@@ -5778,14 +5853,14 @@ export class SessionManager {
 		const parentId = history.cutEntry.parentId;
 		if (
 			bytes !== history.cutOffset ||
-			malformedRecords > 0 ||
-			header?.id !== history.sessionId ||
-			entries.length !== history.entryCount ||
-			(parentId !== null && !ids.has(parentId))
+			(recover
+				? !proof.matches || !headerMatches
+				: malformedRecords > 0 ||
+					header?.id !== history.sessionId ||
+					entries.length !== history.entryCount ||
+					(parentId !== null && !ids.has(parentId)))
 		) {
-			throw new Error(
-				`The entries before the newest compaction's cut of ${file} do not match its resume record: the session was rewritten since it was read.`,
-			);
+			return undefined;
 		}
 		// Every entry here lies before the cut: those still whole go to the store too, as a load leaves them.
 		if (this.#coldStoreEnabled) {
@@ -5800,7 +5875,14 @@ export class SessionManager {
 			file,
 			{ collected: named, transcript: [...entries, ...this.#entries] },
 		);
-		return { entries, oversizedLines, unsanitized, repairedUsage, migrated: migration?.needed ?? false };
+		return {
+			entries,
+			oversizedLines,
+			unsanitized,
+			repairedUsage,
+			migrated: migration?.needed ?? false,
+			malformedRecords,
+		};
 	}
 
 	/**
@@ -5853,8 +5935,12 @@ export class SessionManager {
 			for (const entry of hydrated) convertToColdEntry(entry, () => this.#openColdStore());
 		}
 		if (pruned || patched) this.#bodyRevision++;
-		// As a load of the whole session: a migrated or sanitized entry reaches the file with the next full rewrite.
-		if (older.migrated || sanitized) {
+		this.#loadedMalformedRecords += older.malformedRecords;
+		// As on a full open, migrations and malformed records invalidate the append frontier; sanitization also
+		// requires the next write to republish, but does not change which stored entries the frontier accounts for.
+		const republish = older.migrated || older.malformedRecords > 0;
+		if (republish) this.#durable = undefined;
+		if (republish || sanitized) {
 			this.#bodyRevision++;
 			this.#rewriteRequired = true;
 		}

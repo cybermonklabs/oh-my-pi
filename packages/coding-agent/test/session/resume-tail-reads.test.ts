@@ -9,11 +9,13 @@
  *
  * Runs on SQLite always, and on PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SESSION_TAIL_FIRST_WINDOW_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { RACED_READ_RETRIES, SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -26,6 +28,7 @@ import { SQL } from "bun";
 import { byteSize } from "../helpers/longest-value";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 import {
+	damageOlderLines,
 	generateSession,
 	type GeneratedSession,
 	KiB,
@@ -38,6 +41,7 @@ import {
 	shapeOf,
 } from "./resume-tail-fixture";
 import { reserveWrapped } from "./sql-session-lease-fixture";
+import { raceAfterFirstChunk } from "./chunked-read-race";
 
 const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
 	{ adapter: "sqlite", url: "sqlite" },
@@ -46,7 +50,7 @@ const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string |
 const TIMEOUT = 600_000;
 /** Bytes of each part a long session's appends store. */
 const PART_BYTES = 64 * KiB;
-const FIRST_WINDOW = 512 * KiB;
+const FIRST_WINDOW = SESSION_TAIL_FIRST_WINDOW_BYTES;
 
 /** Rows, values' bytes and statements a store's client returned while `counting` is on. */
 class Counter {
@@ -230,7 +234,162 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 		root?.removeSync();
 	});
 
+	afterEach(() => vi.restoreAllMocks());
 	for (const { adapter, url } of BACKENDS) {
+		it.skipIf(!url)(
+			`rejects a peer replacement during the recovery snapshot without splicing mixed history (${adapter})`,
+			async () => {
+				const db = new Db(adapter, url ?? "");
+				let manager: SessionManager | undefined;
+				try {
+					// A one-page SQL read already owns a coherent snapshot before its first chunk is yielded.
+					// Use the 10 MiB body so the replacement races queries, not iteration of one completed query.
+					const source = cases[1]!.session;
+					const file = path.join(root.path(), `recovery-${adapter}.jsonl`);
+					await Bun.write(file, await Bun.file(source.file).bytes());
+					await damageOlderLines(file, "inserted junk");
+					const records = await recordsWithOffsets(file);
+					const cut = records.find(record => record.entry.id === source.cut);
+					if (!cut) throw new Error("Expected the generated compaction's cut");
+					const holder = await db.open();
+					const target = `/sessions/m6/recovery-${adapter}.jsonl`;
+					await store(holder, file, target);
+					const reader = await db.open();
+					const before = { ...SessionManager.transcriptLoads };
+					manager = await SessionManager.open(target, root.path(), reader, { suppressBreadcrumb: true });
+					expect(pathSince(before)).toBe("partial");
+					const identity = manager.getSessionId();
+					const leaf = manager.getLeafId();
+					const header = JSON.stringify(manager.getHeader());
+					const text = await Bun.file(file).text();
+					const compaction = records.find(record => record.entry.id === source.compactions.at(-1));
+					if (!compaction || compaction.entry.type !== "compaction") {
+						throw new Error("Expected the compaction whose successful window recovery proves");
+					}
+					const size = Buffer.byteLength(text);
+					expect(size).toBeGreaterThan(2 * MiB);
+					const window = windowHolding(size, cut.offset);
+					const proofFrom = size - window - 1;
+					const olderSummaryAt = text.indexOf("summary 1");
+					expect(olderSummaryAt).toBeGreaterThanOrEqual(0);
+					expect(Buffer.byteLength(text.slice(0, olderSummaryAt))).toBeLessThan(proofFrom);
+					const summary = JSON.stringify(compaction.entry.summary);
+					expect(window).toBe(SESSION_TAIL_FIRST_WINDOW_BYTES);
+					expect(compaction.offset).toBeGreaterThanOrEqual(proofFrom);
+					const at = text.indexOf(compaction.line);
+					expect(Buffer.byteLength(text.slice(0, at))).toBe(compaction.offset);
+					const replacement = compaction.line.replace(
+						`"summary":${summary}`,
+						`"summary":${JSON.stringify(compaction.entry.summary.toUpperCase())}`,
+					);
+					const changed = text.replace(compaction.line, replacement);
+					expect(changed).not.toBe(text);
+					expect(Buffer.byteLength(changed)).toBe(size);
+					expect(changed.slice(0, at)).toBe(text.slice(0, at));
+					// The ordinary prefix contributes exactly cut.offset bytes. The next byte belongs to recovery:
+					// replace the body after that snapshot has started, through the real independent writer.
+					const race = raceAfterFirstChunk(
+						reader,
+						target,
+						() => holder.writeTextAtomic(target, changed),
+						cut.offset + 1,
+					);
+					await expect(manager.loadHistory()).rejects.toThrow("do not match its resume record");
+					expect(race.ran).toBe(true);
+					expect(manager.isHistoryLoaded()).toBe(false);
+					expect(manager.getSessionId()).toBe(identity);
+					expect(manager.getLeafId()).toBe(leaf);
+					expect(JSON.stringify(manager.getHeader())).toBe(header);
+					expect(SessionManager.transcriptLoads.recovery - before.recovery).toBeGreaterThan(0);
+					expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+					const stored = await db.open();
+					expect(await stored.readText(target)).toBe(changed);
+					await manager.close();
+					manager = undefined;
+					expect(await stored.readText(target)).toBe(changed);
+				} finally {
+					await manager?.close();
+					await db.close();
+				}
+			},
+			TIMEOUT,
+		);
+		it.skipIf(!url)(
+			`preserves the native read conflict when every recovery snapshot is replaced (${adapter})`,
+			async () => {
+				const db = new Db(adapter, url ?? "");
+				let manager: SessionManager | undefined;
+				try {
+					const file = path.join(root.path(), `recovery-conflicts-${adapter}.jsonl`);
+					await Bun.write(file, await Bun.file(cases[1]!.session.file).bytes());
+					await damageOlderLines(file, "inserted junk");
+					const text = await Bun.file(file).text();
+					const size = Buffer.byteLength(text);
+					expect(size).toBeGreaterThan(2 * MiB);
+					const records = await recordsWithOffsets(file);
+					const newest = records.findLast(record => record.entry.type === "compaction");
+					if (!newest || newest.entry.type !== "compaction") throw new Error("Expected the newest compaction");
+					const changed = text.replace(
+						newest.line,
+						newest.line.replace(
+							`"summary":${JSON.stringify(newest.entry.summary)}`,
+							`"summary":${JSON.stringify(newest.entry.summary.toUpperCase())}`,
+						),
+					);
+					expect(changed).not.toBe(text);
+					expect(Buffer.byteLength(changed)).toBe(size);
+					const holder = await db.open();
+					const target = `/sessions/m6/recovery-conflicts-${adapter}.jsonl`;
+					await store(holder, file, target);
+					const reader = await db.open();
+					manager = await SessionManager.open(target, root.path(), reader, { suppressBreadcrumb: true });
+					expect(manager.isHistoryLoaded()).toBe(false);
+					const identity = manager.getSessionId();
+					const leaf = manager.getLeafId();
+					const before = { ...SessionManager.transcriptLoads };
+					const readChunks = reader.readChunks.bind(reader);
+					let recoveryReads = 0;
+					let nativeError: unknown;
+					let stored = text;
+					vi.spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) => {
+						const pass = { readChunks };
+						if (chunkPath === target && rest[1] === "stored" && rest[2] === size) {
+							recoveryReads++;
+							raceAfterFirstChunk(pass, target, async () => {
+								stored = stored === text ? changed : text;
+								await holder.writeTextAtomic(target, stored);
+							});
+						}
+						return (async function* () {
+							try {
+								yield* Reflect.apply(pass.readChunks, pass, [chunkPath, ...rest]);
+							} catch (error) {
+								nativeError = error;
+								throw error;
+							}
+						})();
+					});
+					const loading = manager.loadHistory();
+					await expect(loading).rejects.toBeInstanceOf(SessionReadConflictError);
+					await expect(loading).rejects.toBe(nativeError);
+					expect(recoveryReads).toBe(RACED_READ_RETRIES + 1);
+					expect(SessionManager.transcriptLoads.recovery - before.recovery).toBe(RACED_READ_RETRIES + 1);
+					expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+					expect(manager.isHistoryLoaded()).toBe(false);
+					expect(manager.getSessionId()).toBe(identity);
+					expect(manager.getLeafId()).toBe(leaf);
+					const verification = await db.open();
+					expect(await verification.readText(target)).toBe(stored);
+					await manager.close();
+					manager = undefined;
+					expect(await verification.readText(target)).toBe(stored);
+				} finally {
+					await manager?.close();
+					await db.close();
+				}
+			},
+			TIMEOUT,
+		);
 		it.skipIf(!url)(
 			`reads the tail and one window by the partial path, and the whole session where it must (${adapter})`,
 			async () => {
@@ -263,6 +422,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								partial: SessionManager.transcriptLoads.partial - before.partial,
 								full: SessionManager.transcriptLoads.full - before.full,
 								history: SessionManager.transcriptLoads.history - before.history,
+								recovery: SessionManager.transcriptLoads.recovery - before.recovery,
 								fences: SessionManager.historyFenceHits.total - beforeFences,
 							});
 						if (item.partial) {
@@ -280,6 +440,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							capture("first request");
 							expect(manager.isHistoryLoaded()).toBe(false);
 							expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+							expect(SessionManager.transcriptLoads.recovery - before.recovery).toBe(0);
 							expect(SessionManager.historyFenceHits.total - beforeFences).toBe(0);
 						}
 						if (!item.partial) await manager.admitHistory();
