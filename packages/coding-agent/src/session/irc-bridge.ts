@@ -94,6 +94,11 @@ export class IrcBridge {
 		return this.hasWakeable() || this.#deferredWakes.length > 0;
 	}
 
+	/** Whether a record eligible to wake the current run satisfies `predicate`; parked wakes belong to a later run. */
+	someWakeable(predicate: (record: AgentMessage) => boolean): boolean {
+		return this.#interrupts.some(predicate) || this.#asides.some(predicate) || this.#idleWakes.some(predicate);
+	}
+
 	/** Whether an IRC message from `from` is still queued for a turn yet to run. */
 	hasQueuedFrom(from: string): boolean {
 		return [this.#interrupts, this.#asides, this.#deferredWakes, this.#idleWakes].some(queue =>
