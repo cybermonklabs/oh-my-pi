@@ -1,6 +1,7 @@
 // packages/coding-agent/src/tools/browser/relay/protocol.ts
 var EXTENSION_RELOAD_PROTOCOL_VERSION = 1;
 var FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different extension/i;
+var ALREADY_ATTACHED = /Another debugger is already attached/i;
 var DOWNLOADS_PROTOCOL_VERSION = 1;
 
 // packages/browser-relay/extension/debugger-ownership.ts
@@ -139,6 +140,7 @@ var RECONNECT_MAX_MS = 1e4;
 var REMOVE_TAB_ATTEMPTS = 3;
 var REMOVE_TAB_RETRY_MS = 500;
 var ws = null;
+var dialing = null;
 var reconnectDelay = RECONNECT_MIN_MS;
 var pingTimer = null;
 var relayInitiatedDetachTabs = new Set;
@@ -247,9 +249,19 @@ async function restoreGroups() {
       await chrome.tabs.ungroup(ids).catch(() => {});
   }
 }
+var tabEventsSent = new WeakMap;
+var moment = 0;
+var tabsReadAt = new WeakMap;
 function post(msg) {
-  if (ws?.readyState === WebSocket.OPEN)
-    ws.send(JSON.stringify(msg));
+  if (ws?.readyState !== WebSocket.OPEN)
+    return;
+  ws.send(JSON.stringify(msg));
+  if (msg.t === "tabCreated" || msg.t === "tabUpdated" || msg.t === "tabRemoved") {
+    tabEventsSent.set(ws, (tabEventsSent.get(ws) ?? 0) + 1);
+  }
+}
+function probeDebugger(tabId) {
+  return chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo");
 }
 async function removeTab(tabId) {
   for (let attempt = 1;; attempt++) {
@@ -273,15 +285,23 @@ async function setBadge(connected) {
     await chrome.action.setBadgeBackgroundColor({ color: connected ? "#1a7f37" : "#8b8b8b" });
   } catch {}
 }
-async function buildHello() {
-  const [tabs, targets] = await Promise.all([chrome.tabs.query({}), chrome.debugger.getTargets()]);
+async function buildHello(socket) {
+  let tabEventsBeforeSnapshot = 0;
+  const [tabs, targets] = await Promise.all([
+    chrome.tabs.query({}).then((tabs) => {
+      tabEventsBeforeSnapshot = tabEventsSent.get(socket) ?? 0;
+      tabsReadAt.set(socket, ++moment);
+      return tabs;
+    }),
+    chrome.debugger.getTargets()
+  ]);
   const snapshots = [];
   for (const tab of tabs) {
     const snap = snapshot(tab);
     if (snap)
       snapshots.push(snap);
   }
-  const attachedTabIds = await ownedDebuggerTabs(targets, (tabId) => chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo"));
+  const attachedTabIds = await ownedDebuggerTabs(targets, probeDebugger);
   const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
   return {
     t: "hello",
@@ -294,14 +314,23 @@ async function buildHello() {
     reloadProtocol: EXTENSION_RELOAD_PROTOCOL_VERSION,
     downloadsProtocol: DOWNLOADS_PROTOCOL_VERSION,
     tabs: snapshots,
-    attachedTabIds
+    attachedTabIds,
+    tabEventsBeforeSnapshot
   };
 }
 async function runRpc(msg, origin) {
   switch (msg.op) {
     case "attach": {
       const attach = () => chrome.debugger.attach({ tabId: msg.tabId }, "1.3");
-      await (msg.clearForeignFrames ? pastForeignFrames(msg.tabId, attach) : attach());
+      try {
+        await (msg.clearForeignFrames ? pastForeignFrames(msg.tabId, attach) : attach());
+      } catch (error) {
+        if (!ALREADY_ATTACHED.test(String(error)))
+          throw error;
+        const ours = await probeDebugger(msg.tabId).then(() => true, () => false);
+        if (!ours)
+          throw error;
+      }
       return {};
     }
     case "detach":
@@ -376,9 +405,15 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
   setTimeout(() => void connect(), delay);
 }
-async function connect() {
+function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))
-    return;
+    return Promise.resolve();
+  dialing ??= dial().finally(() => {
+    dialing = null;
+  });
+  return dialing;
+}
+async function dial() {
   const settings = await loadSettings();
   const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
   const socket = new WebSocket(url);
@@ -386,7 +421,10 @@ async function connect() {
   socket.onopen = () => {
     reconnectDelay = RECONNECT_MIN_MS;
     setBadge(true);
-    buildHello().then((hello) => post(hello));
+    buildHello(socket).then((hello) => {
+      if (socket.readyState === WebSocket.OPEN)
+        socket.send(JSON.stringify(hello));
+    });
     clearInterval(pingTimer ?? undefined);
     pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
   };
@@ -442,7 +480,11 @@ chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
     post({ t: "tabUpdated", tab: snap });
 });
 chrome.tabs.onActivated.addListener(({ tabId }) => {
+  const activatedAt = ++moment;
   chrome.tabs.get(tabId).then((tab) => {
+    const readAt = ws ? tabsReadAt.get(ws) : undefined;
+    if (readAt !== undefined && readAt > activatedAt)
+      return;
     const snap = snapshot(tab);
     if (snap)
       post({ t: "tabUpdated", tab: snap });
@@ -456,11 +498,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "omp-relay-keepalive")
     connect();
 });
-chrome.storage.onChanged.addListener((_changes, areaName) => {
-  if (areaName !== "local")
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local" || !(("port" in changes) || ("token" in changes)))
     return;
-  ws?.close();
-  connect();
+  Promise.resolve(dialing).catch(() => {}).then(() => {
+    ws?.close();
+    return connect();
+  });
 });
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
 chrome.runtime.onInstalled.addListener(() => void connect());
