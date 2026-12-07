@@ -26,9 +26,11 @@ import {
 	parseAzureDeploymentNameMap,
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
+import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	applyCodexResidencyHeader,
@@ -290,8 +292,10 @@ export async function requestCompactionV2Streaming(
 		codexAccessPrograms?: boolean;
 	},
 ): Promise<CompactionV2Response> {
+	model = withOpenAIVendorBaseUrl(model);
+	const redirected = isRedirectedOpenAIModel(model);
 	model = await withResolvedHeaders(model, signal);
-	let fetchImpl: FetchImpl = options?.fetch ?? globalThis.fetch;
+	let fetchImpl: FetchImpl = vendorRequestFetch(options?.fetch, redirected, globalThis.fetch);
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({
 			model,
