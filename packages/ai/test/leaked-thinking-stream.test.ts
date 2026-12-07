@@ -498,6 +498,74 @@ describe("wrapLeakedThinkingStream", () => {
 		expect(result.content).toEqual(content.map(timed));
 	});
 
+	it("preserves a server-side fallback marker and redacted thinking at their source positions", async () => {
+		// A `server-side-fallback` handoff mid-stream: the primary's partial
+		// thinking, the `fallback` boundary block, then the fallback model's own
+		// thinking, text, and tool call. Neither the marker nor a redacted block
+		// emits a stream event, so the projector only sees them in the terminal
+		// message. Dropping either changes the persisted turn: Anthropic then
+		// rejects its replay with "thinking blocks in the latest assistant
+		// message cannot be modified".
+		const primaryThinking: ThinkingContent = {
+			type: "thinking",
+			thinking: "start",
+			thinkingSignature: "sig-primary",
+		};
+		const marker: Block = {
+			type: "fallback",
+			from: { model: "claude-fable-5" },
+			to: { model: "claude-opus-5" },
+		};
+		const redacted: Block = { type: "redactedThinking", data: "opaque" };
+		const fallbackThinking: ThinkingContent = {
+			type: "thinking",
+			thinking: "continue",
+			thinkingSignature: "sig-fallback",
+		};
+		const text: TextContent = { type: "text", text: "Reading the file." };
+		const call: ToolCall = { type: "toolCall", id: "toolu_cat", name: "bash", arguments: { command: "cat a.txt" } };
+		const content: Block[] = [primaryThinking, marker, redacted, fallbackThinking, text, call];
+
+		const { result } = await run(s => {
+			s.inner.push({
+				type: "thinking_delta",
+				contentIndex: 0,
+				delta: "start",
+				partial: msg({ content: [primaryThinking] }),
+			});
+			s.inner.push({
+				type: "thinking_end",
+				contentIndex: 0,
+				content: "start",
+				partial: msg({ content: [primaryThinking] }),
+			});
+			s.inner.push({
+				type: "thinking_delta",
+				contentIndex: 3,
+				delta: "continue",
+				partial: msg({ content: content.slice(0, 4) }),
+			});
+			s.inner.push({
+				type: "thinking_end",
+				contentIndex: 3,
+				content: "continue",
+				partial: msg({ content: content.slice(0, 4) }),
+			});
+			s.inner.push({
+				type: "text_delta",
+				contentIndex: 4,
+				delta: text.text,
+				partial: msg({ content: content.slice(0, 5) }),
+			});
+			const terminal = msg({ content, stopReason: "toolUse" });
+			s.inner.push({ type: "toolcall_start", contentIndex: 5, partial: terminal });
+			s.inner.push({ type: "toolcall_end", contentIndex: 5, toolCall: call, partial: terminal });
+			s.done(terminal);
+		});
+
+		expect(result.content).toEqual(content.map(timed));
+	});
+
 	const signedReasoning = JSON.stringify({ id: "rs_1", type: "reasoning", encrypted_content: "abc" });
 	it.each<[string, Block[], Block[]]>([
 		[
