@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- Added an opt-in Redis session path/size index: an operator runs `RedisSessionStorage.enablePathIndex(options)` for one prefix only after every writer supports the index, every writer's Redis user was granted the index keys, and then every writer process was restarted or finished every operation it began before that grant; `disablePathIndex(options)` is awaited before allowing older writers again; disabled prefixes retain the existing reads, writes and base-key-only ACLs
+- Added an opt-in Redis session path/size index: run `RedisSessionStorage.enablePathIndex(options)` for one prefix only after every writer runs a supporting build, was granted the index keys and was then restarted or drained, and await `disablePathIndex(options)` before older writers return; see `docs/session.md` for the required reader and writer grants
 
 ### Fixed
 

@@ -54,22 +54,21 @@ if state ~= ARGV[1] then return 0 end
 redis.call("SET", KEYS[1], "done:" .. string.sub(ARGV[1], 9))
 return 1`;
 
-const READ_INDEX_SCRIPT = `-- OMP_READ_INDEX
-local state = redis.call("GET", KEYS[1])
+/** Shared by the read scripts: reject an invalid marker, and return false unless the marker is done. */
+const DONE_ONLY_LUA = `local state = redis.call("GET", KEYS[1])
 if state and not string.match(state, "^done:.+") and not string.match(state, "^filling:.+") then
 	return redis.error_reply("ERR invalid Redis path index state")
 end
-if not state or not string.match(state, "^done:.+") then return false end
+if not state or not string.match(state, "^done:.+") then return false end`;
+
+const READ_INDEX_SCRIPT = `-- OMP_READ_INDEX
+${DONE_ONLY_LUA}
 return {redis.call("ZRANGE", KEYS[2], 0, -1), redis.call("HGETALL", KEYS[3])}`;
 
 // One marker-fenced command: one bounded directory range (or one exact-path
 // membership read), then three HMGETs per 500-path metadata batch.
 const READ_SCOPE_SCRIPT = `-- OMP_READ_SCOPE
-local state = redis.call("GET", KEYS[1])
-if state and not string.match(state, "^done:.+") and not string.match(state, "^filling:.+") then
-	return redis.error_reply("ERR invalid Redis path index state")
-end
-if not state or not string.match(state, "^done:.+") then return false end
+${DONE_ONLY_LUA}
 local members = {}
 if ARGV[1] == "directory" then
 	members = redis.call("ZRANGEBYLEX", KEYS[2], "(" .. ARGV[2], "(" .. ARGV[2] .. "\\255")
@@ -94,12 +93,6 @@ for first = 1, #members, 500 do
 end
 return {members, sizes, mtimes, titles}`;
 
-/**
- * Preflight every index/metadata type and write permission before publishing
- * a file. Redis 6 has no ACL dry-run API: valid-arity, invalid-syntax probes
- * test HSET/ZADD at their ACTUAL target keys, and confirmed-absent removals
- * test HDEL/ZREM without changing data. No undo permission is assumed.
- */
 const STATE_LUA = `local function failed(reply)
 	return type(reply) == "table" and reply.err ~= nil
 end
@@ -117,6 +110,12 @@ local function enabled(marker)
 	error("invalid Redis path index state")
 end`;
 
+/**
+ * Preflight every index/metadata type and write permission before publishing
+ * a file. Redis 6 has no ACL dry-run API: valid-arity, invalid-syntax probes
+ * test HSET/ZADD at their ACTUAL target keys, and confirmed-absent removals
+ * test HDEL/ZREM without changing data. No undo permission is assumed.
+ */
 const INDEX_LUA = `${STATE_LUA}
 local legacyHashes = {}
 local function hashField(key, field)
@@ -402,11 +401,9 @@ function decodeTitleMeta(raw: string | undefined): SessionTitleUpdate | undefine
 
 /**
  * One Redis STRING per file, with an eager in-memory metadata mirror.
- * The optional path/size index is OFF by default. Enable it only after every
- * writer supports it, its Redis user was granted the index keys, and every
- * writer process was restarted or finished every operation it began before
- * that grant; disable before older writers return. No file path is reserved.
- * The operator methods affect one prefix.
+ * The optional path/size index is OFF by default. The operator methods
+ * {@link RedisSessionStorage.enablePathIndex} and {@link RedisSessionStorage.disablePathIndex}
+ * affect one prefix and state the required order. No file path is reserved.
  */
 export class RedisSessionStorage extends IndexedSessionStorage {
 	/** Load metadata for synchronous lookups. This never enables or fills the Redis index. */
@@ -418,11 +415,15 @@ export class RedisSessionStorage extends IndexedSessionStorage {
 
 	/**
 	 * Operator action, run only in this order: grant the index keys to every
-	 * writer's Redis user; restart every writer process of the prefix, or wait
-	 * until each has finished every operation it began before the grant; then
-	 * call this. An operation refused the index keys when it began writes only
-	 * the base keys, even after the grant. Every writer must keep that access
-	 * throughout filling and enabled use. Rerun after an interrupted fill.
+	 * writer's Redis user, and grant read access to them plus `EVAL` to every
+	 * reader's Redis user that can read `<prefix>path-index`; restart every
+	 * writer process of the prefix, or wait until each has finished every
+	 * operation it began before the grant; then call this. Readers need `EVAL`
+	 * on every supported Redis version: without it, or without the index keys,
+	 * such a reader's `create()` and `refresh()` reject once the index is done.
+	 * An operation refused the index keys when it began writes only the original
+	 * keys, even after the grant. Every writer must keep that access throughout
+	 * filling and enabled use. Rerun after an interrupted fill.
 	 */
 	static async enablePathIndex(options: RedisSessionStorageOptions): Promise<void> {
 		await new RedisSessionStorageBackend(options).enablePathIndex();
@@ -579,21 +580,12 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 		}
 		if (directory !== undefined) {
 			const filePrefix = this.#fileKey("");
-			let cursor = "0";
-			do {
-				const [next, batch] = await this.#client.scan(
-					cursor,
-					"MATCH",
-					`${literalGlob(this.#fileKey(directory))}*`,
-					"COUNT",
-					String(this.#scanCount),
-				);
-				cursor = next;
+			for await (const batch of this.#scanFileKeys(directory)) {
 				for (const key of batch) {
 					const candidate = key.slice(filePrefix.length);
 					if (candidate.startsWith(directory) && candidate !== directory) paths.push(candidate);
 				}
-			} while (cursor !== "0");
+			}
 			paths = [...new Set(paths)];
 		} else {
 			if (Number(await this.#client.send("EXISTS", [this.#fileKey(scopePath)])) !== 1) return [];
@@ -685,13 +677,14 @@ export class RedisSessionStorageBackend implements SessionStorageBackend {
 		);
 	}
 
-	async *#scanFileKeys(): AsyncGenerator<string[]> {
+	/** SCAN batches of this prefix's file keys under `directory`; the default covers every file key. */
+	async *#scanFileKeys(directory = ""): AsyncGenerator<string[]> {
 		let cursor = "0";
 		do {
 			const [next, batch] = await this.#client.scan(
 				cursor,
 				"MATCH",
-				`${literalGlob(this.#fileKey(""))}*`,
+				`${literalGlob(this.#fileKey(directory))}*`,
 				"COUNT",
 				String(this.#scanCount),
 			);

@@ -151,8 +151,6 @@ export function createFakeRedis(
 			return 1;
 		}
 		if (script.includes("OMP_MOVE")) {
-			// Keep the original test's Redis-command failure injection even when
-			// the actual RENAME is invoked inside EVAL.
 			fail("rename");
 			const value = strings.get(keys[0]);
 			if (value === undefined) throw new Error("ERR no such key");
@@ -204,7 +202,7 @@ export function createFakeRedis(
 			return runScript(args[0], args.slice(2, 2 + count), args.slice(2 + count));
 		}),
 		get: op("get", (key: string) => strings.get(key) ?? null),
-		// Original ASCII slice fixtures; end is inclusive like GETRANGE.
+		// ASCII-only fixtures: char offsets equal byte offsets; `end` is inclusive like GETRANGE.
 		getrange: op("getrange", (key: string, start: number, end: number) =>
 			(strings.get(key) ?? "").slice(start, end === -1 ? undefined : end + 1),
 		),
