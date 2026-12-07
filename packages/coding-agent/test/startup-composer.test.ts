@@ -1023,7 +1023,7 @@ describe("Composer prepaint", () => {
 			spellingAutocorrect: cfgSpellingAutocorrect.get(settings),
 			theme: {},
 		});
-		await terminal.waitForRender();
+		await terminal.waitForRender(() => !terminal.getViewport().some(row => Bun.stripANSI(row).includes("v9.9.9")));
 
 		const output = terminal
 			.getViewport()
@@ -1032,7 +1032,9 @@ describe("Composer prepaint", () => {
 		expect(output).not.toContain("v9.9.9");
 
 		terminal.sendInput("still editable");
-		await terminal.waitForRender();
+		await terminal.waitForRender(() =>
+			terminal.getViewport().some(row => Bun.stripANSI(row).includes("still editable")),
+		);
 		expect(
 			terminal
 				.getViewport()
