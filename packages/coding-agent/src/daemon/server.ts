@@ -5,6 +5,7 @@
  * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
@@ -523,6 +524,12 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 	for (;;) {
 		const lock = FileLock.tryAcquire(daemonLockPath());
 		if (lock.acquired) {
+			// Older builds lock inside the runtime directory. Check before starting;
+			// an older build starting after this probe can still race with us.
+			if (FileLock.isHeld(path.join(daemonDir(), "daemon.lock"))) {
+				lock.release();
+				return undefined;
+			}
 			const handover = await liveHandover();
 			if (handover === undefined || handover.pid === process.pid) {
 				await fs.rm(daemonHandoverPath(), { force: true });

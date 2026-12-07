@@ -30,9 +30,9 @@ export function daemonTokenPath(): string {
 	return path.join(daemonDir(), "token");
 }
 
-/** Single-instance lock held for the daemon's whole lifetime. */
+/** Persistent single-instance sidecar beside the runtime directory; never unlink it. */
 export function daemonLockPath(): string {
-	return path.join(daemonDir(), "daemon.lock");
+	return `${path.resolve(daemonDir())}.lock`;
 }
 
 /**
