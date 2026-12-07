@@ -5804,9 +5804,6 @@ async function ensureExtensionGraphHook(
 		if (!graph.own.has(realPath)) {
 			if (!isEsModule || load?.taggedModules.has(modulePath) || plainPathModules.has(realPath)) continue;
 			if (reservesPlainPath(modulePath)) continue;
-			// Host code's CommonJS record of a file that an edit has since given
-			// module syntax is of an earlier version.
-			if (keptCommonJsPlainPaths.has(realPath)) dropPlainPathRecord(modulePath, realPath);
 			plainPathModules.add(realPath);
 			if (taggedPlainPaths.delete(realPath)) setPlainPathRecord(realPath, undefined);
 			adoptNativePlainPathRecord(realPath);
