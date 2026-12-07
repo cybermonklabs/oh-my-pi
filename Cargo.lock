@@ -5811,6 +5811,7 @@ dependencies = [
  "omp-ast",
  "omp-diff",
  "omp-iso",
+ "omp-shell",
  "omp-vfs",
  "omp-xfs",
  "onig",

@@ -209,6 +209,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 anyhow = "1.0.105"
+omp-shell.workspace = true
 tempfile = "3"
 
 [features]
