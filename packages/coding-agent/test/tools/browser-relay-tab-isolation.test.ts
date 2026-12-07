@@ -14,7 +14,7 @@ import {
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { waitForRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
-import { FOREIGN_FRAME_REFUSAL } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
+import { FOREIGN_FRAME_REFUSAL, type TabSnapshot } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import type {
 	WorkerInbound,
@@ -1304,13 +1304,82 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 		}
 	}, 60_000);
 
-	// B1 — Source-derived prediction, not a run: at 30f6bae0 the absent-tab assertion fails. The activation is newer
-	// than the snapshot, so background.ts:458-461 sends its stale answer after the removal; bridge.ts:1806-1808
-	// recreates the closed tab. Forced schedule: `hello` holds the built hello and `tabsGet` holds the activation answer.
-	// Predicted at the fix head: the removed tab's delayed report is dropped and the assertion passes.
+	// B1 — Source-derived predictions, not runs. At the before-control (these assertions with C1 code), the first
+	// assertion to fail is the sessionless same-socket check: the relay keeps no removed ids, so the late report
+	// recreates the tab its socket removed (bridge.ts:1806-1808 at 30f6bae0). The sessionless restart and reused-create
+	// guards run before it and pass there; they prove no fix. Injected schedule: the sessionless peer's frames go over
+	// in-process sockets, and Chrome sent none of them. The real browser's case follows unchanged: its activation is
+	// newer than the snapshot, so background.ts:458-461 sends its stale answer after the removal, and
+	// bridge.ts:1806-1808 recreates the closed tab. Forced schedule: `hello` holds the built hello and `tabsGet` holds
+	// the activation answer. Predicted at the fix head: a sessionless peer's removals hold within its socket only, a
+	// removed tab's delayed reports are dropped, and every assertion passes.
 	it("does not list a closed tab again when an activation after the snapshot answers late", async () => {
 		const fixture = await launchRelayFixture();
+		const client = relayClient(fixture);
 		try {
+			const bridge = fixture.server.bridge;
+			const peerUrl = (path: string) => `https://sessionless.example/${path}`;
+			const peerTab = (tabId: number, path: string): TabSnapshot => ({
+				tabId,
+				url: peerUrl(path),
+				title: path,
+				active: false,
+				discarded: false,
+				windowId: 1,
+				pinned: false,
+				groupId: -1,
+			});
+			const peerTargets = () => bridge.listTargets().filter(target => target.url.startsWith(peerUrl("")));
+			/** Connects a socket of a peer whose hello names no browser run, as an extension older than run ids does. */
+			function connectPeer(tabs: TabSnapshot[]) {
+				const rpcs: Array<{ id: number; op: string }> = [];
+				const socket = {
+					send(text: string) {
+						const message = JSON.parse(text) as { t: string; id: number; op: string };
+						if (message.t === "rpc") rpcs.push(message);
+					},
+					close() {},
+				};
+				const send = (message: Record<string, unknown>) => bridge.extMessage(socket, JSON.stringify(message));
+				bridge.extConnected(socket);
+				send({
+					t: "hello",
+					instanceId: "sessionless-peer",
+					userAgent: "test",
+					browserVersion: "Chrome/151.0.0.0",
+					discardedTabsProtocol: 1,
+					tabs,
+					attachedTabIds: [],
+				});
+				return { rpcs, send, close: () => bridge.extClosed(socket) };
+			}
+			// Retained guard: by its next socket, the peer's browser may have restarted and given a new tab the old id.
+			const firstRun = connectPeer([peerTab(5, "old")]);
+			firstRun.send({ t: "tabRemoved", tabId: 5 });
+			firstRun.close();
+			const secondRun = connectPeer([peerTab(5, "new")]);
+			secondRun.send({ t: "tabUpdated", tab: peerTab(5, "navigated") });
+			const navigated = peerTargets().map(target => [chromeTabId(target.id), target.url]);
+			expect(navigated).toEqual([[5, peerUrl("navigated")]]);
+			secondRun.send({ t: "tabRemoved", tabId: 5 });
+			secondRun.close();
+			// Retained guard: a tab omp opens after a later socket's hello may reuse that id too.
+			const thirdRun = connectPeer([peerTab(8, "near")]);
+			const near = peerTargets()[0]?.id;
+			if (!near) throw new Error("The relay lists no tab of the sessionless peer");
+			const creating = client.call("Target.createTarget", { url: peerUrl("created"), nearTargetId: near });
+			const create = thirdRun.rpcs.find(rpc => rpc.op === "createTab");
+			if (!create) throw new Error("The relay asked the sessionless peer to open no tab");
+			thirdRun.send({ t: "rpcResult", id: create.id, ok: true, result: { tab: peerTab(5, "created") } });
+			const created = `${near.slice(0, near.lastIndexOf("."))}.5`;
+			expect((await creating).result?.targetId).toBe(created);
+			expect(peerTargets().map(target => target.id)).toContain(created);
+			// Within one socket, a late report about a tab that socket removed is dropped, as for a peer naming its run.
+			thirdRun.send({ t: "tabRemoved", tabId: 5 });
+			thirdRun.send({ t: "tabUpdated", tab: peerTab(5, "created") });
+			expect(peerTargets().map(target => target.id)).not.toContain(created);
+			thirdRun.close();
+
 			const page = await fixture.browser.newPage();
 			await page.goto(`${fixture.origin}/second`);
 			const tabId = (await secondTabId(fixture)) as number;
@@ -1327,6 +1396,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			await workerOp(fixture, { op: "release", gate: "hello" });
 			expect(fixture.server.bridge.listTargets().map(target => chromeTabId(target.id))).not.toContain(tabId);
 		} finally {
+			client.close();
 			await fixture.close();
 		}
 	}, 60_000);
@@ -1497,9 +1567,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 		}
 	}, 60_000);
 
-	// B6 — Source-derived prediction, not a run: at 30f6bae0 the log-before-session-retirement assertion fails.
-	// bridge.ts:829-834 retracts the discarded tab before :861 replays the log; :1707-1720 has no page session left.
-	// Forced schedule: `snapshot`/`hello` hold the hello around a real chrome.tabs.discard on a background tab.
+	// B6 — Source-derived prediction, not a run: at C1's predecessor (relay code as at 30f6bae0) the
+	// log-before-session-retirement assertion fails. bridge.ts:829-834 retracts the discarded tab before :861 replays
+	// the log; :1707-1720 has no page session left. Forced schedule: `snapshot`/`hello` hold the hello around a real
+	// chrome.tabs.discard on a background tab; the held snapshot gate keeps the hello's tab query from starting until
+	// the discard has answered. Setup check, not the consumer control: Chrome's answer names the same tab, discarded.
 	// No debugger detach is fabricated here. Predicted at the fix head: replay delivers the log before retirement.
 	it("delivers a background page's event before retiring the session of a tab discarded before the snapshot", async () => {
 		const fixture = await launchRelayFixture();
@@ -1519,11 +1591,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			const line = "background page logged before discard";
 			await page.evaluate(text => console.log(text), line);
 			await workerOp(fixture, { op: "sent", text: line });
-			await fixture.inExtension(`chrome.tabs.discard(${tabId}).then(() => undefined)`);
-			await workerOp(fixture, {
-				op: "sent",
-				text: `{"t":"tabUpdated","tab":{"tabId":${tabId},"url":"${fixture.origin}/second","title":"Second","active":false,"discarded":true`,
-			});
+			const discarded = await fixture.inExtension(
+				`chrome.tabs.discard(${tabId}).then(tab => ({ id: tab?.id, discarded: tab?.discarded }))`,
+			);
+			expect(discarded).toEqual({ id: tabId, discarded: true });
 			await workerOp(fixture, { op: "pass", gate: "snapshot" });
 			await workerOp(fixture, { op: "held", gate: "hello" });
 			await workerOp(fixture, { op: "release", gate: "hello" });
