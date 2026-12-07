@@ -699,7 +699,10 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #loadedPrefixes = new Set<string>();
 	/** How many open sessions hold each path's key scope ({@link holdPath}); a path no session holds has no entry. */
 	readonly #pathHolds = new Map<string, number>();
-	/** Last holds released while another writer, queued operation or claim still needs the path. */
+	/**
+	 * Last holds released while another writer, queued operation or claim still needs the path, or while a
+	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
+	 */
 	readonly #releasedPaths = new Set<string>();
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
@@ -822,14 +825,25 @@ export class IndexedSessionStorage implements SessionStorage {
 		this._evictReleasedPath(path);
 	}
 
-	/** Drop a released key scope when its last writer, queued operation and backend claim have ended. */
+	/**
+	 * Drop a released key scope when its last writer, queued operation and backend claim have ended, and no
+	 * read in flight keeps its local entry: such a read may predate a write that landed here meanwhile, so
+	 * the entry stays until the read has recorded what it loaded ({@link #merge}). A directory it loaded
+	 * then answers for the path, and the entry stays with that load.
+	 */
 	_evictReleasedPath(path: string): void {
 		if (!this.#releasedPaths.has(path)) return;
-		if (this.#pathBusy(path) || this.#backend.claimsPath?.(path)) return;
+		if (this.#pathBusy(path) || this.#inRefreshWindow(path) || this.#backend.claimsPath?.(path)) return;
 		this.#releasedPaths.delete(path);
 		this.#loadedPaths.delete(path);
 		// A directory, key prefix or whole load still answers for the path: its entry stays with that load.
 		if (!this.#pathLoaded(path)) this.#index.delete(path);
+	}
+
+	/** Whether a read in flight keeps `file`'s local entry: this storage changed it while the read ran ({@link #touch}). */
+	#inRefreshWindow(file: string): boolean {
+		for (const window of this.#refreshWindows) if (window.has(file)) return true;
+		return false;
 	}
 
 	/** Whether this storage still works on `file`: a writer open on it, or a write of it queued or in flight. */
@@ -878,31 +892,39 @@ export class IndexedSessionStorage implements SessionStorage {
 							),
 							...paths,
 						],
+			() => {
+				if (whole) {
+					// Every path is loaded from now on: the scoped records answer nothing more, and would keep each
+					// path loaded by its key before.
+					this.#loadedAll = true;
+					this.#loadedDirs.clear();
+					this.#loadedPaths.clear();
+					this.#loadedPrefixes.clear();
+					return;
+				}
+				if (this.#loadedAll) return;
+				for (const dir of dirs) this.#loadedDirs.add(dir);
+				for (const file of paths) this.#loadedPaths.add(file);
+				for (const prefix of prefixes) this.#loadedPrefixes.add(prefix);
+			},
 		);
-		if (whole) {
-			// Every path is loaded from now on: the scoped records answer nothing more, and would keep each path
-			// loaded by its key before.
-			this.#loadedAll = true;
-			this.#loadedDirs.clear();
-			this.#loadedPaths.clear();
-			this.#loadedPrefixes.clear();
-			return;
-		}
-		if (this.#loadedAll) return;
-		for (const dir of dirs) this.#loadedDirs.add(dir);
-		for (const file of paths) this.#loadedPaths.add(file);
-		for (const prefix of prefixes) this.#loadedPrefixes.add(prefix);
 	}
 
 	/**
 	 * Merge the rows `read` returns into the index, each then a loaded path,
 	 * and drop each path of `covered` (the paths the read answers for, called
-	 * once it returned) that it did not return. A path this storage has a
-	 * write in flight for, or changed while the read ran, keeps its entry.
+	 * once it returned) that it did not return; then record what the read
+	 * loaded (`recordLoaded`), in the same turn. A path this storage has a write in
+	 * flight for, or changed while the read ran, keeps its entry. A last hold
+	 * released on such a path while the read ran is let go only once the
+	 * read has recorded its coverage, or failed ({@link _evictReleasedPath}):
+	 * a directory the read loaded then keeps the entry, and the path stays
+	 * listed and present.
 	 */
 	async #merge(
 		read: () => Promise<Iterable<SessionStorageIndexEntry> | undefined>,
 		covered: () => Iterable<string>,
+		recordLoaded: (found: readonly SessionStorageIndexEntry[]) => void,
 	): Promise<SessionStorageIndexEntry[] | undefined> {
 		const window = new Set<string>(this.#pendingFrames.keys());
 		this.#refreshWindows.add(window);
@@ -921,9 +943,12 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#index.set(path, entry);
 				if (entry.mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = entry.mtimeMs;
 			}
+			recordLoaded(found);
 			return found;
 		} finally {
 			this.#refreshWindows.delete(window);
+			// The releases this read held back go now, after the coverage it recorded.
+			if (this.#releasedPaths.size > 0) for (const path of window) this._evictReleasedPath(path);
 		}
 	}
 
@@ -1213,15 +1238,16 @@ export class IndexedSessionStorage implements SessionStorage {
 	async #loadFound(
 		read: () => Promise<SessionStorageIndexEntry[] | undefined> | undefined,
 	): Promise<SessionStorageIndexEntry[] | undefined> {
-		const found = await this.#merge(
+		return await this.#merge(
 			async () => read(),
 			() => [],
+			found => {
+				for (const row of found) {
+					if (!this.#loadedAll) this.#loadedPaths.add(row.path);
+					this.#touch(row.path);
+				}
+			},
 		);
-		for (const row of found ?? []) {
-			if (!this.#loadedAll) this.#loadedPaths.add(row.path);
-			this.#touch(row.path);
-		}
-		return found;
 	}
 
 	/** Whether the store holds `path`, read by its key first when it is not loaded. */

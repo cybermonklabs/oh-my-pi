@@ -1495,7 +1495,7 @@ describe("a dropped session file on memory and indexed storage (C8)", () => {
 			await expect(drop).rejects.toThrow("EIO");
 			expect(manager.getSessionFile()).toBe(sessionFile);
 			expect(storage.existsSync(sessionFile)).toBe(true);
-			expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+			expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 			manager.appendMessage(userTurn("after the failed delete"));
 			await expect(manager.flush()).rejects.toBeInstanceOf(SessionWriteConflictError);
 			await storage.drain().catch(() => undefined);

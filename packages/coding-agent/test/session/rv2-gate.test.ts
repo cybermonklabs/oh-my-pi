@@ -151,7 +151,7 @@ describe("the write gate when a scoped index load fails", () => {
 			manager.onPersistenceError(error => errors.push(`${error.name}: ${error.message.slice(0, 100)}`));
 			turn(manager, "one");
 			const flush1 = await settle(() => manager.flush());
-			const onDisk1 = manager.isSessionOnDisk();
+			const onDisk1 = await manager.isSessionOnDisk();
 			const failedAfterFlush1 = w.state.failedLoads;
 			// A real idle second and a half: whether a failed load retries on its own, in a loop, is a property of real time.
 			await Bun.sleep(1500);
@@ -159,7 +159,7 @@ describe("the write gate when a scoped index load fails", () => {
 			w.state.failing = false;
 			turn(manager, "two");
 			const flush2 = await settle(() => manager.flush());
-			const onDisk2 = manager.isSessionOnDisk();
+			const onDisk2 = await manager.isSessionOnDisk();
 			const file = manager.getSessionFile();
 			const afterFlush2 = await storedText(file);
 			const closed = await settle(() => manager.close());

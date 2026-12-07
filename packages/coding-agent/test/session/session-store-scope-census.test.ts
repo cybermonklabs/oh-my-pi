@@ -430,7 +430,7 @@ for (const backend of BACKENDS) {
 			const manager = await SessionManager.open(world.draftFile, undefined, world.storage, {
 				suppressBreadcrumb: true,
 			});
-			const onDisk = manager.isSessionOnDisk();
+			const onDisk = await manager.isSessionOnDisk();
 			await manager.close();
 			const reader = await world.checker();
 			expect(onDisk).toBe(true);

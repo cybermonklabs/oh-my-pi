@@ -87,6 +87,28 @@ const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
 
 let sequence = 0;
 
+/** The SQL clients these fixtures opened and have not ended yet. */
+const liveClients = new Set<SqlClient>();
+
+/**
+ * How many SQL clients these fixtures opened and have not ended yet. A setup that fails part way, and every fixture's
+ * disposal, brings it back to where it was.
+ */
+export function liveLeaseClients(): number {
+	return liveClients.size;
+}
+
+function leaseClient(dsn: string): SqlClient {
+	const client = new SQL(dsn);
+	liveClients.add(client);
+	return client;
+}
+
+async function endLeaseClient(client: SqlClient): Promise<void> {
+	await client.end();
+	liveClients.delete(client);
+}
+
 export interface LeaseRow {
 	holder: string;
 	host: string;
@@ -140,14 +162,17 @@ export interface LeaseDb extends AsyncDisposable {
 }
 
 export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string): Promise<LeaseDb> {
+	// Each resource's release is registered as it is taken, so a setup that fails part way gives back what it took.
+	await using setup = new AsyncDisposableStack();
 	const dir = TempDir.createSync(`@omp-sql-lease-${adapter}-`);
+	setup.defer(() => dir.removeSync());
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
 	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 	const leaseTable = `${table}_leases`;
-	const admin = new SQL(dsn);
+	const admin = leaseClient(dsn);
+	setup.defer(() => endLeaseClient(admin));
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
-	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient }> = [];
 	const [version] =
 		adapter === "mysql" ? ((await admin.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>) : [];
 	const server: LeaseServer = /mariadb/i.test(version?.version ?? "") ? "mariadb" : adapter;
@@ -157,6 +182,18 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			query.replace(/@(\d+)/g, (_match, index: string) => placeholder(Number(index))),
 			values,
 		)) as Array<Record<string, unknown>>;
+	// The tables go once every store is given back. A shared server may refuse the drop; the admin client and the
+	// directory are given back all the same.
+	setup.defer(() => dropSessionStoreTables(admin, table, leaseTable));
+	/** Each store this fixture opened, in the order it opened: its drain, then its client's end. */
+	const stores: AsyncDisposableStack[] = [];
+	setup.defer(async () => {
+		// A stack gives back last in, first out, so the stores go in reversed: they drain and end in the order they
+		// opened, and one that fails does not keep the others open.
+		await using teardown = new AsyncDisposableStack();
+		for (const store of [...stores].reverse()) teardown.use(store);
+	});
+	const owned = setup.move();
 	return {
 		adapter,
 		server,
@@ -167,7 +204,10 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		sql,
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = new SQL(storeDsn ?? dsn);
+			// A store whose open fails gives its client back at once; one that opens is the fixture's to give back.
+			await using opening = new AsyncDisposableStack();
+			const client = leaseClient(storeDsn ?? dsn);
+			opening.defer(() => endLeaseClient(client));
 			const storage = await SqlSessionStorage.create({
 				client: wrap ? wrap(client) : client,
 				table,
@@ -175,7 +215,10 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 				claims: true,
 				...storeOptions,
 			});
-			stores.push({ storage, client });
+			opening.defer(async () => {
+				await storage.drain().catch(() => undefined);
+			});
+			stores.push(opening.move());
 			if (load !== false) await storage.refresh();
 			return storage;
 		},
@@ -208,7 +251,10 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
 		},
 		async lockLeaseRow(sessionId) {
-			const locker = new SQL(dsn);
+			// A lock that is never taken ends its client at once; a taken one keeps it until the returned function runs.
+			await using locking = new AsyncDisposableStack();
+			const locker = leaseClient(dsn);
+			locking.defer(() => endLeaseClient(locker));
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
 			const held = locker.transaction(async transaction => {
@@ -220,24 +266,16 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 				await unlock.promise;
 			});
 			held.catch((err: unknown) => locked.reject(err));
-			await locked.promise;
-			return async () => {
+			locking.defer(async () => {
 				unlock.resolve();
 				await held.catch(() => undefined);
-				await locker.end();
-			};
+			});
+			await locked.promise;
+			const lock = locking.move();
+			return () => lock.disposeAsync();
 		},
 		async [Symbol.asyncDispose]() {
-			try {
-				for (const { storage, client } of stores) {
-					await storage.drain().catch(() => undefined);
-					await client.end();
-				}
-				await dropSessionStoreTables(admin, table, leaseTable);
-			} finally {
-				await admin.end();
-				dir.removeSync();
-			}
+			await owned.disposeAsync();
 		},
 	};
 }
@@ -277,19 +315,26 @@ export async function cliDatabase(
 	adapter: SqlSessionStorageAdapter,
 	url: string,
 ): Promise<AsyncDisposable & { dsn: string; sql: SqlClient }> {
+	// Each resource's release is registered as it is taken, so a setup that fails part way gives back what it took,
+	// and a disposal whose drop fails still ends both clients.
+	await using setup = new AsyncDisposableStack();
 	const name = `omp_cli_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
-	const admin = new SQL(url);
+	const admin = leaseClient(url);
+	setup.defer(() => endLeaseClient(admin));
 	await admin.unsafe(`CREATE DATABASE ${name}`);
+	setup.defer(async () => {
+		await admin.unsafe(`DROP DATABASE IF EXISTS ${name}${adapter === "postgres" ? " WITH (FORCE)" : ""}`);
+	});
 	const dsn = new URL(url);
 	dsn.pathname = `/${name}`;
-	const sql = new SQL(dsn.toString());
+	const sql = leaseClient(dsn.toString());
+	setup.defer(() => endLeaseClient(sql));
+	const owned = setup.move();
 	return {
 		dsn: dsn.toString(),
 		sql,
 		async [Symbol.asyncDispose]() {
-			await sql.end();
-			await admin.unsafe(`DROP DATABASE IF EXISTS ${name}${adapter === "postgres" ? " WITH (FORCE)" : ""}`);
-			await admin.end();
+			await owned.disposeAsync();
 		},
 	};
 }
@@ -340,13 +385,14 @@ export async function cliSession(dir: TempDir, dsn: string, id: string, options:
 	);
 	const dsnFile = dir.join("dsn");
 	await Bun.write(dsnFile, `${dsn}\n`);
-	const client = new SQL(dsn);
-	try {
+	{
+		// The client ends whether or not the write lands; a failed end never hides the write's own error.
+		await using writing = new AsyncDisposableStack();
+		const client = leaseClient(dsn);
+		writing.defer(() => endLeaseClient(client));
 		const store = await SqlSessionStorage.create({ client, claims: false });
 		await store.writeText(file, transcript(id, "before", cwd));
 		await store.drain();
-	} finally {
-		await client.end();
 	}
 	return { cwd, home, sessionDir, file, dsnFile };
 }

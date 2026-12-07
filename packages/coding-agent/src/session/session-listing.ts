@@ -2159,14 +2159,17 @@ async function sessionWithIdPrefix(
  * {@link resolveResumableSession}'s lookup of a key that is no whole session
  * id, before the archive. A prefix of a canonical session id (case aside), on
  * a storage with an id table, reads that table once, by a range of its index
- * ({@link idTablePrefixFiles}), and matches only a file it names whose
- * header, read now, names an id starting with the key, as the whole-id lookup
- * takes every file the table names ({@link resolveWholeSessionId}): those
- * under `localDir` first, those directly in it before those deeper (a
- * subagent transcript under a session's artifacts directory), then, with
- * `globalToo`, those elsewhere under the sessions root, those directly in a
- * project directory first. No other session is read, and a file named for the
- * key whose header names another id is not matched;
+ * ({@link idTablePrefixFiles}), and matches only a file whose header, read
+ * now, names an id starting with the key, among the files the table names
+ * and, directly in `localDir`, the files whose generated names carry an id
+ * starting with the key, which the directory's load holds already (a build
+ * that kept no id table wrote no row for them), as the whole-id lookup takes
+ * them ({@link resolveWholeSessionId}): those under `localDir` first, those
+ * directly in it before those deeper (a subagent transcript under a session's
+ * artifacts directory), then, with `globalToo`, those elsewhere under the
+ * sessions root, those directly in a project directory first; within each,
+ * newest first. No other session is read, and a file named for the key whose
+ * header names another id is not matched;
  * {@link resolveResumeTarget}'s continuation step follows it in `localDir`,
  * from the copies that continue the session its name records. `localDir` is
  * refreshed first unless `options.refresh` is false (then loaded only when
@@ -2188,8 +2191,12 @@ async function resolveKeyPrefix(
 	if (storage.findPathsByIdPrefix !== undefined && isCanonicalSessionIdPrefix(prefix)) {
 		if (options.refresh !== false) await storage.refresh?.({ dirs: [localDir] });
 		else await storage.load?.({ dirs: [localDir] });
+		let namedForPrefix: string[] = [];
 		try {
 			await recoverOrphanedBackups(localDir, storage);
+			namedForPrefix = storage
+				.listFilesSync(localDir, "*.jsonl")
+				.filter(file => parseSessionFileName(file)?.id.toLowerCase().startsWith(prefix));
 		} catch {
 			// Unlistable: the table still names the directory's files.
 		}
@@ -2198,8 +2205,13 @@ async function resolveKeyPrefix(
 			const ownDir = path.resolve(localDir);
 			const inOwnDir = (file: string): boolean => path.resolve(path.dirname(file)) === ownDir;
 			const underOwnDir = (file: string): boolean => path.resolve(file).startsWith(`${ownDir}${path.sep}`);
+			const rowed = new Set(files.map(file => path.resolve(file)));
 			const local =
-				(await sessionWithIdPrefix(prefix, files.filter(inOwnDir), storage)) ??
+				(await sessionWithIdPrefix(
+					prefix,
+					[...files.filter(inOwnDir), ...namedForPrefix.filter(file => !rowed.has(path.resolve(file)))],
+					storage,
+				)) ??
 				(await sessionWithIdPrefix(
 					prefix,
 					files.filter(file => underOwnDir(file) && !inOwnDir(file)),

@@ -10,10 +10,10 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SQL } from "bun";
-import { readStoredSession } from "../helpers/sql-session-storage";
+import { HeldSqlClient, readStoredSession } from "../helpers/sql-session-storage";
 
 /** A store with every row loaded: a store loads none when it opens, and session managers write synchronously. */
 async function createLoaded(options: Parameters<typeof SqlSessionStorage.create>[0]): Promise<SqlSessionStorage> {
@@ -35,33 +35,6 @@ function fakeUsage(input: number, output: number): Usage {
 		totalTokens: input + output,
 		cost: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	};
-}
-
-class HeldSqlClient implements SqlSessionStorageClient {
-	readonly options: SqlSessionStorageClient["options"];
-	holdNextReplace = false;
-	holdQueryPrefix = "UPDATE omp_session_files SET content";
-	readonly replaceStarted = Promise.withResolvers<void>();
-	readonly allowReplace = Promise.withResolvers<void>();
-	readonly #client: InstanceType<typeof SQL>;
-
-	constructor(client: InstanceType<typeof SQL>) {
-		this.#client = client;
-		this.options = client.options;
-	}
-
-	unsafe(query: string, values?: unknown[]) {
-		if (this.holdNextReplace && query.startsWith(this.holdQueryPrefix)) {
-			this.holdNextReplace = false;
-			this.replaceStarted.resolve();
-			return this.allowReplace.promise.then(() => this.#client.unsafe(query, values));
-		}
-		return this.#client.unsafe(query, values);
-	}
-
-	transaction(callback: (transaction: SqlSessionStorageClient) => Promise<void>): Promise<void> {
-		return this.#client.transaction(transaction => callback(transaction));
-	}
 }
 
 describe("SessionManager + SqlSessionStorage (SQLite)", () => {
@@ -241,12 +214,12 @@ describe("SessionManager + SqlSessionStorage (SQLite)", () => {
 
 		const firstWrite = manager.ensureOnDisk();
 		await heldClient.replaceStarted.promise;
-		expect(manager.isSessionOnDisk()).toBe(true);
-		expect(manager.isSessionConfirmedOnDisk()).toBe(false);
+		expect(await manager.isSessionOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(false);
 
 		heldClient.allowReplace.resolve();
 		await firstWrite;
-		expect(manager.isSessionConfirmedOnDisk()).toBe(true);
+		expect(await manager.isSessionConfirmedOnDisk()).toBe(true);
 		await manager.close();
 		await client.end();
 	});

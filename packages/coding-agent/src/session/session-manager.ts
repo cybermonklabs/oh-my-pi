@@ -997,6 +997,18 @@ export class SessionEntryIndex {
  */
 export type CustomEntriesAppend = "appended" | "no-records" | "refused";
 
+/**
+ * What {@link SessionManager.persistenceView} says of the session file, from the store's own loaded view and with no
+ * store read:
+ * - `"confirmed"`: the store acknowledged a copy of the file (a later write still in flight does not undo that);
+ * - `"pending"`: the loaded view holds the file, but the store has not acknowledged it: its first write is still in
+ *   flight, or the store cannot vouch for its writes;
+ * - `"absent"`: the loaded view holds no copy of the file, or the manager has no file (an in-memory session);
+ * - `"unknown"`: the store holds no loaded view of the file, as after a close let go of a file outside the
+ *   directories the store loaded. It never means absent.
+ */
+export type SessionPersistenceView = "confirmed" | "pending" | "absent" | "unknown";
+
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
@@ -1108,7 +1120,10 @@ interface ForkEntryOptions {
 interface TranscriptLoadOptions {
 	throwIfMissing?: boolean;
 	fork?: ForkEntryOptions;
-	/** The transcript already read whole (a small file `probeSessionFile` loaded): visited instead of reading it again. */
+	/**
+	 * The transcript already read whole (a small file `probeSessionFile` loaded, right after it read the path by its
+	 * key): visited instead of reading it again.
+	 */
 	preloaded?: SessionLoadResult;
 }
 
@@ -5052,9 +5067,15 @@ export class SessionManager {
 				: requestedFile;
 			// A key-indexed store answers the synchronous calls on the session file only for a path it loaded: read it
 			// by its key, anew even when an earlier load of its directory holds it, so a file another process wrote
-			// since that load opens as stored, never as missing. Its directory is not loaded; a call on another path
-			// loads that path, or the directory it lists.
-			await this.#storage.refresh?.({ paths: [resolvedSessionFile] });
+			// since that load opens as stored, never as missing. `open`'s probe made that read of the path it names,
+			// and read the transcript it hands over whole (`preloaded`) right after it, so the entries and the index
+			// come from one read: only a release since then can have let go of the key, and the load reads it again
+			// then. Its directory is not loaded; a call on another path loads that path, or the directory it lists.
+			if (options?.preloaded && resolvedSessionFile === sessionFile) {
+				await this.#storage.load?.({ paths: [resolvedSessionFile] });
+			} else {
+				await this.#storage.refresh?.({ paths: [resolvedSessionFile] });
+			}
 			this.#holdPath(resolvedSessionFile);
 			loaded = await this.#loadTranscript(resolvedSessionFile, {
 				throwIfMissing: options?.throwIfMissing,
@@ -7224,19 +7245,20 @@ export class SessionManager {
 	 * path that leads nowhere, so a `--resume <id>` hint built from it would
 	 * always fail. Consumers that advertise a resume command must gate on this
 	 * (issue #8860).
+	 *
+	 * While this manager holds the session file, the answer counts each write
+	 * handed to the store, before the store confirms it
+	 * ({@link isSessionConfirmedOnDisk} waits for that). After {@link close}
+	 * let go of the file, a key-indexed store that let go of its key too reads
+	 * it by its key for the answer: the stored session answers, not this
+	 * manager's past view. A read that fails rejects, and nothing retries it
+	 * (see {@link #storeAnswer}). An exit that cannot wait for a read uses
+	 * {@link persistenceView} instead.
 	 */
-	isSessionOnDisk(): boolean {
+	async isSessionOnDisk(): Promise<boolean> {
 		const sessionFile = this.#sessionFile;
-		if (!sessionFile || this.#waitsForStoreScope(sessionFile)) return false;
-		return this.#storage.existsSync(sessionFile);
-	}
-
-	/**
-	 * Whether `sessionFile` lies in a directory a key-indexed store has not loaded yet: this manager's writes there
-	 * wait for its load ({@link #scopeLoad}), so none of them is on disk.
-	 */
-	#waitsForStoreScope(sessionFile: string): boolean {
-		return this.#storage.isLoaded?.(sessionFile) === false;
+		if (!sessionFile) return false;
+		return await this.#storeAnswer(sessionFile, () => this.#storage.existsSync(sessionFile));
 	}
 
 	/**
@@ -7245,14 +7267,61 @@ export class SessionManager {
 	 * just before the process exits must not count a write still in flight:
 	 * the exit aborts it and `--resume <id>` would find nothing. A deferring
 	 * store without `existsConfirmedSync` cannot vouch for its writes, so it
-	 * reports false.
+	 * reports false. After a close it answers from the store, read by its key
+	 * as {@link isSessionOnDisk} reads it.
 	 */
-	isSessionConfirmedOnDisk(): boolean {
+	async isSessionConfirmedOnDisk(): Promise<boolean> {
 		const sessionFile = this.#sessionFile;
-		if (!sessionFile || this.#waitsForStoreScope(sessionFile)) return false;
+		if (!sessionFile) return false;
+		return await this.#storeAnswer(sessionFile, () => this.#confirmedSync(sessionFile));
+	}
+
+	/**
+	 * The session file's persistence as the store's own loaded view holds it ({@link SessionPersistenceView}), for
+	 * the two exits that cannot wait for a store read: the TUI's exit flush (`ui.stop()` and postmortem's
+	 * `tui-restore`) and the fatal recovery hint (postmortem's forced-exit timer). It makes no store read: a
+	 * key-indexed store answers from what it has loaded, and answers `"unknown"` for a file it holds no view of (after
+	 * a close let go of a file outside the directories it loaded), never `"absent"`; local file storage answers from
+	 * its own synchronous check, as it always has. Every other caller awaits {@link isSessionOnDisk} or
+	 * {@link isSessionConfirmedOnDisk}, which read the store by its key then.
+	 */
+	persistenceView(): SessionPersistenceView {
+		const sessionFile = this.#sessionFile;
+		if (!sessionFile) return "absent";
+		if (this.#storage.isLoaded?.(sessionFile) === false) return "unknown";
+		if (this.#confirmedSync(sessionFile)) return "confirmed";
+		return this.#storage.existsSync(sessionFile) ? "pending" : "absent";
+	}
+
+	/**
+	 * Whether the store, whose synchronous calls answer for `sessionFile`, vouches for a confirmed copy of it. A
+	 * deferring store without `existsConfirmedSync` cannot vouch for its writes, so it does not.
+	 */
+	#confirmedSync(sessionFile: string): boolean {
 		const storage = this.#storage;
 		if (storage.existsConfirmedSync) return storage.existsConfirmedSync(sessionFile);
 		return !storage.defersSyncPublish && storage.existsSync(sessionFile);
+	}
+
+	/**
+	 * `answer` from the store's synchronous calls on `sessionFile`, once they answer for it. While this manager holds
+	 * the file and a key-indexed store has not loaded it, this manager's writes there wait for that load
+	 * ({@link #scopeLoad}): none of them is on disk, so the answer is `false`, and nothing reads the store, also after
+	 * that load failed (a write or a flush loads it again). Once this manager let go of the file (a close) and the
+	 * store let go of its key, the key is read again for the answer, held only while it is read, so the store keeps
+	 * nothing of it after; a read that fails rejects with its error.
+	 */
+	async #storeAnswer(sessionFile: string, answer: () => boolean): Promise<boolean> {
+		const storage = this.#storage;
+		if (storage.isLoaded?.(sessionFile) !== false) return answer();
+		if (this.#heldPaths.has(sessionFile)) return false;
+		storage.holdPath?.(sessionFile);
+		try {
+			await storage.load?.({ paths: [sessionFile] });
+			return answer();
+		} finally {
+			storage.releasePath?.(sessionFile);
+		}
 	}
 
 	/**

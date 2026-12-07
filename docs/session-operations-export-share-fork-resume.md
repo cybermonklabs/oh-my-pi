@@ -453,7 +453,7 @@ With an argument:
 
 1. If value looks like path (`/`, `\`, or `.jsonl`), open directly. A path that does not exist fails with `Session "<path>" not found.` rather than creating a session there.
 2. Else `resolveResumableSession(...)` searches:
-   - current scope: for a key that is a prefix of a canonical session id (hex digits, with hyphens where a canonical id has them, either case) on a storage with an id table (SQL and Redis storage, `findPathsByIdPrefix`), only the sessions the table names for it under that directory, at any depth, as the whole-id lookup takes them, those directly in it before those deeper (a subagent transcript under a session's artifacts directory), read by a range of its index after the directory is loaded, each judged by the header stored now; for any other key, or a storage without an id table, every session of the scope (`SessionManager.list(cwd, sessionDir)`)
+   - current scope: for a key that is a prefix of a canonical session id (hex digits, with hyphens where a canonical id has them, either case) on a storage with an id table (SQL and Redis storage, `findPathsByIdPrefix`), only the sessions the table names for it under that directory, at any depth, as the whole-id lookup takes them, together with the files directly in it whose generated names carry an id with that prefix, which the directory's load already holds (an older build wrote no row for them), those directly in it before those deeper (a subagent transcript under a session's artifacts directory), newest first within each, read by a range of its index after the directory is loaded, each judged by the header stored now; for any other key, or a storage without an id table, every session of the scope (`SessionManager.list(cwd, sessionDir)`)
    - global sessions only when no explicit `sessionDir` was provided: for a prefix of a canonical id on a storage with an id table, the sessions the same table read names elsewhere under the sessions root, at any depth, those directly in a project directory first, so no list of every session is loaded; for any other key, every session (`SessionManager.listAll()`)
    - then, also only without an explicit `sessionDir`, the transcripts `omp gc --archive` moved out of the sessions tree, newest first; the one that opens is first restored to its own path
 3. Matching accepts case-insensitive session id prefixes, full JSONL filename prefixes, and the id suffix after the timestamp in `<timestamp>_<sessionId>.jsonl`. In each scope a session whose id is exactly the value wins over one whose id or file name only starts with it. A prefix of a canonical id looked up through the id table matches only the id a session header names, never a file name: a file named for the key whose header names another id is not opened (step 5 may follow it in the current scope). Each file a lookup reads to match the value (here, in step 4 and among the archives) is read again, never taken from the session listing's cache, which knows a file by its size and modification time: on SQL and Redis storage another process can rewrite a file to another session with the same size and time, so a lookup judges each file by the header it holds now. The picker and the listings keep the cache.
@@ -745,7 +745,11 @@ selectors (`--session`, `--resume`, `--restore`, `--continue`, `--fork`,
 `--session-id`, and foreign imports). It adds `--restore <session-file>` only
 when the session actually exists on disk, so the subagents the teardown cut off
 mid-turn go on in the new process (see [CLI `--restore`](#cli---restore)); an
-in-memory or never-materialized session restarts fresh.
+in-memory or never-materialized session restarts fresh. It asks the store
+after the teardown closed the session (`await isSessionOnDisk()`), which reads a
+key-indexed store's file by its key again when the close let go of it, so a
+session of another project's directory is restored too; a store that fails that
+read is reported, and nothing is relaunched.
 
 POSIX uses process-image replacement when available. Windows or a failed exec
 falls back to spawning the replacement with inherited terminal streams.

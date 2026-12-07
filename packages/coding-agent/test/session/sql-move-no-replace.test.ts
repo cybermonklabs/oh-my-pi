@@ -334,11 +334,13 @@ describe.skipIf(!process.env.OMP_TEST_SQL_POSTGRES_URL)("deleting a postgres-sto
 		const fresh = path.join(artifactsDir, "Fresh.jsonl");
 		const creator = await connect();
 		let created = false;
-		// After each statement of the delete that matches the artifacts prefix,
-		// another client creates and commits a child there once.
-		const afterPrefixStatement = async (query: string): Promise<void> => {
-			// The directory's DELETE, not the lock of its rows that comes before it (a SELECT … FOR UPDATE).
-			if (created || !query.includes("substr(path, 1,") || query.includes("FOR UPDATE")) return;
+		const directory = `${artifactsDir}/`;
+		// After the first statement of the delete's transaction that deletes under the artifacts directory, another
+		// client creates and commits a child there once.
+		const afterDirectoryDelete = async (query: string, values: unknown[] | undefined): Promise<void> => {
+			// A DELETE bound to the directory: not the lock of its rows that comes before it (a SELECT … FOR UPDATE),
+			// and not the read of its rows that the delete's refresh sends before the transaction (a SELECT).
+			if (created || !/\bDELETE\b/.test(query) || !values?.includes(directory)) return;
 			created = true;
 			await creator.storage.writeText(fresh, transcript("fresh"));
 			await creator.storage.drain();
@@ -346,7 +348,7 @@ describe.skipIf(!process.env.OMP_TEST_SQL_POSTGRES_URL)("deleting a postgres-sto
 		const hooked = (transaction: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 			async unsafe(query, values) {
 				const result = await transaction.unsafe(query, values);
-				await afterPrefixStatement(query);
+				await afterDirectoryDelete(query, values);
 				return result;
 			},
 		});

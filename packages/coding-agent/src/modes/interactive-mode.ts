@@ -4955,15 +4955,24 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Register a resumed session's persisted subagent transcripts (with usage
 	 * history) so the status line's tree cost matches the Agent Hub without it
 	 * being opened first. Once per on-disk root; registry changes re-sync the cost.
+	 * The root is taken before the on-disk check settles, so the syncs meanwhile
+	 * start no second check, and given back when it is not on disk yet, so a
+	 * later sync checks again.
 	 */
 	#hydratePersistedSubagentCosts(rootSessionFile: string | undefined): void {
 		if (!rootSessionFile || this.#subagentCostHydratedRoot === rootSessionFile) return;
-		if (!this.sessionManager.isSessionOnDisk()) return;
 		this.#subagentCostHydratedRoot = rootSessionFile;
-		registerPersistedSubagents(AgentRegistry.global(), rootSessionFile, {
-			shouldContinue: () => this.sessionManager.getSessionFile() === rootSessionFile,
-			storage: this.sessionManager.getStorage(),
-		}).catch(error => {
+		const shouldContinue = (): boolean => this.sessionManager.getSessionFile() === rootSessionFile;
+		void (async () => {
+			if (!(await this.sessionManager.isSessionOnDisk()) || !shouldContinue()) {
+				if (this.#subagentCostHydratedRoot === rootSessionFile) this.#subagentCostHydratedRoot = undefined;
+				return;
+			}
+			await registerPersistedSubagents(AgentRegistry.global(), rootSessionFile, {
+				shouldContinue,
+				storage: this.sessionManager.getStorage(),
+			});
+		})().catch(error => {
 			logger.warn("Persisted subagent cost hydration failed", { rootSessionFile, error: String(error) });
 		});
 	}
@@ -8420,8 +8429,16 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Print resumption hint only if the session was actually materialized to
 		// durable storage — `--resume <id>` fails on a never-written file (see
-		// #resumableSessionId).
-		const sessionId = this.#resumableSessionId();
+		// #resumableSessionId). A store that cannot be read for it is reported
+		// instead: the session closed, but whether it can be resumed is unknown.
+		let sessionId: string | undefined;
+		try {
+			sessionId = await this.#resumableSessionId();
+		} catch (err) {
+			writeStderrBehindTerminal(
+				`\n${chalk.red(`Could not read the session from its store: ${err instanceof Error ? err.message : err}`)}\n`,
+			);
+		}
 		if (sessionId) {
 			// Command on its own line so triple-click selects just the command (#11001).
 			// A stalled terminal may not have read the restore yet; the hint queues behind it.
@@ -8492,6 +8509,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * launch argv (session-source flags and positional prompts stripped, see
 	 * {@link restartArgv}), restoring this session (`--restore`) when it exists on
 	 * disk: subagents the teardown cut off mid-turn go on in the new process.
+	 * Whether it exists is read from the store after the teardown closed it; a
+	 * store that fails that read is reported, and nothing is relaunched.
 	 *
 	 * On POSIX the relaunch is a true `execvp(3)` image replacement: same PID,
 	 * same terminal, no lingering parent. Postmortem cleanups and stdout are
@@ -8509,7 +8528,16 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 
-		const sessionFile = this.sessionManager.isSessionOnDisk() ? this.sessionManager.getSessionFile() : undefined;
+		let sessionFile: string | undefined;
+		try {
+			sessionFile = (await this.sessionManager.isSessionOnDisk()) ? this.sessionManager.getSessionFile() : undefined;
+		} catch (err) {
+			process.stderr.write(
+				`${chalk.red(`Restart could not read the session from its store: ${err instanceof Error ? err.message : err}`)}\n`,
+			);
+			await postmortem.quit(1);
+			return;
+		}
 		// Pass the profile explicitly: native exec does not inherit Bun's process.env updates.
 		const activeProfile = getActiveProfile();
 		const cmd = [
@@ -8548,12 +8576,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * the only case `--resume <id>` can load. Persistence is lazy: a session that
 	 * exits before its first assistant message (or dies early to an auth error, a
 	 * mid-flight Ctrl+C, or a launch-then-quit) never wrote its JSONL, so the path
-	 * is allocated but the file does not exist (issue #8860).
+	 * is allocated but the file does not exist (issue #8860). Read from the store
+	 * after the teardown closed the session; a failed read rejects.
 	 */
-	#resumableSessionId(): string | undefined {
+	async #resumableSessionId(): Promise<string | undefined> {
 		const sessionId = this.sessionManager.getSessionId();
 		const sessionFile = this.sessionManager.getSessionFile();
-		return sessionId && sessionFile && this.sessionManager.isSessionOnDisk() ? sessionId : undefined;
+		return sessionId && sessionFile && (await this.sessionManager.isSessionOnDisk()) ? sessionId : undefined;
 	}
 
 	/**
@@ -8572,17 +8601,21 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * which keeps the messages the cap skips; otherwise native scrollback is the
 	 * transcript's only copy, so it gets the full flush. A remote store with a
 	 * write still in flight does not count, since the exit can abort that write.
-	 * A failed teardown (the escape hatch quits without writing the log) or a
-	 * latched disk failure means the file exists but lacks the newest entries,
-	 * so both flush in full. Notices (errors, warnings) are never persisted, so a
-	 * capped exit does not keep those older than the capped rows.
+	 * The exit cannot wait for a store read, so the store's loaded view answers
+	 * ({@link SessionManager.persistenceView}): a file it holds no view of (a
+	 * session of another directory, after the close let go of it) is unknown,
+	 * and flushes in full too. A failed teardown (the escape hatch quits without
+	 * writing the log) or a latched disk failure means the file exists but lacks
+	 * the newest entries, so both flush in full. Notices (errors, warnings) are
+	 * never persisted, so a capped exit does not keep those older than the
+	 * capped rows.
 	 */
 	#exitFlush(): HistoryFlushOptions {
 		if (
 			this.#teardownFailed ||
 			this.sessionManager.hasPersistenceFailure() ||
 			!this.sessionManager.getSessionId() ||
-			!this.sessionManager.isSessionConfirmedOnDisk()
+			this.sessionManager.persistenceView() !== "confirmed"
 		) {
 			return {};
 		}

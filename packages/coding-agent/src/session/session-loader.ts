@@ -917,6 +917,10 @@ export async function visitSessionFile(
  * too, so a caller need not read it twice; a streamed one yields its header
  * alone, read again from its start when a full rewrite or delete raced it
  * (`SessionReadConflictError`). Missing files follow {@link loadSessionFile}.
+ * A key-indexed store reads `filePath` by its key first, anew even when an
+ * earlier load of its directory holds it: that load may predate a file
+ * another process committed since, and its view of the path as absent is no
+ * proof that the path is missing. A failed read rejects.
  */
 export async function probeSessionFile(
 	filePath: string,
@@ -924,7 +928,7 @@ export async function probeSessionFile(
 	options: LoadSessionOptions = {},
 ): Promise<{ header: SessionHeader | undefined; loaded: SessionLoadResult | undefined }> {
 	let streamed = false;
-	await storage.load?.({ paths: [filePath] });
+	await storage.refresh?.({ paths: [filePath] });
 	try {
 		streamed = shouldStreamEntries(storage, filePath, storage.statSync(filePath).size);
 	} catch {
