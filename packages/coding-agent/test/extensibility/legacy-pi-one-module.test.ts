@@ -2464,6 +2464,64 @@ function heldSplitKindPackagePathFiles(fixtureId: string): Record<string, string
 	};
 }
 
+/**
+ * The first version of pkg-v/index.js ({@link editedPackageFiles}), CommonJS
+ * by its own `module.exports` in a package with no "type": it logs each
+ * evaluation as "v1" and exports an object it allocates and its version.
+ */
+function editedPackageFileV1(fixtureId: string): string {
+	return [recordEvaluation(fixtureId, '"v1"'), 'module.exports = { obj: {}, version: "v1" };'].join("\n");
+}
+
+/**
+ * The second version of pkg-v/index.js ({@link editedPackageFiles}), an ES
+ * module by its own import of the package pkg-dep and its exports: it logs
+ * each evaluation as "v2" and exports an object it allocates and its version.
+ */
+function editedPackageFileV2(fixtureId: string): string {
+	return [
+		'import { depValue } from "pkg-dep";',
+		recordEvaluation(fixtureId, '"v2"'),
+		"export const obj = { depValue };",
+		'export const version = "v2";',
+	].join("\n");
+}
+
+/**
+ * pkg-v/index.js, the file under test, in a package with no "type", whose
+ * kind its own text decides: CommonJS in its first version
+ * ({@link editedPackageFileV1}), an ES module after an edit
+ * ({@link editedPackageFileV2}); pkg-dep, the package that the second
+ * version imports, is an ES module. cjs-user.ts and pkg-user.ts reach the
+ * file by the package name "pkg-v", so that their walks count it as a
+ * package dependency; own-user.ts reaches it by the relative path
+ * "./node_modules/pkg-v/index.js", so that its walk counts it as the
+ * extension's own. Each entry exports the file's object and version as its
+ * static import got them, as `direct` and `directVersion`, and importTarget
+ * and requireTarget, its `import()` and its own `require` of the file.
+ */
+function editedPackageFiles(fixtureId: string): Record<string, string> {
+	const entry = (specifier: string): string =>
+		[
+			`import { obj, version } from ${JSON.stringify(specifier)};`,
+			"export const direct = obj;",
+			"export const directVersion = version;",
+			`export function importTarget() { return import(${JSON.stringify(specifier)}); }`,
+			`export function requireTarget() { return require(${JSON.stringify(specifier)}); }`,
+			ENTRY_DEFAULT_EXPORT,
+		].join("\n");
+	return {
+		"package.json": rootPackageJson("edited-package-file"),
+		"node_modules/pkg-v/package.json": JSON.stringify({ name: "pkg-v", version: "1.0.0", main: "index.js" }),
+		"node_modules/pkg-v/index.js": editedPackageFileV1(fixtureId),
+		"node_modules/pkg-dep/package.json": packageJson("pkg-dep", { ".": "./index.js" }),
+		"node_modules/pkg-dep/index.js": 'export const depValue = "dep";',
+		"cjs-user.ts": entry("pkg-v"),
+		"own-user.ts": entry("./node_modules/pkg-v/index.js"),
+		"pkg-user.ts": entry("pkg-v"),
+	};
+}
+
 describe("one legacy extension load evaluates each source file once", () => {
 	describe("a file two imports reach", () => {
 		it("evaluates once a file that a relative import and a package-name import reach", async () => {
@@ -8374,6 +8432,132 @@ describe("one legacy extension load evaluates each source file once", () => {
 				expect(
 					Object.values(hostRecords).includes(sharedRecord(got)),
 					`${noThirdRecord}: after esm-package-user.ts's load, host code's ${reach} of shared.js's plain path got ${described(got)}, a third record, not one of the two that host code held (${Object.keys(hostRecords).join("; ")}); ${observed}`,
+				).toBe(true);
+			}
+		});
+	});
+
+	describe("a package file with no type that host code required as CommonJS, which an edit turns into an ES module with a package import before one load's walk counts it as the extension's own and another's as a package dependency", () => {
+		// "A reload in the same process still evaluates an edited file again."
+		// "When one load reaches a source file of the extension in two or more of
+		// these ways, Oh My Pi gives every reach of that file in that load one
+		// module record" "It makes no third record."
+		// The row's paths are its own (editedPackageFiles), and every load is
+		// reload: false. cjs-user.ts's walk classes the first version of
+		// pkg-v/index.js as CommonJS, by its module.exports, and counts it as a
+		// package dependency; host code then requires the plain path, and the
+		// hook serves it as CommonJS, as that walk prepared the file last. An
+		// edit gives the file an import of the package pkg-dep and exports, so
+		// that every later walk classes it as an ES module: own-user.ts's walk,
+		// which reaches it by a relative path, is the first to count it as the
+		// extension's own; pkg-user.ts's walk counts it as a package dependency.
+		// Host code then requires and imports the plain path. Each count of R1
+		// is for one version of the file: each load evaluates each version at
+		// most once and gets one object of it through all its reaches; the
+		// untagged loads share one record of each version, so the edit adds one
+		// evaluation; and host code's reaches after the edit's loads get the
+		// edited version, the reload's promise, which is not a third record.
+		// Predicted at 074069288a0d: fails at the check that host code's
+		// require after the edit's loads gets the edited version: it gets
+		// version 1, the CommonJS record that its first require got, which
+		// own-user.ts's walk, the first to count the file as the extension's
+		// own, keeps as a CommonJS record of the plain path that the hook
+		// served; pkg-user.ts's load reaches the plain path and gets that record
+		// too, version 1, one object through its import, import() and require.
+		// The checks before it pass: evaluations ["v1","v2"], version 1 by
+		// cjs-user.ts's load and version 2 by own-user.ts's under the untagged
+		// marker.
+		// Predicted at d23523483a7a: fails at the same check: host code gets
+		// version 1. cjs-user.ts's walk registers the first hook for the file, a
+		// CommonJS hook, no loader code changes the plain path's entry, and
+		// own-user.ts's and pkg-user.ts's loads reach the file by its plain
+		// path, so every load gets version 1 and version 2 is never evaluated:
+		// evaluations ["v1"]. The checks before it pass.
+		it("evaluates the edited version once, gives no load two records of either version, and gives host code the edited version, after an edit turns a CommonJS package file that host code required into an ES module", async () => {
+			const { oneRecord, noThirdRecord } = OVERLAP_PROMISES;
+			const dir = await fs.realpath(await writePackage(editedPackageFiles("I114")));
+			const target = path.join(dir, "node_modules/pkg-v/index.js");
+			const start = evaluations("I114").length;
+			// A reload: false load of `entry`, and its import() and own require of the file once it returned.
+			const load = async (entry: string) => {
+				const { result: mod, added: byLoad } = await counting("I114", () =>
+					loadUntaggedRecord(path.join(dir, entry)),
+				);
+				const { result: reached, added: byReaches } = await counting("I114", async () => ({
+					imported: await importTargetAfterLoad(mod),
+					required: requireTargetAfterLoad(mod),
+				}));
+				return { mod, reached, added: [...byLoad, ...byReaches] };
+			};
+			// cjs-user.ts's walk classes the first version as CommonJS and counts it as a package dependency.
+			const commonJs = await load("cjs-user.ts");
+			// Host code requires the plain path: the hook serves the first version as CommonJS.
+			const { result: hostBefore, added: byHostBefore } = await counting("I114", async () => hostRequire(target));
+			// The edit gives the file an import of pkg-dep and exports: every later walk classes it as an ES module.
+			await editFile(target, editedPackageFileV2("I114"));
+			// own-user.ts's walk is the first to count the file as the extension's own.
+			const own = await load("own-user.ts");
+			// pkg-user.ts's walk counts it as a package dependency.
+			const packageUser = await load("pkg-user.ts");
+			// Host code requires, then imports, the plain path.
+			const { result: host, added: byHost } = await counting("I114", async () => ({
+				required: hostRequire(target),
+				imported: await hostImport(target),
+			}));
+
+			const all = evaluations("I114").slice(start);
+			const loads = [
+				["cjs-user.ts", commonJs],
+				["own-user.ts", own],
+				["pkg-user.ts", packageUser],
+			] as const;
+			const named = {
+				"cjs-user.ts's object": commonJs.mod.direct,
+				"own-user.ts's object": own.mod.direct,
+				"pkg-user.ts's object": packageUser.mod.direct,
+			};
+			// The version and the object of the file that a module of it, which a reach got, holds.
+			const described = (got: Record<string, unknown>) =>
+				`version ${JSON.stringify(got.version)}, ${observedObject(got.obj, named)}`;
+			const observed = `${loads.map(([entry, loaded]) => `${entry}'s load got version ${JSON.stringify(loaded.mod.directVersion)} by its import, ${described(loaded.reached.imported)} by its import() and ${described(loaded.reached.required)} by its require`).join("; ")}; host code's require got ${described(hostBefore)} before the edit, and after the edit's loads its require got ${described(host.required)} and its import() ${described(host.imported)}; evaluations of pkg-v/index.js: ${JSON.stringify(all)}`;
+			for (const [entry, loaded] of loads) {
+				for (const version of ["v1", "v2"]) {
+					expect(
+						loaded.added.filter(added => added === version).length,
+						`${oneRecord}: ${entry}'s reload: false load evaluated version ${version} of pkg-v/index.js more than once; ${observed}`,
+					).toBeLessThanOrEqual(1);
+				}
+				for (const [reach, got] of [
+					["import()", loaded.reached.imported],
+					["own require", loaded.reached.required],
+				] as const) {
+					expect(
+						got.obj,
+						`${oneRecord}: in ${entry}'s reload: false load, its ${reach} got another pkg-v/index.js object than its static import; ${observed}`,
+					).toBe(loaded.mod.direct);
+				}
+			}
+			expect(
+				[...byHostBefore, ...byHost],
+				`${noThirdRecord}: host code's require or import() of pkg-v/index.js's plain path evaluated it; ${observed}`,
+			).toEqual([]);
+			for (const version of ["v1", "v2"]) {
+				expect(
+					all.filter(added => added === version).length,
+					`${noThirdRecord}: the reload: false loads share one record of version ${version} of pkg-v/index.js, so it may be evaluated once at most; ${observed}`,
+				).toBeLessThanOrEqual(1);
+			}
+			for (const [reach, got] of [
+				["require", host.required],
+				["import()", host.imported],
+			] as const) {
+				expect(
+					got.version,
+					`R1, a reload in the same process evaluates an edited file again: host code's ${reach} of pkg-v/index.js's plain path after the edit's loads got another version than the edited one; ${observed}`,
+				).toBe("v2");
+				expect(
+					[own.mod.direct, packageUser.mod.direct].includes(got.obj),
+					`${noThirdRecord}: host code's ${reach} of pkg-v/index.js's plain path after the edit's loads got another object of the edited version than the loads' one record of it; ${observed}`,
 				).toBe(true);
 			}
 		});
