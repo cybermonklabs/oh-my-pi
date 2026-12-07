@@ -84,9 +84,9 @@ export function pinSnapshotHost(): () => void {
 		vi.spyOn(os, "arch").mockReturnValue("x64"),
 		vi.spyOn(os, "release").mockReturnValue("4.19.0-gvisor"),
 		// `ssh` is found, as on the recording workstation; every other command is looked up on the real PATH.
-		vi.spyOn(piUtils, "$which").mockImplementation((command, options) =>
-			command === "ssh" ? "/usr/bin/ssh" : realWhich(command, options),
-		),
+		vi
+			.spyOn(piUtils, "$which")
+			.mockImplementation((command, options) => (command === "ssh" ? "/usr/bin/ssh" : realWhich(command, options))),
 		vi.spyOn(github, "available").mockReturnValue(false),
 		vi.spyOn(gitlab, "available").mockReturnValue(false),
 		vi.spyOn(VaultProtocolHandler.prototype, "promptDoc").mockReturnValue(undefined),
