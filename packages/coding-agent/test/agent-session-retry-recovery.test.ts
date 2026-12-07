@@ -7,6 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-coding-agent/session/transcript/transcript-render-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { assistantMessage, type SessionOptions, sonnet, useSessionHarness } from "./helpers/agent-session-9";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -274,19 +275,107 @@ describe("AgentSession retry recovery", () => {
 	const bareDrop: MockResponse = { stopReason: "error", errorMessage: SOCKET_CLOSE_MID_STREAM };
 	const steer: MockResponse = { content: thinking, stopReason: "error", errorMessage: CODEX_STEER_REJECTION };
 	type Route = "primary" | "fallback";
+	type RecoveryRow = [string, typeof codex, MockResponse[], number, Route[], number[]?];
 
-	// A transport drop or Codex steering rejection after streamed reasoning says nothing about
-	// model health, so the first attempt replays the primary; the chain applies once that
-	// same-model retry is spent or unavailable (`maxRetries: 0`). A drop with no streamed
-	// progress switches routes immediately.
-	it.each<[string, typeof codex, MockResponse[], number, Route[]]>([
+	// Statusless wire cuts keep two retries on the model. Capacity, timeout, refusal and
+	// failures already retried by a provider still advance the chain immediately.
+	// Rest-tuple params keep fn.length 0 so Bun cannot use done for an absent expectedDelays column.
+	it.each<RecoveryRow>([
 		["socket drop after reasoning retries the same model", sonnetToGpt, [drop], 2, ["primary"]],
-		["second socket drop falls through to the chain", sonnetToGpt, [drop, drop], 2, ["primary", "fallback"]],
+		[
+			"third socket drop falls through to the chain",
+			sonnetToGpt,
+			[drop, drop, drop],
+			2,
+			["primary", "primary", "fallback"],
+		],
 		["socket drop with no same-model budget uses the chain", sonnetToGpt, [drop], 0, ["fallback"]],
 		["socket drop with no streamed content falls back immediately", sonnetToGpt, [bareDrop], 2, ["fallback"]],
+		[
+			"provider connection error falls back immediately",
+			sonnetToGpt,
+			[{ stopReason: "error", errorMessage: "Connection error." }],
+			2,
+			["fallback"],
+		],
+		[
+			"chunked cut retries the same model",
+			sonnetToGpt,
+			[
+				{
+					...drop,
+					errorMessage: "TransferEncodingError: the chunked response body ended before its terminating chunk",
+				},
+			],
+			2,
+			["primary"],
+		],
+		[
+			"wire timeout after reasoning falls back",
+			sonnetToGpt,
+			[
+				{
+					...drop,
+					errorMessage:
+						"upstream connect error or disconnect/reset before headers. reset reason: connection timeout",
+				},
+			],
+			2,
+			["fallback"],
+		],
+		["held retry uses full jitter", sonnetToGpt, [drop], 2, ["primary"], [0]],
+		[
+			"account-policy wire wording falls back",
+			sonnetToGpt,
+			[{ ...drop, errorMessage: "permission_error: socket is closed" }],
+			2,
+			["fallback"],
+		],
+		[
+			"refusal wire wording falls back",
+			sonnetToGpt,
+			[{ ...drop, stopDetails: { type: "refusal" }, errorMessage: "socket is closed" }],
+			2,
+			["fallback"],
+		],
+		[
+			"unreplayed contentless cut retries",
+			sonnetToGpt,
+			[{ stopReason: "error", errorMessage: "premature close" }],
+			2,
+			["primary"],
+		],
+		[
+			"provider failure event falls back",
+			sonnetToGpt,
+			[
+				{
+					stopReason: "error",
+					errorMessage: "Codex error event: upstream closed the connection (code=model_error)",
+				},
+			],
+			2,
+			["fallback"],
+		],
+		...[
+			"500 Internal Server Error: key lookup did not answer within 10s",
+			"429 Too Many Requests: rate limit exceeded",
+			"529 Overloaded",
+			"TooManyRequests: upstream closed the connection",
+		].map(
+			errorMessage =>
+				[
+					`immediate fallback: ${errorMessage}`,
+					sonnetToGpt,
+					[{ stopReason: "error", errorMessage }],
+					2,
+					["fallback"],
+				] satisfies [string, typeof codex, MockResponse[], number, Route[]],
+		),
 		["Codex steering rejection retries the same model", codex, [steer], 2, ["primary"]],
 		["Codex steering rejection with no same-model budget uses the chain", codex, [steer], 0, ["fallback"]],
-	])("%s", async (_title, models, failures, maxRetries, retryRoutes) => {
+	])("%s", async (...[_title, models, failures, maxRetries, retryRoutes, expectedDelays]: RecoveryRow) => {
+		if (expectedDelays) vi.spyOn(Math, "random").mockReturnValue(0);
 		const routes: Record<Route, string> = {
 			primary: `${models.primary.provider}/${models.primary.id}`,
 			fallback: `${models.fallback.provider}/${models.fallback.id}`,
@@ -321,17 +410,37 @@ describe("AgentSession retry recovery", () => {
 			},
 		});
 		const fallbackEvents: AgentSessionEvent[] = [];
+		const retryStartDelaysMs: number[] = [];
 		session.subscribe(event => {
 			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+			if (event.type === "auto_retry_start") retryStartDelaysMs.push(event.delayMs);
 		});
 		await prompt("Trigger a socket drop");
 
 		expect(requestedModels).toEqual([routes.primary, ...retryRoutes.map(route => routes[route])]);
 		expect(fallbackEvents).toHaveLength(retryRoutes.includes("fallback") ? 1 : 0);
+		if (expectedDelays) expect(retryStartDelaysMs).toEqual(expectedDelays);
 		expectAssistantText(sessionManager, "recovered");
+		// A classifier-refused turn is recorded only as a provider_refusal entry, never as an
+		// error message, so it has no recovery marker or compact presentation.
+		const refusalRecords = sessionManager
+			.getEntries()
+			.flatMap(entry =>
+				entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE ? [entry.data] : [],
+			);
+		expect(refusalRecords).toEqual(
+			failures
+				.filter(failure => failure.stopDetails?.type === "refusal")
+				.map(failure => expect.objectContaining({ stopType: "refusal", errorMessage: failure.errorMessage })),
+		);
 		const errors = errorEntries(sessionManager).map(candidate => candidate.message);
-		const expectedRecovery = retryRoutes.map(route => (route === "primary" ? "plain" : "model"));
+		const expectedRecovery = retryRoutes.flatMap((route, index) =>
+			failures[index].stopDetails?.type === "refusal"
+				? []
+				: [route === "primary" ? ("plain" as const) : ("model" as const)],
+		);
 		expect(errors.map(message => message.retryRecovery?.recovery)).toEqual(expectedRecovery);
+		if (expectedRecovery.length === 0) return;
 		const last = errors.at(-1)!;
 		const recoveredOn = new RegExp(
 			`^${RegExp.escape(last.errorMessage!.slice(0, 20))}.* — recovered on ${RegExp.escape(routes.fallback)}$`,
@@ -341,6 +450,41 @@ describe("AgentSession retry recovery", () => {
 			isError: false,
 			...(retryRoutes.at(-1) === "fallback" && { text: expect.stringMatching(recoveredOn) }),
 		});
+	});
+
+	it("ends on the retry budget when wire cuts persist past the fallback chain", async () => {
+		harness.auth.keys.setRuntime(sonnetToGpt.fallback.provider, "fallback-test-key");
+		const primary = `${sonnetToGpt.primary.provider}/${sonnetToGpt.primary.id}`;
+		const fallback = `${sonnetToGpt.fallback.provider}/${sonnetToGpt.fallback.id}`;
+		const script = Array.from({ length: 8 }, () => drop).values();
+		const mocks = {
+			[primary]: createMockModel({
+				id: sonnetToGpt.primary.id,
+				provider: sonnetToGpt.primary.provider,
+				responses: script,
+			}),
+			[fallback]: createMockModel({
+				id: sonnetToGpt.fallback.id,
+				provider: sonnetToGpt.fallback.provider,
+				responses: script,
+			}),
+		};
+		const requested: string[] = [];
+		const { prompt } = start({
+			model: sonnetToGpt.primary,
+			streamFn: (model, context, options) => {
+				const route = `${model.provider}/${model.id}`;
+				requested.push(route);
+				return mocks[route].stream(model, context, options);
+			},
+			retry: {
+				"retry.maxRetries": 2,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { default: [fallback] },
+			},
+		});
+		await prompt("Keep failing on the wire");
+		expect(requested).toEqual([primary, primary, primary, fallback, fallback]);
 	});
 
 	const recovered = (note: string, model?: string): AssistantRetryRecovery => ({
