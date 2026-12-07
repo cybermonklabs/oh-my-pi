@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed the commit helper skipping `pre-commit`, `commit-msg`, and other hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+- A command substitution in an interactive shell's prompt (bash `PS1`/`PS2`, zsh `PS1`/`RPS1`/`PS2` with `promptsubst`) no longer sets `$?`: the next command and the shell's exit status see the last command's status, as in bash and zsh (`PS1='$(exit 3)> '; false`, then `echo $?` printed 3)
 
 ## [19.4.8] - 2026-12-07
 
