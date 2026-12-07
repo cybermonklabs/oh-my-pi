@@ -30,7 +30,7 @@ import { tinyTitleClient } from "../tiny/title-client";
 import { DEFAULT_TITLE_SPINNER_INTERVAL_MS, SPINNER_INTERVAL_STATIC } from "../config/spinner-interval";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { detectTerminalId } from "@oh-my-pi/pi-tui/driver/caps/identity";
-import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { activeTerminalDriver, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { reportProgramResume } from "./program-resume";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatTitleUserMessage } from "../tiny/message-preproc";
@@ -1025,6 +1025,12 @@ function startTerminalTitleSpinner(): void {
 		return;
 
 	terminalTitleRuntime.timer = setInterval(() => {
+		// Nothing displays this terminal, so its title is not on any screen: the
+		// frame would be an OSC write nobody can read. Established emptiness
+		// only — `undefined` (no multiplexer, failed probe) keeps animating.
+		// The state separator still rewrites on every real transition, so a
+		// re-attached pane shows the right title at once.
+		if (activeTerminalDriver()?.hasAudience === false) return;
 		terminalTitleRuntime.frame =
 			(terminalTitleRuntime.frame + 1) % TERMINAL_TITLE_SPINNER_STYLES[terminalTitleRuntime.style].length;
 		emitTerminalTitle();

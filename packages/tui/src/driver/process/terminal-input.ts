@@ -40,10 +40,12 @@ import {
 	multiplexerOwnsColorScheme,
 } from "../mux/detect";
 import {
+	canQueryTmuxAttachment,
 	setTmuxPaneApcTitles,
 	spawnTmux,
 	type TmuxRunner,
 	tmuxClientRendersSixel,
+	tmuxSessionHasAttachedClients,
 	tmuxSessionSpeaksTsp,
 	wrapPassthrough,
 } from "../mux/tmux";
@@ -97,6 +99,8 @@ export interface ProcessInputOptions {
 	readonly isLoopStalled?: () => boolean;
 	/** Runs tmux for the client identity and passthrough lookups. */
 	readonly tmux?: TmuxRunner;
+	/** Override the asynchronous audience probe (tests); omitted uses tmux where available. */
+	readonly audienceProbe?: () => Promise<boolean | undefined>;
 	/** The Windows console input mode switch (native console only). Default: `@oh-my-pi/pi-natives`. */
 	readonly consoleMode?: ConsoleMode;
 	readonly decoder?: Omit<InputDecoderOptions, "clock" | "backspaceIsCtrl">;
@@ -190,6 +194,10 @@ const ALTERNATE_SCROLL_OFF = "\x1b[?1007l";
 const SCHEME_DEBOUNCE_MS = 100;
 /** Windows Terminal has no Mode 2031; its background is polled instead. */
 const WINDOWS_APPEARANCE_POLL_MS = 30_000;
+const AUDIENCE_PROBE_MIN_INTERVAL_MS = 2_000;
+const AUDIENCE_PROBE_MAX_INTERVAL_MS = 30_000;
+const AUDIENCE_PROBE_DUTY = 100;
+const ABANDONED_AUDIENCE_PROBE_MS = 5_000;
 const CPR_TIMEOUT_MS = 500;
 /**
  * WezTerm sizes emoji presentation selectors only from Unicode 14 on: save its
@@ -263,6 +271,14 @@ export class ProcessTerminalInput implements TerminalInput {
 	/** Counts sent queries until the actual reply, even if its probe owner already timed out. */
 	#unansweredDa1 = 0;
 	#cancels = new Set<() => void>();
+	readonly #audienceProbe: (() => Promise<boolean | undefined>) | undefined;
+	#audience: boolean | undefined;
+	#audienceProbedAtMs = Number.NEGATIVE_INFINITY;
+	#audienceProbeIntervalMs = AUDIENCE_PROBE_MIN_INTERVAL_MS;
+	#audienceProbeInFlight = false;
+	#audienceProbeStartedAtMs = 0;
+	#audienceEpoch = 0;
+	#audienceGeneration = 0;
 
 	// Keyboard negotiation.
 	#kittyFlags: number | null = null;
@@ -351,6 +367,8 @@ export class ProcessTerminalInput implements TerminalInput {
 		this.#nativeConsole = options.nativeWindowsConsole ?? (this.#platform === "win32" && !isSsh(env));
 		this.#multiplexer = detected.identity.multiplexer;
 		this.#tmux = options.tmux ?? spawnTmux;
+		this.#audienceProbe =
+			options.audienceProbe ?? (canQueryTmuxAttachment(env) ? () => tmuxSessionHasAttachedClients(env) : undefined);
 		this.#consoleMode = options.consoleMode ?? nativeConsoleMode;
 		this.#backgroundTrusted = !(this.#platform === "darwin" && hasMultiplexerSession("zellij", env));
 		this.#schemeOwner = multiplexerOwnsColorScheme(env);
@@ -380,6 +398,53 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	get capabilities(): TerminalCapabilities {
 		return this.#capabilities;
+	}
+
+	/** Reading from an animation path probes lazily; a quiet screen does not poll. */
+	get hasAudience(): boolean | undefined {
+		this.#refreshAudienceWhenStale();
+		return this.#audience;
+	}
+
+	#invalidateAudience(): void {
+		this.#audienceGeneration++;
+		if (this.#audience !== false) return;
+		this.#audience = undefined;
+		this.#audienceProbedAtMs = Number.NEGATIVE_INFINITY;
+	}
+
+	#refreshAudienceWhenStale(): void {
+		const probe = this.#audienceProbe;
+		if (!probe || !this.#started) return;
+		const now = this.#clock.now();
+		if (this.#audienceProbeInFlight) {
+			if (now - this.#audienceProbeStartedAtMs <= ABANDONED_AUDIENCE_PROBE_MS) return;
+			this.#audienceEpoch++;
+			this.#audienceProbeInFlight = false;
+			this.#audience = undefined;
+		}
+		if (now - this.#audienceProbedAtMs < this.#audienceProbeIntervalMs) return;
+		this.#audienceProbeInFlight = true;
+		this.#audienceProbeStartedAtMs = now;
+		const epoch = this.#audienceEpoch;
+		const generation = this.#audienceGeneration;
+		void probe()
+			.catch(() => undefined)
+			.then(attached => {
+				if (epoch !== this.#audienceEpoch) return;
+				const endedAtMs = this.#clock.now();
+				this.#audienceProbeInFlight = false;
+				// Input or resize after the sample invalidates a negative verdict, not its measured cost.
+				this.#audience = attached === false && generation !== this.#audienceGeneration ? undefined : attached;
+				this.#audienceProbeIntervalMs =
+					attached === false
+						? Math.min(
+								AUDIENCE_PROBE_MAX_INTERVAL_MS,
+								Math.max(AUDIENCE_PROBE_MIN_INTERVAL_MS, (endedAtMs - now) * AUDIENCE_PROBE_DUTY),
+							)
+						: AUDIENCE_PROBE_MAX_INTERVAL_MS;
+				this.#audienceProbedAtMs = endedAtMs;
+			});
 	}
 
 	get identity(): TerminalIdentity {
@@ -522,6 +587,11 @@ export class ProcessTerminalInput implements TerminalInput {
 
 	#quiesce(): void {
 		this.#started = false;
+		this.#audienceEpoch++;
+		this.#audience = undefined;
+		this.#audienceProbedAtMs = Number.NEGATIVE_INFINITY;
+		this.#audienceProbeIntervalMs = AUDIENCE_PROBE_MIN_INTERVAL_MS;
+		this.#audienceProbeInFlight = false;
 		for (const cancel of this.#cancels) cancel();
 		this.#cancels.clear();
 		this.#schemeDebounce = null;
@@ -786,6 +856,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	readonly #onError = (): void => this.#disconnected("stdin failed");
 
 	readonly #onData = (chunk: Buffer | string): void => {
+		if (chunk.length > 0) this.#invalidateAudience();
 		// Recover a mode the host reset before the user's next paste (not mid-paste: one write per read).
 		if (this.#drain) this.#drain.activity();
 		else if (this.#rearmPaste && !this.#decoder.inPaste) this.#port.write("\x1b[?2004h");
@@ -799,6 +870,7 @@ export class ProcessTerminalInput implements TerminalInput {
 	}
 
 	readonly #onOsResize = (): void => {
+		this.#invalidateAudience();
 		this.#resize(this.#osSize());
 	};
 

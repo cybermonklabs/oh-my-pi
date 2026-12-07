@@ -6,6 +6,10 @@
 
 - `Host.renew()`: the main region shows another document from the next frame on, so Tern starts the view at its end instead of keeping the old reading position on the nodes that replaced the old ones.
 
+### Changed
+
+- A tmux pane whose session has no attached client now animates at most once a second; a keystroke, a resize or an attach restores the full rate, and a terminal whose audience cannot be established keeps it. `TerminalDriver.hasAudience` reports the state ([#17404](https://github.com/can1357/oh-my-pi/pull/17404) by [@sjawhar](https://github.com/sjawhar))
+
 ### Fixed
 
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))

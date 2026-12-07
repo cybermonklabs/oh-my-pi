@@ -455,6 +455,9 @@ export function createTerminalDriver(
 		get capabilities() {
 			return terminal.capabilities;
 		},
+		get hasAudience() {
+			return terminal.hasAudience;
+		},
 		get identity() {
 			return terminal.identity;
 		},

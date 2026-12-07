@@ -511,6 +511,7 @@ export class TermBackend {
 	#inTick = false;
 	#frameRequested = false;
 	#frame: Timer | undefined;
+	#frameDueAtMs = 0;
 	#lastFrame = 0;
 	/** Main nodes whose rows are in terminal history: always a prefix of `main` (the commit frontier). */
 	#committed = new Set<UiNode>();
@@ -815,12 +816,21 @@ export class TermBackend {
 
 	/** Schedule a frame (coalesced, at most one per frame interval). */
 	requestRender(): void {
-		if (!this.#running || this.#frameRequested) return;
+		if (!this.#running) return;
 		this.#frameRequested = true;
 		if (this.#inTick) return;
+		const now = performance.now();
+		const dueAtMs = now + this.#renderDelayMs(now);
+		if (this.#frame !== undefined && dueAtMs >= this.#frameDueAtMs) return;
+		clearTimeout(this.#frame);
+		this.#frameDueAtMs = dueAtMs;
+		this.#frame = setTimeout(() => this.renderNow(), Math.max(0, dueAtMs - now));
+	}
+
+	#renderDelayMs(now: number): number {
 		const interval = untrack(() => read(this.#options.frameInterval ?? 16));
-		const wait = Math.max(0, this.#lastFrame + interval - performance.now());
-		this.#frame = setTimeout(() => this.renderNow(), wait);
+		const floor = this.#driver.hasAudience === false ? Math.max(interval, 1_000) : interval;
+		return Math.max(0, this.#lastFrame + floor - now);
 	}
 
 	/** Paint and present a frame now. */
@@ -901,9 +911,10 @@ export class TermBackend {
 
 	#scheduleTick(smooth: boolean): void {
 		if (!this.#running || this.#options.clock) return;
-		const delay = smooth
+		const ordinaryDelay = smooth
 			? SMOOTH_TICK_MS
 			: Math.min(untrack(this.#env.spinnerInterval) || DEFAULT_SPINNER_INTERVAL_MS, DEFAULT_SPINNER_INTERVAL_MS);
+		const delay = this.#driver.hasAudience === false ? Math.max(ordinaryDelay, 1_000) : ordinaryDelay;
 		if (this.#tick !== undefined) {
 			if (this.#tickDelay <= delay) return;
 			clearTimeout(this.#tick);
@@ -921,7 +932,10 @@ export class TermBackend {
 		} finally {
 			this.#inTick = false;
 		}
-		if (this.#frameRequested) this.#present();
+		if (this.#frameRequested) {
+			if (this.#driver.hasAudience === false && this.#renderDelayMs(performance.now()) > 0) this.requestRender();
+			else this.#present();
+		}
 	};
 
 	#paint(node: UiNode, width: number, height?: number): Block {
