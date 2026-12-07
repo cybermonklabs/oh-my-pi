@@ -151,8 +151,8 @@ impl StdStreams {
 	/// Remove every stream, closing the files installed last.
 	pub fn clear(&self) {
 		let order = self.write_order.lock().clone();
-		let _order = order.as_ref().map(|order| order.lock());
-		if let Some(order) = &_order {
+		let order_guard = order.as_ref().map(|order| order.lock());
+		if let Some(order) = &order_guard {
 			*order.active.lock() = false;
 		}
 		let slots = self.slots.lock();
