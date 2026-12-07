@@ -2129,6 +2129,22 @@ describe("requestOpenAiRemoteCompaction headers", () => {
 			release.resolve({ "X-Request-Tag": "too late" });
 		}
 	});
+
+	test("does not send a native compaction request on an aborted signal without a header resolver", async () => {
+		const model = makeOpenAiModel({ headers: { "X-Request-Tag": "static" } });
+		const controller = new AbortController();
+		controller.abort();
+		let sent = false;
+		const fetchMock: FetchImpl = async () => {
+			sent = true;
+			return Response.json({ output: [{ type: "compaction", encrypted_content: "summary" }] });
+		};
+
+		await expect(
+			requestOpenAiRemoteCompaction(model, "test-key", [], "Summarize.", controller.signal, { fetch: fetchMock }),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(sent).toBe(false);
+	});
 });
 
 describe("requestRemoteCompaction wire formats", () => {

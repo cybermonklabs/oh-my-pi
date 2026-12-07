@@ -990,6 +990,9 @@ export async function requestOpenAiRemoteCompaction(
 	const isAzureOpenAiResponses = (model.remoteCompaction?.api ?? model.api) === "azure-openai-responses";
 	const isCodexResponses =
 		model.provider === "openai-codex" || (model.remoteCompaction?.api ?? model.api) === "openai-codex-responses";
+	// `withResolvedHeaders` checks the signal only after running a resolver; a
+	// model without one must not reach the request on an aborted signal either.
+	signal?.throwIfAborted();
 	const headers: Record<string, string> = isAzureOpenAiResponses
 		? {
 				"content-type": "application/json",
