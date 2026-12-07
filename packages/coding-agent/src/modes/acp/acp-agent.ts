@@ -71,7 +71,14 @@ import type { AgentSessionDisposeOptions } from "../../session/agent-session-typ
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
-import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import {
+	listProjectsByCwd,
+	listSessionPage,
+	type SessionPageCursor,
+	type SessionInfo as StoredSessionInfo,
+} from "../../session/session-listing";
+import { loadPinnedSessionIds } from "../../session/session-pins";
+import { defaultSessionStorage } from "../../session/session-storage";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -1156,13 +1163,17 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		const sessions = await this.#listStoredSessions(params.cwd ?? undefined);
-		const offset = this.#parseCursor(params.cursor ?? undefined);
-		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
-		const nextOffset = offset + paged.length;
+		// The listing's paths and times in one read, then the modification-time groups needed to fill the page.
+		const storage = defaultSessionStorage();
+		const page = await listSessionPage(storage, {
+			sessionDir: params.cwd ? SessionManager.getDefaultSessionDir(params.cwd, undefined, storage) : undefined,
+			cursor: this.#parseCursor(params.cursor ?? undefined),
+			limit: SESSION_PAGE_SIZE,
+			pinnedIds: await loadPinnedSessionIds(),
+		});
 		return {
-			sessions: paged.map(session => this.#toSessionInfo(session)),
-			nextCursor: nextOffset < sessions.length ? String(nextOffset) : undefined,
+			sessions: page.sessions.map(session => this.#toSessionInfo(session)),
+			nextCursor: page.next ? `${page.next.file}.${page.next.skip}` : undefined,
 		};
 	}
 
@@ -1706,41 +1717,24 @@ export class AcpAgent implements Agent {
 			case "_omp/sessions/listAll": {
 				this.#assertPersistedSessions(method);
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
-				const sessions = await SessionManager.listAll();
-				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
+				// The store's paths and times in one read, then sessions newest first until `limit` read; `total` counts files.
+				const page = await listSessionPage(defaultSessionStorage(), {
+					limit,
+					pinnedIds: await loadPinnedSessionIds(),
+				});
 				return {
-					sessions: sorted.map(s => this.#toSessionInfo(s)),
-					total: sessions.length,
+					sessions: page.sessions.map(s => this.#toSessionInfo(s)),
+					total: page.files,
 				};
 			}
 			case "_omp/projects/list": {
 				this.#assertPersistedSessions(method);
-				const sessions = await SessionManager.listAll();
-				const buckets = new Map<
-					string,
-					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
-				>();
-				for (const s of sessions) {
-					if (!s.cwd) continue;
-					const ts = s.modified.getTime();
-					const existing = buckets.get(s.cwd);
-					if (existing) {
-						existing.sessionCount += 1;
-						if (ts > existing.lastActivityAt) {
-							existing.lastActivityAt = ts;
-							existing.lastTitle = s.title ?? "";
-						}
-					} else {
-						buckets.set(s.cwd, {
-							cwd: s.cwd,
-							sessionCount: 1,
-							lastActivityAt: ts,
-							lastTitle: s.title ?? "",
-						});
-					}
-				}
-				const projects = Array.from(buckets.values()).sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-				return { projects, totalSessions: sessions.length };
+				// The store's paths and times in one read, and one session header for each project directory.
+				const { projects, sessions } = await listProjectsByCwd(
+					defaultSessionStorage(),
+					await loadPinnedSessionIds(),
+				);
+				return { projects, totalSessions: sessions };
 			}
 			case "_omp/chats/byCwd": {
 				this.#assertPersistedSessions(method);
@@ -3044,15 +3038,23 @@ export class AcpAgent implements Agent {
 		return sessions.find(session => session.id === sessionId);
 	}
 
-	#parseCursor(cursor: string | undefined): number {
+	/**
+	 * A `session/list` cursor: `<file>.<skip>` as `nextCursor` gives it (see {@link SessionPageCursor}), or an
+	 * earlier build's count of the sessions before the page, which starts after that many sessions.
+	 */
+	#parseCursor(cursor: string | undefined): SessionPageCursor {
 		if (!cursor) {
-			return 0;
+			return { file: 0, skip: 0 };
+		}
+		const page = /^(\d+)\.(\d+)$/.exec(cursor);
+		if (page) {
+			return { file: Number(page[1]), skip: Number(page[2]) };
 		}
 		const parsed = Number.parseInt(cursor, 10);
 		if (!Number.isFinite(parsed) || parsed < 0) {
 			throw new Error(`Invalid ACP session cursor: ${cursor}`);
 		}
-		return parsed;
+		return { file: 0, skip: parsed };
 	}
 
 	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {

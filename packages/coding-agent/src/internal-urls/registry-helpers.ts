@@ -115,6 +115,8 @@ export async function sessionFilesFromDisk(
 		for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);
 		for (const name of storage.listDirsSync(dir)) scan(path.join(dir, name), depth + 1);
 	};
+	// A key-indexed store lists only directories it loaded; each artifacts dir is loaded once, with its subtree.
+	await storage.load?.({ dirs });
 	for (const dir of dirs) scan(dir, 0);
 	return found;
 }
@@ -145,7 +147,8 @@ export async function hasResolvableTranscript(
 		if (ref?.session) return true;
 		// A running worker resolves to a "no transcript yet" note, not an error.
 		if (ref?.status === "running") return true;
-		if (ref?.sessionFile && storage.existsSync(ref.sessionFile)) return true;
+		// Asked asynchronously: a key-indexed store reads a path it has not loaded by its key.
+		if (ref?.sessionFile && (await storage.exists(ref.sessionFile))) return true;
 		const files = await sessionFilesFromDisk(undefined, { storage });
 		for (const id of files.keys()) {
 			if (id.toLowerCase() === lower) return true;

@@ -143,12 +143,15 @@ class Db implements AsyncDisposable {
 		return client;
 	}
 
+	/** A store on the table with every row loaded: a store loads none when it opens, and the cases read paths synchronously. */
 	async open(options: { createTable?: boolean; client?: SqlClient } = {}): Promise<SqlSessionStorage> {
-		return SqlSessionStorage.create({
+		const storage = await SqlSessionStorage.create({
 			client: options.client ?? this.client,
 			table: this.table,
 			createTable: options.createTable,
 		});
+		await storage.refresh();
+		return storage;
 	}
 
 	/** Run fixture SQL written with `?` placeholders on any dialect. */
@@ -1081,6 +1084,8 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		const connection = await readCommitted(db);
 		const race = new StatementRace();
 		const reader = await SqlSessionStorage.create({ client: race.wrap(connection), table: db.table });
+		// A store loads no row when it opens: every row first, so each read below sends the read's statements alone.
+		await reader.refresh();
 		const read = async (): Promise<string> => {
 			const chunks: Uint8Array[] = [];
 			try {

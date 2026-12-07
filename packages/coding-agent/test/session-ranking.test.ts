@@ -28,7 +28,13 @@ describe("slotted session headers", () => {
 		storage.writeTextSync(
 			file,
 			[
-				JSON.stringify({ type: "title", v: 1, title: "Slot Title", updatedAt: "2026-06-27T00:00:00.000Z" }),
+				JSON.stringify({
+					type: "title",
+					v: 1,
+					title: "Slot Title",
+					updatedAt: "2026-06-27T00:00:00.000Z",
+					pad: "",
+				}),
 				JSON.stringify({
 					type: "session",
 					id: "header-id",

@@ -41,6 +41,8 @@
  * - `{ op: "closeWaiting" }`: close that manager while its claim may still wait.
  * - `{ op: "settleWaiting" }`: wait for that claim to settle; `held` is whether any process, this one
  *   included, holds the session's lease then.
+ * - `{ op: "write", path, content }`: write `content` as the whole file at `path` through this process's store and
+ *   drain it, so the answer comes once the store committed the write.
  *
  * It closes its sessions and exits when stdin ends.
  */
@@ -84,6 +86,9 @@ const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 		})
 	: new FileSessionStorage();
 setDefaultSessionStorage(storage);
+// A store loads no row when it opens; this process's ops read and write paths across directories synchronously,
+// so it loads every row first, as a store that loaded them when it opened did.
+await storage.refresh?.();
 if (config.holderLookupMs !== undefined) {
 	const lookup = storage.sessionClaimHolder?.bind(storage);
 	const delayMs = config.holderLookupMs;
@@ -207,6 +212,8 @@ async function contest(file: string): Promise<() => Promise<void>> {
 					table: config.table,
 					leaseTable: config.leaseTable,
 				});
+	// Every row loaded, as an older build's store loaded them when it opened.
+	await other.refresh?.();
 	let n = 0;
 	const foreign = async () => {
 		n++;
@@ -346,6 +353,11 @@ async function handle(command: Record<string, unknown>): Promise<Record<string, 
 			await manager.ensureOnDisk();
 			await writeTurn(manager, `created by ${process.pid}`);
 			return describe(manager);
+		}
+		case "write": {
+			await storage.writeText(String(command.path), String(command.content));
+			await storage.drain();
+			return {};
 		}
 		case "switch":
 			return switchTo(command);

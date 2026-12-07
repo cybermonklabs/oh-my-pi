@@ -133,8 +133,11 @@ class Db {
 		}
 	}
 
-	open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
-		return SqlSessionStorage.create({ client, table: this.table });
+	/** A store on the fixture's table with every row loaded: a store loads none when it opens, and the cases read synchronously. */
+	async open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
+		const storage = await SqlSessionStorage.create({ client, table: this.table });
+		await storage.refresh();
+		return storage;
 	}
 
 	/** Run fixture SQL written with `?` placeholders on either dialect. */

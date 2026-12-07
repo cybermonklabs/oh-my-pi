@@ -73,8 +73,24 @@ describe("a new session file whose first write the store refuses", () => {
 			const storage = await SqlSessionStorage.create({ client });
 			const sessionDir = path.resolve(`/sessions/refused-${refusal}`);
 			const sessionFile = path.join(sessionDir, "child.jsonl");
+			await storage.load({ paths: [sessionFile] });
 
-			client.refusal = refusal;
+			if (refusal === "connection") {
+				// Refuse the first publish, after open has performed its required fresh keyed read.
+				const refresh = storage.refresh.bind(storage);
+				const once = vi.spyOn(storage, "refresh");
+				once.mockImplementationOnce(async scope => {
+					try {
+						const result = await refresh(scope);
+						client.refusal = refusal;
+						return result;
+					} finally {
+						once.mockRestore();
+					}
+				});
+			} else {
+				client.refusal = refusal;
+			}
 			const manager = await SessionManager.open(sessionFile, sessionDir, storage, { initialCwd: "/cwd" });
 			const errors: string[] = [];
 			manager.onPersistenceError(error => errors.push(error.message));

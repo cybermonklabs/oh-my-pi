@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import type { BunPlugin } from "bun";
 import * as path from "node:path";
 import { compileCodingAgent } from "./compile-binary";
 
@@ -51,7 +52,7 @@ async function runCommand(command: string[]): Promise<void> {
 	}
 }
 
-async function main(): Promise<void> {
+export async function buildBinary(plugins: readonly BunPlugin[] = []): Promise<void> {
 	const crossBuild = resolveCrossBuild(Bun.env.CROSS_TARGET);
 	const shouldAdhocSign =
 		process.platform === "darwin" &&
@@ -74,6 +75,7 @@ async function main(): Promise<void> {
 			target: crossBuild?.target,
 			executablePath: Bun.env.BUN_COMPILE_EXECUTABLE_PATH || undefined,
 			skipBuiltinCodesign: shouldAdhocSign,
+			plugins,
 		});
 
 		if (shouldAdhocSign) {
@@ -92,4 +94,4 @@ async function main(): Promise<void> {
 	}
 }
 
-if (import.meta.main) await main();
+if (import.meta.main) await buildBinary();

@@ -204,7 +204,7 @@ async function sqlStore(
 	cleanup.defer(async () => {
 		await dropper?.end();
 	});
-	for (const name of [table, `${table}_refs`, `${table}_blobs`, `${table}_parts`]) {
+	for (const name of [table, `${table}_ids`, `${table}_refs`, `${table}_blobs`, `${table}_parts`]) {
 		cleanup.defer(async () => {
 			dropper ??= client();
 			await dropper.unsafe(`DROP TABLE IF EXISTS ${name}`);
@@ -428,6 +428,8 @@ describe.skipIf(!REDIS_URL)("a Redis store reads a session's title with its byte
 				});
 				await remover.unlink(file);
 				const checker = await shared.open();
+				// A store loads no key when it opens: the checker reads the path by its key first.
+				await checker.refresh({ paths: [file] });
 				const outcome = checker.existsSync(file) ? pairOf(await checker.readText(file)) : "gone";
 				outcomes.push({ point: pointName(point), raced: gate.ran, outcome });
 			}

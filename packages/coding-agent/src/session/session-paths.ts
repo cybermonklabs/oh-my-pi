@@ -546,7 +546,8 @@ export async function readTerminalBreadcrumbEntry(): Promise<TerminalBreadcrumb 
 
 		// Through the configured storage: under `session.storage: sql` the
 		// target is a row, and a filesystem check would drop every breadcrumb.
-		const exists = defaultSessionStorage().existsSync(sessionFile);
+		// Asynchronously: a key-indexed store reads the row by its key when it has not loaded it.
+		const exists = await defaultSessionStorage().exists(sessionFile);
 		// A materialized target resumes normally; a missing target is honored only
 		// for a never-written lazy fresh-session boundary.
 		if (exists || fresh) return { cwd: breadcrumbCwd, sessionFile, exists, fresh, cwdIdentity };

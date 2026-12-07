@@ -66,11 +66,18 @@ function mysqlFake(): {
 	const client: SqlSessionStorageClient = {
 		options: { adapter: "mysql" },
 		async unsafe(sql: string, values: unknown[] = []): Promise<SqlSessionStorageResult> {
+			// The id table, which this fake does not model: its login may not make it (ER_TABLEACCESS_DENIED_ERROR), so
+			// the store runs without it, and the column probe below finds none.
+			if (sql.startsWith("CREATE TABLE IF NOT EXISTS omp_session_files_ids ")) {
+				throw Object.assign(new Error("CREATE command denied to user for table 'omp_session_files_ids'"), {
+					errno: 1142,
+				});
+			}
 			if (sql.startsWith("CREATE TABLE") || sql.startsWith("ALTER TABLE")) return mysqlResult(0);
 			// A fresh table: the column probe finds nothing, so the store adds every column.
 			if (sql.startsWith("SELECT column_name")) return mysqlResult(0);
-			// Every fake row already carries its byte_len, so nothing needs a backfill.
-			if (sql.startsWith("SELECT 1 AS unmeasured")) return mysqlResult(0);
+			// The start that adds byte_len measures the rows written before it: this fresh table has none.
+			if (sql.startsWith("UPDATE omp_session_files SET byte_len = ")) return mysqlResult(0);
 			// The blob and reference tables' keys, as docs/session.md gives them.
 			if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
 				return mysqlResult(

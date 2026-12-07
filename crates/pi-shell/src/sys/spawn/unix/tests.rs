@@ -663,9 +663,14 @@ fn exec_and_setup_errors_fail_the_spawn_and_leave_no_child() {
 			.unwrap_or_else(|| panic!("{what}: spawned"));
 		assert_eq!(err.raw_os_error(), Some(errno), "{what}: {err}");
 	}
-	// This process runs this test alone: it has no other child.
-	// SAFETY: plain syscall; `WNOHANG` does not wait.
-	let rc = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+	// This process runs this test alone: it has no other child. The wait
+	// blocks: on macOS the kernel ends a failed `posix_spawn` child and reaps
+	// it itself after the spawn returns, and until then the child is still
+	// ours and running, which `WNOHANG` read as a child left (0). It returns
+	// `ECHILD` once no child is left, a zombie's pid where one is left, and
+	// blocks on a child left running until `alone` kills this process.
+	// SAFETY: plain syscall with no status pointer.
+	let rc = unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) };
 	assert_eq!(
 		(rc, io::Error::last_os_error().raw_os_error()),
 		(-1, Some(libc::ECHILD)),

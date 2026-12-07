@@ -13,8 +13,8 @@
  * - the metadata index keeps `existsSync`/`statSync`/`listFilesSync`
  *   coherent with `writeText`/`writer.append`;
  * - `drain()` waits for fire-and-forget background writes;
- * - `deleteSessionWithArtifacts` removes both the JSONL key and any sidecar
- *   keys under the artifacts prefix;
+ * - `deleteSessionWithArtifacts` removes the JSONL key and captured sidecars;
+ *   a done path index also discovers sidecars written after the refresh;
  * - `refresh()` re-loads the keyspace, so a peer process's writes become
  *   visible after an explicit re-scan;
  * - a full rewrite streams in parts to a staging key of its own and swaps it
@@ -39,12 +39,24 @@ import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/p
 import {
 	RedisSessionStorage,
 	type RedisSessionStorageClient,
+	type RedisSessionStorageOptions,
 } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { loadSessionFile, probeSessionFile, visitSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionReadConflictError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createFakeRedis, type FakeRedis, type FakeRedisCall } from "../helpers/fake-redis";
+
+/**
+ * A store over `options` with every key loaded: the store loads no key when it opens, and these cases read
+ * the whole keyspace through its synchronous calls, as a store that loaded it at open did.
+ */
+async function createLoaded(options: RedisSessionStorageOptions): Promise<RedisSessionStorage> {
+	const storage = await RedisSessionStorage.create(options);
+	await storage.refresh();
+	return storage;
+}
 
 /** A session body as a full rewrite hands it over: a title slot, a header, then `count` entries carrying `text`. */
 function rewriteLines(text: string, count = 3): string[] {
@@ -625,7 +637,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("persists title updates as indexed fields across storage reloads", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		const sessionPath = "/sessions/p/titled.jsonl";
 		const header = `${JSON.stringify({ type: "session", id: "s", timestamp: "t1", cwd: "/repo" })}\n`;
 		await storage.writeText(
@@ -648,7 +660,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 			updatedAt: "t2",
 		});
 
-		const reloaded = await RedisSessionStorage.create({ client, prefix });
+		const reloaded = await createLoaded({ client, prefix });
 		expect(JSON.parse((await reloaded.readText(sessionPath)).split("\n")[0])).toMatchObject({
 			type: "title",
 			title: "New",
@@ -666,7 +678,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("deleteSessionWithArtifacts removes JSONL plus any sidecar keys", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		await storage.writeText("/sessions/p/s1.jsonl", "session\n");
 		await storage.writeText("/sessions/p/s1/draft.txt", "draft body");
 		await storage.writeText("/sessions/p/s1/sub/notes", "more");
@@ -686,7 +698,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("rename moves content and meta atomically inside the index", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		await storage.writeText("/sessions/p/orig.jsonl", "payload\n");
 		const originalMtime = storage.statSync("/sessions/p/orig.jsonl").mtimeMs;
 
@@ -701,7 +713,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("renameNoReplace refuses a destination key another client set, leaving both keys", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		await storage.writeText("/sessions/p/a.jsonl", "ours\n");
 		// Another process sets the destination after this store loaded its index.
 		await client.set(`${prefix}file:/sessions/p/b.jsonl`, "theirs\n");
@@ -720,7 +732,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("renameNoReplace moves to a free key", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		await storage.writeText("/sessions/p/a.jsonl", "ours\n");
 
 		await storage.renameNoReplace("/sessions/p/a.jsonl", "/sessions/p/c.jsonl");
@@ -733,7 +745,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
 		const calls: FakeRedisCall[] = [];
-		const storage = await RedisSessionStorage.create({ client: recording(client, calls), prefix });
+		const storage = await createLoaded({ client: recording(client, calls), prefix });
 		await storage.writeText("/sessions/p/a.jsonl", "ours\n");
 		await client.hset(`${prefix}title`, "/sessions/p/a.jsonl", JSON.stringify({ title: "Ours", updatedAt: "t1" }));
 		await client.hset(`${prefix}title`, "/sessions/p/b.jsonl", JSON.stringify({ title: "Stale", updatedAt: "t0" }));
@@ -752,26 +764,32 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(await hasField(client, `${prefix}meta`, "/sessions/p/b.jsonl")).toBe(true);
 	}, 30_000);
 
-	it("deleteSessionWithArtifacts removes a child key another client set after the refresh", async () => {
-		await using cleanup = new AsyncDisposableStack();
-		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
-		await storage.writeText("/sessions/p/s1.jsonl", "session\n");
-		const refresh = storage.refresh.bind(storage);
-		let injected = false;
-		storage.refresh = async () => {
-			await refresh();
-			// Another process commits a subagent transcript once this view is loaded.
-			await client.set(`${prefix}file:/sessions/p/s1/Late.jsonl`, "late\n");
-			injected = true;
-		};
+	for (const enabled of [false, true]) {
+		it(`deleteSessionWithArtifacts ${enabled ? "removes" : "preserves"} a child written after refresh with a ${enabled ? "done" : "disabled"} path index`, async () => {
+			await using cleanup = new AsyncDisposableStack();
+			const { client, prefix, connect } = open(cleanup);
+			if (enabled) await RedisSessionStorage.enablePathIndex({ client, prefix });
+			const storage = await createLoaded({ client, prefix });
+			const other = await createLoaded({ client: connect(), prefix });
+			await storage.writeText("/sessions/p/s1.jsonl", "session\n");
+			await other.writeText("/sessions/p/s1/Captured.jsonl", "captured\n");
+			const refresh = storage.refresh.bind(storage);
+			let injected = false;
+			storage.refresh = async () => {
+				await refresh();
+				// Another process commits a subagent transcript once this view is loaded.
+				await other.writeText("/sessions/p/s1/Late.jsonl", "late\n");
+				injected = true;
+			};
 
-		await storage.deleteSessionWithArtifacts("/sessions/p/s1.jsonl");
+			await storage.deleteSessionWithArtifacts("/sessions/p/s1.jsonl");
 
-		expect(injected).toBe(true);
-		expect(await client.exists(`${prefix}file:/sessions/p/s1.jsonl`)).toBe(false);
-		expect(await client.exists(`${prefix}file:/sessions/p/s1/Late.jsonl`)).toBe(false);
-	}, 30_000);
+			expect(injected).toBe(true);
+			expect(await client.exists(`${prefix}file:/sessions/p/s1.jsonl`)).toBe(false);
+			expect(await client.exists(`${prefix}file:/sessions/p/s1/Captured.jsonl`)).toBe(false);
+			expect(await client.get(`${prefix}file:/sessions/p/s1/Late.jsonl`)).toBe(enabled ? null : "late\n");
+		}, 30_000);
+	}
 
 	// If this regresses, a head read of a long Redis session fetches its whole value, or reads its windows without
 	// the title metadata the store holds, showing the title its stored head carries. The red control for a title
@@ -780,7 +798,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
 		const calls: FakeRedisCall[] = [];
-		const storage = await RedisSessionStorage.create({ client: recording(client, calls), prefix });
+		const storage = await createLoaded({ client: recording(client, calls), prefix });
 		const path = "/sessions/p/big.jsonl";
 		const stored = `${serializeTitleSlot({ title: "Stored title", source: "auto", updatedAt: "t1" })}${bodyOf("big")}`;
 		await storage.writeText(path, stored);
@@ -806,7 +824,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
 		const calls: FakeRedisCall[] = [];
-		const storage = await RedisSessionStorage.create({ client: recording(client, calls), prefix });
+		const storage = await createLoaded({ client: recording(client, calls), prefix });
 		const path = "/sessions/p/window.jsonl";
 		const body = "line one\nline two €\nline three\n";
 		const bytes = Buffer.from(body);
@@ -825,7 +843,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("readTextFrom rejects with ENOENT for a key another client deleted", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		await storage.writeText("/sessions/p/gone.jsonl", "gone\n");
 		await client.del(`${prefix}file:/sessions/p/gone.jsonl`);
 
@@ -838,7 +856,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("readTextFrom reads an untitled session from a negative offset counted from the end, and a titled one from byte 0", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		const untitled = "/s/untitled.jsonl";
 		const titled = "/s/titled.jsonl";
 		await storage.writeText(untitled, "abcdef");
@@ -866,7 +884,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
 		const calls: FakeRedisCall[] = [];
-		const storage = await RedisSessionStorage.create({ client: recording(client, calls), prefix });
+		const storage = await createLoaded({ client: recording(client, calls), prefix });
 		const path = "/sessions/p/chunked.jsonl";
 		// One byte, then 2.4 MB of four-byte characters: a window of 1 MiB from the start ends inside one.
 		const body = `a${"😀".repeat(600_000)}\n`;
@@ -897,15 +915,15 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("unlink on a missing key throws ENOENT", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		await expect(storage.unlink("/sessions/p/ghost.jsonl")).rejects.toMatchObject({ code: "ENOENT" });
 	}, 30_000);
 
 	it("a refused move leaves both keys and both hashes as they were", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix, connect } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
-		const other = await RedisSessionStorage.create({ client: connect(), prefix });
+		const storage = await createLoaded({ client, prefix });
+		const other = await createLoaded({ client: connect(), prefix });
 		await storage.writeText("/s/a.jsonl", "ours\n");
 		await other.writeText("/s/b.jsonl", "theirs\n");
 		const before = [await client.hgetall(`${prefix}meta`), await client.hgetall(`${prefix}title`)];
@@ -958,7 +976,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 			it(`fails ${operation} whose ${hash} hash key holds a string before it changes anything`, async () => {
 				await using cleanup = new AsyncDisposableStack();
 				const { client, prefix } = open(cleanup);
-				const storage = await RedisSessionStorage.create({ client, prefix });
+				const storage = await createLoaded({ client, prefix });
 				const path = "/s/unchanged.jsonl";
 				const dst = "/s/moved.jsonl";
 				await storage.writeText(path, bodyOf("stored"));
@@ -991,30 +1009,87 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		}
 	}
 
-	it("deleting a session removes, in one command, every key and its metadata under the directory", async () => {
+	it("deleting an indexed session removes every key and its metadata under the directory in its one deleting script, after one read-only discovery", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix, connect } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
-		const other = await RedisSessionStorage.create({ client: connect(), prefix });
+		await RedisSessionStorage.enablePathIndex({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
+		const other = await createLoaded({ client: connect(), prefix });
 		await storage.writeText("/s/p.jsonl", "parent\n");
 		// Set by another client after this store loaded its view, and never refreshed into it.
 		await other.writeText("/s/p/Late*[x].jsonl", "late\n");
 		await other.writeText("/s/p-sibling.jsonl", "sibling\n");
 		const send = client.send.bind(client);
-		const commands: string[] = [];
-		client.send = (command: string, args: string[]) => {
-			commands.push(command);
-			return send(command, args);
+		const calls: Array<{ command: string; reply: unknown }> = [];
+		client.send = async (command: string, args: string[]) => {
+			const reply = await send(command, args);
+			calls.push({ command, reply });
+			return reply;
 		};
 		storage.refresh = async () => {};
 
 		await storage.deleteSessionWithArtifacts("/s/p.jsonl");
 
-		expect(commands).toEqual(["EVAL"]);
+		// The stale view needs one read-only discovery before the single deleting script.
+		expect(calls.every(call => call.command === "EVAL")).toBe(true);
+		const deleting = calls.filter(call => Array.isArray(call.reply) && Number(call.reply[0]) === 1);
+		const discovery = calls.filter(
+			call => Array.isArray(call.reply) && Number(call.reply[0]) === 0 && Array.isArray(call.reply[1]),
+		);
+		expect(deleting).toHaveLength(1);
+		expect(discovery).toHaveLength(1);
+		expect(discovery.length + deleting.length).toBe(calls.length);
 		expect(await client.exists(`${prefix}file:/s/p.jsonl`)).toBe(false);
 		expect(await client.exists(`${prefix}file:/s/p/Late*[x].jsonl`)).toBe(false);
 		expect(await client.hget(`${prefix}meta`, "/s/p/Late*[x].jsonl")).toBeNull();
 		expect(await client.get(`${prefix}file:/s/p-sibling.jsonl`)).toBe("sibling\n");
+	}, 30_000);
+
+	it("readTextHeads distinguishes an existing empty file from an absent file on Redis", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = open(cleanup);
+		const storage = await createLoaded({ client, prefix });
+		const empty = "/s/empty.jsonl";
+		const present = "/s/present.jsonl";
+		const absent = "/s/absent.jsonl";
+		await storage.writeText(empty, "");
+		await storage.writeText(present, "hello\n");
+		await storage.drain();
+		// Remove `absent` behind the local index so the backend read must omit it while keeping `empty`.
+		await storage.writeText(absent, "temporary\n");
+		await storage.drain();
+		await client.del(`${prefix}file:${absent}`);
+
+		const heads = await storage.readTextHeads([empty, absent, present], 64);
+		expect([...heads.entries()].sort(([a], [b]) => a.localeCompare(b))).toEqual([
+			[empty, ""],
+			[present, "hello\n"],
+		]);
+	}, 30_000);
+
+	it("refreshing loader reads preserve Redis read errors and missing-file results on the capped-small path", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = open(cleanup);
+		const storage = await createLoaded({ client, prefix });
+		const file = "/s/capped-errors.jsonl";
+		const body = `${JSON.stringify({ type: "session", version: 3, id: "capped-read", cwd: "/work" })}\n`;
+		await storage.writeText(file, body);
+		await storage.drain();
+		await client.set(`${prefix}title`, "wrong type");
+		for (const read of [
+			() => loadSessionFile(file, storage, { refresh: true }),
+			() => visitSessionFile(file, storage, () => false, { refresh: true }),
+			() => probeSessionFile(file, storage, { refresh: true }),
+		])
+			await expect(read()).rejects.toThrow("WRONGTYPE");
+		expect(await client.get(`${prefix}file:${file}`)).toBe(body);
+		expect(await client.get(`${prefix}title`)).toBe("wrong type");
+
+		await client.del(`${prefix}title`, `${prefix}file:${file}`);
+		expect((await loadSessionFile(file, storage, { refresh: true })).sourceSize).toBeNull();
+		expect((await visitSessionFile(file, storage, () => false, { refresh: true })).sourceSize).toBeNull();
+		expect((await probeSessionFile(file, storage, { refresh: true })).header).toBeUndefined();
+		await expect(storage.readTextRefreshing!(file)).rejects.toMatchObject({ code: "ENOENT" });
 	}, 30_000);
 
 	// If this regresses, a long session's bytes on Redis come back with a character split between two
@@ -1022,7 +1097,7 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 	it("reads the stored bytes in windows of at most 1 MiB that start and end between characters, from any byte", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		const results: unknown[] = [];
 		const expected: unknown[] = [];
 		for (const lead of [0, 1, 2, 3]) {
@@ -1059,10 +1134,77 @@ function scriptCases(open: (cleanup: AsyncDisposableStack) => CaseRedis): void {
 		expect(results).toEqual(expected);
 	}, 30_000);
 
+	// If this regresses, the history load of a resumed session on Redis fetches whole windows past its cut, or its
+	// last character comes back split (decoded to U+FFFD), or a reader of a stored range gets bytes outside it.
+	it("reads a stored range with a limit up to it exactly, fetching at most 3 bytes past it to keep a character whole", async () => {
+		await using cleanup = new AsyncDisposableStack();
+		const { client, prefix } = open(cleanup);
+		// Each window script's reply that fetched bytes: where its window ends, and whether its text holds them whole.
+		const windows: Array<{ end: number; whole: boolean }> = [];
+		const counting: RedisSessionStorageClient = {
+			...recording(client, []),
+			send: async (command, args) => {
+				const reply = await client.send(command, args);
+				const length = Array.isArray(reply) && reply.length > 1 ? Number(reply[2]) : 0;
+				if (args[0]?.startsWith("-- OMP_READ_WINDOW") && length > 0 && Array.isArray(reply)) {
+					windows.push({
+						end: Number(args[6]) - Number(reply[5]) + length,
+						whole: Buffer.byteLength(String(reply[4])) === length,
+					});
+				}
+				return reply;
+			},
+		};
+		const storage = await RedisSessionStorage.create({ client: counting, prefix });
+		const results: unknown[] = [];
+		const expected: unknown[] = [];
+		for (const lead of [0, 1, 2, 3]) {
+			// Four-byte characters after `lead` bytes: limits fall inside one at each of its bytes.
+			const body = `${"a".repeat(lead)}${"😀".repeat(400_000)}\n`;
+			const bytes = Buffer.from(body);
+			const file = `/s/limited-${lead}.jsonl`;
+			await storage.writeText(file, body);
+			for (const [fromByte, limit] of [
+				[0, 0],
+				[0, 1],
+				[0, lead + 2],
+				[1, MiB + 1],
+				[MiB + 2, 5],
+				[bytes.length - 3, 10],
+				[0, bytes.length],
+				[bytes.length, 4],
+			] as const) {
+				windows.length = 0;
+				const items = await Array.fromAsync(storage.readChunks(file, fromByte, "stored", limit));
+				const read = Buffer.concat(items.filter((item): item is Uint8Array => item instanceof Uint8Array));
+				const stop = Math.min(bytes.length, fromByte + limit);
+				results.push({
+					lead,
+					fromByte,
+					limit,
+					start: items[0],
+					equal: read.equals(bytes.subarray(fromByte, fromByte + limit)),
+					withinThreeBytes: windows.every(window => window.end <= stop + 3),
+					windowsWhole: windows.every(window => window.whole),
+				});
+				expected.push({
+					lead,
+					fromByte,
+					limit,
+					start: { title: undefined },
+					equal: true,
+					withinThreeBytes: true,
+					windowsWhole: true,
+				});
+			}
+		}
+		expect(results).toEqual(expected);
+	}, 30_000);
+
 	it("rejects a chunked read with ENOENT for a key another client deleted", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		await storage.writeText("/s/gone.jsonl", paddedBody("€"));
 		await client.del(`${prefix}file:/s/gone.jsonl`);
 
@@ -1101,8 +1243,51 @@ describe("RedisSessionStorage", () => {
 		redis = createFakeRedis();
 	}, 30_000);
 
+	for (const indexed of [false, true]) {
+		it(`a failed metadata publication ${indexed ? "completes marked rows" : "keeps unmarked partial writes"} without replaying the file write`, async () => {
+			const prefix = "publication:";
+			const file = "/s/publication.jsonl";
+			await redis.set(`${prefix}file:${file}`, "before\n");
+			await redis.hset(`${prefix}meta`, file, "1");
+			await redis.hset(`${prefix}generation`, file, "original 1");
+			if (indexed) await RedisSessionStorage.enablePathIndex({ client: redis, prefix });
+			const storage = await createLoaded({ client: redis, prefix });
+			redis.failNext("hset", new Error("publication failed"));
+
+			await expect(storage.writeText(file, "after\n")).rejects.toThrow("publication failed");
+			expect(await redis.get(`${prefix}file:${file}`)).toBe("after\n");
+			if (indexed) {
+				expect(await redis.hget(`${prefix}sizes`, file)).toBe(String(Buffer.byteLength("after\n")));
+				expect(Number(await redis.hget(`${prefix}meta`, file))).toBeGreaterThan(1);
+				expect(await redis.hget(`${prefix}generation`, file)).not.toBe("original 1");
+				expect(await redis.exists(`${prefix}paths`)).toBe(true);
+			} else {
+				expect(await redis.hget(`${prefix}meta`, file)).toBe("1");
+				expect(await redis.hget(`${prefix}generation`, file)).toBe("original 1");
+				expect(await redis.exists(`${prefix}paths`)).toBe(false);
+			}
+		}, 30_000);
+	}
+
+	it("an unmarked append to a missing file refuses a wrong-type title hash before creating the body", async () => {
+		const prefix = "missing-append:";
+		const file = "/s/not-created.jsonl";
+		await redis.set(`${prefix}title`, "wrong type");
+		const storage = await createLoaded({ client: redis, prefix });
+		const writer = storage.openWriter(file);
+		try {
+			await expect(writer.append("must not create\n")).rejects.toThrow("WRONGTYPE");
+			expect(await redis.get(`${prefix}file:${file}`)).toBeNull();
+			expect(await redis.get(`${prefix}title`)).toBe("wrong type");
+			expect(await redis.hget(`${prefix}meta`, file)).toBeNull();
+		} finally {
+			await writer.close().catch(() => undefined);
+			await storage.drain().catch(() => undefined);
+		}
+	}, 30_000);
+
 	it("indexes writeText metadata and reads content asynchronously", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		await storage.writeText("/sessions/p/a.jsonl", "line1\nline2\n");
 
 		expect(storage.existsSync("/sessions/p/a.jsonl")).toBe(true);
@@ -1115,7 +1300,7 @@ describe("RedisSessionStorage", () => {
 	}, 30_000);
 
 	it("commits file content and metadata through one atomic Redis script", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const sessionPath = "/sessions/p/atomic.jsonl";
 		await storage.writeText(sessionPath, "old\n");
 		const oldMtime = redis.hashes.get("omp:sessions:meta")?.get(sessionPath);
@@ -1129,19 +1314,32 @@ describe("RedisSessionStorage", () => {
 		expect(redis.calls.some(call => call.method === "send" && call.args[0] === "EVAL")).toBe(true);
 	}, 30_000);
 
-	it("create() warms the metadata index with STRLEN and never reads full content", async () => {
+	it("reads a prefix nobody enabled as a build without the index does, and an enabled one from its path set and size hash, never reading full content", async () => {
 		redis.strings.set("omp:sessions:file:/sessions/p/huge.jsonl", "0123456789");
 		redis.hashes.set("omp:sessions:meta", new Map([["/sessions/p/huge.jsonl", String(Date.now())]]));
+		const sent = () =>
+			redis.calls.map(call =>
+				call.method === "send" ? String((call.args[1] as string[])[0]).split("\n")[0] : call.method,
+			);
 
-		const storage = await RedisSessionStorage.create({ client: redis });
+		// Not enabled: the open writes nothing, and a whole listing, after the one script that finds the mark absent,
+		// reads the meta hash, SCANs the keys and measures each one with STRLEN, as the base does.
+		const storage = await createLoaded({ client: redis });
 		expect(storage.statSync("/sessions/p/huge.jsonl").size).toBe(10);
-		// Every content read is a script (`send`), as `get` was before.
-		expect(redis.calls.some(call => call.method === "get" || call.method === "send")).toBe(false);
-		expect(redis.calls.some(call => call.method === "strlen")).toBe(true);
+		expect(sent()).toEqual(["-- OMP_LOAD_INDEX", "hgetall", "scan", "strlen"]);
+		expect([...redis.strings.keys()].sort()).toEqual(["omp:sessions:file:/sessions/p/huge.jsonl"]);
+		expect([...redis.hashes.keys()].sort()).toEqual(["omp:sessions:meta"]);
+
+		// The operator enables the prefix: a whole listing is then one script over the path set and the size hash.
+		await RedisSessionStorage.enablePathIndex({ client: redis });
+		redis.calls.length = 0;
+		const enabled = await createLoaded({ client: redis });
+		expect(enabled.statSync("/sessions/p/huge.jsonl").size).toBe(10);
+		expect(sent()).toEqual(["-- OMP_LOAD_INDEX"]);
 	}, 30_000);
 
 	it("listFilesSync returns only direct children matching the glob", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		await storage.writeText("/dir/a.jsonl", "x");
 		await storage.writeText("/dir/b.jsonl", "y");
 		await storage.writeText("/dir/sub/c.jsonl", "z"); // nested — not a direct child
@@ -1155,7 +1353,7 @@ describe("RedisSessionStorage", () => {
 	}, 30_000);
 
 	it("statSync mtimes are strictly monotonic across rapid writes", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		await storage.writeText("/s/a", "1");
 		await storage.writeText("/s/b", "2");
 		await storage.writeText("/s/c", "3");
@@ -1168,7 +1366,7 @@ describe("RedisSessionStorage", () => {
 	}, 30_000);
 
 	it("writer.append appends to Redis after drain", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const writer = storage.openWriter("/sessions/p/session.jsonl");
 		await writer.append('{"type":"session"}\n');
 		await writer.append('{"type":"message"}\n');
@@ -1186,7 +1384,7 @@ describe("RedisSessionStorage", () => {
 	}, 30_000);
 
 	it("flags='w' truncates both index metadata and Redis", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		await storage.writeText("/sessions/p/keep.jsonl", "old content\n");
 
 		const writer = storage.openWriter("/sessions/p/keep.jsonl", { flags: "w" });
@@ -1198,7 +1396,7 @@ describe("RedisSessionStorage", () => {
 	}, 30_000);
 
 	it("drain() surfaces writer errors so background failures are observable", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const writer = storage.openWriter("/sessions/p/fail.jsonl");
 		redis.failNext("append", new Error("redis exploded"));
 		void writer.append("doomed\n").catch(() => {});
@@ -1208,7 +1406,7 @@ describe("RedisSessionStorage", () => {
 	}, 30_000);
 
 	it("rename rolls back the index when Redis RENAME fails", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		await storage.writeText("/sessions/p/a.jsonl", "keep\n");
 		redis.failNext("rename", new Error("ERR redis rejected rename"));
 
@@ -1224,7 +1422,7 @@ describe("RedisSessionStorage", () => {
 	// script fails: `rename()` rejects, yet the destination session is lost under the source's body and the source is
 	// gone, on this store and on any other.
 	it("leaves both sessions, their times and titles as they were when Redis refuses a move's title read", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const src = "/s/moving.jsonl";
 		const dst = "/s/staying.jsonl";
 		for (const [path, name] of [
@@ -1235,18 +1433,18 @@ describe("RedisSessionStorage", () => {
 			await storage.writeText(path, `${written}${bodyOf(name)}`);
 			await storage.updateSessionTitle(path, { title: `${name} renamed`, source: "user", updatedAt: "t2" });
 		}
-		const before = await sessionsOf(await RedisSessionStorage.create({ client: redis }), [src, dst]);
+		const before = await sessionsOf(await createLoaded({ client: redis }), [src, dst]);
 
 		redis.failNext("hget", new Error("NOPERM this user has no permissions to run the 'hget' command"));
 		await expect(storage.rename(src, dst)).rejects.toThrow("NOPERM");
 		expect({
-			stored: await sessionsOf(await RedisSessionStorage.create({ client: redis }), [src, dst]),
+			stored: await sessionsOf(await createLoaded({ client: redis }), [src, dst]),
 			local: await sessionsOf(storage, [src, dst]),
 		}).toEqual({ stored: before, local: before });
 	}, 30_000);
 
 	it("refresh() reloads the metadata index from Redis after out-of-band writes", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		// Simulate a peer process writing directly to Redis.
 		redis.strings.set("omp:sessions:file:/peer/x.jsonl", "from peer\n");
 		const peerHash = redis.hashes.get("omp:sessions:meta") ?? new Map<string, string>();
@@ -1260,7 +1458,7 @@ describe("RedisSessionStorage", () => {
 	}, 30_000);
 
 	it("readTextSlices returns byte windows from the head and tail", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		await storage.writeText("/sessions/p/big.jsonl", "abcdefghij");
 
 		expect((await storage.readTextSlices("/sessions/p/big.jsonl", 4, 0))[0]).toBe("abcd");
@@ -1272,7 +1470,7 @@ describe("RedisSessionStorage", () => {
 	}, 30_000);
 
 	it("custom prefix isolates keyspaces", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis, prefix: "proj-a:" });
+		const storage = await createLoaded({ client: redis, prefix: "proj-a:" });
 		await storage.writeText("/sessions/x.jsonl", "hello\n");
 		expect(redis.strings.has("proj-a:file:/sessions/x.jsonl")).toBe(true);
 		expect(redis.strings.has("omp:sessions:file:/sessions/x.jsonl")).toBe(false);
@@ -1282,7 +1480,7 @@ describe("RedisSessionStorage", () => {
 	// (read back from the spool, or joined when the spool cannot be used), or leaves staging keys
 	// behind, and a long session's memory grows with its age.
 	it("streams a full rewrite to a staging key of its own and swaps it in, with the spool and without it", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
 		const sessionPath = "/sessions/p/rewrite.jsonl";
 		await storage.writeText(sessionPath, "old\n");
 		const scripts = (): string[] =>
@@ -1329,8 +1527,8 @@ describe("RedisSessionStorage", () => {
 	// If this regresses, a full rewrite on Redis storage that another client's write made stale
 	// replaces that client's session anyway, or leaves its staging key behind.
 	it("refuses a staged rewrite whose size check fails, deleting its staging key and leaving the session", async () => {
-		const storage = await RedisSessionStorage.create({ client: redis });
-		const peer = await RedisSessionStorage.create({ client: redis });
+		const storage = await createLoaded({ client: redis });
+		const peer = await createLoaded({ client: redis });
 		const sessionPath = "/sessions/p/stale.jsonl";
 		await storage.writeText(sessionPath, "ours\n");
 		await peer.refresh();
@@ -1344,7 +1542,7 @@ describe("RedisSessionStorage", () => {
 		expect([...redis.strings.keys()].filter(key => key.includes(":staging:"))).toEqual([]);
 	}, 30_000);
 
-	racedRewriteCases(async () => ({ storage: await RedisSessionStorage.create({ client: redis }) }), {
+	racedRewriteCases(async () => ({ storage: await createLoaded({ client: redis }) }), {
 		async write(path, body, mtimeMs) {
 			redis.strings.set(`omp:sessions:file:${path}`, body);
 			redis.hashes.get("omp:sessions:meta")?.set(path, mtimeMs);
@@ -1356,8 +1554,8 @@ describe("RedisSessionStorage", () => {
 	});
 
 	titleMetadataCases(async () => ({
-		storage: await RedisSessionStorage.create({ client: redis }),
-		peer: await RedisSessionStorage.create({ client: redis }),
+		storage: await createLoaded({ client: redis }),
+		peer: await createLoaded({ client: redis }),
 		async put(path, body) {
 			redis.strings.set(`omp:sessions:file:${path}`, body);
 			const meta = redis.hashes.get("omp:sessions:meta") ?? new Map<string, string>();
@@ -1375,7 +1573,7 @@ describe("RedisSessionStorage", () => {
 		},
 	}));
 
-	titledReadCases(() => RedisSessionStorage.create({ client: redis }));
+	titledReadCases(() => createLoaded({ client: redis }));
 });
 
 // The fake above answers each script in TypeScript; these run the storage's
@@ -1389,7 +1587,7 @@ describe.skipIf(!process.env.OMP_TEST_REDIS_URL)("RedisSessionStorage on a Redis
 	const open = async (): Promise<{ client: RedisClient; storage: RedisSessionStorage }> => {
 		const client = new RedisClient(url);
 		cleanup.defer(() => client.close());
-		return { client, storage: await RedisSessionStorage.create({ client, prefix }) };
+		return { client, storage: await createLoaded({ client, prefix }) };
 	};
 	const hget = async (client: RedisClient, hash: string, field: string) =>
 		client.send("HGET", [`${prefix}${hash}`, field]);
@@ -1427,7 +1625,7 @@ describe.skipIf(!process.env.OMP_TEST_REDIS_URL)("RedisSessionStorage on a Redis
 			return send(command, args);
 		};
 		return {
-			storage: await RedisSessionStorage.create({ client: storageClient, prefix }),
+			storage: await createLoaded({ client: storageClient, prefix }),
 			peer,
 			async put(path, body) {
 				await client.send("SET", [`${prefix}file:${path}`, body]);
@@ -1567,8 +1765,8 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 	it("refuses a title update for a removed session and clears a title left at a path before an append starts a session there", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix, connect } = open(cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
-		const stale = await RedisSessionStorage.create({ client: connect(), prefix });
+		const storage = await createLoaded({ client, prefix });
+		const stale = await createLoaded({ client: connect(), prefix });
 		const path = "/s/removed.jsonl";
 		await storage.writeText(path, SESSION_HEADER);
 		await stale.refresh();
@@ -1594,7 +1792,7 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = serverRedis(REDIS_URL ?? "", cleanup);
 		const calls: FakeRedisCall[] = [];
-		const storage = await RedisSessionStorage.create({ client: recording(client, calls), prefix });
+		const storage = await createLoaded({ client: recording(client, calls), prefix });
 		const root = "/sessions/-project-/root.jsonl";
 		const child = "/sessions/-project-/root/WindowWorker.jsonl";
 		const timestamp = "2026-11-25T00:00:00.000Z";
@@ -1656,7 +1854,7 @@ describe.skipIf(!REDIS_URL)("RedisSessionStorage titles, moves and removals (Red
 	it("keeps a U+FEFF that a read from an offset starts at, and ends a cut character in one U+FFFD", async () => {
 		await using cleanup = new AsyncDisposableStack();
 		const { client, prefix } = serverRedis(REDIS_URL ?? "", cleanup);
-		const storage = await RedisSessionStorage.create({ client, prefix });
+		const storage = await createLoaded({ client, prefix });
 		const header = JSON.stringify({ type: "session", version: 3, id: "bom", timestamp: "t0", cwd: "/cwd" });
 		const record = JSON.stringify({
 			type: "custom",

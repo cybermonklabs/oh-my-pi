@@ -39,6 +39,8 @@ import { transcriptByteChunks } from "../session/session-loader";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
+	readStoredSlices,
+	readStoredText,
 	retryRacedRead,
 	SessionReadConflictError,
 	type SessionStorage,
@@ -688,14 +690,17 @@ function markPhase2FailureWithFallback(
  * Past sessions in the current session's directory. They are read through the
  * current session's storage, where its sibling sessions live and which keeps
  * them as rows rather than files under `session.storage: sql`; stage 1 later
- * reads each claimed `rolloutPath` through the same storage.
+ * reads each claimed `rolloutPath` through the same storage. Each session's id
+ * and cwd come from its stored bytes ({@link readStoredSlices},
+ * {@link readStoredText}), never from the title slot SQL and Redis storage lay
+ * over the first 256 of them for display.
  *
  * @internal Exported for unit-testing.
  */
 export async function collectThreads(session: AgentSession, currentThreadId?: string): Promise<MemoryThread[]> {
 	const sessionDir = session.sessionManager.getSessionDir();
 	const storage = session.sessionManager.getStorage();
-	await storage.refresh?.();
+	await storage.refresh?.({ dirs: [sessionDir] });
 	const threads: MemoryThread[] = [];
 	for (const fullPath of storage.listFilesSync(sessionDir, "*.jsonl")) {
 		let stat: SessionStorageStat;
@@ -711,18 +716,20 @@ export async function collectThreads(session: AgentSession, currentThreadId?: st
 			// session header line always lives at line 1 (or line 2 after a title
 			// slot). Reading a small head slice avoids full-file read and line-split
 			// allocations on startup for every past session. If the candidate line
-			// falls on the slice boundary, fall back to a full read.
+			// falls on the slice boundary, fall back to a full read. Both read the
+			// stored bytes: the title slot a store lays over their head for display
+			// can cover the stored header and show a later line's header instead.
 			const HEAD_CAP = 64 * 1024;
 			let isLarge = stat.size > HEAD_CAP;
 			let fileText = isLarge
-				? (await storage.readTextSlices(fullPath, HEAD_CAP, 0))[0]
-				: await storage.readText(fullPath);
+				? (await readStoredSlices(storage, fullPath, HEAD_CAP, 0))[0]
+				: (await readStoredText(storage, fullPath)).text;
 			let lines = fileText.split(/\r?\n/);
 			let sawTitleSlot = false;
 			for (let i = 0; i < lines.length; i++) {
 				// If the slice was cut before this line terminated, fall back to full read
 				if (isLarge && i === lines.length - 1) {
-					fileText = await storage.readText(fullPath);
+					fileText = (await readStoredText(storage, fullPath)).text;
 					lines = fileText.split(/\r?\n/);
 					isLarge = false;
 				}
@@ -1027,6 +1034,7 @@ export async function buildStage1RolloutItems(
 ): Promise<string> {
 	// Opening throws for a missing rollout, matching the previous whole-file read failure.
 	if (!(storage instanceof FileSessionStorage)) {
+		await storage.load?.({ paths: [rolloutPath] });
 		storage.statSync(rolloutPath);
 		if (tokenLimit <= 0) return "";
 		return retryRacedRead(async () => {

@@ -7,12 +7,8 @@ import { findSessionFiles } from "@oh-my-pi/pi-coding-agent/session/session-list
 import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	lastSessionTransfer,
-	markSessionMoved,
-	packSession,
-	unpackSession,
-} from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+import { markSessionMoved, packSession, unpackSession } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+import { lastSessionTransfer } from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./session-manager/helpers";
 

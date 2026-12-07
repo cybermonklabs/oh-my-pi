@@ -1,0 +1,904 @@
+/**
+ * `c-resume-reads`: a resume of a session whose newest compaction lies near its end reads the header and the
+ * entries from that compaction's first kept entry on, in windows read back from the end, and no more of the store
+ * than that tail plus one window; a session with no compaction, with a compaction an older build wrote (no record),
+ * with a record too large, of an older format or unreadable, or with no usable compaction in the second half, is read
+ * whole as before. Sessions of 1, 10 and 50 MB are generated through `SessionManager` as the design report's
+ * generator made them, and stored in SQL storage as a long session is: the first lines in the session row, the rest
+ * as appended parts of about 64 KiB. Each open counts the rows and bytes the store returned to it, and prints them.
+ *
+ * Runs on SQLite always, and on PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
+ */
+import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
+import * as path from "node:path";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import * as sessionLoader from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as sessionMigrations from "@oh-my-pi/pi-coding-agent/session/session-migrations";
+import { RACED_READ_RETRIES, SessionReadConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
+import {
+	SqlSessionStorage,
+	type SqlSessionStorageAdapter,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageResult,
+	type SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { byteSize } from "../helpers/longest-value";
+import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import {
+	damageOlderLines,
+	deterministic,
+	FIXED_NOW,
+	generateEveryKindSession,
+	generateSession,
+	type GeneratedSession,
+	KiB,
+	MiB,
+	openAgentSession,
+	type OpenedSession,
+	pathSince,
+	recordsWithOffsets,
+	REOPEN_IDS,
+	registerFoldedCards,
+	rewriteCompaction,
+	shapeOf,
+} from "./resume-tail-fixture";
+import { reserveWrapped } from "./sql-session-lease-fixture";
+import { raceAfterFirstChunk } from "./chunked-read-race";
+
+const BACKENDS: ReadonlyArray<{ adapter: SqlSessionStorageAdapter; url: string | undefined }> = [
+	{ adapter: "sqlite", url: "sqlite" },
+	{ adapter: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
+];
+const TIMEOUT = 600_000;
+/** Bytes of each part a long session's appends store. */
+const PART_BYTES = 64 * KiB;
+const FIRST_WINDOW = sessionLoader.SESSION_TAIL_FIRST_WINDOW_BYTES;
+
+/** Rows, values' bytes and statements a store's client returned while `counting` is on. */
+class Counter {
+	counting = false;
+	rows = 0;
+	bytes = 0;
+	statements = 0;
+
+	reset(): void {
+		this.rows = 0;
+		this.bytes = 0;
+		this.statements = 0;
+	}
+
+	/** `client` with every statement's returned rows counted, its transactions' and reserved connections' too. */
+	wrap(client: SqlSessionStorageClient): SqlSessionStorageClient {
+		const exec = async (
+			executor: SqlSessionStorageTransaction,
+			query: string,
+			values: unknown[] | undefined,
+		): Promise<SqlSessionStorageResult> => {
+			const rows = await executor.unsafe(query, values);
+			if (
+				!this.counting ||
+				!query.includes("_parts") ||
+				!/\bselect\b/i.test(query) ||
+				/\b(insert|update|delete)\b/i.test(query)
+			)
+				return rows;
+			this.statements++;
+			const results = rows.length > 0 && rows.every(Array.isArray) ? (rows as unknown[][]) : [rows];
+			for (const result of results) {
+				for (const row of result as Array<Record<string, unknown>>) {
+					this.rows++;
+					for (const value of Object.values(row)) this.bytes += byteSize(value);
+				}
+			}
+			return rows;
+		};
+		const counted = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			unsafe: (query, values) => exec(executor, query, values),
+		});
+		return {
+			options: client.options,
+			unsafe: (query, values) => exec(client, query, values),
+			transaction: callback => client.transaction(async transaction => callback(counted(transaction))),
+			...reserveWrapped(client, counted),
+		};
+	}
+}
+
+let tableSeq = 0;
+
+/** One backend's store: a fresh table, the counter on its client, and the cleanup that drops the tables. */
+class Db {
+	readonly table = `omp_m6_reads_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
+	readonly client: InstanceType<typeof SQL>;
+	readonly counter = new Counter();
+	readonly #dir: TempDir | undefined;
+
+	constructor(adapter: SqlSessionStorageAdapter, url: string) {
+		if (adapter === "sqlite") {
+			this.#dir = TempDir.createSync("@omp-m6-reads-sqlite-");
+			this.client = new SQL(`sqlite:${this.#dir.join("sessions.sqlite")}`);
+		} else {
+			this.client = new SQL(url);
+		}
+	}
+
+	open(): Promise<SqlSessionStorage> {
+		return SqlSessionStorage.create({ client: this.counter.wrap(this.client), table: this.table });
+	}
+
+	async close(): Promise<void> {
+		await dropSessionStoreTables(this.client, this.table);
+		await this.client.end();
+		this.#dir?.removeSync();
+	}
+}
+
+/** Store the file `file` at `target` as a long session stores it: its first two lines whole, then 64 KiB appends. */
+async function store(storage: SqlSessionStorage, file: string, target: string): Promise<void> {
+	const bytes = await Bun.file(file).bytes();
+	let head = 0;
+	for (let lines = 0; lines < 2; lines++) head = bytes.indexOf(0x0a, head) + 1;
+	await storage.writeText(target, Buffer.from(bytes.subarray(0, head)).toString("utf8"));
+	const writer = storage.openWriter(target);
+	let at = head;
+	while (at < bytes.length) {
+		let end = Math.min(at + PART_BYTES, bytes.length);
+		// Cut at a line end, as an append of whole entries does.
+		const newline = bytes.indexOf(0x0a, end - 1);
+		end = newline === -1 ? bytes.length : newline + 1;
+		await writer.append(Buffer.from(bytes.subarray(at, end)).toString("utf8"));
+		at = end;
+	}
+	await writer.close();
+	await storage.drain();
+}
+
+/** A session `name` for the cases: generated, then changed by `change` where given. */
+interface Case {
+	name: string;
+	session: GeneratedSession;
+	/** The open reads from the newest compaction on. */
+	partial: boolean;
+}
+
+/** The first window back from the end that holds the line at `offset` of a session of `size` bytes. */
+function windowHolding(size: number, offset: number): number {
+	let window = FIRST_WINDOW;
+	while (size - window > offset) window *= 4;
+	return window;
+}
+
+describe("c-resume-reads: what a resume reads of the store", () => {
+	let root: TempDir;
+	const cases: Case[] = [];
+
+	beforeAll(async () => {
+		root = TempDir.createSync("@omp-m6-reads-");
+		const at = (name: string) => {
+			const dir = path.join(root.path(), name);
+			return dir;
+		};
+		// The design report's layout: a compaction every 8 MB, the last one 300 KB before the end.
+		for (const [name, bytes] of [
+			["1 MB", 1 * MiB],
+			["10 MB", 10 * MiB],
+			["50 MB", 50 * MiB],
+		] as const) {
+			cases.push({
+				name,
+				session: await generateSession(at(name), bytes, { every: 8 * MiB, lastBefore: 300 * KiB }),
+				partial: true,
+			});
+		}
+		const fallback = (name: string, session: GeneratedSession) => cases.push({ name, session, partial: false });
+		fallback("no compaction", await generateSession(at("none"), 1.5 * MiB));
+		const newest = async (name: string, change: (resume: Record<string, unknown>) => unknown) => {
+			const session = await generateSession(at(name), 1.5 * MiB, { lastBefore: 300 * KiB });
+			await rewriteCompaction(session.file, session.compactions.at(-1)!, compaction => {
+				const resume = change(compaction.resume as unknown as Record<string, unknown>);
+				if (resume === undefined) delete compaction.resume;
+				else Object.assign(compaction, { resume });
+			});
+			fallback(name, session);
+		};
+		await newest("an older build's compaction (no record)", () => undefined);
+		await newest("a record too large", resume => ({
+			...resume,
+			carried: [
+				...(resume.carried as unknown[]),
+				{
+					entry: {
+						type: "custom",
+						id: "padding",
+						parentId: null,
+						timestamp: "",
+						customType: "pad",
+						data: "x".repeat(300 * KiB),
+					},
+					onPath: false,
+				},
+			],
+		}));
+		await newest("a record of an older format", resume => ({ ...resume, version: 0 }));
+		await newest("an unreadable record", resume => ({ ...resume, entryCount: -1 }));
+		await newest("a record built under other carry rules", resume => ({ ...resume, rules: "other rules" }));
+		await newest("a record built under other reducer settings", resume => ({
+			...resume,
+			reducers: { ...(resume.reducers as Record<string, unknown>), digest: "other settings" },
+		}));
+		fallback(
+			"no usable compaction in the second half",
+			await generateSession(at("early"), 1.5 * MiB, { firstAt: 300 * KiB }),
+		);
+	}, TIMEOUT);
+
+	afterAll(() => {
+		root?.removeSync();
+	});
+
+	afterEach(() => vi.restoreAllMocks());
+	for (const { adapter, url } of BACKENDS) {
+		it.skipIf(!url)(
+			`rejects a peer replacement during the recovery snapshot without splicing mixed history (${adapter})`,
+			async () => {
+				const db = new Db(adapter, url ?? "");
+				let manager: SessionManager | undefined;
+				try {
+					// A one-page SQL read already owns a coherent snapshot before its first chunk is yielded.
+					// Use the 10 MiB body so the replacement races queries, not iteration of one completed query.
+					const source = cases[1]!.session;
+					const file = path.join(root.path(), `recovery-${adapter}.jsonl`);
+					await Bun.write(file, await Bun.file(source.file).bytes());
+					await damageOlderLines(file, "inserted junk");
+					const records = await recordsWithOffsets(file);
+					const cut = records.find(record => record.entry.id === source.cut);
+					if (!cut) throw new Error("Expected the generated compaction's cut");
+					const holder = await db.open();
+					const target = `/sessions/m6/recovery-${adapter}.jsonl`;
+					await store(holder, file, target);
+					const reader = await db.open();
+					const before = { ...SessionManager.transcriptLoads };
+					manager = await SessionManager.open(target, root.path(), reader, { suppressBreadcrumb: true });
+					expect(pathSince(before)).toBe("partial");
+					const identity = manager.getSessionId();
+					const leaf = manager.getLeafId();
+					const header = JSON.stringify(manager.getHeader());
+					const text = await Bun.file(file).text();
+					const compaction = records.find(record => record.entry.id === source.compactions.at(-1));
+					if (!compaction || compaction.entry.type !== "compaction") {
+						throw new Error("Expected the compaction whose successful window recovery proves");
+					}
+					const size = Buffer.byteLength(text);
+					expect(size).toBeGreaterThan(2 * MiB);
+					const window = windowHolding(size, cut.offset);
+					const proofFrom = size - window - 1;
+					const olderSummaryAt = text.indexOf("summary 1");
+					expect(olderSummaryAt).toBeGreaterThanOrEqual(0);
+					expect(Buffer.byteLength(text.slice(0, olderSummaryAt))).toBeLessThan(proofFrom);
+					const summary = JSON.stringify(compaction.entry.summary);
+					expect(window).toBe(FIRST_WINDOW);
+					expect(compaction.offset).toBeGreaterThanOrEqual(proofFrom);
+					const at = text.indexOf(compaction.line);
+					expect(Buffer.byteLength(text.slice(0, at))).toBe(compaction.offset);
+					const replacement = compaction.line.replace(
+						`"summary":${summary}`,
+						`"summary":${JSON.stringify(compaction.entry.summary.toUpperCase())}`,
+					);
+					const changed = text.replace(compaction.line, replacement);
+					expect(changed).not.toBe(text);
+					expect(Buffer.byteLength(changed)).toBe(size);
+					expect(changed.slice(0, at)).toBe(text.slice(0, at));
+					// The ordinary prefix contributes exactly cut.offset bytes. The next byte belongs to recovery:
+					// replace the body after that snapshot has started, through the real independent writer.
+					const race = raceAfterFirstChunk(
+						reader,
+						target,
+						() => holder.writeTextAtomic(target, changed),
+						cut.offset + 1,
+					);
+					await expect(manager.loadHistory()).rejects.toThrow("do not match its resume record");
+					expect(race.ran).toBe(true);
+					expect(manager.isHistoryLoaded()).toBe(false);
+					expect(manager.getSessionId()).toBe(identity);
+					expect(manager.getLeafId()).toBe(leaf);
+					expect(JSON.stringify(manager.getHeader())).toBe(header);
+					expect(SessionManager.transcriptLoads.recovery - before.recovery).toBeGreaterThan(0);
+					expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+					const stored = await db.open();
+					expect(await stored.readText(target)).toBe(changed);
+					await manager.close();
+					manager = undefined;
+					expect(await stored.readText(target)).toBe(changed);
+				} finally {
+					await manager?.close();
+					await db.close();
+				}
+			},
+			TIMEOUT,
+		);
+		it.skipIf(!url)(
+			`preserves the native read conflict when every recovery snapshot is replaced (${adapter})`,
+			async () => {
+				const db = new Db(adapter, url ?? "");
+				let manager: SessionManager | undefined;
+				try {
+					const file = path.join(root.path(), `recovery-conflicts-${adapter}.jsonl`);
+					await Bun.write(file, await Bun.file(cases[1]!.session.file).bytes());
+					await damageOlderLines(file, "inserted junk");
+					const text = await Bun.file(file).text();
+					const size = Buffer.byteLength(text);
+					expect(size).toBeGreaterThan(2 * MiB);
+					const records = await recordsWithOffsets(file);
+					const newest = records.findLast(record => record.entry.type === "compaction");
+					if (!newest || newest.entry.type !== "compaction") throw new Error("Expected the newest compaction");
+					const changed = text.replace(
+						newest.line,
+						newest.line.replace(
+							`"summary":${JSON.stringify(newest.entry.summary)}`,
+							`"summary":${JSON.stringify(newest.entry.summary.toUpperCase())}`,
+						),
+					);
+					expect(changed).not.toBe(text);
+					expect(Buffer.byteLength(changed)).toBe(size);
+					const holder = await db.open();
+					const target = `/sessions/m6/recovery-conflicts-${adapter}.jsonl`;
+					await store(holder, file, target);
+					const reader = await db.open();
+					manager = await SessionManager.open(target, root.path(), reader, { suppressBreadcrumb: true });
+					expect(manager.isHistoryLoaded()).toBe(false);
+					const identity = manager.getSessionId();
+					const leaf = manager.getLeafId();
+					const before = { ...SessionManager.transcriptLoads };
+					const readChunks = reader.readChunks.bind(reader);
+					let recoveryReads = 0;
+					let nativeError: unknown;
+					let stored = text;
+					vi.spyOn(reader, "readChunks").mockImplementation((chunkPath: string, ...rest: unknown[]) => {
+						const pass = { readChunks };
+						if (chunkPath === target && rest[1] === "stored" && rest[2] === size) {
+							recoveryReads++;
+							raceAfterFirstChunk(pass, target, async () => {
+								stored = stored === text ? changed : text;
+								await holder.writeTextAtomic(target, stored);
+							});
+						}
+						return (async function* () {
+							try {
+								yield* Reflect.apply(pass.readChunks, pass, [chunkPath, ...rest]);
+							} catch (error) {
+								nativeError = error;
+								throw error;
+							}
+						})();
+					});
+					const loading = manager.loadHistory();
+					await expect(loading).rejects.toBeInstanceOf(SessionReadConflictError);
+					await expect(loading).rejects.toBe(nativeError);
+					expect(recoveryReads).toBe(RACED_READ_RETRIES + 1);
+					expect(SessionManager.transcriptLoads.recovery - before.recovery).toBe(RACED_READ_RETRIES + 1);
+					expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+					expect(manager.isHistoryLoaded()).toBe(false);
+					expect(manager.getSessionId()).toBe(identity);
+					expect(manager.getLeafId()).toBe(leaf);
+					const verification = await db.open();
+					expect(await verification.readText(target)).toBe(stored);
+					await manager.close();
+					manager = undefined;
+					expect(await verification.readText(target)).toBe(stored);
+				} finally {
+					await manager?.close();
+					await db.close();
+				}
+			},
+			TIMEOUT,
+		);
+		it.skipIf(!url)(
+			`reads the tail and one window by the partial path, and the whole session where it must (${adapter})`,
+			async () => {
+				const db = new Db(adapter, url ?? "");
+				const report: string[] = [];
+				// Every case is opened and measured before any is judged, so a failure still prints them all.
+				const observed: unknown[] = [];
+				const expected: unknown[] = [];
+				try {
+					const storage = await db.open();
+					for (const item of cases) {
+						const target = `/sessions/m6/${item.name.replaceAll(/[^a-z0-9]+/gi, "-")}.jsonl`;
+						await store(storage, item.session.file, target);
+						const records = await recordsWithOffsets(item.session.file);
+						const size = Bun.file(item.session.file).size;
+						const beforeFences = SessionManager.historyFenceHits.total;
+						const reader = await db.open();
+						const before = { ...SessionManager.transcriptLoads };
+						db.counter.reset();
+						db.counter.counting = true;
+						const manager = await SessionManager.open(target, "/sessions/m6", reader, {
+							suppressBreadcrumb: true,
+						});
+						let opened: OpenedSession | undefined;
+						const phases: unknown[] = [];
+						const capture = (phase: string) =>
+							phases.push({
+								phase,
+								loaded: manager.isHistoryLoaded(),
+								partial: SessionManager.transcriptLoads.partial - before.partial,
+								full: SessionManager.transcriptLoads.full - before.full,
+								history: SessionManager.transcriptLoads.history - before.history,
+								recovery: SessionManager.transcriptLoads.recovery - before.recovery,
+								fences: SessionManager.historyFenceHits.total - beforeFences,
+							});
+						if (item.partial) {
+							opened = await openAgentSession(target, root.path(), reader, { sessionManager: manager });
+							capture("SDK");
+							const errors: unknown[] = [];
+							await initializeExtensions(opened.session, {
+								reportSendError: (_action, error) => errors.push(error),
+								reportRuntimeError: error => errors.push(error),
+							});
+							expect(errors).toEqual([]);
+							capture("hooks");
+							await opened.session.prompt("one measured turn");
+							expect(opened.requests).toHaveLength(1);
+							capture("first request");
+							expect(manager.isHistoryLoaded()).toBe(false);
+							expect(SessionManager.transcriptLoads.history - before.history).toBe(0);
+							expect(SessionManager.transcriptLoads.recovery - before.recovery).toBe(0);
+							expect(SessionManager.historyFenceHits.total - beforeFences).toBe(0);
+						}
+						if (!item.partial) await manager.admitHistory();
+						db.counter.counting = false;
+						const took = manager.isHistoryLoaded() ? "full" : pathSince(before);
+						const { rows, bytes, statements } = db.counter;
+						expect(rows).toBeGreaterThan(0);
+						report.push(
+							`${adapter} | ${item.name} | ${size} bytes | ${took} | ${rows} rows | ${bytes} bytes | ${statements} statements | phases ${JSON.stringify(phases)}`,
+						);
+						const entries = records.slice(1).map(record => record.entry as SessionEntry);
+						if (item.partial) {
+							const cut = records.find(
+								record => record.entry.type !== "session" && record.entry.id === item.session.cut,
+							)!;
+							const tail = size - cut.offset;
+							const window = windowHolding(size, cut.offset);
+							const fromCut = entries.slice(entries.findIndex(entry => entry.id === item.session.cut));
+							observed.push({
+								name: item.name,
+								took,
+								// The tail from the cut and one window, the parts the window's start and the cut fall in, and
+								// the header's slice.
+								bytesWithinTailAndWindow: bytes <= tail + window + 2 * PART_BYTES + 8 * KiB,
+								rowsWithinTailAndWindow: rows <= Math.ceil((tail + window) / PART_BYTES) + 4,
+								loaded: manager.isHistoryLoaded(),
+								// Every entry from the cut on is held; the accessors that list entries meet the fence.
+								entriesFromCut: shapeOf(fromCut.flatMap(entry => manager.getEntry(entry.id) ?? [])),
+							});
+							expected.push({
+								name: item.name,
+								took: "partial",
+								bytesWithinTailAndWindow: true,
+								rowsWithinTailAndWindow: true,
+								loaded: false,
+								entriesFromCut: shapeOf(fromCut),
+							});
+						} else {
+							observed.push({
+								name: item.name,
+								took,
+								loaded: manager.isHistoryLoaded(),
+								entries: shapeOf(manager.getEntries()),
+							});
+							expected.push({ name: item.name, took: "full", loaded: true, entries: shapeOf(entries) });
+						}
+						if (opened) await opened.close();
+						else await manager.close();
+						if (item.partial) {
+							const baselineWriter = await db.open();
+							await store(baselineWriter, item.session.file, target);
+							const baselineReader = await db.open();
+							Object.defineProperty(baselineReader, "readChunks", { value: undefined });
+							db.counter.reset();
+							db.counter.counting = true;
+							const baselineBefore = { ...SessionManager.transcriptLoads };
+							const baseline = await SessionManager.open(target, "/sessions/m6", baselineReader, {
+								suppressBreadcrumb: true,
+							});
+							db.counter.counting = false;
+							expect(pathSince(baselineBefore)).toBe("full");
+							expect(baseline.isHistoryLoaded()).toBe(true);
+							expect(db.counter.rows).toBeGreaterThan(0);
+							expect(db.counter.bytes).toBeGreaterThanOrEqual(size);
+							report.push(
+								`${adapter} | ${item.name} full reference | ${size} bytes | full | ${db.counter.rows} rows | ${db.counter.bytes} bytes | ${db.counter.statements} statements`,
+							);
+							await baseline.close();
+						}
+					}
+				} finally {
+					console.log(
+						`resume reads (adapter | session | size | path | rows | bytes | statements):\n${report.join("\n")}`,
+					);
+					await db.close();
+				}
+				expect(observed).toEqual(expected);
+			},
+			TIMEOUT,
+		);
+	}
+});
+
+let markSeq = 0;
+
+/**
+ * A fresh table on `adapter`'s database, where the paired cases below store a session: `seed` writes `text` at
+ * `file`, its first two lines whole and the rest in appends of just over 64 KiB; `open` gives a store of the table, and
+ * `close` drops its tables.
+ */
+async function reviewStore(adapter: SqlSessionStorageAdapter, url: string, root: string) {
+	const table = `omp_m6_marks_${process.pid}_${markSeq++}`;
+	const client = new SQL(adapter === "sqlite" ? `sqlite:${root}/db-${table}.sqlite` : url);
+	const wrapped = new Counter().wrap(client);
+	const open = () => SqlSessionStorage.create({ client: wrapped, table });
+	const holder = await open();
+	const file = `${root}/stored/${table}.jsonl`;
+	const seed = async (text: string): Promise<void> => {
+		const lines = text.split("\n");
+		await holder.writeTextAtomic(file, `${lines.splice(0, 2).join("\n")}\n`);
+		const writer = holder.openWriter(file);
+		let batch = "";
+		for (const line of lines) {
+			if (!line) continue;
+			batch += `${line}\n`;
+			if (Buffer.byteLength(batch) > PART_BYTES) {
+				await writer.append(batch);
+				batch = "";
+			}
+		}
+		if (batch) await writer.append(batch);
+		await writer.close();
+		await holder.drain();
+	};
+	const close = async (): Promise<void> => {
+		await holder.drain();
+		await dropSessionStoreTables(client, table);
+		await client.end();
+	};
+	return { file, open, seed, close };
+}
+
+function digest(value: unknown): string {
+	return new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function snapshotOf(manager: SessionManager): unknown {
+	return JSON.parse(
+		JSON.stringify({ header: manager.getHeader(), leaf: manager.getLeafId(), entries: manager.getEntries() }),
+	);
+}
+
+/** The paired cases' model driver, shared by whole-text and streamed opens. */
+async function modelAnswers(opened: OpenedSession): Promise<unknown> {
+	const errors: unknown[] = [];
+	await initializeExtensions(opened.session, {
+		reportSendError: (_action, error) => errors.push(error),
+		reportRuntimeError: error => errors.push(error),
+	});
+	expect(errors).toEqual([]);
+	const initial = JSON.parse(
+		JSON.stringify({
+			context: opened.manager.buildSessionContext({ model: opened.session.model }),
+			messages: opened.session.messages,
+			usage: opened.manager.readReducer(usageReducer),
+			totals: opened.manager.getUsageStatistics(),
+		}),
+	);
+	await opened.session.prompt("paired first request");
+	await opened.session.prompt("paired later request");
+	expect(opened.requests).toHaveLength(2);
+	// New replies measure wall-clock latency; those timings differ even between two full opens.
+	const later = opened.session.messages.map((message, index) =>
+		index >= initial.messages.length && message.role === "assistant" ? { ...message, duration: 0, ttft: 0 } : message,
+	);
+	return JSON.parse(JSON.stringify({ initial, requests: opened.requests, later }));
+}
+
+/**
+ * Paired cases of a session under 8 MiB with a record whose line starts with a byte-order mark: at the
+ * newest compaction's first kept entry, and at an older label before the cut. A full open parses such a session as
+ * whole text, which skips that record as malformed; a resume from the compaction, and its read of the older entries,
+ * give that open's context, usage, requests and entries. If this regresses, the resume keeps the marked record: its
+ * context holds the 25 messages the compaction keeps where the full open's holds none of them, and its older entries
+ * one more than the full open's.
+ */
+describe("c-resume-reads: a record whose line starts with a byte-order mark", () => {
+	let root: TempDir;
+	let pristine: string;
+	let sourceFile: string;
+	let keptId: string;
+
+	beforeAll(async () => {
+		root = TempDir.createSync("@omp-m6-marks-");
+		registerFoldedCards();
+		const undo = deterministic();
+		try {
+			const generated = await generateEveryKindSession(root.join("generated"));
+			sourceFile = generated.file;
+			pristine = await Bun.file(generated.file).text();
+			const records = await recordsWithOffsets(generated.file);
+			const newest = records.find(record => record.entry.id === generated.newest)!.entry;
+			if (newest.type !== "compaction") throw new Error("missing compaction");
+			keptId = newest.firstKeptEntryId;
+		} finally {
+			undo();
+		}
+	}, TIMEOUT);
+
+	afterAll(() => {
+		root?.removeSync();
+	});
+
+	/** The `bom-at-cut` shape: its newest compaction keeps 25 messages, the line of the first one marked. */
+	async function markedAtCut(): Promise<string> {
+		const setup = deterministic();
+		try {
+			const generated = await generateEveryKindSession(root.join("shape-bom-at-cut"), { newest: "keeps" });
+			const text = await Bun.file(generated.file).text();
+			const records = await recordsWithOffsets(generated.file);
+			const compaction = records.find(record => record.entry.id === generated.newest)!.entry;
+			if (compaction.type !== "compaction") throw new Error("missing compaction");
+			const target = records.find(record => record.entry.id === compaction.firstKeptEntryId)!;
+			return text.replace(target.line, `\uFEFF${target.line}`);
+		} finally {
+			setup();
+		}
+	}
+
+	for (const { adapter, url } of BACKENDS) {
+		it.skipIf(!url)(
+			`same model context, usage window, first request and later results: bom-at-cut (${adapter})`,
+			async () => {
+				const d = await reviewStore(adapter, url ?? "", root.path());
+				const text = await markedAtCut();
+				const answers: unknown[] = [];
+				const paths: string[] = [];
+				try {
+					for (const full of [false, true]) {
+						await d.seed(text);
+						const storage = await d.open();
+						if (full) Object.defineProperty(storage, "readChunks", { value: undefined });
+						const undo = deterministic(REOPEN_IDS);
+						const opened = await openAgentSession(d.file, root.path(), storage);
+						try {
+							paths.push(opened.path);
+							answers.push(await modelAnswers(opened));
+						} finally {
+							await opened.close();
+							undo();
+						}
+					}
+					console.log(`PAIR ${adapter} bom-at-cut ${digest(answers[0])} ${digest(answers[1])}`);
+					expect(digest(answers[0])).toBe(digest(answers[1]));
+					// The open that may read from the cut reads whole here too: the compaction's record names the marked
+					// first entry as its cut, and the full open skips that entry as malformed, so a read from the cut
+					// would not give the full open's answers.
+					expect(paths).toEqual(["full", "full"]);
+				} finally {
+					await d.close();
+				}
+			},
+			TIMEOUT,
+		);
+
+		for (const mode of ["bom-at-cut", "bom-before-cut"] as const) {
+			it.skipIf(!url)(
+				`same older entries and identity: ${mode} (${adapter})`,
+				async () => {
+					const d = await reviewStore(adapter, url ?? "", root.path());
+					const records = await recordsWithOffsets(sourceFile);
+					const cut = records.find(record => record.entry.id === keptId)!;
+					const old = records.find(record => record.entry.type === "label" && record.entry.label === "label 2")!;
+					const target = mode === "bom-at-cut" ? cut : old;
+					const text = pristine.replace(target.line, `\uFEFF${target.line}`);
+					const answers: unknown[] = [];
+					const partials: boolean[] = [];
+					try {
+						for (const full of [false, true]) {
+							await d.seed(text);
+							const storage = await d.open();
+							if (full) Object.defineProperty(storage, "readChunks", { value: undefined });
+							const undo = deterministic(REOPEN_IDS);
+							const manager = await SessionManager.open(d.file, root.path(), storage, {
+								suppressBreadcrumb: true,
+							});
+							try {
+								const partial = !manager.isHistoryLoaded();
+								partials.push(partial);
+								await manager.loadHistory();
+								answers.push(snapshotOf(manager));
+								console.log(
+									`HISTORY ${adapter} ${mode} ${full ? "full" : "bounded"} partial=${partial} entries=${manager.getEntries().length} hash=${digest(answers.at(-1))}`,
+								);
+							} finally {
+								await manager.close();
+								undo();
+							}
+						}
+						expect(digest(answers[0])).toBe(digest(answers[1]));
+						// A mark before the cut leaves the bounded read bounded; one at the cut is in its window, read whole.
+						expect(partials).toEqual([mode === "bom-before-cut", false]);
+					} finally {
+						await d.close();
+					}
+				},
+				TIMEOUT,
+			);
+		}
+	}
+});
+
+/** The offsets the parts {@link store} writes of `bytes` start at, past the first two lines the session row holds. */
+function partStarts(bytes: Uint8Array): Set<number> {
+	const starts = new Set<number>();
+	let head = 0;
+	for (let lines = 0; lines < 2; lines++) head = bytes.indexOf(0x0a, head) + 1;
+	for (let at = head; at < bytes.length;) {
+		starts.add(at);
+		const newline = bytes.indexOf(0x0a, Math.min(at + PART_BYTES, bytes.length) - 1);
+		at = newline === -1 ? bytes.length : newline + 1;
+	}
+	return starts;
+}
+
+/** Where a case marks a line of the session: after the cut or before it, inside a stored part or at its first line. */
+type MarkPlacement =
+	| "in the tail, inside a part"
+	| "before the cut, at a part's first line"
+	| "before the cut, inside a part";
+
+/**
+ * A session of 10 MiB, which a full open streams, with a record whose line starts with a byte-order mark. Bun's JSONL
+ * parse of bytes drops a mark only at the start of the bytes it is given, so the stream parse reads such a record where
+ * its line starts one of the parse's inputs (the line a chunk of the read ends in) and skips it inside one. A resume
+ * gives the full open's context, usage, requests and entries: a window that holds a marked line is read whole, and a
+ * prefix before the cut that holds one is read from the chunks the full open reads. The reference is the full open of
+ * the same bytes from the same storage: while it opens, the resume's check that it may read the session's tail
+ * (`sessionLoader.canReadSessionTail`) answers no, so the open takes the full load, which streams the session. If this
+ * regresses, a resume keeps a marked record the full open skips, or skips one it reads, and its answers differ.
+ */
+describe("c-resume-reads: a record whose line starts with a byte-order mark, in a session a full load streams", () => {
+	let root: TempDir;
+	let session: GeneratedSession;
+	let text: string;
+	let lines: Record<MarkPlacement, string>;
+	let sourceIds: Set<string>;
+
+	beforeAll(async () => {
+		root = TempDir.createSync("@omp-m6-marks-streamed-");
+		registerFoldedCards();
+		const undo = deterministic();
+		try {
+			session = await generateSession(root.join("generated"), 10 * MiB, { every: 8 * MiB, lastBefore: 300 * KiB });
+		} finally {
+			undo();
+		}
+		const bytes = await Bun.file(session.file).bytes();
+		text = new TextDecoder().decode(bytes);
+		const records = await recordsWithOffsets(session.file);
+		const starts = partStarts(bytes);
+		sourceIds = new Set(records.map(record => record.entry.id));
+		const cut = records.find(record => record.entry.id === session.cut)!.offset;
+		const messages = records.filter(record => record.entry.type === "message");
+		const first = messages.find(record => record.offset >= 4 * MiB && starts.has(record.offset))!;
+		const tail = messages.findLast(record => record.offset > cut && !starts.has(record.offset))!;
+		const inside = messages.find(record => record.offset > first.offset && !starts.has(record.offset))!;
+		lines = {
+			"in the tail, inside a part": tail.line,
+			"before the cut, at a part's first line": first.line,
+			"before the cut, inside a part": inside.line,
+		};
+	}, TIMEOUT);
+
+	afterAll(() => {
+		root?.removeSync();
+	});
+
+	/**
+	 * What a resume opened by `open` gives, as the paired cases read it: the path it took, its context, messages,
+	 * usage and totals, the first and later requests and the replies, and every entry once the older ones are read.
+	 */
+	async function resumeAnswers(open: () => Promise<OpenedSession>) {
+		const realGenerateId = sessionMigrations.generateId;
+		let next = REOPEN_IDS;
+		setSystemTime(new Date(FIXED_NOW));
+		// Only entry ids share this counter; cold-store filenames keep their real entropy.
+		const entryIds = vi.spyOn(sessionMigrations, "generateId").mockImplementation(taken => {
+			const uuid = vi.spyOn(crypto, "randomUUID").mockImplementation(() => {
+				next++;
+				return `00000000-0000-4000-8000-${next.toString(16).padStart(12, "0")}` as `${string}-${string}-${string}-${string}-${string}`;
+			});
+			try {
+				return realGenerateId(taken);
+			} finally {
+				uuid.mockRestore();
+			}
+		});
+		let opened: OpenedSession | undefined;
+		try {
+			opened = await open();
+			const answers = await modelAnswers(opened);
+			await opened.manager.loadHistory();
+			const history: unknown = JSON.parse(
+				JSON.stringify({
+					header: opened.manager.getHeader(),
+					leaf: opened.manager.getLeafId(),
+					entries: opened.manager
+						.getEntries()
+						.map(entry =>
+							!sourceIds.has(entry.id) && entry.type === "message" && entry.message.role === "assistant"
+								? { ...entry, message: { ...entry.message, duration: 0, ttft: 0 } }
+								: entry,
+						),
+				}),
+			);
+			return { path: opened.path, answers, history, malformedRecords: opened.manager.loadedMalformedRecords };
+		} finally {
+			try {
+				await opened?.close();
+			} finally {
+				entryIds.mockRestore();
+				setSystemTime();
+			}
+		}
+	}
+
+	const placements: readonly MarkPlacement[] = [
+		"in the tail, inside a part",
+		"before the cut, at a part's first line",
+		"before the cut, inside a part",
+	];
+	for (const { adapter, url } of BACKENDS) {
+		for (const [index, placement] of placements.entries()) {
+			it.skipIf(!url)(
+				`gives the full open's context, usage, requests and entries: ${placement} (${adapter})`,
+				async () => {
+					const db = new Db(adapter, url ?? "");
+					try {
+						const line = lines[placement];
+						const file = root.join(`marked-${index}-${adapter}.jsonl`);
+						await Bun.write(file, text.replace(line, `\uFEFF${line}`));
+						const target = `/sessions/m6/marked-${index}-${adapter}.jsonl`;
+						await store(await db.open(), file, target);
+						const resumed = await resumeAnswers(async () =>
+							openAgentSession(target, root.path(), await db.open()),
+						);
+						// The first driver appends replies; restore the identical bytes and part boundaries for the reference.
+						await store(await db.open(), file, target);
+						const reference = await resumeAnswers(async () => {
+							const storage = await db.open();
+							const tail = vi.spyOn(sessionLoader, "canReadSessionTail").mockReturnValue(false);
+							try {
+								return await openAgentSession(target, root.path(), storage);
+							} finally {
+								tail.mockRestore();
+							}
+						});
+						expect(reference.path).toBe("full");
+						// Context, usage, requests and history must agree with the actual full-stream parser.
+						expect(digest(resumed.answers)).toBe(digest(reference.answers));
+						expect(digest(resumed.history)).toBe(digest(reference.history));
+						expect(resumed.malformedRecords).toBe(reference.malformedRecords);
+						// A marked line in the window reads the session whole; one before the cut leaves the open bounded.
+						expect(resumed.path).toBe(placement === "in the tail, inside a part" ? "full" : "partial");
+					} finally {
+						await db.close();
+					}
+				},
+				TIMEOUT,
+			);
+		}
+	}
+});

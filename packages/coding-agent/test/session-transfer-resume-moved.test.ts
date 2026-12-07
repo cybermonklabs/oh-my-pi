@@ -9,11 +9,11 @@ import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { markSessionMoved } from "@oh-my-pi/pi-coding-agent/session/session-transfer";
 import {
 	lastSessionTransfer,
-	markSessionMoved,
 	SESSION_TRANSFER_MESSAGE_TYPE,
-} from "@oh-my-pi/pi-coding-agent/session/session-transfer";
+} from "@oh-my-pi/pi-coding-agent/session/session-transfer-marker";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { makeAssistantMessage } from "./session-manager/helpers";
 

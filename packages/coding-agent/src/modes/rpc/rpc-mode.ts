@@ -55,7 +55,7 @@ import type { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { IdleSteerOptions, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
-import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
+import { findMostRecentSessionWithContinuation } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { SessionExclusiveStopError } from "../../session/session-manager";
 import {
@@ -1097,7 +1097,7 @@ export type RpcOpenSessionSession = Pick<
  * there — the runtime equivalent of `--session-dir <dir> --continue`, so a host
  * can bind a pre-spawned process to a conversation it keys by directory. Like
  * `--continue`, it opens the copy the conversation went on in when that session
- * moved off its file (see {@link findRecentSessionContinuation}).
+ * moved off its file (see {@link findMostRecentSessionWithContinuation}).
  * Reopening the session that is already active is a no-op and does not abort a run.
  *
  * With `model`, the session uses that model instead of its saved one, like an
@@ -1114,8 +1114,8 @@ export async function openRpcSession(
 ): Promise<RpcOpenSessionResult> {
 	if (!session.sessionFile) throw new Error("open_session requires session persistence (omit --no-session)");
 	const dir = path.resolve(sessionDir);
-	const recent = await findMostRecentNonEmptySession(dir);
-	const latest = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
+	const recent = await findMostRecentSessionWithContinuation(dir);
+	const latest = recent ? (recent.continuation?.session.path ?? recent.path) : null;
 	const current = path.resolve(session.sessionFile);
 	const alreadyOpen = latest
 		? current === path.resolve(latest)
@@ -2527,6 +2527,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_entries": {
+				// The listing holds every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				try {
 					return success(
 						id,
@@ -2543,6 +2545,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_tree": {
+				// The tree holds every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				return success(id, "get_tree", {
 					tree: session.sessionManager.getTree(),
 					leafId: session.sessionManager.getLeafId(),
@@ -2848,6 +2852,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_session_stats": {
+				// The stats count every entry: those before the newest compaction's cut are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				const stats = session.getSessionStats();
 				return success(id, "get_session_stats", stats);
 			}
@@ -2872,6 +2878,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_branch_messages": {
+				// The branch's user messages reach back before the newest compaction's cut: those entries are read first.
+				if (session.sessionManager.isHistoryLoaded?.() === false) await session.sessionManager.loadHistory();
 				const messages = session.getUserMessagesForBranching();
 				return success(id, "get_branch_messages", { messages });
 			}

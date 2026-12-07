@@ -217,11 +217,12 @@ function cutOffReads(storage: SessionStorage, conflicts: number): { reads: () =>
 	const readChunks = storage.readChunks?.bind(storage) ?? ((filePath: string) => Bun.file(filePath).stream());
 	let reads = 0;
 	let left = conflicts;
-	storage.readChunks = async function* (filePath: string, fromByte?: number) {
+	storage.readChunks = async function* (filePath: string, ...rest: unknown[]) {
 		reads++;
-		for await (const chunk of readChunks(filePath, fromByte)) {
+		for await (const chunk of Reflect.apply(readChunks, storage, [filePath, ...rest])) {
 			yield chunk;
-			if (left > 0) {
+			// After the first chunk of bytes: a stored read's start record holds none.
+			if (left > 0 && chunk instanceof Uint8Array) {
 				left--;
 				throw new SessionReadConflictError(filePath);
 			}

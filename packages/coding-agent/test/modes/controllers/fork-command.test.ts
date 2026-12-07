@@ -67,7 +67,7 @@ function createContext(
 		getHeader: vi.fn(() => undefined),
 		getCwd: vi.fn(() => options.cwd ?? "/workspace/project"),
 		getSessionFile: vi.fn(() => sessionFile),
-		isSessionOnDisk: vi.fn(() => sessionFile !== undefined),
+		isSessionOnDisk: vi.fn(async () => sessionFile !== undefined),
 		// The fork path asks the configured session storage, not the filesystem.
 		getStorage: vi.fn(() => ({ exists: async () => sessionFile !== undefined })),
 		flush,

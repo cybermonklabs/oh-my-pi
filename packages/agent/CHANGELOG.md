@@ -6,6 +6,7 @@
 
 - Removed `PruneResult.undo()` from `pruneToolOutputs` and `pruneSupersededToolResults`; persist `PruneResult.pruned` instead of rolling the prune back when saving it fails.
 - Removed `HandoffFromContextOptions.thinkingLevel`: `generateHandoffFromContext` sends the thinking settings its `streamOptions` carry (`reasoning`, `disableReasoning`, `thinkingBudgets`), the live turn's, instead of an effort it resolved from that level; `generateHandoff` still resolves its `thinkingLevel`
+- `AgentBeforeModelCall` takes a third argument, `AgentModelCall` (`model`, the request's route, and `turnBoundary`, true when the request opens a new turn: no turn open, not the run's first request, and not the rest of the turn the last reply left open, such as a `pause_turn` re-sample (also once the paused reply's tool calls ran), a continuation after an output-limit cut or a soft tool requirement's forced turn, whatever steer or aside joins it); `Agent`'s gate composition passes it to the host gate and to every `addBeforeModelCall` gate. A caller that invokes a gate itself must pass it. A gate that stops at a turn boundary ends the run with the turn's input recorded and no turn left open, so a host can go on in a new run on another route.
 
 ### Added
 

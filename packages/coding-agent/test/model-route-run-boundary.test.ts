@@ -168,15 +168,18 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 
 	/**
 	 * A session on `gpt` with the chain gpt -> claude over a remotely compacted history; `answer` answers each
-	 * request that got past the model-call guard, and `requests` records it with the run it belongs to.
+	 * request that got past the model-call guard, and `requests` records it with the run it belongs to. With
+	 * `requestClaude`, the session asks for Claude, with the chain claude -> gpt, over the same history.
 	 */
 	function startSession(options: {
 		autoCompaction: boolean;
 		answer: (model: Model, attempt: number) => MockResponse;
 		tools?: AgentTool[];
 		sessionManager?: SessionManager;
+		requestClaude?: boolean;
 	}): { live: AgentSession; requests: Request[] } {
 		const { gpt, claude } = models();
+		const [requested, fallback] = options.requestClaude ? [claude, gpt] : [gpt, claude];
 		const requests: Request[] = [];
 		const attempts = new Map<string, number>();
 		const mocks = new Map<string, MockModel>();
@@ -205,7 +208,7 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		const agent = new Agent({
 			getApiKey: model => `${model.provider}-test-key`,
 			initialState: {
-				model: gpt,
+				model: requested,
 				systemPrompt: ["Test"],
 				tools: options.tools ?? [],
 				// What a resume builds: the context the session's model reads.
@@ -223,9 +226,11 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 			"retry.baseDelayMs": 1,
 			"retry.maxRetries": 3,
 			"retry.modelFallback": true,
-			"retry.fallbackChains": { [`${gpt.provider}/${gpt.id}`]: [`${claude.provider}/${claude.id}`] },
+			"retry.fallbackChains": {
+				[`${requested.provider}/${requested.id}`]: [`${fallback.provider}/${fallback.id}`],
+			},
 		});
-		settings.setModelRole("default", `${gpt.provider}/${gpt.id}`);
+		settings.setModelRole("default", `${requested.provider}/${requested.id}`);
 		const live = new AgentSession({
 			agent,
 			sessionManager,
@@ -353,5 +358,97 @@ describe("the route that serves a run, chosen at the run boundary", () => {
 		expectReadableFittingClaudeRequest(requests[0]);
 		expect(summarizers.filter(model => model.identity.class !== "anthropic")).toEqual([]);
 		expect(live.requestedModel?.id).toBe(gpt.id);
+	});
+
+	/**
+	 * c-boundary (4): a session that asks for Claude serves on GPT while Claude cools, on GPT's remotely
+	 * compacted history; GPT's first tool call moves the clock to before Claude's cooldown ends, the second past it.
+	 */
+	function startReturnSession(autoCompaction: boolean): {
+		live: AgentSession;
+		requests: Request[];
+		executed: string[];
+		stops: Array<string | undefined>;
+	} {
+		const { claude } = models();
+		const start = Date.now();
+		setSystemTime(new Date(start));
+		const until = start + 10 * 60_000;
+		modelRegistry.suppressSelector(`${claude.provider}/${claude.id}`, until);
+		const executed: string[] = [];
+		const note: AgentTool = {
+			name: "note",
+			label: "Note",
+			description: "Records a note",
+			parameters: type({}),
+			execute: async id => {
+				executed.push(id);
+				setSystemTime(new Date(executed.length === 1 ? start + 5 * 60_000 : until + 60_000));
+				return { content: [{ type: "text", text: "noted" }] };
+			},
+		};
+		const { live, requests } = startSession({
+			autoCompaction,
+			requestClaude: true,
+			tools: [note],
+			answer: (model, attempt) =>
+				model.identity.class === "openai"
+					? attempt <= 2
+						? { content: [{ type: "toolCall", name: "note", arguments: {} }] }
+						: { content: ["answered by GPT"] }
+					: { content: ["answered by Claude"] },
+		});
+		const stops: Array<string | undefined> = [];
+		live.subscribe(event => {
+			if (event.type === "agent_end") stops.push(event.stop?.code);
+		});
+		return { live, requests, executed, stops };
+	}
+
+	it.each([
+		["with automatic compaction on", true],
+		["with automatic compaction off", false],
+	])(
+		"c-boundary (4): a remotely compacted fallback history goes back to Claude at the turn after Claude's cooldown ends, in one prompt, on a context Claude reads and that fits it, %s",
+		async (_label, autoCompaction) => {
+			const { gpt, claude } = models();
+			const summarizers = stubSummaries();
+			const { live, requests, executed } = startReturnSession(autoCompaction);
+			expectHistoryTooLargeForClaude(live, claude);
+
+			await live.prompt(PROMPT);
+			await live.waitForIdle();
+
+			const gptRoute = `${gpt.provider}/${gpt.id}`;
+			const claudeRoute = `${claude.provider}/${claude.id}`;
+			expect(requests.map(request => request.route)).toEqual([gptRoute, gptRoute, claudeRoute]);
+			expect(requests[1]!.run).toBe(requests[0]!.run);
+			expect(requests[2]!.run).toBe(requests[1]!.run + 1);
+			expect(executed).toHaveLength(2);
+			expectReadableFittingClaudeRequest(requests[2]);
+			expect(summarizers.length).toBeGreaterThan(0);
+			expect(summarizers.filter(model => model.identity.class !== "anthropic")).toEqual([]);
+			expect(live.requestedModel?.id).toBe(claude.id);
+			expect(live.model?.id).toBe(claude.id);
+		},
+	);
+
+	it("c-boundary (4): a fallback history that no compaction fits to Claude ends the returned run with context_overflow, and Claude is sent nothing", async () => {
+		const { gpt, claude } = models();
+		// Every summary is larger than Claude's window.
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "too large ".repeat(CLAUDE_WINDOW * 2),
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+		}));
+		const { live, requests, stops } = startReturnSession(false);
+
+		await live.prompt(PROMPT);
+		await live.waitForIdle();
+
+		const gptRoute = `${gpt.provider}/${gpt.id}`;
+		expect(requests.map(request => request.route)).toEqual([gptRoute, gptRoute]);
+		expect(stops).toContain("context_overflow");
+		expect(live.requestedModel?.id).toBe(claude.id);
 	});
 });

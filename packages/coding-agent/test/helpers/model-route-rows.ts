@@ -599,7 +599,8 @@ export interface TaskRun {
 /**
  * Runs a task subagent on `modelOverride` (a list names its candidates), over mock models `ids` (provider
  * `mock`, every one keyed); a model whose id is in `unusableKeys` has a configured key that resolves to
- * none. Every request is answered.
+ * none. Every request is answered: by `answer` (the model's id and its attempt, 1-based), else `done by <id>`.
+ * `prepare` runs on the child's model registry before the child starts (a row seeds a cooldown there).
  */
 export async function runTaskSubagent(options: {
 	modelOverride: string | string[];
@@ -607,6 +608,8 @@ export async function runTaskSubagent(options: {
 	unusableKeys?: readonly string[];
 	/** Settings beside the harness's own. */
 	settings?: Record<string, unknown>;
+	answer?: (id: string, attempt: number) => MockResponse;
+	prepare?: (registry: ModelRegistry) => void;
 }): Promise<TaskRun> {
 	const envKeys = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 	const savedEnv = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
@@ -637,7 +640,8 @@ export async function runTaskSubagent(options: {
 			id,
 			handler: () => {
 				requests.push(id);
-				return { content: [`done by ${id}`] };
+				const attempt = requests.filter(requested => requested === id).length;
+				return options.answer?.(id, attempt) ?? { content: [`done by ${id}`] };
 			},
 		}),
 	);
@@ -647,6 +651,7 @@ export async function runTaskSubagent(options: {
 	vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, sessionId, keyOptions) =>
 		options.unusableKeys?.includes(model.id) ? Promise.resolve(undefined) : getApiKey(model, sessionId, keyOptions),
 	);
+	options.prepare?.(modelRegistry);
 	const sessionFile = path.join(root, "child.jsonl");
 	try {
 		const result = await runSubprocess({

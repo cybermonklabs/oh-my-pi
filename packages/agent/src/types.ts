@@ -178,12 +178,33 @@ export interface AgentPreModelCallStop {
 export type AgentPreModelCallResult = AgentPreModelCallStop | undefined;
 
 /**
+ * What a pre-model-call gate is told about the request it gates ({@link AgentBeforeModelCall}).
+ */
+export interface AgentModelCall {
+	/** The route the request goes to: the run's model. */
+	model: Model;
+	/**
+	 * True when the request opens a new turn after a turn of this run ended: no turn is open, the run has had a reply
+	 * (so this is not the run's first request after its route was chosen), and the request is not the rest of the turn
+	 * that reply left open. False for a re-sample or retry inside an open turn (a Harmony re-sample) and for a
+	 * continuation of the same turn: a re-sample of a paused reply (`pause_turn`), also once the tool calls it carried
+	 * ran, the continuation after a reply cut at its output limit, a soft tool requirement's forced turn, the nudge
+	 * after a tool call leaked as text, whatever steer or aside joins it. A gate that stops here ends the run as a turn
+	 * boundary does: the turn's input is recorded, no turn is left open, and a host can go on in a new run, whose route
+	 * hook chooses again.
+	 */
+	turnBoundary: boolean;
+}
+
+/**
  * A pre-model-call gate. Return {@link AgentPreModelCallStop} to refuse the
- * request, or nothing to proceed; the signal aborts with the run.
+ * request, or nothing to proceed; the signal aborts with the run. `call`
+ * names the request's route and whether it opens a new turn.
  */
 export type AgentBeforeModelCall = (
 	context: Context,
-	signal?: AbortSignal,
+	signal: AbortSignal | undefined,
+	call: AgentModelCall,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
 /**
@@ -686,7 +707,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * dialect prompt injection. Returning {@link AgentPreModelCallStop} ends
 	 * the stream without emitting `turn_start`, so no turn is left open and no
 	 * request is billed. Return nothing to proceed. The signal aborts when
-	 * the run is canceled or its deadline expires.
+	 * the run is canceled or its deadline expires. The call ({@link AgentModelCall})
+	 * names the request's route and whether it opens a new turn: a gate that hands
+	 * the task to another model in a new run stops only where `turnBoundary` is true.
 	 */
 	beforeModelCall?: AgentBeforeModelCall;
 

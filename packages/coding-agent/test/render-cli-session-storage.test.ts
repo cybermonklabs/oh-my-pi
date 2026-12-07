@@ -17,13 +17,13 @@ import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storag
 import { closeSessionIndex, recordSessionTitle } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "./helpers/settings-test-state";
 import { getHistoryDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { SQL } from "bun";
 import { cliDatabase, LEASE_BACKENDS } from "./session/sql-session-lease-fixture";
 
 const CLI_ENTRY = path.join(import.meta.dir, "..", "src", "cli.ts");
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
 /** Rows history.db holds for `id`: the prompt history and the indexed title. */
 function historyRows(agentDir: string, id: string): { history?: number; titles?: number } {
@@ -48,26 +48,23 @@ describe("omp render keeps the rendered session's history", () => {
 	let tempDir: TempDir;
 	let agentDir: string;
 	let project: string;
+	let cleanup: AsyncDisposableStack;
 
 	beforeEach(() => {
+		cleanup = new AsyncDisposableStack();
 		tempDir = TempDir.createSync("@omp-render-history-");
 		agentDir = tempDir.join("agent");
 		project = tempDir.join("project");
 		fs.mkdirSync(project, { recursive: true });
 		HistoryStorage.close();
 		closeSessionIndex();
-		setAgentDir(agentDir);
+		useAgentDir(cleanup, agentDir);
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		HistoryStorage.close();
 		closeSessionIndex();
-		if (originalAgentDir) {
-			setAgentDir(originalAgentDir);
-		} else {
-			setAgentDir(path.join(getConfigRootDir(), "agent"));
-			delete process.env.PI_CODING_AGENT_DIR;
-		}
+		await cleanup.disposeAsync();
 		tempDir.removeSync();
 	});
 
@@ -139,6 +136,8 @@ describe("omp render keeps the rendered session's history", () => {
 						const client = new SQL(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
+							// A store loads no row when it opens: every row, to see that only the session is left.
+							await storage.refresh();
 							expect(storage.listAllSync()).toEqual([sessionPath]);
 						} finally {
 							await client.end();

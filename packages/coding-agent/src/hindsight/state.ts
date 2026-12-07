@@ -779,6 +779,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async #retainIfDue(): Promise<void> {
 		if (!this.config.autoRetain) return;
 		const sessionManager = this.session.sessionManager;
+		// Every retain reads the session's entries (the user turns it counts, the window or document it sends): a
+		// session read from its newest compaction on reads those before the cut first, or the reads meet its fence.
+		if (sessionManager.isHistoryLoaded?.() === false) await sessionManager.loadHistory();
 		// Cheap gate first: most turn ends are not retain turns, so skip text extraction.
 		const userTurns = countUserTurns(sessionManager);
 		if (userTurns - this.lastRetainedTurn < this.config.retainEveryNTurns) return;
@@ -831,6 +834,8 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	async #forceRetain(): Promise<void> {
+		// Every retain reads the session's entries: those before a newest compaction's cut are read first.
+		if (this.session.sessionManager.isHistoryLoaded?.() === false) await this.session.sessionManager.loadHistory();
 		if (this.config.retainMode === "last-turn") {
 			await this.#retainSinceMarker(true, countUserTurns(this.session.sessionManager));
 			return;

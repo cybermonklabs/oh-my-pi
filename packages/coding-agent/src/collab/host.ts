@@ -66,6 +66,7 @@ import {
 	type ReplicatedEntry,
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
+	withoutResumeRecord,
 } from "./replication-shrink";
 
 /** Events that change the footer state guests render. */
@@ -197,9 +198,9 @@ function firstKeptIdForGuests(compaction: ReplicatedEntry & { type: "compaction"
 }
 
 /**
- * `entry` as guests are sent it: its parent, and a compaction's kept-history
- * ids, name entries guests hold. A changed link goes on a shallow copy; the
- * host's entry never changes.
+ * `entry` as guests are sent it, on the live path and in the welcome snapshot: its parent, and a compaction's
+ * kept-history ids, name entries guests hold, and a compaction goes without its resume record. A changed field goes on
+ * a shallow copy; the host's entry never changes.
  */
 function entryForGuests(
 	entry: ReplicatedEntry,
@@ -207,7 +208,8 @@ function entryForGuests(
 	anchors?: Map<string, string | null>,
 ): ReplicatedEntry {
 	const parentId = nearestReplicatedId(entry.parentId, getEntry, anchors);
-	const sent = parentId === entry.parentId ? entry : { ...entry, parentId };
+	const linked = parentId === entry.parentId ? entry : { ...entry, parentId };
+	const sent = withoutResumeRecord(linked);
 	if (sent.type !== "compaction") return sent;
 	const firstKeptEntryId = firstKeptIdForGuests(sent, getEntry);
 	const replayThrough = sent.providerReplayThroughEntryId;
@@ -930,9 +932,32 @@ export class CollabHost {
 		return true;
 	}
 
-	#handleHello(name: string, proto: number, writeToken: string | undefined, fromPeer: number): void {
+	#handleHello(
+		name: string,
+		proto: number,
+		writeToken: string | undefined,
+		fromPeer: number,
+		historyRead = false,
+	): void {
 		if (this.#ctx.session.isSessionTransitioning) {
 			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
+			return;
+		}
+		// The welcome's snapshot holds every entry: a session read from its newest compaction on reads the older ones
+		// first, and the join is handled again once it has them; one whose older entries a read left unread (a switch
+		// to another such session meanwhile) is refused, and the guest joins again.
+		const manager = this.#ctx.sessionManager;
+		if (manager.isHistoryLoaded?.() === false) {
+			const refuse = (reason: string) =>
+				this.#send({ t: "error", message: `Could not read the session's older entries: ${reason}` }, fromPeer);
+			if (historyRead) {
+				refuse("they are still unread; join again");
+				return;
+			}
+			manager.loadHistory().then(
+				() => this.#handleHello(name, proto, writeToken, fromPeer, true),
+				(error: unknown) => refuse(error instanceof Error ? error.message : String(error)),
+			);
 			return;
 		}
 		if (proto !== COLLAB_PROTO) {

@@ -184,6 +184,13 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getEntries(): SessionEntry[];
 	/** Entries from the root to `fromId` (default: the current leaf). */
 	getBranch(fromId?: string): SessionEntry[];
+	/**
+	 * Whether the session holds every entry: false after a resume read it from its newest compaction on, until
+	 * {@link loadHistory} has read the older ones. Absent on a session that always holds them (a worker-homed mirror).
+	 */
+	isHistoryLoaded?(): boolean;
+	/** Read the entries before the newest compaction's cut of a session a resume read from it on (`SessionManager.loadHistory`). */
+	loadHistory?(): Promise<void>;
 	/** Id of the current leaf entry. */
 	getLeafId(): string | null;
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */

@@ -821,6 +821,8 @@ async function leaseArtifacts(
  */
 async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
 	const { storage } = lease;
+	// A key-indexed store lists only directories it loaded: the lease's, which its subagents wrote through this store.
+	await storage.load?.({ dirs: [lease.artifactsDir] });
 	for (const transcript of listTranscriptTree(storage, lease.artifactsDir)) {
 		try {
 			await storage.unlink(transcript);

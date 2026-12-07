@@ -319,10 +319,10 @@ describe("a session the store refused is sent again once another session's write
 		vi.spyOn(FileSessionStorage.prototype, "readChunks").mockImplementation(function (
 			this: FileSessionStorage,
 			fpath: string,
-			fromByte?: number,
+			...rest: unknown[]
 		) {
 			if (fpath === file) (landing ? inside : after).push(fpath);
-			return readChunks.call(this, fpath, fromByte);
+			return Reflect.apply(readChunks, this, [fpath, ...rest]);
 		});
 		const parent = SessionManager.create(dir.path(), dir.join("main"));
 		for (let landed = 0; landed < 200 && inside.length + after.length === 0; landed++) {
@@ -505,7 +505,7 @@ describe("a held send never replaces a file another writer changed", () => {
 		vi.spyOn(FileSessionStorage.prototype, "readChunks").mockImplementation(function (
 			this: FileSessionStorage,
 			fpath: string,
-			fromByte?: number,
+			...rest: unknown[]
 		) {
 			if (fpath === file) {
 				reads.push(fpath);
@@ -516,7 +516,7 @@ describe("a held send never replaces a file another writer changed", () => {
 						}),
 					};
 			}
-			return readChunks.call(this, fpath, fromByte);
+			return Reflect.apply(readChunks, this, [fpath, ...rest]);
 		});
 
 		disk.full = false;
@@ -566,7 +566,18 @@ describe("a held send never replaces a file another writer changed", () => {
 		const client = new RefusingSqlClient(sqlite);
 		const storage = await SqlSessionStorage.create({ client });
 		const file = path.resolve("/sessions/parent/Late.jsonl");
-		client.refusal = "connection";
+		// Refuse the first publish, not the reads that must establish the path is absent.
+		const refresh = storage.refresh.bind(storage);
+		const once = vi.spyOn(storage, "refresh");
+		once.mockImplementationOnce(async scope => {
+			try {
+				const result = await refresh(scope);
+				client.refusal = "connection";
+				return result;
+			} finally {
+				once.mockRestore();
+			}
+		});
 		const child = await SessionManager.open(file, undefined, storage, { initialCwd: "/cwd" });
 		child.appendMessage(assistant("Late: refused answer"));
 		await storage.drain().catch(() => undefined);

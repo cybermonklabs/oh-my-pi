@@ -68,7 +68,7 @@ export async function dropSessionStoreTables(
 	table: string,
 	...extra: string[]
 ): Promise<void> {
-	for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, table, ...extra]) {
+	for (const name of [`${table}_parts`, `${table}_blobs`, `${table}_refs`, `${table}_ids`, table, ...extra]) {
 		await client.unsafe(`DROP TABLE IF EXISTS ${name}`);
 	}
 }
@@ -113,4 +113,38 @@ export function racingTitleUpdate(
 			client.transaction(transaction => callback({ unsafe: (query, values) => exec(transaction, query, values) })),
 		end: () => client.end?.() ?? Promise.resolve(),
 	};
+}
+
+/**
+ * A SQLite client that holds, once, the statement starting with {@link holdQueryPrefix} (its first write's, by
+ * default a full rewrite's) when {@link holdNextReplace} is set: the statement waits until the case resolves
+ * {@link allowReplace}, and {@link replaceStarted} resolves when it waits. A store's first write then stays in flight,
+ * as a remote store's does until the store acknowledges it. SQLite runs the store's statements on the client itself,
+ * not in `transaction()` or a reserved connection, so the hold sits in `unsafe`.
+ */
+export class HeldSqlClient implements SqlSessionStorageClient {
+	readonly options: SqlSessionStorageClient["options"];
+	holdNextReplace = false;
+	holdQueryPrefix = "UPDATE omp_session_files SET content";
+	readonly replaceStarted = Promise.withResolvers<void>();
+	readonly allowReplace = Promise.withResolvers<void>();
+	readonly #client: SqlClient;
+
+	constructor(client: SqlClient) {
+		this.#client = client;
+		this.options = client.options;
+	}
+
+	unsafe(query: string, values?: unknown[]) {
+		if (this.holdNextReplace && query.startsWith(this.holdQueryPrefix)) {
+			this.holdNextReplace = false;
+			this.replaceStarted.resolve();
+			return this.allowReplace.promise.then(() => this.#client.unsafe(query, values));
+		}
+		return this.#client.unsafe(query, values);
+	}
+
+	transaction(callback: (transaction: SqlSessionStorageClient) => Promise<void>): Promise<void> {
+		return this.#client.transaction(transaction => callback(transaction));
+	}
 }

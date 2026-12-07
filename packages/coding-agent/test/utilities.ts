@@ -25,6 +25,8 @@ export { e2eApiKey };
 export interface TestSessionOptions {
 	/** Use in-memory session (no file persistence) */
 	inMemory?: boolean;
+	/** The session manager to drive (one on a store a test controls); `inMemory` is then ignored */
+	sessionManager?: SessionManager;
 	/** Custom system prompt */
 	systemPrompt?: string | string[];
 	/** Custom settings overrides */
@@ -106,9 +108,11 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 		},
 	});
 
-	const sessionManager = options.inMemory
-		? SessionManager.inMemory()
-		: SessionManager.create(tempDir, SessionManager.getDefaultSessionDir(tempDir, path.join(tempDir, "agent")));
+	const sessionManager =
+		options.sessionManager ??
+		(options.inMemory
+			? SessionManager.inMemory()
+			: SessionManager.create(tempDir, SessionManager.getDefaultSessionDir(tempDir, path.join(tempDir, "agent"))));
 	const settings = Settings.isolated(settingsOverrides);
 
 	const authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));

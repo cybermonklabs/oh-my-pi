@@ -43,8 +43,10 @@ class RacedStorage extends MemorySessionStorage {
 		super();
 	}
 
-	async *readChunks(path: string, fromByte = 0): AsyncGenerator<Uint8Array> {
-		const bytes = Buffer.from(super.readTextSync(path), "utf8").subarray(fromByte);
+	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
+	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
+		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
+		const bytes = Buffer.from(super.readTextSync(path), "utf8").subarray(fromByte, end);
 		const pass = ++this.passes;
 		for (let start = 0; start < bytes.byteLength; start += CHUNK) {
 			if (start > 0 && pass <= this.racedPasses) {
