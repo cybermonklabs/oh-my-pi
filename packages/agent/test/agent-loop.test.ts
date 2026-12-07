@@ -6,9 +6,11 @@ import {
 	agentLoopContinue,
 	agentLoopDetailed,
 	resolveToolEffect,
+	type SyntheticToolResultDetails,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core/agent-loop";
+import { toProviderReplayMessage } from "@oh-my-pi/pi-agent-core/replay-policy";
 import { SpeculativeOperationCoordinator } from "@oh-my-pi/pi-agent-core/speculative-execution";
 import type {
 	AgentContext,
@@ -885,6 +887,9 @@ describe("agentLoop with AgentMessage", () => {
 			expect(text.toLowerCase()).toContain("not executed");
 			expect(text.toLowerCase()).toContain("provider");
 			expect(text).toContain(upstream);
+			const replay = toProviderReplayMessage(result);
+			expect(replay).toBeDefined();
+			expect(textOf(replay!)).not.toContain(upstream);
 			const marker = { __synthetic: true, source: "assistant_stop_error", executed: false };
 			expect(result.details).toEqual({ ...marker, upstreamError: upstream });
 			const [end] = eventsOf(events, "tool_execution_end");
@@ -3357,6 +3362,7 @@ describe("agentLoop passive additionalContext", () => {
 			const [result] = toolResults(messages);
 			expect(result).toMatchObject({ toolCallId: "tc-late-1", isError: true });
 			expect(textOf(result)).toContain("Deadline exceeded");
+			expect((result.details as SyntheticToolResultDetails | undefined)?.upstreamError).toBeUndefined();
 		});
 
 		it("does not dequeue follow-up messages when the deadline is crossed during onBeforeYield", async () => {
