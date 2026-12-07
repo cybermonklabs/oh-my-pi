@@ -2813,6 +2813,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			};
 		};
 		// One writer slot per session in this store; it goes first and comes back last, and a refused claim gives it back at once.
+		// A claim, its writer slot and its lease paths take the session's key as given, the key SessionManager chose
+		// from the store's index: a relative key the store holds is claimed as itself, never as the absolute key it
+		// resolves to, which can be another row that holds another session.
 		const writers: SqlWriterSlots = new Map();
 		const withWriterSlot =
 			(free: () => void, release: () => void): (() => void) =>
@@ -2820,8 +2823,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 				release();
 				free();
 			};
-		this.claimSession = (sessionId, sessionPath, options) => {
-			const file = path.resolve(sessionPath);
+		this.claimSession = (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
 			const claim = backend.claim(sessionId, file, options?.onLost);
@@ -2831,8 +2833,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			}
 			return withWriterSlot(free, releaser(claim, file, options?.onLost));
 		};
-		this.acquireSessionClaim = async (sessionId, sessionPath, options) => {
-			const file = path.resolve(sessionPath);
+		this.acquireSessionClaim = async (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
 			const claim = await backend.acquire(sessionId, file, options ?? {}, settle).catch((err: unknown) => {
@@ -2847,9 +2848,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
-		this.retargetWriterClaim = (sessionId, sessionPath) => {
+		this.retargetWriterClaim = (sessionId, file) => {
 			const slot = writers.get(sessionId);
-			if (slot && slot.count > 0) slot.path = path.resolve(sessionPath);
+			if (slot && slot.count > 0) slot.path = file;
 		};
 		this.releaseHeldClaims = async () => {
 			await withinBound(backend.releaseHeld(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS);
@@ -4139,14 +4140,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * The lease each of `files` is written under, once each: this store's
-	 * claim on the path, else the session the path belongs to by its name (see
-	 * {@link sessionLeaseId}), which this store may hold no claim on. A path
-	 * with neither (no session's file or artifact) is under no lease.
+	 * claim on the path, by the key it was claimed under (a relative key is
+	 * its own path, not the absolute one it resolves to), else the session the
+	 * path belongs to by its name (see {@link sessionLeaseId}), which this
+	 * store may hold no claim on. A path with neither (no session's file or
+	 * artifact) is under no lease.
 	 */
 	#fencesOf(files: readonly string[]): LeaseFence[] {
 		const fences: LeaseFence[] = [];
 		for (const file of files) {
-			const claim = this.#leasedPaths.get(path.resolve(file));
+			const claim = this.#leasedPaths.get(file);
 			const sessionId = claim?.sessionId ?? sessionLeaseId(file);
 			if (sessionId === undefined || fences.some(fence => fence.sessionId === sessionId)) continue;
 			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file });
@@ -4257,24 +4260,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * After a move: the claim that holds `src` now covers `dst`. A path its
-	 * claim no longer holds (released, its claim's last release settling)
-	 * leaves the claim instead, and `dst` is left under no claim of this store's.
+	 * After a move: the claim that holds `src` now covers `dst`, each by its
+	 * key as the move names it. A path its claim no longer holds (released,
+	 * its claim's last release settling) leaves the claim instead, and `dst`
+	 * is left under no claim of this store's.
 	 */
 	#moveLease(src: string, dst: string): void {
-		const from = path.resolve(src);
-		const to = path.resolve(dst);
-		const claim = this.#leasedPaths.get(from);
+		const claim = this.#leasedPaths.get(src);
 		if (!claim) return;
-		this.#leasedPaths.delete(from);
-		const count = claim.paths.get(from);
+		this.#leasedPaths.delete(src);
+		const count = claim.paths.get(src);
 		if (count === undefined) return;
-		const header = claim.headers.get(from);
-		claim.paths.delete(from);
-		claim.headers.delete(from);
-		claim.paths.set(to, (claim.paths.get(to) ?? 0) + count);
-		if (header !== undefined) claim.headers.set(to, header);
-		this.#leasedPaths.set(to, claim);
+		const header = claim.headers.get(src);
+		claim.paths.delete(src);
+		claim.headers.delete(src);
+		claim.paths.set(dst, (claim.paths.get(dst) ?? 0) + count);
+		if (header !== undefined) claim.headers.set(dst, header);
+		this.#leasedPaths.set(dst, claim);
 	}
 
 	/**

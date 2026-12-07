@@ -155,7 +155,10 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e)
 			const dir = rowDir("f4a");
 			coolForAnHour(OPUS_ROUTE);
 			const y = await transcriptWithSiblingList(dir);
-			const x = await rows.start({ model: rows.model("openrouter", "z-ai/glm-4.7"), sessionManager: fileSession(dir) });
+			const x = await rows.start({
+				model: rows.model("openrouter", "z-ai/glm-4.7"),
+				sessionManager: fileSession(dir),
+			});
 
 			const switched = await settle(x.live.switchSession(y.file));
 			expect(switched.error).toBeUndefined();
@@ -172,7 +175,10 @@ describe("c-member-tests rows: review round 7 of the member (e23d9142, f447384e)
 			const dir = rowDir("f4b");
 			coolForAnHour(OPUS_ROUTE);
 			const { file: yFile } = await transcriptWithSiblingList(dir);
-			const x = await rows.start({ model: rows.model("openrouter", "z-ai/glm-4.7"), sessionManager: fileSession(dir) });
+			const x = await rows.start({
+				model: rows.model("openrouter", "z-ai/glm-4.7"),
+				sessionManager: fileSession(dir),
+			});
 
 			const switched = await settle(x.live.switchSession(yFile));
 			expect(switched.error).toBeUndefined();

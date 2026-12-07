@@ -315,6 +315,51 @@ function sessionHeaderIdFromPrefix(prefix: Uint8Array, final: boolean): string |
 }
 
 /**
+ * The header a load of `filePath` adopts ({@link loadSessionFile}, {@link probeSessionFile}), judged from `head`,
+ * the first `headBytes` bytes of its stored transcript as {@link readStoredSlices} reads them (no title laid over
+ * them), by the parse that load runs on those bytes: the stream parse for a transcript of `size` bytes that
+ * {@link shouldStreamEntries} streams, else the whole-text parse ({@link parseSessionContent}). A load adopts the
+ * first record its parse reads when that is a session header, so this is `undefined` when that record is something
+ * else or there is none. A first record that runs past `head` in a longer transcript is read again from a stored
+ * head of up to {@link SESSION_HEADER_READ_LIMIT} bytes, as {@link readSessionHeaderId} reads one; one that runs
+ * past that head as well is read by the probe `SessionManager.open` runs ({@link probeSessionFile}), which loads a
+ * transcript it does not stream whole.
+ */
+export async function adoptedSessionHeader(
+	filePath: string,
+	storage: SessionStorage,
+	size: number,
+	head: string,
+	headBytes: number,
+): Promise<SessionHeader | undefined> {
+	const streamed = shouldStreamEntries(storage, filePath, size);
+	let first = firstLoadedRecord(head, streamed);
+	if (first === HEADER_INCOMPLETE && size > headBytes) {
+		const [window] = await readStoredSlices(storage, filePath, SESSION_HEADER_READ_LIMIT, 0);
+		first = firstLoadedRecord(window, streamed);
+		if (first === HEADER_INCOMPLETE && size > SESSION_HEADER_READ_LIMIT) {
+			return (await probeSessionFile(filePath, storage)).header;
+		}
+	}
+	return first !== HEADER_INCOMPLETE && isValidSessionHeader(first) ? first : undefined;
+}
+
+/**
+ * The first record the load's parse reads from `head` ({@link adoptedSessionHeader}): the stream parse
+ * ({@link visitEntriesFromChunksSync}), which peels a title line its decoder reads with a leading byte-order mark
+ * dropped, or the whole-text parse. {@link HEADER_INCOMPLETE} when `head` ends before any record does.
+ */
+function firstLoadedRecord(head: string, streamed: boolean): FileEntry | typeof HEADER_INCOMPLETE {
+	if (!streamed) return parseSessionContent(head).entries[0] ?? HEADER_INCOMPLETE;
+	const read: { first?: FileEntry } = {};
+	visitEntriesFromChunksSync([new TextEncoder().encode(head)], entry => {
+		read.first = entry;
+		return false;
+	});
+	return read.first ?? HEADER_INCOMPLETE;
+}
+
+/**
  * The transcript's display bytes, as chunks: the storage's own chunks where
  * it has `readChunks`, and otherwise its whole text as one chunk.
  * A missing transcript raises ENOENT.

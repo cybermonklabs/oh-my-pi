@@ -19,8 +19,9 @@ import { parseJsonlLenient } from "@oh-my-pi/pi-utils/stream";
 import { isRecord, toError } from "@oh-my-pi/pi-utils/type-guards";
 import { EVAL_STATE_CONTEXT_TYPE } from "../eval/state";
 import { findArchivedSessionFiles } from "./session-archive";
+import type { SessionHeader } from "./session-entries";
 import { WHOLE_SESSION_ID_RE } from "./session-id-format";
-import { visitEntriesFromFile } from "./session-loader";
+import { adoptedSessionHeader, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDir } from "./session-paths";
 import {
 	defaultSessionStorage,
@@ -35,7 +36,7 @@ import {
 	storedSessionHeaderRecord,
 } from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
-import { type SessionTitleUpdate, slottedTitle } from "./session-title-slot";
+import { overlayTitleSlotPrefix, type SessionTitleUpdate, slottedTitle } from "./session-title-slot";
 
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
@@ -406,7 +407,7 @@ function normalizeTitleOverride(title: string | undefined): string | null | unde
 }
 
 function sessionListHeaderFromRecord(
-	record: Record<string, unknown> | undefined,
+	record: Record<string, unknown> | SessionHeader | undefined,
 	titleOverride?: string | null,
 ): SessionListHeader | undefined {
 	if (record?.type !== "session" || typeof record.id !== "string") return undefined;
@@ -494,6 +495,70 @@ async function storedListHeader(
 	return sessionListHeaderFromRecord(stored.header, normalizeTitleOverride(slot?.title));
 }
 
+/** The stored head a listing read with the title the storage lays over it for display (see {@link readListSlices}). */
+interface StoredListHead {
+	head: string;
+	title: SessionTitleUpdate;
+}
+
+/**
+ * A listing's read of `file`: its first {@link SESSION_LIST_PREFIX_BYTES} and
+ * last `suffixBytes`, as {@link SessionStorage.readTextSlices} gives them for
+ * display, and, when the storage lays a title over the stored bytes, the
+ * stored head with that title, for {@link listedHeader}. On a storage that
+ * keeps a title beside the stored bytes ({@link SessionStorage.readStoredSlices})
+ * one read gives the stored head and the title, and the display head is that
+ * head with the title's slot laid over it, as `readTextSlices` lays it. A
+ * stored head that starts with U+FEFF, which each backend decodes for display
+ * in its own way, is read for display again; the stored head of the first
+ * read is still the one {@link listedHeader} judges.
+ */
+async function readListSlices(
+	storage: SessionStorage,
+	file: string,
+	suffixBytes: number,
+): Promise<[content: string, suffix: string, stored: StoredListHead | undefined]> {
+	if (!storage.readStoredSlices) {
+		const [content, suffix] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+		return [content, suffix, undefined];
+	}
+	const [head, suffix, title] = await storage.readStoredSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+	const stored = title ? { head, title } : undefined;
+	if (head.startsWith("\uFEFF")) {
+		const [content, shownSuffix] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+		return [content, shownSuffix, stored];
+	}
+	return [title ? overlayTitleSlotPrefix(head, SESSION_LIST_PREFIX_BYTES, title) : head, suffix, stored];
+}
+
+/**
+ * The header a listing shows `file` under. The listing's lenient read of the
+ * display head (`content`, parsed as `entries`) gives its title, and with no
+ * title laid over the stored head its identity too: the display bytes are
+ * then the stored bytes. A title laid over the stored head (`stored`) can
+ * cover the header a load adopts and show another line as the header, so
+ * then the identity (id, cwd, parent, continuation, created) is the header
+ * the file's load adopts ({@link adoptedSessionHeader}): a row names the
+ * session `SessionManager.open` opens the file as, the one ACP's load by the
+ * listed id and the picker's claim of it meet. A file whose load adopts no
+ * header is not listed, whatever the display bytes show.
+ */
+async function listedHeader(
+	file: string,
+	storage: SessionStorage,
+	content: string,
+	entries: Array<Record<string, unknown>>,
+	stored: StoredListHead | undefined,
+	size: number,
+): Promise<SessionListHeader | undefined> {
+	const display = parseSessionListHeader(content, entries);
+	if (!display || !stored) return display;
+	const adopted = sessionListHeaderFromRecord(
+		await adoptedSessionHeader(file, storage, size, stored.head, SESSION_LIST_PREFIX_BYTES),
+	);
+	return adopted && { ...adopted, title: display.title };
+}
+
 function getSessionListWorkerCount(fileCount: number): number {
 	if (fileCount <= SESSION_LIST_PARALLEL_THRESHOLD) return 1;
 	return Math.min(
@@ -551,7 +616,10 @@ async function scanSessionFile(
  * pass, for a scan that decides which file opens, reads the file's stored
  * bytes whatever the cache holds for its stat, judges its header by the
  * stored-header rule ({@link storedListHeader}) instead of the listing's
- * lenient read, and caches nothing.
+ * lenient read, and caches nothing. Any other pass reads the display bytes
+ * and keeps the lenient read, cached by stat, but where a title is laid over
+ * the stored head names the file by the header its load adopts
+ * ({@link listedHeader}), judged from the stored head ({@link readListSlices}).
  */
 async function scanSessionFileOnce(
 	file: string,
@@ -580,10 +648,11 @@ async function scanSessionFileOnce(
 		let content: string;
 		let suffix: string;
 		let title: SessionTitleUpdate | undefined;
+		let stored: StoredListHead | undefined;
 		if (options.fresh) {
 			[content, suffix, title] = await readStoredSlices(storage, file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
 		} else {
-			[content, suffix] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, suffixBytes);
+			[content, suffix, stored] = await readListSlices(storage, file, suffixBytes);
 		}
 		const { size, mtime } = stat;
 		const entries = parseJsonlLenient<Record<string, unknown>>(content);
@@ -592,7 +661,7 @@ async function scanSessionFileOnce(
 		applyEntryPatches<object>(tailRecords.length > 0 ? [...entries, ...tailRecords] : entries);
 		const header = options.fresh
 			? await storedListHeader(file, storage, content, title, size)
-			: parseSessionListHeader(content, entries);
+			: await listedHeader(file, storage, content, entries, stored, size);
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
 			// until its stat identity changes.

@@ -286,7 +286,13 @@ describe("c-member-tests rows: review round 8 of the member (87d725fd), stops", 
 				sessionSettled: outcome.sessionSettled,
 				streaming: outcome.streaming,
 				tailPaired: outcome.tailPaired,
-			}).toEqual({ steerQueued: true, steerAnswered: true, sessionSettled: true, streaming: false, tailPaired: true });
+			}).toEqual({
+				steerQueued: true,
+				steerAnswered: true,
+				sessionSettled: true,
+				streaming: false,
+				tailPaired: true,
+			});
 		}, 20_000);
 	});
 });
