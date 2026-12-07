@@ -849,6 +849,20 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		setTerminalHeadless(prevHeadless);
 	});
 
+	it("reports a startup dialog before agent events arrive and keeps it over a new run", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		setRunStatus({ state: "idle" });
+		writes.length = 0;
+		// Startup hooks use this UI before the event controller subscribes.
+		const answer = ui.confirm("Trust this workspace?", "startup");
+		setRunStatus({ state: "working" });
+		expect(writes).toEqual([blocked("permission", "Trust this workspace? startup")]);
+		h.press("enter");
+		expect(await answer).toBe(true);
+		expect(writes.at(-1)).toBe(report("state=working:app=omp"));
+	});
+
 	it("reports a hook confirm as blocked on permission until answered, also across a settled run", async () => {
 		const h = makeHarness();
 		const ui = await h.init();

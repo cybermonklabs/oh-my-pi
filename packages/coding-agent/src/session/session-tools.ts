@@ -1605,6 +1605,8 @@ export class SessionTools {
 						permissionIntent.title,
 						ctx,
 					);
+					// The loop's execution clock excludes the time a person takes to decide.
+					const resumeDeadline = ctx?.toolCall?.holdDeadline?.();
 					try {
 						let raced: PermissionRaceResult;
 						try {
@@ -1637,6 +1639,7 @@ export class SessionTools {
 								return Promise.race([permissionPromise, abortPromise, steerPromise]);
 							});
 						} finally {
+							resumeDeadline?.();
 							signal?.removeEventListener("abort", onAbort);
 							steeringSignal.removeEventListener("abort", onLoopSteer);
 							arrivalSignal.removeEventListener("abort", onArrival);

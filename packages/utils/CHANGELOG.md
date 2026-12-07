@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `sleepLong(..., { ref: false })` for unreferenced long waits and cancellable ACP form elicitations through `AgentSideConnection.unstable_createElicitationWithCancel`; cancellation reaches the client handler's abort signal.
 - Added `getAgentCacheDir()`, the agent cache root (`$XDG_CACHE_HOME/omp/cache` when XDG caching is enabled), for regenerable per-agent files ([#22145](https://github.com/can1357/oh-my-pi/pull/22145) by [@Parsifa1](https://github.com/Parsifa1)).
 
 ### Fixed

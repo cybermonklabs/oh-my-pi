@@ -1124,6 +1124,103 @@ describe("AgentSession retry fallback", () => {
 		expect(requested).toEqual([]);
 	});
 
+	it("keeps the reserve-bound model and goes on when nobody answers the prompt", async () => {
+		stubAnthropicUsage(h.registry, () => ({ state: "reserve", accounts: [RESERVED_SELECTED] }));
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			settings: { ...RESERVE_CONFIRM, "retry.usageReserveConfirmTimeout": 1 },
+		});
+		let dialogSignal: AbortSignal | undefined;
+		session.setUsageFallbackConfirmer(async (_confirmation, signal) => {
+			dialogSignal = signal;
+			// A wedged UI ignores the abort and never answers.
+			return Promise.withResolvers<boolean>().promise;
+		});
+
+		await turn(session, "Keep working on the same task");
+
+		expect(dialogSignal?.aborted).toBe(true);
+		expect(requested).toEqual([SONNET]);
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(events("notice")).toContainEqual(
+			expect.objectContaining({
+				type: "notice",
+				source: "usage",
+				message: expect.stringContaining("Nobody answered the reserve prompt"),
+			}),
+		);
+	});
+
+	it.each([undefined, 0])("waits for an answer with reserve timeout %s", async timeout => {
+		stubAnthropicUsage(h.registry, () => ({ state: "reserve", accounts: [RESERVED_SELECTED] }));
+		const { session, requested } = h.fallback({
+			chains: [MINI],
+			settings: {
+				...RESERVE_CONFIRM,
+				...(timeout === undefined ? {} : { "retry.usageReserveConfirmTimeout": timeout }),
+			},
+		});
+		const answer = Promise.withResolvers<boolean>();
+		const opened = Promise.withResolvers<void>();
+		let dialogSignal: AbortSignal | undefined;
+		session.setUsageFallbackConfirmer(async (_confirmation, signal) => {
+			dialogSignal = signal;
+			opened.resolve();
+			return answer.promise;
+		});
+
+		vi.useFakeTimers();
+		const prompt = session.prompt("Hold until a person answers");
+		try {
+			await opened.promise;
+			vi.advanceTimersByTime(5 * 60_000);
+			for (let i = 0; i < 50; i++) await Promise.resolve();
+			expect(dialogSignal?.aborted).toBe(false);
+			expect(requested).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+			answer.resolve(true);
+			await prompt;
+		}
+		await session.waitForRunEnd();
+		expect(requested).toEqual([MINI]);
+	});
+
+	it("keeps a month-long reserve deadline pending instead of overflowing its timer", async () => {
+		stubAnthropicUsage(h.registry, () => ({ state: "reserve", accounts: [RESERVED_SELECTED] }));
+		const { session, requested, events } = h.fallback({
+			chains: [MINI],
+			settings: { ...RESERVE_CONFIRM, "retry.usageReserveConfirmTimeout": 2_592_000 },
+		});
+		const answer = Promise.withResolvers<boolean>();
+		const opened = Promise.withResolvers<void>();
+		let dialogSignal: AbortSignal | undefined;
+		session.setUsageFallbackConfirmer(async (_confirmation, signal) => {
+			dialogSignal = signal;
+			opened.resolve();
+			return answer.promise;
+		});
+
+		vi.useFakeTimers();
+		const prompt = session.prompt("Hold for a month-long deadline");
+		try {
+			await opened.promise;
+			vi.advanceTimersByTime(5 * 60_000);
+			for (let i = 0; i < 50; i++) await Promise.resolve();
+			expect(dialogSignal?.aborted).toBe(false);
+			expect(requested).toEqual([]);
+			expect(events("notice").filter(event => event.message.includes("Nobody answered the reserve prompt"))).toEqual(
+				[],
+			);
+		} finally {
+			vi.useRealTimers();
+			answer.resolve(true);
+			await prompt;
+		}
+		await session.waitForRunEnd();
+		expect(requested).toEqual([MINI]);
+	});
+
 	it("defers usage fallback for a queued steer until the active stream finishes", async () => {
 		const streamStarted = Promise.withResolvers<void>();
 		const firstReply = Promise.withResolvers<string>();

@@ -4293,8 +4293,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#agentInitiatedTurnsSuppressed()) return undefined;
 		const jobs = new Set<string>();
 		const manager = this.#asyncJobManager;
-		if (manager) {
-			const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
+		// Without an agent id this session has no delivery sink: another owner's jobs cannot wake it.
+		if (manager && this.#agentId) {
+			const ownerFilter = { ownerId: this.#agentId };
 			for (const job of manager.getRunningJobs(ownerFilter)) {
 				if (!manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
 			}
@@ -6754,11 +6755,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// view, not the execution params — a revision cannot map back onto them.
 		const args = callResult?.input !== undefined && !computer ? callResult.input : undefined;
 		const additionalContext = callResult?.additionalContext;
-		if (args === undefined && additionalContext === undefined) return undefined;
+		const deadlineMs = callResult?.deadlineMs;
+		if (args === undefined && additionalContext === undefined && deadlineMs === undefined) return undefined;
 		const obfuscator = this.#obfuscator;
 		return {
 			args: args && obfuscator?.obfuscates() ? obfuscateToolArguments(obfuscator, args) : args,
 			additionalContext,
+			deadlineMs,
 		};
 	}
 
@@ -8321,10 +8324,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.servingModel;
 	}
 
-	/** Install the interactive decision surface for reserve-triggered model changes; it waits for the user mid-turn. */
+	/** Install the reserve-fallback decision surface. An aborted dialog stops holding the computer turn. */
 	setUsageFallbackConfirmer(confirmer: UsageFallbackConfirmer | undefined): void {
 		this.#usageFallbackConfirmer = confirmer
-			? (confirmation, signal) => this.waitForUser(() => confirmer(confirmation, signal))
+			? (confirmation, signal) =>
+					this.waitForUser(async () => {
+						try {
+							return await untilAborted(signal, () => confirmer(confirmation, signal));
+						} catch (error) {
+							if (signal.aborted) return false;
+							throw error;
+						}
+					})
 			: undefined;
 	}
 

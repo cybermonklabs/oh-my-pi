@@ -212,6 +212,25 @@ function gatedJob<T>(result: T, onAbort = false) {
 }
 
 describe("AgentSession owner-routed async delivery", () => {
+	it("settles a session with no agent id while another owner's job runs", async () => {
+		const { manager } = await startSession();
+		const gate = Promise.withResolvers<string>();
+		manager.register("bash", "another owner's job", () => gate.promise, {
+			id: "owned-elsewhere",
+			ownerId: "Main",
+		});
+		try {
+			// No delivery sink belongs to this session, so the foreign job cannot keep its run open.
+			expect(session.wakeSources).toBeUndefined();
+			await session.prompt("Finish without waiting for a foreign job");
+			await session.waitForRunEnd();
+			expect(manager.getJob("owned-elsewhere")?.status).toBe("running");
+		} finally {
+			gate.resolve("done");
+			await manager.waitForOwnerJobs("Main");
+		}
+	});
+
 	it("delivers background text and images to the owning model and reaches quiescence", async () => {
 		const { mock, manager } = await startSession({ agentId: "SubAgent" });
 		const image: ImageContent = {

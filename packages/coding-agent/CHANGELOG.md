@@ -4,6 +4,8 @@
 
 ### Added
 
+- A `tool_call` handler can return `deadlineMs` to bound execution, excluding approval waits. The smallest handler deadline applies; expired calls abort and return one error even when the tool ignores its signal. Direct wrapper dispatches, mounted tool commands and Cursor calls use the same deadline.
+- Added `retry.usageReserveConfirmTimeout` (default `0`, wait forever): after the configured seconds without an answer, a coding-plan reserve prompt closes and the session keeps its current model. Depleted plans still use the configured fallback without asking ([#17400](https://github.com/can1357/oh-my-pi/pull/17400) by [@sjawhar](https://github.com/sjawhar)).
 - Auto-charts show daily counts spanning several weeks as a calendar heatmap, highlighting the busiest day and distinguishing missing days from zeroes.
 - Mixed-unit comparison tables now draw as scorecards, with the original figures, separately scaled bars, and the best result marked for each measure with a known direction.
 - Markdown tables that split a total across many categories can now draw a treemap, with tile area showing each category's share.
@@ -22,6 +24,7 @@
 
 ### Fixed
 
+- SDK sessions without an agent id no longer wait on background jobs owned by another agent ([#17400](https://github.com/can1357/oh-my-pi/pull/17400) by [@sjawhar](https://github.com/sjawhar)).
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

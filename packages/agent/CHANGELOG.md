@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `BeforeToolCallResult.deadlineMs` and `ToolCallContext.holdDeadline` for per-call execution deadlines that pause during approval. Expired calls abort, return one error, discard late output and context, and let the loop continue even when the tool ignores its signal. Hosts dispatching outside the loop can use the exported `ToolCallDeadline`.
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed

@@ -672,6 +672,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * `tool.execute` all see the revised arguments. Mutating `context.args` in
 	 * place also survives into execution, but a returned `args` object wins.
 	 *
+	 * Return `{ deadlineMs }` to bound execution time; see {@link BeforeToolCallResult}.
+	 *
 	 * The hook receives the run's request abort signal and is responsible for
 	 * honoring it. Throwing surfaces as a tool-error result and does not abort the
 	 * rest of the batch.
@@ -784,6 +786,12 @@ export interface ToolCallContext {
 	 * next provider request. Blank values are ignored.
 	 */
 	addAdditionalContext?: (context: string) => void;
+	/**
+	 * Stops this call's execution deadline while it waits for a person, such as at an approval
+	 * gate. The returned function resumes the clock with the remaining time; holds nest.
+	 * Present only when `BeforeToolCallResult.deadlineMs` set a deadline.
+	 */
+	holdDeadline?: () => () => void;
 }
 
 /** A single tool-call content block emitted by an assistant message. */
@@ -889,12 +897,19 @@ export interface SpeculativeToolExecutionConfig {
  * dropped when the call is blocked or skipped, or when its final result is an
  * error (including an approval denial raised by the tool's own gate). Within a
  * call it follows any context the tool reported during execution.
+ *
+ * Set `deadlineMs` to a positive, finite number of milliseconds to bound execution; other values
+ * are ignored. The clock starts with execution, not scheduling, and stops while the tool holds it
+ * through {@link ToolCallContext.holdDeadline}. At the deadline the call's signal aborts and the
+ * loop stops waiting, even if the tool ignores the signal. It reports one error result, discards
+ * later results, updates and passive context (earlier context stays), then asks the model again.
  */
 export interface BeforeToolCallResult {
 	block?: boolean;
 	reason?: string;
 	args?: Record<string, unknown>;
 	additionalContext?: string;
+	deadlineMs?: number;
 }
 
 /**

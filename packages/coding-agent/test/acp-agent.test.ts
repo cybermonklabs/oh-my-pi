@@ -587,7 +587,9 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 			options.permissionHandler?.(request);
 			return { promise: Promise.resolve({ outcome: { outcome: "cancelled" } }), cancel: () => {} };
 		},
-		unstable_createElicitation: options.elicitationHandler,
+		unstable_createElicitationWithCancel: options.elicitationHandler
+			? (req: CreateElicitationRequest) => ({ promise: options.elicitationHandler!(req), cancel: () => {} })
+			: undefined,
 		signal: abortController.signal,
 		closed: Promise.withResolvers<void>().promise,
 	} as unknown as AgentSideConnection;
@@ -2420,9 +2422,12 @@ describe("ACP elicitation bridge", () => {
 	function bridge(response: ElicitationReply, capabilities: ClientCapabilities = FORM_CAPABILITIES) {
 		const calls: CreateElicitationRequest[] = [];
 		const connection = {
-			unstable_createElicitation: async (req: CreateElicitationRequest) => {
+			unstable_createElicitationWithCancel: (req: CreateElicitationRequest) => {
 				calls.push(req);
-				return typeof response === "function" ? response(req) : response;
+				return {
+					promise: (async () => (typeof response === "function" ? response(req) : response))(),
+					cancel: () => {},
+				};
 			},
 		} as unknown as AgentSideConnection;
 		return { ctx: createAcpExtensionUiContext(connection, () => "acp-session", capabilities), calls };
@@ -2436,6 +2441,24 @@ describe("ACP elicitation bridge", () => {
 
 	const submitted = (result: ExtensionAskDialogResult | undefined) =>
 		result?.kind === "submit" ? result.results : undefined;
+
+	it("cancels the client dialog when its wait aborts before an answer", async () => {
+		let cancelled = false;
+		const connection = {
+			unstable_createElicitationWithCancel: (_req: CreateElicitationRequest) => ({
+				promise: never(),
+				cancel: () => {
+					cancelled = true;
+				},
+			}),
+		} as unknown as AgentSideConnection;
+		const ctx = createAcpExtensionUiContext(connection, () => "session-abort", FORM_CAPABILITIES);
+		const abort = new AbortController();
+		const pending = ctx.confirm!("Trust?", "startup", { signal: abort.signal });
+		abort.abort();
+		expect(await pending).toBe(false);
+		expect(cancelled).toBe(true);
+	});
 
 	it("translates a recommended single-choice ask into one form", async () => {
 		const { ctx, calls } = bridge({ action: "accept", content: { q0: "Approach B" } });

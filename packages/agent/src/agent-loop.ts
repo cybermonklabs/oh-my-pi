@@ -88,6 +88,7 @@ import {
 	type ToolResultWithAdditionalContext,
 	transformToolResultMessage,
 } from "./tool-context";
+import { isToolDeadlineMs, ToolCallDeadline } from "./tool-deadline";
 import dsmlToolCallLeakPrompt from "./prompts/dsml-tool-call-leak.md" with { type: "text" };
 import type {
 	AgentContext,
@@ -3044,6 +3045,8 @@ interface PreparedToolCall {
 	blocked?: boolean;
 	blockReason?: string;
 	prepareError?: unknown;
+	/** The call's validated execution deadline from `beforeToolCall`. */
+	deadlineMs?: number;
 }
 
 /** Committed assistant messages whose unhealed DSML tool-call markup was stripped; the loop answers them with a failure nudge. */
@@ -3352,6 +3355,9 @@ async function prepareToolCallDispatch(
 		if (isNonBlankContext(beforeResult?.additionalContext)) {
 			entry.additionalContext = beforeResult.additionalContext;
 		}
+		if (isToolDeadlineMs(beforeResult?.deadlineMs)) {
+			entry.deadlineMs = beforeResult.deadlineMs;
+		}
 		if (beforeResult?.args !== undefined) {
 			// Revalidate: a hook revision is untrusted input to the tool schema.
 			const revised = validate(beforeResult.args);
@@ -3522,13 +3528,16 @@ async function executeToolCalls(
 		} else {
 			interruptible = interruptibleMode === true;
 		}
+		const baseSignal = interruptible ? interruptibleSignal : nonInterruptibleSignal;
+		const deadline = prepared.deadlineMs === undefined ? undefined : new ToolCallDeadline(prepared.deadlineMs);
 		return {
 			toolCall,
 			tool,
 			args,
 			interruptible,
 			handlesToolInterrupt: interruptible && tool?.handlesToolInterrupt === true,
-			signal: interruptible ? interruptibleSignal : nonInterruptibleSignal,
+			signal: deadline ? AbortSignal.any([baseSignal, deadline.signal]) : baseSignal,
+			deadline,
 			started: false,
 			result: undefined as AgentToolResult<any> | undefined,
 			isError: false,
@@ -3834,6 +3843,7 @@ async function executeToolCalls(
 				// Wrapper-dispatched nested calls (for example a `bash` call
 				// running a mounted tool command) inherit the context, so their
 				// passive hook context joins this root call at the batch boundary.
+				const { deadline } = record;
 				const toolContext = getToolContext?.({
 					batchId,
 					index,
@@ -3843,8 +3853,10 @@ async function executeToolCalls(
 					steeringSignal: steeringSoftController.signal,
 					providerMetadata: toolCall.providerMetadata,
 					addAdditionalContext: context => {
+						if (deadline?.expired) return;
 						if (isNonBlankContext(context)) record.reportedContext.push(context);
 					},
+					holdDeadline: deadline ? () => deadline.hold() : undefined,
 				});
 				// The tool adopts its stream session's work through its own
 				// bookkeeping; whatever it left uncommitted is discarded below.
@@ -3858,11 +3870,13 @@ async function executeToolCalls(
 						: observableArgs;
 					if (abortBeforeToolExecution()) return;
 					executionStarted = true;
-					rawResult = await tool.execute(
+					deadline?.start();
+					const running = tool.execute(
 						toolCall.id,
 						privateArgs,
 						record.signal,
 						partialResult => {
+							if (deadline?.expired) return;
 							const event: Extract<AgentEvent, { type: "tool_execution_update" }> = {
 								type: "tool_execution_update",
 								toolCallId: toolCall.id,
@@ -3875,8 +3889,19 @@ async function executeToolCalls(
 						},
 						toolContext,
 					);
+					// Stop waiting even when the tool ignores its aborted signal.
+					rawResult = await (deadline ? deadline.race(running) : running);
 				} finally {
-					await streamSession?.discard("outer tool completed without committing stream speculation");
+					if (deadline?.expired) {
+						// Cleanup tied to an abandoned body must not keep the batch waiting.
+						if (streamSession) {
+							void (async () => streamSession.discard("outer tool ran past its deadline"))().catch(
+								() => undefined,
+							);
+						}
+					} else {
+						await streamSession?.discard("outer tool completed without committing stream speculation");
+					}
 				}
 				completedToolExecution = true;
 				const coerced = coerceToolResult(rawResult);
@@ -3936,14 +3961,22 @@ async function executeToolCalls(
 				}
 			}
 		});
+		record.deadline?.dispose();
 
 		const interrupted = interruptState.triggered;
 		const perToolAborted = record.signal.aborted;
 		const abortedDuringExecution = perToolAborted && isError && !completedToolExecution;
-		if (record.interruptible && interrupted && abortedDuringExecution && !signal?.aborted) {
+		if (
+			record.interruptible &&
+			interrupted &&
+			abortedDuringExecution &&
+			!signal?.aborted &&
+			!record.deadline?.expired
+		) {
 			// Queued steering/asides abort only interruptible tools. An external
 			// user abort takes priority even if a queued interrupt fixed the
 			// combined signal's reason first; keep the actual cancellation error.
+			// A passed deadline also keeps its own error instead of becoming an interrupt skip.
 			record.skipped = true;
 			emitToolResult(
 				record,
