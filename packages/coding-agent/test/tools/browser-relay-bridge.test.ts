@@ -1209,6 +1209,53 @@ describe("RelayBridge attachment release", () => {
 		expect(cdp.sessionFor(retryId)).toBeDefined();
 	});
 
+	// Predicted: fails at 67016335; passes at the fix head. The relay keeps a lost socket's error apart from Chrome's
+	// refusal, so the tab stays attachable, but it answers the caller with the bare "Cannot attach to tab", which says
+	// nothing of the lost socket.
+	it("tells an attach caller cut off by a lost extension socket that the socket was lost", async () => {
+		const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
+		const tabs = [tab({ tabId: 1 }), tab({ tabId: 2 })];
+		const ext = new FakeExtSocket();
+		connect(bridge, ext, tabs);
+		const cdp = new FakeCdpSocket();
+		const connId = bridge.cdpConnected(cdp);
+		const attach = (tabId: number): number => {
+			const id = ++msgSeq;
+			bridge.cdpMessage(
+				connId,
+				JSON.stringify({ id, method: "Target.attachToTarget", params: { targetId: pageId(tabId) } }),
+			);
+			return id;
+		};
+		const errorOf = (id: number): unknown => {
+			const reply = cdp.messages.find(message => message.id === id);
+			return reply?.error && typeof reply.error === "object" && "message" in reply.error
+				? reply.error.message
+				: undefined;
+		};
+		const refusedId = attach(2);
+		nack(bridge, ext, "attach", "Cannot access a chrome:// URL");
+		const replacedId = attach(1);
+		const replacement = new FakeExtSocket();
+		connect(bridge, replacement, tabs);
+		const closedId = attach(1);
+		bridge.extClosed(replacement);
+		await flush();
+
+		expect(errorOf(refusedId)).toBe(
+			`Cannot attach to tab ${ANON}:2 (https://example.com/): Cannot access a chrome:// URL`,
+		);
+		expect(errorOf(replacedId)).toBe(
+			`Cannot attach to tab ${ANON}:1 (https://example.com/): relay extension socket lost: a new socket replaced it`,
+		);
+		expect(errorOf(closedId)).toBe(
+			`Cannot attach to tab ${ANON}:1 (https://example.com/): relay extension socket lost: it closed`,
+		);
+		// Chrome's refusal hides its tab; a lost socket leaves its tab to attach at the next hello.
+		connect(bridge, new FakeExtSocket(), tabs);
+		expect(bridge.listTargets().map(target => target.id)).toEqual([pageId(1)]);
+	});
+
 	it("clears an in-flight detach immediately when the extension socket is replaced", async () => {
 		const bridge = new RelayBridge({ group: { title: "omp", color: "cyan" } });
 		const ext = new FakeExtSocket();

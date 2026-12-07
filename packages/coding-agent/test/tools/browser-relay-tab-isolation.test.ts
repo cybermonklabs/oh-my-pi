@@ -92,9 +92,12 @@ interface RelayFixture extends RelayBrowser {
  * Headless Chromium running the real relay extension, and any `extensions` beside it, against a relay on a free
  * port, plus a loopback site. A test-only message listener controls its service worker: a programmatic debugger
  * detach does not fire `onDetach`, and `testRefuseRemoves` makes that many `chrome.tabs.remove` calls reject first.
- * A row arms a gate (`arm`) to hold the worker's next hello, once it has read its tab list, or its next debugger attach;
- * `held` waits until the step reaches the gate, and `release` lets it go and returns once the relay has read whatever it
- * sent. `sent` waits until the worker has sent a message containing `text` since a gate was armed.
+ * A row arms a gate (`arm`) to hold the worker's next hello before it reads the tabs (`snapshot`) or once it is built
+ * (`hello`), or its next debugger attach (`attach`); `held` waits until the step reaches the gate. `release` lets it go
+ * and returns once the relay has read whatever it sent, which it shows by answering a ping, as it does only on a socket
+ * whose hello it has read; `synced` returns so for whatever the worker has sent so far, and `pass` lets a gate go and
+ * returns once the step has finished. `sent` waits until the worker has sent a message containing `text` since a gate
+ * was armed.
  */
 async function launchRelayFixture(
 	log?: (message: string, data?: Record<string, unknown>) => void,
@@ -248,24 +251,25 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 });
 // Gates a row arms by name: the next pass through the hooked step waits until the row releases it.
 const testGates = new Map();
-async function testPass(name) {
+async function testGate(name, step) {
 	const gate = testGates.get(name);
-	if (!gate || gate.passed) return;
+	if (!gate || gate.passed) return await step();
 	gate.passed = true;
 	gate.held.resolve();
 	await gate.release.promise;
+	try {
+		return await step();
+	} finally {
+		gate.done.resolve();
+	}
 }
 const testBuildHello = buildHello;
-buildHello = async () => {
-	const hello = await testBuildHello();
-	await testPass("hello");
-	return hello;
+buildHello = async (...args) => {
+	const hello = await testGate("snapshot", () => testBuildHello(...args));
+	return await testGate("hello", async () => hello);
 };
 const testAttach = chrome.debugger.attach.bind(chrome.debugger);
-chrome.debugger.attach = async (target, version) => {
-	await testPass("attach");
-	return await testAttach(target, version);
-};
+chrome.debugger.attach = (target, version) => testGate("attach", () => testAttach(target, version));
 // The socket the worker opened last, and what its sockets sent once a gate was armed.
 let testSocket = null;
 const testSent = [];
@@ -283,9 +287,24 @@ WebSocket = class extends TestWebSocket {
 		for (const waiter of testSentWaiters) if (data.includes(waiter.text)) waiter.resolve();
 	}
 };
+// Answers once the relay has read whatever the worker sent: it answers this ping only after reading that.
+function testSynced(respond) {
+	const socket = testSocket;
+	socket.addEventListener("message", function pong(event) {
+		if (!String(event.data).includes('"pong"')) return;
+		socket.removeEventListener("message", pong);
+		respond({});
+	});
+	socket.send(JSON.stringify({ t: "ping" }));
+}
 chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 	if (message.op === "arm") {
-		testGates.set(message.gate, { passed: false, held: Promise.withResolvers(), release: Promise.withResolvers() });
+		testGates.set(message.gate, {
+			passed: false,
+			held: Promise.withResolvers(),
+			release: Promise.withResolvers(),
+			done: Promise.withResolvers(),
+		});
 		respond({});
 	} else if (message.op === "held") {
 		testGates.get(message.gate).held.promise.then(() => respond({}));
@@ -296,16 +315,16 @@ chrome.runtime.onMessage.addListener((message, _sender, respond) => {
 		return true;
 	} else if (message.op === "release") {
 		testGates.get(message.gate).release.resolve();
-		// The released step sends what it sends within this task; the relay answers this ping only after reading that.
-		setTimeout(() => {
-			const socket = testSocket;
-			socket.addEventListener("message", function pong(event) {
-				if (!String(event.data).includes('"pong"')) return;
-				socket.removeEventListener("message", pong);
-				respond({});
-			});
-			socket.send(JSON.stringify({ t: "ping" }));
-		});
+		// The released step sends what it sends within this task.
+		setTimeout(() => testSynced(respond));
+		return true;
+	} else if (message.op === "synced") {
+		testSynced(respond);
+		return true;
+	} else if (message.op === "pass") {
+		const gate = testGates.get(message.gate);
+		gate.release.resolve();
+		gate.done.promise.then(() => respond({}));
 		return true;
 	}
 });
@@ -808,6 +827,57 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			},
 		};
 	}
+	/** A message the relay sends a CDP client, with the fields the rows read. */
+	interface CdpMessage {
+		id?: number;
+		sessionId?: string;
+		method?: string;
+		params?: { sessionId?: string; targetInfo?: { targetId: string }; args?: Array<{ value?: unknown }> };
+		result?: { sessionId?: string };
+		error?: { message: string };
+	}
+	interface RelayClient {
+		/** Everything the relay sent this client, in order. */
+		messages: CdpMessage[];
+		/** Sends a command; resolves with the relay's reply. */
+		call(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<CdpMessage>;
+		close(): void;
+	}
+	/** A CDP client of the fixture's relay, in this process. */
+	function relayClient(fixture: RelayFixture): RelayClient {
+		const bridge = fixture.server.bridge;
+		const messages: CdpMessage[] = [];
+		const replies = new Map<number, (reply: CdpMessage) => void>();
+		const connId = bridge.cdpConnected({
+			send(text) {
+				const message = JSON.parse(text) as CdpMessage;
+				messages.push(message);
+				if (message.id !== undefined) replies.get(message.id)?.(message);
+			},
+			close() {},
+		});
+		let lastId = 0;
+		return {
+			messages,
+			call(method, params = {}, sessionId) {
+				const id = ++lastId;
+				const reply = Promise.withResolvers<CdpMessage>();
+				replies.set(id, reply.resolve);
+				bridge.cdpMessage(connId, JSON.stringify({ id, method, params, sessionId }));
+				return reply.promise;
+			},
+			close: () => bridge.cdpClosed(connId),
+		};
+	}
+	/** Attaches `client` to the page of Chrome's tab `tabId`; resolves with the page session. */
+	async function attachPage(fixture: RelayFixture, client: RelayClient, tabId: number): Promise<string> {
+		const target = fixture.server.bridge.listTargets().find(target => chromeTabId(target.id) === tabId);
+		if (!target) throw new Error(`The relay lists no tab ${tabId}`);
+		const reply = await client.call("Target.attachToTarget", { targetId: target.id, flatten: true });
+		const sessionId = reply.result?.sessionId;
+		if (sessionId === undefined) throw new Error(`Attach to tab ${tabId} failed: ${reply.error?.message}`);
+		return sessionId;
+	}
 
 	// Predicted: fails at 9058ab9d and at 072a8e88; passes at the fix head. The extension sends the tab's close on its
 	// new socket before that socket's hello, and the relay drops it; the hello, whose tab list was read before the
@@ -831,6 +901,51 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 				`${fixture.origin}/second`,
 			);
 		} finally {
+			await fixture.close();
+		}
+	}, 60_000);
+
+	// Predicted: fails at 67016335; passes at the fix head. The tab navigates and closes before the hello reads the tabs,
+	// so the hello's tab list already shows it closed. The relay applies the tab's events after the hello anyway: the
+	// navigation lists the closed tab again and announces it to the client, until the close removes it once more.
+	it("applies only the tab events newer than the hello's tab list", async () => {
+		const fixture = await launchRelayFixture();
+		const client = relayClient(fixture);
+		try {
+			const page = await fixture.browser.newPage();
+			await page.goto(`${fixture.origin}/second`);
+			const tabId = (await secondTabId(fixture)) as number;
+			await client.call("Target.setDiscoverTargets", { discover: true });
+			const announcedBefore = client.messages.length;
+			await workerOp(fixture, { op: "arm", gate: "snapshot" });
+			await workerOp(fixture, { op: "arm", gate: "hello" });
+			await redial(fixture, "superseded");
+			await workerOp(fixture, { op: "held", gate: "snapshot" });
+			// Before the hello reads the tabs: the tab navigates, then closes.
+			await page.goto(`${fixture.origin}/first`);
+			await workerOp(fixture, {
+				op: "sent",
+				text: `{"t":"tabUpdated","tab":{"tabId":${tabId},"url":"${fixture.origin}/first"`,
+			});
+			await page.close();
+			await workerOp(fixture, { op: "sent", text: JSON.stringify({ t: "tabRemoved", tabId }) });
+			await workerOp(fixture, { op: "pass", gate: "snapshot" });
+			await workerOp(fixture, { op: "held", gate: "hello" });
+			// After it read them: a tab opens.
+			const newer = `${fixture.origin}/login?who=newer`;
+			await (await fixture.browser.newPage()).goto(newer);
+			await workerOp(fixture, { op: "sent", text: `"url":"${newer}"` });
+			await workerOp(fixture, { op: "release", gate: "hello" });
+			const listed = fixture.server.bridge.listTargets().map(target => target.url);
+			expect(listed).toContain(newer);
+			expect(listed).not.toContain(`${fixture.origin}/first`);
+			const announced = client.messages
+				.slice(announcedBefore)
+				.filter(message => message.method === "Target.targetCreated")
+				.map(message => chromeTabId(message.params?.targetInfo?.targetId ?? ""));
+			expect(announced).not.toContain(tabId);
+		} finally {
+			client.close();
 			await fixture.close();
 		}
 	}, 60_000);
@@ -881,6 +996,97 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			await workerOp(fixture, { op: "release", gate: "attach" }).catch(() => undefined);
 			await releaseTab(name).catch(() => undefined);
 			await releaseBrowser(relay, { kill: false });
+			await fixture.close();
+		}
+	}, 60_000);
+
+	// Predicted: fails at 67016335; passes at the fix head. The attach the old socket asked for goes through after the
+	// new hello read the tab as unattached, so the relay's retry of the cut-off attach gets Chrome's "already attached"
+	// answer for the extension's own attachment, which the relay records as Chrome refusing the tab, and hides it.
+	it("adopts the attachment a cut-off attach made after the new hello read the tabs", async () => {
+		const fixture = await launchRelayFixture();
+		const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+		const name = `relay-late-attach-${process.pid}`;
+		try {
+			await workerOp(fixture, { op: "arm", gate: "attach" });
+			await (await fixture.browser.newPage()).goto(`${fixture.origin}/second`);
+			await workerOp(fixture, { op: "held", gate: "attach" });
+			await workerOp(fixture, { op: "arm", gate: "hello" });
+			await redial(fixture, "late-attach");
+			await workerOp(fixture, { op: "held", gate: "hello" });
+			// The old socket's attach goes through now, after the new hello read the tab as unattached.
+			await workerOp(fixture, { op: "pass", gate: "attach" });
+			// The new hello makes the relay retry the cut-off attach: let Chrome run it, then let the relay read what the
+			// worker sent meanwhile.
+			await workerOp(fixture, { op: "arm", gate: "attach" });
+			await workerOp(fixture, { op: "release", gate: "hello" });
+			await workerOp(fixture, { op: "held", gate: "attach" });
+			await workerOp(fixture, { op: "pass", gate: "attach" });
+			await workerOp(fixture, { op: "synced" });
+			expect(fixture.server.bridge.listTargets().map(target => target.url)).toContain(`${fixture.origin}/second`);
+			const { tab } = await acquireTab(name, relay, { target: "Second", timeoutMs: 15_000 });
+			expect(chromeTabId(tab.targetId)).toBe((await secondTabId(fixture)) as number);
+		} finally {
+			await releaseTab(name).catch(() => undefined);
+			await releaseBrowser(relay, { kill: false });
+			await fixture.close();
+		}
+	}, 60_000);
+
+	// Predicted: fails at 67016335; passes at the fix head. The worker's debugger attachment outlives its socket. The
+	// user ends it after the new hello's ownership probe, and the worker reports that on the new socket before the
+	// hello; the relay drops the report and takes the hello's word that the tab is attached, so it keeps offering a tab
+	// the user refused, and the client's session on it never ends.
+	it("hears of a user detach sent while the extension's hello is on its way", async () => {
+		const fixture = await launchRelayFixture();
+		const client = relayClient(fixture);
+		try {
+			await (await fixture.browser.newPage()).goto(`${fixture.origin}/second`);
+			const tabId = (await secondTabId(fixture)) as number;
+			const sessionId = await attachPage(fixture, client, tabId);
+			await workerOp(fixture, { op: "arm", gate: "hello" });
+			await redial(fixture, "detached");
+			await workerOp(fixture, { op: "held", gate: "hello" });
+			expect(await workerOp(fixture, { op: "dismissDebugger", tabId })).toEqual({});
+			await workerOp(fixture, { op: "sent", text: `{"t":"detached","tabId":${tabId},` });
+			await workerOp(fixture, { op: "release", gate: "hello" });
+			expect(fixture.server.bridge.listTargets().map(target => target.url)).not.toContain(
+				`${fixture.origin}/second`,
+			);
+			const ended = client.messages.filter(
+				message => message.method === "Target.detachedFromTarget" && message.params?.sessionId === sessionId,
+			);
+			expect(ended).toHaveLength(1);
+		} finally {
+			client.close();
+			await fixture.close();
+		}
+	}, 60_000);
+
+	// Predicted: fails at 67016335; passes at the fix head. The worker's debugger attachment outlives its socket, and
+	// the page logs while the new socket's hello is on its way; the worker sends the event before the hello, and the
+	// relay drops it, so the client whose session enabled Runtime never sees the log.
+	it("passes on a page event sent while the extension's hello is on its way", async () => {
+		const fixture = await launchRelayFixture();
+		const client = relayClient(fixture);
+		try {
+			const page = await fixture.browser.newPage();
+			await page.goto(`${fixture.origin}/second`);
+			const sessionId = await attachPage(fixture, client, (await secondTabId(fixture)) as number);
+			expect((await client.call("Runtime.enable", {}, sessionId)).error).toBeUndefined();
+			await workerOp(fixture, { op: "arm", gate: "hello" });
+			await redial(fixture, "logged");
+			await workerOp(fixture, { op: "held", gate: "hello" });
+			const line = "logged while the hello is held";
+			await page.evaluate(text => console.log(text), line);
+			await workerOp(fixture, { op: "sent", text: line });
+			await workerOp(fixture, { op: "release", gate: "hello" });
+			const logged = client.messages
+				.filter(message => message.sessionId === sessionId && message.method === "Runtime.consoleAPICalled")
+				.map(message => message.params?.args?.[0]?.value);
+			expect(logged).toContain(line);
+		} finally {
+			client.close();
 			await fixture.close();
 		}
 	}, 60_000);
