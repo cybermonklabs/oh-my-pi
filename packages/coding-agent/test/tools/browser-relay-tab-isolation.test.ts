@@ -6,10 +6,9 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import type { BrowserDownload } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
-	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
-	DEFAULT_VIEWPORT,
 	ensureChromiumExecutable,
+	RENDERER_PRIORITY_ARGS,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { acquireBrowser, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { unpackedExtensionId } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
@@ -185,20 +184,10 @@ async function launchRelayFixture(
 		const browser = await puppeteer.launch({
 			executablePath: await ensureChromiumExecutable(),
 			headless: true,
-			// No launch limit of its own: Chromium's start or exit decides, and the test's timeout bounds a hang.
-			timeout: 0,
 			pipe: true,
 			userDataDir,
 			enableExtensions: [extensionDir, ...extensions],
-			// The product's own argv, sandbox flags included: on a host that forbids unprivileged
-			// user namespaces Chrome aborts at startup without them, though `chromiumAvailable`
-			// (which launches with `--no-sandbox`) reported it usable.
-			args: [
-				...buildHeadlessLaunchArgs(DEFAULT_VIEWPORT),
-				"--no-first-run",
-				"--no-default-browser-check",
-				"--use-mock-keychain",
-			],
+			args: ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain", ...RENDERER_PRIORITY_ARGS],
 		});
 		browsers.push(browser);
 		const extensionId = await unpackedExtensionId(extensionDir);
@@ -1567,9 +1556,11 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 		}
 	}, 60_000);
 
-	// B6 — Source-derived prediction, not a run: at 30f6bae0 the log-before-session-retirement assertion fails.
-	// bridge.ts:829-834 retracts the discarded tab before :861 replays the log; :1707-1720 has no page session left.
-	// Forced schedule: `snapshot`/`hello` hold the hello around a real chrome.tabs.discard on a background tab.
+	// B6 — Source-derived prediction, not a run: at C1's predecessor (relay code as at 30f6bae0) the
+	// log-before-session-retirement assertion fails. bridge.ts:829-834 retracts the discarded tab before :861 replays
+	// the log; :1707-1720 has no page session left. Forced schedule: `snapshot`/`hello` hold the hello around a real
+	// chrome.tabs.discard on a background tab; the held snapshot gate keeps the hello's tab query from starting until
+	// the discard has answered. Setup check, not the consumer control: Chrome's answer names the same tab, discarded.
 	// No debugger detach is fabricated here. Predicted at the fix head: replay delivers the log before retirement.
 	it("delivers a background page's event before retiring the session of a tab discarded before the snapshot", async () => {
 		const fixture = await launchRelayFixture();
@@ -1589,11 +1580,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay extension redial", () => {
 			const line = "background page logged before discard";
 			await page.evaluate(text => console.log(text), line);
 			await workerOp(fixture, { op: "sent", text: line });
-			await fixture.inExtension(`chrome.tabs.discard(${tabId}).then(() => undefined)`);
-			await workerOp(fixture, {
-				op: "sent",
-				text: `{"t":"tabUpdated","tab":{"tabId":${tabId},"url":"${fixture.origin}/second","title":"Second","active":false,"discarded":true`,
-			});
+			const discarded = await fixture.inExtension(
+				`chrome.tabs.discard(${tabId}).then(tab => ({ id: tab?.id, discarded: tab?.discarded }))`,
+			);
+			expect(discarded).toEqual({ id: tabId, discarded: true });
 			await workerOp(fixture, { op: "pass", gate: "snapshot" });
 			await workerOp(fixture, { op: "held", gate: "hello" });
 			await workerOp(fixture, { op: "release", gate: "hello" });
