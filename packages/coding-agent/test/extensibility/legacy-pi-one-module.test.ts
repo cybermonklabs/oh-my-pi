@@ -1091,11 +1091,20 @@ interface HeldLoad {
 	readonly settled: Promise<Record<string, unknown>>;
 }
 
-/** Start the load of `entry`, a {@link heldEntry} file, and return once it holds at its await. */
-async function holdLoad(fixtureId: string, entry: string): Promise<HeldLoad> {
+/**
+ * Start the load of `entry`, a {@link heldEntry} file, or a {@link heldTargetFile}
+ * or a file that imports one, through `load`, a tagged load unless the row
+ * passes another (a `reload: false` load, or host code's native import), and
+ * return once it holds at its await.
+ */
+async function holdLoad(
+	fixtureId: string,
+	entry: string,
+	load: (file: string) => Promise<Record<string, unknown>> = loadRecord,
+): Promise<HeldLoad> {
 	const started = Promise.withResolvers<void>();
 	Reflect.set(globalThis, Symbol.for(`${EVALUATION_LOG}.started.${fixtureId}`), started.resolve);
-	const settled = loadRecord(entry);
+	const settled = load(entry);
 	await Promise.race([started.promise, settled]);
 	const release = Reflect.get(globalThis, Symbol.for(`${EVALUATION_LOG}.release.${fixtureId}`));
 	assert(typeof release === "function", `${path.basename(entry)}'s load did not hold at its top-level await`);
@@ -2652,6 +2661,157 @@ function editedSplitKindFiles(fixtureId: string): Record<string, string> {
 		...heldSplitKindPackagePathFiles(fixtureId),
 		"node_modules/pkg-dep/package.json": packageJson("pkg-dep", { ".": "./index.js" }),
 		"node_modules/pkg-dep/index.js": 'export const depValue = "dep";',
+	};
+}
+
+/**
+ * A version of an ESM file under test ({@link esmFileUnderTest}) that also
+ * exports its obj as its default export, with `hasDefault`.
+ */
+function esmFileWithDefault(fixtureId: string, version: string, hasDefault: boolean): string {
+	const file = esmFileUnderTest(fixtureId, version);
+	return hasDefault ? `${file}\nexport default obj;` : file;
+}
+
+/**
+ * Version 1 of an ESM file under test, with its obj as its default export or
+ * no default export ({@link esmFileWithDefault}), that then holds at its own
+ * top-level await until the test releases it, by the barrier of a
+ * {@link heldEntry}: it publishes `{ obj }` first, so that {@link holdLoad}
+ * of a load or an import that evaluates it returns once it holds.
+ */
+function heldTargetFile(fixtureId: string, hasDefault: boolean): string {
+	return [
+		esmFileWithDefault(fixtureId, "v1", hasDefault),
+		"const held = Promise.withResolvers();",
+		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.release.${fixtureId}`)})] = held.resolve;`,
+		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.held.${fixtureId}`)})] = { obj };`,
+		`globalThis[Symbol.for(${JSON.stringify(`${EVALUATION_LOG}.started.${fixtureId}`)})]();`,
+		"await held.promise;",
+	].join("\n");
+}
+
+/**
+ * lib/e.ts, a {@link heldTargetFile} that is the extension's own: index.ts
+ * imports it by a relative path, so that a load of index.ts tags it and
+ * holds while lib/e.ts waits at its top-level await.
+ */
+function heldOwnTargetFiles(fixtureId: string, hasDefault: boolean): Record<string, string> {
+	return {
+		"package.json": rootPackageJson("held-own-target"),
+		"lib/e.ts": heldTargetFile(fixtureId, hasDefault),
+		"index.ts": ['import "./lib/e.ts";', ENTRY_DEFAULT_EXPORT].join("\n"),
+	};
+}
+
+/**
+ * lib/e.ts, an ESM file under test with its obj as its default export or no
+ * default export ({@link esmFileWithDefault}), which index.ts, a
+ * {@link heldEntry}, reaches only by the literal import() of importTarget,
+ * which it publishes and which only the test calls: while index.ts holds,
+ * the load's walk has queued its copy of lib/e.ts for the load's key of the
+ * file, and no reach has served that key.
+ */
+function heldLazyOwnTargetFiles(fixtureId: string, hasDefault: boolean): Record<string, string> {
+	return {
+		"package.json": rootPackageJson("held-lazy-own-target"),
+		"lib/e.ts": esmFileWithDefault(fixtureId, "v1", hasDefault),
+		"index.ts": heldEntry(
+			fixtureId,
+			['export function importTarget() { return import("./lib/e.ts"); }'],
+			"importTarget",
+		),
+	};
+}
+
+/**
+ * pkg-f/index.ts, a {@link heldTargetFile}, and two entries that reach it:
+ * index.ts imports it by package name, so that a `reload: false` load of
+ * index.ts counts it as a package dependency, evaluates its plain path and
+ * holds while it waits at its top-level await; second.ts, a
+ * {@link heldEntry}, reaches it only by a relative import() that it never
+ * calls, so that its walk counts the file as the extension's own, and
+ * publishes requireTarget, its Bun require of the file by a computed name,
+ * before it holds at its own await, which does not wait for the file.
+ */
+function heldPackageTargetFiles(fixtureId: string, hasDefault: boolean): Record<string, string> {
+	return {
+		"package.json": rootPackageJson("held-package-target"),
+		"node_modules/pkg-f/package.json": packageJson("pkg-f", { ".": "./index.ts" }),
+		"node_modules/pkg-f/index.ts": heldTargetFile(fixtureId, hasDefault),
+		"index.ts": ['import "pkg-f";', ENTRY_DEFAULT_EXPORT].join("\n"),
+		"second.ts": heldEntry(
+			`${fixtureId}-second`,
+			[
+				'export function importTarget() { return import("./node_modules/pkg-f/index.ts"); }',
+				'const name = ["./node_modules/pkg-f/index", "ts"].join(".");',
+				"export function requireTarget() { return require(name); }",
+			],
+			"requireTarget",
+		),
+	};
+}
+
+/**
+ * The outcome of host code's require of the plain path of a
+ * {@link heldTargetFile} that host code's native import holds at its
+ * top-level await, after an edit gives the file the default export that it
+ * had not or takes away the one it had ({@link callOutcome}): the control of
+ * a row whose require meets a record that waits, run in a directory that no
+ * load includes.
+ */
+async function nativePendingRequireOutcome(fixtureId: string, hasDefault: boolean): Promise<string> {
+	const dir = await fs.realpath(await writePackage(heldOwnTargetFiles(fixtureId, hasDefault)));
+	const target = path.join(dir, "lib/e.ts");
+	const held = await holdLoad(fixtureId, target, hostImport);
+	try {
+		await editFile(target, esmFileWithDefault(fixtureId, "v2", !hasDefault));
+		return callOutcome(() => hostRequire(target));
+	} finally {
+		held.release();
+		await held.settled;
+	}
+}
+
+/** What a reach of a file under test got: its module, or what it threw ({@link reachOutcome}). */
+interface ReachOutcome {
+	readonly mod: Record<string, unknown> | undefined;
+	readonly error: unknown;
+}
+
+/** Run `reach`, a require or an import() of a file under test, and return what it got or threw, for a row's check to record. */
+async function reachOutcome(
+	reach: () => Record<string, unknown> | Promise<Record<string, unknown>>,
+): Promise<ReachOutcome> {
+	try {
+		return { mod: await reach(), error: undefined };
+	} catch (error) {
+		return { mod: undefined, error };
+	}
+}
+
+/**
+ * What a reach of an {@link esmFileWithDefault} file got, as a row's check
+ * compares it: whether it linked, which of the `named` objects its obj and
+ * its default export are, and its version.
+ */
+function reachedExports(outcome: ReachOutcome, named: Readonly<Record<string, unknown>>): Record<string, unknown> {
+	const { mod, error } = outcome;
+	return {
+		outcome: error === undefined ? "linked" : `threw ${String(error)}`,
+		obj: mod ? observedObject(mod.obj, named) : "none",
+		version: mod?.version,
+		default: mod && "default" in mod ? observedObject(mod.default, named) : "no default export",
+	};
+}
+
+/** What {@link reachedExports} gives for a reach of the record of version 1 whose obj is `recordObject`, with that obj as its default export or none. */
+function recordExports(recordObject: string, hasDefault: boolean): Record<string, unknown> {
+	return {
+		outcome: "linked",
+		obj: recordObject,
+		version: "v1",
+		default: hasDefault ? recordObject : "no default export",
 	};
 }
 
@@ -8901,6 +9061,309 @@ describe("one legacy extension load evaluates each source file once", () => {
 				second.direct,
 				`index.ts's second tagged load got another pkg-e/index.ts object than the first. Evaluations in the two loads: ${log}`,
 			).toBe(first.direct);
+		});
+	});
+
+	describe("an own ES module whose record a tagged load holds at the file's own top-level await, which an edit gives or takes away a default export before host code requires and then imports its plain path", () => {
+		// "Only a call through an excluded, unowned function uses the record of
+		// the one load that tags its target, or of the load that started first.
+		// It makes no third record." "Each evaluation count in R1 is for one
+		// version of a file."
+		// In each fixture (heldOwnTargetFiles), index.ts's load tags lib/e.ts,
+		// the extension's own, and evaluates it, version 1, which holds at its
+		// own top-level await (heldTargetFile). An edit then gives lib/e.ts a
+		// default export, in I119, or takes away the one it had, in
+		// I119-removed, and host code requires the file's plain path while the
+		// load's record of the file waits. The hook serves that path as a
+		// re-export of the key of the load in flight that tags the file
+		// (serveOwnModulePlainPath), whose record waits, so the require must
+		// end as a native require of a module that waits does: the control
+		// requires the same file after the same edit while host code's native
+		// import of it waits, in a directory that no load includes
+		// (nativePendingRequireOutcome). Once the load settled, host code
+		// imports the plain path, which must link, evaluate nothing, and get
+		// the load's record of version 1 with that record's own default export
+		// or none. Both fixtures run before the one check.
+		// Predicted at the member head: fails at its one check. In I119, host
+		// code's require throws a SyntaxError where the control gets the
+		// refusal of a module that waits: require.cache lists no record of the
+		// load's key while its top-level await waits, so serveReexport reads
+		// the edited file on disk, which has a default export, and writes
+		// `export { default } from` a record that has none. In I119-removed
+		// the require gets the refusal, but the re-export, written from the
+		// edited file, has no default export: host code's import() gets
+		// version 1's record without its default export where Bun keeps that
+		// re-export, or, where Bun drops it, a new record of the edited file
+		// under the untagged marker, as no load that tags the file is in
+		// flight then.
+		// Predicted at 2d2c3e339550: fails at its one check: host code's
+		// import() once the load settled evaluates the edited file again by
+		// its plain path, a record of its own, as no loader code there
+		// re-exports a load's record.
+		// Predicted at d23523483a7a: fails at its one check: host code's
+		// require while the load holds evaluates the edited file by its plain
+		// path, a record of its own, and returns it, where the control gets
+		// the refusal.
+		it("gives host code's require of the plain path the outcome that native require gives a module that waits, and its import() once the load settled the load's record with that record's own default export or none, evaluating nothing, after an edit adds or removes the file's default export", async () => {
+			const recordObject = "the load's lib/e.ts object";
+			/** What host code's reaches of lib/e.ts's plain path got, and what they must get, by fixture. */
+			const got: Record<string, unknown> = {};
+			const expected: Record<string, unknown> = {};
+			for (const [fixtureId, firstHasDefault] of [
+				["I119", false],
+				["I119-removed", true],
+			] as const) {
+				// The control: host code's require of the same file after the same edit, while its native import of it waits.
+				const nativePending = await nativePendingRequireOutcome(`${fixtureId}-control`, firstHasDefault);
+				const dir = await fs.realpath(await writePackage(heldOwnTargetFiles(fixtureId, firstHasDefault)));
+				const target = path.join(dir, "lib/e.ts");
+				// index.ts's load tags lib/e.ts and evaluates it, version 1, which holds at its top-level await.
+				const { result: held, added: byLoad } = await counting(fixtureId, () =>
+					holdLoad(fixtureId, path.join(dir, "index.ts")),
+				);
+				let pending: string;
+				let byPending: string[];
+				try {
+					// The edit gives lib/e.ts the default export that it had not, or takes away the one it had.
+					await editFile(target, esmFileWithDefault(fixtureId, "v2", !firstHasDefault));
+					// Host code requires the plain path while the load's record of the file waits.
+					({ result: pending, added: byPending } = await counting(fixtureId, async () =>
+						callOutcome(() => hostRequire(target)),
+					));
+				} finally {
+					held.release();
+					await held.settled;
+				}
+				// Host code imports the plain path once the load settled.
+				const { result: imported, added: byImport } = await counting(fixtureId, () =>
+					reachOutcome(() => hostImport(target)),
+				);
+				got[fixtureId] = {
+					pendingRequire: pending,
+					evaluations: {
+						load: byLoad.length,
+						pendingRequire: byPending.length,
+						importAfterSettled: byImport.length,
+					},
+					importAfterSettled: reachedExports(imported, { [recordObject]: held.pending.obj }),
+				};
+				expected[fixtureId] = {
+					pendingRequire: nativePending,
+					evaluations: { load: 1, pendingRequire: 0, importAfterSettled: 0 },
+					importAfterSettled: recordExports(recordObject, firstHasDefault),
+				};
+			}
+			expect(
+				got,
+				"R1, an unowned require uses the record of the one in-flight load that tags its target: host code's require of lib/e.ts's plain path while that record waits at its top-level await must end as native require ends for a module that waits, and its import() once the load settled must link, evaluate nothing, and get that record's own exports, its default export included where it has one",
+			).toEqual(expected);
+		});
+	});
+
+	describe("an own ES module that a held entry reaches only by a literal import() not yet called, which an edit gives or takes away a default export before host code requires its plain path while the entry holds", () => {
+		// "Only a call through an excluded, unowned function uses the record of
+		// the one load that tags its target, or of the load that started first.
+		// It makes no third record."
+		// In each fixture (heldLazyOwnTargetFiles), index.ts's load holds at
+		// index.ts's top-level await, and its graph reaches lib/e.ts, the
+		// extension's own, only by a literal import() that the test calls once
+		// the load settled. The load's walk has queued its copy of lib/e.ts,
+		// version 1, for the load's key of the file: lib/e.ts?mtime=<tag> in
+		// the tagged fixtures, lib/e.ts?omp-untagged in the reload: false
+		// ones. An edit then gives lib/e.ts a default export or takes away the
+		// one it had, and host code requires the file's plain path while
+		// index.ts holds. No reach has served the load's key, and the file has
+		// no top-level await, so the require makes the load's record of the
+		// walk's copy at once: it must link to that record, with that copy's
+		// own default export or none, and the load's import() once it settled
+		// must get the same record and evaluate nothing. All four fixtures run
+		// before the one check.
+		// Predicted at the member head: fails at its one check, in both forms
+		// and both directions: serveOwnModulePlainPath re-exports the load's
+		// key, of which require.cache lists no record, so serveReexport reads
+		// the edited file on disk, while the hook serves that key from the
+		// walk's queued copy of version 1 (pendingGraphSources). Where the edit
+		// adds a default export, the require throws a SyntaxError, as the
+		// re-export names a default export that version 1 has not; where it
+		// takes one away, the require links, but its module has no default
+		// export.
+		// Predicted at 2d2c3e339550: fails at its one check: the hook that
+		// serves the plain path is asynchronous there, and Bun refuses a
+		// require of what such a hook serves.
+		// Predicted at d23523483a7a: fails at its one check, in the tagged
+		// fixtures: host code's require evaluates the edited file by its plain
+		// path, a record apart from the load's, and the load's import() once it
+		// settled evaluates the edited file again under its tag. The
+		// reload: false fixtures pass: the load's key is the plain path there,
+		// and the hook serves it from the walk's copy.
+		it("gives host code's require of the plain path, the first reach of the file, the load's record of the walk's copy with that copy's own default export or none, in a tagged and a reload: false load, after an edit adds or removes the file's default export", async () => {
+			const recordObject = "the load's lib/e.ts object";
+			/** What host code's require of lib/e.ts's plain path and the load's later import() of the file got, and what they must get, by fixture. */
+			const got: Record<string, unknown> = {};
+			const expected: Record<string, unknown> = {};
+			for (const [fixtureId, firstHasDefault, load] of [
+				["I120", false, loadRecord],
+				["I120-removed", true, loadRecord],
+				["I120-reload-false", false, loadUntaggedRecord],
+				["I120-reload-false-removed", true, loadUntaggedRecord],
+			] as const) {
+				const dir = await fs.realpath(await writePackage(heldLazyOwnTargetFiles(fixtureId, firstHasDefault)));
+				const target = path.join(dir, "lib/e.ts");
+				// index.ts's load holds at its top-level await, with its walk's copy of lib/e.ts queued for the load's key.
+				const { result: held, added: byHold } = await counting(fixtureId, () =>
+					holdLoad(fixtureId, path.join(dir, "index.ts"), load),
+				);
+				let required: ReachOutcome;
+				let byRequire: string[];
+				let settled: Record<string, unknown>;
+				try {
+					// The edit gives lib/e.ts the default export that it had not, or takes away the one it had.
+					await editFile(target, esmFileWithDefault(fixtureId, "v2", !firstHasDefault));
+					// Host code requires the plain path while index.ts holds: the first reach of the file.
+					({ result: required, added: byRequire } = await counting(fixtureId, () =>
+						reachOutcome(() => hostRequire(target)),
+					));
+				} finally {
+					held.release();
+					settled = await held.settled;
+				}
+				// The load's own import() of the file, once the load settled.
+				const { result: imported, added: byImport } = await counting(fixtureId, () =>
+					reachOutcome(() => callImport(settled, "importTarget")),
+				);
+				const named = { [recordObject]: imported.mod?.obj };
+				got[fixtureId] = {
+					evaluations: {
+						hold: byHold.length,
+						require: byRequire.length,
+						importAfterSettled: byImport.length,
+					},
+					require: reachedExports(required, named),
+					importAfterSettled: reachedExports(imported, named),
+				};
+				expected[fixtureId] = {
+					evaluations: { hold: 0, require: 1, importAfterSettled: 0 },
+					require: recordExports(recordObject, firstHasDefault),
+					importAfterSettled: recordExports(recordObject, firstHasDefault),
+				};
+			}
+			expect(
+				got,
+				"R1, an unowned require uses the record of the one in-flight load that tags its target, or of the load that started first, and makes no third record: host code's require of lib/e.ts's plain path while index.ts holds must link to the load's record of the walk's copy, evaluated once for that require, with that copy's own default export or none, and the load's import() once it settled must get the same record",
+			).toEqual(expected);
+		});
+	});
+
+	describe("a package-dependency ES module whose plain-path record waits at the file's own top-level await, which an edit gives or takes away a default export before a later reload: false load's walk first counts the file as the extension's own", () => {
+		// "A call through an owned function always uses its own load's record
+		// for a known graph target." "While a graph target's top-level `await`
+		// has not settled, a call of an owned function to that target gets the
+		// refusal that Bun's native `require` gives, `require() async module …
+		// is unsupported`, and evaluates nothing a second time. Once that
+		// `await` has settled, the call gets the load's record." "A
+		// `reload: false` load is evaluated once per process and shared, so it
+		// does not re-read an edited file whose key already holds a record."
+		// In each fixture (heldPackageTargetFiles), index.ts's reload: false
+		// walk counts pkg-f/index.ts as a package dependency, and its load
+		// evaluates the file's plain path, version 1, which holds at its own
+		// top-level await (heldTargetFile). An edit then gives the file a
+		// default export, in I121, or takes away the one it had, in
+		// I121-removed. second.ts's reload: false walk is then the first to
+		// count the file as the extension's own, through a relative import()
+		// that second.ts never calls, and its load holds at second.ts's own
+		// top-level await, which does not wait for pkg-f/index.ts. second.ts's
+		// owned require of the file goes to the untagged marker, whose key the
+		// hook serves as a re-export of the plain path's record
+		// (untaggedKeyReexport), while that record waits: the require must end
+		// as the control's native require of a module that waits does
+		// (nativePendingRequireOutcome). Once both loads settled, the same
+		// require must get version 1's record, with that record's own default
+		// export or none, and evaluate nothing. Both fixtures run before the
+		// one check.
+		// Predicted at the member head: fails at its one check. In I121, the
+		// pending require throws a SyntaxError where the control gets the
+		// refusal: require.cache lists no record of the plain path while it
+		// waits, so serveReexport reads the edited file on disk, which has a
+		// default export, and writes `export { default } from` a record that
+		// has none. In I121-removed the pending require gets the refusal, and
+		// the require once both loads settled gets the marked key's re-export,
+		// written from the edited file, with no default export, where Bun keeps
+		// that re-export; where Bun drops it, the hook writes the re-export
+		// again from the settled record, and that fixture passes.
+		// Predicted at 2d2c3e339550: fails at its one check: second.ts's
+		// require is Bun's own there, and reaches the plain path's one record,
+		// but the hook that served that record is asynchronous, and Bun refuses
+		// a require of what such a hook serves, also once the record settled.
+		// Predicted at d23523483a7a: passes: the loader there binds the require
+		// of tagged modules only, so second.ts's require is Bun's own, and
+		// reaches the plain path's one record, which a synchronous hook served:
+		// the refusal while the record waits, then version 1's record.
+		it("gives the later load's owned require of the file the outcome that native require gives a module that waits, then the waiting record with that record's own default export or none, evaluating nothing, after an edit adds or removes the file's default export", async () => {
+			const recordObject = "index.ts's load's pkg-f/index.ts object";
+			/** What second.ts's owned require of pkg-f/index.ts got while the plain path's record waited and once both loads settled, and what it must get, by fixture. */
+			const got: Record<string, unknown> = {};
+			const expected: Record<string, unknown> = {};
+			for (const [fixtureId, firstHasDefault] of [
+				["I121", false],
+				["I121-removed", true],
+			] as const) {
+				// The control: host code's require of a file after the same edit, while its native import of the file waits.
+				const nativePending = await nativePendingRequireOutcome(`${fixtureId}-control`, firstHasDefault);
+				const dir = await fs.realpath(await writePackage(heldPackageTargetFiles(fixtureId, firstHasDefault)));
+				const target = path.join(dir, "node_modules/pkg-f/index.ts");
+				// index.ts's reload: false load evaluates the file's plain path, version 1, which holds at its top-level await.
+				const { result: first, added: byFirst } = await counting(fixtureId, () =>
+					holdLoad(fixtureId, path.join(dir, "index.ts"), loadUntaggedRecord),
+				);
+				let bySecond: string[];
+				let pending: string;
+				let byPending: string[];
+				let second: Record<string, unknown>;
+				try {
+					// The edit gives the file the default export that it had not, or takes away the one it had.
+					await editFile(target, esmFileWithDefault(fixtureId, "v2", !firstHasDefault));
+					// second.ts's reload: false walk is the first to count the file as the extension's own; its load holds at second.ts's own await.
+					const { result: held, added } = await counting(fixtureId, () =>
+						holdLoad(`${fixtureId}-second`, path.join(dir, "second.ts"), loadUntaggedRecord),
+					);
+					bySecond = added;
+					try {
+						// second.ts's owned require of the file while the plain path's record waits.
+						({ result: pending, added: byPending } = await counting(fixtureId, async () =>
+							callOutcome(() => requireTargetAfterLoad(held.pending)),
+						));
+					} finally {
+						held.release();
+						second = await held.settled;
+					}
+				} finally {
+					first.release();
+					await first.settled;
+				}
+				// second.ts's owned require of the file once both loads settled.
+				const { result: required, added: byRequire } = await counting(fixtureId, () =>
+					reachOutcome(() => requireTargetAfterLoad(second)),
+				);
+				got[fixtureId] = {
+					pendingRequire: pending,
+					evaluations: {
+						firstLoad: byFirst.length,
+						secondLoad: bySecond.length,
+						pendingRequire: byPending.length,
+						requireAfterSettled: byRequire.length,
+					},
+					requireAfterSettled: reachedExports(required, { [recordObject]: first.pending.obj }),
+				};
+				expected[fixtureId] = {
+					pendingRequire: nativePending,
+					evaluations: { firstLoad: 1, secondLoad: 0, pendingRequire: 0, requireAfterSettled: 0 },
+					requireAfterSettled: recordExports(recordObject, firstHasDefault),
+				};
+			}
+			expect(
+				got,
+				"R1, a load-owned require gets native require's refusal while its target's top-level await waits, and the load's record once it settled: second.ts's owned require of pkg-f/index.ts while index.ts's load's record of it waits must end as native require ends for a module that waits, and once both loads settled must get that record of version 1, with its own default export or none, and evaluate nothing",
+			).toEqual(expected);
 		});
 	});
 });
