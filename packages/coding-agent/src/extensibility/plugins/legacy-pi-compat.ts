@@ -3937,8 +3937,14 @@ function isUntaggedGraphCommonJs(modulePath: string): boolean {
  * its plain path, if Bun holds one, so that the next reach of the path calls
  * the hook again and gets its re-export instead of a record that code outside
  * every graph made of the path before (host code's `require` of it). It keeps
- * the entry where a load reaches that path itself ({@link plainPathModules}).
- * A module that already bound the earlier record keeps it.
+ * the entry where a load reaches that path itself ({@link plainPathModules}),
+ * and where the hook evaluated the path's record before any walk counted the
+ * file as an extension's own ({@link untaggedEvaluationKeys}): a reach of the
+ * path by host code, or by a shared module that a walk which counts the file
+ * as a package dependency prepared. The file then joins
+ * {@link plainPathModules}, and that record is its untagged record, which the
+ * marked key re-exports. A module that already bound the earlier record
+ * keeps it.
  */
 const ownGraphModules = new Set<string>();
 
@@ -3948,7 +3954,10 @@ const ownGraphModules = new Set<string>();
  * and that the walk's load leaves untagged. That load's rewrite writes the
  * file's plain key in each untagged reach of it, and the load's owned
  * `require` of it goes to the plain path ({@link graphRequireCall}). A walk
- * adds its files before its load's import starts, and none leaves.
+ * adds its files before its load's import starts, and none leaves. A file
+ * whose plain path's record the hook evaluated before any walk counted the
+ * file as an extension's own joins too, when the first walk that does
+ * prepares its load ({@link ensureExtensionGraphHook}): that record stays.
  *
  * The plain path of a file here never re-exports a load's tagged record: it
  * is an untagged record of the file, and for a file that is in
@@ -3984,9 +3993,9 @@ const plainPathModules = new Set<string>();
  * keeps that record ({@link adoptNativePlainPathRecord}). For a file in both
  * {@link plainPathModules} and {@link ownGraphModules}, the other key
  * re-exports this one, so every untagged reach of the file shares one
- * record, that native one included. When the loader deletes the plain path's
- * record as a file first joins {@link ownGraphModules}, it deletes a
- * `"plain"` entry too ({@link ensureExtensionGraphHook}).
+ * record, that native one included. When a file with a `"plain"` entry first
+ * joins {@link ownGraphModules}, the loader keeps the plain path's record and
+ * adds the file to {@link plainPathModules} ({@link ensureExtensionGraphHook}).
  */
 const untaggedEvaluationKeys = new Map<string, "plain" | "marked">();
 
@@ -5481,7 +5490,10 @@ function installExtensionGraphHook(entryRealPath: string, modulePaths: ReadonlyS
  * and each file of the walk's own set joins {@link ownGraphModules}; an ES
  * module that joins for the first time loses the `require.cache` entry of its
  * plain path, unless it is in {@link plainPathModules}, where a native record
- * of the path becomes its untagged record ({@link adoptNativePlainPathRecord}).
+ * of the path becomes its untagged record ({@link adoptNativePlainPathRecord}),
+ * or the hook evaluated that path's record before
+ * ({@link untaggedEvaluationKeys}), when the file joins
+ * {@link plainPathModules} and that record stays as its untagged record.
  * Each ES module of the graph that the walk does not count as an extension's
  * own and the load leaves untagged joins {@link plainPathModules}; one that
  * joins for the first time loses that entry if the hook served its plain path
@@ -5594,7 +5606,14 @@ async function ensureExtensionGraphHook(
 			adoptNativePlainPathRecord(realPath);
 			continue;
 		}
-		if (untaggedEvaluationKeys.get(realPath) === "plain") untaggedEvaluationKeys.delete(realPath);
+		// The hook evaluated the plain path's record while no walk counted the
+		// file as an extension's own, for host code or for a shared module that
+		// a walk which counts it as a package dependency prepared: that record
+		// stays as the file's untagged record, which the marked key re-exports.
+		if (untaggedEvaluationKeys.get(realPath) === "plain") {
+			plainPathModules.add(realPath);
+			continue;
+		}
 		setPlainPathRecord(realPath, undefined);
 	}
 	// Each ES module's walk-time source waits for the first `onLoad` of the path
@@ -5654,12 +5673,14 @@ async function ensureExtensionGraphHook(
  * untagged marker of its kind ({@link GraphSpecifierTags.marks}): a CommonJS
  * file's `require.cache` key shows `?omp-untagged-commonjs`, and such an ES
  * module shows `?omp-untagged` in its `import.meta.url` and its stack frames,
- * unless its plain path's record came first, one that a load whose walk
- * counts it as a package dependency reached, or one that Bun made before any
- * hook served the file and that such a walk keeps, as its plain path and the
- * marked key are then one record ({@link untaggedKeyReexport},
- * {@link adoptNativePlainPathRecord}); where no load writes its plain key,
- * its plain path re-exports a load's record ({@link serveOwnModulePlainPath}).
+ * unless its plain path's record came first: one that a load whose walk
+ * counts it as a package dependency reached, one that the hook made before
+ * any walk counted the file as an extension's own, or one that Bun made
+ * before any hook served the file and that a walk which counts the file as a
+ * package dependency keeps, as its plain path and the marked key are then
+ * one record ({@link untaggedKeyReexport}, {@link adoptNativePlainPathRecord});
+ * otherwise, where no load writes its plain key, its plain path re-exports a
+ * load's record ({@link serveOwnModulePlainPath}).
  */
 export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
