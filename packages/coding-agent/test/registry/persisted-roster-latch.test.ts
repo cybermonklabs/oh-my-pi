@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import type { BunFile } from "bun";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
 /** Latch-cache bound enforced by `ensurePersistedRoster` (see MAX_PERSISTED_ROSTER_LATCHES). */
@@ -36,16 +36,24 @@ const SLOW = `${header("slow", { pad: "x".repeat(8 * 1024 * 1024) })}\n`;
 /** A slow transcript that still registers: the oversized record is followed by a `session_init`. */
 const SLOW_WITH_INIT = `${header("slow")}\n${header("pad", { pad: "x".repeat(8 * 1024 * 1024) })}\n${INIT}\n`;
 
-/** Fails (`code`) or holds (`gate`) `fs.promises.stat` on `file` while `active()` holds. */
+/** Fail a storage stat or hold the following descriptor open while `active()` holds. */
 function spyOnStat(file: string, fault: { code?: string; gate?: Promise<void>; active?: () => boolean }): void {
-	const realStat = fsp.stat;
-	vi.spyOn(fs.promises, "stat").mockImplementation((async (target: fs.PathLike) => {
-		if (target === file && (fault.active?.() ?? true)) {
-			if (fault.code) throw Object.assign(new Error(`${fault.code}: ${file}`), { code: fault.code });
-			await fault.gate;
-		}
-		return realStat(target);
-	}) as typeof fs.promises.stat);
+	if (fault.code) {
+		const stat = FileSessionStorage.prototype.statSync;
+		vi.spyOn(FileSessionStorage.prototype, "statSync").mockImplementation(function (target) {
+			if (target === file && (fault.active?.() ?? true)) {
+				throw Object.assign(new Error(`${fault.code}: ${file}`), { code: fault.code });
+			}
+			return stat.call(this, target);
+		});
+	}
+	if (fault.gate) {
+		const open = fsp.open;
+		vi.spyOn(fsp, "open").mockImplementation(async (target, flags, mode) => {
+			if (String(target) === file && (fault.active?.() ?? true)) await fault.gate;
+			return open(target, flags, mode);
+		});
+	}
 }
 
 /** Collects unhandled rejections raised until the returned stop function runs. */
@@ -65,11 +73,11 @@ async function roster(files: Record<string, string>) {
 	const at = (file: string) => path.join(dir, file);
 	for (const file in files) await Bun.write(at(file), files[file]);
 	const readdirs: string[] = [];
-	const realReaddir = fsp.readdir;
-	vi.spyOn(fs.promises, "readdir").mockImplementation((async (target: fs.PathLike) => {
-		readdirs.push(String(target));
-		return realReaddir(target, { withFileTypes: true });
-	}) as unknown as typeof fsp.readdir);
+	const list = FileSessionStorage.prototype.listFilesSync;
+	vi.spyOn(FileSessionStorage.prototype, "listFilesSync").mockImplementation(function (dir, pattern) {
+		if (pattern === "*.jsonl") readdirs.push(dir);
+		return list.call(this, dir, pattern);
+	});
 	const registry = new AgentRegistry();
 	return {
 		at,
@@ -107,20 +115,17 @@ describe("persisted roster metadata fault settling", () => {
 		}
 	}, 10_000);
 
-	it("degrades gracefully and stays retryable when the stream and the stat fail together", async () => {
+	it("degrades gracefully and stays retryable when opening a transcript fails", async () => {
 		const r = await roster({ "main.jsonl": `${header("main")}\n`, "main/Worker.jsonl": transcript() });
 		const childFile = r.at("main/Worker.jsonl");
-		spyOnStat(childFile, { code: "EMFILE" });
-		// The stream-open error fires before the stat result is consumed.
-		const realBunFile = Bun.file;
-		vi.spyOn(Bun, "file").mockImplementation((target: string | URL | Uint8Array | ArrayBufferLike | number) => {
-			if (target !== childFile) return realBunFile(target as string | URL);
-			return {
-				exists: async () => false,
-				stream: () => {
-					throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
-				},
-			} as unknown as BunFile;
+		const open = fsp.open;
+		let faults = 0;
+		vi.spyOn(fsp, "open").mockImplementation(async (target, flags, mode) => {
+			if (String(target) === childFile) {
+				faults++;
+				throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+			}
+			return open(target, flags, mode);
 		});
 		const unhandled = captureUnhandledRejections();
 		try {
@@ -128,10 +133,54 @@ describe("persisted roster metadata fault settling", () => {
 			// The failed scan dropped its latch, so a retry re-scans.
 			expect(await r.ensure("main.jsonl")).toBe(r.at("main.jsonl"));
 			expect(r.scans("main.jsonl")).toBe(2);
+			expect(faults).toBe(2);
 		} finally {
 			expect(unhandled()).toEqual([]);
 		}
 	}, 10_000);
+
+	// A transient fault listing the transcripts (the glob over `<root>/*.jsonl`)
+	// or the child directories (the readdir that finds `<root>/Worker/`) must
+	// fail the scan, never read as "nothing there" and settle a roster that is
+	// missing transcripts for the rest of the process.
+	for (const listing of ["transcripts", "child directories"] as const) {
+		it(`retries after one transient fault listing ${listing}`, async () => {
+			const r = await roster({
+				"main.jsonl": `${header("main")}\n`,
+				"main/Worker.jsonl": transcript(),
+				"main/Worker/Worker.Helper.jsonl": transcript("helper"),
+			});
+			const rootFile = r.at("main.jsonl");
+			const childFile = r.at("main/Worker.jsonl");
+			const grandchildFile = r.at("main/Worker/Worker.Helper.jsonl");
+			const faultDir = rootFile.slice(0, -".jsonl".length);
+			let faults = 0;
+			const eio = () => Object.assign(new Error("transient scan I/O"), { code: "EIO" });
+			if (listing === "transcripts") {
+				const realScanSync = Bun.Glob.prototype.scanSync;
+				vi.spyOn(Bun.Glob.prototype, "scanSync").mockImplementation(function (
+					this: Bun.Glob,
+					options?: Parameters<Bun.Glob["scanSync"]>[0],
+				) {
+					if (typeof options === "object" && options?.cwd === faultDir && faults++ === 0) throw eio();
+					return realScanSync.call(this, options);
+				});
+			} else {
+				const realReaddirSync = fs.readdirSync;
+				vi.spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof fs.readdirSync>) => {
+					if (String(args[0]) === faultDir && faults++ === 0) throw eio();
+					return realReaddirSync(...args);
+				}) as typeof fs.readdirSync);
+			}
+			const registry = new AgentRegistry();
+			await ensurePersistedRoster(registry, rootFile);
+			await ensurePersistedRoster(registry, rootFile);
+
+			expect(faults).toBeGreaterThan(0);
+			expect(registry.get("Worker")?.sessionFile).toBe(childFile);
+			expect(registry.get("Worker.Helper")?.sessionFile).toBe(grandchildFile);
+		}, 10_000);
+	}
 });
 
 describe("persisted roster latch semantics", () => {
@@ -247,6 +296,28 @@ describe("persisted roster latch semantics", () => {
 		expect(r.fileOf("Worker")).toBe(r.at("main/Worker.jsonl"));
 		expect(r.scans("main.jsonl")).toBe(2);
 	}, 10_000);
+
+	// chmod does not restrict root, and Windows has no POSIX mode bits.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"re-scans a root whose transcript directory could not be read",
+		async () => {
+			const r = await roster({ "main.jsonl": `${header("main")}\n`, "main/Worker.jsonl": transcript() });
+			const rootFile = r.at("main.jsonl");
+			const childFile = r.at("main/Worker.jsonl");
+			const dir = rootFile.slice(0, -".jsonl".length);
+			await fs.promises.chmod(dir, 0o000);
+			try {
+				expect(await r.ensure("main.jsonl")).toBe(rootFile);
+				expect(r.registry.get("Worker")).toBeUndefined();
+			} finally {
+				await fs.promises.chmod(dir, 0o755);
+			}
+			await r.ensure("main.jsonl");
+			expect(r.registry.get("Worker")?.sessionFile).toBe(childFile);
+			expect(r.scans("main.jsonl")).toBe(2);
+		},
+		10_000,
+	);
 
 	it("keeps a settled latch valid for a tombstoned transcript", async () => {
 		const r = await roster({

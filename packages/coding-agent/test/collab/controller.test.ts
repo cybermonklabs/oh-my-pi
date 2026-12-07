@@ -19,7 +19,7 @@ import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { CollabController } from "@oh-my-pi/pi-coding-agent/collab/controller";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost, CollabHostStoppedError } from "@oh-my-pi/pi-coding-agent/collab/host";
-import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { COLLAB_PROTO, type CollabFrame, formatCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import * as registry from "@oh-my-pi/pi-coding-agent/collab/registry";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { cfgCollabAutoStart } from "@oh-my-pi/pi-coding-agent/collab/settings";
@@ -27,6 +27,9 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import { FileSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SQL } from "bun";
 import { CfgProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-protocol";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
@@ -952,6 +955,39 @@ describe("CollabController", () => {
 			expect(await hosts()).toMatchObject([{ generation: 2, access: "control" }]);
 		},
 	);
+
+	it("/join refused under session.storage: sql leaves a pending /collab start running", async () => {
+		const { ctx, state } = makeControllerContext();
+		controller = new CollabController(ctx);
+		ctx.collabController = controller;
+		const errors: string[] = [];
+		ctx.showError = message => {
+			errors.push(message);
+		};
+		// A manual start queued behind the session transition: no room yet.
+		const transition = Promise.withResolvers<void>();
+		const waiting = Promise.withResolvers<void>();
+		state.transition = transition.promise;
+		state.transitionWaited = waiting.resolve;
+		const starting = controller.start({ access: "control" });
+		// What main.ts installs for `session.storage: sql`.
+		const client = new SQL("sqlite::memory:");
+		setDefaultSessionStorage(await SqlSessionStorage.create({ client }));
+		try {
+			await waiting.promise;
+			const link = formatCollabLink(RELAY_URL, "refused-room", crypto.getRandomValues(new Uint8Array(32)));
+			await executeBuiltinSlashCommand(`/join ${link}`, { ctx });
+		} finally {
+			setDefaultSessionStorage(new FileSessionStorage());
+			await client.end();
+			state.transition = undefined;
+			transition.resolve();
+		}
+		expect(errors).toEqual([expect.stringMatching(/session\.storage/)]);
+		const room = await starting;
+		expect(controller.host).toBe(room);
+		expect(await registry.listCollabHosts({ dir: tmp })).toMatchObject([{ generation: 1, access: "control" }]);
+	});
 
 	it("keeps a manual control upgrade when a session rotation overlaps its predecessor stop", async () => {
 		const { state, controller } = await autoStarted("view");

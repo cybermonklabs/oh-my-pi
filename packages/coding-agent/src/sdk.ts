@@ -3154,6 +3154,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			parentPrefix: options.parentTaskPrefix,
 			// A subagent's artifacts dir is its root's; its own children are written beside its session file.
 			getSessionFile: () => sessionManager.getSessionFile(),
+			storage: sessionManager.getStorage(),
 		});
 
 		const nativeJudgeAbsence = await startupCatalog;

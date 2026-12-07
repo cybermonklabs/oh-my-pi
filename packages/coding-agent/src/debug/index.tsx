@@ -246,6 +246,7 @@ export class DebugTools {
 				const cpuProfile = await session.stop();
 				return createReportBundle({
 					sessionFile: this.#host.sessionManager.getSessionFile(),
+					storage: this.#host.sessionManager.getStorage(),
 					settings: this.#resolvedSettings(),
 					rawSseText: this.#rawSseText(),
 					cpuProfile,
@@ -279,6 +280,7 @@ export class DebugTools {
 			const result = await this.#working("Creating report bundle…", () =>
 				createReportBundle({
 					sessionFile: this.#host.sessionManager.getSessionFile(),
+					storage: this.#host.sessionManager.getStorage(),
 					settings: this.#resolvedSettings(),
 					rawSseText: this.#rawSseText(),
 				}),
@@ -296,6 +298,7 @@ export class DebugTools {
 				setLabel("Creating report bundle…");
 				return createReportBundle({
 					sessionFile: this.#host.sessionManager.getSessionFile(),
+					storage: this.#host.sessionManager.getStorage(),
 					settings: this.#resolvedSettings(),
 					rawSseText: this.#rawSseText(),
 					memoryStats,

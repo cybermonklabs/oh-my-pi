@@ -24,6 +24,8 @@ import {
 } from "../session/session-listing";
 import { sessionDirForCwd } from "../session/session-paths";
 import { localMinute, type TimeWindow } from "../session/time-window";
+import { visitEntriesFromFileStream } from "../session/session-loader";
+import { defaultSessionStorage, FileSessionStorage } from "../session/session-storage";
 import { syncTranscripts } from "../daemon/modules/transcripts";
 import {
 	indexedMessageCounts,
@@ -336,6 +338,17 @@ async function countSessionMessages(file: string, size: number, mtimeMs: number)
 	const cached = messageCountCache.get(file);
 	if (cached && cached.size === size && cached.mtimeMs === mtimeMs) return cached.count;
 	let count = 0;
+	const storage = defaultSessionStorage();
+	if (!(storage instanceof FileSessionStorage)) {
+		await visitEntriesFromFileStream(
+			file,
+			entry => {
+				if (entry.type === "message") count++;
+			},
+			{ storage },
+		);
+		return count;
+	}
 	// The previous chunk's last bytes, so a record line split across chunks still matches once.
 	let carry: Buffer = Buffer.from("\n");
 	for await (const chunk of Bun.file(file).stream()) {

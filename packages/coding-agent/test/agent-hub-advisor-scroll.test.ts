@@ -3,7 +3,7 @@
  * Transcript components carry their own 1-column pad, so the viewer must not add a second one
  * (the reported "title shift"). Also covers scrolling, local tailing, and remote polling.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -51,6 +51,16 @@ const LONG = `${HEADER}${userLine("u0", "PROMPTMARKER")}${Array.from({ length: 4
 ).join("")}`;
 
 const cleanups: (() => void)[] = [];
+let reads: Mock<typeof agentTranscriptSource.readFrom>;
+
+/** Await source reads and the model continuations they schedule, including a rebuild after a sentinel mismatch. */
+async function settleReads(): Promise<void> {
+	for (let index = 0; index < reads.mock.results.length; index++) {
+		await Promise.resolve(reads.mock.results[index]!.value).catch(() => {});
+	}
+	await Promise.resolve();
+	await Promise.resolve();
+}
 
 function localFile(content: string): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adv-view-"));
@@ -126,17 +136,19 @@ describe("AgentTranscriptViewer", () => {
 	afterAll(() => resetSettingsForTest());
 	beforeEach(() => {
 		vi.useFakeTimers();
+		reads = vi.spyOn(agentTranscriptSource, "readFrom");
 	});
 
 	afterEach(() => {
-		// A leaked fs spy would make the next test's sync first load recurse and fail.
+		// A leaked transcript-source spy would feed the next test's reads stale stubs.
 		vi.restoreAllMocks();
 		for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 		vi.useRealTimers();
 	});
 
-	it("aligns the title and body content on the same gutter", () => {
+	it("aligns the title and body content on the same gutter", async () => {
 		const viewer = openViewer(localFile(LONG));
+		await settleReads();
 		scrollTop(viewer);
 		const rendered = lines(viewer);
 		const title = rendered.find(l => l.includes("Agent Hub"));
@@ -149,18 +161,20 @@ describe("AgentTranscriptViewer", () => {
 	it.each([
 		["without usage", undefined],
 		["with tokens but no cost", { input: 1, output: 2 }],
-	])("shows a synthetic assistant reply %s", (_label, usage) => {
+	])("shows a synthetic assistant reply %s", async (_label, usage) => {
 		const viewer = openViewer(localFile(HEADER + assistantLine("a0", "SYNTHETICREPLY", usage)));
+		await settleReads();
 		scrollTop(viewer);
 		expect(text(viewer)).toContain("SYNTHETICREPLY");
 	});
 
-	it("collapses synthetic advisor inputs on cold open and expands their body on ctrl+o", () => {
+	it("collapses synthetic advisor inputs on cold open and expands their body on ctrl+o", async () => {
 		// A body far larger than the viewport must not be laid out until ctrl+o.
 		const body = Array.from({ length: 500 }, (_, i) => `- SYNTHBODYMARKER line ${i}`).join("\n");
 		const viewer = openViewer(
 			localFile(`${HEADER}${userLine("u0", `Session update\n\n${body}`)}${assistantLine("a0", "Advice.")}`),
 		);
+		await settleReads();
 		scrollTop(viewer);
 		const collapsed = lines(viewer);
 		expect(collapsed.join("\n")).not.toContain("SYNTHBODYMARKER");
@@ -171,8 +185,9 @@ describe("AgentTranscriptViewer", () => {
 		expect(text(viewer)).toContain("SYNTHBODYMARKER");
 	});
 
-	it("scrolls the visible window with g", () => {
+	it("scrolls the visible window with g", async () => {
 		const viewer = openViewer(localFile(LONG));
+		await settleReads();
 		const atBottom = text(viewer);
 		viewer.handleInput("g");
 		const atTop = text(viewer);
@@ -180,9 +195,10 @@ describe("AgentTranscriptViewer", () => {
 		expect(atBottom).not.toContain("PROMPTMARKER");
 	});
 
-	it("clears stale content when the transcript file is deleted while open", () => {
+	it("clears stale content when the transcript file is deleted while open", async () => {
 		const file = localFile(LONG);
 		const viewer = openViewer(file);
+		await settleReads();
 		scrollTop(viewer);
 		expect(text(viewer)).toContain("PROMPTMARKER");
 		removeSyncWithRetries(file);
@@ -190,43 +206,46 @@ describe("AgentTranscriptViewer", () => {
 		expect(text(viewer)).not.toContain("PROMPTMARKER");
 	});
 
-	it("tails appended local transcript bytes without rereading the whole file", () => {
+	it("tails appended local transcript bytes without rereading the whole file", async () => {
 		const file = localFile(`${LONG}${userLine("tail-before", "BEFORETAIL")}`);
 		const viewer = openViewer(file);
+		await settleReads();
+		reads.mockClear();
 		viewer.render(80);
-		const readFileSpy = vi.spyOn(fs, "readFileSync");
 		fs.appendFileSync(file, userLine("tail-after", "TAILMARKER"));
 		vi.advanceTimersByTime(250);
+		await settleReads();
 		expect(text(viewer)).toContain("TAILMARKER");
-		expect(readFileSpy).not.toHaveBeenCalled();
+		expect(reads.mock.calls.some(([, offset]) => offset > 0)).toBe(true);
+		expect(reads.mock.calls.every(([, offset, maxBytes]) => offset > 0 || maxBytes !== undefined)).toBe(true);
 	});
 
-	it("anchors the tail cursor to bytes actually read so a stat/read growth race never duplicates rows", () => {
+	it("anchors the tail cursor to bytes actually read so a stat/read growth race never duplicates rows", async () => {
 		const file = localFile(`${HEADER}${userLine("base", "BASEMARK")}`);
 		// A stale stat plus a read that appends in between: the tail cursor must record
 		// `data.byteLength`, not the pre-race `stat.size`, so the next poll doesn't replay it.
-		const baselineStat = fs.statSync(file);
-		const realStatSync = fs.statSync.bind(fs);
-		const realReadFileSync = fs.readFileSync.bind(fs);
+		const baselineStat = agentTranscriptSource.stat(file);
+		const realStat = agentTranscriptSource.stat;
+		const realReadFrom = agentTranscriptSource.readFrom;
 		let raceArmed = true;
-		const statSpy = vi.spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike, opts?: fs.StatOptions) => {
-			if (raceArmed && String(p) === file && !opts) return baselineStat;
-			return realStatSync(p as string, opts as fs.StatSyncOptions);
-		}) as typeof fs.statSync);
-		const readSpy = vi.spyOn(fs, "readFileSync").mockImplementation(((p: fs.PathOrFileDescriptor, opts?: unknown) => {
-			if (raceArmed && String(p) === file) {
+		const statSpy = vi
+			.spyOn(agentTranscriptSource, "stat")
+			.mockImplementation(p => (raceArmed && p === file ? baselineStat : realStat(p)));
+		reads.mockImplementation((p, offset, maxBytes) => {
+			if (raceArmed && p === file) {
 				fs.appendFileSync(file, userLine("race", "RACEMARK"));
 				raceArmed = false;
 			}
-			return realReadFileSync(p, opts as Parameters<typeof fs.readFileSync>[1]);
-		}) as typeof fs.readFileSync);
+			return realReadFrom(p, offset, maxBytes);
+		});
 
 		const viewer = openViewer(file);
+		await settleReads();
 		viewer.render(80);
 		statSpy.mockRestore();
-		readSpy.mockRestore();
 		fs.appendFileSync(file, userLine("tail", "TAILMARK"));
 		vi.advanceTimersByTime(250);
+		await settleReads();
 		const body = text(viewer);
 		expect(body).toContain("BASEMARK");
 		expect(body).toContain("TAILMARK");
@@ -237,44 +256,50 @@ describe("AgentTranscriptViewer", () => {
 		const file = localFile(`${LONG}${userLine("same", "OLDMARKER")}`);
 		const original = fs.statSync(file);
 		const viewer = openViewer(file);
+		await settleReads();
+		reads.mockClear();
 		expect(text(viewer)).toContain("OLDMARKER");
 		fs.writeFileSync(file, `${LONG}${userLine("same", "NEWMARKER")}`);
 		fs.utimesSync(file, original.atime, original.mtime);
-		const readFile = vi.spyOn(fs.promises, "readFile");
 		vi.advanceTimersByTime(250 * 5);
-		expect(readFile).toHaveBeenCalledTimes(1);
-		await readFile.mock.results[0]!.value;
-		await settleRemoteRefresh();
+		await settleReads();
+		expect(reads.mock.calls.filter(([, offset, maxBytes]) => offset === 0 && maxBytes === undefined)).toHaveLength(1);
 		expect(text(viewer)).toContain("NEWMARKER");
+		expect(text(viewer)).not.toContain("OLDMARKER");
 	});
 
-	it("preserves a partial trailing line through the full rebuild so the completion lands on the next poll", () => {
+	it("preserves a partial trailing line through the full rebuild so the completion lands on the next poll", async () => {
 		const file = localFile(`${HEADER}${userLine("a0", "FIRSTMARK")}${userLine("a1", "PARTIALMARK").trimEnd()}`);
 		const viewer = openViewer(file);
+		await settleReads();
 		expect(text(viewer)).toContain("FIRSTMARK");
 		expect(text(viewer)).not.toContain("PARTIALMARK");
 		// The completing newline must surface the buffered entry, not drop it as a fragment.
 		fs.appendFileSync(file, "\n");
 		vi.advanceTimersByTime(250);
+		await settleReads();
 		expect(text(viewer)).toContain("PARTIALMARK");
 	});
 
-	it("does not let a poll throw when the file is unlinked between stat and the sentinel read", () => {
+	it("keeps the transcript and retries when a read fails after the stat", async () => {
 		const file = localFile(LONG);
-		const realStat = fs.statSync(file);
-		// The constructor's first refresh runs with real fs and populates state.
-		openViewer(file);
-		vi.spyOn(fs, "statSync").mockImplementation(((p: fs.PathLike) => {
-			if (String(p) !== file) throw new Error("unexpected stat");
-			return { ...realStat, size: realStat.size + 200, mtimeMs: realStat.mtimeMs + 10 };
-		}) as typeof fs.statSync);
-		vi.spyOn(fs, "openSync").mockImplementation(((p: fs.PathLike) => {
-			if (String(p) !== file) throw new Error("unexpected open");
-			const error = new Error("ENOENT: no such file or directory, open") as NodeJS.ErrnoException;
-			error.code = "ENOENT";
-			throw error;
-		}) as typeof fs.openSync);
-		expect(() => vi.advanceTimersByTime(250)).not.toThrow();
+		const realStat = agentTranscriptSource.stat(file);
+		const viewer = openViewer(file);
+		await settleReads();
+		vi.spyOn(agentTranscriptSource, "stat").mockReturnValue({
+			size: realStat.size + 200,
+			mtimeMs: realStat.mtimeMs + 10,
+		});
+		reads.mockRejectedValue(Object.assign(new Error("transcript vanished"), { code: "ENOENT" }));
+		reads.mockClear();
+		vi.advanceTimersByTime(250);
+		await settleReads();
+		expect(text(viewer)).toContain("Reviewing step 39.");
+		const firstPoll = reads.mock.calls.length;
+		expect(firstPoll).toBeGreaterThan(0);
+		vi.advanceTimersByTime(250);
+		await settleReads();
+		expect(reads.mock.calls.length).toBeGreaterThan(firstPoll);
 	});
 
 	it("clears the remote loading placeholder after a header-only first fetch", async () => {

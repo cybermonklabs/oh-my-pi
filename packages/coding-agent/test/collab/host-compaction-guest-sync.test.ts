@@ -16,8 +16,14 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TOOL_EXECUTION_START_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { tryAcquireSessionLease } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	setDefaultSessionStorage,
+	tryAcquireSessionLease,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { defer, guestContext, hostContext, runDeferred, startHost, until } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
@@ -234,5 +240,44 @@ describe("collab host → guest: entries linked past entries guests never receiv
 		const session = await joinedGuest(manager);
 		await until(() => session.sessionManager.getEntry("m1") !== undefined, "guest never received m1");
 		expect(contextView(session.messages)).toEqual([{ role: "user", content: "under the cycle" }]);
+	});
+});
+
+describe("collab guest under session.storage: sql", () => {
+	it("refuses to join instead of activating an empty replica, leaving the local session in place", async () => {
+		const hostManager = SessionManager.inMemory();
+		hostManager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		hostManager.appendMessage(createAssistantMessage("reply"));
+		const host = await startHost(hostContext({ sessionManager: hostManager }));
+
+		// What main.ts installs for `session.storage: sql`: the guest's SessionManager reads through it.
+		const client = new SQL("sqlite::memory:");
+		setDefaultSessionStorage(await SqlSessionStorage.create({ client }));
+		defer(async () => {
+			setDefaultSessionStorage(new FileSessionStorage());
+			await client.end();
+		});
+		const dir = TempDir.createSync("@pi-collab-guest-sql-");
+		const manager = SessionManager.create(dir.path(), dir.path());
+		const agent = new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } });
+		const session = new AgentSession({
+			agent,
+			sessionManager: manager,
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
+		const guest = new CollabGuestLink(guestContext({ sessionManager: manager, session }));
+		defer(async () => {
+			await guest.leave("test cleanup").catch(() => {});
+			await session.dispose().catch(() => {});
+			await dir.remove().catch(() => {});
+		});
+		const localFile = session.sessionManager.getSessionFile();
+
+		// The replica is written as a local file the SQL storage cannot load: joining would
+		// swap the guest onto an empty session instead of the host's transcript.
+		await expect(guest.join(host.link)).rejects.toThrow(/session\.storage/);
+		expect(session.sessionManager.getSessionFile()).toBe(localFile);
+		expect(session.messages).toHaveLength(0);
 	});
 });

@@ -86,16 +86,19 @@ describe("SessionManager + RedisSessionStorage", () => {
 	});
 
 	it("does not count a session as resumable while its Redis removal is in flight", async () => {
-		// remove() deletes the file key before the metadata HDEL; an exit-time resume hint read
-		// while the HDEL is stalled would advertise a session whose content is already gone.
+		// The removal script has run on the server but its reply has not arrived; an exit-time
+		// resume hint read meanwhile would advertise a session whose content is already gone.
 		const redis = createFakeRedis();
 		const hdelStarted = Promise.withResolvers<void>();
 		const allowHdel = Promise.withResolvers<void>();
-		const hdel = redis.hdel.bind(redis);
-		redis.hdel = async (key, ...fields) => {
-			hdelStarted.resolve();
-			await allowHdel.promise;
-			return hdel(key, ...fields);
+		const send = redis.send.bind(redis);
+		redis.send = async (command, args) => {
+			const result = await send(command, args);
+			if (args[0]?.includes("OMP_REMOVE")) {
+				hdelStarted.resolve();
+				await allowHdel.promise;
+			}
+			return result;
 		};
 		const { storage, sessionDir } = await setup("removing", redis);
 		const { manager, sessionFile } = await createOnDisk(storage, sessionDir);
@@ -112,12 +115,15 @@ describe("SessionManager + RedisSessionStorage", () => {
 	});
 
 	it("keeps a session unconfirmed after a Redis removal fails past its file delete", async () => {
-		// remove() deletes the file key, then the metadata HDEL rejects: the rollback restores the
-		// index entry, but the content is gone, so an exit-time resume hint must not offer it.
+		// The script deleted the session, then its reply was lost. The local rollback
+		// cannot advertise the restored index entry as a durable transcript.
 		const { redis, storage, sessionDir } = await setup("failed-removal");
 		const { manager, sessionFile } = await createOnDisk(storage, sessionDir);
-		redis.hdel = async () => {
-			throw new Error("connection lost");
+		const send = redis.send.bind(redis);
+		redis.send = async (command, args) => {
+			const result = await send(command, args);
+			if (args[0]?.includes("OMP_REMOVE")) throw new Error("connection lost");
+			return result;
 		};
 
 		await expect(manager.dropSession(sessionFile)).rejects.toThrow("connection lost");

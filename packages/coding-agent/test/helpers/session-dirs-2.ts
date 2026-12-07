@@ -63,6 +63,43 @@ export function createFakeRedis(): FakeRedis {
 				getHash(keys[1]).set(argv[0], argv[2]);
 				return 1;
 			}
+			if (script.includes("OMP_MOVE")) {
+				const moveErr = failures.get("rename");
+				failures.delete("rename");
+				if (moveErr) throw moveErr;
+				const [srcKey, dstKey, metaKey, titleKey] = keys;
+				const [src, dst, mtimeMs, noReplace] = argv;
+				if (noReplace === "1" && strings.has(dstKey)) return 0;
+				if (!strings.has(srcKey)) throw new Error("ERR no such key");
+				strings.set(dstKey, strings.get(srcKey)!);
+				if (srcKey !== dstKey) strings.delete(srcKey);
+				getHash(metaKey).delete(src);
+				getHash(metaKey).set(dst, mtimeMs);
+				const title = getHash(titleKey).get(src);
+				getHash(titleKey).delete(src);
+				if (title !== undefined) getHash(titleKey).set(dst, title);
+				else getHash(titleKey).delete(dst);
+				return 1;
+			}
+			if (script.includes("OMP_REMOVE")) {
+				const delErr = failures.get("del");
+				failures.delete("del");
+				if (delErr) throw delErr;
+				const [metaKey, titleKey] = keys;
+				const [filePrefix, pattern, ...paths] = argv;
+				if (pattern) {
+					const keyPrefix = pattern.slice(0, -1).replace(/\\(.)/g, "$1");
+					for (const key of strings.keys()) {
+						if (key.startsWith(keyPrefix)) paths.push(key.slice(filePrefix.length));
+					}
+				}
+				for (const filePath of paths) {
+					strings.delete(filePrefix + filePath);
+					getHash(metaKey).delete(filePath);
+					getHash(titleKey).delete(filePath);
+				}
+				return paths.length;
+			}
 			throw new Error("Unsupported Redis script");
 		}),
 		get: op("get", (key: string) => strings.get(key) ?? null),
@@ -73,19 +110,10 @@ export function createFakeRedis(): FakeRedis {
 		strlen: op("strlen", (key: string) => Buffer.byteLength(strings.get(key) ?? "", "utf-8")),
 		set: op("set", (key: string, value: string) => void strings.set(key, value)),
 		append: op("append", appendTo),
-		del: op("del", (...keys: string[]) => keys.filter(k => strings.delete(k)).length),
-		rename: op("rename", (src: string, dst: string) => {
-			const value = strings.get(src);
-			if (value === undefined) throw new Error("ERR no such key");
-			strings.set(dst, value);
-			strings.delete(src);
-		}),
 		scan: op("scan", (_cursor: string, ...rest: string[]): [string, string[]] => {
-			const prefix = rest[rest.indexOf("MATCH") + 1].replace(/\*$/, "");
+			const prefix = rest[rest.indexOf("MATCH") + 1].replace(/\*$/, "").replace(/\\(.)/g, "$1");
 			return ["0", [...strings.keys()].filter(k => k.startsWith(prefix))];
 		}),
-		hset: op("hset", (key: string, field: string, value: string) => void getHash(key).set(field, value)),
 		hgetall: op("hgetall", (key: string) => Object.fromEntries(hashes.get(key) ?? [])),
-		hdel: op("hdel", (key: string, ...fields: string[]) => fields.filter(f => hashes.get(key)?.delete(f)).length),
 	};
 }

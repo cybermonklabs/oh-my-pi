@@ -3,6 +3,7 @@
  * their {@link ResolveContext}/{@link WriteContext} here instead of assembling
  * per-tool literals, so every handler sees the same caller identity.
  */
+import { sessionTreeStorage } from "../session/session-storage";
 import type { ToolSession } from "../tools";
 import { owningSessionId } from "../tools/session-id";
 import { getExperimentalContextSession } from "../tools/context-notes";
@@ -55,6 +56,7 @@ export function sessionResolveContext(
 		signal: options.signal,
 		elicit: options.elicit,
 		sessionFile: session.getSessionFile() ?? undefined,
+		storage: sessionTreeStorage(session),
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
 		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
 		sessionId: owningSessionId(session),

@@ -16,6 +16,7 @@ import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judg
 import type { AgentSession } from "../session/agent-session";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
 import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
+import { assertSessionsOnDisk, STATS_DISK_ONLY_REASON } from "../session/session-storage-config";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -234,6 +235,7 @@ function launchSessionStatsDashboard(
 	args: StatsDashboardArgs,
 	owner: Pick<SlashCommandRuntime, "settings" | "session" | "sessionManager">,
 ) {
+	assertSessionsOnDisk(owner.sessionManager.getStorage(), "/stats", STATS_DISK_ONLY_REASON);
 	const judge = resolveJudge({
 		settings: owner.settings,
 		registry: owner.session.modelRegistry,

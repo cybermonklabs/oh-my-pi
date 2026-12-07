@@ -349,6 +349,7 @@ export interface ToolSession {
 				| "getSessionStorageDirs"
 				| "branchNavigationRevision"
 				| "getRecapJournalPath"
+				| "getStorage"
 			>
 		>;
 	/**
