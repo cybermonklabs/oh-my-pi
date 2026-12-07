@@ -703,16 +703,22 @@ mod tests {
 	/// ends it before the drop returns. No byte is written, since a byte would
 	/// make `r` readable and end the wait on its own; the writer side is read
 	/// with a `poll(2)` for no event, which reports `POLLERR` once the pipe
-	/// has no reader.
+	/// has no reader. The wait for the readiness thread to take the watch
+	/// into its wait is bounded at 10 s.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn closing_a_watched_read_end_gives_its_writer_a_broken_pipe() {
 		let (r, w) = io::pipe().unwrap();
 		let watch = watch(r.as_raw_fd(), READ, Waker::noop()).unwrap();
+		let deadline = Instant::now() + Duration::from_secs(10);
 		while !POLLER.polling.lock().ids.contains(&watch.0) {
 			assert!(
 				POLLER.entries.lock().iter().any(|e| e.id == watch.0),
 				"the reader of an empty pipe was ready"
+			);
+			assert!(
+				Instant::now() < deadline,
+				"the readiness thread's wait did not take in the watch on `r` within 10 s"
 			);
 			thread::yield_now();
 		}
