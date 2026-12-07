@@ -21,6 +21,7 @@ import type { DispatchHold, Message, Model } from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
+import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
@@ -304,6 +305,26 @@ const mantleModel = buildModel({
 
 const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "real user" }] };
 
+/**
+ * The V2 compaction request built from the body a normal turn sends: `userItem`
+ * under top-level instructions, with the session's prompt-cache key when a session is given.
+ */
+function v2Request(model: Model, sessionId?: string) {
+	const promptCacheKey = getOpenAIPromptCacheKey({ sessionId });
+	return buildCompactionV2Request(
+		model,
+		{
+			model: model.id,
+			input: [userItem],
+			instructions: "instructions",
+			stream: true,
+			store: false,
+			...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
+		},
+		{ sessionId },
+	);
+}
+
 function compactionStream(): Response {
 	const events = [
 		{ type: "response.output_item.done", output_index: 0, item: { type: "compaction", encrypted_content: "enc" } },
@@ -382,7 +403,7 @@ describe("remote compaction sends only while no probed gate reads closed", () =>
 	});
 
 	test("streaming compaction (V2)", async () => {
-		const request = buildCompactionV2Request(compactionModel, [userItem], "instructions", { sessionId: "s" });
+		const request = v2Request(compactionModel, "s");
 		const { closedFirst, sentClosed } = await closeAtEachDepth(probedGate, (hold, onWire) =>
 			requestCompactionV2Streaming(compactionModel, "test-key", request, undefined, {
 				beforeDispatch: hold,
@@ -418,7 +439,7 @@ describe("remote compaction sends only while no probed gate reads closed", () =>
 	});
 
 	test("streaming compaction (V2) on Bedrock Mantle, signed", async () => {
-		const request = buildCompactionV2Request(mantleModel, [userItem], "instructions");
+		const request = v2Request(mantleModel);
 		const { closedFirst, sentClosed } = await withAwsCredentials(() =>
 			closeAtEachDepth(probedGate, (hold, onWire) =>
 				requestCompactionV2Streaming(mantleModel, NO_AUTH_SENTINEL, request, undefined, {
@@ -493,7 +514,7 @@ describe("a Bedrock compaction held where it leaves is not failed by its own tim
 	});
 
 	test("streaming compaction (V2)", async () => {
-		const request = buildCompactionV2Request(mantleModel, [userItem], "instructions");
+		const request = v2Request(mantleModel);
 		const { outcomes, retries } = await holdPastTimeoutAtEachDepth((hold, retried) =>
 			requestCompactionV2Streaming(mantleModel, NO_AUTH_SENTINEL, request, undefined, {
 				beforeDispatch: hold,

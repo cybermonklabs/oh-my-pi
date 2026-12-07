@@ -12,6 +12,7 @@ import {
 	requestRemoteCompaction,
 } from "@oh-my-pi/pi-agent-core/compaction/openai";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -59,6 +60,26 @@ const openAiModel = buildModel({
 }) as Model<"openai-responses">;
 
 const userItem = { type: "message", role: "user", content: [{ type: "input_text", text: "real user" }] };
+
+/**
+ * The V2 compaction request built from the body a normal turn sends: `userItem`
+ * under top-level instructions, with the session's prompt-cache key when a session is given.
+ */
+function v2Request(model: Model, sessionId?: string) {
+	const promptCacheKey = getOpenAIPromptCacheKey({ sessionId });
+	return buildCompactionV2Request(
+		model,
+		{
+			model: model.id,
+			input: [userItem],
+			instructions: "instructions",
+			stream: true,
+			store: false,
+			...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
+		},
+		{ sessionId },
+	);
+}
 
 // The remote-compaction requests fetch on their own and never reach a
 // completion wrapper, so a host that gates its requests (`/pause`) could not
@@ -147,7 +168,7 @@ describe("remote compaction holds every request at the caller's beforeDispatch",
 	test("requestCompactionV2Streaming holds each attempt before its fetch", async () => {
 		const { state, hold, open } = gate();
 		let sent = 0;
-		const request = buildCompactionV2Request(openAiModel, [userItem], "instructions", { sessionId: "session-1" });
+		const request = v2Request(openAiModel, "session-1");
 		const fetch: FetchImpl = async () => {
 			sent++;
 			return sseResponse([
