@@ -28,6 +28,7 @@ import type { UiNode } from "./node";
 import type { Surface } from "./surface";
 import {
 	driverImages,
+	type HistoryFlushOptions,
 	type ReplayOptions,
 	type SelectionMotion,
 	TermBackend,
@@ -41,6 +42,8 @@ import { CURSOR_HIDE } from "./driver/output/ansi";
 import { logger } from "@oh-my-pi/pi-utils";
 import { markExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
 import { type Accessor, type Reactive, signal } from "./reactive";
+
+export { EXIT_FLUSH_MAX_ROWS, type HistoryFlushOptions } from "./term/backend";
 
 /** Configuration of {@link startHost}. */
 export interface HostOptions extends Pick<
@@ -100,6 +103,8 @@ export interface HostOptions extends Pick<
 	 * terminal-only painters lazily so native Tern sessions never load them.
 	 */
 	readonly beforeTerminalRenderer?: () => void;
+	/** Read at a graceful exiting stop; absent, the complete transcript is flushed. */
+	readonly exitFlush?: () => HistoryFlushOptions;
 }
 
 /** A running surface. */
@@ -527,9 +532,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				}
 			},
 			stop() {
-				// Graceful shutdown: the whole transcript goes into terminal history before the terminal is handed back.
+				// A suspend never reaches this exiting-stop policy.
 				try {
-					backend.flush();
+					backend.flush(options.exitFlush?.());
 				} finally {
 					backend.stop();
 				}

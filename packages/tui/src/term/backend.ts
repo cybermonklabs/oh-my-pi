@@ -88,6 +88,15 @@ const SMOOTH_TICK_MS = 1000 / 20;
  */
 export type ScreenMode = "inline" | "fullscreen";
 
+/** Stop-time transcript policy. Older blocks omitted by a cap are not written anywhere. */
+export interface HistoryFlushOptions {
+	/** Keep the newest whole blocks within this many rows, or the newest non-empty block whole. */
+	readonly maxRows?: number;
+}
+
+/** Default cap for a saved session's exit flush. */
+export const EXIT_FLUSH_MAX_ROWS = 2_000;
+
 /** Adjust the active transcript selection from the keyboard. */
 export type SelectionMotion = "left" | "right" | "up" | "down" | "line-start" | "line-end" | "clear";
 
@@ -531,8 +540,8 @@ export class TermBackend {
 	readonly #withContent = new Set<UiNode>();
 	/** Covering or `fittable` dock nodes composed at a fixed height while the dock overflowed, with the block composed (absent: natural). */
 	readonly #dockFit = new WeakMap<UiNode, { readonly height: number; readonly block: Block }>();
-	/** The next frame is the shutdown flush (see {@link flush}). */
-	#flushing = false;
+	/** The stop-time flush in progress; ordinary frames retire only under pressure. */
+	#flushing: HistoryFlushOptions | undefined;
 	/**
 	 * Position of the inline viewport on the normal screen. A fullscreen frame leaves it in place.
 	 * See {@link Pin} for the geometry carried across history rebuilds.
@@ -653,22 +662,25 @@ export class TermBackend {
 	}
 
 	/**
-	 * Graceful shutdown: one last frame writes the whole transcript into
-	 * terminal history (every live `main` block as it is now, settled or not,
-	 * after the ledger a pending replay still owes) and keeps the dock as the
-	 * viewport. A driver that cannot write inline yet (mid-resize) writes it
-	 * when it stops. Call it last, right before {@link stop}.
+	 * Write the live transcript as it is now, including unsettled blocks, before
+	 * stopping. A cap keeps only its newest whole blocks; acknowledgement still
+	 * retires every block. An owed display replay is bounded by the same cap.
 	 */
-	flush(): void {
+	flush(options: HistoryFlushOptions = {}): void {
 		if (!this.#running) return;
 		if (this.#options.screen?.() === "fullscreen" && this.#options.exitTranscript?.() === false) return;
-		// An unwritten batch was never written: the flush batch takes its rows (a replay stays owed).
 		this.#pending = undefined;
-		this.#flushing = true;
+		if (options.maxRows !== undefined && this.#replay) {
+			// The writer still owes the clear paired with this replay. Bound the
+			// replacement itself instead of painting the old ledger first.
+			this.#committed.clear();
+			this.#emitted.clear();
+		}
+		this.#flushing = options;
 		try {
 			this.renderNow();
 		} finally {
-			this.#flushing = false;
+			this.#flushing = undefined;
 		}
 	}
 
@@ -1088,7 +1100,7 @@ export class TermBackend {
 	#compose(): FramePlan {
 		const width = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
-		const flush = this.#flushing;
+		const flush = this.#flushing !== undefined;
 		const hits: { hit: Hit; top: number; left: number }[] = [];
 		let cursor: Cell | null = null;
 
@@ -1247,7 +1259,7 @@ export class TermBackend {
 				: this.#historyTail;
 		if (pending) {
 			for (let i = 0; i < pending.nodes.length; i++) {
-				if (pending.blocks[i]!.rows.length > 0) aboveLive = pending.nodes[i];
+				if ((pending.blocks[i]?.rows.length ?? 0) > 0) aboveLive = pending.nodes[i];
 			}
 			first += pending.nodes.length;
 		}
@@ -1333,6 +1345,31 @@ export class TermBackend {
 			const rows: string[] = ledger ?? [];
 			let last = ledgerLast;
 			let marked = ledgerMarks;
+			const maxRows = this.#flushing?.maxRows;
+			if (maxRows !== undefined) {
+				let from = count;
+				let keptRows = 0;
+				let below: UiNode | undefined;
+				for (let i = count - 1; i >= 0; i--) {
+					const ownRows = Math.max(0, blockAt(i).rows.length - skipAt(i));
+					if (ownRows === 0) continue;
+					const node = main[first + i]!;
+					// Every flush candidate retires, even when the cap omits it.
+					this.#retiring.add(node);
+					const gap = below ? separator(node, below) : 0;
+					const lead = aboveLive && !this.#emitted.has(node) ? separator(aboveLive, node) : 0;
+					if (below && keptRows + ownRows + gap + lead > maxRows) break;
+					keptRows += ownRows + gap;
+					below = node;
+					from = i;
+				}
+				// Skipped blocks join the commit frontier without painting them.
+				for (; live < from; live++) {
+					const node = main[first + live]!;
+					retired.push(node);
+					this.#retiring.add(node);
+				}
+			}
 			// Where the rows of a block this batch continues end in it (0: it continues none): its
 			// earlier rows went out with an earlier batch, so an anchored image spanning that seam
 			// has its first rows only where the screen still holds them (dropped below).
@@ -1364,8 +1401,14 @@ export class TermBackend {
 				if (block.rows.length > skip) {
 					content.push(node);
 					// The separator may depend on whether the block above retires (it just did, in this batch).
-					leads[live] = undefined;
-					for (let i = leadAt(live); i > 0; i--) rows.push("");
+					if (maxRows !== undefined) {
+						const above = last ?? aboveLive;
+						const lead = above && !this.#emitted.has(node) ? separator(above, node) : 0;
+						for (let i = lead; i > 0; i--) rows.push("");
+					} else {
+						leads[live] = undefined;
+						for (let i = leadAt(live); i > 0; i--) rows.push("");
+					}
 					appendRows(block, skip, block.rows.length);
 					if (skip > 0) carriedEnd = rows.length;
 				}
@@ -1373,8 +1416,18 @@ export class TermBackend {
 				this.#retiring.add(node);
 				live++;
 			};
-			// Settled blocks whose every row must leave retire whole; the shutdown flush retires everything.
-			while (live < count && (flush || (live < boundary && final(live)))) retireWhole();
+			if (flush && this.#driver.images?.order) {
+				// Measurements run backwards; the budget must prefer display order.
+				this.#driver.images.order(() => {
+					while (live < count) {
+						releasePaintTree(main[first + live]!);
+						blocks[live] = undefined;
+						retireWhole();
+					}
+				});
+			} else {
+				while (live < count && (flush || (live < boundary && final(live)))) retireWhole();
+			}
 			leads[live] = undefined;
 			// The block the room ends in gives up only the rows that would scroll away: all of a settled
 			// block's rows are final, a streaming one offers its stable head. The rest stays live (a

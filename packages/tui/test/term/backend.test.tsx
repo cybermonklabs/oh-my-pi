@@ -2,13 +2,15 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { createSurface, type Surface, type SurfaceTemplate, settle } from "@oh-my-pi/pi-tui/surface";
-import { TermBackend, type TermBackendOptions } from "@oh-my-pi/pi-tui/term/backend";
+import { driverImages, TermBackend, type TermBackendOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 
 import { Vt } from "../driver-output/vt";
 import { FakeDriver, lines } from "../helpers/ttui1";
+import { PNG_1PX, terminalCapabilities } from "../helpers/Utui1";
 
 /** Backends a test started: stopped, and their surfaces disposed, after it. */
 const started: { backend: TermBackend; surface: Surface }[] = [];
@@ -841,4 +843,263 @@ describe("TermBackend main surface", () => {
 		render();
 		expect(driver.frames.at(-1)!.history).toBeUndefined();
 	});
+});
+
+describe("TermBackend bounded exit flush", () => {
+	it.each([undefined, 7, 10, 240])(
+		"writes the newest whole blocks under a %s-row cap and retires the rest",
+		maxRows => {
+			const hidden = signal(true);
+			const { driver, surface, backend } = mount(
+				() => ({
+					main: Array.from({ length: 60 }, (_, i) => <rows key={`b${i}`} lines={lines(`b${i}r`, 3)} />),
+					layer: () =>
+						hidden() ? (
+							<overlay size="full">
+								<rows lines={["overlay"]} />
+							</overlay>
+						) : undefined,
+				}),
+				{ separator: () => 1 },
+			);
+			backend.flush({ maxRows });
+			const kept = maxRows === 7 || maxRows === 10 ? 2 : 60;
+			const expected = Array.from({ length: kept }, (_, i) => lines(`b${60 - kept + i}r`, 3)).flatMap((rows, i) =>
+				i === 0 ? rows : ["", ...rows],
+			);
+			expect(driver.history).toEqual(expected);
+			expect(surface.main().every(node => backend.retired(node))).toBe(true);
+			hidden.set(false);
+			backend.renderNow();
+			expect(driver.frames.at(-1)?.history).toBeUndefined();
+			expect(driver.history).toEqual(expected);
+		},
+	);
+
+	it("renders no older block beyond the first that fails the cap, including on an unacknowledged retry", () => {
+		const renders = new Map<string, number>();
+		defineRolePainter("rows", "test.flush-count", node => {
+			const key = node.key()!;
+			renders.set(key, (renders.get(key) ?? 0) + 1);
+			return { rows: lines(key, 3) };
+		});
+		const { driver, backend } = mount(
+			() => ({
+				main: Array.from({ length: 60 }, (_, i) => <rows key={`b${i}`} role="test.flush-count" lines={[]} />),
+				layer: (
+					<overlay size="full">
+						<rows lines={["overlay"]} />
+					</overlay>
+				),
+			}),
+			{ separator: () => 1 },
+		);
+		driver.ack = false;
+		backend.flush({ maxRows: 10 });
+		const offered = driver.frames.at(-1)!.history!;
+		backend.flush({ maxRows: 10 });
+		expect(driver.frames.at(-1)!.history!.rows).toEqual(offered.rows);
+		expect([...renders.keys()].sort()).toEqual(["b57", "b58", "b59"]);
+		driver.ack = true;
+		backend.flush({ maxRows: 10 });
+		expect(driver.history).toEqual([...lines("b58", 3), "", ...lines("b59", 3)]);
+	});
+
+	it.each([false, true])("keeps an oversized newest image block whole (oversized=%s)", oversized => {
+		const { driver, backend } = mount(() => ({
+			main: [<rows lines={["older"]} />, <rows lines={IMAGE} />, <rows lines={oversized ? [] : ["tail"]} />],
+			layer: (
+				<overlay size="full">
+					<rows lines={["overlay"]} />
+				</overlay>
+			),
+		}));
+		backend.flush({ maxRows: oversized ? 2 : 3 });
+		expect(driver.frames.at(-1)!.history!.rows).toEqual(oversized ? IMAGE : ["tail"]);
+	});
+
+	it("packs compact rows across empty blocks and the committed history boundary", () => {
+		const tail = signal(false);
+		const { driver, backend, surface } = mount(
+			() => ({
+				main: [
+					<rows key="c-history" lines={["history"]} />,
+					() =>
+						tail()
+							? Array.from({ length: 6 }, (_, i) => [
+									<rows key={`c${i}`} lines={[`c${i}`]} />,
+									<rows key={`empty${i}`} lines={[]} />,
+								]).flat()
+							: [],
+				],
+			}),
+			{ separator: (above, below) => (above.key()?.startsWith("c") && below.key()?.startsWith("c") ? 0 : 1) },
+		);
+		backend.flush();
+		tail.set(true);
+		backend.flush({ maxRows: 3 });
+		expect(driver.history).toEqual(["history", "c3", "c4", "c5"]);
+		expect(surface.main().every(node => backend.retired(node))).toBe(true);
+	});
+
+	it.each(["streaming", "settled"].flatMap(state => [undefined, 9, 11].map(maxRows => ({ state, maxRows }))))(
+		"separates a partly emitted $state head under a $maxRows-row cap",
+		({ state, maxRows }) => {
+			const tail = signal(false);
+			const head = signal(lines("a", 8));
+			const { driver, surface, backend } = mount(
+				() => ({
+					main: [
+						<rows key="a" role="test.image" lines={head} term={{ stable: 8 }} />,
+						<rows key="empty" lines={[]} />,
+						<rows key="b" lines={() => (tail() ? lines("b", 6) : ["t0"])} />,
+						() => (tail() ? <rows key="c" lines={["c0"]} /> : undefined),
+					],
+				}),
+				{ rows: 4, separator: () => 1 },
+			);
+			if (state === "settled") settle(surface.main()[0]!);
+			backend.renderNow();
+			const emitted = [...driver.history];
+			expect(emitted).toEqual(lines("a", 6));
+			tail.set(true);
+			backend.flush({ maxRows });
+			expect(driver.history).toEqual([
+				...emitted,
+				...(maxRows === 9 ? [] : ["a6", "a7"]),
+				"",
+				...lines("b", 6),
+				"",
+				"c0",
+			]);
+		},
+	);
+
+	it("keeps the separator of a fully emitted head across empty blocks and resumes pressure retirement", () => {
+		const tail = signal(false);
+		const after = signal(false);
+		const { driver, surface, backend } = mount(
+			() => ({
+				main: [
+					<rows key="head" role="test.image" lines={["head"]} term={{ stable: 1 }} />,
+					() => (tail() ? [<rows key="empty" lines={[]} />, <rows key="tail" lines={["tail"]} />] : []),
+					() => (after() ? <rows key="after" lines={["after"]} /> : undefined),
+				],
+				dock: <rows lines={["dock"]} />,
+			}),
+			{ rows: 1, separator: () => 1 },
+		);
+		expect(driver.history).toEqual(["head"]);
+		settle(surface.main()[0]!);
+		tail.set(true);
+		backend.flush({ maxRows: 3 });
+		expect(driver.history).toEqual(["head", "", "tail"]);
+		backend.stop();
+		driver.rows = 10;
+		backend.start();
+		backend.renderNow();
+		after.set(true);
+		settle(surface.main().at(-1)!);
+		backend.renderNow();
+		expect(backend.retired(surface.main().at(-1)!)).toBe(false);
+		expect(driver.viewport.filter(Boolean)).toEqual(["after", "dock"]);
+	});
+
+	it("bounds a pending replay instead of rendering the old ledger before the capped tail", () => {
+		const { driver, surface, backend } = mount(() => ({
+			main: Array.from({ length: 30 }, (_, i) => <rows key={`b${i}`} lines={[`b${i}`]} />),
+		}));
+		for (const node of surface.main()) settle(node);
+		backend.renderNow();
+		expect(driver.history).toHaveLength(24);
+		driver.replay();
+		backend.flush({ maxRows: 3 });
+		expect(driver.history).toEqual(["b27", "b28", "b29"]);
+		expect(driver.frames.at(-1)!.history!.kind).toBe("replay");
+	});
+});
+
+describe("TermBackend flush image order", () => {
+	it.each([false, true])("keeps the newest images graphical after reverse measurements (live frame=%s)", liveFrame => {
+		const rowCaps = [undefined, ...Array.from({ length: 28 }, (_, i) => i + 7)];
+		for (const heights of [
+			[1, 2, 3, 4, 5],
+			[5, 4, 3, 2, 1],
+		]) {
+			for (const maxRows of rowCaps) {
+				const capabilities = terminalCapabilities({ images: "kitty", cell: { w: 10, h: 10 } });
+				const driver = new (class extends FakeDriver {
+					readonly images = new TerminalImages({ capabilities: () => capabilities, budget: 2 });
+				})();
+				defineRolePainter("rows", "test.flush-image", (node, cx) => {
+					const height = heights[Number(node.key()!.slice(1))]!;
+					return {
+						rows: cx.images!.rows(
+							{ key: node.key()!, data: PNG_1PX, mime: "image/png", widthPx: 10, heightPx: height * 10 },
+							{ fallback: `[${node.key()}]` },
+						).rows,
+					};
+				});
+				const surface = createSurface(() => ({
+					main: heights.flatMap((height, i) => [
+						<rows key={`L${i}`} lines={[`label-${i}`]} />,
+						<rows key={`I${i}`} role="test.flush-image" lines={[String(height)]} />,
+					]),
+					layer: liveFrame ? undefined : (
+						<overlay size="full">
+							<rows lines={["overlay"]} />
+						</overlay>
+					),
+				}));
+				const backend = new TermBackend({
+					surface,
+					driver,
+					theme: () => PLAIN_THEME,
+					images: driverImages(driver.images, () => capabilities),
+					separator: () => 1,
+				});
+				backend.start();
+				started.push({ backend, surface });
+				driver.ack = false;
+				backend.flush({ maxRows });
+				const first = driver.frames.at(-1)!.history!.rows;
+				backend.flush({ maxRows });
+				expect(driver.frames.at(-1)!.history!.rows).toEqual(first);
+				if (maxRows !== undefined) expect(first.length).toBeLessThanOrEqual(maxRows);
+				const text = first.join("\n");
+				expect(text).not.toContain("[I3]");
+				expect(text).not.toContain("[I4]");
+				if (maxRows === undefined || maxRows >= 29) {
+					for (let i = 0; i < 3; i++) expect(text).toContain(`[I${i}]`);
+					const ids = [...text.matchAll(/\x1b_Ga=p[^\x1b]*\bi=(\d+)/g)].map(match => match[1]);
+					expect(new Set(ids).size).toBe(2);
+				}
+				driver.ack = true;
+				backend.flush({ maxRows });
+				expect(surface.main().every(node => backend.retired(node))).toBe(true);
+			}
+		}
+	});
+});
+
+it("counts a separator that appears only when its predecessor retires against the flush cap", () => {
+	const driver = new FakeDriver();
+	const surface = createSurface(() => ({
+		main: [<rows key="welcome" lines={["welcome"]} />, <rows key="tail" lines={["tail"]} />],
+		layer: (
+			<overlay size="full">
+				<rows lines={["overlay"]} />
+			</overlay>
+		),
+	}));
+	const backend = new TermBackend({
+		surface,
+		driver,
+		theme: () => PLAIN_THEME,
+		separator: above => (above.key() === "welcome" && backend.retired(above) ? 1 : 0),
+	});
+	backend.start();
+	started.push({ backend, surface });
+	backend.flush({ maxRows: 2 });
+	expect(driver.history).toEqual(["tail"]);
 });

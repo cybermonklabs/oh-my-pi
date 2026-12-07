@@ -5,10 +5,13 @@
 ### Added
 
 - `Host.renew()`: the main region shows another document from the next frame on, so Tern starts the view at its end instead of keeping the old reading position on the nodes that replaced the old ones.
+- Added `HostOptions.exitFlush`, `HistoryFlushOptions` and `EXIT_FLUSH_MAX_ROWS` (2,000) to bound an exiting host's transcript flush without truncating blocks ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 
 - Fixed terminal cleanup occasionally hanging or leaving synchronized output active when exiting under a backpressured output stream ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield))
+- Fixed capped shutdown flushes rendering older blocks that will not be written, including when a display replay is pending ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed shutdown flushes preferring older inline images when their row measurements ran out of display order ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.8] - 2026-12-07
 

@@ -428,6 +428,8 @@ import {
 	batch,
 	createRoot,
 	effect,
+	EXIT_FLUSH_MAX_ROWS,
+	type HistoryFlushOptions,
 	type JSXNode,
 	jsx,
 	type KeyEvent,
@@ -1630,6 +1632,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				hardwareCursor: cfgShowHardwareCursor.get(settings),
 				imeSafeCursor: cfgTuiImeSafeCursor.get(settings),
 			});
+		this.shell.exitFlush = () => this.#exitFlush();
 		this.keybindings = KeybindingsManager.inMemory();
 		this.agent = session.agent;
 		this.#version = version;
@@ -6427,6 +6430,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	#abandonClose(): void {
 		this.#isShuttingDown = false;
 		this.#closeAttempt = undefined;
+	}
+
+	/** Unsaved or failed persistence leaves scrollback as the transcript's only complete copy. */
+	#exitFlush(): HistoryFlushOptions {
+		if (
+			this.#teardownFailed ||
+			this.sessionManager.hasPersistenceFailure() ||
+			!this.sessionManager.getSessionId() ||
+			!this.sessionManager.isSessionConfirmedOnDisk()
+		) {
+			return {};
+		}
+		return { maxRows: EXIT_FLUSH_MAX_ROWS };
 	}
 
 	/**

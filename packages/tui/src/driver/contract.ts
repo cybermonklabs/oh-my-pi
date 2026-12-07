@@ -105,6 +105,8 @@ export interface FrameImageSettler {
 	 * images, so the frame must be painted again before it is presented.
 	 */
 	settle(): boolean;
+	/** Re-establish addition order while repainting a shutdown batch in display order. */
+	order?(paint: () => void): void;
 }
 
 /** A rebuilt normal screen may retain the dock position; an ordinary display reset starts fresh. */

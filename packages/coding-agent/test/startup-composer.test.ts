@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
@@ -22,6 +23,7 @@ import {
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
+import { batch, EXIT_FLUSH_MAX_ROWS, jsx } from "@oh-my-pi/pi-tui";
 import { getProjectDir, isInteractiveHost, setInteractiveHost, setProjectDir } from "@oh-my-pi/pi-utils";
 import type { StartupPreferences } from "../src/modes/interactive/startup-cache";
 import type { StatusPrediction } from "../src/modes/interactive/status-prediction";
@@ -458,6 +460,60 @@ describe("startup prepaint frame", () => {
 		turn.resolve(true);
 		await initialTurn;
 	});
+
+	it.each(["unsaved", "saved", "unconfirmed", "disk failure", "teardown failed"] as const)(
+		"caps a %s session's exit only while its confirmed file is still being written",
+		async state => {
+			const lease = await prepaint({ columns: 40, rows: 10 });
+			const { mode, session, sessionManager } = await adopt(lease, { inMemory: state === "unsaved" });
+			if (state !== "unsaved") await sessionManager.ensureOnDisk();
+			if (state === "unconfirmed") {
+				vi.spyOn(sessionManager, "isSessionConfirmedOnDisk").mockReturnValue(false);
+				expect(sessionManager.isSessionOnDisk()).toBe(true);
+			}
+			if (state === "disk failure") {
+				const directory = path.dirname(sessionManager.getSessionFile()!);
+				await fs.rm(directory, { recursive: true, force: true });
+				await Bun.write(directory, "not a directory\n");
+				let failure: unknown;
+				await sessionManager.rewriteEntries().catch(error => {
+					failure = error;
+				});
+				expect(sessionManager.hasPersistenceFailure()).toBe(true);
+				const clean = cleanup!;
+				cleanup = async () => {
+					await clean().catch(error => {
+						if (error !== failure) throw error;
+					});
+				};
+			}
+			if (state === "teardown failed") {
+				const dispose = vi.spyOn(session, "dispose").mockImplementation(async () => {
+					session.beginDispose();
+					throw new Error("session log not written");
+				});
+				vi.spyOn(mode, "showError").mockImplementation(() => {});
+				await mode.shutdown();
+				expect(mode.teardownFailed).toBe(true);
+				dispose.mockRestore();
+			}
+			const rows: string[] = [];
+			mode.shell.host!.onFrame(frame => {
+				for (const row of frame.history) {
+					const text = Bun.stripANSI(row).trim();
+					if (text.startsWith("row-")) rows.push(text);
+				}
+			});
+			const blocks = 1_100;
+			batch(() => {
+				for (let i = 0; i < blocks; i++) mode.present(() => jsx("rows", { lines: [`row-${i}`] }));
+			});
+			mode.stop();
+			await mode.shell.stop();
+			const kept = state === "saved" ? EXIT_FLUSH_MAX_ROWS / 2 : blocks;
+			expect(rows).toEqual(Array.from({ length: kept }, (_, i) => `row-${blocks - kept + i}`));
+		},
+	);
 
 	it("stops an unadopted prepaint frame on dispose, and leaves an adopted one running", async () => {
 		const abandoned = await prepaint();
