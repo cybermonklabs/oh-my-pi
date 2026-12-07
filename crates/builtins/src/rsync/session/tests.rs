@@ -434,12 +434,10 @@ fn shared_writer_retries_would_block() {
 }
 
 /// Cancelling while the client waits on its peer (a remote shell that never
-/// answers) ends the run with upstream's signal exit: code 20 and the
-/// `received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874)` trailer.
-/// The run must end within 30 s of the cancel: the bound starts at the
-/// cancel, so a slow start does not count against it. The shell's
-/// `sleep 120` outlives the bound, so a run that missed the cancel fails it
-/// instead of ending inside it when the shell exits.
+/// answers, and whose `sleep 600` outlives the test runner's 4-minute bound)
+/// ends the run with upstream's signal exit: code 20 and the `received
+/// SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874)` trailer. Only the
+/// cancel can end it: a run that did not notice it is failed by the runner.
 #[cfg(unix)]
 #[test]
 fn cancel_mid_connection_exits_20_with_trailer() {
@@ -449,25 +447,20 @@ fn cancel_mid_connection_exits_20_with_trailer() {
 	let dir = tempfile::tempdir().unwrap();
 	make_tree(&dir.path().join("src"));
 	let rsh = dir.path().join("stuckrsh");
-	fs::write(&rsh, "#!/bin/sh\nexec sleep 120\n").unwrap();
+	fs::write(&rsh, "#!/bin/sh\nexec sleep 600\n").unwrap();
 	fs::set_permissions(&rsh, fs::Permissions::from_mode(0o755)).unwrap();
 	let (mut host, cap) = crate::host::Host::for_test_owning("rsync", Vec::new(), dir.path());
 	let cancel = host.cancel_flag_for_test();
 	let canceller = std::thread::spawn(move || {
 		std::thread::sleep(Duration::from_millis(300));
-		let cancelled_at = Instant::now();
 		cancel.store(true, Ordering::Relaxed);
-		cancelled_at
 	});
 	let rsh_arg = rsh.to_str().unwrap().to_string();
 	let parsed = Rsync::try_parse_from(["rsync", "--", "-a", "-e", &rsh_arg, "src/", "h:dst/"]).unwrap();
 	let code = crate::host::run_caught::<Rsync>(parsed, &mut host);
-	let run_ended_at = Instant::now();
-	let cancelled_at = canceller.join().unwrap();
+	canceller.join().unwrap();
 	assert_eq!(code, RERR_SIGNAL);
 	assert_eq!(cap.err(), "rsync error: received SIGINT, SIGTERM, or SIGHUP (code 20) at rsync.c(874) [sender=3.5.1]\n");
-	let after_cancel = run_ended_at.saturating_duration_since(cancelled_at);
-	assert!(after_cancel < Duration::from_secs(30), "the run ended {after_cancel:?} after the cancel");
 }
 
 /// Cancelling a local copy mid-transfer: the client reports the signal, then

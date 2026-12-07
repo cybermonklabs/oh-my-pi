@@ -41,35 +41,44 @@ fn pipe_capacity(file: &fs::File) -> usize {
 /// The streaming reader keeps what the pipe held when it was cancelled.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_streaming_reader_keeps_what_the_pipe_holds() {
-	let (reader, _writer, cancel) = written_and_cancelled();
-	let (tx, rx) = flume::unbounded::<String>();
-	let (activity, _seen) = flume::bounded::<()>(1);
-	read_output(reader, Some(tx), cancel, activity).await;
-	assert_eq!(rx.drain().collect::<String>(), WRITTEN);
+	for _ in 0..20 {
+		let (reader, writer, cancel) = written_and_cancelled();
+		let (tx, rx) = flume::unbounded::<String>();
+		let (activity, _seen) = flume::bounded::<()>(1);
+		read_output(reader, Some(tx), cancel, activity).await;
+		assert_eq!(rx.drain().collect::<String>(), WRITTEN);
+		drop(writer);
+	}
 }
 
 /// The buffered reader keeps what the pipe held when it was cancelled, in its
 /// capture and in what it streamed.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_buffered_reader_keeps_what_the_pipe_holds() {
-	let (reader, _writer, cancel) = written_and_cancelled();
-	let (tx, rx) = flume::unbounded::<String>();
-	let (activity, _seen) = flume::bounded::<()>(1);
-	let output = read_output_buffered(reader, Some(tx), cancel, activity, 1 << 20).await;
-	assert_eq!((output.text.as_str(), output.input_bytes), (WRITTEN, WRITTEN.len()));
-	assert_eq!(rx.drain().collect::<String>(), WRITTEN);
+	for _ in 0..20 {
+		let (reader, writer, cancel) = written_and_cancelled();
+		let (tx, rx) = flume::unbounded::<String>();
+		let (activity, _seen) = flume::bounded::<()>(1);
+		let output = read_output_buffered(reader, Some(tx), cancel, activity, 1 << 20).await;
+		assert_eq!((output.text.as_str(), output.input_bytes), (WRITTEN, WRITTEN.len()));
+		assert_eq!(rx.drain().collect::<String>(), WRITTEN);
+		drop(writer);
+	}
 }
 
 /// The byte reader of `execute_shell_streams` keeps what the pipe held when it
 /// was cancelled.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cancelled_byte_reader_keeps_what_the_pipe_holds() {
-	let (reader, _writer, cancel) = written_and_cancelled();
-	let (tx, rx) = flume::unbounded::<Bytes>();
-	let (activity, _seen) = flume::bounded::<()>(1);
-	read_output_bytes(reader, Some(tx), cancel, activity).await;
-	let read: Vec<u8> = rx.drain().flat_map(|chunk| chunk.to_vec()).collect();
-	assert_eq!(read, WRITTEN.as_bytes());
+	for _ in 0..20 {
+		let (reader, writer, cancel) = written_and_cancelled();
+		let (tx, rx) = flume::unbounded::<Bytes>();
+		let (activity, _seen) = flume::bounded::<()>(1);
+		read_output_bytes(reader, Some(tx), cancel, activity).await;
+		let read: Vec<u8> = rx.drain().flat_map(|chunk| chunk.to_vec()).collect();
+		assert_eq!(read, WRITTEN.as_bytes());
+		drop(writer);
+	}
 }
 
 /// A cancelled reader stops at what the pipe held at the cancel: a writer

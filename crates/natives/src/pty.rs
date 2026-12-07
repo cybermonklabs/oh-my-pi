@@ -178,6 +178,7 @@ const STUCK_SLAVE_IDLE: Duration = Duration::from_secs(2);
 /// child) and SIGKILL, so a child with a TERM/HUP handler can clean up. Same
 /// grace a blocking `Child::kill` would spend stalling the control loop.
 /// Windows has no polite signal: `TerminateProcess` is immediate.
+const PIN_ATTEMPTS: u32 = 3;
 #[cfg(not(windows))]
 const KILL_GRACE: Duration = Duration::from_millis(200);
 #[cfg(windows)]
@@ -666,13 +667,13 @@ mod input_wait {
 			/// polling it for input, from `/proc/<pid>/syscall`; `None` when one
 			/// is not ours to inspect.
 			pub fn reads_terminal(&self) -> Option<bool> {
-				let Some(leader) = Process::from_pid(self.leader) else {
+				let Some(leader) = Process::open(self.leader).ok()? else {
 					return Some(false);
 				};
 				// `/dev/tty`: the controlling terminal under its generic name.
 				let console = libc::makedev(5, 0);
 				let mut unknown = false;
-				for process in leader.live_descendants().into_iter().chain([leader]) {
+				for process in leader.live_descendants().ok()?.into_iter().chain([leader]) {
 					if process.group_id() != Some(self.group) {
 						continue;
 					}
@@ -1327,7 +1328,18 @@ fn drive_pty(
 	if let Some(pgid) = master.process_group_leader().filter(|pgid| *pgid > 0) {
 		targets.add_pgid(pgid);
 	}
-	let pinned_child = child_pid.and_then(omp_shell::proctree::Process::from_pid);
+	let mut unreached = None;
+	let pinned_child = child_pid.and_then(|pid| {
+		let mut last = None;
+		for _ in 0..PIN_ATTEMPTS {
+			match omp_shell::proctree::Process::open(pid) {
+				Ok(process) => return process,
+				Err(error) => last = Some(error),
+			}
+		}
+		unreached = last;
+		None
+	});
 	if let Some(process) = &pinned_child {
 		targets.add_process(process.clone());
 	}
@@ -1389,6 +1401,7 @@ fn drive_pty(
 	// for an exit status at `give_up_at`.
 	let mut kill_at: Option<Instant> = None;
 	let mut give_up_at: Option<Instant> = None;
+	let mut wave_unreached = None;
 	let status = loop {
 		let next = match kill_at.or(give_up_at) {
 			Some(deadline) => control_rx.recv_deadline(deadline),
@@ -1423,12 +1436,12 @@ fn drive_pty(
 			Ok(ControlMessage::JsGone | ControlMessage::Cancelled { .. }) => false,
 			Ok(ControlMessage::Exited(status)) => {
 				if kill_at.is_some() {
-					targets.signal(ps::KILL_SIGNAL);
+					wave_unreached = targets.signal(ps::KILL_SIGNAL).err();
 				}
 				break Some(status);
 			},
 			Err(flume::RecvTimeoutError::Timeout) if kill_at.take().is_some() => {
-				targets.signal(ps::KILL_SIGNAL);
+				wave_unreached = targets.signal(ps::KILL_SIGNAL).err();
 				false
 			},
 			// `give_up_at` passed; disconnect cannot happen while the waiter
@@ -1436,7 +1449,7 @@ fn drive_pty(
 			Err(_) => break None,
 		};
 		if terminate && give_up_at.is_none() {
-			targets.signal(ps::TERM_SIGNAL);
+			let _ = targets.signal(ps::TERM_SIGNAL);
 			// The hangup a closing terminal delivers: interactive shells ignore
 			// SIGTERM but exit on SIGHUP. On Windows TERM already terminated it.
 			#[cfg(unix)]
@@ -1495,6 +1508,18 @@ fn drive_pty(
 		|| abort_pump.abort(),
 	);
 	drop(pump_task);
+	if (cancelled || timed_out)
+		&& let Some(error) = wave_unreached.or(unreached)
+	{
+		if !targets.has_process_group() {
+			return Err(Error::from_reason(format!(
+				"PTY command stopped, but its process tree could not be read whole: {error}"
+			)));
+		}
+		log::warn!(
+			"PTY command stopped through its process group; part of its tree was unread: {error}"
+		);
+	}
 	Ok(PtyRunResult { exit_code, cancelled, timed_out })
 }
 

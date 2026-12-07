@@ -386,6 +386,7 @@ impl From<ShellOptions> for CoreShellOptions {
 			minimizer:     value.minimizer.map(Into::into),
 			filesystem:    value.filesystem.map_or_default(ShellFilesystem::into_fs),
 			extras:        Some(task::filesystem_runtime()),
+			cancel_grace:  None,
 		}
 	}
 }

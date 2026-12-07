@@ -452,6 +452,14 @@ export async function startService(
 		? { hold: "persist", restart: "no", survive: "exec" }
 		: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" };
 	const ref = { kind: SERVICE_KIND, scope, key: params.name };
+	// The ready wait's time is counted from the launch, on monotonic clocks, as
+	// the daemon's own `awaitReady` wait counts it: the daemon says how long ago
+	// it launched the process (`launchedMsAgo`), and the time since its answer is
+	// added here. The daemon's `startedAt` is a wall-clock time, which a step of
+	// the clock would move. An older daemon that does not say counts from the
+	// request, which also spends the time a daemon spawn or a replaced service's
+	// stop takes.
+	const requestedAt = performance.now();
 	const opened = await request(
 		session,
 		{
@@ -476,6 +484,7 @@ export async function startService(
 			: "the daemon did not answer a status request either";
 		throw new ToolError(`Service start request timed out; ${state}.`);
 	});
+	const answeredAt = performance.now();
 	const launched = opened.unit;
 	track(session, launched);
 	trackUnownedLease(session, launched);
@@ -484,7 +493,11 @@ export async function startService(
 		proc.ready !== undefined && unit.readyAt === undefined && !TERMINAL_STATES[unit.state];
 	if (!readyInterrupt || !readyPending(launched))
 		return { daemon: launched, readyTimedOut: readyPending(launched), readyInterrupted: false, notifyArmed };
-	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - (Date.now() - launched.startedAt));
+	const sinceLaunch =
+		opened.launchedMsAgo === undefined
+			? performance.now() - requestedAt
+			: opened.launchedMsAgo + (performance.now() - answeredAt);
+	const timeoutMs = Math.max(0, (proc.ready?.timeoutMs ?? 0) - sinceLaunch);
 	try {
 		const waited = await request(
 			session,

@@ -69,6 +69,7 @@ export interface ManagedChild {
 export interface ManagedChildState {
 	pid: number;
 	startedAt: number;
+	startMark?: string;
 	stdin: number;
 	stdout: number;
 	stderr: number;

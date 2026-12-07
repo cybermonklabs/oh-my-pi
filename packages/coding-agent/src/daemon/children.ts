@@ -18,6 +18,48 @@ export function processStartTime(pid: number): number | undefined {
 	return Process.fromPid(pid)?.startTime() ?? undefined;
 }
 
+/** Kernel start mark of a live `pid`, or undefined when it is gone or unreadable. */
+export function processStartMark(pid: number): string | undefined {
+	return Process.fromPid(pid)?.startMark ?? undefined;
+}
+
+/** What the process of a tracked unit is now (see {@link pinProcess}). */
+export type ProcessPin =
+	/** Running and pinned: signalling through `process` reaches it alone. */
+	| { kind: "pinned"; process: Process }
+	/** Running (signal 0 reaches its pid), but not known to be the tracked process now: never kill by pid. */
+	| { kind: "unpinned" }
+	/** Exited, or its pid now names another process (a start mark not the tracked one's). */
+	| { kind: "gone" };
+
+/**
+ * Pins `target.pid` whose recorded kernel start mark is `target.startMark`.
+ * `Process.fromPid` returns `null` both when a process is gone and when it cannot be pinned now
+ * (no descriptor left), so a failed pin proves nothing: `kill(pid, 0)` asks the kernel (`EPERM`
+ * is another user's process holding the pid, never one this daemon started). A pinned process
+ * whose start mark differs reused the pid: the tracked process is gone. Comparing kernel start
+ * marks never reads the wall clock, so a clock step changes nothing. A running process with no
+ * comparable mark is unpinned — never trusted and never taken for gone.
+ */
+export function pinProcess(target: { pid?: number; startMark?: string }): ProcessPin {
+	const pid = target.pid;
+	if (pid === undefined) return { kind: "gone" };
+	const processRef = Process.fromPid(pid);
+	if (processRef) {
+		if (processRef.status() !== "running") return { kind: "gone" };
+		const mark = processRef.startMark;
+		if (target.startMark === undefined || mark === null) return { kind: "unpinned" };
+		if (mark !== target.startMark) return { kind: "gone" };
+		return { kind: "pinned", process: processRef };
+	}
+	try {
+		process.kill(pid, 0);
+		return { kind: "unpinned" };
+	} catch {
+		return { kind: "gone" };
+	}
+}
+
 /** Whether `pid` is alive and is still the process that started at `startedAt`. */
 export function isSameProcess(pid: number, startedAt: number | undefined): boolean {
 	const process = Process.fromPid(pid);
@@ -59,6 +101,7 @@ class RawManagedChild implements ManagedChild {
 	readonly pid: number;
 	readonly exited: Promise<ChildExit>;
 	readonly #startedAt: number;
+	readonly #startMark?: string;
 	readonly #fds: { stdin: number; stdout: number; stderr: number };
 	readonly #stdin: FdStream;
 	readonly #stdoutStream: FdStream;
@@ -71,8 +114,9 @@ class RawManagedChild implements ManagedChild {
 	constructor(state: ManagedChildState) {
 		this.pid = state.pid;
 		this.#startedAt = state.startedAt;
+		this.#startMark = state.startMark;
 		this.#fds = { stdin: state.stdin, stdout: state.stdout, stderr: state.stderr };
-		const { pid, startedAt } = state;
+		const { pid, startedAt, startMark } = state;
 		const stdin = new FdStream(state.stdin);
 		this.#stdin = stdin;
 		const stdout = new FdStream(state.stdout);
@@ -99,7 +143,11 @@ class RawManagedChild implements ManagedChild {
 					pid,
 					error: error instanceof Error ? error.message : String(error),
 				});
-				while (isSameProcess(pid, startedAt)) await Bun.sleep(250);
+				while (
+					startMark !== undefined ? pinProcess({ pid, startMark }).kind !== "gone" : isSameProcess(pid, startedAt)
+				) {
+					await Bun.sleep(250);
+				}
 				exit = {};
 			}
 			// Output written right before exit is still in the pipes. The grace timer is cleared
@@ -166,7 +214,7 @@ class RawManagedChild implements ManagedChild {
 	}
 
 	state(): ManagedChildState {
-		return { pid: this.pid, startedAt: this.#startedAt, ...this.#fds };
+		return { pid: this.pid, startedAt: this.#startedAt, startMark: this.#startMark, ...this.#fds };
 	}
 }
 
@@ -176,6 +224,7 @@ export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
 	return new RawManagedChild({
 		pid: raw.pid,
 		startedAt: processStartTime(raw.pid) ?? Date.now(),
+		startMark: processStartMark(raw.pid),
 		stdin: raw.stdin,
 		stdout: raw.stdout,
 		stderr: raw.stderr,
@@ -184,6 +233,10 @@ export function spawnManagedChild(spec: ChildSpawn): ManagedChild {
 
 /** Re-attach to a child that survived a re-exec; undefined when the pid is gone or now names another process. */
 export function adoptChild(state: ManagedChildState): ManagedChild | undefined {
-	if (!isSameProcess(state.pid, state.startedAt)) return undefined;
+	if (state.startMark !== undefined) {
+		if (pinProcess({ pid: state.pid, startMark: state.startMark }).kind !== "pinned") return undefined;
+	} else if (!isSameProcess(state.pid, state.startedAt)) {
+		return undefined;
+	}
 	return new RawManagedChild(state);
 }

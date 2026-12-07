@@ -5,6 +5,8 @@
 //!   callouts and native tasks, recorded events.
 //! - [`MemFs`]: an in-memory filesystem with seeded latency
 //!   ([`MemFs::with_latency`]) and EIO/EAGAIN/ENOSPC injection.
+//! - [`child`]: fixture processes that outlive the test runner's bound and die
+//!   with the test.
 //! - [`fault`]: the fault injector (pause/resume and externalize → drop →
 //!   restore at every k-th safepoint) and its oracle.
 //! - [`store_conformance`]: the `StateStore` contract, for any store.
@@ -12,6 +14,7 @@
 //!   no other test's child can make the kernel refuse to run it.
 //! - [`golden`]: the golden event checker.
 
+pub mod child;
 mod conformance;
 pub mod fault;
 pub mod golden;

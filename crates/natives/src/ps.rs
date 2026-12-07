@@ -73,7 +73,7 @@ pub struct Process {
 #[napi]
 #[allow(clippy::use_self, reason = "napi return types must name the exported class")]
 impl Process {
-	/// Open a stable process reference from a PID.
+	/// Pin a process by PID; null means gone or temporarily unreadable.
 	#[napi]
 	pub fn from_pid(pid: i32) -> Option<Process> {
 		core_process::Process::from_pid(pid).map(Self::from_inner)
@@ -98,6 +98,13 @@ impl Process {
 	#[napi(getter)]
 	pub fn ppid(&self) -> Option<i32> {
 		self.inner.ppid()
+	}
+
+	/// Kernel start identity captured by this pin, independent of later
+	/// wall-clock changes. Null when its boot identity cannot be read.
+	#[napi(getter)]
+	pub fn start_mark(&self) -> Option<String> {
+		self.inner.start_mark()
 	}
 
 	/// Launch arguments for this process.
@@ -127,15 +134,18 @@ impl Process {
 		self.inner.signal(signal)
 	}
 
-	/// Send `signal` to this process and its descendants, children first.
+	/// Signal the tree and its owned process group, then report unread members.
 	///
 	/// On Linux and macOS the signal is forwarded as-is. On Windows there is no
 	/// signal abstraction, so the `signal` argument is ignored and the entire
 	/// tree is hard-killed via `TerminateProcess`. Defaults to the POSIX
 	/// hard-kill signal.
 	#[napi]
-	pub fn kill_tree(&self, signal: Option<i32>) -> u32 {
-		self.inner.kill_tree(signal)
+	pub fn kill_tree(&self, signal: Option<i32>) -> Result<u32> {
+		self
+			.inner
+			.kill_tree(signal)
+			.map_err(|error| napi::Error::from_reason(error.to_string()))
 	}
 
 	/// Gracefully terminate this process and its descendants.
@@ -192,15 +202,16 @@ impl Process {
 		self.inner.group_id()
 	}
 
-	/// Direct children of this process as stable process references.
+	/// Direct children. Throws when a candidate could not be read.
 	#[napi]
-	pub fn children(&self) -> Vec<Process> {
-		self
+	pub fn children(&self) -> Result<Vec<Process>> {
+		Ok(self
 			.inner
 			.children()
+			.map_err(|error| napi::Error::from_reason(error.to_string()))?
 			.into_iter()
 			.map(Self::from_inner)
-			.collect()
+			.collect())
 	}
 
 	/// Current status of this process reference.
@@ -476,7 +487,7 @@ mod scan {
 			let spared = hangup_spared(&members);
 			members.retain(|p| !spared.contains(&p.pid));
 		}
-		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)).unwrap_or(u32::MAX))
+		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)?).unwrap_or(u32::MAX))
 	}
 
 	/// Pids of `members` that ignore SIGHUP or descend from a member that
@@ -536,13 +547,15 @@ mod scan {
 		None
 	}
 
-	#[allow(clippy::unnecessary_wraps, reason = "matches the Unix kill, which can fail")]
 	pub fn kill_family(pids: &[i32], _spare_hangup_ignoring: bool) -> io::Result<u32> {
-		Ok(pids
+		pids
 			.iter()
 			.filter_map(|&pid| core_process::Process::from_pid(pid))
-			.map(|process| process.kill_tree(None))
-			.sum())
+			.try_fold(0u32, |count, process| {
+				process
+					.kill_tree(None)
+					.map(|sent| count.saturating_add(sent))
+			})
 	}
 }
 

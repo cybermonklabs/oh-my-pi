@@ -22,6 +22,9 @@
 
 ### Fixed
 
+- Bash tool: `xargs` and `find -exec ... {} +` no longer fail with "Argument list too long" where the system takes fewer argument bytes than they counted on (GKE Sandbox, or large exported variables for `find`); like GNU xargs, they split a refused command line in halves and retry, and one argument too long on its own is still an error
+- Daemons: a unit record the daemon could not persist (a full or read-only disk) is written again once the store takes writes, a unit's exit too, which was lost before; the failure is warned once, and polls retry it with a backoff of up to 5 s. The daemon's unit uptime (which decides whether a crash grows its restart backoff), persist backoff, and the client's wait for the daemon it starts are timed on the monotonic clock, so a step of the wall clock neither holds nor shortens them; unit process identity uses kernel start marks and never kills an unpinnable process by its bare pid
+- Services: the wait for a service to become ready is timed on the monotonic clock from its launch, so a step of the wall clock after launch or a replaced service's stop no longer lengthens it or cuts it short
 - Switching the viewed agent in Tern (the MAIN bar, a tray card, the viewing header) now always opens that chat at its end, instead of at whatever scroll position the previous chat was left at.
 - Ranged reads without line numbers (such as `replace` mode) no longer show the out-of-range opening and closing lines of a block, which looked like part of the selection and broke copied `old_string` text ([#21987](https://github.com/can1357/oh-my-pi/pull/21987) by [@abilliontokens](https://github.com/abilliontokens))
 - Codex and OpenAI remote compaction now reuse the prompt cache from the preceding turn instead of re-reading the whole conversation uncached: compaction sends the same Text Verbosity setting and the same Responses Lite or full request format as normal turns.

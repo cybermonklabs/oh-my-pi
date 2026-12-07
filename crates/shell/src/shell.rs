@@ -49,17 +49,19 @@ use crate::{
 
 /// A live engine session and the filesystem it runs on.
 struct ShellSessionCore {
-	session:    Session,
+	session:      Session,
 	/// The engine's filesystem slot (shared with the session's host). Each run
 	/// installs a cancellation-scoped view of the session filesystem, or of
 	/// the run's own override, and restores the session filesystem after it.
-	slot:       VfsFs,
+	slot:         VfsFs,
 	/// Session filesystem.
-	filesystem: Fs,
+	filesystem:   Fs,
 	/// The shell's working directory after the last command.
-	cwd:        BString,
+	cwd:          BString,
 	/// `errexit` was on when the last run ended.
-	errexit:    bool,
+	errexit:      bool,
+	/// How long cancelled output readers stay open.
+	reader_grace: Duration,
 }
 
 impl ShellSessionCore {
@@ -195,6 +197,12 @@ pub struct ShellOptions {
 	/// the run. A host that shares its runtime with other work gives them
 	/// one of their own, so a long walk cannot hold every worker it has.
 	pub extras:        Option<tokio::runtime::Handle>,
+	/// How long a cancel waits before it ends a run by force: between TERM and
+	/// KILL of its processes, and before it closes the run's output readers.
+	/// `None`: pi's ([`TERM_GRACE`](crate::host::TERM_GRACE), 1.25 s for the
+	/// readers). A test that drives what happens inside the grace widens it
+	/// for its own shell.
+	pub cancel_grace:  Option<Duration>,
 }
 
 struct ShellRunConfig {
@@ -303,19 +311,22 @@ impl SessionHandles {
 }
 
 pub struct Shell {
-	session:     Arc<TokioMutex<Option<ShellSessionCore>>>,
-	abort_state: ShellAbortState,
-	config:      ShellConfig,
-	active:      ActiveSession,
+	session:      Arc<TokioMutex<Option<ShellSessionCore>>>,
+	abort_state:  ShellAbortState,
+	config:       ShellConfig,
+	active:       ActiveSession,
 	/// The shell is this process's own ([`Shell::for_process`]).
-	process:     bool,
+	process:      bool,
 	/// The URL mounts of the session (`urlmap`); a fork starts with a copy.
-	mounts:      Mounts,
+	mounts:       Mounts,
+	/// [`ShellOptions::cancel_grace`].
+	cancel_grace: Option<Duration>,
 }
 
 impl Shell {
 	#[must_use]
 	pub fn new(options: Option<ShellOptions>) -> Self {
+		let cancel_grace = options.as_ref().and_then(|opt| opt.cancel_grace);
 		let config = match options {
 			None => ShellConfig {
 				session_env:   None,
@@ -340,33 +351,30 @@ impl Shell {
 				}
 			},
 		};
-		Self::with_config(config)
+		Self::with_config(config, cancel_grace)
 	}
 
-	/// A shell that is this process's own: a process that exists to run its
-	/// commands, as a service or on a pseudo-terminal it leads.
-	///
-	/// Every command reads the process's stdin and writes its stdout and
-	/// stderr directly: nothing is captured, streamed or minimized. Externals
-	/// stay in the process's session and process group, so they share its
-	/// controlling terminal and the signals the terminal sends. Everything
-	/// else is [`Shell::new`]'s: pi's utilities and tools resolve first and
-	/// `options.filesystem` serves URL paths.
+	/// A shell for a process that exists to run its commands on its own
+	/// terminal. Externals inherit its session and controlling terminal;
+	/// output is neither captured nor minimized.
 	#[must_use]
 	pub fn for_process(options: ShellOptions) -> Self {
-		let mut shell = Self::with_config(ShellConfig {
-			session_env:   options.session_env,
-			snapshot_path: options.snapshot_path,
-			minimizer:     None,
-			filesystem:    options.filesystem,
-			seed:          None,
-			extras:        options.extras,
-		});
+		let mut shell = Self::with_config(
+			ShellConfig {
+				session_env:   options.session_env,
+				snapshot_path: options.snapshot_path,
+				minimizer:     None,
+				filesystem:    options.filesystem,
+				seed:          None,
+				extras:        options.extras,
+			},
+			options.cancel_grace,
+		);
 		shell.process = true;
 		shell
 	}
 
-	fn with_config(config: ShellConfig) -> Self {
+	fn with_config(config: ShellConfig, cancel_grace: Option<Duration>) -> Self {
 		Self {
 			session: Arc::new(TokioMutex::new(None)),
 			abort_state: ShellAbortState::default(),
@@ -374,6 +382,7 @@ impl Shell {
 			active: ActiveSession::default(),
 			process: false,
 			mounts: Mounts::default(),
+			cancel_grace,
 		}
 	}
 
@@ -387,10 +396,10 @@ impl Shell {
 	#[must_use]
 	pub fn fork(&self) -> Self {
 		let latest = self.active.lock().as_ref().map(|active| active.image.get());
-		let mut fork = Self::with_config(ShellConfig {
-			seed: latest.or_else(|| self.config.seed.clone()),
-			..self.config.clone()
-		});
+		let mut fork = Self::with_config(
+			ShellConfig { seed: latest.or_else(|| self.config.seed.clone()), ..self.config.clone() },
+			self.cancel_grace,
+		);
 		fork.mounts = self.mounts.snapshot();
 		fork
 	}
@@ -447,6 +456,7 @@ impl Shell {
 			self.config.clone(),
 			self.process,
 			self.mounts.clone(),
+			self.cancel_grace,
 			run_config,
 			on_chunk,
 			&mut cancel_token,
@@ -676,6 +686,7 @@ async fn run_shell_session(
 	config: ShellConfig,
 	process: bool,
 	mounts: Mounts,
+	cancel_grace: Option<Duration>,
 	run_config: ShellRunConfig,
 	on_chunk: Option<Sender<String>>,
 	ct: &mut CancelToken,
@@ -693,7 +704,9 @@ async fn run_shell_session(
 			let core = if let Some(core) = &mut *session_guard {
 				core
 			} else {
-				let core = create_session_as(&config, Some(&tokio_cancel), process, mounts).await?;
+				let core =
+					create_session_as(&config, Some(&tokio_cancel), process, mounts, cancel_grace)
+						.await?;
 				*active.lock() = Some(SessionHandles::of(&core.session));
 				session_guard.insert(core)
 			};
@@ -757,7 +770,7 @@ async fn run_shell_oneshot(
 		let tokio_cancel = tokio_cancel.clone();
 		async move {
 			// The session ends with this task: its background jobs end with it.
-			let mut session = create_session_for_run(&config, Some(&tokio_cancel)).await?;
+			let mut session = create_session_for_run(&config, Some(&tokio_cancel), None).await?;
 			run_shell_command(&mut session, &run_config, on_chunk, tokio_cancel).await
 		}
 	});
@@ -790,7 +803,7 @@ async fn run_shell_oneshot_streams(
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
 		async move {
-			let mut session = create_session_for_run(&config, Some(&tokio_cancel)).await?;
+			let mut session = create_session_for_run(&config, Some(&tokio_cancel), None).await?;
 			run_shell_command_streams(&mut session, &run_config, streams, tokio_cancel).await
 		}
 	});
@@ -946,7 +959,7 @@ fn merge_path_values(_existing: &str, incoming: &str) -> String {
 
 #[cfg(test)]
 async fn create_session(config: &ShellConfig) -> Result<ShellSessionCore> {
-	create_session_for_run(config, None).await
+	create_session_for_run(config, None, None).await
 }
 
 /// Copies the host environment into `vars` (the shell's starting
@@ -1040,14 +1053,16 @@ fn initial_cwd() -> BString {
 	home.map_or_else(|| BString::from("/"), |home| path_bytes(&home))
 }
 
-/// Start a session for `config`, from its seed when it has one. Setup (the
+/// Start a session for `config`, from its seed when it has one, with the
+/// cancel grace `cancel_grace` ([`ShellOptions::cancel_grace`]). Setup (the
 /// `env` fallback, snapshot sourcing) belongs to the creating run, so its
 /// processes and provider calls stop with `cancel_token`.
 async fn create_session_for_run(
 	config: &ShellConfig,
 	cancel_token: Option<&CancellationToken>,
+	cancel_grace: Option<Duration>,
 ) -> Result<ShellSessionCore> {
-	create_session_as(config, cancel_token, false, Mounts::default()).await
+	create_session_as(config, cancel_token, false, Mounts::default(), cancel_grace).await
 }
 
 /// [`create_session_for_run`] with `mounts` in front of its filesystem; with
@@ -1057,6 +1072,7 @@ async fn create_session_as(
 	cancel_token: Option<&CancellationToken>,
 	process: bool,
 	mounts: Mounts,
+	cancel_grace: Option<Duration>,
 ) -> Result<ShellSessionCore> {
 	let cancel = cancel_token.cloned().unwrap_or_default();
 	let runtime = tokio::runtime::Handle::current();
@@ -1084,6 +1100,7 @@ async fn create_session_as(
 		runtime,
 		extras: config.extras.clone(),
 		output_decoding: None,
+		term_grace: cancel_grace.unwrap_or(crate::host::TERM_GRACE),
 	};
 	let session = match &config.seed {
 		Some(image) => Session::restore(session_config, image),
@@ -1097,6 +1114,7 @@ async fn create_session_as(
 		filesystem: config.filesystem.clone(),
 		cwd,
 		errexit: false,
+		reader_grace: cancel_grace.unwrap_or(CANCEL_READER_GRACE),
 	};
 
 	// A seed already holds both.
@@ -1789,9 +1807,10 @@ async fn run_shell_command_once(
 	let cancel_bridge = tokio::spawn({
 		let cancel_token = cancel_token.clone();
 		let reader_cancel = reader_cancel.clone();
+		let grace = session.reader_grace;
 		async move {
 			cancel_token.cancelled().await;
-			time::sleep(CANCEL_READER_GRACE).await;
+			time::sleep(grace).await;
 			reader_cancel.cancel();
 		}
 	});
@@ -1938,9 +1957,10 @@ async fn run_shell_command_streams_in_filesystem(
 	let cancel_bridge = tokio::spawn({
 		let cancel_token = cancel_token.clone();
 		let reader_cancel = reader_cancel.clone();
+		let grace = session.reader_grace;
 		async move {
 			cancel_token.cancelled().await;
-			time::sleep(CANCEL_READER_GRACE).await;
+			time::sleep(grace).await;
 			reader_cancel.cancel();
 		}
 	});

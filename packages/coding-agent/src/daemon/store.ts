@@ -17,7 +17,7 @@ import {
 	type UnitSnapshot,
 } from "./protocol";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 /** Daemon-owned fds a `survive: "exec"` unit needs after an in-place re-exec. */
 export type StoredChildFds =
@@ -43,6 +43,8 @@ export interface StoredUnit {
 	pid?: number;
 	/** `Process.startTime()` of `pid`; guards re-adoption against pid reuse. */
 	pidStartedAt?: number;
+	/** Kernel start mark (`Process.startMark`) of `pid`; immune to wall-clock steps. */
+	pidStartMark?: string;
 	childFds?: StoredChildFds;
 	/** `ModuleUnit.snapshot()` captured before a re-exec. */
 	moduleState?: unknown;
@@ -65,6 +67,7 @@ interface UnitRow {
 	snapshot: string;
 	pid: number | null;
 	pid_started_at: number | null;
+	pid_start_mark: string | null;
 	child_fds: string | null;
 	module_state: string | null;
 	output_offset: number;
@@ -108,6 +111,9 @@ function migrate(db: Database): void {
 			db.run(`CREATE INDEX IF NOT EXISTS units_identity ON units(kind, scope_key, key)`);
 			db.run(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
 		}
+		if (version < 2) {
+			db.run("ALTER TABLE units ADD COLUMN pid_start_mark TEXT");
+		}
 		db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 	})();
 }
@@ -131,6 +137,7 @@ function decodeRow(row: UnitRow, env: Record<string, string> | undefined): Store
 		snapshot: JSON.parse(row.snapshot) as UnitSnapshot,
 		pid: row.pid ?? undefined,
 		pidStartedAt: row.pid_started_at ?? undefined,
+		pidStartMark: row.pid_start_mark ?? undefined,
 		childFds: row.child_fds === null ? undefined : (JSON.parse(row.child_fds) as StoredChildFds),
 		moduleState: row.module_state === null ? undefined : JSON.parse(row.module_state),
 		outputOffset: row.output_offset,
@@ -225,6 +232,7 @@ export class DaemonStore {
 			$snapshot: JSON.stringify(unit.snapshot),
 			$pid: unit.pid ?? null,
 			$pid_started_at: unit.pidStartedAt ?? null,
+			$pid_start_mark: unit.pidStartMark ?? null,
 			$child_fds: unit.childFds === undefined ? null : JSON.stringify(unit.childFds),
 			$module_state: unit.moduleState === undefined ? null : JSON.stringify(unit.moduleState),
 			$output_offset: unit.outputOffset,
@@ -234,27 +242,35 @@ export class DaemonStore {
 		};
 		const serialized = JSON.stringify(values);
 		if (this.#written.get(unit.id) === serialized) return;
-		this.#db.transaction(() => {
-			if (hash !== null && envText !== undefined) {
-				this.#db.query("INSERT OR IGNORE INTO envs (hash, env) VALUES (?, ?)").run(hash, envText);
-			}
-			this.#db
-				.query(
-					`INSERT INTO units (id, kind, scope, scope_key, key, label, policy, proc, env_hash, snapshot, pid,
-						pid_started_at, child_fds, module_state, output_offset, owner, completion, pending_completions, updated_at)
-					VALUES ($id, $kind, $scope, $scope_key, $key, $label, $policy, $proc, $env_hash, $snapshot, $pid,
-						$pid_started_at, $child_fds, $module_state, $output_offset, $owner, $completion, $pending_completions, $updated_at)
-					ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, scope = excluded.scope, scope_key = excluded.scope_key,
-						key = excluded.key, label = excluded.label, policy = excluded.policy, proc = excluded.proc,
-						env_hash = excluded.env_hash, snapshot = excluded.snapshot, pid = excluded.pid,
-						pid_started_at = excluded.pid_started_at, child_fds = excluded.child_fds,
-						module_state = excluded.module_state, output_offset = excluded.output_offset, owner = excluded.owner,
-						completion = excluded.completion, pending_completions = excluded.pending_completions,
-						updated_at = excluded.updated_at`,
-				)
-				.run({ ...values, $updated_at: Date.now() });
-			this.#collectEnvs();
-		})();
+		try {
+			this.#db.transaction(() => {
+				if (hash !== null && envText !== undefined) {
+					this.#db.query("INSERT OR IGNORE INTO envs (hash, env) VALUES (?, ?)").run(hash, envText);
+				}
+				this.#db
+					.query(
+						`INSERT INTO units (id, kind, scope, scope_key, key, label, policy, proc, env_hash, snapshot, pid,
+							pid_started_at, pid_start_mark, child_fds, module_state, output_offset, owner, completion,
+							pending_completions, updated_at)
+						VALUES ($id, $kind, $scope, $scope_key, $key, $label, $policy, $proc, $env_hash, $snapshot, $pid,
+							$pid_started_at, $pid_start_mark, $child_fds, $module_state, $output_offset, $owner, $completion,
+							$pending_completions, $updated_at)
+						ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, scope = excluded.scope, scope_key = excluded.scope_key,
+							key = excluded.key, label = excluded.label, policy = excluded.policy, proc = excluded.proc,
+							env_hash = excluded.env_hash, snapshot = excluded.snapshot, pid = excluded.pid,
+							pid_started_at = excluded.pid_started_at, pid_start_mark = excluded.pid_start_mark,
+							child_fds = excluded.child_fds, module_state = excluded.module_state,
+							output_offset = excluded.output_offset, owner = excluded.owner, completion = excluded.completion,
+							pending_completions = excluded.pending_completions, updated_at = excluded.updated_at`,
+					)
+					.run({ ...values, $updated_at: Date.now() });
+				this.#collectEnvs();
+			})();
+		} catch (error) {
+			// Unknown on-disk state: force the next saveUnit call to write again.
+			this.#written.delete(unit.id);
+			throw error;
+		}
 		this.#written.set(unit.id, serialized);
 	}
 
