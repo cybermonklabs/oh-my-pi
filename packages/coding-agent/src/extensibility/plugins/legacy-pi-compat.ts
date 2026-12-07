@@ -2264,10 +2264,12 @@ function toImportSpecifier(resolvedPath: string): string {
 /**
  * The query that marks an untagged reach which a load's rewrite writes to a
  * CommonJS file of the graph or to a file that the load's walk counts as an
- * extension's own ({@link GraphSpecifierTags.marks}): Bun keys it apart from
- * the file's plain path, so the plain path then comes only from code that the
- * loader did not write, or from a load whose walk counts the file as a
- * package dependency, and the marked path always takes the untagged record.
+ * extension's own, or which the rewrite of an untagged record writes to an
+ * ES module whose plain path re-exports a load's record
+ * ({@link GraphSpecifierTags.marks}): Bun keys it apart from the file's plain
+ * path, so the plain path then comes only from code that the loader did not
+ * write, or from a load whose walk counts the file as a package dependency,
+ * and the marked path always takes the untagged record.
  */
 const UNTAGGED_QUERY = "omp-untagged";
 const LOAD_TAG_QUERY = new RegExp(`\\?(?:mtime=(\\d+)|${UNTAGGED_QUERY})$`);
@@ -2313,8 +2315,10 @@ interface GraphSpecifierTags {
 	 * untagged marker ({@link UNTAGGED_QUERY}) instead: an import, an
 	 * `export … from`, an `import()` or a pinned `require()` of a CommonJS file
 	 * of a load's graph or of a file that the walk of that graph counts as an
-	 * extension's own ({@link untaggedMarks}). Absent when the rewrite serves no
-	 * load.
+	 * extension's own ({@link untaggedMarks}), and, in the untagged record that
+	 * the hook serves, of an ES module whose plain path re-exports a load's
+	 * record ({@link untaggedRecordSpecifiers}). Absent when the rewrite serves
+	 * no load.
 	 */
 	readonly marks?: (resolvedPath: string) => boolean;
 }
@@ -2368,7 +2372,8 @@ type FactoryBindings = Pick<ExtensionSourceAnalysis, "references" | "createRequi
  * load's graph (`tag` null), each `createRequire` call is wrapped with the
  * module's path: the `require` it returns gives a CommonJS file of the graph
  * of the walk that prepared the module, and a file of it that the walk counts
- * as an extension's own, its untagged record ({@link untaggedModuleGraphs}).
+ * as an extension's own or whose plain path re-exports a load's record, its
+ * untagged record ({@link untaggedModuleGraphs}).
  * With no load (`tag` undefined), only each `createRequire` call of another
  * base is wrapped, with no tag. Either `require` resolves from its base as
  * the loader resolves, where native resolution fails inside a compiled omp
@@ -2466,8 +2471,9 @@ const MODULE_REQUIRE_FORWARDER = "__ompLegacyPiRequire";
  * for a module the load tags (`tag`), that load's; for an untagged record of
  * a load's graph (`tag` null), one that gives a CommonJS file of the graph
  * of the walk that prepared the module, and a file of it that the walk counts
- * as an extension's own, its untagged record, never another load's, as the
- * module's imports of the file get it ({@link loadBoundRequire}).
+ * as an extension's own or whose plain path re-exports a load's record, its
+ * untagged record, never another load's, as the module's imports of the file
+ * get it ({@link loadBoundRequire}).
  * In front of the module's first line (after a byte-order mark and a
  * hashbang), so no line moves, the rewrite declares a hoisted function that
  * forwards each call, with its `this` and arguments, to the load's `require`,
@@ -2535,11 +2541,12 @@ function bindModuleRequire(
  * writes each untagged specifier of a CommonJS file of the graph or of a file
  * that the walk of the graph counts as an extension's own (an import, an
  * `export … from`, an `import()` or a pinned `require()`, relative ones of an
- * untagged module included) with the untagged marker instead
- * ({@link GraphSpecifierTags.marks}), so that the file's plain path is left
- * to code the loader did not write, and to a load that leaves the file
- * untagged while its walk counts it as a package dependency. Host package
- * rewrites (legacy
+ * untagged module included) with the untagged marker instead, as the rewrite
+ * of an untagged record does for an ES module whose plain path re-exports a
+ * load's record ({@link GraphSpecifierTags.marks}), so that the file's plain
+ * path is left to code the loader did not write, and to a load that leaves
+ * the file untagged while its walk counts it as a package dependency. Host
+ * package rewrites (legacy
  * `@(scope)/pi-*`, TypeBox shim) always emit `file://` URLs because they resolve
  * to in-process host code that never changes between reloads. A tagged rewrite
  * also binds the module's `createRequire` calls and values to its load, an
@@ -3820,7 +3827,9 @@ interface CommonJsModuleRecord {
  * no load that tags the file, comes from code that the loader did not write
  * and that no load owns: it uses the record of the one in-flight load that
  * tags the file, or of the load that started first, and makes no third
- * record; with none, the untagged one ({@link evaluateGraphCommonJsByPath}).
+ * record; with none, the untagged one ({@link evaluateGraphCommonJsByPath}),
+ * or the record that Bun made natively before any hook served the file, if it
+ * made one ({@link nativeCommonJsRecords}).
  * Definitions embed their load's tagged targets. An evaluation stays for the
  * life of the process: a load's, because a function of the load can require
  * the file at any later time; an untagged one, because the untagged import
@@ -3847,7 +3856,8 @@ const untaggedCommonJs = createCommonJsContext();
  * graph, and its CommonJS files, which the loader evaluates; and the files
  * that the walk counts as an extension's own, which decide whether such a
  * `require` gives a file of the graph that the load leaves untagged its
- * marked key or its plain path.
+ * marked key or its plain path; an ES module whose plain path re-exports a
+ * load's record gets its marked key ({@link plainPathReexportsLoadRecord}).
  */
 interface GraphFiles {
 	readonly modules: ReadonlySet<string>;
@@ -3923,10 +3933,11 @@ const ownGraphModules = new Set<string>();
  * Every other record of the path stays, one that code outside every graph
  * made before a hook served the file included (but see
  * {@link taggedPlainPaths}), and a load's plain reach shares it with that
- * code, as the untagged reaches of every load share an untagged record. A
- * file here keeps its `require.cache` entry when it joins
- * {@link ownGraphModules}: the loader cannot tell whether a load's reach of
- * the path has run.
+ * code, as the untagged reaches of every load share an untagged record: such
+ * a native record becomes the file's untagged record, which the marked key
+ * re-exports too ({@link adoptNativePlainPathRecord}). A file here keeps its
+ * `require.cache` entry when it joins {@link ownGraphModules}: the loader
+ * cannot tell whether a load's reach of the path has run.
  */
 const plainPathModules = new Set<string>();
 
@@ -3938,11 +3949,12 @@ const plainPathModules = new Set<string>();
  * evaluates the file ({@link untaggedKeyReexport}); a re-export that the hook
  * serves sets nothing, and a later serve changes nothing, as when Bun runs
  * the hook again for a native `require` of a path that an import reached
- * first and keeps the import's record. For a file in both
+ * first and keeps the import's record. The loader sets `"plain"` for a record
+ * of the plain path that Bun made before any hook served the file, where it
+ * keeps that record ({@link adoptNativePlainPathRecord}). For a file in both
  * {@link plainPathModules} and {@link ownGraphModules}, the other key
  * re-exports this one, so every untagged reach of the file shares one
- * record. The hook never serves a record that Bun made of the plain path
- * before a hook served the file. When the loader deletes the plain path's
+ * record, that native one included. When the loader deletes the plain path's
  * record as a file first joins {@link ownGraphModules}, it deletes a
  * `"plain"` entry too ({@link ensureExtensionGraphHook}).
  */
@@ -3965,6 +3977,107 @@ const untaggedEvaluationKeys = new Map<string, "plain" | "marked">();
  * counts the file as a package dependency deletes host code's record.
  */
 const taggedPlainPaths = new Set<string>();
+
+/** Bun's `require.cache`, one object for the process ({@link plainPathRecord}). */
+let bunRequireCache: NodeJS.Require["cache"] | undefined;
+
+/**
+ * The `require.cache` entry of the plain path of the graph file at
+ * `realPath`: a CommonJS module, or an ES module, which Bun lists there too
+ * ({@link getCommonJsRequireCache}); none for a bundled virtual specifier,
+ * which has no entry.
+ */
+function plainPathRecord(realPath: string): NodeJS.Module | undefined {
+	if (isBundledVirtualSpecifier(realPath)) return undefined;
+	bunRequireCache ??= createRequire(import.meta.url).cache;
+	return bunRequireCache[stripWindowsExtendedLengthPathPrefix(realPath)];
+}
+
+/**
+ * Assign `record` to the `require.cache` entry of the plain path of the graph
+ * file at `realPath` ({@link plainPathRecord}), or, with none, delete the
+ * entry, so that the next reach of the path calls the hook: deleting an ES
+ * module's entry drops its record from Bun's ES module registry, and Bun's
+ * `require()` gives a CommonJS module that is assigned back.
+ */
+function setPlainPathRecord(realPath: string, record: NodeJS.Module | undefined): void {
+	if (isBundledVirtualSpecifier(realPath)) return;
+	bunRequireCache ??= createRequire(import.meta.url).cache;
+	const key = stripWindowsExtendedLengthPathPrefix(realPath);
+	if (record) {
+		bunRequireCache[key] = record;
+	} else {
+		delete bunRequireCache[key];
+	}
+}
+
+/**
+ * Whether the plain path of the ES module at `realPath` re-exports a load's
+ * record ({@link serveOwnModulePlainPath}): some walk counted the file as an
+ * extension's own ({@link ownGraphModules}), and no load writes its plain key
+ * ({@link plainPathModules}). That path is for code that no load owns, so the
+ * rewrite and the `require` of an untagged record give such a file its marked
+ * key instead, whatever the walk that prepared the record counted it as
+ * ({@link untaggedRecordSpecifiers}, {@link graphRequireCall}). A load that
+ * reaches such a record leaves the module untagged, and so the file too, as a
+ * load tags every importer and requirer of a file it tags
+ * ({@link taggedGraphModules}); a walk that counts the file as a package
+ * dependency and leaves it untagged adds it to {@link plainPathModules}. So
+ * the walk of each such load counts the file as an extension's own, and the
+ * marked key is the load's own key for it.
+ */
+function plainPathReexportsLoadRecord(realPath: string): boolean {
+	return ownGraphModules.has(realPath) && !plainPathModules.has(realPath);
+}
+
+/**
+ * Make the record that Bun made natively of the plain path of the ES module
+ * at `realPath`, before any hook served the file (host code's `import()` or
+ * `require()` of the path), the file's one untagged record
+ * ({@link untaggedEvaluationKeys}), as the file first joins
+ * {@link plainPathModules}, or first joins {@link ownGraphModules} while in
+ * it: the loader keeps the plain path's entry then. The hook sets the file's
+ * key whenever it evaluates an untagged key, so an entry of the path with no
+ * key set is such a native record. Once the file is in both sets, its marked
+ * key re-exports that record ({@link untaggedKeyReexport}), which the plain
+ * reach of a load that counts the file as a package dependency shares.
+ */
+function adoptNativePlainPathRecord(realPath: string): void {
+	if (untaggedEvaluationKeys.has(realPath) || !plainPathRecord(realPath)) return;
+	untaggedEvaluationKeys.set(realPath, "plain");
+}
+
+/**
+ * Each graph CommonJS file that some hook serves, by path, with the record
+ * that `require.cache` held of its plain path when the first of those hooks
+ * was installed ({@link ensureExtensionGraphHook}), if it held one: Bun made
+ * that record natively, as host code's `require` of the file does before any
+ * load's graph holds it. A hook does not run for a path that `require.cache`
+ * holds, so while a load that tags the file is in flight, the loader sets the
+ * record aside, and a `require` that no load owns gets the load's record
+ * ({@link evaluateGraphCommonJsByPath}); when the last such load ends, it
+ * assigns the record back ({@link toggleNativeCommonJsRecords}), and that
+ * `require` gets the file's first record again, as a load-owned `require`
+ * whose target only another load's graph holds gets the native module.
+ */
+const nativeCommonJsRecords = new Map<string, NodeJS.Module | undefined>();
+
+/**
+ * As the time in flight of `load` starts (`starting`), delete from
+ * `require.cache` the native record ({@link nativeCommonJsRecords}) of each
+ * CommonJS file of `commonJsPaths` that the load tags and that no other
+ * in-flight load tags ({@link inFlightLoadTagging}); as it ends, assign each
+ * such record back. The first in-flight load that tags the file sets its
+ * record aside and the last one restores it, so the caller calls this before
+ * the load joins {@link inFlightLegacyPiLoads} and after it leaves.
+ */
+function toggleNativeCommonJsRecords(load: LegacyPiLoad, commonJsPaths: Iterable<string>, starting: boolean): void {
+	for (const modulePath of commonJsPaths) {
+		const record = nativeCommonJsRecords.get(modulePath);
+		if (!record || !load.taggedModules.has(modulePath) || inFlightLoadTagging(modulePath)) continue;
+		setPlainPathRecord(realpathOrSelf(modulePath), starting ? undefined : record);
+	}
+}
 
 const commonJsTypeScriptTranspiler = new Bun.Transpiler({ loader: "ts" });
 
@@ -4071,8 +4184,12 @@ function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad | undefin
  * `require` that no load owns, such as a native `require` of the plain path.
  * It gets the record of the one in-flight load that tags the file, or of the
  * load that started first ({@link inFlightLoadTagging}), else the untagged
- * one, and never a third record. A `require` that the loader builds for a
- * graph file uses its own load's record instead ({@link graphRequireCall}).
+ * one, and never a third record. While such a load is in flight, the loader
+ * keeps the record that Bun made of the plain path before any hook served
+ * the file out of `require.cache`, so that a native `require` of the path
+ * comes here too ({@link nativeCommonJsRecords}). A `require` that the
+ * loader builds for a graph file uses its own load's record instead
+ * ({@link graphRequireCall}).
  */
 function evaluateGraphCommonJsByPath(modulePath: string, load?: LegacyPiLoad): unknown {
 	return evaluateGraphCommonJs(
@@ -4132,8 +4249,14 @@ function resolveFromBase(specifier: string, basePath: string): string | null {
  * marker, which the load's imports of it share, never to its plain path
  * ({@link GraphFiles.own}): the walk fixed that set, so the call gives such
  * a file the key that the load's rewrite gave it, also after a later walk
- * counts the file as an extension's own ({@link ownGraphModules}). `node:module`
- * goes to the module whose `createRequire` is the load's
+ * counts the file as an extension's own ({@link ownGraphModules}). An ES
+ * module of the graph whose plain path re-exports a load's record, which is
+ * for code that no load owns, goes to its record under the untagged marker
+ * too ({@link plainPathReexportsLoadRecord}): only the `require` of an
+ * untagged record meets one, as a load's walk adds each ES module that it
+ * counts as a package dependency and the load leaves untagged to
+ * {@link plainPathModules}. `node:module` goes to the module whose
+ * `createRequire` is the load's
  * ({@link loadNodeModule}), and every other target, a file that only another
  * load's graph holds included, to `nativeRequire`: by the path the loader
  * resolved, else as written. A specifier that neither resolves goes to
@@ -4177,7 +4300,7 @@ function graphRequireCall(
 		if (load?.taggedModules.has(graphPath)) {
 			return nativeRequire(toGraphRequireSpecifier(graphPath, load.tag));
 		}
-		if (graph?.own.has(graphPath)) {
+		if (graph?.own.has(graphPath) || (graph?.modules.has(graphPath) && plainPathReexportsLoadRecord(graphPath))) {
 			return nativeRequire(toGraphRequireSpecifier(graphPath, null, true));
 		}
 		return nativeRequire(loaderResolved ?? specifier);
@@ -4252,10 +4375,11 @@ function createRequireBasePath(base: string | URL): string | undefined {
  * the native one's `resolve.paths`, `cache`, `extensions` and `main`, and a
  * `resolve` with options resolves natively. With a load, it gives a file the
  * load tags the load's record; with a load or a null tag, it gives a file of
- * the graph that the load does not tag, a CommonJS file or one that the walk
- * of that graph counts as an extension's own ({@link GraphFiles.own}), its
- * untagged record, as the module's imports do; every other target goes to
- * the native `require()`.
+ * the graph that the load does not tag, a CommonJS file, one that the walk
+ * of that graph counts as an extension's own ({@link GraphFiles.own}) or an
+ * ES module whose plain path re-exports a load's record
+ * ({@link plainPathReexportsLoadRecord}), its untagged record, as the
+ * module's imports do; every other target goes to the native `require()`.
  */
 function bindGraphCreateRequire(
 	nativeCreateRequire: typeof createRequire,
@@ -5081,8 +5205,10 @@ function serveReexport(sourcePath: string, specifier: string): { contents: strin
  * ({@link ownGraphModules}) and whose plain key no load writes (none in
  * {@link plainPathModules}). A load whose walk counts the file as an
  * extension's own writes each untagged reach of it with the untagged marker,
- * so the path comes only from code that the loader did not write (host code,
- * or a `require` function from outside every graph). The hook gets only the
+ * and so do the rewrite and the `require` of every untagged record, whichever
+ * walk prepared it ({@link plainPathReexportsLoadRecord}), so the path comes
+ * only from code that the loader did not write (host code, or a `require`
+ * function from outside every graph). The hook gets only the
  * path, so it reads no load's own set. It re-exports the record of the one
  * in-flight load that tags the file, or of the load that started first when
  * several do ({@link inFlightLoadTagging}), so it shares that load's
@@ -5111,10 +5237,12 @@ function serveOwnModulePlainPath(sourcePath: string): { contents: string; loader
  * a load writes (in both {@link ownGraphModules} and
  * {@link plainPathModules}), the plain path and the marked key are one
  * untagged record: the first of the two that the hook serves gets the
- * rewrite, and the other re-exports it ({@link serveReexport}), never a
- * load's tagged record. The plain path of an own file whose plain key no load
- * writes re-exports a load's record ({@link serveOwnModulePlainPath}). Every
- * other untagged key gets the rewrite.
+ * rewrite, or a record that Bun made of the plain path before any hook served
+ * the file stands ({@link adoptNativePlainPathRecord}), and the other
+ * re-exports it ({@link serveReexport}), never a load's tagged record. The
+ * plain path of an own file whose plain key no load writes re-exports a
+ * load's record ({@link serveOwnModulePlainPath}). Every other untagged key
+ * gets the rewrite.
  */
 function untaggedKeyReexport(served: ServedGraphModule): { contents: string; loader: "js" } | undefined {
 	const realPath = realpathOrSelf(served.sourcePath);
@@ -5137,6 +5265,25 @@ function untaggedKeyReexport(served: ServedGraphModule): { contents: string; loa
 }
 
 /**
+ * The tags of the untagged record of `modulePath` that the hook serves
+ * ({@link serveGraphSourceModule}): those of {@link untaggedLoadSpecifiers}
+ * for the own set of the walk that last prepared the module
+ * ({@link untaggedModuleGraphs}), whose untagged marker also goes on each ES
+ * module whose plain path re-exports a load's record
+ * ({@link plainPathReexportsLoadRecord}).
+ */
+function untaggedRecordSpecifiers(modulePath: string): GraphSpecifierTags {
+	const own = untaggedModuleGraphs.get(modulePath)?.own ?? new Set<string>();
+	const walkMarks = untaggedMarks(isUntaggedGraphCommonJs, own);
+	return {
+		relative: null,
+		resolved: () => null,
+		load: null,
+		marks: resolvedPath => walkMarks(resolvedPath) || plainPathReexportsLoadRecord(realpathOrSelf(resolvedPath)),
+	};
+}
+
+/**
  * The source of an ES module of the graph, served at once: Bun refuses to
  * `require()` a module that an asynchronous `onLoad` callback served, even
  * after its import completed, so every load-owned `require` of a graph module
@@ -5144,7 +5291,7 @@ function untaggedKeyReexport(served: ServedGraphModule): { contents: string; loa
  * any import evaluates it. The rewrite, for the load whose tag the served path
  * carries, or, for an untagged path, for the untagged record of a load's graph
  * with the own set of the walk that last prepared the module
- * ({@link untaggedLoadSpecifiers}, {@link untaggedModuleGraphs}), of the
+ * ({@link untaggedRecordSpecifiers}), of the
  * walk's copy on the path's first read in that load, or of the file as it is
  * now on any later read (a lazy import after the load, a reload, a second
  * read of the path), so a later
@@ -5166,10 +5313,7 @@ function serveGraphSourceModule(served: ServedGraphModule) {
 	const tags: GraphSpecifierTags =
 		served.load?.specifierTags ??
 		(served.tag === null
-			? untaggedLoadSpecifiers(
-					isUntaggedGraphCommonJs,
-					untaggedModuleGraphs.get(served.sourcePath)?.own ?? new Set<string>(),
-				)
+			? untaggedRecordSpecifiers(served.sourcePath)
 			: { relative: served.tag, resolved: () => null });
 	return {
 		contents: rewriteLegacyExtensionSource(raw, served.sourcePath, tags, walk),
@@ -5251,16 +5395,22 @@ function installExtensionGraphHook(
  * and ends the load's time in flight, and tells whether the entry's untagged
  * import carries the untagged marker: the entry is a file that an extension
  * owns, and may be a CommonJS file ({@link untaggedMarks}). Every CommonJS
- * evaluation stays ({@link CommonJsContext}).
+ * evaluation stays ({@link CommonJsContext}). While a tagged load is in
+ * flight, the native record of each CommonJS file it tags stays out of
+ * `require.cache` ({@link nativeCommonJsRecords}).
  *
- * Once the hooks serve the graph, and before the load's import starts, each
- * file of the walk's own set joins {@link ownGraphModules}; an ES module that
- * joins for the first time loses the `require.cache` entry of its plain path,
- * unless it is in {@link plainPathModules}. Each ES module of the graph that
- * the walk does not count as an extension's own and the load leaves untagged
- * joins {@link plainPathModules}; one that joins for the first time loses
- * that entry if the hook served its plain path as a re-export of a load's
- * record ({@link taggedPlainPaths}).
+ * Once the hooks serve the graph, after every await of the preparation and
+ * before the load's import starts, in one step, each file of the graph takes
+ * this walk's files for its untagged record ({@link untaggedModuleGraphs}),
+ * and each file of the walk's own set joins {@link ownGraphModules}; an ES
+ * module that joins for the first time loses the `require.cache` entry of its
+ * plain path, unless it is in {@link plainPathModules}, where a native record
+ * of the path becomes its untagged record ({@link adoptNativePlainPathRecord}).
+ * Each ES module of the graph that the walk does not count as an extension's
+ * own and the load leaves untagged joins {@link plainPathModules}; one that
+ * joins for the first time loses that entry if the hook served its plain path
+ * as a re-export of a load's record ({@link taggedPlainPaths}), and else a
+ * native record of the path becomes its untagged record.
  */
 async function ensureExtensionGraphHook(
 	entryRealPath: string,
@@ -5291,7 +5441,6 @@ async function ensureExtensionGraphHook(
 					},
 					commonJs: createCommonJsContext(),
 				};
-	for (const modulePath of currentModules.keys()) untaggedModuleGraphs.set(modulePath, files);
 	// Each CommonJS module gets the shared untagged definition, and the load's
 	// own when the load tags the module.
 	for (const [modulePath, { references, bindings, untagged }] of commonJsModules) {
@@ -5331,33 +5480,43 @@ async function ensureExtensionGraphHook(
 		}
 	}
 	if (pendingModules.size > 0) {
+		// Before a CommonJS file's first hook, a record of it that
+		// `require.cache` holds is one that Bun made natively.
+		for (const modulePath of pendingCommonJsPaths) {
+			if (!nativeCommonJsRecords.has(modulePath)) {
+				nativeCommonJsRecords.set(modulePath, plainPathRecord(realpathOrSelf(modulePath)));
+			}
+		}
 		installExtensionGraphHook(entryRealPath, pendingModules, pendingCommonJsPaths);
 		for (const modulePath of pendingModules) {
 			hookedModules.add(modulePath);
 		}
 	}
 	// The hooks serve every path of the graph now, so a reach of a plain path
-	// whose record this deletes calls them.
-	let requireCache: NodeJS.Require["cache"] | undefined;
-	const deletePlainPathRecord = (realPath: string): void => {
-		if (isBundledVirtualSpecifier(realPath)) return;
-		requireCache ??= createRequire(import.meta.url).cache;
-		delete requireCache[stripWindowsExtendedLengthPathPrefix(realPath)];
-	};
+	// whose record this deletes calls them. Each file takes this walk's graph
+	// for its untagged record in the same step as it joins the sets below,
+	// after every await of the preparation, so that no serve or evaluation
+	// reads the walk's graph with the sets of before its joins.
 	for (const modulePath of currentModules.keys()) {
+		untaggedModuleGraphs.set(modulePath, files);
 		const realPath = realpathOrSelf(modulePath);
 		const isEsModule = !commonJsModules.has(modulePath);
 		if (!graph.own.has(realPath)) {
-			if (!isEsModule || load?.taggedModules.has(modulePath)) continue;
+			if (!isEsModule || load?.taggedModules.has(modulePath) || plainPathModules.has(realPath)) continue;
 			plainPathModules.add(realPath);
-			if (taggedPlainPaths.delete(realPath)) deletePlainPathRecord(realPath);
+			if (taggedPlainPaths.delete(realPath)) setPlainPathRecord(realPath, undefined);
+			adoptNativePlainPathRecord(realPath);
 			continue;
 		}
 		if (ownGraphModules.has(realPath)) continue;
 		ownGraphModules.add(realPath);
-		if (!isEsModule || plainPathModules.has(realPath)) continue;
+		if (!isEsModule) continue;
+		if (plainPathModules.has(realPath)) {
+			adoptNativePlainPathRecord(realPath);
+			continue;
+		}
 		if (untaggedEvaluationKeys.get(realPath) === "plain") untaggedEvaluationKeys.delete(realPath);
-		deletePlainPathRecord(realPath);
+		setPlainPathRecord(realPath, undefined);
 	}
 	// Each ES module's walk-time source waits for the first `onLoad` of the path
 	// this load imports it under, so the import reads each file once.
@@ -5370,6 +5529,7 @@ async function ensureExtensionGraphHook(
 	}
 	if (load) {
 		legacyPiLoads.set(load.tag, load);
+		toggleNativeCommonJsRecords(load, commonJsModules.keys(), true);
 		inFlightLegacyPiLoads.add(load);
 	}
 	return {
@@ -5383,6 +5543,7 @@ async function ensureExtensionGraphHook(
 			}
 			if (load) {
 				inFlightLegacyPiLoads.delete(load);
+				toggleNativeCommonJsRecords(load, commonJsModules.keys(), false);
 				// The load's evaluations stay with it: an `import()` or `require()`
 				// under its tag after this gets the same `module.exports`. A module
 				// it never evaluated is rebuilt from disk then.
@@ -5412,11 +5573,13 @@ async function ensureExtensionGraphHook(
  * the load's walk counts as an extension's own (the entry, and each file a
  * path of relative and `#imports` specifiers reaches from it) carries the
  * untagged marker ({@link GraphSpecifierTags.marks}): such an ES module shows
- * `?omp-untagged` in its `import.meta.url` and its stack frames, unless a
- * load whose walk counts it as a package dependency reached its plain path
- * first, as its plain path and the marked key are then one record
- * ({@link untaggedKeyReexport}); where no load writes its plain key, its
- * plain path re-exports a load's record ({@link serveOwnModulePlainPath}).
+ * `?omp-untagged` in its `import.meta.url` and its stack frames, unless its
+ * plain path's record came first, one that a load whose walk counts it as a
+ * package dependency reached, or one that Bun made before any hook served
+ * the file and that such a walk keeps, as its plain path and the marked key
+ * are then one record ({@link untaggedKeyReexport},
+ * {@link adoptNativePlainPathRecord}); where no load writes its plain key,
+ * its plain path re-exports a load's record ({@link serveOwnModulePlainPath}).
  */
 export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
