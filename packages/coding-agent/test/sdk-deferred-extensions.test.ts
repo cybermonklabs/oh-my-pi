@@ -84,6 +84,26 @@ describe("startup-deferred extensions", () => {
 		});
 	});
 
+	// The startup `resources_discover` pass folds an extension's skill, prompt and theme directories
+	// into the session before the first prompt, and a late bind replays only `session_start`. A
+	// deferred contributor would lose its skills on every fresh interactive launch after its first.
+	it("keeps an extension that answers resources_discover eager after its verdict is recorded", async () => {
+		const storage = await AgentStorage.open(kit.dir.join("agent.db"));
+		const skillsDir = kit.dir.join("skills");
+		const contributor = extension(
+			"skill-contributor.ts",
+			`pi.on("resources_discover", () => ({ skillPaths: [${JSON.stringify(skillsDir)}] }));`,
+		);
+
+		const loaded = await loadExtensions([contributor], kit.dir.path());
+		await recordStartupVerdicts(storage, loaded.extensions);
+
+		expect(await partitionStartupExtensions(storage, [contributor], kit.dir.path(), "native")).toEqual({
+			eager: [contributor],
+			deferred: [],
+		});
+	});
+
 	it("binds a deferred extension into the live session and replays session_start to it alone", async () => {
 		const logPath = kit.dir.join("session-start.log");
 		const eagerPath = extension("eager.ts", logSessionStart(logPath, "eager"));
