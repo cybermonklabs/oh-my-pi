@@ -73,7 +73,10 @@ pub struct Process {
 #[napi]
 #[allow(clippy::use_self, reason = "napi return types must name the exported class")]
 impl Process {
-	/// Pin a process by PID; null means gone or temporarily unreadable.
+	/// Open a stable process reference from a PID: `null` when the process is
+	/// gone, or cannot be read to pin it (no descriptor left). Where
+	/// `pidfd_open` is unavailable (`ENOSYS`, or `EPERM` from a seccomp or LSM
+	/// filter), the process is pinned by its start time instead.
 	#[napi]
 	pub fn from_pid(pid: i32) -> Option<Process> {
 		core_process::Process::from_pid(pid).map(Self::from_inner)
@@ -100,8 +103,14 @@ impl Process {
 		self.inner.ppid()
 	}
 
-	/// Kernel start identity captured by this pin, independent of later
-	/// wall-clock changes. Null when its boot identity cannot be read.
+	/// The kernel's start mark of this process, read when it was pinned: on
+	/// Linux the boot id and the start in clock ticks since that boot
+	/// (`/proc/<pid>/stat` field 22); on macOS and Windows the start time the
+	/// kernel recorded. A pid recorded with its mark names that process
+	/// alone (one that reused the pid has another mark), whatever the wall
+	/// clock did since. `null` when the boot id cannot be read (no descriptor
+	/// left, a sandbox that hides it): no mark is known, which proves nothing
+	/// about the process.
 	#[napi(getter)]
 	pub fn start_mark(&self) -> Option<String> {
 		self.inner.start_mark()
@@ -134,12 +143,18 @@ impl Process {
 		self.inner.signal(signal)
 	}
 
-	/// Signal the tree and its owned process group, then report unread members.
+	/// Send `signal` to this process and its descendants, children first, and
+	/// to its process group when it leads one; returns how many processes were
+	/// signalled.
 	///
 	/// On Linux and macOS the signal is forwarded as-is. On Windows there is no
 	/// signal abstraction, so the `signal` argument is ignored and the entire
 	/// tree is hard-killed via `TerminateProcess`. Defaults to the POSIX
 	/// hard-kill signal.
+	///
+	/// Throws when the walk could not read every process of the tree (no
+	/// descriptor left, say): everything it read, and the process group, were
+	/// signalled, but a descendant outside the group may not have been.
 	#[napi]
 	pub fn kill_tree(&self, signal: Option<i32>) -> Result<u32> {
 		self
@@ -151,7 +166,10 @@ impl Process {
 	/// Gracefully terminate this process and its descendants.
 	///
 	/// By default this waits 1000ms after polite termination before
-	/// hard-killing. Pass `graceful_ms < 0` to skip the graceful phase.
+	/// hard-killing. Pass `graceful_ms < 0` to skip the graceful phase. Rejects
+	/// when the hard wave's walk could not read every process of the tree,
+	/// once everything it read (and the process group the root leads) was
+	/// killed.
 	#[napi]
 	pub fn terminate<'env>(
 		&self,
@@ -202,7 +220,9 @@ impl Process {
 		self.inner.group_id()
 	}
 
-	/// Direct children. Throws when a candidate could not be read.
+	/// Direct children of this process as stable process references. Throws
+	/// when a candidate could not be read (no descriptor left, say): a child
+	/// may be missing from what was found.
 	#[napi]
 	pub fn children(&self) -> Result<Vec<Process>> {
 		Ok(self
@@ -548,14 +568,18 @@ mod scan {
 	}
 
 	pub fn kill_family(pids: &[i32], _spare_hangup_ignoring: bool) -> io::Result<u32> {
-		pids
+		let mut count = 0u32;
+		let mut complete = Ok(());
+		for process in pids
 			.iter()
 			.filter_map(|&pid| core_process::Process::from_pid(pid))
-			.try_fold(0u32, |count, process| {
-				process
-					.kill_tree(None)
-					.map(|sent| count.saturating_add(sent))
-			})
+		{
+			match process.kill_tree(None) {
+				Ok(killed) => count = count.saturating_add(killed),
+				Err(error) => complete = complete.and(Err(error)),
+			}
+		}
+		complete.map(|()| count)
 	}
 }
 

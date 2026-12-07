@@ -5,7 +5,9 @@
 // one counted from the client's request would also spend the time the daemon took before the launch.
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
+import { Process } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { daemonClient } from "../../src/daemon/client";
 import type { DaemonClient, DaemonOp } from "../../src/daemon/protocol";
@@ -83,20 +85,19 @@ describe.skipIf(process.platform === "win32")("service ready wait on the monoton
 	it("counts a service's ready wait from its launch: the stop of the service it replaces does not use it up", async () => {
 		await withDaemon(async session => {
 			const neverInterrupted = new AbortController();
-			// A service that ignores TERM, ready once its trap is set: replacing it takes the daemon's 2 s stop grace
-			// before the KILL, all before the new service's launch.
-			const ignoring = await startService(
+			// Replacing a service takes the daemon's 2 s stop grace before the KILL, all before the new service's launch.
+			// Once ready, the replaced service is stopped (`SIGSTOP`): its process shell cannot run the `SIGTERM` handler
+			// that cancels its command, so the daemon's TERM stays pending through the grace.
+			const replaced = await startService(
 				session,
-				{
-					name: NAME,
-					command: "trap '' TERM; echo armed; sleep 600",
-					pty: false,
-					ready: { log: "armed", timeout: 60 },
-				},
+				{ name: NAME, command: "echo armed; sleep 600", pty: false, ready: { log: "armed", timeout: 60 } },
 				undefined,
 				neverInterrupted.signal,
 			);
-			expect(ignoring.readyTimedOut).toBe(false);
+			expect(replaced.readyTimedOut).toBe(false);
+			const replacedPid = replaced.daemon.pids[0];
+			if (replacedPid === undefined) throw new Error("the replaced service has no pid");
+			expect(Process.fromPid(replacedPid)?.signal(os.constants.signals.SIGSTOP)).toBe(true);
 			const requested = performance.now();
 			const outcome = await startService(
 				session,

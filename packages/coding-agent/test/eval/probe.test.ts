@@ -2,7 +2,7 @@
 // timeout/abort teardown is inherently wall-clock bound. Fake timers cannot
 // advance a child process's execution or resolve its `exited` promise, so the
 // real-timer exception in ts-no-test-timers applies here.
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,10 @@ async function expectExited(child: Process | null): Promise<void> {
 }
 
 describe("runBoundedProbe", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
 	test.each([
 		["a hung probe (regression: #9466)", HANG],
 		["a probe that ignores SIGTERM (force-kill)", IGNORE_TERM],
@@ -94,6 +98,32 @@ describe("runBoundedProbe", () => {
 			aborted: true,
 		});
 		expect(Date.now() - start).toBeLessThan(5_000);
+	});
+
+	test("ends through its spawn handle when the native tree kill cannot read the whole tree", async () => {
+		// The Windows teardown path, on any host: `killTree` throws (no descriptor left) before
+		// it killed anything, so only the Bun handle can still end the probe on timeout or abort.
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		if (!platform) throw new Error("process.platform descriptor is unavailable");
+		const killTree = vi.spyOn(Process.prototype, "killTree").mockImplementation(() => {
+			throw new Error("cannot list the threads of process 1: Too many open files (os error 24)");
+		});
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			expect(await runBoundedProbe(HANG, opts({ timeoutMs: 300 }))).toEqual({
+				exitCode: null,
+				timedOut: true,
+				aborted: false,
+			});
+			expect(await runBoundedProbe(HANG, opts({ signal: AbortSignal.timeout(100) }))).toEqual({
+				exitCode: null,
+				timedOut: false,
+				aborted: true,
+			});
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+		expect(killTree).toHaveBeenCalledTimes(2);
 	});
 
 	test.each([0, 3])("a fast probe reports its real exit code %d", async code => {

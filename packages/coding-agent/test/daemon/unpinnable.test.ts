@@ -183,7 +183,7 @@ describe.skipIf(process.platform === "win32")("daemon unit table with a detached
 			await expectRunningUnpinned(harness, pid, "stopping");
 			harness.pinnable.now = true;
 			const settled = await waitForExit(harness.table);
-			expect({ state: settled.state, pid: settled.pids[0] }).toEqual({ state: "exited", pid: undefined });
+			expect({ state: settled.state, pid: settled.pids.at(0) }).toEqual({ state: "exited", pid: undefined });
 			await untilNotRunning(pid);
 		});
 	}, 20_000);
@@ -196,7 +196,7 @@ describe.skipIf(process.platform === "win32")("daemon unit table with a detached
 			await expectRunningUnpinned(harness, pid, "stopping");
 			harness.pinnable.markless = false;
 			const settled = await waitForExit(harness.table);
-			expect({ state: settled.state, pid: settled.pids[0] }).toEqual({ state: "exited", pid: undefined });
+			expect({ state: settled.state, pid: settled.pids.at(0) }).toEqual({ state: "exited", pid: undefined });
 			await untilNotRunning(pid);
 		});
 	}, 20_000);
@@ -381,7 +381,7 @@ describe.skipIf(process.platform === "win32")("daemon unit table with a non-deta
 				expect(orphan.exitCode).toBeNull();
 				harness.pinnable.now = true;
 				const reaped = await waitForExit(harness.table);
-				expect({ state: reaped.state, pid: reaped.pids[0], exitReason: reaped.exitReason }).toEqual(REAPED);
+				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
 				await orphan.exited;
 				expect(orphan.signalCode).toBe("SIGTERM");
 			},
@@ -404,7 +404,7 @@ describe.skipIf(process.platform === "win32")("daemon unit table with a non-deta
 				orphan.kill("SIGKILL");
 				await orphan.exited;
 				const reaped = await waitForExit(harness.table);
-				expect({ state: reaped.state, pid: reaped.pids[0], exitReason: reaped.exitReason }).toEqual(REAPED);
+				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
 			},
 		);
 	}, 20_000);
