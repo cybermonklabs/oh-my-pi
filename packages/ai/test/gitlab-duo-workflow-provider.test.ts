@@ -15,7 +15,6 @@ import {
 	buildGitLabDuoWorkflowWebSocketUrl,
 	describeGitLabDuoWorkflowSocketEvent,
 	extractGitLabWorkflowToken,
-	GITLAB_DUO_WORKFLOW_CLIENT_CAPABILITIES,
 	type GitLabDuoWorkflowActiveSession,
 	type GitLabDuoWorkflowOptions,
 	type GitLabDuoWorkflowProviderSessionState,
@@ -403,16 +402,6 @@ describe("GitLab Duo Workflow provider protocol", () => {
 		).toBe("wss://duo-workflow-svc.runway.gitlab.net/");
 	});
 
-	it("sends exact supported client capabilities", () => {
-		expect(GITLAB_DUO_WORKFLOW_CLIENT_CAPABILITIES).toEqual([
-			"incremental_streaming",
-			"read_file_chunked",
-			"shell_command",
-			"command_timeout",
-			"tool_call_approval",
-		]);
-	});
-
 	it("advertises OMP tools under their bare names with the official GitLab MCP schema", () => {
 		const mcpTools = buildGitLabDuoWorkflowMcpTools([...nativeTools, editTool]);
 		// The server matches tool calls under the exact wire name, so it must equal OMP's bare name.
@@ -436,13 +425,19 @@ describe("GitLab Duo Workflow provider protocol", () => {
 			workflowDefinition: "ambient",
 			goal: "Help me update the code.",
 			additional_context: [],
-			clientCapabilities: GITLAB_DUO_WORKFLOW_CLIENT_CAPABILITIES,
 		});
 		expect(JSON.parse(payload.workflowMetadata)).toMatchObject({
 			client_type: "node-websocket",
 			environment: "ide",
 			selectedModelIdentifier: "claude_sonnet_4_6_vertex",
 		});
+		expect(payload.clientCapabilities).toEqual([
+			"incremental_streaming",
+			"read_file_chunked",
+			"shell_command",
+			"command_timeout",
+			"tool_call_approval",
+		]);
 		expect(payload.mcpTools.map(tool => tool.name)).toEqual(nativeTools.map(tool => tool.name).concat("edit"));
 		expect(payload.preapproved_tools).toEqual(payload.mcpTools.map(tool => tool.name));
 	});
