@@ -9,6 +9,7 @@
 - Markdown tables that split a total across many categories can now draw a treemap, with tile area showing each category's share.
 - Auto-charts show tradeoffs such as latency versus throughput with labeled points, logarithmic axes where useful, and notes for missing measurements.
 - Transition tables now draw Sankey charts showing where counts or amounts flow between states.
+- Added an opt-in Redis session path and size index. Enable only after upgrading every writer, granting index access, and restarting writers or draining pre-grant operations. Disable before older builds write again. Disable and restart every writer before reducing index access (by [@sjawhar](https://github.com/sjawhar)).
 
 ### Changed
 
