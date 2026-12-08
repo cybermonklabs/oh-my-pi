@@ -1,13 +1,23 @@
 {
-	"packages/agent/src/agent-loop.ts": ["PI_DIALECT", "PI_INTENT_DESC", "PI_NO_INTENT"],
+	"packages/agent/src/agent-loop.ts": [
+		"PI_DIALECT",
+		"PI_INTENT_DESC",
+		"PI_NO_INTENT"
+	],
 	"packages/agent/src/compaction/azure-openai-endpoint.ts": [
 		"AZURE_OPENAI_API_VERSION",
 		"AZURE_OPENAI_BASE_URL",
 		"AZURE_OPENAI_RESOURCE_NAME"
 	],
-	"packages/agent/src/compaction/compaction-v2-streaming.ts": ["AZURE_OPENAI_DEPLOYMENT_NAME_MAP"],
-	"packages/agent/src/telemetry.ts": ["TRACEPARENT"],
-	"packages/agent/src/tokenizer.ts": ["NODE_ENV"],
+	"packages/agent/src/compaction/compaction-v2-streaming.ts": [
+		"AZURE_OPENAI_DEPLOYMENT_NAME_MAP"
+	],
+	"packages/agent/src/telemetry.ts": [
+		"TRACEPARENT"
+	],
+	"packages/agent/src/tokenizer.ts": [
+		"NODE_ENV"
+	],
 	"packages/ai/src/auth-broker/discover.ts": [
 		"OMP_AUTH_BROKER_ACCOUNT_POOL_FILE",
 		"OMP_AUTH_BROKER_SNAPSHOT_TTL_MS",
@@ -15,7 +25,9 @@
 		"OMP_AUTH_BROKER_URL",
 		"OMP_AUTH_ENCRYPT"
 	],
-	"packages/ai/src/auth/cascade.ts": ["AWS_BEARER_TOKEN_BEDROCK"],
+	"packages/ai/src/auth/cascade.ts": [
+		"AWS_BEARER_TOKEN_BEDROCK"
+	],
 	"packages/ai/src/auth/credential-cipher.ts": [
 		"BUN_ENV",
 		"DISPLAY",
@@ -24,19 +36,39 @@
 		"SSH_TTY",
 		"WAYLAND_DISPLAY"
 	],
-	"packages/ai/src/judgment/native.ts": ["TYPESAFE_BASE_URL", "TYPESAFE_DEFAULT_MODEL"],
-	"packages/ai/src/judgment/systemone.ts": ["CLOUDFLARE_ACCOUNT_ID"],
-	"packages/ai/src/providers/amazon-bedrock.ts": ["AWS_BEDROCK_FORCE_CACHE", "AWS_BEDROCK_SKIP_AUTH"],
-	"packages/ai/src/providers/anthropic-headers.ts": ["ANTHROPIC_CUSTOM_HEADERS"],
+	"packages/ai/src/judgment/native.ts": [
+		"TYPESAFE_BASE_URL",
+		"TYPESAFE_DEFAULT_MODEL"
+	],
+	"packages/ai/src/judgment/systemone.ts": [
+		"CLOUDFLARE_ACCOUNT_ID"
+	],
+	"packages/ai/src/providers/amazon-bedrock.ts": [
+		"AWS_BEDROCK_FORCE_CACHE",
+		"AWS_BEDROCK_SKIP_AUTH"
+	],
+	"packages/ai/src/providers/anthropic-headers.ts": [
+		"ANTHROPIC_CUSTOM_HEADERS"
+	],
 	"packages/ai/src/providers/anthropic-http-options.ts": [
 		"CLAUDE_CODE_CLIENT_CERT",
 		"CLAUDE_CODE_CLIENT_KEY",
 		"NODE_EXTRA_CA_CERTS"
 	],
-	"packages/ai/src/providers/anthropic-state.ts": ["ANTHROPIC_BASE_URL", "FOUNDRY_BASE_URL"],
-	"packages/ai/src/providers/anthropic-threads.ts": ["PI_ANTHROPIC_MESSAGE_THREADS"],
-	"packages/ai/src/providers/anthropic.ts": ["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "UMANS_WEBSEARCH_PROVIDER"],
-	"packages/ai/src/providers/antigravity-cli/binary.ts": ["PI_AGY_PATH"],
+	"packages/ai/src/providers/anthropic-state.ts": [
+		"ANTHROPIC_BASE_URL",
+		"FOUNDRY_BASE_URL"
+	],
+	"packages/ai/src/providers/anthropic-threads.ts": [
+		"PI_ANTHROPIC_MESSAGE_THREADS"
+	],
+	"packages/ai/src/providers/anthropic.ts": [
+		"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+		"UMANS_WEBSEARCH_PROVIDER"
+	],
+	"packages/ai/src/providers/antigravity-cli/binary.ts": [
+		"PI_AGY_PATH"
+	],
 	"packages/ai/src/providers/aws-credentials.ts": [
 		"AWS_ACCESS_KEY_ID",
 		"AWS_CONFIG_FILE",
@@ -54,10 +86,19 @@
 		"AWS_SHARED_CREDENTIALS_FILE",
 		"AWS_WEB_IDENTITY_TOKEN_FILE"
 	],
-	"packages/ai/src/providers/azure-openai-responses.ts": ["AZURE_OPENAI_API_KEY"],
-	"packages/ai/src/providers/claude-code-fingerprint.ts": ["PI_AI_CLAUDE_CODE_VERSION"],
-	"packages/ai/src/providers/cursor.ts": ["DEBUG_CURSOR", "DEBUG_CURSOR_LOG"],
-	"packages/ai/src/providers/github-copilot-headers.ts": ["COPILOT_INTEGRATION_ID"],
+	"packages/ai/src/providers/azure-openai-responses.ts": [
+		"AZURE_OPENAI_API_KEY"
+	],
+	"packages/ai/src/providers/claude-code-fingerprint.ts": [
+		"PI_AI_CLAUDE_CODE_VERSION"
+	],
+	"packages/ai/src/providers/cursor.ts": [
+		"DEBUG_CURSOR",
+		"DEBUG_CURSOR_LOG"
+	],
+	"packages/ai/src/providers/github-copilot-headers.ts": [
+		"COPILOT_INTEGRATION_ID"
+	],
 	"packages/ai/src/providers/gitlab-duo-workflow.ts": [
 		"GITLAB_DUO_NAMESPACE_ID",
 		"GITLAB_DUO_PROJECT_ID",
@@ -91,13 +132,19 @@
 		"PI_CODEX_WEBSOCKET_RETRY_BUDGET",
 		"PI_CODEX_WEBSOCKET_RETRY_DELAY_MS"
 	],
-	"packages/ai/src/providers/openai-codex-transport.ts": ["PI_CODEX_WEBSOCKET"],
+	"packages/ai/src/providers/openai-codex-transport.ts": [
+		"PI_CODEX_WEBSOCKET"
+	],
 	"packages/ai/src/providers/openai-codex/request-transformer.ts": [
 		"PI_CODEX_CONCURRENT_SUMMARIES",
 		"PI_CODEX_RESPONSES_LITE"
 	],
-	"packages/ai/src/providers/openai-responses-state.ts": ["PI_MUSE_STORE_RESPONSES"],
-	"packages/ai/src/providers/openai-responses.ts": ["PI_OPENAI_STATEFUL"],
+	"packages/ai/src/providers/openai-responses-state.ts": [
+		"PI_MUSE_STORE_RESPONSES"
+	],
+	"packages/ai/src/providers/openai-responses.ts": [
+		"PI_OPENAI_STATEFUL"
+	],
 	"packages/ai/src/providers/openai-shared.ts": [
 		"FUGU_BASE_URL",
 		"MOONSHOT_BASE_URL",
@@ -105,20 +152,54 @@
 		"OPENAI_BASE_URL",
 		"SAKANA_BASE_URL"
 	],
-	"packages/ai/src/providers/vision-guard.ts": ["PI_OPENROUTER_RESPONSES"],
-	"packages/ai/src/providers/xai-base-url.ts": ["XAI_BASE_URL"],
-	"packages/ai/src/registry/aws.ts": ["AWS_PROFILE", "AWS_SDK_LOAD_CONFIG"],
-	"packages/ai/src/registry/cloudflare-ai-gateway.ts": ["CLOUDFLARE_AI_GATEWAY_API_KEY", "CLOUDFLARE_GATEWAY_ID"],
-	"packages/ai/src/registry/hooks/env.ts": ["ANTHROPIC_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_OAUTH_TOKEN"],
-	"packages/ai/src/registry/oauth/devin-cli.ts": ["XDG_DATA_HOME"],
-	"packages/ai/src/registry/oauth/otari.ts": ["OTARI_BASE_URL"],
-	"packages/ai/src/registry/oauth/perplexity.ts": ["PI_AUTH_NO_BORROW"],
-	"packages/ai/src/registry/snowflake.ts": ["SNOWFLAKE_ACCOUNT", "SNOWFLAKE_PAT"],
-	"packages/ai/src/stream.ts": ["PI_NO_INTERLEAVED_THINKING"],
-	"packages/ai/src/utils.ts": ["PI_CACHE_RETENTION"],
-	"packages/ai/src/utils/aws-profile.ts": ["AWS_DEFAULT_REGION", "AWS_REGION"],
-	"packages/ai/src/utils/foundry.ts": ["CLAUDE_CODE_USE_FOUNDRY"],
-	"packages/ai/src/utils/harmony-leak.ts": ["OMP_HARMONY_DEBUG"],
+	"packages/ai/src/providers/vision-guard.ts": [
+		"PI_OPENROUTER_RESPONSES"
+	],
+	"packages/ai/src/providers/xai-base-url.ts": [
+		"XAI_BASE_URL"
+	],
+	"packages/ai/src/registry/aws.ts": [
+		"AWS_PROFILE",
+		"AWS_SDK_LOAD_CONFIG"
+	],
+	"packages/ai/src/registry/cloudflare-ai-gateway.ts": [
+		"CLOUDFLARE_AI_GATEWAY_API_KEY",
+		"CLOUDFLARE_GATEWAY_ID"
+	],
+	"packages/ai/src/registry/hooks/env.ts": [
+		"ANTHROPIC_API_KEY",
+		"ANTHROPIC_FOUNDRY_API_KEY",
+		"ANTHROPIC_OAUTH_TOKEN"
+	],
+	"packages/ai/src/registry/oauth/devin-cli.ts": [
+		"XDG_DATA_HOME"
+	],
+	"packages/ai/src/registry/oauth/otari.ts": [
+		"OTARI_BASE_URL"
+	],
+	"packages/ai/src/registry/oauth/perplexity.ts": [
+		"PI_AUTH_NO_BORROW"
+	],
+	"packages/ai/src/registry/snowflake.ts": [
+		"SNOWFLAKE_ACCOUNT",
+		"SNOWFLAKE_PAT"
+	],
+	"packages/ai/src/stream.ts": [
+		"PI_NO_INTERLEAVED_THINKING"
+	],
+	"packages/ai/src/utils.ts": [
+		"PI_CACHE_RETENTION"
+	],
+	"packages/ai/src/utils/aws-profile.ts": [
+		"AWS_DEFAULT_REGION",
+		"AWS_REGION"
+	],
+	"packages/ai/src/utils/foundry.ts": [
+		"CLAUDE_CODE_USE_FOUNDRY"
+	],
+	"packages/ai/src/utils/harmony-leak.ts": [
+		"OMP_HARMONY_DEBUG"
+	],
 	"packages/ai/src/utils/idle-iterator.ts": [
 		"PI_OPENAI_STREAM_FIRST_EVENT_TIMEOUT_MS",
 		"PI_OPENAI_STREAM_IDLE_TIMEOUT_MS",
@@ -133,37 +214,82 @@
 		"PI_PROXY",
 		"PI_PROXY_ANTHROPIC"
 	],
-	"packages/ai/src/utils/request-compression.ts": ["PI_REQUEST_COMPRESSION"],
-	"packages/ai/src/utils/schema/adapt.ts": ["PI_NO_STRICT"],
-	"packages/ai/src/utils/thinking-loop.ts": ["PI_NO_THINKING_LOOP_GUARD"],
-	"packages/catalog/src/compat/anthropic.ts": ["PI_ANTHROPIC_API_VERSION"],
-	"packages/catalog/src/compat/rules/auth/anthropic.kdl": ["PI_ANTHROPIC_OAUTH_CALLBACK_PORT"],
-	"packages/catalog/src/compat/rules/auth/charm-hyper.kdl": ["CHARM_HYPER_API_KEY", "HYPER_API_KEY"],
+	"packages/ai/src/utils/request-compression.ts": [
+		"PI_REQUEST_COMPRESSION"
+	],
+	"packages/ai/src/utils/schema/adapt.ts": [
+		"PI_NO_STRICT"
+	],
+	"packages/ai/src/utils/thinking-loop.ts": [
+		"PI_NO_THINKING_LOOP_GUARD"
+	],
+	"packages/catalog/src/compat/anthropic.ts": [
+		"PI_ANTHROPIC_API_VERSION"
+	],
+	"packages/catalog/src/compat/rules/auth/anthropic.kdl": [
+		"PI_ANTHROPIC_OAUTH_CALLBACK_PORT"
+	],
+	"packages/catalog/src/compat/rules/auth/charm-hyper.kdl": [
+		"CHARM_HYPER_API_KEY",
+		"HYPER_API_KEY"
+	],
 	"packages/catalog/src/compat/rules/auth/cloudflare-workers-ai.kdl": [
 		"CLOUDFLARE_API_TOKEN",
 		"CLOUDFLARE_AUTH_TOKEN"
 	],
-	"packages/catalog/src/compat/rules/auth/commandcode.kdl": ["COMMANDCODE_API_KEY", "COMMAND_CODE_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/exa.kdl": ["EXA_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/gitlab-duo-agent.kdl": ["GITLAB_TOKEN"],
-	"packages/catalog/src/compat/rules/auth/gitlab-duo.kdl": ["GITLAB_CLIENT_ID", "GITLAB_REDIRECT_URI"],
-	"packages/catalog/src/compat/rules/auth/kagi.kdl": ["KAGI_API_KEY"],
+	"packages/catalog/src/compat/rules/auth/commandcode.kdl": [
+		"COMMANDCODE_API_KEY",
+		"COMMAND_CODE_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/exa.kdl": [
+		"EXA_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/gitlab-duo-agent.kdl": [
+		"GITLAB_TOKEN"
+	],
+	"packages/catalog/src/compat/rules/auth/gitlab-duo.kdl": [
+		"GITLAB_CLIENT_ID",
+		"GITLAB_REDIRECT_URI"
+	],
+	"packages/catalog/src/compat/rules/auth/kagi.kdl": [
+		"KAGI_API_KEY"
+	],
 	"packages/catalog/src/compat/rules/auth/kimi-code-global.kdl": [
 		"KIMI_CODE_OAUTH_HOST",
 		"KIMI_GLOBAL_AUTH_HOST",
 		"KIMI_GLOBAL_OAUTH_HOST",
 		"KIMI_OAUTH_HOST"
 	],
-	"packages/catalog/src/compat/rules/auth/kiro.kdl": ["KIRO_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/liquid.kdl": ["LIQUID_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/llama.cpp.kdl": ["LLAMA_CPP_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/mistral.kdl": ["MISTRAL_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/modal.kdl": ["MODAL_BASE_URL"],
-	"packages/catalog/src/compat/rules/auth/nace.kdl": ["NACE_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/parallel.kdl": ["PARALLEL_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/perplexity.kdl": ["PERPLEXITY_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/singularityapi-dev.kdl": ["SINGULARITYAPI_DEV_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/singularityapi-tech.kdl": ["SINGULARITYAPI_TECH_API_KEY"],
+	"packages/catalog/src/compat/rules/auth/kiro.kdl": [
+		"KIRO_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/liquid.kdl": [
+		"LIQUID_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/llama.cpp.kdl": [
+		"LLAMA_CPP_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/mistral.kdl": [
+		"MISTRAL_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/modal.kdl": [
+		"MODAL_BASE_URL"
+	],
+	"packages/catalog/src/compat/rules/auth/nace.kdl": [
+		"NACE_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/parallel.kdl": [
+		"PARALLEL_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/perplexity.kdl": [
+		"PERPLEXITY_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/singularityapi-dev.kdl": [
+		"SINGULARITYAPI_DEV_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/singularityapi-tech.kdl": [
+		"SINGULARITYAPI_TECH_API_KEY"
+	],
 	"packages/catalog/src/compat/rules/auth/stencil.kdl": [
 		"STENCIL_API_KEY",
 		"STENCIL_AUTH_URL",
@@ -171,107 +297,283 @@
 		"STENCIL_CLIENT_ID",
 		"STENCIL_REDIRECT_URI"
 	],
-	"packages/catalog/src/compat/rules/auth/tavily.kdl": ["TAVILY_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/typesafe.kdl": ["TYPESAFE_API_KEY"],
-	"packages/catalog/src/compat/rules/auth/xai-oauth.kdl": ["XAI_OAUTH_TOKEN"],
+	"packages/catalog/src/compat/rules/auth/tavily.kdl": [
+		"TAVILY_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/typesafe.kdl": [
+		"TYPESAFE_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/auth/xai-oauth.kdl": [
+		"XAI_OAUTH_TOKEN"
+	],
 	"packages/catalog/src/compat/rules/auth/zai-coding-plan.kdl": [
 		"ZAI_OAUTH_AUTHORIZE_URL",
 		"ZAI_OAUTH_CLIENT_ID",
 		"ZAI_OAUTH_REDIRECT_URI",
 		"ZAI_OAUTH_TOKEN_URL"
 	],
-	"packages/catalog/src/compat/rules/providers/abliteration.kdl": ["ABLITERATION_API_KEY", "ABLIT_KEY"],
-	"packages/catalog/src/compat/rules/providers/aiand.kdl": ["AIAND_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/aimlapi.kdl": ["AIMLAPI_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/alibaba-coding-plan.kdl": ["ALIBABA_CODING_PLAN_API_KEY"],
+	"packages/catalog/src/compat/rules/providers/abliteration.kdl": [
+		"ABLITERATION_API_KEY",
+		"ABLIT_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/aiand.kdl": [
+		"AIAND_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/aimlapi.kdl": [
+		"AIMLAPI_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/alibaba-coding-plan.kdl": [
+		"ALIBABA_CODING_PLAN_API_KEY"
+	],
 	"packages/catalog/src/compat/rules/providers/alibaba-token-plan.kdl": [
 		"ALIBABA_TOKEN_PLAN_API_KEY",
 		"BAILIAN_TOKEN_PLAN_API_KEY"
 	],
-	"packages/catalog/src/compat/rules/providers/arkanecloud.kdl": ["ARKANECLOUD_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/baseten.kdl": ["BASETEN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/bifrost.kdl": ["BIFROST_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/cerebras.kdl": ["CEREBRAS_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/chutes.kdl": ["CHUTES_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/cline-pass.kdl": ["CLINE_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/coralbricks.kdl": ["CORALBRICKS_API_KEY", "CORAL_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/coreweave.kdl": ["COREWEAVE_API_KEY", "WANDB_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/cursor.kdl": ["CURSOR_ACCESS_TOKEN", "CURSOR_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/deepinfra.kdl": ["DEEPINFRA_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/deepseek.kdl": ["DEEPSEEK_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/devin.kdl": ["DEVIN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/firepass.kdl": ["FIREPASS_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/fireworks.kdl": ["FIREWORKS_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/github-copilot.kdl": ["COPILOT_GITHUB_TOKEN"],
-	"packages/catalog/src/compat/rules/providers/gmi-cloud.kdl": ["GMI_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/google.kdl": ["GEMINI_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/groq.kdl": ["GROQ_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/helmcode.kdl": ["HELMCODE_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/huggingface.kdl": ["HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"],
-	"packages/catalog/src/compat/rules/providers/inception.kdl": ["INCEPTION_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/kilo.kdl": ["KILO_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/kimi-code-global.kdl": ["KIMI_CODE_GLOBAL_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/kimi-code.kdl": ["KIMI_API_KEY", "KIMI_CODE_BASE_URL"],
-	"packages/catalog/src/compat/rules/providers/litellm.kdl": ["LITELLM_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/lm-studio.kdl": ["LM_STUDIO_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/meta.kdl": ["META_API_KEY", "MODEL_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/minimax-cn.kdl": ["MINIMAX_CN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/minimax-code-cn.kdl": ["MINIMAX_CODE_CN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/minimax-code.kdl": ["MINIMAX_CODE_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/minimax.kdl": ["MINIMAX_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/modal.kdl": ["MODAL_PROXY_TOKEN"],
-	"packages/catalog/src/compat/rules/providers/modular.kdl": ["MODULAR_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/moonshot.kdl": ["MOONSHOT_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/nanogpt.kdl": ["NANO_GPT_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/novita.kdl": ["NOVITA_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/nvidia.kdl": ["NVIDIA_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/ollama-cloud.kdl": ["OLLAMA_CLOUD_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/ollama.kdl": ["OLLAMA_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/openai-codex.kdl": ["OPENAI_CODEX_OAUTH_TOKEN"],
-	"packages/catalog/src/compat/rules/providers/opencode-go.kdl": ["OPENCODE_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/openrouter.kdl": ["OPENROUTER_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/otari.kdl": ["OTARI_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/qianfan.kdl": ["QIANFAN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/qwen-portal.kdl": ["QWEN_OAUTH_TOKEN", "QWEN_PORTAL_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/refuseless.kdl": ["REFUSELESS_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/sakana.kdl": ["FUGU_API_KEY", "SAKANA_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/sambanova.kdl": ["SAMBANOVA_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/scaleway.kdl": ["SCW_API_KEY", "SCW_SECRET_KEY"],
-	"packages/catalog/src/compat/rules/providers/siliconflow-cn.kdl": ["SILICONFLOW_CN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/siliconflow.kdl": ["SILICONFLOW_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/stepfun.kdl": ["STEPFUN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/synthetic.kdl": ["SYNTHETIC_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/together.kdl": ["TOGETHER_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/umans.kdl": ["UMANS_AI_CODING_PLAN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/venice.kdl": ["VENICE_API_KEY"],
+	"packages/catalog/src/compat/rules/providers/arkanecloud.kdl": [
+		"ARKANECLOUD_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/baseten.kdl": [
+		"BASETEN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/bifrost.kdl": [
+		"BIFROST_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/cerebras.kdl": [
+		"CEREBRAS_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/chutes.kdl": [
+		"CHUTES_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/cline-pass.kdl": [
+		"CLINE_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/coralbricks.kdl": [
+		"CORALBRICKS_API_KEY",
+		"CORAL_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/coreweave.kdl": [
+		"COREWEAVE_API_KEY",
+		"WANDB_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/cursor.kdl": [
+		"CURSOR_ACCESS_TOKEN",
+		"CURSOR_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/deepinfra.kdl": [
+		"DEEPINFRA_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/deepseek.kdl": [
+		"DEEPSEEK_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/devin.kdl": [
+		"DEVIN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/firepass.kdl": [
+		"FIREPASS_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/fireworks.kdl": [
+		"FIREWORKS_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/github-copilot.kdl": [
+		"COPILOT_GITHUB_TOKEN"
+	],
+	"packages/catalog/src/compat/rules/providers/gmi-cloud.kdl": [
+		"GMI_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/google.kdl": [
+		"GEMINI_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/groq.kdl": [
+		"GROQ_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/helmcode.kdl": [
+		"HELMCODE_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/huggingface.kdl": [
+		"HF_TOKEN",
+		"HUGGINGFACE_HUB_TOKEN"
+	],
+	"packages/catalog/src/compat/rules/providers/inception.kdl": [
+		"INCEPTION_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/kilo.kdl": [
+		"KILO_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/kimi-code-global.kdl": [
+		"KIMI_CODE_GLOBAL_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/kimi-code.kdl": [
+		"KIMI_API_KEY",
+		"KIMI_CODE_BASE_URL"
+	],
+	"packages/catalog/src/compat/rules/providers/litellm.kdl": [
+		"LITELLM_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/lm-studio.kdl": [
+		"LM_STUDIO_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/meta.kdl": [
+		"META_API_KEY",
+		"MODEL_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/minimax-cn.kdl": [
+		"MINIMAX_CN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/minimax-code-cn.kdl": [
+		"MINIMAX_CODE_CN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/minimax-code.kdl": [
+		"MINIMAX_CODE_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/minimax.kdl": [
+		"MINIMAX_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/modal.kdl": [
+		"MODAL_PROXY_TOKEN"
+	],
+	"packages/catalog/src/compat/rules/providers/modular.kdl": [
+		"MODULAR_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/moonshot.kdl": [
+		"MOONSHOT_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/nanogpt.kdl": [
+		"NANO_GPT_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/novita.kdl": [
+		"NOVITA_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/nvidia.kdl": [
+		"NVIDIA_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/ollama-cloud.kdl": [
+		"OLLAMA_CLOUD_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/ollama.kdl": [
+		"OLLAMA_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/openai-codex.kdl": [
+		"OPENAI_CODEX_OAUTH_TOKEN"
+	],
+	"packages/catalog/src/compat/rules/providers/opencode-go.kdl": [
+		"OPENCODE_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/openrouter.kdl": [
+		"OPENROUTER_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/otari.kdl": [
+		"OTARI_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/qianfan.kdl": [
+		"QIANFAN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/qwen-portal.kdl": [
+		"QWEN_OAUTH_TOKEN",
+		"QWEN_PORTAL_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/refuseless.kdl": [
+		"REFUSELESS_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/sakana.kdl": [
+		"FUGU_API_KEY",
+		"SAKANA_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/sambanova.kdl": [
+		"SAMBANOVA_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/scaleway.kdl": [
+		"SCW_API_KEY",
+		"SCW_SECRET_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/siliconflow-cn.kdl": [
+		"SILICONFLOW_CN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/siliconflow.kdl": [
+		"SILICONFLOW_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/stepfun.kdl": [
+		"STEPFUN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/synthetic.kdl": [
+		"SYNTHETIC_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/together.kdl": [
+		"TOGETHER_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/umans.kdl": [
+		"UMANS_AI_CODING_PLAN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/venice.kdl": [
+		"VENICE_API_KEY"
+	],
 	"packages/catalog/src/compat/rules/providers/vercel-ai-gateway.kdl": [
 		"AI_GATEWAY_API_KEY",
 		"VERCEL_AI_GATEWAY_API_KEY"
 	],
-	"packages/catalog/src/compat/rules/providers/verda.kdl": ["VERDA_INFERENCE_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/vllm.kdl": ["VLLM_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/wafer-serverless.kdl": ["WAFER_SERVERLESS_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/xai-oauth.kdl": ["XAI_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/xiaomi-token-plan-ams.kdl": ["XIAOMI_TOKEN_PLAN_AMS_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/xiaomi-token-plan-cn.kdl": ["XIAOMI_TOKEN_PLAN_CN_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/xiaomi-token-plan-sgp.kdl": ["XIAOMI_TOKEN_PLAN_SGP_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/xiaomi.kdl": ["XIAOMI_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/yolo-auto.kdl": ["YOLO_AUTO_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/zai.kdl": ["ZAI_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/zenmux.kdl": ["ZENMUX_API_KEY"],
-	"packages/catalog/src/compat/rules/providers/zhipu-coding-plan.kdl": ["ZHIPU_API_KEY"],
-	"packages/catalog/src/provider-models/cache-provider-id.ts": ["BIFROST_BASE_URL", "LITELLM_BASE_URL"],
-	"packages/catalog/src/provider-models/openai-compat.ts": ["AIAND_BASE_URL", "LM_STUDIO_BASE_URL"],
-	"packages/catalog/src/wire/codex-version.ts": ["PI_AI_CODEX_CLIENT_VERSION"],
+	"packages/catalog/src/compat/rules/providers/verda.kdl": [
+		"VERDA_INFERENCE_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/vllm.kdl": [
+		"VLLM_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/wafer-serverless.kdl": [
+		"WAFER_SERVERLESS_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/xai-oauth.kdl": [
+		"XAI_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/xiaomi-token-plan-ams.kdl": [
+		"XIAOMI_TOKEN_PLAN_AMS_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/xiaomi-token-plan-cn.kdl": [
+		"XIAOMI_TOKEN_PLAN_CN_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/xiaomi-token-plan-sgp.kdl": [
+		"XIAOMI_TOKEN_PLAN_SGP_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/xiaomi.kdl": [
+		"XIAOMI_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/yolo-auto.kdl": [
+		"YOLO_AUTO_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/zai.kdl": [
+		"ZAI_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/zenmux.kdl": [
+		"ZENMUX_API_KEY"
+	],
+	"packages/catalog/src/compat/rules/providers/zhipu-coding-plan.kdl": [
+		"ZHIPU_API_KEY"
+	],
+	"packages/catalog/src/provider-models/cache-provider-id.ts": [
+		"BIFROST_BASE_URL",
+		"LITELLM_BASE_URL"
+	],
+	"packages/catalog/src/provider-models/openai-compat.ts": [
+		"AIAND_BASE_URL",
+		"LM_STUDIO_BASE_URL"
+	],
+	"packages/catalog/src/wire/codex-version.ts": [
+		"PI_AI_CODEX_CLIENT_VERSION"
+	],
 	"packages/catalog/src/wire/coreweave.ts": [
 		"COREWEAVE_PROJECT",
 		"WANDB_ENTITY",
 		"WANDB_INFERENCE_PROJECT",
 		"WANDB_PROJECT"
 	],
-	"packages/catalog/src/wire/kiro.ts": ["KIRO_API_REGION"],
-	"packages/coding-agent/src/autoresearch/storage.ts": ["OMP_AUTORESEARCH_DB_DIR"],
-	"packages/coding-agent/src/binja/install.ts": ["BN_INSTALL_DIR", "BN_USER_DIRECTORY", "LOCALAPPDATA"],
+	"packages/catalog/src/wire/kiro.ts": [
+		"KIRO_API_REGION"
+	],
+	"packages/coding-agent/src/autoresearch/storage.ts": [
+		"OMP_AUTORESEARCH_DB_DIR"
+	],
+	"packages/coding-agent/src/binja/install.ts": [
+		"BN_INSTALL_DIR",
+		"BN_USER_DIRECTORY",
+		"LOCALAPPDATA"
+	],
 	"packages/coding-agent/src/binja/runtime.ts": [
 		"BN_DISABLE_REPOSITORY_PLUGINS",
 		"BN_DISABLE_USER_PLUGINS",
@@ -279,13 +581,33 @@
 		"PYTHONPATH",
 		"PYTHONUNBUFFERED"
 	],
-	"packages/coding-agent/src/blob-broker/exposure.ts": ["HOME", "PATH"],
-	"packages/coding-agent/src/cli.ts": ["OMP_PROFILE", "PI_COMPILED", "PI_PROFILE", "PI_TIMING"],
-	"packages/coding-agent/src/cli/args.ts": ["PI_CODING_AGENT_SESSION_DIR"],
-	"packages/coding-agent/src/cli/build-service.ts": ["PI_BUILD_URL"],
-	"packages/coding-agent/src/cli/commands/init-xdg.ts": ["XDG_CACHE_HOME", "XDG_STATE_HOME"],
-	"packages/coding-agent/src/cli/gallery-cli.ts": ["COLORTERM"],
-	"packages/coding-agent/src/cli/git-tui/avatar.ts": ["GH_TOKEN", "GITHUB_TOKEN"],
+	"packages/coding-agent/src/blob-broker/exposure.ts": [
+		"HOME",
+		"PATH"
+	],
+	"packages/coding-agent/src/cli.ts": [
+		"OMP_PROFILE",
+		"PI_COMPILED",
+		"PI_PROFILE",
+		"PI_TIMING"
+	],
+	"packages/coding-agent/src/cli/args.ts": [
+		"PI_CODING_AGENT_SESSION_DIR"
+	],
+	"packages/coding-agent/src/cli/build-service.ts": [
+		"PI_BUILD_URL"
+	],
+	"packages/coding-agent/src/cli/commands/init-xdg.ts": [
+		"XDG_CACHE_HOME",
+		"XDG_STATE_HOME"
+	],
+	"packages/coding-agent/src/cli/gallery-cli.ts": [
+		"COLORTERM"
+	],
+	"packages/coding-agent/src/cli/git-tui/avatar.ts": [
+		"GH_TOKEN",
+		"GITHUB_TOKEN"
+	],
 	"packages/coding-agent/src/cli/profile-alias.ts": [
 		"POWERSHELL_DISTRIBUTION_CHANNEL",
 		"PSM",
@@ -294,18 +616,53 @@
 		"XDG_CONFIG_HOME",
 		"ZDOTDIR"
 	],
-	"packages/coding-agent/src/cli/skill-cli.ts": ["ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"],
-	"packages/coding-agent/src/cli/update-cli.ts": ["BUN_INSTALL_GLOBAL_DIR", "MISE_DATA_DIR"],
-	"packages/coding-agent/src/commit/agentic/index.ts": ["DEBUG", "PI_COMMIT_NO_FALLBACK", "PI_COMMIT_TEST_FALLBACK"],
-	"packages/coding-agent/src/config.ts": ["PI_PACKAGE_DIR"],
-	"packages/coding-agent/src/config/claude-paths.ts": ["CLAUDE_CONFIG_DIR"],
-	"packages/coding-agent/src/config/config-overlays.ts": ["PI_CONFIG_FILES"],
-	"packages/coding-agent/src/config/model-discovery.ts": ["OLLAMA_BASE_URL", "OLLAMA_CONTEXT_LENGTH", "OLLAMA_HOST"],
-	"packages/coding-agent/src/config/model-registry.ts": ["LLAMA_CPP_BASE_URL"],
-	"packages/coding-agent/src/daemon/modules/speech-frames.ts": ["PI_TINY_DEVICE", "PI_TINY_DTYPE"],
-	"packages/coding-agent/src/debug/system-info.ts": ["TERM", "TERM_PROGRAM"],
-	"packages/coding-agent/src/discovery/agents.ts": ["USERPROFILE", "WSL_DISTRO_NAME", "WSL_INTEROP"],
-	"packages/coding-agent/src/edit/settings.ts": ["PI_EDIT_FUZZY", "PI_EDIT_FUZZY_THRESHOLD"],
+	"packages/coding-agent/src/cli/skill-cli.ts": [
+		"ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+		"ACTIONS_ID_TOKEN_REQUEST_URL"
+	],
+	"packages/coding-agent/src/cli/update-cli.ts": [
+		"BUN_INSTALL_GLOBAL_DIR",
+		"MISE_DATA_DIR"
+	],
+	"packages/coding-agent/src/commit/agentic/index.ts": [
+		"DEBUG",
+		"PI_COMMIT_NO_FALLBACK",
+		"PI_COMMIT_TEST_FALLBACK"
+	],
+	"packages/coding-agent/src/config.ts": [
+		"PI_PACKAGE_DIR"
+	],
+	"packages/coding-agent/src/config/claude-paths.ts": [
+		"CLAUDE_CONFIG_DIR"
+	],
+	"packages/coding-agent/src/config/config-overlays.ts": [
+		"PI_CONFIG_FILES"
+	],
+	"packages/coding-agent/src/config/model-discovery.ts": [
+		"OLLAMA_BASE_URL",
+		"OLLAMA_CONTEXT_LENGTH",
+		"OLLAMA_HOST"
+	],
+	"packages/coding-agent/src/config/model-registry.ts": [
+		"LLAMA_CPP_BASE_URL"
+	],
+	"packages/coding-agent/src/daemon/modules/speech-frames.ts": [
+		"PI_TINY_DEVICE",
+		"PI_TINY_DTYPE"
+	],
+	"packages/coding-agent/src/debug/system-info.ts": [
+		"TERM",
+		"TERM_PROGRAM"
+	],
+	"packages/coding-agent/src/discovery/agents.ts": [
+		"USERPROFILE",
+		"WSL_DISTRO_NAME",
+		"WSL_INTEROP"
+	],
+	"packages/coding-agent/src/edit/settings.ts": [
+		"PI_EDIT_FUZZY",
+		"PI_EDIT_FUZZY_THRESHOLD"
+	],
 	"packages/coding-agent/src/eval/py/kernel.ts": [
 		"CONDA_PREFIX",
 		"LD_LIBRARY_PATH",
@@ -322,9 +679,17 @@
 		"PI_TOOL_BRIDGE_TOKEN",
 		"PI_TOOL_BRIDGE_URL"
 	],
-	"packages/coding-agent/src/eval/touch-hook/env.ts": ["BUN_OPTIONS", "NODE_OPTIONS"],
-	"packages/coding-agent/src/exec/bash-executor.ts": ["NO_COLOR", "PI_NO_PTY"],
-	"packages/coding-agent/src/exec/direnv.ts": ["DIRENV_CONFIG"],
+	"packages/coding-agent/src/eval/touch-hook/env.ts": [
+		"BUN_OPTIONS",
+		"NODE_OPTIONS"
+	],
+	"packages/coding-agent/src/exec/bash-executor.ts": [
+		"NO_COLOR",
+		"PI_NO_PTY"
+	],
+	"packages/coding-agent/src/exec/direnv.ts": [
+		"DIRENV_CONFIG"
+	],
 	"packages/coding-agent/src/exec/file-change-privacy.ts": [
 		"AZURE_CONFIG_DIR",
 		"CARGO_HOME",
@@ -347,9 +712,16 @@
 		"REGISTRY_AUTH_FILE",
 		"XDG_RUNTIME_DIR"
 	],
-	"packages/coding-agent/src/export/html/index.ts": ["PI_BUNDLED"],
-	"packages/coding-agent/src/ghidra/install.ts": ["GHIDRA_INSTALL_DIR", "JAVA_HOME"],
-	"packages/coding-agent/src/ghidra/runtime.ts": ["JAVA_HOME_OVERRIDE"],
+	"packages/coding-agent/src/export/html/index.ts": [
+		"PI_BUNDLED"
+	],
+	"packages/coding-agent/src/ghidra/install.ts": [
+		"GHIDRA_INSTALL_DIR",
+		"JAVA_HOME"
+	],
+	"packages/coding-agent/src/ghidra/runtime.ts": [
+		"JAVA_HOME_OVERRIDE"
+	],
 	"packages/coding-agent/src/hindsight/settings.ts": [
 		"HINDSIGHT_MENTAL_MODEL_MAX_TOKENS",
 		"HINDSIGHT_RECALL_CONTEXT_TURNS",
@@ -361,27 +733,66 @@
 		"HINDSIGHT_RETAIN_EVERY_N_TURNS",
 		"HINDSIGHT_RETAIN_TIMEOUT_MS"
 	],
-	"packages/coding-agent/src/ida/install.ts": ["IDADIR", "IDAUSR"],
-	"packages/coding-agent/src/internal-urls/docs-index.ts": ["PI_DOCS_EMBED"],
-	"packages/coding-agent/src/lsp/lspmux.ts": ["PI_DISABLE_LSPMUX"],
-	"packages/coding-agent/src/main.ts": ["PI_NO_TITLE", "PI_PLAN_MODEL", "PI_SLOW_MODEL", "PI_SMOL_MODEL"],
-	"packages/coding-agent/src/mnemopi/settings.ts": ["MNEMOPI_EMBEDDING_INPUT_TYPE", "MNEMOPI_EMBEDDING_MODEL"],
-	"packages/coding-agent/src/modes/foreign-config-migration.ts": ["COPILOT_HOME"],
-	"packages/coding-agent/src/modes/print-mode.ts": ["OMP_MCP_REQUIRE_READY"],
-	"packages/coding-agent/src/modes/rpc/rpc-mode.ts": ["PI_NOTIFICATIONS", "PI_RPC_EMIT_TITLE"],
-	"packages/coding-agent/src/modes/view-model/apps/debug/terminal-info.ts": ["TERM_PROGRAM_VERSION"],
-	"packages/coding-agent/src/modes/view-model/setup/wizard.ts": ["OMP_SKIP_SETUP"],
-	"packages/coding-agent/src/modes/warp-events.ts": ["WARP_CLI_AGENT_PROTOCOL_VERSION"],
-	"packages/coding-agent/src/session/runtime-identity.ts": ["OMP_BUILD_LABEL"],
-	"packages/coding-agent/src/session/session-db-purge.ts": ["PI_CODING_AGENT_DIR"],
-	"packages/coding-agent/src/session/session-manager.ts": ["PI_SESSION_ORIGIN"],
+	"packages/coding-agent/src/ida/install.ts": [
+		"IDADIR",
+		"IDAUSR"
+	],
+	"packages/coding-agent/src/internal-urls/docs-index.ts": [
+		"PI_DOCS_EMBED"
+	],
+	"packages/coding-agent/src/lsp/lspmux.ts": [
+		"PI_DISABLE_LSPMUX"
+	],
+	"packages/coding-agent/src/main.ts": [
+		"PI_NO_TITLE",
+		"PI_PLAN_MODEL",
+		"PI_SLOW_MODEL",
+		"PI_SMOL_MODEL"
+	],
+	"packages/coding-agent/src/mnemopi/settings.ts": [
+		"MNEMOPI_EMBEDDING_INPUT_TYPE",
+		"MNEMOPI_EMBEDDING_MODEL"
+	],
+	"packages/coding-agent/src/modes/foreign-config-migration.ts": [
+		"COPILOT_HOME"
+	],
+	"packages/coding-agent/src/modes/print-mode.ts": [
+		"OMP_MCP_REQUIRE_READY"
+	],
+	"packages/coding-agent/src/modes/rpc/rpc-mode.ts": [
+		"PI_NOTIFICATIONS",
+		"PI_RPC_EMIT_TITLE"
+	],
+	"packages/coding-agent/src/modes/view-model/apps/debug/terminal-info.ts": [
+		"TERM_PROGRAM_VERSION"
+	],
+	"packages/coding-agent/src/modes/view-model/setup/wizard.ts": [
+		"OMP_SKIP_SETUP"
+	],
+	"packages/coding-agent/src/modes/warp-events.ts": [
+		"WARP_CLI_AGENT_PROTOCOL_VERSION"
+	],
+	"packages/coding-agent/src/session/runtime-identity.ts": [
+		"OMP_BUILD_LABEL"
+	],
+	"packages/coding-agent/src/session/session-db-purge.ts": [
+		"PI_CODING_AGENT_DIR"
+	],
+	"packages/coding-agent/src/session/session-manager.ts": [
+		"PI_SESSION_ORIGIN"
+	],
 	"packages/coding-agent/src/spotlight/settings.ts": [
 		"PI_SPOTLIGHT_HOLDOUT",
 		"PI_SPOTLIGHT_SCORE_FREE",
 		"PI_SPOTLIGHT_TOOLS"
 	],
-	"packages/coding-agent/src/subprocess/parent-watchdog-worker.ts": ["PI_TEST_NO_NATIVES"],
-	"packages/coding-agent/src/subprocess/terminal-launch/cmux.ts": ["CMUX_SURFACE_ID", "CMUX_WORKSPACE_ID"],
+	"packages/coding-agent/src/subprocess/parent-watchdog-worker.ts": [
+		"PI_TEST_NO_NATIVES"
+	],
+	"packages/coding-agent/src/subprocess/terminal-launch/cmux.ts": [
+		"CMUX_SURFACE_ID",
+		"CMUX_WORKSPACE_ID"
+	],
 	"packages/coding-agent/src/subprocess/terminal-launch/herdr.ts": [
 		"HC_TERMINAL_ID",
 		"HERDR_PANE_ID",
@@ -393,41 +804,98 @@
 		"ORCA_PANE_KEY",
 		"ORCA_WORKTREE_ID"
 	],
-	"packages/coding-agent/src/subprocess/terminal-launch/tmux.ts": ["TMUX_PANE"],
-	"packages/coding-agent/src/subprocess/worker-client.ts": ["OMP_NATIVE_LIBRARY_PATH"],
-	"packages/coding-agent/src/system-prompt.ts": ["NULL_PROMPT", "PI_INTENT_PROMPT"],
-	"packages/coding-agent/src/task/index.ts": ["PI_BLOCKED_AGENT"],
-	"packages/coding-agent/src/task/types.ts": ["PI_TASK_MAX_OUTPUT_BYTES", "PI_TASK_MAX_OUTPUT_LINES"],
-	"packages/coding-agent/src/tiny/mlx-server.py": ["HF_ENDPOINT"],
-	"packages/coding-agent/src/tools/ast-edit.ts": ["PI_MAX_AST_FILES"],
-	"packages/coding-agent/src/tools/bash-interactive.ts": ["GPG_TTY"],
+	"packages/coding-agent/src/subprocess/terminal-launch/tmux.ts": [
+		"TMUX_PANE"
+	],
+	"packages/coding-agent/src/subprocess/worker-client.ts": [
+		"OMP_NATIVE_LIBRARY_PATH"
+	],
+	"packages/coding-agent/src/system-prompt.ts": [
+		"NULL_PROMPT",
+		"PI_INTENT_PROMPT"
+	],
+	"packages/coding-agent/src/task/index.ts": [
+		"PI_BLOCKED_AGENT"
+	],
+	"packages/coding-agent/src/task/types.ts": [
+		"PI_TASK_MAX_OUTPUT_BYTES",
+		"PI_TASK_MAX_OUTPUT_LINES"
+	],
+	"packages/coding-agent/src/tiny/mlx-server.py": [
+		"HF_ENDPOINT"
+	],
+	"packages/coding-agent/src/tools/ast-edit.ts": [
+		"PI_MAX_AST_FILES"
+	],
+	"packages/coding-agent/src/tools/bash-interactive.ts": [
+		"GPG_TTY"
+	],
 	"packages/coding-agent/src/tools/browser/cmux/rpc.ts": [
 		"CMUX_SOCKET_PASSWORD",
 		"CMUX_SOCKET_PATH",
 		"PI_BROWSER_CMUX"
 	],
-	"packages/coding-agent/src/tools/browser/cmux/socket-client.ts": ["CMUX_RELAY_ID", "CMUX_RELAY_TOKEN"],
+	"packages/coding-agent/src/tools/browser/cmux/socket-client.ts": [
+		"CMUX_RELAY_ID",
+		"CMUX_RELAY_TOKEN"
+	],
 	"packages/coding-agent/src/tools/browser/launch.ts": [
 		"PUPPETEER_EXECUTABLE_PATH",
 		"PUPPETEER_PROXY",
 		"PUPPETEER_PROXY_BYPASS_LOOPBACK",
 		"PUPPETEER_PROXY_IGNORE_CERT_ERRORS"
 	],
-	"packages/coding-agent/src/tools/browser/relay/kind.ts": ["PI_BROWSER_RELAY"],
-	"packages/coding-agent/src/tools/browser/relay/server.ts": ["PI_BROWSER_RELAY_KEEP_FRONT"],
-	"packages/coding-agent/src/tools/browser/select-kind.ts": ["PI_PANEL_RELAY_URL"],
-	"packages/coding-agent/src/tools/browser/tern/kind.ts": ["PI_BROWSER_TERN", "TERN_PANE", "TERN_PANE_SOCKET"],
-	"packages/coding-agent/src/tools/browser/webkit/install.ts": ["PI_BROWSER_WEBKIT", "PI_BROWSER_WEBKIT_PATH"],
-	"packages/coding-agent/src/tools/gh-common.ts": ["GH_HOST"],
-	"packages/coding-agent/src/tools/report-tool-issue.ts": ["PI_AUTO_QA_PUSH"],
-	"packages/coding-agent/src/utils/clipboard.ts": ["TERMUX_VERSION"],
-	"packages/coding-agent/src/utils/edit-mode.ts": ["PI_STRICT_EDIT_MODE"],
-	"packages/coding-agent/src/utils/external-editor.ts": ["EDITOR", "VISUAL"],
-	"packages/coding-agent/src/utils/file-links.ts": ["PI_LINK_HOST", "PI_LINK_SCHEME"],
-	"packages/coding-agent/src/utils/grammars.ts": ["PI_GRAMMARS_URL"],
-	"packages/coding-agent/src/utils/image-resize.ts": ["OMP_NO_WEBP"],
-	"packages/coding-agent/src/utils/open.ts": ["SYSTEMROOT"],
-	"packages/coding-agent/src/utils/sixel-passthrough.ts": ["PI_ALLOW_SIXEL_PASSTHROUGH", "PI_FORCE_IMAGE_PROTOCOL"],
+	"packages/coding-agent/src/tools/browser/relay/kind.ts": [
+		"PI_BROWSER_RELAY"
+	],
+	"packages/coding-agent/src/tools/browser/relay/server.ts": [
+		"PI_BROWSER_RELAY_KEEP_FRONT"
+	],
+	"packages/coding-agent/src/tools/browser/select-kind.ts": [
+		"PI_PANEL_RELAY_URL"
+	],
+	"packages/coding-agent/src/tools/browser/tern/kind.ts": [
+		"PI_BROWSER_TERN",
+		"TERN_PANE",
+		"TERN_PANE_SOCKET"
+	],
+	"packages/coding-agent/src/tools/browser/webkit/install.ts": [
+		"PI_BROWSER_WEBKIT",
+		"PI_BROWSER_WEBKIT_PATH"
+	],
+	"packages/coding-agent/src/tools/gh-common.ts": [
+		"GH_HOST"
+	],
+	"packages/coding-agent/src/tools/report-tool-issue.ts": [
+		"PI_AUTO_QA_PUSH"
+	],
+	"packages/coding-agent/src/utils/clipboard.ts": [
+		"TERMUX_VERSION"
+	],
+	"packages/coding-agent/src/utils/edit-mode.ts": [
+		"PI_STRICT_EDIT_MODE"
+	],
+	"packages/coding-agent/src/utils/external-editor.ts": [
+		"EDITOR",
+		"VISUAL"
+	],
+	"packages/coding-agent/src/utils/file-links.ts": [
+		"PI_LINK_HOST",
+		"PI_LINK_SCHEME"
+	],
+	"packages/coding-agent/src/utils/grammars.ts": [
+		"PI_GRAMMARS_URL"
+	],
+	"packages/coding-agent/src/utils/image-resize.ts": [
+		"OMP_NO_WEBP"
+	],
+	"packages/coding-agent/src/utils/open.ts": [
+		"SYSTEMROOT"
+	],
+	"packages/coding-agent/src/utils/sixel-passthrough.ts": [
+		"PI_ALLOW_SIXEL_PASSTHROUGH",
+		"PI_FORCE_IMAGE_PROTOCOL"
+	],
 	"packages/coding-agent/src/utils/ttyid.ts": [
 		"KITTY_WINDOW_ID",
 		"TERM_SESSION_ID",
@@ -436,8 +904,13 @@
 		"ZELLIJ_PANE_ID",
 		"ZELLIJ_SESSION_NAME"
 	],
-	"packages/coding-agent/src/web/firecrawl.ts": ["FIRECRAWL_API_URL", "FIRECRAWL_BASE_URL"],
-	"packages/coding-agent/src/web/search/providers/anthropic.ts": ["ANTHROPIC_SEARCH_API_KEY"],
+	"packages/coding-agent/src/web/firecrawl.ts": [
+		"FIRECRAWL_API_URL",
+		"FIRECRAWL_BASE_URL"
+	],
+	"packages/coding-agent/src/web/search/providers/anthropic.ts": [
+		"ANTHROPIC_SEARCH_API_KEY"
+	],
 	"packages/coding-agent/src/web/search/providers/kimi.ts": [
 		"KIMI_SEARCH_API_KEY",
 		"KIMI_SEARCH_BASE_URL",
@@ -448,7 +921,10 @@
 		"PERPLEXITY_COOKIES",
 		"PI_PERPLEXITY_RESPONSES"
 	],
-	"packages/coding-agent/src/web/search/providers/perplexity.ts": ["PI_PERPLEXITY_API_MODEL", "PI_PERPLEXITY_MODEL"],
+	"packages/coding-agent/src/web/search/providers/perplexity.ts": [
+		"PI_PERPLEXITY_API_MODEL",
+		"PI_PERPLEXITY_MODEL"
+	],
 	"packages/coding-agent/src/web/settings.ts": [
 		"SEARXNG_BASIC_PASSWORD",
 		"SEARXNG_BASIC_USERNAME",
@@ -480,8 +956,13 @@
 		"OMP_BENCH_VERSION",
 		"OMP_BENCH_WEB_SEARCH"
 	],
-	"packages/mnemopi/src/core/beam/index.ts": ["MNEMOPI_AUTO_MIGRATE"],
-	"packages/mnemopi/src/core/beam/store.ts": ["MNEMOPI_PROACTIVE_LINKING", "MNEMOPI_SP_MAX"],
+	"packages/mnemopi/src/core/beam/index.ts": [
+		"MNEMOPI_AUTO_MIGRATE"
+	],
+	"packages/mnemopi/src/core/beam/store.ts": [
+		"MNEMOPI_PROACTIVE_LINKING",
+		"MNEMOPI_SP_MAX"
+	],
 	"packages/mnemopi/src/core/embeddings.ts": [
 		"MNEMOPI_EMBEDDINGS_VIA_API",
 		"MNEMOPI_EMBEDDING_API_KEY",
@@ -493,10 +974,18 @@
 		"MNEMOPI_NO_EMBEDDINGS",
 		"OPENROUTER_BASE_URL"
 	],
-	"packages/mnemopi/src/core/fastembed-runtime.ts": ["ONNXRUNTIME_NODE_INSTALL_CUDA"],
-	"packages/mnemopi/src/core/triples.ts": ["MNEMOPI_DATA_DIR"],
-	"packages/mnemopi/src/db.ts": ["MNEMOPI_DB_PAGE_SIZE"],
-	"packages/mnemopi/src/mcp-server.ts": ["MNEMOPI_MCP_BANK"],
+	"packages/mnemopi/src/core/fastembed-runtime.ts": [
+		"ONNXRUNTIME_NODE_INSTALL_CUDA"
+	],
+	"packages/mnemopi/src/core/triples.ts": [
+		"MNEMOPI_DATA_DIR"
+	],
+	"packages/mnemopi/src/db.ts": [
+		"MNEMOPI_DB_PAGE_SIZE"
+	],
+	"packages/mnemopi/src/mcp-server.ts": [
+		"MNEMOPI_MCP_BANK"
+	],
 	"packages/mnemopi/src/mcp-tools.ts": [
 		"MNEMOPI_AUTHOR_ID",
 		"MNEMOPI_AUTHOR_TYPE",
@@ -504,8 +993,12 @@
 		"MNEMOPI_SESSION_ID",
 		"MNEMOPI_SHARED_SURFACE_DB"
 	],
-	"packages/tui/src/diag/loop-sampler.ts": ["PI_LOOP_SAMPLER"],
-	"packages/tui/src/driver/caps/detect.ts": ["TMUX"],
+	"packages/tui/src/diag/loop-sampler.ts": [
+		"PI_LOOP_SAMPLER"
+	],
+	"packages/tui/src/driver/caps/detect.ts": [
+		"TMUX"
+	],
 	"packages/tui/src/driver/caps/env.ts": [
 		"BYOBU_TERM",
 		"COLORFGBG",
@@ -528,17 +1021,35 @@
 		"SUPERSET_TERMINAL_ID",
 		"VSCODE_PID"
 	],
-	"packages/tui/src/driver/desktop-notify.ts": ["DBUS_SESSION_BUS_ADDRESS", "PI_NO_DESKTOP_NOTIFY"],
+	"packages/tui/src/driver/desktop-notify.ts": [
+		"DBUS_SESSION_BUS_ADDRESS",
+		"PI_NO_DESKTOP_NOTIFY"
+	],
 	"packages/tui/src/driver/images/kitty.ts": [
 		"HERDR_ENV",
 		"HERDR_TAB_ID",
 		"PI_KITTY_PLACEHOLDERS",
 		"PI_NO_KITTY_PLACEHOLDERS"
 	],
-	"packages/tui/src/driver/index.ts": ["PI_TUI_RESIZE_IN_PLACE", "PI_TUI_RESIZE_SCROLLBACK", "PI_TUI_WRITE_LOG"],
-	"packages/tui/src/driver/mux/detect.ts": ["CMUX_REMOTE_TRANSPORT", "WMUX", "WMUX_SURFACE_ID", "ZELLIJ"],
-	"packages/tui/src/driver/process/terminal-input.ts": ["DEVENV_RELOAD_FILE", "PI_NO_GLYPH_PROTOCOL", "PI_TUI_NATIVE"],
-	"packages/tui/src/host.ts": ["OMP_TUI_DEBUG"],
+	"packages/tui/src/driver/index.ts": [
+		"PI_TUI_RESIZE_IN_PLACE",
+		"PI_TUI_RESIZE_SCROLLBACK",
+		"PI_TUI_WRITE_LOG"
+	],
+	"packages/tui/src/driver/mux/detect.ts": [
+		"CMUX_REMOTE_TRANSPORT",
+		"WMUX",
+		"WMUX_SURFACE_ID",
+		"ZELLIJ"
+	],
+	"packages/tui/src/driver/process/terminal-input.ts": [
+		"DEVENV_RELOAD_FILE",
+		"PI_NO_GLYPH_PROTOCOL",
+		"PI_TUI_NATIVE"
+	],
+	"packages/tui/src/host.ts": [
+		"OMP_TUI_DEBUG"
+	],
 	"packages/utils/src/chalk.ts": [
 		"APPVEYOR",
 		"BUILDKITE",
@@ -549,7 +1060,9 @@
 		"GITLAB_CI",
 		"TRAVIS"
 	],
-	"packages/utils/src/cli.ts": ["PI_DEBUG_STARTUP"],
+	"packages/utils/src/cli.ts": [
+		"PI_DEBUG_STARTUP"
+	],
 	"packages/utils/src/dirs.ts": [
 		"OMP_APP_NAME",
 		"OMP_AUTH_BROKER_SNAPSHOT_CACHE",
@@ -559,9 +1072,16 @@
 		"PI_CONFIG_DIR",
 		"PWD"
 	],
-	"packages/utils/src/env.ts": ["PI_NATIVES_DIR", "PI_TEST_RUNTIME"],
-	"packages/utils/src/jit-dump.ts": ["BUN_JSC_"],
-	"packages/utils/src/logger.ts": ["OMP_LOG_LEVEL"],
+	"packages/utils/src/env.ts": [
+		"PI_NATIVES_DIR",
+		"PI_TEST_RUNTIME"
+	],
+	"packages/utils/src/jit-dump.ts": [
+		"BUN_JSC_"
+	],
+	"packages/utils/src/logger.ts": [
+		"OMP_LOG_LEVEL"
+	],
 	"packages/utils/src/procmgr.ts": [
 		"CLAUDE_BASH_NO_CI",
 		"CLAUDE_BASH_NO_LOGIN",
@@ -573,6 +1093,10 @@
 		"PI_SHELL_PREFIX",
 		"SCOOP"
 	],
-	"packages/utils/src/ptree.ts": ["BUN_BE_BUN"],
-	"packages/utils/src/which.ts": ["DEVELOPER_DIR"]
+	"packages/utils/src/ptree.ts": [
+		"BUN_BE_BUN"
+	],
+	"packages/utils/src/which.ts": [
+		"DEVELOPER_DIR"
+	]
 }
