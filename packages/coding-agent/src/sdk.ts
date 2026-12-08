@@ -4565,11 +4565,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The settings the requests read: the live ones, or while a held settings change keeps the bound prompt, the
 		// ones it was sent with.
 		const requestSettings = (): Settings => (hasSession ? session.requestSettings : settings);
-		// Latest memory backend instructions rendered for advisor system prompts.
-		// Populated by the initial rebuildSystemPrompt below (before the session is
-		// constructed) and refreshed on every later rebuild via
-		// `setAdvisorMemoryPrompt`.
-		let advisorMemoryPrompt: string | undefined;
 		// The process agent dir uses the process-wide store; a session rooted in
 		// another agent dir keeps its own, closed when the session is disposed.
 		const ownedSkillDescriptionStore =
@@ -4601,12 +4596,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (!own || own.size === 0) return hosted;
 			return new Map([...own, ...hosted].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 		};
-		const renderSystemPrompt: SystemPromptRebuilder = async (
-			toolNames,
-			tools,
-			xdev,
-			listedSkills,
-		): Promise<BuildSystemPromptResult> => {
+		const renderSystemPrompt: SystemPromptRebuilder = async (toolNames, tools, xdev, listedSkills) => {
 			const promptCwd = sessionManager.getCwd();
 			// The settings this build renders from: the session's, or inside a settings frame (`ToolSession.settings`:
 			// a build `SessionTools` makes with a change's settings set back) the frame's. A setting whose change
@@ -4673,13 +4663,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const backendInstructions = memoryBackend
 				? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session, {
 						taskDepth,
+						sessionManager,
 					})
 				: undefined;
 			// Advisors get the backend's memory block (sharpshooter decisions, mnemopi/
 			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template.
-			advisorMemoryPrompt = formatAdvisorMemoryPrompt(backendInstructions);
-			if (hasSession) session.setAdvisorMemoryPrompt(advisorMemoryPrompt);
+			// tool-availability caveat lives in the wrapper template. It goes out with
+			// this build's commit, never for a build the session refuses or keeps out.
+			const advisorMemory = { prompt: formatAdvisorMemoryPrompt(backendInstructions) };
 			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings);
 			// Unset only during the initial build; the agent is constructed with them. The request switches follow
 			// the settings the requests read, so a switch changes with the prompt that describes it.
@@ -4718,7 +4709,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
 				const blocks = typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt;
-				return { systemPrompt: withRecallBlock(blocks), xdevCatalogNames: handedXdevCatalogNames(blocks) };
+				return {
+					systemPrompt: withRecallBlock(blocks),
+					xdevCatalogNames: handedXdevCatalogNames(blocks),
+					advisorMemory,
+				};
 			}
 			// Advisors keep the recall; the prompt leaves out the one the conversation carries itself, on every branch:
 			// a request whose context lacks a hidden one sends it again, and a block one follows the prompt.
@@ -4729,7 +4724,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					sessionManager.getCwd(),
 					settings,
 					session,
-					{ recallDelivered: true, taskDepth },
+					{ recallDelivered: true, taskDepth, sessionManager },
 				);
 				memoryInstructions = withoutDeliveredRecall(instructions, memoryRecall.text);
 			}
@@ -4891,9 +4886,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 
 			if (typeof options.systemPrompt !== "function") {
-				return recallBlock === undefined
-					? defaultPrompt
-					: { ...defaultPrompt, systemPrompt: withRecallBlock(defaultPrompt.systemPrompt) };
+				return { ...defaultPrompt, systemPrompt: withRecallBlock(defaultPrompt.systemPrompt), advisorMemory };
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const blocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
@@ -4905,6 +4898,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return {
 				systemPrompt: withRecallBlock(blocks),
 				xdevCatalogNames: keepsCatalog ? defaultPrompt.xdevCatalogNames : handedXdevCatalogNames(blocks),
+				advisorMemory,
 			};
 		};
 		// Each build reports every setting it read, with the value it read: a bound prompt holds a change of any of
@@ -5078,13 +5072,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt, settingsRead: baseSettingsRead } = await logger.time(
-			"buildSystemPrompt",
-			rebuildSystemPrompt,
-			initialToolNames,
-			toolRegistry,
-			toolSession.xdev,
-		);
+		const {
+			systemPrompt,
+			settingsRead: baseSettingsRead,
+			advisorMemory,
+		} = await logger.time("buildSystemPrompt", rebuildSystemPrompt, initialToolNames, toolRegistry, toolSession.xdev);
 
 		const promptTemplates = await promptTemplatesPromise;
 		toolSession.promptTemplates = promptTemplates;
@@ -5686,7 +5678,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			cyberPolicyClosure: options.cyberPolicyClosure,
 			advisorWatchdogPrompt,
 			advisorContextPrompt,
-			advisorMemoryPrompt,
+			advisorMemoryPrompt: advisorMemory?.prompt,
 			advisorSharedInstructions: discoveredAdvisors.sharedInstructions,
 			advisorSharedMaxNotesPerUpdate: discoveredAdvisors.sharedMaxNotesPerUpdate,
 			advisorConfigs: discoveredAdvisors.advisors,

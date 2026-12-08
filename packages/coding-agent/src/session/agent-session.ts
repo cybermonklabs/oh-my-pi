@@ -4236,6 +4236,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			toolDefinitionsDigest: (tools, model) => this.agent.declaredToolsFingerprint(model ?? this.model, tools),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
+			setAdvisorMemoryPrompt: memoryPrompt => this.setAdvisorMemoryPrompt(memoryPrompt),
 			adoptMemoryRecall: (recall, changes) => this.#memory.adoptRecall(recall, changes),
 			memoryRecall: () => this.#memory.recall,
 			memoryRecallScope: () => this.#memory.recallScope(),
@@ -10878,6 +10879,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Whether the base prompt withholds a change from the model to keep the cached prefix: a held settings rebuild or a
+	 * kept restored transcript prompt ({@link SessionTools.withholdsPromptChange}).
+	 */
+	get withholdsPromptChange(): boolean {
+		return this.#tools.withholdsPromptChange;
+	}
+
+	/**
 	 * Where the base prompt keeps other bytes in place of this session's live build (a kept restored transcript prompt,
 	 * or one a release kept), that build with the base's digest; undefined otherwise. A copy
 	 * ({@link SessionTools.livePromptBuild}). A `/tan` clone gets it beside its fixed prompt.
@@ -11425,6 +11434,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.#tools.refreshBaseSystemPrompt(commitIf, options);
+	}
+
+	/**
+	 * Whether nothing binds the system prompt yet, on any model: the transcript holds no reply, and no primary model
+	 * call has captured the prompt (see {@link SessionTools.promptUnanswered}).
+	 */
+	promptUnanswered(): boolean {
+		return this.#tools.promptUnanswered();
 	}
 
 	/**
@@ -20077,6 +20094,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSystemPrompt = this.agent.state.systemPrompt;
 		// state.
 		const previousMemoryTracking = this.#memory.conversationTracking();
+		// The memory block the advisors read: what this transcript's prompt published (a commit that makes a build the base
+		// prompt sets it, never a staged startup candidate).
+		const previousAdvisorMemoryPrompt = this.#advisors.memoryPrompt;
 		const previousFreshProviderSessionId = this.#freshProviderSessionId;
 		const previousInheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
 		const previousTaskSiblingCandidate = this.sessionManager.getTaskSiblingCandidate();
@@ -20420,7 +20440,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.setTools(previousTools);
 			// The prompt with what it lists, so the notices compare against what the request carries.
 			this.#tools.restoreBasePromptState(previousBasePrompt);
-			this.#memory.restoreConversationTracking(previousMemoryTracking);
+			// The advisors read the memory this transcript's prompt published again, not the target's; after a clear of the
+			// session's memory started since, none until a build publishes what the clear left.
+			const memoryKept = this.#memory.restoreConversationTracking(previousMemoryTracking);
+			this.#advisors.setMemoryPrompt(memoryKept ? previousAdvisorMemoryPrompt : undefined);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
 			this.agent.replaceQueues(

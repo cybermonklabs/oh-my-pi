@@ -225,6 +225,10 @@ describe("memory extraction and consolidation under /pause", () => {
 			model,
 			modelRegistry,
 			refreshBaseSystemPrompt: async () => settled.resolve(),
+			runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
+			promptUnanswered: () => true,
+			isStreaming: false,
+			withholdsPromptChange: false,
 		};
 		const sent: boolean[] = [];
 		const stageOne = JSON.stringify({

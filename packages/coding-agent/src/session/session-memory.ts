@@ -16,6 +16,12 @@ import { computeBankScope, hindsightRecallScope } from "../hindsight/bank";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import type { HindsightConversationTracking, HindsightSessionState } from "../hindsight/state";
 import {
+	type LocalMemoryConversationTracking,
+	localMemoryConversationTracking,
+	resetLocalMemoryConversation,
+	restoreLocalMemoryConversationTracking,
+} from "../memories";
+import {
 	type ConversationRecall,
 	type RecallChangesReport,
 	recallsIntoConversation,
@@ -83,13 +89,14 @@ export function memoryRecallScope(settings: Settings, cwd: string, agentDir: str
 
 /**
  * What a transcript leaves in the session's memory state ({@link SessionMemory.conversationTracking}): the base prompt
- * captured before a per-turn memory promotion, the recall the conversation carries, and each memory backend's tracking
- * of the transcript.
+ * captured before a per-turn memory promotion, the recall the conversation carries, the local memory its prompt builds
+ * read, and each memory backend's tracking of the transcript.
  */
 export interface ConversationTracking {
 	readonly promotionSnapshot: string[] | undefined;
 	readonly recall: ConversationRecall | undefined;
 	readonly recallChanges: readonly RecallChangesReport[];
+	readonly localMemory: LocalMemoryConversationTracking;
 	readonly hindsight: HindsightConversationTracking | undefined;
 	readonly mnemopi: MnemopiConversationTracking | undefined;
 }
@@ -383,23 +390,31 @@ export class SessionMemory {
 			promotionSnapshot: this.#baseSystemPromptBeforeMemoryPromotion,
 			recall: this.#recall,
 			recallChanges: this.#recallChanges,
+			localMemory: localMemoryConversationTracking(this.#host.memoryBackendSession()),
 			hindsight: hindsight && !hindsight.aliasOf ? hindsight.conversationTracking() : undefined,
 			mnemopi: mnemopi && !mnemopi.aliasOf ? mnemopi.conversationTracking() : undefined,
 		};
 	}
 
-	/** Puts back the state {@link conversationTracking} took, while rolling back a failed session switch. */
-	restoreConversationTracking(tracking: ConversationTracking): void {
+	/**
+	 * Puts back the state {@link conversationTracking} took, while rolling back a failed session switch. Tells whether
+	 * no clear of the session's memory started since ({@link restoreLocalMemoryConversationTracking}).
+	 */
+	restoreConversationTracking(tracking: ConversationTracking): boolean {
 		this.#baseSystemPromptBeforeMemoryPromotion = tracking.promotionSnapshot;
 		this.adoptRecall(tracking.recall, tracking.recallChanges);
+		const kept = restoreLocalMemoryConversationTracking(this.#host.memoryBackendSession(), tracking.localMemory);
 		if (tracking.hindsight) this.#host.getHindsightSessionState()?.restoreConversationTracking(tracking.hindsight);
 		if (tracking.mnemopi) this.#host.getMnemopiSessionState()?.restoreConversationTracking(tracking.mnemopi);
+		return kept;
 	}
 
 	/** Resets transcript-scoped memory counters and removes a promoted prompt. */
 	async resetContextForNewTranscript(): Promise<void> {
 		// The new transcript does not carry the old one's recall, and the backend recalls afresh for it.
 		this.adoptRecall(undefined, []);
+		// Nor the local memory its prompt builds read: the new one reads the memory files afresh.
+		resetLocalMemoryConversation(this.#host.memoryBackendSession());
 		const hadPromotedMemoryPrompt = this.#baseSystemPromptBeforeMemoryPromotion !== undefined;
 		const resetHindsight = this.#resetHindsightConversationTrackingIfHindsight();
 		const resetMnemopi = this.#resetMnemopiConversationTrackingIfMnemopi();

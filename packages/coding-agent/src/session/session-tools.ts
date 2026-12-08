@@ -228,6 +228,11 @@ export interface SessionToolsHost {
 	clearMemoryPromotionSnapshot(): void;
 	captureMemoryPromotionSnapshot(prompt: string[]): void;
 	/**
+	 * Sets the memory block the session's advisors read from then on: what a build carried ({@link
+	 * SystemPromptRebuilder}) once a commit made that build the base prompt.
+	 */
+	setAdvisorMemoryPrompt(memoryPrompt: string | undefined): void;
+	/**
 	 * Records what the recall the memory backend adopted leaves the conversation carrying: `recall`, as a hidden
 	 * `memory-recall` message or as the system prompt's own last block (undefined when the backend adopted none), and
 	 * `changes`, the reports of what changed in a reused recall's memories it carries as hidden `memory-recall-changes`
@@ -300,6 +305,13 @@ export interface BasePromptRebuildOptions extends SettingsChangeOptions {
 	joinsHeldChange?: boolean;
 	/** A tentative model rebuild must not take in an unrelated pending settings change. */
 	preserveHeldSettings?: boolean;
+	/**
+	 * Called synchronously at the end of the commit that makes this rebuild's render the base prompt, the commit that
+	 * also publishes the advisor memory the render carried, including when the render gives the base's own array again
+	 * (a caller's fixed prompt); never for a rebuild that commits nothing, keeps a base in place of its render, or
+	 * carries forward a base another rebuild published. With it, the rebuild commits its render or nothing.
+	 */
+	onPublished?: () => void;
 }
 
 /**
@@ -326,6 +338,12 @@ export type SystemPromptRebuilder = (
 	systemPrompt: string[];
 	xdevCatalogNames?: readonly string[];
 	settingsRead?: ReadonlyMap<AnySetting, unknown>;
+	/**
+	 * The memory block advisors read, rendered with this build; absent from a builder that renders none for them. A
+	 * commit that makes this build the base prompt publishes it to the advisors, so a build whose commit is refused, or
+	 * that keeps another base in place of it, never reaches them.
+	 */
+	advisorMemory?: { prompt: string | undefined };
 }>;
 
 interface SessionToolsOptions {
@@ -3608,6 +3626,7 @@ export class SessionTools {
 		let implicitRebuildSignature: string | undefined;
 		let rebuiltXdevCatalogNames: readonly string[] | undefined;
 		let rebuiltSettingsRead: ReadonlyMap<AnySetting, unknown> | undefined;
+		let rebuiltAdvisorMemory: { prompt: string | undefined } | undefined;
 		let candidateSurface: PromptSurface | undefined;
 		// The model the render started on, which the commit records the prompt as rendered for.
 		let renderedFor: Model | undefined;
@@ -3669,6 +3688,7 @@ export class SessionTools {
 					rebuiltSignature = signature;
 					rebuiltXdevCatalogNames = built.xdevCatalogNames;
 					rebuiltSettingsRead = built.settingsRead;
+					rebuiltAdvisorMemory = built.advisorMemory;
 					candidateSurface = candidate;
 				}
 			}
@@ -3726,6 +3746,7 @@ export class SessionTools {
 					this.#host.clearInheritedProviderPromptCacheKey();
 				}
 				this.#baseSystemPrompt = this.#committedBase(rebuiltSystemPrompt, rebuiltSettingsRead);
+				this.#publishBuild(rebuiltSystemPrompt, rebuiltAdvisorMemory);
 				this.#promptSettingsRead = rebuiltSettingsRead ?? NO_SETTINGS;
 				this.#promptUnreadChanges = NO_SETTINGS;
 				this.#host.clearMemoryPromotionSnapshot();
@@ -3749,6 +3770,18 @@ export class SessionTools {
 		} finally {
 			if (upgradeDeviceOnlyWrite) this.#setPendingFullWriteDescription?.(false);
 		}
+	}
+
+	/**
+	 * Publishes the advisor memory block a build carried ({@link SystemPromptRebuilder}) once a commit made that build,
+	 * `systemPrompt`, the base, and tells whether it did: not when the commit kept another base ({@link #committedBase}).
+	 * The build's array is what counts, not a change of the base: a render that gives the base's own array again (a
+	 * caller's fixed prompt) is published as any other.
+	 */
+	#publishBuild(systemPrompt: string[], advisorMemory: { prompt: string | undefined } | undefined): boolean {
+		if (this.#baseSystemPrompt !== systemPrompt) return false;
+		if (advisorMemory) this.#host.setAdvisorMemoryPrompt(advisorMemory.prompt);
+		return true;
 	}
 
 	#setMountedNames(names: Iterable<string>): void {
@@ -3826,6 +3859,14 @@ export class SessionTools {
 	 */
 	get #promptUnanswered(): boolean {
 		return this.#latestReply() === undefined && this.#capturedCall === undefined;
+	}
+
+	/**
+	 * Whether nothing binds the prompt yet, on any model ({@link #promptUnanswered}): a rebuild in the background that
+	 * must not change a prompt a request was built from commits only while this holds.
+	 */
+	promptUnanswered(): boolean {
+		return this.#promptUnanswered;
 	}
 
 	/** Digest of the base prompt the current branch's newest reply with provider output was produced under. */
@@ -6311,6 +6352,9 @@ export class SessionTools {
 	 * from then on (a skill an extension's startup `resources_discover` adds,
 	 * {@link #prepareBaseSystemPrompt}), and a bound prompt's goes out at the
 	 * first request after a lapse of the cache entry, a compaction's included.
+	 * With `onPublished` the rebuild keeps no base in place of its render: it
+	 * commits that render, which `onPublished` hears of, or nothing, so no
+	 * render of it stays beside the base as a build the callback never heard of.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
@@ -6331,9 +6375,11 @@ export class SessionTools {
 			}
 			const base = this.#baseSystemPrompt;
 			const preserveHeldSettings = options?.preserveHeldSettings;
+			const onPublished = options?.onPublished;
 			let prepared = await this.#prepareBaseSystemPrompt(commitIf, {
-				keepsToldSections: true,
+				keepsToldSections: onPublished === undefined,
 				preserveHeldSettings,
+				onPublished,
 			});
 			if (commitIf?.() === false) return;
 			if (
@@ -6343,7 +6389,7 @@ export class SessionTools {
 				!sameItems(prepared.systemPrompt, base)
 			) {
 				await this.#absorbHeldSettingsRebuild(commitIf);
-				prepared = await this.#prepareBaseSystemPrompt(commitIf);
+				prepared = await this.#prepareBaseSystemPrompt(commitIf, { onPublished });
 			}
 			if (commitIf && !commitIf()) return;
 			prepared?.commit?.();
@@ -7248,14 +7294,16 @@ export class SessionTools {
 	 * context file edited in the middle of the session): the prompt the requests sent stays the base, the render is the
 	 * build beside it ({@link #releasedBuild}), and the first request after a lapse of the cache entry, a compaction's
 	 * included, sends the render ({@link replaceRestoredPromptIfDue}). A render that differs anywhere else commits as
-	 * without it.
+	 * without it. `onPublished` is called at the end of a commit that made the render the base prompt, never from a
+	 * commit that keeps a base or carries one forward.
 	 */
 	async #prepareBaseSystemPrompt(
 		isCurrent?: () => boolean,
 		{
 			keepsToldSections = false,
 			preserveHeldSettings = false,
-		}: { keepsToldSections?: boolean; preserveHeldSettings?: boolean } = {},
+			onPublished,
+		}: { keepsToldSections?: boolean; preserveHeldSettings?: boolean; onPublished?: () => void } = {},
 	): Promise<SystemPromptPreparation | undefined> {
 		if (this.#host.isDisposed() || !this.#rebuildSystemPrompt || isCurrent?.() === false) return;
 		// Local alias: closures below cannot observe the field narrowing.
@@ -7356,6 +7404,7 @@ export class SessionTools {
 				// snapshot, so only carry the prompt forward.
 				if (this.#baseSystemPrompt !== previousBaseSystemPrompt) return true;
 				this.#baseSystemPrompt = this.#committedBase(built.systemPrompt, built.settingsRead);
+				const published = this.#publishBuild(built.systemPrompt, built.advisorMemory);
 				if (held && standIn?.base === previousBaseSystemPrompt) {
 					this.#baseStandIn = { ...standIn, base: this.#baseSystemPrompt };
 				}
@@ -7373,6 +7422,7 @@ export class SessionTools {
 				this.#recordPromptModel(renderModel);
 				this.#lastAppliedToolSignature = signature;
 				if (!held) this.#recordBasePromptListing(activeToolNames, built.xdevCatalogNames);
+				if (published) onPublished?.();
 				return true;
 			},
 		};

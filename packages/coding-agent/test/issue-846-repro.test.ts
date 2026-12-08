@@ -33,6 +33,10 @@ interface SessionLike {
 	model: Model;
 	modelRegistry: ModelRegistryLike;
 	refreshBaseSystemPrompt: () => Promise<undefined>;
+	runToolRegistryMutation: <T>(mutation: () => Promise<T>) => Promise<T>;
+	promptUnanswered: () => boolean;
+	isStreaming: boolean;
+	withholdsPromptChange: boolean;
 }
 
 interface ModelRegistryLike {
@@ -119,6 +123,10 @@ describe("issue #846: phase1 stage1 failures must be logged", () => {
 			model,
 			modelRegistry,
 			refreshBaseSystemPrompt: vi.fn(async () => undefined),
+			runToolRegistryMutation: mutation => mutation(),
+			promptUnanswered: () => true,
+			isStreaming: false,
+			withholdsPromptChange: false,
 		};
 
 		// Seed a thread whose rolloutPath does not exist on disk -> opening the
@@ -142,8 +150,9 @@ describe("issue #846: phase1 stage1 failures must be logged", () => {
 		const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
 
 		// Use a sessionish object that matches the AgentSession surface used by
-		// startMemoryStartupTask. The function only touches sessionManager.* and
-		// refreshBaseSystemPrompt.
+		// startMemoryStartupTask. The function only touches sessionManager.*,
+		// the registry mutation queue, promptUnanswered, isStreaming,
+		// withholdsPromptChange and refreshBaseSystemPrompt.
 		startMemoryStartupTask({
 			session: session as unknown as Parameters<typeof startMemoryStartupTask>[0]["session"],
 			settings,

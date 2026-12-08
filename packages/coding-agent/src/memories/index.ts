@@ -179,40 +179,95 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
-	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile">;
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionId" | "getCwd">;
 	agent?: { state: { messages: readonly unknown[] } };
 }
+
+/**
+ * A session whose startup adopts a consolidated summary
+ * ({@link refreshMemoryToolDeveloperInstructionsCacheAfterStartup}): it serializes the adoption with its prompt
+ * rebuilds, tells whether a request has bound its prompt or is being built from it, and whether its prompt withholds
+ * a change.
+ */
+type MemoryStartupSession = MemoryInstructionSession &
+	Pick<
+		AgentSession,
+		| "runToolRegistryMutation"
+		| "refreshBaseSystemPrompt"
+		| "promptUnanswered"
+		| "isStreaming"
+		| "withholdsPromptChange"
+	>;
 
 interface MemoryToolDeveloperInstructionsSnapshot {
 	summary: string;
 	learned: string;
 }
 
-// The first user message means a request was built from the current prompt,
-// and any signed thinking it returns is bound to that prompt.
+// A transcript already holding input need not adopt startup changes. This is only an early exit: the first model
+// call can capture its prompt inside hooks before its user message is added, so publication checks promptUnanswered.
 function memoryConversationStarted(session: MemoryInstructionSession): boolean {
 	return (session.agent?.state.messages.length ?? 0) > 0;
 }
 
-/** A session's consolidated memory, read once per session file ({@link buildMemoryToolDeveloperInstructions}). */
+/** The consolidated memory a prompt build read from one memory root ({@link buildMemoryToolDeveloperInstructions}). */
 interface CachedMemoryToolDeveloperInstructions {
-	sessionFile: string | undefined;
+	root: string;
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined;
 }
 
-const memoryToolDeveloperInstructionsBySession = new WeakMap<
-	MemoryInstructionSession,
-	CachedMemoryToolDeveloperInstructions
->();
-const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDeveloperInstructionsSnapshot | undefined>();
+/**
+ * The local memory of a session's transcript, kept by its session manager: the SDK's first build, made before the
+ * session exists, and the session's later builds share it. It belongs to the transcript, not to the session's file or
+ * id, which a move in the same conversation changes: a new transcript drops it ({@link resetLocalMemoryConversation}),
+ * and a failed session switch puts back the one the switch left ({@link restoreLocalMemoryConversationTracking}).
+ */
+interface LocalMemoryState {
+	/** What the transcript's prompt builds read, for the memory root they read it from. */
+	entry: CachedMemoryToolDeveloperInstructions | undefined;
+	/** A startup's summary, for the session it read it for, while the rebuild that may publish it renders. */
+	candidate: (CachedMemoryToolDeveloperInstructions & { sessionId: string }) | undefined;
+	/** Clears of the session's memory started ({@link clearMemoryToolDeveloperInstructionsCache}). */
+	clears: number;
+	/** Clears still removing the memory files ({@link clearMemoryData}). */
+	clearing: number;
+	/** Transcripts the session moved to: each new one, and the one a failed session switch puts back. */
+	transcripts: number;
+}
 
-function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
-	return session.sessionManager.getSessionFile() ?? undefined;
+const localMemoryBySessionManager = new WeakMap<MemoryInstructionSession["sessionManager"], LocalMemoryState>();
+
+function localMemoryState(session: MemoryInstructionSession): LocalMemoryState {
+	let state = localMemoryBySessionManager.get(session.sessionManager);
+	if (!state) {
+		state = { entry: undefined, candidate: undefined, clears: 0, clearing: 0, transcripts: 0 };
+		localMemoryBySessionManager.set(session.sessionManager, state);
+	}
+	return state;
+}
+
+/** The clears and transcripts a read of the memory files saw start ({@link memoryReadStart}). */
+interface MemoryReadStart {
+	clears: number;
+	transcripts: number;
+}
+
+/**
+ * The start of a read of the memory files: undefined while a clear runs, whose removal of the files the read may see
+ * half done. A read keeps what it read only while no clear and no other transcript came since it started.
+ */
+function memoryReadStart(state: LocalMemoryState): MemoryReadStart | undefined {
+	return state.clearing > 0 ? undefined : { clears: state.clears, transcripts: state.transcripts };
+}
+
+function memoryReadKept(state: LocalMemoryState, start: MemoryReadStart): boolean {
+	return state.clears === start.clears && state.transcripts === start.transcripts;
 }
 
 async function readMemoryToolDeveloperInstructionsSnapshot(
 	memoryRoot: string,
 	settings: Settings,
+	mode: "all" | "summary" = "all",
 ): Promise<MemoryToolDeveloperInstructionsSnapshot | undefined> {
 	if (cfgMemoryBackend.get(settings) !== "local") return undefined;
 
@@ -223,7 +278,7 @@ async function readMemoryToolDeveloperInstructionsSnapshot(
 		// Missing or unreadable summary — injection is best-effort; fall through
 		// so any captured lessons still surface on their own.
 	}
-	const learned = await readLearnedLessons(memoryRoot);
+	const learned = mode === "summary" ? "" : await readLearnedLessons(memoryRoot);
 	return { summary, learned };
 }
 
@@ -255,41 +310,124 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 }
 
 /**
- * Drop the per-session memory instruction snapshot after explicit memory state
- * changes that must affect the active conversation immediately, such as
- * `/memory clear`.
+ * Invalidate the session's memory snapshot, and any startup candidate, after an explicit memory change. Reads already
+ * in flight cannot refill it from the old files; {@link clearMemoryData} also excludes reads started during its
+ * asynchronous file removal.
  */
 export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
-	if (session) memoryToolDeveloperInstructionsBySession.delete(session);
+	if (!session) return;
+	const state = localMemoryState(session);
+	state.clears++;
+	state.entry = undefined;
+	state.candidate = undefined;
+}
+
+/** What a transcript leaves in its session's local memory ({@link localMemoryConversationTracking}). */
+export interface LocalMemoryConversationTracking {
+	readonly entry: CachedMemoryToolDeveloperInstructions | undefined;
+	readonly clears: number;
 }
 
 /**
- * Refresh the active session's consolidated-memory snapshot after startup maintenance.
+ * The local memory the session's transcript reads, for a failed session switch to put back: what its prompt builds
+ * read, never a startup candidate whose rebuild has not published it.
+ */
+export function localMemoryConversationTracking(session: MemoryInstructionSession): LocalMemoryConversationTracking {
+	const state = localMemoryBySessionManager.get(session.sessionManager);
+	return { entry: state?.entry, clears: state?.clears ?? 0 };
+}
+
+/**
+ * Puts back what {@link localMemoryConversationTracking} took, while rolling back a failed session switch, unless a
+ * clear of the session's memory started since: the transcript's next build then reads what the clear left. A startup
+ * candidate, and a read started before, keep and publish nothing. Tells whether no clear started since, so the
+ * rollback can put back what the transcript's prompt published beside its memory.
+ */
+export function restoreLocalMemoryConversationTracking(
+	session: MemoryInstructionSession,
+	tracking: LocalMemoryConversationTracking,
+): boolean {
+	// A session whose builds never read its local memory has none to put back, no read or candidate in flight, and no
+	// clear: a clear creates the state.
+	const state = localMemoryBySessionManager.get(session.sessionManager);
+	if (!state) return true;
+	state.transcripts++;
+	state.candidate = undefined;
+	const kept = state.clears === tracking.clears;
+	state.entry = kept ? tracking.entry : undefined;
+	return kept;
+}
+
+/**
+ * A new transcript reads the memory files afresh: a startup candidate, and a read started for the transcript before,
+ * keep and publish nothing.
+ */
+export function resetLocalMemoryConversation(session: MemoryInstructionSession): void {
+	const state = localMemoryBySessionManager.get(session.sessionManager);
+	if (!state) return;
+	state.transcripts++;
+	state.candidate = undefined;
+	state.entry = undefined;
+}
+
+/**
+ * Adopt the consolidated summary that startup maintenance wrote, together with the prompt rebuild that publishes it.
  *
- * Startup may finish after the first prompt build and write `memory_summary.md`.
- * The session adopts that summary only while it holds no messages: once a
- * request went out, signed thinking is bound to the prompt it carried, so the
- * new summary waits for the next session, whose cache key (session file) differs.
- * It must not reread `learned.md`, because a `learn` call racing with startup
- * belongs to the next session's memory prompt, not the active prompt-cache prefix.
+ * Startup may finish after the first prompt build and write `memory_summary.md`. The session adopts that summary only
+ * while nothing binds its prompt: once a request went out, or a primary model call captured the prompt (the message
+ * count misses a first request still in its hooks), signed thinking may be bound to the prompt it carried, and while a
+ * prompt runs, its request may be built from the prompt before its call captures it. Nor while the prompt withholds a
+ * change (a held settings rebuild, a kept restored transcript prompt): the rebuild that publishes the summary would
+ * first commit that change in a build of its own, which the summary's render reads but the startup does not publish.
+ * The summary then waits for the next transcript, which reads the memory files afresh. It becomes what the
+ * transcript's later builds read only when the rebuild publishes a prompt rendered from it, in the same turn; until
+ * then it is a candidate that only that rebuild's render reads, and a failed session switch never puts it back. A
+ * clear of the session's memory, or another transcript, that comes before the publication wins. It must not reread
+ * `learned.md`: a `learn` call racing with startup belongs to the next transcript's memory prompt, not the active
+ * prompt-cache prefix, so the lessons are those the transcript's first build read.
  */
 export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
-	session: MemoryInstructionSession,
+	session: MemoryStartupSession,
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
+	isActive: () => boolean,
 ): Promise<void> {
 	if (memoryConversationStarted(session)) return;
-	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
+	const state = localMemoryState(session);
+	const start = memoryReadStart(state);
+	if (!start) return;
+	const owner = session.sessionManager;
+	const sessionId = owner.getSessionId();
 	const root = getMemoryRoot(agentDir, cwd);
-	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	if (memoryConversationStarted(session)) return;
-	const baseline = memoryToolDeveloperInstructionsByRoot.get(root);
-	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
-	const learned = cachedLearned ?? baseline?.learned ?? "";
-	const snapshot = current ? { summary: current.summary, learned } : undefined;
-	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
+	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings, "summary");
+	if (!isActive() || memoryConversationStarted(session)) return;
+	// The session and memory root the read was for, with no clear or other transcript since, and a prompt nothing binds,
+	// no running prompt is building a request from, and that withholds no change.
+	const adoptable = () =>
+		session.sessionManager === owner &&
+		owner.getSessionId() === sessionId &&
+		getMemoryRoot(agentDir, owner.getCwd()) === root &&
+		memoryReadKept(state, start) &&
+		isActive() &&
+		!session.isStreaming &&
+		!session.withholdsPromptChange &&
+		session.promptUnanswered();
+	await session.runToolRegistryMutation(async () => {
+		if (!adoptable()) return;
+		const learned = state.entry?.root === root ? (state.entry.snapshot?.learned ?? "") : "";
+		const candidate = { sessionId, root, snapshot: current && { summary: current.summary, learned } };
+		state.candidate = candidate;
+		try {
+			await session.refreshBaseSystemPrompt(() => state.candidate === candidate && adoptable(), {
+				onPublished: () => {
+					state.entry = { root, snapshot: candidate.snapshot };
+				},
+			});
+		} finally {
+			if (state.candidate === candidate) state.candidate = undefined;
+		}
+	});
 }
 
 /**
@@ -299,8 +437,9 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
  * `learn` write to; never `settings.getCwd()`, which an embedding host may pin
  * to one directory for sessions spanning several projects.
  *
- * A session reads its consolidated memory once per session file, so the prompt
- * keeps its bytes; each build renders it under the live
+ * A transcript reads its consolidated memory once per memory root, so the
+ * prompt keeps its bytes; the SDK's first build, made before the session
+ * exists, reads it for the session's manager. Each build renders it under the live
  * `memories.summaryInjectionTokenLimit`, whose change a bound prompt holds as it
  * holds any setting its build reads.
  */
@@ -312,33 +451,49 @@ export async function buildMemoryToolDeveloperInstructions(
 ): Promise<string | undefined> {
 	const root = getMemoryRoot(agentDir, cwd);
 	if (!session) {
-		const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-		memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
-		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+		return renderMemoryToolDeveloperInstructionsSnapshot(
+			await readMemoryToolDeveloperInstructionsSnapshot(root, settings),
+			settings,
+		);
 	}
 
-	const sessionFile = getMemoryInstructionSessionFile(session);
-	const cached = memoryToolDeveloperInstructionsBySession.get(session);
-	if (cached && cached.sessionFile === sessionFile) {
-		return renderMemoryToolDeveloperInstructionsSnapshot(cached.snapshot, settings);
+	const state = localMemoryState(session);
+	const candidate = state.candidate;
+	if (candidate?.root === root && candidate.sessionId === session.sessionManager.getSessionId()) {
+		return renderMemoryToolDeveloperInstructionsSnapshot(candidate.snapshot, settings);
 	}
+	if (state.entry?.root === root) return renderMemoryToolDeveloperInstructionsSnapshot(state.entry.snapshot, settings);
 
+	const start = memoryReadStart(state);
 	const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
-	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
+	if (start && memoryReadKept(state, start)) state.entry = { root, snapshot };
 	return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
 }
 
 /**
- * Clear the persisted memory state and generated artifacts of one project.
+ * Clear the persisted memory state and generated artifacts of one project. With `session`, as `/memory clear` passes
+ * it, the session's memory snapshot is dropped too, so its next build reads what the clear left: no read that
+ * overlaps the clear keeps the files it is removing.
  */
-export async function clearMemoryData(agentDir: string, cwd: string): Promise<void> {
-	const db = openMemoryDb(getAgentDbPath(agentDir));
+export async function clearMemoryData(
+	agentDir: string,
+	cwd: string,
+	session?: MemoryInstructionSession,
+): Promise<void> {
+	const state = session && localMemoryState(session);
+	clearMemoryToolDeveloperInstructionsCache(session);
+	if (state) state.clearing++;
 	try {
-		clearMemoryDataInDb(db, cwd);
+		const db = openMemoryDb(getAgentDbPath(agentDir));
+		try {
+			clearMemoryDataInDb(db, cwd);
+		} finally {
+			closeMemoryDb(db);
+		}
+		await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
 	} finally {
-		closeMemoryDb(db);
+		if (state) state.clearing--;
 	}
-	await fs.rm(getMemoryRoot(agentDir, cwd), { recursive: true, force: true });
 }
 
 /**
@@ -377,10 +532,8 @@ async function runMemoryStartup(options: MemoryStartupOptions): Promise<void> {
 		options.agentDir,
 		options.session.sessionManager.getCwd(),
 		options.settings,
+		() => isMemoryStartupActive(options),
 	);
-	if (!isMemoryStartupActive(options)) return;
-	if (memoryConversationStarted(options.session)) return;
-	await options.session.refreshBaseSystemPrompt?.();
 }
 
 async function runPhase1(options: MemoryStartupOptions): Promise<void> {

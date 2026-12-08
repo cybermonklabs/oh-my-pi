@@ -95,6 +95,12 @@ async function createFixture(overrides?: Partial<Record<string, unknown>>): Prom
 		model,
 		modelRegistry,
 		refreshBaseSystemPrompt,
+		// The startup adopts its summary in the session's registry mutation queue while no request bound the prompt, no
+		// prompt runs and the prompt withholds no change.
+		runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
+		promptUnanswered: () => true,
+		isStreaming: false,
+		withholdsPromptChange: false,
 	};
 
 	return { agentDir, sessionDir, sessionFile, settings, session, modelRegistry, model, whenSettled: settled.promise };

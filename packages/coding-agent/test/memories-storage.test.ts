@@ -228,6 +228,10 @@ describe("memories/storage", () => {
 			settings,
 			model,
 			refreshBaseSystemPrompt: async () => settled.resolve(),
+			runToolRegistryMutation: <T>(mutation: () => Promise<T>) => mutation(),
+			promptUnanswered: () => true,
+			isStreaming: false,
+			withholdsPromptChange: false,
 		} as unknown as Parameters<typeof startMemoryStartupTask>[0]["session"];
 		const modelRegistry = {
 			find: () => model,

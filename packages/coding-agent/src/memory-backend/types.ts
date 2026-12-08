@@ -12,6 +12,7 @@ import type { Settings } from "../config/settings";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 import type { RecallChangesReport } from "./recall-entry";
 
 export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter";
@@ -126,6 +127,11 @@ export interface MemoryInstructionsOptions {
 	 * `start`, so a backend whose instructions differ for a subagent reads it here, not from its own session state.
 	 */
 	taskDepth?: number;
+	/**
+	 * The manager the SDK passes on every build, including its first build before `session` exists, so a backend can
+	 * keep per-session state from that first build. When `session` is present, its manager takes precedence.
+	 */
+	sessionManager?: SessionManager;
 }
 
 export interface MemoryBackend {
